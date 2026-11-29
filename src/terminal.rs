@@ -2356,7 +2356,7 @@ impl Terminal {
                 }
                 *since = (state, now);
             }
-            if state != "idle" {
+            if crate::status::BUSY.contains(&state) {
                 let busy = self.busy.entry(name).or_default();
                 match busy.back_mut() {
                     Some((at, secs)) if *at == slot => *secs += elapsed.as_secs() as u32,
@@ -3935,14 +3935,14 @@ impl Terminal {
             .agents
             .into_iter()
             .map(|a| {
-                let state = crate::status::read(&a.name);
+                let state = agent_state(&a);
                 (a.name, a.window, state)
             })
             .collect();
         // A busy agent whose window is gone can never report again: back to idle.
         // ponytail: one blocking tmux call per refresh while an agent is busy (a few ms);
         // move it into the background probe if it ever stalls the loop.
-        if self.agent_states.iter().any(|(_, _, s)| *s != "idle") {
+        if (self.agent_states.iter()).any(|(_, _, s)| crate::status::BUSY.contains(s)) {
             let gone = crate::status::vanished(&self.agent_states, crate::actions::window_alive)
                 .into_iter()
                 .map(str::to_owned)
@@ -8752,6 +8752,14 @@ impl AgentRow {
         }
     }
 }
+/// v7.9 ticket 02: an agent's own state file. Only a tmux agent's hooks write it, so only
+/// there does no file mean not running; Orca and herdr places decide the rest.
+fn agent_state(agent: &mappings::Agent) -> &'static str {
+    match crate::status::read(&agent.name) {
+        "not-running" if agent.host != mappings::Host::Tmux => "idle",
+        state => state,
+    }
+}
 /// A state as a word, never colour alone (v7.7 spec, 1 Live).
 pub(crate) fn state_word(state: &str) -> &'static str {
     match state {
@@ -8928,7 +8936,7 @@ fn agents_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
                     ),
                     mappings::Host::Herdr => "herdr".into(),
                 };
-                format!("{} | {host} | {}", a.name, crate::status::read(&a.name))
+                format!("{} | {host} | {}", a.name, agent_state(a))
             })
             .collect::<Vec<_>>();
         choices.push("Add agent".into());
@@ -22938,6 +22946,39 @@ mod tests {
             "STATUS UNKNOWN"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    /// v7.9 ticket 02: the user's Live page after a boot with Codex never started.
+    fn live_tells_not_running_idle_and_working_apart() {
+        let (_dir, mut ui, _ran, _) = configure_session("live-not-running");
+        ui.status_at = Instant::now() + Duration::from_secs(3600); // keep these agents
+        ui.agent_states = vec![
+            ("codex".into(), "codex".into(), "not-running"),
+            ("claude".into(), "claude".into(), "thinking"),
+            ("helper".into(), "helper".into(), "idle"),
+        ];
+        ui.agent_places = vec![(mappings::Host::Tmux, None); 3];
+        let wide = ui.live_panes(120, usize::MAX);
+        let lines = wide[1]
+            .1
+            .iter()
+            .map(|(l, _)| l[0].clone())
+            .collect::<Vec<_>>();
+        let row = |name: &str| {
+            (lines.iter())
+                .find(|l| l.split_whitespace().nth(1) == Some(name))
+                .unwrap_or_else(|| panic!("no {name} row in {lines:?}"))
+                .clone()
+        };
+        assert!(row("codex").contains("NOT RUNNING"), "{}", row("codex"));
+        assert!(row("claude").contains("WORKING"), "{}", row("claude"));
+        assert!(row("helper").contains("IDLE") && !row("helper").contains("NOT RUNNING"));
+        assert!(
+            ui.lights_holder().contains("agent claude"),
+            "only the working agent holds the lights: {}",
+            ui.lights_holder()
+        );
     }
 
     #[test]

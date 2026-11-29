@@ -41,13 +41,34 @@ pub fn named_agent<'a>(
         .ok_or_else(|| format!("unknown agent {name:?}").into())
 }
 
-/// Missing or unreadable files read as idle.
-fn read_in(dir: &Path, agent: &str) -> &'static str {
-    let text = std::fs::read_to_string(dir.join(format!("agent-{agent}"))).unwrap_or_default();
+/// v7.9 ticket 02: an agent with no state file, or only one from before `boot`, never reported
+/// since boot: "not-running" (read only, never written; lights treat it as idle). A file
+/// that can't be read as a state still means it reported: idle.
+fn read_in(dir: &Path, agent: &str, boot: Option<std::time::SystemTime>) -> &'static str {
+    let path = dir.join(format!("agent-{agent}"));
+    let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
+        return "not-running";
+    };
+    if boot.is_some_and(|boot| modified < boot) {
+        return "not-running";
+    }
+    let text = std::fs::read_to_string(path).unwrap_or_default();
     STATES
         .into_iter()
         .find(|s| *s == text.trim())
         .unwrap_or("idle")
+}
+
+/// When the machine booted (`btime` in /proc/stat), None when it can't be read.
+fn boot_time() -> Option<std::time::SystemTime> {
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let secs = stat
+        .lines()
+        .find_map(|l| l.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
 }
 
 pub fn write(agent: &str, state: &str) -> Result<()> {
@@ -55,7 +76,7 @@ pub fn write(agent: &str, state: &str) -> Result<()> {
 }
 
 pub fn read(agent: &str) -> &'static str {
-    state_dir().map_or("idle", |d| read_in(&d, agent))
+    state_dir().map_or("not-running", |d| read_in(&d, agent, boot_time()))
 }
 
 /// `agent-status <agent|-> <state> [ignored]`. `-` means "the agent in $VIBECONSOLE_AGENT", and
@@ -596,7 +617,7 @@ pub fn vanished<'a>(
 ) -> Vec<&'a str> {
     agents
         .iter()
-        .filter(|(_, window, state)| *state != "idle" && alive(window) == Some(false))
+        .filter(|(_, window, state)| BUSY.contains(state) && alive(window) == Some(false))
         .map(|(name, _, _)| name.as_str())
         .collect()
 }
@@ -2166,10 +2187,56 @@ mod tests {
 
     use super::*;
 
+    /// v7.9 ticket 02: an agent that never reported since boot is not running, never idle or
+    /// busy from an old file or from another agent's session.
+    #[test]
+    fn an_agent_that_never_reported_since_boot_reads_as_not_running() {
+        let dir = std::env::temp_dir().join(format!("vibeconsole-never-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The user's folder on 29 Nov 2026: one Claude session, no agent file for codex.
+        let claude = "thinking\t0\tclaude\t/home/me/VibeConsole\t\n";
+        std::fs::write(dir.join("session-ce9d0bbe"), claude).unwrap();
+        // A Codex session another app started reports as a session, not as the codex agent.
+        std::fs::write(
+            dir.join("session-01a2258a"),
+            "thinking\t0\tcodex\t/srv/other\t\n",
+        )
+        .unwrap();
+        let now = std::time::SystemTime::now();
+        assert_eq!(read_in(&dir, "codex", Some(now)), "not-running");
+        let found = sessions_in(&dir, |_| true);
+        let claude = found.iter().find(|s| s.kind == "claude").unwrap();
+        assert_eq!(claude.state, "thinking", "Claude shows by its own state");
+        // A file from before boot doesn't count; one written since does.
+        write_in(&dir, "codex", "thinking").unwrap();
+        let later = now + std::time::Duration::from_secs(3600);
+        assert_eq!(read_in(&dir, "codex", Some(later)), "not-running");
+        assert_eq!(
+            read_in(
+                &dir,
+                "codex",
+                Some(now - std::time::Duration::from_secs(60))
+            ),
+            "thinking"
+        );
+        assert_eq!(
+            read_in(&dir, "codex", None),
+            "thinking",
+            "boot time unknown: the file counts"
+        );
+        // Not running is never busy: no light, no tmux check, no busy time.
+        assert_eq!(busy_index(&["not-running", "idle"]), None);
+        let agents = vec![("codex".to_string(), "codex".to_string(), "not-running")];
+        assert!(vanished(&agents, |_| Some(false)).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn state_files_validate_and_finished_clears_only_for_the_attended_window() {
         let dir = std::env::temp_dir().join(format!("vibeconsole-status-{}", std::process::id()));
-        assert_eq!(read_in(&dir, "claude"), "idle"); // nothing written yet
+        let read_in = |dir: &Path, agent: &str| read_in(dir, agent, None);
+        assert_eq!(read_in(&dir, "claude"), "not-running"); // nothing written yet
         write_in(&dir, "claude", "thinking").unwrap();
         assert_eq!(read_in(&dir, "claude"), "thinking");
         write_in(&dir, "claude", "finished").unwrap();
