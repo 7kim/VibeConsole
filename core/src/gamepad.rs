@@ -148,6 +148,16 @@ pub fn kind(id: u8) -> &'static str {
         _ => "Xbox button",
     }
 }
+/// v7.9 ticket 06: whether a control is a direction, angle range or gesture of the mouse
+/// stick, which moves the pointer instead of firing (its press still fires).
+pub fn moves_mouse(control: Control, mouse: crate::mappings::MouseStick) -> bool {
+    let side = match mouse {
+        crate::mappings::MouseStick::Left => 0,
+        crate::mappings::MouseStick::Right => 1,
+        crate::mappings::MouseStick::Off => return false,
+    };
+    control.message == crate::Message::Button && stick_of(control) == Some(side)
+}
 /// Which stick (0 left, 1 right) a direction or angle range belongs to.
 fn stick_of(control: Control) -> Option<usize> {
     match control.id {
