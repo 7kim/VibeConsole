@@ -540,6 +540,26 @@ pub const MOUSE_KEYS: [(&str, &str); 5] = [
     ("ScrollUp", "Scroll up"),
     ("ScrollDown", "Scroll down"),
 ];
+/// v7.9 ticket 06: the one lookup every hint uses. The controls in `mapped` (one device's
+/// program and layer, profile applied) saved as one of `keys` ("Escape", "Ctrl+S"; any
+/// case), in order, each once. The mouse stick moves the pointer, so it is never offered.
+pub fn controls_saved_as(mapped: &[Mapping], keys: &[&str], mouse: MouseStick) -> Vec<Control> {
+    let mut found = Vec::new();
+    for m in mapped {
+        let sends = m.action == crate::actions::Action::Shortcut
+            && keys
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&m.keys.join("+")));
+        if sends
+            && !(gamepad_context(m.context) && crate::gamepad::moves_mouse(m.control, mouse))
+            && !found.contains(&m.control)
+        {
+            found.push(m.control);
+        }
+    }
+    found
+}
+
 /// An assignment made in Mouse Actions: its keys are all mouse keys.
 pub fn mouse_action(keys: &[String]) -> bool {
     !keys.is_empty() && keys.iter().all(|k| MOUSE_KEYS.iter().any(|(m, _)| m == k))

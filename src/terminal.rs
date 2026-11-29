@@ -142,9 +142,51 @@ fn xbox_hint_name(control: Control) -> String {
         Some("Right stick press") => "RS".into(),
         Some(name) if name.starts_with("D-pad") => "D-pad".into(),
         Some(name) => name.into(),
-        None => control.label(),
+        None => crate::gamepad::button_name(control.id),
     }
 }
+
+/// v7.9 ticket 06: one hint per screen key, from what `mapped` saves as it (named by `name`,
+/// each name once), else "no button for" it. Never the mouse stick.
+fn saved_hints(
+    mapped: &[Mapping],
+    mouse: mappings::MouseStick,
+    keys: &[(&str, &[&str])],
+    name: impl Fn(Control) -> String,
+) -> Vec<String> {
+    keys.iter()
+        .map(|(meaning, keys)| {
+            let mut names = Vec::new();
+            for control in mappings::controls_saved_as(mapped, keys, mouse) {
+                let name = name(control);
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            match names.is_empty() {
+                true => format!("no button for {meaning}"),
+                false => format!("{} {meaning}", names.join(" / ")),
+            }
+        })
+        .collect()
+}
+/// The keys the tab menu and the other screens answer, by meaning.
+const MENU_KEYS: [(&str, &[&str]); 7] = [
+    ("Tabs", &["Tab", "Left", "Right"]),
+    ("Move", &["Up", "Down"]),
+    ("Enter", &["Enter", "Return"]),
+    ("Select", &["Space"]),
+    ("Find", &["slash", "/"]),
+    ("Back", &["Escape", "Esc"]),
+    ("Quit", &["Ctrl+C"]),
+];
+const SCREEN_KEYS: [(&str, &[&str]); 5] = [
+    ("Move", &["Up", "Down"]),
+    ("Enter", &["Enter", "Return"]),
+    ("Select", &["Space"]),
+    ("Back", &["Escape", "Esc"]),
+    ("Quit", &["Ctrl+C"]),
+];
 
 /// v7.8 ticket 26: one device on Detect's speed rows.
 #[derive(Default)]
@@ -4872,90 +4914,24 @@ impl Terminal {
         }
         rows
     }
-    /// v7.7 ticket 156: for each screen key, the controls mapped to it on the device used
-    /// last (the Xbox's active layer and profile, or the open MIDI program), else the
-    /// keyboard key with "(keyboard)". Never fires anything.
+    /// v7.7 ticket 156: the tab menu's hints for the keyboard, or after an Akai press the
+    /// pads its open program saves as each key (v7.9 ticket 06: else "no button for" it).
+    /// Never fires anything. The Xbox has its own lines (`xbox_hints_for`).
     fn hints_for(&self) -> String {
-        const HINTS: [(&str, &[&str], &str); 6] = [
-            ("tabs", &["Tab", "Left", "Right"], "1–0 · Tab · ←→"),
-            ("find", &["slash", "/"], "/"),
-            ("move", &["Up", "Down"], "↑↓"),
-            ("open", &["Enter", "Return"], "Enter"),
-            ("select", &["Space"], "Space"),
-            ("back", &["Escape", "Esc"], "Esc"),
-        ];
-        // v7.8 ticket 19: the Xbox has its own lines (`xbox_hints_for`), picked when drawn.
-        let (device, mapped) = if self.midi_used {
-            ("Akai (used last)", self.run_mappings.clone())
-        } else {
-            ("Keys", Vec::new())
-        };
-        let mut parts = HINTS
-            .iter()
-            .map(|(hint, keys, keyboard)| {
-                let mut names = (mapped.iter())
-                    .filter(|m| m.action == crate::actions::Action::Shortcut)
-                    .filter(|m| match m.keys.as_slice() {
-                        [key] => keys.iter().any(|k| k.eq_ignore_ascii_case(key)),
-                        _ => false,
-                    })
-                    .map(|m| self.name(m.control))
-                    .collect::<Vec<_>>();
-                names.dedup();
-                match (names.is_empty(), mapped.is_empty()) {
-                    (_, true) => format!("{hint} {keyboard}"),
-                    (true, false) => format!("{hint} {keyboard} (keyboard)"),
-                    (false, false) => format!("{hint} {}", names.join(" / ")),
-                }
-            })
-            .collect::<Vec<_>>();
-        parts.push(if mapped.is_empty() {
-            "quit Ctrl+C".into()
-        } else {
-            "quit Ctrl+C (keyboard)".into()
-        });
-        format!("{device}: {}", parts.join(" | "))
+        if !self.midi_used {
+            return "Keys: tabs 1–0 · Tab · ←→ | find / | move ↑↓ | open Enter | select Space | back Esc | quit Ctrl+C".into();
+        }
+        let mouse = mappings::MouseStick::Off; // the Akai has no mouse stick
+        let parts = saved_hints(&self.run_mappings, mouse, &MENU_KEYS, |c| self.name(c));
+        format!("Akai (used last): {}", parts.join(" · "))
     }
-    /// v7.8 ticket 19: the hint line while the Xbox is the device used last: each screen
-    /// key's meaning after the buttons the active Xbox program maps to it (Ⓐ confirm), or
-    /// the key's own name when no button sends it. `menu`: the tab menu's keys.
+    /// v7.8 ticket 19: the hint line while the Xbox is the device used last: the buttons
+    /// the active Xbox program, layer and profile save as each key (v7.9 ticket 06: Ⓐ Enter,
+    /// never the mouse stick, else "no button for" it). `menu`: the tab menu's keys.
     fn xbox_hints_for(&self, config: &mappings::Config, menu: bool) -> String {
-        const MENU: [(&str, &[&str], &str); 6] = [
-            ("tabs", &["Tab", "Left", "Right"], "Tab ←→ 1–0"),
-            ("move", &["Up", "Down"], "↑↓"),
-            ("open", &["Enter", "Return"], "Enter"),
-            ("select", &["Space"], "Space"),
-            ("find", &["slash", "/"], "/"),
-            ("back", &["Escape", "Esc"], "Esc"),
-        ];
-        const SCREEN: [(&str, &[&str], &str); 4] = [
-            ("move", &["Up", "Down"], "↑↓"),
-            ("confirm", &["Enter", "Return"], "Enter"),
-            ("select", &["Space"], "Space"),
-            ("back", &["Escape", "Esc"], "Esc"),
-        ];
+        let keys: &[(&str, &[&str])] = if menu { &MENU_KEYS } else { &SCREEN_KEYS };
         let mapped = self.xbox_layout_in(config);
-        let pairs: &[(&str, &[&str], &str)] = if menu { &MENU } else { &SCREEN };
-        let mut parts = pairs
-            .iter()
-            .map(|(meaning, keys, keyboard)| {
-                let mut names = Vec::new();
-                for m in &mapped {
-                    let sends = m.action == crate::actions::Action::Shortcut
-                        && matches!(m.keys.as_slice(), [key] if keys.iter().any(|k| k.eq_ignore_ascii_case(key)));
-                    let name = xbox_hint_name(m.control);
-                    if sends && !names.contains(&name) {
-                        names.push(name);
-                    }
-                }
-                match names.is_empty() {
-                    true => format!("{keyboard} {meaning}"),
-                    false => format!("{} {meaning}", names.join(" / ")),
-                }
-            })
-            .collect::<Vec<_>>();
-        parts.push("Ctrl+C quit".into());
-        parts.join(" · ")
+        saved_hints(&mapped, config.tuning.mouse, keys, xbox_hint_name).join(" · ")
     }
     /// The hint lines for each device, rebuilt with the status refresh (never while drawing).
     fn refresh_hints(&mut self, config: &mappings::Config) {
@@ -22411,9 +22387,8 @@ mod tests {
     }
 
     /// v7.7 ticket 156: the hint line names the controls mapped to each screen key on the
-    /// device used last (Xbox A for open, Right stick press for select; Akai pads), and the
-    /// keyboard key with "(keyboard)" when that device has none; badges come and go with
-    /// their state.
+    /// device used last (Akai pads), and "no button for" a key that device has none for
+    /// (v7.9 ticket 06); badges come and go with their state.
     #[test]
     fn hints_follow_the_device_used_last_and_badges_follow_their_state() {
         let (dir, mut ui, _ran, [_, down, enter, _]) = configure_session("hints");
@@ -22433,10 +22408,10 @@ mod tests {
         let akai = ui.hints_for();
         assert!(akai.starts_with("Akai (used last): "), "{akai}");
         for part in [
-            format!("move {}", ui.name(down)),
-            format!("open {}", ui.name(enter)),
-            "back Esc (keyboard)".into(),
-            "quit Ctrl+C (keyboard)".into(),
+            format!("{} Move", ui.name(down)),
+            format!("{} Enter", ui.name(enter)),
+            "no button for Back".into(),
+            "no button for Quit".into(),
         ] {
             assert!(akai.contains(&part), "{part} in {akai}");
         }
@@ -22452,7 +22427,7 @@ mod tests {
     }
 
     /// v7.8 ticket 19: after an Xbox press every screen's hints name the Xbox buttons mapped
-    /// to its keys (a key with none keeps its own name); the key VibeConsole sent for that
+    /// to its keys (v7.9 ticket 06: a key with none says so); the key VibeConsole sent for that
     /// press arriving back keeps them; a typed key brings the keyboard's back; a remapped
     /// Enter shows its own button.
     #[test]
@@ -22467,15 +22442,18 @@ mod tests {
         let xbox = ui.screen("").hints;
         assert_eq!(
             xbox,
-            "D-pad move · Ⓐ confirm · Space select · Ⓑ back · Ctrl+C quit"
+            "D-pad Move · Ⓐ Enter · no button for Select · Ⓑ Back · no button for Quit"
         );
         ui.at_menu = true;
         let menu = ui.screen("").hints;
         assert!(
-            menu.starts_with("Ⓨ / D-pad tabs · D-pad move · Ⓐ open"),
+            menu.starts_with("Ⓨ / D-pad Tabs · D-pad Move · Ⓐ Enter"),
             "{menu}"
         );
-        assert!(menu.contains("/ find"), "no button sends /: {menu}");
+        assert!(
+            menu.contains("no button for Find"),
+            "no button sends /: {menu}"
+        );
         ui.at_menu = false;
         // A's Enter arriving back in the terminal is the Xbox's own: the hints stay.
         ui.keyboard_used(&Key::Enter);
@@ -22494,9 +22472,86 @@ mod tests {
         ui.refresh_hints(&config);
         ui.xbox_used(&Event::Press(Control::button(3)));
         let remapped = ui.screen("").hints;
-        assert!(remapped.contains("Ⓨ confirm"), "{remapped}");
-        assert!(remapped.contains("Ⓐ select"), "{remapped}");
-        assert!(!remapped.contains("Ⓐ confirm"), "{remapped}");
+        assert!(remapped.contains("Ⓨ Enter"), "{remapped}");
+        assert!(remapped.contains("Ⓐ Select"), "{remapped}");
+        assert!(!remapped.contains("Ⓐ Enter"), "{remapped}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 06: every hint is looked up from what the user saved, per device: Y saved
+    /// as Escape shows Ⓨ Back and A as Enter Ⓐ Enter; the mouse stick is never named; a key
+    /// nothing is saved as says "no button for …"; a save changes the hints on the next
+    /// screen (the status refresh rereads the config).
+    #[test]
+    fn hints_come_from_the_saved_assignments_of_each_device() {
+        let (dir, mut ui, _ran, [_, _, enter, _]) = configure_session("saved-hints");
+        let path = dir.join("mappings.tsv");
+        let right_stick_left = Control::button(crate::gamepad::STICK_BASE + 6);
+        let save = |ui: &mut Terminal, assign: &[(Control, &str)], mouse| {
+            let mut config = mappings::load_config(&path).unwrap();
+            for (control, key) in assign {
+                config.mappings.retain(|m| {
+                    m.control != *control || m.context != mappings::xbox_context(1, false)
+                });
+                let mut m = Mapping::new(*control, key, "tap").unwrap();
+                m.context = mappings::xbox_context(1, false);
+                config.mappings.push(m);
+            }
+            config.tuning.mouse = mouse;
+            mappings::save_config(&path, &config).unwrap();
+            // The next status refresh, as the running session does every 500 ms.
+            ui.status_at = Instant::now() - Duration::from_secs(1);
+            ui.tick().unwrap();
+            ui.xbox_used(&Event::Press(Control::button(0)));
+            ui.screen("").hints
+        };
+        use mappings::MouseStick::{Off, Right};
+        // The user's setup: A Enter, B Backspace, Y Escape, RS Space, the right stick the
+        // mouse, and a right-stick direction left over as Escape.
+        let hints = save(
+            &mut ui,
+            &[
+                (Control::button(0), "Enter"),
+                (Control::button(1), "Backspace"),
+                (Control::button(3), "Escape"),
+                (Control::button(12), "Space"),
+                (right_stick_left, "Escape"),
+            ],
+            Right,
+        );
+        assert_eq!(
+            hints,
+            "D-pad Move · Ⓐ Enter · RS Select · Ⓨ Back · no button for Quit"
+        );
+        // The same direction is offered once the stick no longer moves the mouse.
+        let hints = save(&mut ui, &[], Off);
+        assert!(hints.contains("Ⓨ / Right stick left Back"), "{hints}");
+        // Nothing saved as Escape: the hint says so; a save changes it on the next screen.
+        let hints = save(
+            &mut ui,
+            &[(Control::button(3), "Tab"), (right_stick_left, "Tab")],
+            Right,
+        );
+        assert!(hints.contains("no button for Back"), "{hints}");
+        assert!(!hints.contains("Esc"), "{hints}");
+        let hints = save(&mut ui, &[(Control::button(2), "Escape")], Right);
+        assert!(hints.contains("Ⓧ Back"), "{hints}");
+        // The Akai uses its own assignments: its Enter pad, and no pad saved as Escape.
+        ui.keyboard_used(&Key::Down);
+        ui.midi_used = true;
+        ui.at_menu = true;
+        ui.refresh_hints(&mappings::load_config(&path).unwrap());
+        let akai = ui.screen("").hints;
+        assert!(akai.starts_with("Akai (used last): "), "{akai}");
+        assert!(
+            akai.contains(&format!("{} Enter", ui.name(enter))),
+            "{akai}"
+        );
+        assert!(akai.contains("no button for Back"), "{akai}");
+        assert!(
+            !akai.contains('Ⓧ'),
+            "the Xbox's buttons aren't the Akai's: {akai}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
