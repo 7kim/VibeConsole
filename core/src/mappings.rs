@@ -1083,6 +1083,73 @@ pub fn saved_sequence<'a>(config: &'a Config, name: &str) -> Option<&'a [crate::
         .find(|(n, _)| n == name)
         .map(|(_, steps)| steps.as_slice())
 }
+/// v7.9 ticket 08: saved sequences whose every step `names` matches: clearing those steps
+/// leaves them empty, so they go too, with the controls that use them.
+fn emptied_by(config: &Config, names: &dyn Fn(&crate::actions::Action) -> bool) -> Vec<String> {
+    (config.sequences.iter())
+        .filter(|(_, steps)| steps.iter().all(names))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+/// v7.9 ticket 08 (ticket 09 reuses it): every assignment that names what `names` matches (a
+/// prompt, a sound combo): Default mappings in every program, app profiles' overrides and
+/// saved sequences' steps, including the controls of a sequence that would be left empty.
+pub fn uses_of(config: &Config, names: &dyn Fn(&crate::actions::Action) -> bool) -> Vec<String> {
+    let emptied = emptied_by(config, names);
+    let gone = |a: &crate::actions::Action| {
+        names(a) || matches!(a, crate::actions::Action::SavedSequence(n) if emptied.contains(n))
+    };
+    let label = |m: &Mapping| format!("{} {}", program_label(m.context), m.name(None));
+    let mut uses = (config.mappings.iter())
+        .filter(|m| gone(&m.action))
+        .map(label)
+        .collect::<Vec<_>>();
+    for profile in &config.profiles {
+        uses.extend(
+            (profile.mappings.iter())
+                .filter(|m| gone(&m.action))
+                .map(|m| format!("profile {}: {}", profile.name, label(m))),
+        );
+    }
+    for (name, steps) in &config.sequences {
+        uses.extend(
+            (steps.iter().enumerate())
+                .filter(|(_, step)| names(step))
+                .map(|(i, _)| format!("sequence {name} step {}", i + 1)),
+        );
+    }
+    uses
+}
+/// v7.9 ticket 08: clears every use `uses_of` lists; the controls stay, unassigned. A built-in
+/// Xbox default is silenced (saved as no action) so it doesn't come back in their place.
+pub fn clear_uses(
+    config: &mut Config,
+    names: &dyn Fn(&crate::actions::Action) -> bool,
+) -> Result<()> {
+    use crate::actions::Action;
+    let emptied = emptied_by(config, names);
+    let gone =
+        |a: &Action| names(a) || matches!(a, Action::SavedSequence(n) if emptied.contains(n));
+    let defaults = crate::gamepad::default_layout();
+    for m in config.mappings.iter_mut().filter(|m| gone(&m.action)) {
+        if xbox_program(m.context).is_some_and(|(_, layer2)| !layer2)
+            && defaults.iter().any(|d| d.control == m.control)
+        {
+            let context = m.context;
+            *m = Mapping::new_action(m.control, Input::Pad, Action::Nothing)?;
+            m.context = context;
+        }
+    }
+    config.mappings.retain(|m| !gone(&m.action));
+    for profile in &mut config.profiles {
+        profile.mappings.retain(|m| !gone(&m.action));
+    }
+    for (_, steps) in &mut config.sequences {
+        steps.retain(|step| !names(step));
+    }
+    config.sequences.retain(|(_, steps)| !steps.is_empty());
+    Ok(())
+}
 /// v7 ticket 115: an Xbox program name is one printable line of at most 32 characters, with
 /// no tab, and not a lone `-` (which means "no name").
 pub(crate) fn validate_xbox_names(names: &[String]) -> Result<()> {
@@ -4211,6 +4278,52 @@ mod tests {
             .flat_map(|f| std::fs::read(path.with_file_name(f)).unwrap_or_default())
             .collect()
     }
+    /// v7.9 ticket 08: clearing a prompt's uses saves a config that loads with no dangling
+    /// reference: a saved sequence left with no steps goes, with the pad that used it (a
+    /// dangling saved-sequence name is still refused at load).
+    #[test]
+    fn cleared_prompt_uses_round_trip_without_dangling_references() {
+        use super::*;
+        use crate::actions::{Action, Target};
+        let dir = std::env::temp_dir().join(format!("vibeconsole-uses-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let review = Action::Prompt {
+            file: "review".into(),
+            target: Target::Agent("claude".into()),
+            enter: true,
+        };
+        let pad = |note| Control::from_note(10, note).unwrap();
+        let mut config = Config::default();
+        config.sequences = vec![("solo".into(), vec![review.clone()])];
+        config.mappings = vec![
+            Mapping::new_action(pad(36), Input::Pad, Action::SavedSequence("solo".into())).unwrap(),
+        ];
+        save_config(&path, &config).unwrap();
+        let names = |a: &Action| a.prompt_files().contains(&"review");
+        assert_eq!(
+            uses_of(&config, &names),
+            [
+                "Program 1 Note ch10 #36 (Program 1 unverified)",
+                "sequence solo step 1"
+            ]
+        );
+        let mut dangling = config.clone();
+        dangling.sequences.clear();
+        let refused = save_config(&path, &dangling).unwrap_err().to_string();
+        assert!(refused.contains("which doesn't exist"), "{refused}"); // still refused
+        clear_uses(&mut config, &names).unwrap();
+        save_config(&path, &config).unwrap();
+        let loaded = load_config(&path).unwrap();
+        assert!(
+            loaded.mappings.is_empty() && loaded.sequences.is_empty(),
+            "{loaded:?}"
+        );
+        assert!(uses_of(&loaded, &names).is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.7 ticket 147: no AI reply may hold a terminal command (also inside a sequence) or
     /// a risky action; plain shortcuts pass; the request says so.
     #[test]

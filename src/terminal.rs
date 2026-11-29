@@ -12917,31 +12917,10 @@ fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                     Ok(()) => break Ok(()),
                     Err(error) => not_saved(ui, &error)?,
                 },
-                Some(2) => {
-                    let config = mappings::load_config(path)?;
-                    let users = config
-                        .mappings
-                        .iter()
-                        .filter(|m| m.action.prompt_files().contains(&name.as_str()))
-                        .map(|m| format!("{} {}", mappings::program_label(m.context), m.name(None)))
-                        .collect::<Vec<_>>();
-                    let warning = if users.is_empty() {
-                        "No mapping uses it.".to_string()
-                    } else {
-                        format!(
-                            "Used by: {}. Those pads will report a missing prompt.",
-                            users.join(", ")
-                        )
-                    };
-                    if question(
-                        ui,
-                        &format!("Delete prompt {name}?\n{warning}"),
-                        &strings(&["Cancel", "Delete"]),
-                    )? == Some(1)
-                    {
-                        break std::fs::remove_file(dir.join(name)).map_err(stage("file I/O"));
-                    }
-                }
+                Some(2) => match delete_prompt(ui, path, &dir, name) {
+                    Ok(false) => {}
+                    done => break done.map(|_| ()),
+                },
                 _ => break Ok(()),
             }
         }
@@ -12953,6 +12932,37 @@ fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
         not_saved(ui, &error)?;
     }
     Ok(())
+}
+
+/// v7.9 ticket 08: Delete lists every use of prompt `name`, asks, then clears those uses in
+/// one config save and removes the file only after it succeeded. Whether it was deleted.
+fn delete_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Result<bool> {
+    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let names = |a: &crate::actions::Action| a.prompt_files().contains(&name);
+    let users = mappings::uses_of(&config, &names);
+    let warning = if users.is_empty() {
+        "No mapping uses it.".to_string()
+    } else {
+        format!(
+            "Used by: {}. Deleting clears those assignments; the controls stay, unassigned.",
+            users.join(", ")
+        )
+    };
+    if question(
+        ui,
+        &format!("Delete prompt {name}?\n{warning}"),
+        &strings(&["Cancel", "Delete"]),
+    )? != Some(1)
+    {
+        return Ok(false);
+    }
+    if !users.is_empty() {
+        mappings::clear_uses(&mut config, &names).map_err(stage("validation"))?;
+        mappings::save_config(path, &config).map_err(stage("config save"))?;
+        ui.applied().map_err(stage("controller I/O"))?;
+    }
+    std::fs::remove_file(dir.join(name)).map_err(stage("file I/O"))?;
+    Ok(true)
 }
 
 fn prompt_action(
@@ -32059,6 +32069,115 @@ mod tests {
         prompts_menu(&mut ui, &path).unwrap();
         assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
         assert_eq!(prompt_files(&prompts).unwrap(), ["plan"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 08: deleting a prompt in use lists its uses in the Default set, an Xbox
+    /// program, an app profile and a saved sequence step; Cancel and a failed save change
+    /// nothing; yes clears them all (the Xbox button stays silent, not its built-in Enter)
+    /// in one save, then removes the file.
+    #[test]
+    fn deleting_a_prompt_in_use_lists_asks_and_clears_every_use() {
+        use crate::actions::{Action, Target};
+        use Key::*;
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-prompt-uses-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prompts = dir.join("prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::write(prompts.join("review"), "Review it.\n").unwrap();
+        let path = dir.join("mappings.tsv");
+        let send = |file: &str| Action::Prompt {
+            file: file.into(),
+            target: Target::Agent("claude".into()),
+            enter: false,
+        };
+        let map = |control, context, action| {
+            let mut m = Mapping::new_action(control, mappings::Input::Pad, action).unwrap();
+            m.context = context;
+            m
+        };
+        let pad = |note| Control::from_note(10, note).unwrap();
+        let south = Control::button(0); // built-in default: Enter
+        let xbox2 = mappings::xbox_context(2, false);
+        let mut config = mappings::Config::default();
+        config.mappings = vec![
+            map(pad(36), 0, send("review")),
+            Mapping::new(pad(37), "Ctrl+T", "tap").unwrap(), // untouched
+            map(south, xbox2, send("review")),
+        ];
+        config.profiles.push(mappings::Profile {
+            name: "browser".into(),
+            apps: vec!["firefox.desktop".into()],
+            mappings: vec![map(pad(38), 0, send("review"))],
+        });
+        config.sequences = vec![("notes".into(), vec![send("review"), send("plan")])];
+        mappings::save_config(&path, &config).unwrap();
+        let before = config_bytes(&path);
+        // review -> Delete -> Cancel; review -> Delete -> Delete (fails, read-only folder) -> Back.
+        let delete = [Enter, Down, Down, Enter, Down, Enter];
+        let mut keys = vec![Enter, Down, Down, Enter, Enter, Escape];
+        keys.extend(delete);
+        keys.extend([Enter, Escape]);
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let ran = prompts_menu(&mut ui, &path);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ran.unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        let shown = |ui: &Script, text: &str| ui.screens.iter().any(|s| s.contains(text));
+        assert!(
+            shown(
+                &ui,
+                "Used by: Program 1 Note ch10 #36 (Program 1 unverified), Xbox Program 2 Xbox A, profile browser: Program 1 Note ch10 #38 (Program 1 unverified), sequence notes step 1."
+            ),
+            "{:?}",
+            ui.screens.iter().find(|s| s.contains("Used by"))
+        );
+        assert!(
+            shown(&ui, "Not saved: config save:"),
+            "the failed save names its stage"
+        );
+        assert_eq!(
+            config_bytes(&path),
+            before,
+            "Cancel and the failed save change nothing"
+        );
+        assert!(prompts.join("review").exists());
+        assert_eq!(ui.applied, 0);
+        // Yes clears every use in one save, then removes the file.
+        ui.keys = [delete.as_slice(), &[Escape]].concat().into();
+        prompts_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(!prompts.join("review").exists());
+        assert_eq!(
+            ui.applied, 1,
+            "the session uses the cleared set from the next press"
+        );
+        let saved = mappings::load_config(&path).unwrap();
+        let does = |c, context| {
+            saved
+                .mappings
+                .iter()
+                .find(|m| m.control == c && m.context == context)
+                .map(|m| m.action.clone())
+        };
+        assert_eq!(does(pad(36), 0), None, "unassigned");
+        assert_eq!(does(pad(37), 0), Some(Action::Shortcut), "others untouched");
+        assert_eq!(
+            does(south, xbox2),
+            Some(Action::Nothing),
+            "silenced, not Enter again"
+        );
+        assert!(saved.profiles[0].mappings.is_empty());
+        assert_eq!(
+            saved.sequences,
+            vec![("notes".to_string(), vec![send("plan")])]
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
