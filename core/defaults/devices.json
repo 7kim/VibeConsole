@@ -1,5 +1,5 @@
 {
-  "version": 6,
+  "version": 7,
   "midi_devices": [],
   "midi_active": null,
   "idle": {
@@ -76,7 +76,9 @@
       "linear"
     ],
     "headset": false,
-    "layer_button": "LB",
+    "layer_buttons": [
+      "LB"
+    ],
     "rumble_strength": "medium",
     "rumble_ms": 300
   }

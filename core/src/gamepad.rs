@@ -209,10 +209,34 @@ pub fn rumble_effect(
 }
 /// The layer key's default, LB (v7 ticket 09), as a [`BUTTONS`] index.
 pub const LAYER_DEFAULT: u8 = 4;
-/// The layer key (v7 ticket 09; v7.8 ticket 23: `layer`, Xbox tuning's [`BUTTONS`] index):
-/// held, every other button uses layer 2.
-pub fn is_layer_key(control: Control, layer: u8) -> bool {
-    control.message == crate::Message::Button && control.id == layer
+/// v7.9 ticket 11: the layer (2–8) `control` switches to while held, from Xbox tuning's
+/// layer buttons (`BUTTONS` indexes, index 0 for layer 2), if it is one.
+pub fn layer_of(control: Control, layers: &[u8]) -> Option<u8> {
+    (control.message == crate::Message::Button)
+        .then(|| layers.iter().position(|b| *b == control.id))
+        .flatten()
+        .and_then(|i| u8::try_from(i + 2).ok())
+}
+/// The layer keys (v7 ticket 09; v7.8 ticket 23: chosen in Xbox tuning; v7.9 ticket 11: one
+/// per layer 2–8): held, every other button uses that layer.
+pub fn is_layer_key(control: Control, layers: &[u8]) -> bool {
+    layer_of(control, layers).is_some()
+}
+/// v7.9 ticket 11: one layer at a time. `holder` is the layer button holding a layer now;
+/// `control` (a layer button) was just pressed (`held`) or let go. The first held one wins;
+/// another pressed meanwhile does nothing, and stays ignored until it is let go and pressed
+/// again; letting go of the holder goes back to layer 1 (None).
+pub fn layer_holder(
+    holder: Option<Control>,
+    control: Control,
+    held: bool,
+    layers: &[u8],
+) -> Option<Control> {
+    match holder {
+        None if held && is_layer_key(control, layers) => Some(control),
+        Some(key) if key == control && !held => None,
+        holder => holder,
+    }
 }
 /// The Xbox button (v7 ticket 13): held with the D-pad it cycles profiles; held alone
 /// for a second it toggles the lock. Reserved like LB.
@@ -220,8 +244,8 @@ pub fn is_guide(control: Control) -> bool {
     Some(control) == self::control(gilrs::Button::Mode)
 }
 /// Buttons VibeConsole keeps for itself; they can't be mapped.
-pub fn is_reserved(control: Control, layer: u8) -> bool {
-    is_layer_key(control, layer) || is_guide(control)
+pub fn is_reserved(control: Control, layers: &[u8]) -> bool {
+    is_layer_key(control, layers) || is_guide(control)
 }
 #[derive(Debug, PartialEq)]
 pub enum GuideAction {
@@ -279,15 +303,15 @@ impl Guide {
     }
 }
 
-/// The mappings for a layer: layer 1 is the layout (defaults plus saved), layer 2 only
-/// what was saved for it. Xbox program 1.
-pub fn layer(saved: &[Mapping], second: bool) -> Vec<Mapping> {
-    layer_in(saved, 1, second)
+/// The mappings for a layer: layer 1 is the layout (defaults plus saved), layers 2–8 only
+/// what was saved for them. Xbox program 1.
+pub fn layer(saved: &[Mapping], layer: u8) -> Vec<Mapping> {
+    layer_in(saved, 1, layer)
 }
-/// v7 ticket 115: a layer of one Xbox program (1–8).
-pub fn layer_in(saved: &[Mapping], program: u8, second: bool) -> Vec<Mapping> {
-    if second {
-        let context = crate::mappings::xbox_context(program, true);
+/// v7 ticket 115: a layer (v7.9 ticket 11: 1–8) of one Xbox program (1–8).
+pub fn layer_in(saved: &[Mapping], program: u8, layer: u8) -> Vec<Mapping> {
+    if layer > 1 {
+        let context = crate::mappings::xbox_context(program, layer);
         saved
             .iter()
             .filter(|m| m.context == context)
@@ -305,7 +329,7 @@ pub fn layout(saved: &[Mapping]) -> Vec<Mapping> {
 /// v7 ticket 115: an Xbox program's layer-1 layout; the built-in defaults apply in every
 /// program until a button is saved there.
 pub fn layout_in(saved: &[Mapping], program: u8) -> Vec<Mapping> {
-    let context = crate::mappings::xbox_context(program, false);
+    let context = crate::mappings::xbox_context(program, 1);
     let saved = saved
         .iter()
         .filter(|m| m.context == context)
@@ -1842,9 +1866,13 @@ impl Pad {
             reports: None,
         })
     }
-    /// v7.8 ticket 23: whether `control` is the layer button Xbox tuning names.
+    /// v7.8 ticket 23: whether `control` is a layer button Xbox tuning names.
     pub fn is_layer_key(&self, control: Control) -> bool {
-        is_layer_key(control, self.tuning.layer)
+        is_layer_key(control, &self.tuning.layers)
+    }
+    /// v7.9 ticket 11: the layer (2–8) `control` holds, if it is a layer button.
+    pub fn layer_of(&self, control: Control) -> Option<u8> {
+        layer_of(control, &self.tuning.layers)
     }
     /// The gestures the saved mappings use (v7 ticket 76).
     pub fn set_gestures(&mut self, mappings: &[Mapping]) {
@@ -2883,7 +2911,7 @@ mod tests {
     #[test]
     fn triggers_fire_at_the_tuned_point_and_sticks_ignore_their_dead_zone() {
         let tuning = crate::mappings::Tuning {
-            layer: LAYER_DEFAULT,
+            layers: vec![LAYER_DEFAULT],
             rumble_strength: crate::mappings::RumbleStrength::Medium,
             rumble_ms: 300,
             dead_zone: 15,
@@ -2913,7 +2941,7 @@ mod tests {
         );
         // A 3% fire point still releases at rest.
         let low = crate::mappings::Tuning {
-            layer: LAYER_DEFAULT,
+            layers: vec![LAYER_DEFAULT],
             rumble_strength: crate::mappings::RumbleStrength::Medium,
             rumble_ms: 300,
             trigger: 3,
@@ -3083,31 +3111,31 @@ mod tests {
         let a = control(gilrs::Button::South).unwrap();
         assert!(is_layer_key(
             control(gilrs::Button::LeftTrigger).unwrap(),
-            LAYER_DEFAULT
+            &[LAYER_DEFAULT]
         ));
         assert!(
-            layer(&[], false)
+            layer(&[], 1)
                 .iter()
-                .all(|m| !is_layer_key(m.control, LAYER_DEFAULT))
+                .all(|m| !is_layer_key(m.control, &[LAYER_DEFAULT]))
         );
         // v7.8 ticket 23: with RB (index 5) as the layer button, RB is it and LB isn't.
         let (lb, rb) = (Control::button(4), Control::button(5));
-        assert!(is_layer_key(rb, 5) && !is_layer_key(lb, 5) && !is_reserved(lb, 5));
+        assert!(is_layer_key(rb, &[5]) && !is_layer_key(lb, &[5]) && !is_reserved(lb, &[5]));
         let mut second = Mapping::new(a, "F7", "hold").unwrap();
         second.context = crate::mappings::GAMEPAD_LAYER_2;
         let saved = [second];
-        assert_eq!(layer(&saved, true).len(), 1, "layer 2 has no defaults");
+        assert_eq!(layer(&saved, 2).len(), 1, "layer 2 has no defaults");
         let sent = RefCell::new(Vec::new());
         let mut emit = |key, down| {
             sent.borrow_mut().push((key, down));
             Ok(())
         };
-        let mut keyboard = crate::keyboard::Keyboard::new(&layer(&saved, false)).unwrap();
+        let mut keyboard = crate::keyboard::Keyboard::new(&layer(&saved, 1)).unwrap();
         keyboard.resume();
         keyboard.observe(Event::Press(a), &mut emit).unwrap();
         // LB pressed: what the session does on a layer change.
         keyboard.pause(&mut emit).unwrap();
-        keyboard.replace(&layer(&saved, true)).unwrap();
+        keyboard.replace(&layer(&saved, 2)).unwrap();
         keyboard.resume();
         assert_eq!(
             *sent.borrow(),
@@ -3120,6 +3148,92 @@ mod tests {
         assert!(sent.borrow().is_empty());
         keyboard.observe(Event::Press(a), &mut emit).unwrap();
         assert_eq!(*sent.borrow(), [(KeyCode::KEY_F7, true)]);
+    }
+
+    /// v7.9 ticket 11: layers 2 to 8 each select their own mappings; with two layer buttons
+    /// held the first wins (the second does nothing, even after the first is let go, until
+    /// it is pressed again); every layer change releases held keys.
+    #[test]
+    fn up_to_eight_layers_one_at_a_time() {
+        use evdev::KeyCode;
+        use std::cell::RefCell;
+        let a = control(gilrs::Button::South).unwrap();
+        // LB layer 2, RB layer 3, LT layer 4 … D-pad up layer 8.
+        let layers = [4, 5, 6, 7, 11, 12, 13];
+        let keys = ["F2", "F3", "F4", "F5", "F6", "F7", "F8"];
+        let saved = (2..=8u8)
+            .zip(keys)
+            .map(|(n, key)| {
+                let mut m = Mapping::new(a, key, "hold").unwrap();
+                m.context = crate::mappings::xbox_context(3, n);
+                m
+            })
+            .collect::<Vec<_>>();
+        for (n, key) in (2..=8u8).zip(keys) {
+            let on = layer_in(&saved, 3, n);
+            assert_eq!(on.len(), 1, "layer {n}: only its own");
+            assert_eq!(on[0].keys, [key]);
+            assert_eq!(
+                layer_of(Control::button(layers[usize::from(n) - 2]), &layers),
+                Some(n)
+            );
+        }
+        assert_eq!(layer_of(a, &layers), None);
+        // One at a time.
+        let (lb, rb) = (Control::button(4), Control::button(5));
+        let holder = layer_holder(None, rb, true, &layers);
+        assert_eq!(holder, Some(rb), "RB first: layer 3");
+        assert_eq!(
+            layer_holder(holder, lb, true, &layers),
+            Some(rb),
+            "LB too: still RB"
+        );
+        let after = layer_holder(holder, rb, false, &layers);
+        assert_eq!(
+            after, None,
+            "RB let go: layer 1, LB still held does nothing"
+        );
+        assert_eq!(layer_holder(after, lb, false, &layers), None);
+        assert_eq!(
+            layer_holder(None, lb, true, &layers),
+            Some(lb),
+            "LB pressed again: layer 2"
+        );
+        assert_eq!(
+            layer_holder(None, a, true, &layers),
+            None,
+            "A is no layer button"
+        );
+        // A layer change releases held keys: what the session does on one.
+        let sent = RefCell::new(Vec::new());
+        let mut emit = |key, down| {
+            sent.borrow_mut().push((key, down));
+            Ok(())
+        };
+        let mut keyboard = crate::keyboard::Keyboard::new(&layer_in(&saved, 3, 3)).unwrap();
+        keyboard.resume();
+        keyboard.observe(Event::Press(a), &mut emit).unwrap();
+        keyboard.pause(&mut emit).unwrap();
+        keyboard.replace(&layer_in(&saved, 3, 8)).unwrap();
+        keyboard.resume();
+        assert_eq!(
+            *sent.borrow(),
+            [(KeyCode::KEY_F3, true), (KeyCode::KEY_F3, false)]
+        );
+        sent.borrow_mut().clear();
+        keyboard
+            .observe(Event::Release(a, ReleaseType::ButtonUp), &mut emit)
+            .unwrap();
+        assert!(
+            sent.borrow().is_empty(),
+            "the old press's release is ignored"
+        );
+        keyboard.observe(Event::Press(a), &mut emit).unwrap();
+        assert_eq!(
+            *sent.borrow(),
+            [(KeyCode::KEY_F8, true)],
+            "layer 8 on the next press"
+        );
     }
 
     /// v7 ticket 10: Akai pads and Xbox buttons share one keyboard; interleaved presses
@@ -3195,7 +3309,7 @@ mod tests {
         g.event(&Event::Press(guide), ms(6000));
         g.cancel();
         assert_eq!(g.tick(ms(7500)), None, "a pause or clear cancels");
-        assert!(is_reserved(guide, LAYER_DEFAULT) && !is_reserved(a, LAYER_DEFAULT));
+        assert!(is_reserved(guide, &[LAYER_DEFAULT]) && !is_reserved(a, &[LAYER_DEFAULT]));
     }
 
     /// v7 ticket 22: the mouse stick moves the pointer by its push past the dead zone, scaled
@@ -3203,7 +3317,7 @@ mod tests {
     #[test]
     fn mouse_stick_moves_by_push_past_the_dead_zone_and_keeps_fractions() {
         let tuning = crate::mappings::Tuning {
-            layer: LAYER_DEFAULT,
+            layers: vec![LAYER_DEFAULT],
             rumble_strength: crate::mappings::RumbleStrength::Medium,
             rumble_ms: 300,
             dead_zone: 15,
@@ -4074,14 +4188,14 @@ mod tests {
         // Program 1 keeps the contexts it always had; programs 2–8 have their own.
         use crate::mappings::{GAMEPAD_CONTEXT, GAMEPAD_LAYER_2, xbox_context, xbox_program};
         assert_eq!(
-            (xbox_context(1, false), xbox_context(1, true)),
+            (xbox_context(1, 1), xbox_context(1, 2)),
             (GAMEPAD_CONTEXT, GAMEPAD_LAYER_2)
         );
         for program in 1..=8 {
-            for layer2 in [false, true] {
+            for layer in 1..=8 {
                 assert_eq!(
-                    xbox_program(xbox_context(program, layer2)),
-                    Some((program, layer2))
+                    xbox_program(xbox_context(program, layer)),
+                    Some((program, layer))
                 );
             }
         }
@@ -4129,7 +4243,7 @@ mod tests {
     fn each_xbox_program_has_its_own_layout() {
         let a = control(gilrs::Button::South).unwrap();
         let mut f9 = Mapping::new(a, "F9", "hold").unwrap();
-        f9.context = crate::mappings::xbox_context(3, false);
+        f9.context = crate::mappings::xbox_context(3, 1);
         let saved = [f9];
         let keys = |program| {
             layout_in(&saved, program)
@@ -4144,7 +4258,7 @@ mod tests {
         assert!(
             layout_in(&saved, 2)
                 .iter()
-                .all(|m| m.context == crate::mappings::xbox_context(2, false))
+                .all(|m| m.context == crate::mappings::xbox_context(2, 1))
         );
     }
 }
