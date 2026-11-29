@@ -647,6 +647,9 @@ pub struct Config {
     pub midi_active: Option<String>,
     /// v7 ticket 115 (config v24): the Xbox programs' names; empty means "Program N".
     pub xbox_names: [String; XBOX_PROGRAMS as usize],
+    /// v7.9 ticket 10 (devices.json v6): the stick each Xbox program moves the pointer with.
+    /// Older files give every program the old global value; a new config starts with none.
+    pub xbox_mouse: [MouseStick; XBOX_PROGRAMS as usize],
     /// v7 ticket 12: per-app overrides; an app with no profile uses Default.
     pub profiles: Vec<Profile>,
     /// v7 ticket 13: a pinned profile (or Default) that ignores focus changes.
@@ -1160,6 +1163,14 @@ pub(crate) fn validate_xbox_names(names: &[String]) -> Result<()> {
         return Err("an Xbox program name is up to 32 printable characters".into());
     }
     Ok(())
+}
+impl Config {
+    /// v7.9 ticket 10: Xbox tuning as Xbox `program` (1–8) uses it: its own mouse stick.
+    pub fn tuning_in(&self, program: u8) -> Tuning {
+        let mut tuning = self.tuning.clone();
+        tuning.mouse = self.xbox_mouse[usize::from(program.clamp(1, XBOX_PROGRAMS) - 1)];
+        tuning
+    }
 }
 /// The name an Xbox program shows: its own, else "Program N".
 pub fn xbox_program_name(config: &Config, program: u8) -> String {
@@ -2197,7 +2208,9 @@ pub struct Tuning {
     pub hard_point: Option<u8>,
     pub mouse_speed: u8,
     pub rumble: bool,
-    /// v7 ticket 22: the stick that moves the pointer, if any.
+    /// v7 ticket 22: the stick that moves the pointer, if any. v7.9 ticket 10: only the
+    /// session's copy (`Config::tuning_in`) holds the program in use's; it is saved per
+    /// program in `Config::xbox_mouse`, and a loaded config's own is always Off.
     pub mouse: MouseStick,
     /// v7 ticket 75 (config v18): left then right stick, each Linear or Angle.
     pub sticks: [StickMode; 2],
@@ -2337,6 +2350,14 @@ pub enum MouseStick {
     Right,
 }
 impl MouseStick {
+    /// The stick index (0 left, 1 right) that moves the pointer, if any.
+    pub fn side(self) -> Option<usize> {
+        match self {
+            Self::Off => None,
+            Self::Left => Some(0),
+            Self::Right => Some(1),
+        }
+    }
     pub fn text(self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -2453,6 +2474,7 @@ impl Config {
             midi_devices: Vec::new(),
             midi_active: None,
             xbox_names: Default::default(),
+            xbox_mouse: Default::default(),
             profiles: Vec::new(),
             lock: None,
             favourites: Vec::new(),
@@ -3553,7 +3575,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         Config::default().agents
     };
     validate_agents(&agents)?;
-    let tuning = if version >= 16 {
+    let mut tuning = if version >= 16 {
         let line = lines.next().ok_or("missing tuning")?;
         let ["tuning", dead_zone, trigger, speed, rumble, mouse] =
             line.split('\t').collect::<Vec<_>>()[..]
@@ -3825,6 +3847,8 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
             }
         }
     }
+    // v7.9 ticket 10: the old global mouse stick, in every program.
+    let xbox_mouse = [std::mem::take(&mut tuning.mouse); XBOX_PROGRAMS as usize];
     Ok(Config {
         mappings,
         agents,
@@ -3844,6 +3868,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         midi_devices,
         midi_active,
         xbox_names,
+        xbox_mouse,
         profiles,
         lock,
         favourites,
@@ -4109,7 +4134,14 @@ pub fn serialize_config(config: &Config) -> Result<String> {
             agent.host.text()
         ));
     }
-    let tuning = config.tuning.clone().validate()?;
+    for program in 1..=XBOX_PROGRAMS {
+        config
+            .tuning_in(program)
+            .validate()
+            .map_err(|e| format!("{}: {e}", xbox_program_name(config, program)))?;
+    }
+    // ponytail: the TSV (validation and legacy only) keeps one mouse stick: Program 1's.
+    let tuning = config.tuning_in(1).validate()?;
     contents.push_str(&format!(
         "tuning\t{}\t{}\t{}\t{}\t{}\nsticks\t{}\t{}\nxbox-headset\t{}\n",
         tuning.dead_zone,
@@ -5793,7 +5825,7 @@ mod tests {
         let refused = |sticks: [StickMode; 2], mouse: MouseStick| {
             let mut bad = config.clone();
             bad.tuning.sticks = sticks;
-            bad.tuning.mouse = mouse;
+            bad.xbox_mouse[2] = mouse; // v7.9 ticket 10: any program's mouse stick
             let error = save_config(&path, &bad).unwrap_err().to_string();
             assert_eq!(saved_text(&path), text, "{error}");
             error

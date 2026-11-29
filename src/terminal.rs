@@ -2844,7 +2844,7 @@ impl Terminal {
             .and_then(|dir| prompt_files(&dir))
             .unwrap_or_default();
         if self.tab == 6 {
-            self.tuning_rows = tuning_items(self, &config.tuning);
+            self.tuning_rows = tuning_items(self, &config);
         }
         if self.tab == 7 {
             self.read_problems();
@@ -3864,7 +3864,7 @@ impl Terminal {
         });
         let modes = (self.gamepad.as_mut()).is_some_and(|pad| {
             pad.set_gestures(&config.mappings); // v7 ticket 76
-            pad.set_tuning(config.tuning.clone())
+            pad.set_tuning(config.tuning_in(self.xbox_program)) // v7.9 ticket 10
         });
         if modes || layer || trigger_points {
             let notice = match layer {
@@ -4931,7 +4931,9 @@ impl Terminal {
     fn xbox_hints_for(&self, config: &mappings::Config, menu: bool) -> String {
         let keys: &[(&str, &[&str])] = if menu { &MENU_KEYS } else { &SCREEN_KEYS };
         let mapped = self.xbox_layout_in(config);
-        saved_hints(&mapped, config.tuning.mouse, keys, xbox_hint_name).join(" · ")
+        let mouse =
+            config.xbox_mouse[usize::from(self.xbox_program.clamp(1, mappings::XBOX_PROGRAMS) - 1)];
+        saved_hints(&mapped, mouse, keys, xbox_hint_name).join(" · ")
     }
     /// The hint lines for each device, rebuilt with the status refresh (never while drawing).
     fn refresh_hints(&mut self, config: &mappings::Config) {
@@ -5753,12 +5755,18 @@ impl Terminal {
     /// press fires fresh); nothing is written to the controller.
     fn set_xbox_program(&mut self, program: u8) -> Result<()> {
         let program = program.clamp(1, mappings::XBOX_PROGRAMS);
+        let config = mappings::load_config(&self.path);
         if self.xbox_program != program {
+            // v7.9 ticket 10: the program's own mouse stick; one that stops or starts moving
+            // the pointer drops its held directions and waits for the centre.
+            if let (Some(pad), Ok(config)) = (self.gamepad.as_mut(), &config) {
+                pad.set_tuning(config.tuning_in(program));
+            }
             self.release_all()?;
             self.xbox_program = program;
             self.reload_keyboard()?;
         }
-        let name = mappings::load_config(&self.path)
+        let name = config
             .map(|c| mappings::xbox_program_name(&c, self.xbox_program))
             .unwrap_or_default();
         self.notice = xbox_header(&name, self.xbox_program, "");
@@ -11384,7 +11392,7 @@ fn keyboard_leds_menu(ui: &mut impl Ui, chosen: &mut [bool; 4]) -> Result<()> {
 /// fires) and how far a trigger is pulled before it fires.
 fn tuning_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let config = mappings::load_config(path)?;
-    let mut items = tuning_items(ui, &config.tuning);
+    let mut items = tuning_items(ui, &config);
     items.push("Back".to_string());
     let title = format!(
         "Xbox tuning\n{}\n{}",
@@ -11396,9 +11404,29 @@ fn tuning_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         None => Ok(()),
     }
 }
+/// v7.9 ticket 10: Xbox tuning's mouse row: each Xbox program's own mouse stick.
+fn mouse_row(config: &mappings::Config) -> String {
+    let [first, rest @ ..] = &config.xbox_mouse;
+    if rest.iter().all(|m| m == first) {
+        return format!("Mouse: {} (every Xbox program)", mouse_text(*first));
+    }
+    let each = (1..=mappings::XBOX_PROGRAMS)
+        .zip(config.xbox_mouse)
+        .map(|(p, m)| format!("{} {}", mappings::xbox_program_name(config, p), m.text()))
+        .collect::<Vec<_>>();
+    format!("Mouse stick per Xbox program: {}", each.join(" · "))
+}
+fn mouse_text(mouse: mappings::MouseStick) -> &'static str {
+    match mouse {
+        mappings::MouseStick::Off => "Off",
+        mappings::MouseStick::Left => "left stick moves the pointer",
+        mappings::MouseStick::Right => "right stick moves the pointer",
+    }
+}
 /// Xbox tuning's rows with their values (v7.7 ticket 152: also the rows of 7 Xbox); the
 /// driver and the light rule are read from the system, never a saved copy.
-fn tuning_items(ui: &impl Ui, tuning: &mappings::Tuning) -> Vec<String> {
+fn tuning_items(ui: &impl Ui, config: &mappings::Config) -> Vec<String> {
+    let tuning = &config.tuning;
     vec![
         format!("Stick dead zone: {}%", tuning.dead_zone),
         format!("Triggers fire at: {}% of travel", tuning.trigger),
@@ -11406,14 +11434,7 @@ fn tuning_items(ui: &impl Ui, tuning: &mappings::Tuning) -> Vec<String> {
             "Rumble when an agent finishes or needs you: {}",
             if tuning.rumble { "On" } else { "Off" }
         ),
-        format!(
-            "Mouse: {}",
-            match tuning.mouse {
-                mappings::MouseStick::Off => "Off",
-                mappings::MouseStick::Left => "left stick moves the pointer",
-                mappings::MouseStick::Right => "right stick moves the pointer",
-            }
-        ),
+        mouse_row(config),
         format!("Mouse speed: {}", tuning.mouse_speed),
         format!("Left stick: {}", stick_text(&tuning.sticks[0])),
         format!("Right stick: {}", stick_text(&tuning.sticks[1])),
@@ -11580,15 +11601,32 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
             config.tuning.hard_point = Some(u8::try_from(value)?);
         }
         Some(3) => {
+            // v7.9 ticket 10: each Xbox program has its own mouse stick.
+            let programs = (1..=mappings::XBOX_PROGRAMS)
+                .zip(config.xbox_mouse)
+                .map(|(p, m)| {
+                    format!(
+                        "{}: {}",
+                        mappings::xbox_program_name(&config, p),
+                        mouse_text(m)
+                    )
+                })
+                .collect::<Vec<_>>();
+            let Some(at) = choose(ui, "Mouse: which Xbox program?", &programs)? else {
+                return Ok(());
+            };
+            let name = mappings::xbox_program_name(&config, u8::try_from(at + 1)?);
             let Some(stick) = choose(
                 ui,
-                "Which stick moves the pointer? Its directions stop firing while it does.",
+                &format!(
+                    "Which stick moves the pointer in {name}? Its directions stop firing while it does."
+                ),
                 &strings(&["Off", "Left stick", "Right stick"]),
             )?
             else {
                 return Ok(());
             };
-            config.tuning.mouse = [
+            config.xbox_mouse[at] = [
                 mappings::MouseStick::Off,
                 mappings::MouseStick::Left,
                 mappings::MouseStick::Right,
@@ -19088,7 +19126,7 @@ mod tests {
         let path = dir.join("mappings.tsv");
         mappings::save(&path, &[]).unwrap();
         let mut ui = Script::default();
-        let rows = tuning_items(&ui, &mappings::load_config(&path).unwrap().tuning);
+        let rows = tuning_items(&ui, &mappings::load_config(&path).unwrap());
         let row = |start: &str| rows.iter().position(|r| r.starts_with(start)).unwrap();
         assert_eq!(rows[row("Rumble strength")], "Rumble strength: medium");
         assert_eq!(
@@ -19122,7 +19160,7 @@ mod tests {
         let path = dir.join("mappings.tsv");
         mappings::save(&path, &[]).unwrap();
         let mut ui = Script::default();
-        let row = tuning_items(&ui, &mappings::load_config(&path).unwrap().tuning)
+        let row = tuning_items(&ui, &mappings::load_config(&path).unwrap())
             .iter()
             .position(|r| r == "Layer 2 button (hold for layer 2): LB")
             .expect("the row, with LB");
@@ -22507,7 +22545,7 @@ mod tests {
                 m.context = mappings::xbox_context(1, false);
                 config.mappings.push(m);
             }
-            config.tuning.mouse = mouse;
+            config.xbox_mouse[0] = mouse; // v7.9 ticket 10: Program 1's
             mappings::save_config(&path, &config).unwrap();
             // The next status refresh, as the running session does every 500 ms.
             ui.status_at = Instant::now() - Duration::from_secs(1);
@@ -24604,9 +24642,10 @@ mod tests {
                 .any(|s| s.contains("Use the controller headset as speaker and mic: Off"))
         );
         assert!(mappings::load_config(&path).unwrap().tuning.headset);
-        // v7 ticket 22: the left stick moves the pointer at speed 12.
+        // v7 ticket 22: the left stick moves the pointer at speed 12 (v7.9 ticket 10: in
+        // Program 1, the program picked first; the others keep none).
         let mut keys = to_tuning.clone();
-        keys.extend([Enter, Down, Down, Down, Enter, Down, Enter]);
+        keys.extend([Enter, Down, Down, Down, Enter, Enter, Down, Enter]);
         keys.extend(to_tuning.clone());
         keys.extend([Enter, Down, Down, Down, Down, Enter, Up, Up, Enter, Escape]);
         let mut ui = Script {
@@ -24615,11 +24654,12 @@ mod tests {
         };
         settings_menu(&mut ui, &path).unwrap();
         assert!(ui.keys.is_empty());
-        let tuning = mappings::load_config(&path).unwrap().tuning;
-        assert_eq!(
-            (tuning.mouse, tuning.mouse_speed),
-            (mappings::MouseStick::Left, 12)
-        );
+        let saved = mappings::load_config(&path).unwrap();
+        assert_eq!(saved.tuning.mouse_speed, 12);
+        let mut each = [mappings::MouseStick::Off; 8];
+        each[0] = mappings::MouseStick::Left;
+        assert_eq!(saved.xbox_mouse, each);
+        assert!(ui.screens.iter().any(|s| s.contains("Mouse stick per Xbox program: Program 1 left · Program 2 off")));
         assert!(
             ui.screens
                 .iter()

@@ -1,5 +1,5 @@
 {
-  "version": 5,
+  "version": 6,
   "midi_devices": [],
   "midi_active": null,
   "idle": {
@@ -54,6 +54,16 @@
     "",
     ""
   ],
+  "xbox_mouse": [
+    "off",
+    "off",
+    "off",
+    "off",
+    "off",
+    "off",
+    "off",
+    "off"
+  ],
   "sound_combos": [],
   "tuning": {
     "dead_zone": 15,
@@ -61,7 +71,6 @@
     "hard_point": 90,
     "mouse_speed": 10,
     "rumble": false,
-    "mouse": "off",
     "sticks": [
       "linear",
       "linear"
