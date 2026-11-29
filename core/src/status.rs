@@ -113,16 +113,122 @@ fn report(agent: String, state: &str, hook: bool) -> Result<()> {
     } else {
         agent
     };
+    report_named(&agent, state, hook, || session_hook(state))
+}
+
+/// `outside` reports a hook from a pane that is not the agent's own window as a session.
+fn report_named(
+    agent: &str,
+    state: &str,
+    hook: bool,
+    outside: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     // v7.7 ticket 197: a hook reads only; the session moves an old mappings.tsv.
     let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
-    let window = &named_agent(&config.agents, &agent)?.window;
+    let window = &named_agent(&config.agents, agent)?.window;
     // A process that outlives its window keeps the variable: e.g. Codex's shared app-server
     // daemon, started from the agent's window and then used by other Codex clients. Only a
     // live pane in the agent's own `vibe` window may report.
     if hook && !own_window(pane_window().as_deref(), window) {
-        return session_hook(state);
+        return outside();
     }
-    write(&agent, state)
+    write(agent, state)
+}
+
+/// v7.9 ticket 03: the most a hook may send; PostToolUse carries the tool's output.
+const EVENT_LIMIT: u64 = 1 << 20;
+
+/// v7.9 ticket 03: all that is kept of a hook's JSON. Prompt text, tool input and the
+/// transcript path are dropped on arrival, never saved, logged or opened.
+#[derive(Debug, PartialEq)]
+struct HookEvent {
+    state: &'static str,
+    session_id: String,
+    cwd: String,
+}
+
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Reads at most `EVENT_LIMIT` bytes of hook JSON and keeps the event's state, session id
+/// and folder. Errors name their stage and never quote the input.
+fn read_event(input: impl std::io::Read, events: &Events) -> Result<HookEvent> {
+    let reading = "agent-event: reading the hook input";
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut input.take(EVENT_LIMIT + 1), &mut bytes)
+        .map_err(|e| format!("{reading}: {e}"))?;
+    if bytes.len() as u64 > EVENT_LIMIT {
+        return Err(format!("{reading}: over {} KiB", EVENT_LIMIT >> 10).into());
+    }
+    // A syntax error names a line and column, never the text.
+    let hook: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+        format!(
+            "{reading}: not valid JSON at line {} column {}",
+            e.line(),
+            e.column()
+        )
+    })?;
+    let checking = "agent-event: checking the hook input";
+    let name = hook["hook_event_name"].as_str().unwrap_or_default();
+    let state = events
+        .iter()
+        .find(|(event, _, _)| *event == name)
+        .map(|(_, _, state)| if *state == "ended" { "idle" } else { *state })
+        .ok_or(format!(
+            "{checking}: hook_event_name is missing or not a hook VibeConsole installs"
+        ))?;
+    let session_id = hook["session_id"]
+        .as_str()
+        .filter(|id| valid_session_id(id))
+        .ok_or(format!(
+            "{checking}: session_id is missing or not letters, digits, - and _"
+        ))?;
+    let cwd = hook["cwd"]
+        .as_str()
+        .filter(|cwd| Path::new(cwd).is_absolute() && !cwd.contains(['\t', '\n']))
+        .ok_or(format!(
+            "{checking}: cwd is missing or not an absolute path"
+        ))?;
+    Ok(HookEvent {
+        state,
+        session_id: session_id.into(),
+        cwd: cwd.into(),
+    })
+}
+
+/// v7.9 ticket 03: `agent-event <claude|codex>`, the command both agents' hooks run with the
+/// event's JSON on stdin. Its state comes from the event name; in an agent's own VibeConsole
+/// window it reports for that agent, elsewhere for its session. Prints nothing.
+pub fn event_command(args: &[String]) -> Result<()> {
+    let tool = match args {
+        [kind] => TOOLS.iter().find(|tool| tool.program == kind),
+        _ => None,
+    }
+    .ok_or("usage: vibeconsole agent-event <claude|codex>, run by an agent's hook with its JSON on stdin")?;
+    // SAFETY: isatty only inspects descriptor 0.
+    if unsafe { libc::isatty(0) } == 1 {
+        return Err("agent-event: reading the hook input: stdin is a terminal, not a hook".into());
+    }
+    let event = read_event(std::io::stdin(), tool.events)?;
+    let dir = state_dir().map_err(|e| format!("agent-event: finding the state folder: {e}"))?;
+    let (pid, _) = agent_process();
+    let pane = std::env::var("ORCA_AGENT_PANE").ok();
+    let session = || write_session(&dir, &event, pid, tool.program, pane.as_deref());
+    let reported = match std::env::var(AGENT_ENV) {
+        Ok(agent) if !agent.is_empty() => report_named(&agent, event.state, true, session),
+        _ => session(),
+    }
+    .map_err(|e| format!("agent-event: recording the state: {e}"));
+    if reported.is_ok() {
+        // Best effort, as in `command`: only Agents' "last report" is older on failure.
+        let _ = note_report(&dir, tool.program, event.state);
+    }
+    Ok(reported?)
 }
 
 /// Ticket 16: a hook from a session VibeConsole did not start reports by `session_id` and
@@ -167,16 +273,27 @@ fn session_report_at(
     let (Some(id), Some(cwd)) = (hook["session_id"].as_str(), hook["cwd"].as_str()) else {
         return Ok(()); // not a hook payload: nothing to attribute
     };
-    if id.is_empty()
-        || id.len() > 128
-        || !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        || cwd.contains(['\t', '\n'])
-    {
+    if !valid_session_id(id) || cwd.contains(['\t', '\n']) {
         return Err("invalid session_id or cwd in hook input".into());
     }
-    let file = dir.join(format!("session-{id}"));
+    let event = HookEvent {
+        state: STATES.into_iter().find(|s| *s == state).unwrap_or("idle"),
+        session_id: id.into(),
+        cwd: cwd.into(),
+    };
+    write_session(dir, &event, pid, kind, pane)
+}
+
+/// One session's state file, written atomically; idle removes it.
+fn write_session(
+    dir: &Path,
+    event: &HookEvent,
+    pid: u32,
+    kind: &str,
+    pane: Option<&str>,
+) -> Result<()> {
+    let (state, cwd) = (event.state, &event.cwd);
+    let file = dir.join(format!("session-{}", event.session_id));
     if state == "idle" {
         return match std::fs::remove_file(&file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
@@ -1539,7 +1656,7 @@ fn programs() -> impl Iterator<Item = &'static str> {
 impl Tool {
     /// The hooks to paste into its settings file.
     pub fn hooks(self) -> String {
-        hooks(self.events)
+        hooks(self)
     }
     /// Ticket 15: the user settings file it reads hooks from.
     pub fn hooks_file(self) -> Result<PathBuf> {
@@ -1554,36 +1671,32 @@ impl Tool {
     /// v7.8 ticket 50: Agents' words for its settings file at `path`: hooks installed, not
     /// set up, incomplete (how many missing) or unreadable.
     pub fn hooks_summary(self, path: &Path) -> String {
-        let events = self.events;
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return "hooks not set up".into(),
             Err(_) => return "hooks unreadable".into(),
         };
         let settings = serde_json::from_str(&text).map_err(|e| e.to_string().into());
-        match settings.and_then(|settings| missing(&settings, events)) {
+        match settings.and_then(|settings| missing(&settings, self)) {
             Ok(missing) if missing.is_empty() => "hooks installed".into(),
             Ok(missing) => format!(
                 "hooks incomplete ({} of {} missing)",
                 missing.len(),
-                events.len()
+                self.events.len()
             ),
             Err(_) => "hooks unreadable".into(),
         }
     }
     /// doctor's line.
     pub fn hooks_status(self) -> String {
-        match self
-            .hooks_file()
-            .and_then(|path| status_in(&path, self.events))
-        {
+        match self.hooks_file().and_then(|path| status_in(&path, self)) {
             Ok(state) => format!("{} status hooks: {state}", self.name),
             Err(error) => format!("{} status hooks: unreadable: {error}", self.name),
         }
     }
     /// Merges the missing hooks into its settings file, after a backup.
     pub fn install_hooks(self) -> Result<String> {
-        let note = install_in(&self.hooks_file()?, self.events)?;
+        let note = install_in(&self.hooks_file()?, self)?;
         Ok(if note.starts_with("Installed") {
             note.replacen(". Restart", &format!("{}. Restart", self.install_note), 1)
         } else {
@@ -1592,35 +1705,61 @@ impl Tool {
     }
 }
 
-fn hook_command(state: &str) -> String {
-    format!("vibeconsole agent-status - {state}")
+/// v7.9 ticket 03: every event's hook runs the same command; the state comes from the event.
+fn hook_command(tool: Tool) -> String {
+    format!("vibeconsole agent-event {}", tool.program)
 }
+/// Hooks installed before v7.9 ticket 03 (`agent-status - <state>`); still accepted.
+const OLD_HOOK: &str = "vibeconsole agent-status - ";
 
 /// Events whose VibeConsole hook `settings` lacks. Refuses anything but a JSON object.
-fn missing<'a>(settings: &serde_json::Value, events: &'a Events) -> Result<Vec<&'a str>> {
+fn missing(settings: &serde_json::Value, tool: Tool) -> Result<Vec<&'static str>> {
     let hooks = settings
         .as_object()
         .ok_or("not a JSON object")?
         .get("hooks");
-    Ok(events
+    Ok(tool
+        .events
         .iter()
-        .filter(|(event, _, state)| {
+        .filter(|(event, _, _)| {
             !hooks
                 .and_then(|h| h.get(*event))
-                .is_some_and(|groups| groups.to_string().contains(&hook_command(state)))
+                .is_some_and(|groups| groups.to_string().contains(&hook_command(tool)))
         })
         .map(|(event, _, _)| *event)
         .collect())
 }
 
-/// The file's text with VibeConsole's missing hooks added, keeping everything else and its
-/// order; None when nothing is missing. `text` None means the file does not exist yet.
-fn merge(text: Option<&str>, events: &Events) -> Result<Option<String>> {
+/// Drops VibeConsole's old `agent-status -` entries from one event's groups, and a group
+/// left with no hooks by that; everything else stays.
+fn drop_old_hooks(groups: &mut serde_json::Value) {
+    let Some(groups) = groups.as_array_mut() else {
+        return;
+    };
+    groups.retain_mut(|group| {
+        let Some(list) = group.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
+            return true;
+        };
+        let before = list.len();
+        list.retain(|hook| {
+            !hook["command"]
+                .as_str()
+                .is_some_and(|c| c.starts_with(OLD_HOOK))
+        });
+        before == list.len() || !list.is_empty()
+    });
+}
+
+/// The file's text with VibeConsole's missing hooks added (old `agent-status -` entries
+/// replaced), keeping everything else and its order; None when nothing is missing. `text`
+/// None means the file does not exist yet.
+fn merge(text: Option<&str>, tool: Tool) -> Result<Option<String>> {
+    let events = tool.events;
     let mut settings: serde_json::Value = match text {
         Some(text) => serde_json::from_str(text).map_err(|e| format!("not valid JSON: {e}"))?,
         None => serde_json::json!({}),
     };
-    let missing = missing(&settings, events)?;
+    let missing = missing(&settings, tool)?;
     if missing.is_empty() {
         return Ok(None);
     }
@@ -1631,16 +1770,16 @@ fn merge(text: Option<&str>, events: &Events) -> Result<Option<String>> {
         .or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
         .ok_or("\"hooks\" is not a JSON object")?;
-    for (event, matcher, state) in events.iter().filter(|(e, _, _)| missing.contains(e)) {
+    for (event, matcher, _) in events.iter().filter(|(e, _, _)| missing.contains(e)) {
         let mut group = serde_json::json!({
-            "hooks": [{"type": "command", "command": hook_command(state)}]
+            "hooks": [{"type": "command", "command": hook_command(tool)}]
         });
         if let Some(matcher) = matcher {
             group["matcher"] = (*matcher).into();
         }
-        hooks
-            .entry(*event)
-            .or_insert_with(|| serde_json::json!([]))
+        let groups = hooks.entry(*event).or_insert_with(|| serde_json::json!([]));
+        drop_old_hooks(groups);
+        groups
             .as_array_mut()
             .ok_or(format!("\"hooks.{event}\" is not a list"))?
             .push(group);
@@ -1662,7 +1801,7 @@ pub fn last_report(dir: &Path, kind: &str) -> Option<(std::time::SystemTime, &'s
     Some((modified, state))
 }
 
-fn status_in(path: &Path, events: &Events) -> Result<String> {
+fn status_in(path: &Path, tool: Tool) -> Result<String> {
     {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -1675,7 +1814,7 @@ fn status_in(path: &Path, events: &Events) -> Result<String> {
             Err(e) => return Err(e.into()),
         };
         let settings = serde_json::from_str(&text).map_err(|e| format!("not valid JSON: {e}"))?;
-        let missing = missing(&settings, events)?;
+        let missing = missing(&settings, tool)?;
         Ok(if missing.is_empty() {
             format!("installed ({})", path.display())
         } else {
@@ -1829,14 +1968,14 @@ pub fn install_statusline(settings: &Path, saved: &Path) -> Result<String> {
     Ok(note)
 }
 
-fn install_in(path: &Path, events: &Events) -> Result<String> {
+fn install_in(path: &Path, tool: Tool) -> Result<String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    let Some(merged) = merge(text.as_deref(), events)
-        .map_err(|e| format!("{} not changed: {e}", path.display()))?
+    let Some(merged) =
+        merge(text.as_deref(), tool).map_err(|e| format!("{} not changed: {e}", path.display()))?
     else {
         return Ok(format!("Already installed in {}", path.display()));
     };
@@ -1862,14 +2001,15 @@ fn install_in(path: &Path, events: &Events) -> Result<String> {
     Ok(note + ". Restart running agents to load them.")
 }
 
-fn hooks(events: &[(&str, Option<&str>, &str)]) -> String {
-    let groups = events
+fn hooks(tool: Tool) -> String {
+    let groups = tool
+        .events
         .iter()
-        .map(|(event, matcher, state)| {
+        .map(|(event, matcher, _)| {
             let matcher = matcher.map_or(String::new(), |m| format!("\"matcher\": \"{m}\", "));
             format!(
                 "    \"{event}\": [{{{matcher}\"hooks\": [{{\"type\": \"command\", \"command\": \"{}\"}}]}}]",
-                hook_command(state)
+                hook_command(tool)
             )
         })
         .collect::<Vec<_>>();
@@ -2281,7 +2421,7 @@ mod tests {
         let claude = TOOLS[0].hooks();
         assert!(claude.contains("\"matcher\": \"AskUserQuestion\""));
         assert!(claude.contains("\"PermissionRequest\""));
-        assert!(claude.contains("agent-status - finished"));
+        assert!(claude.contains("agent-event claude"));
         assert!(TOOLS[1].hooks().contains("\"PermissionRequest\""));
     }
 
@@ -2293,13 +2433,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("settings.json");
         assert!(
-            status_in(&path, CLAUDE)
+            status_in(&path, TOOLS[0])
                 .unwrap()
                 .starts_with("missing (no ")
         );
         // A missing file is created with all three hooks.
-        assert!(install_in(&path, CLAUDE).unwrap().starts_with("Installed"));
-        assert!(status_in(&path, CLAUDE).unwrap().starts_with("installed"));
+        assert!(
+            install_in(&path, TOOLS[0])
+                .unwrap()
+                .starts_with("Installed")
+        );
+        assert!(status_in(&path, TOOLS[0]).unwrap().starts_with("installed"));
         let created: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
@@ -2316,13 +2460,13 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
-            status_in(&path, CLAUDE).unwrap(),
+            status_in(&path, TOOLS[0]).unwrap(),
             format!(
                 "missing UserPromptSubmit, PreToolUse, PermissionRequest, PostToolUse, Notification, Stop, SessionEnd in {}; Agents can install them",
                 path.display()
             )
         );
-        let note = install_in(&path, CLAUDE).unwrap();
+        let note = install_in(&path, TOOLS[0]).unwrap();
         assert!(note.contains("backup "), "{note}");
         let text = std::fs::read_to_string(&path).unwrap();
         let merged: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -2334,7 +2478,7 @@ mod tests {
         );
         assert_eq!(
             merged["hooks"]["Stop"][1]["hooks"][0]["command"],
-            "vibeconsole agent-status - finished"
+            "vibeconsole agent-event claude"
         );
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -2353,7 +2497,7 @@ mod tests {
         assert_eq!(backups, 1);
         // A second install changes nothing.
         assert!(
-            install_in(&path, CLAUDE)
+            install_in(&path, TOOLS[0])
                 .unwrap()
                 .starts_with("Already installed")
         );
@@ -2366,16 +2510,148 @@ mod tests {
             r#"{"hooks": {"Stop": 3}}"#,
         ] {
             std::fs::write(&path, bad).unwrap();
-            assert!(install_in(&path, CODEX).is_err(), "{bad}");
+            assert!(install_in(&path, TOOLS[1]).is_err(), "{bad}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
         }
         std::fs::write(&path, "{not json").unwrap();
-        assert!(status_in(&path, CODEX).is_err()); // doctor: unreadable
+        assert!(status_in(&path, TOOLS[1]).is_err()); // doctor: unreadable
+        assert!(TOOLS[1].hooks().contains("vibeconsole agent-event codex"));
+        // v7.9 ticket 03: old `agent-status -` entries are replaced, the user's own kept.
+        let old = r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "vibeconsole agent-status - finished"}]}, {"hooks": [{"type": "command", "command": "notify-send done"}, {"type": "command", "command": "vibeconsole agent-status - finished"}]}]}}"#;
+        std::fs::write(&path, old).unwrap();
         assert!(
-            TOOLS[1]
-                .hooks()
-                .contains("vibeconsole agent-status - needs-input")
+            install_in(&path, TOOLS[1])
+                .unwrap()
+                .starts_with("Installed")
         );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("agent-status"), "{text}");
+        let merged: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            merged["hooks"]["Stop"],
+            serde_json::json!([
+                {"hooks": [{"type": "command", "command": "notify-send done"}]},
+                {"hooks": [{"type": "command", "command": "vibeconsole agent-event codex"}]}
+            ])
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 03: Claude Code and Codex hook JSON, prompt text and tool input included,
+    /// set each session's state; only the event, session id, folder and kind are kept; bad
+    /// input is refused with its stage and writes nothing; old `agent-status` still works.
+    #[test]
+    fn agent_events_keep_only_safe_fields_and_refuse_bad_input() {
+        let dir = std::env::temp_dir().join(format!("vibeconsole-events-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        const SECRET: &str = "SECRET-PROMPT-TEXT";
+        let fixture = |event: &str, id: &str, cwd: &str| {
+            serde_json::json!({
+                "session_id": id, "transcript_path": "/home/me/.claude/t.jsonl", "cwd": cwd,
+                "hook_event_name": event, "prompt": SECRET,
+                "tool_name": "Bash", "tool_input": {"command": SECRET},
+                "last_assistant_message": SECRET,
+            })
+            .to_string()
+        };
+        let send = |tool: Tool, json: &str| {
+            let event = read_event(json.as_bytes(), tool.events)?;
+            write_session(&dir, &event, 0, tool.program, None)?;
+            note_report(&dir, tool.program, event.state)
+        };
+        let states = || {
+            let mut found = sessions_in(&dir, |_| true)
+                .into_iter()
+                .map(|s| (s.kind, s.cwd, s.state))
+                .collect::<Vec<_>>();
+            found.sort();
+            found
+        };
+        let (claude, codex) = (TOOLS[0], TOOLS[1]);
+        for (tool, event, state) in [
+            (claude, "UserPromptSubmit", "thinking"),
+            (claude, "PreToolUse", "needs-decision"),
+            (claude, "PermissionRequest", "needs-input"),
+            (claude, "PostToolUse", "thinking"),
+            (claude, "Notification", "needs-input"),
+            (claude, "Stop", "finished"),
+            (codex, "UserPromptSubmit", "thinking"),
+            (codex, "PermissionRequest", "needs-input"),
+            (codex, "PostToolUse", "thinking"),
+            (codex, "Stop", "finished"),
+        ] {
+            let id = format!("{}-1", tool.program);
+            let cwd = format!("/work/{}", tool.program);
+            send(tool, &fixture(event, &id, &cwd)).unwrap();
+            let kept = states();
+            assert!(
+                kept.contains(&(tool.program, cwd, state)),
+                "{event}: {kept:?}"
+            );
+            assert_eq!(last_report(&dir, tool.program).unwrap().1, state);
+        }
+        // The prompt, tool input and transcript path are in no file afterwards.
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            assert!(!text.contains(SECRET) && !text.contains(".jsonl"), "{text}");
+        }
+        // SessionEnd ends a session; an event VibeConsole doesn't install is refused.
+        send(codex, &fixture("SessionEnd", "codex-1", "/work/codex")).unwrap();
+        assert_eq!(states(), [("claude", "/work/claude".into(), "finished")]);
+        let before = std::fs::read_dir(&dir).unwrap().count();
+        let big = format!(
+            r#"{{"session_id": "s", "cwd": "/w", "hook_event_name": "Stop", "x": "{}"}}"#,
+            "a".repeat(EVENT_LIMIT as usize)
+        );
+        for (json, stage) in [
+            (big, "reading the hook input: over 1024 KiB"),
+            (
+                format!("{{\"prompt\": \"{SECRET}"),
+                "reading the hook input: not valid JSON",
+            ),
+            (
+                fixture("Stop", "../x", "/w"),
+                "checking the hook input: session_id",
+            ),
+            (
+                fixture("Stop", "a b", "/w"),
+                "checking the hook input: session_id",
+            ),
+            (
+                fixture("Stop", "ok", "work/app"),
+                "checking the hook input: cwd",
+            ),
+            (
+                fixture("Stop", "ok", "/w\tx"),
+                "checking the hook input: cwd",
+            ),
+            (
+                fixture("PreToolUse", "ok", "/w"),
+                "checking the hook input: hook_event_name",
+            ),
+            ("[]".into(), "checking the hook input: hook_event_name"),
+        ] {
+            // Codex installs no PreToolUse hook.
+            let error = send(codex, &json).unwrap_err().to_string();
+            assert!(
+                error.starts_with(&format!("agent-event: {stage}")),
+                "{error}"
+            );
+            assert!(!error.contains(SECRET), "{error}");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before); // nothing written
+        assert_eq!(states(), [("claude", "/work/claude".into(), "finished")]);
+        assert!(event_command(&[]).is_err() && event_command(&["cursor".into()]).is_err());
+        // Old `agent-status - <state>` hooks still set a session's state.
+        session_report(
+            &dir,
+            r#"{"session_id": "old", "cwd": "/old", "hook_event_name": "Stop"}"#,
+            "needs-input",
+            0,
+            "claude",
+        )
+        .unwrap();
+        assert!(states().contains(&("claude", "/old".into(), "needs-input")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
