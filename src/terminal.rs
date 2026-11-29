@@ -8975,7 +8975,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
     {
         let hooks = tool.hooks();
         let text = format!(
-            "{}\nInstall merges only the missing entries, after a backup. Hooks report only for agents VibeConsole started in tmux; `vibeconsole` must be on PATH.\n\n{hooks}",
+            "{}\nInstall merges only the missing entries (replacing VibeConsole's old agent-status ones), after a backup; `vibeconsole` must be on PATH.\n\n{hooks}",
             tool.hooks_status()
         );
         match question(
@@ -20917,7 +20917,7 @@ mod tests {
         )
         .unwrap();
         std::fs::create_dir_all(dir.join(".codex")).unwrap();
-        let one_hook = r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "vibeconsole agent-status - finished"}]}]}}"#;
+        let one_hook = r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "vibeconsole agent-event codex"}]}]}}"#;
         std::fs::write(dir.join(".codex/hooks.json"), one_hook).unwrap();
         let ((claude, _), (codex, _)) = rows(&mut ui);
         assert!(

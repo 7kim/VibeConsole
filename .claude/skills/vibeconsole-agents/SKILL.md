@@ -5,7 +5,7 @@ description: Use when the user asks about agent states, status lights, which age
 
 # Agents and states
 
-- An agent reports one of five states: `idle`, `thinking`, `needs-input`, `finished`, `needs-decision`. Hooks call `vibeconsole agent-status <agent> <state>`.
+- An agent reports one of five states: `idle`, `thinking`, `needs-input`, `finished`, `needs-decision`. Hooks call `vibeconsole agent-event claude` (or `codex`) with the event's JSON on stdin; VibeConsole keeps only the event name, session id and folder, never prompt text. `vibeconsole agent-status <agent> <state>` sets a state by hand.
 - Sources: agents started in the tmux session `vibe` (`tmux attach -t vibe`), Claude Code and Codex hooks, and hosted agents in Orca IDE, T3 Code and herdr.
 - A state becomes a light pattern per device; see `vibeconsole-lights`.
 - `finished` clears once the user looks at that agent's window.
