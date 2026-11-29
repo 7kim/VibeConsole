@@ -26,7 +26,9 @@ pub const MAPPINGS_VERSION: u64 = 4;
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
 /// v5 (v7.8 ticket 25) adds `sound_combos`; older files load none.
-pub const DEVICES_VERSION: u64 = 5;
+/// v6 (v7.9 ticket 10) moves the tuning's `mouse` to `xbox_mouse`, one per Xbox program;
+/// older files give every program their one `mouse`.
+pub const DEVICES_VERSION: u64 = 6;
 /// agents.json: v2 (v7.8 ticket 47) adds `agent_installer`; v1 files load Auto.
 pub const AGENTS_VERSION: u64 = 2;
 /// The files, in the order they are applied: each one's references (variables, MIDI
@@ -609,6 +611,7 @@ fn devices(config: &Config) -> Value {
         "idle": idle_json(config.idle),
         "program_idle": programs,
         "xbox_programs": config.xbox_names,
+        "xbox_mouse": config.xbox_mouse.map(mappings::MouseStick::text),
         "sound_combos": config.sound_combos.iter().map(|c| json!({
             "name": c.name,
             "speaker": named_json(&c.speaker),
@@ -624,7 +627,6 @@ fn devices(config: &Config) -> Value {
             "hard_point": t.hard_point,
             "mouse_speed": t.mouse_speed,
             "rumble": t.rumble,
-            "mouse": t.mouse.text(),
             "sticks": [t.sticks[0].text(), t.sticks[1].text()],
             "headset": t.headset,
             "layer_button": crate::gamepad::BUTTONS
@@ -643,9 +645,11 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
         "idle",
         "program_idle",
         "xbox_programs",
+        "xbox_mouse",
         "sound_combos",
         "tuning",
     ])?;
+    let version = at.int::<u64>("version")?;
     let strings = |key: &str| -> Result<Vec<String>> {
         at.list(key)?
             .iter()
@@ -684,19 +688,39 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
         .map_err(|_| at.err("xbox_programs", "needs 8 names (\"\" for Program N)"))?;
     at.check("xbox_programs", mappings::validate_xbox_names(&xbox_names))?;
     let t = at.obj("tuning")?;
-    t.only(&[
+    let mut keys = vec![
         "dead_zone",
         "trigger",
         "hard_point",
         "mouse_speed",
         "rumble",
-        "mouse",
         "sticks",
         "headset",
         "layer_button",
         "rumble_strength",
         "rumble_ms",
-    ])?;
+    ];
+    if version < 6 {
+        keys.push("mouse");
+    }
+    t.only(&keys)?;
+    // v7.9 ticket 10: v1–v5 files hold one mouse stick, for every Xbox program.
+    let xbox_mouse = if version < 6 {
+        [t.pick("mouse", &MOUSE)?; mappings::XBOX_PROGRAMS as usize]
+    } else {
+        let list = at.list("xbox_mouse")?;
+        if list.len() != usize::from(mappings::XBOX_PROGRAMS) {
+            return Err(at.err("xbox_mouse", "needs 8 sticks: off, left or right"));
+        }
+        let mut sticks = [mappings::MouseStick::Off; mappings::XBOX_PROGRAMS as usize];
+        for (i, (slot, value)) in sticks.iter_mut().zip(list).enumerate() {
+            *slot = (MOUSE.iter())
+                .find(|(word, _)| value.as_str() == Some(word))
+                .map(|(_, stick)| *stick)
+                .ok_or_else(|| at.err(&format!("xbox_mouse[{i}]"), "must be off, left or right"))?;
+        }
+        sticks
+    };
     let sticks = t.list("sticks")?;
     let stick = |i: usize| -> Result<mappings::StickMode> {
         let text = sticks
@@ -722,7 +746,7 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
         hard_point,
         mouse_speed: t.int("mouse_speed")?,
         rumble: t.bool("rumble")?,
-        mouse: t.pick("mouse", &MOUSE)?,
+        mouse: mappings::MouseStick::Off, // the session's copy holds the program's
         sticks: [stick(0)?, stick(1)?],
         headset: t.bool("headset")?,
         // v7.8 ticket 24: v1 and v2 files have none: medium, 300 ms, as before.
@@ -746,6 +770,12 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
         },
     };
     config.tuning = at.check("tuning", tuning.validate())?;
+    for (program, mouse) in (1..).zip(xbox_mouse) {
+        let mut each = config.tuning.clone();
+        each.mouse = mouse;
+        at.check(&format!("xbox_mouse[{}]", program - 1), each.validate())?;
+    }
+    config.xbox_mouse = xbox_mouse;
     config.sound_combos = match at.int::<u64>("version")? {
         ..=4 => Vec::new(),
         _ => sound_combos(at)?,
@@ -1483,6 +1513,13 @@ impl Lights {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// v7.9 ticket 10: a devices.json value as v5 and older held it: one `tuning.mouse`
+    /// (Program 1's), no `xbox_mouse`.
+    fn before_v6(devices: &mut Value) {
+        let first = devices["xbox_mouse"][0].clone();
+        devices.as_object_mut().unwrap().remove("xbox_mouse");
+        devices["tuning"]["mouse"] = first;
+    }
 
     fn folder(name: &str) -> PathBuf {
         let dir =
@@ -1565,6 +1602,7 @@ mod tests {
         assert!(mappings::save_config(&path, &long).is_err());
         assert_eq!(fs::read_to_string(dir.join("devices.json")).unwrap(), text);
         saved["version"] = json!(2);
+        before_v6(&mut saved);
         let tuning = saved["tuning"].as_object_mut().unwrap();
         for key in ["rumble_strength", "rumble_ms", "hard_point"] {
             tuning.remove(key);
@@ -1612,7 +1650,7 @@ mod tests {
         mappings::save_config(&path, &config).unwrap();
         let text = fs::read_to_string(dir.join("devices.json")).unwrap();
         let mut saved: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(saved["version"], 5);
+        assert_eq!(saved["version"], DEVICES_VERSION);
         assert_eq!(
             saved["sound_combos"][0]["mode"]["card"]["name"],
             "alsa_card.hyperx"
@@ -1662,6 +1700,7 @@ mod tests {
             "{error}"
         );
         saved["version"] = json!(4);
+        before_v6(&mut saved);
         saved.as_object_mut().unwrap().remove("sound_combos");
         fs::write(dir.join("devices.json"), saved.to_string()).unwrap();
         assert!(
@@ -1735,7 +1774,9 @@ mod tests {
                 "",
             );
         assert!(!v1.contains("layer_button"));
-        fs::write(dir.join("devices.json"), v1).unwrap();
+        let mut v1: Value = serde_json::from_str(&v1).unwrap();
+        before_v6(&mut v1);
+        fs::write(dir.join("devices.json"), v1.to_string()).unwrap();
         let mut older = mappings::load_config(&path);
         // (Its LB mapping is now on the layer button: the file names it rather than load.)
         let error = older.as_mut().unwrap_err().to_string();
@@ -2129,7 +2170,9 @@ mod tests {
             .unwrap();
         config.xbox_names[1] = "Browser".into();
         config.tuning.dead_zone = 20;
-        config.tuning.mouse = mappings::MouseStick::Right;
+        // v7.9 ticket 10: the right stick is the mouse except in Program 2.
+        config.xbox_mouse = [mappings::MouseStick::Right; mappings::XBOX_PROGRAMS as usize];
+        config.xbox_mouse[1] = mappings::MouseStick::Off;
         config.tuning.sticks[0] = StickMode::Angle(vec![(50, 80), (330, 30)]);
         config.tuning.headset = true;
         config.vars = vec![("PROJ".into(), "/home/me/project".into())];
@@ -2262,12 +2305,62 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 10: devices.json v6 saves one mouse stick per Xbox program; a v5 file
+    /// gives every program its one `mouse`; a new config starts with none; a bad list is
+    /// refused, naming the field.
+    #[test]
+    fn mouse_stick_per_program_round_trips_and_older_files_keep_theirs() {
+        use mappings::MouseStick::{Off, Right};
+        let dir = folder("mouse-per-program");
+        let path = dir.join("mappings.tsv");
+        let mut config = Config::default();
+        assert_eq!(
+            config.xbox_mouse, [Off; 8],
+            "a new config: no program has a mouse stick"
+        );
+        config.xbox_mouse[0] = Right;
+        mappings::save_config(&path, &config).unwrap();
+        let file = dir.join("devices.json");
+        let mut saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["version"], DEVICES_VERSION);
+        assert_eq!(
+            saved["xbox_mouse"],
+            json!(["right", "off", "off", "off", "off", "off", "off", "off"])
+        );
+        assert!(
+            saved["tuning"].get("mouse").is_none(),
+            "no global mouse any more"
+        );
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+        for bad in [
+            json!(["right"]),
+            json!(["up", "off", "off", "off", "off", "off", "off", "off"]),
+        ] {
+            let mut wrong = saved.clone();
+            wrong["xbox_mouse"] = bad;
+            fs::write(&file, wrong.to_string()).unwrap();
+            let error = mappings::load_config(&path).unwrap_err().to_string();
+            assert!(error.contains("xbox_mouse"), "{error}");
+        }
+        saved["version"] = json!(5);
+        before_v6(&mut saved);
+        assert_eq!(saved["tuning"]["mouse"], "right");
+        fs::write(&file, saved.to_string()).unwrap();
+        assert_eq!(
+            mappings::load_config(&path).unwrap().xbox_mouse,
+            [Right; 8],
+            "every program keeps it"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn legacy_devices_keep_their_trigger_fire_point() {
         let dir = folder("legacy-trigger-point");
         let path = dir.join("mappings.tsv");
         let mut legacy = devices(&Config::default());
         legacy["version"] = json!(3);
+        before_v6(&mut legacy);
         legacy["tuning"]
             .as_object_mut()
             .unwrap()
@@ -2456,6 +2549,8 @@ mod tests {
         // It has no Keep effects in step: on, as shipped (ticket 212).
         all.device_lights.rgb_in_step = true;
         all.device_lights.rgb_step_period = 4000; // nor an in-step period (ticket 237)
+        // The TSV holds one mouse stick: every Xbox program gets it (v7.9 ticket 10).
+        all.xbox_mouse = [all.xbox_mouse[0]; mappings::XBOX_PROGRAMS as usize];
         all.look.theme = settings.look.theme;
         all.look.agent_cards = true;
         all.start_flow = false;

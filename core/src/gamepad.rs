@@ -151,12 +151,9 @@ pub fn kind(id: u8) -> &'static str {
 /// v7.9 ticket 06: whether a control is a direction, angle range or gesture of the mouse
 /// stick, which moves the pointer instead of firing (its press still fires).
 pub fn moves_mouse(control: Control, mouse: crate::mappings::MouseStick) -> bool {
-    let side = match mouse {
-        crate::mappings::MouseStick::Left => 0,
-        crate::mappings::MouseStick::Right => 1,
-        crate::mappings::MouseStick::Off => return false,
-    };
-    control.message == crate::Message::Button && stick_of(control) == Some(side)
+    mouse.side().is_some()
+        && control.message == crate::Message::Button
+        && stick_of(control) == mouse.side()
 }
 /// Which stick (0 left, 1 right) a direction or angle range belongs to.
 fn stick_of(control: Control) -> Option<usize> {
@@ -639,12 +636,7 @@ pub fn analog(
             }
             let (sx, sy) = *stick;
             // The mouse stick moves the pointer; its directions don't fire.
-            let mouse = match tuning.mouse {
-                crate::mappings::MouseStick::Left => Some(0),
-                crate::mappings::MouseStick::Right => Some(1),
-                crate::mappings::MouseStick::Off => None,
-            };
-            if mouse == Some(side) {
+            if tuning.mouse.side() == Some(side) {
                 return changes;
             }
             let dead = f32::from(tuning.dead_zone);
@@ -958,7 +950,10 @@ pub fn retune(
     old: &crate::mappings::Tuning,
     new: &crate::mappings::Tuning,
 ) -> bool {
-    let changed = [0, 1].map(|s| old.sticks[s] != new.sticks[s]);
+    // v7.9 ticket 10: a stick that starts or stops moving the pointer (another Xbox program)
+    // changes like a mode change: its held directions go, and it waits for the centre.
+    let mouse = |t: &crate::mappings::Tuning, s| t.mouse.side() == Some(s);
+    let changed = [0, 1].map(|s| old.sticks[s] != new.sticks[s] || mouse(old, s) != mouse(new, s));
     let dead = f32::from(new.dead_zone);
     for (side, (x, y)) in [(0, analog.left), (1, analog.right)] {
         if changed[side] {
@@ -2793,6 +2788,55 @@ mod tests {
         pull.cancel();
         assert!(pull.release(rt).is_empty());
         assert_eq!(sent, [(KeyCode::KEY_B, true), (KeyCode::KEY_B, false)]);
+    }
+
+    /// v7.9 ticket 10: each Xbox program's own mouse stick. In Program 2 (none) the right
+    /// stick's directions fire; switching to Program 1 (right) drops the held direction, the
+    /// stick fires nothing and moves the pointer; back in Program 2 it waits for the centre,
+    /// then fires on a fresh push (nothing replays).
+    #[test]
+    fn each_xbox_program_has_its_own_mouse_stick() {
+        use gilrs::Axis::RightStickY;
+        let mut config = crate::mappings::Config::default();
+        config.tuning.dead_zone = 15;
+        config.tuning.mouse_speed = 10;
+        config.xbox_mouse[0] = crate::mappings::MouseStick::Right;
+        let (one, two) = (config.tuning_in(1), config.tuning_in(2));
+        let up = Control::button(STICK_BASE + 4); // right stick up
+        let (mut down, mut pad) = (HashSet::new(), Analog::default());
+        let feed = |y: f32,
+                    tuning: &crate::mappings::Tuning,
+                    down: &mut HashSet<Control>,
+                    pad: &mut Analog| {
+            analog(down, pad, Motion::Axis(RightStickY, y), tuning)
+        };
+        assert_eq!(
+            feed(0.9, &two, &mut down, &mut pad),
+            [Change::Event(Event::Press(up))]
+        );
+        assert!(retune(&mut down, &mut pad, &two, &one), "a transition");
+        assert!(!down.contains(&up), "the held direction is dropped");
+        assert!(
+            feed(0.95, &one, &mut down, &mut pad).is_empty(),
+            "the mouse stick fires nothing"
+        );
+        let mut carry = (0.0, 0.0);
+        let (_, dy) = pointer_step(pad.right, &one, 0.1, &mut carry);
+        assert!(dy < 0, "it moves the pointer up: {dy}");
+        assert!(retune(&mut down, &mut pad, &one, &two));
+        assert!(
+            feed(0.9, &two, &mut down, &mut pad).is_empty(),
+            "waits for the centre"
+        );
+        assert!(feed(0.0, &two, &mut down, &mut pad).is_empty());
+        assert_eq!(
+            feed(0.9, &two, &mut down, &mut pad),
+            [Change::Event(Event::Press(up))]
+        );
+        assert!(
+            !retune(&mut down, &mut pad, &two, &config.tuning_in(3)),
+            "same stick: no transition"
+        );
     }
 
     #[test]
