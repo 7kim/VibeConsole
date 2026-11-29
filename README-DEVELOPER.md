@@ -38,7 +38,7 @@ v8 (in progress) adds a Tauri tray app with a hints window and 3D device models,
 VibeConsole is a Rust terminal application that maps MIDI controllers and Xbox controllers to shortcuts, apps, audio, prompts and agent controls, with per-app profiles and status lights.
 
 - **Devices:** any MIDI device through the ALSA sequencer; Xbox controllers over USB; both at once, with one owner for held keys. The Akai MPK Mini MK3 also gets program detection and musical-setting feedback. Other MIDI devices receive no device-specific messages.
-- **Xbox:** every button, analog trigger, D-pad and stick; a second layer while the layer button (LB unless Xbox tuning picks another) is held; eight programs; editable built-in defaults; mouse from a stick; rumble, the Xbox button light and the controller headset. See [Xbox controllers](#-xbox-controllers).
+- **Xbox:** every button, analog trigger, D-pad and stick; up to 8 layers, one at a time, each while its layer button is held (LB for layer 2 unless Xbox tuning picks another); eight programs; editable built-in defaults; mouse from a stick; rumble, the Xbox button light and the controller headset. See [Xbox controllers](#-xbox-controllers).
 - **App profiles, favourites and presets:** the focused app's profile overrides Default; lock, switch from the controller, export and import; save and load whole setups; ask Claude for a profile. See [App profiles](#-app-profiles-favourites-and-presets).
 - **Agent actions:** prompts, prompt sequences (one prompt per tap), sequences of steps, tmux commands, visible terminal commands, choice and value knobs, Orca IDE actions.
 - **Status lights** on every connected device: the Akai's tempo/arpeggiator/octave, the Xbox button light and rumble, and the keyboard's Caps/Num/Scroll or Razer light.
@@ -224,10 +224,10 @@ Names represent physical keyboard keys; the desktop layout determines the result
 Plug an Xbox controller in over USB. `gilrs` reads it (evdev underneath); MIDI and Xbox events share one stream, and each event carries its device. `/configure` has a **MIDI keyboard** pane and an **Xbox controller** pane; Xbox controls are listed by kind (button, trigger, D-pad, stick), never as pad notes.
 
 - **Defaults:** a built-in layout works on first plug-in. Configure lists it; you can edit a default, or **Remove** it to silence it.
-- **Reserved buttons:** the **layer button** (LB by default; Settings → Xbox tuning → Layer 2 button picks any button but the Xbox button, View and Menu) is the layer key: held, every other button uses layer 2. A button with assignments can't become it until they're moved. Learning a button asks its layer first. The **Xbox button** held with the D-pad cycles app profiles (right/down forward, left/up back); held alone for a second it toggles the profile lock.
+- **Reserved buttons:** the **layer buttons** (LB for layer 2 by default; Settings → Xbox tuning → Layer buttons changes one, adds layers 3 to 8, or removes the last; any button but the Xbox button, View and Menu) are the layer keys: held, every other button uses that layer. One layer at a time: the first held wins; another pressed meanwhile does nothing until it's let go and pressed again. A button with assignments, or already a layer button, can't become one; a layer with assignments can't be removed. Learning a button asks its layer first. The **Xbox button** held with the D-pad cycles app profiles (right/down forward, left/up back); held alone for a second it toggles the profile lock.
 - **Programs:** eight Xbox programs, picked with **View** or **Menu** held plus LB, LT, RB or RT, and named. View and Menu fire their own mapping on **release**, and only when no program combo was used while they were held.
 - **Triggers and sticks:** a trigger fires at a set percent of travel. A stick works as directions, angle ranges, or gestures in angle mode (half/full circle, quarter turn clockwise or counter-clockwise, flick, hold per range); ranges a gesture passes through don't fire.
-- **Mouse:** Settings → Xbox tuning → **Mouse** lets the left or right stick move the pointer through uinput, with a speed of 1–50.
+- **Mouse:** Settings → Xbox tuning → **Mouse** lets the left or right stick move the pointer through uinput, set per Xbox program (older setups keep their one setting in every program), with a speed of 1–50.
 
 **Settings → Xbox tuning** holds the stick dead zone (0–90%), the trigger fire point (1–100%), the stick modes, mouse and speed, and:
 
@@ -238,7 +238,7 @@ Plug an Xbox controller in over USB. `gilrs` reads it (evdev underneath); MIDI a
 | Xbox driver (xpad is the default) | After a confirm, switches between the **installed** `xpad` and `xone` drivers as root through pkexec (`vibeconsole xbox-driver <xpad\|xone>`). It unbinds the controller, binds the new driver, writes only `/etc/modprobe.d/vibeconsole-xbox-driver.conf`, and rolls back on a failed load. VibeConsole never installs, builds or signs a driver |
 | Test speaker / Test mic | Plays a test sound, or records 5 s and plays it back, through the headset (xone only) |
 | Xbox button light rule | Installs or removes the udev rule that makes xone's Xbox button light writable (`vibeconsole xbox-light-rule <install\|remove>`) |
-| Layer 2 button | The button held for layer 2: LB by default, any but the Xbox button, View and Menu; a button with assignments is refused until they're moved |
+| Layer buttons | One button per layer 2–8, held for that layer: LB for layer 2 by default, any but the Xbox button, View and Menu; a button with assignments or already a layer button is refused, and the last layer is removed only when it holds nothing |
 | Rumble strength / Rumble length / Test rumble | Light, medium (default) or strong; 100–2000 ms (default 300; a long pattern is three times it); Test plays one rumble with them on the controller this session owns |
 
 Headset audio over the 3.5 mm jack needs `xone`; under `xpad` it's reported as unavailable. Bluetooth controllers are not supported yet. Unplugging releases held keys; after replugging, only the next fresh press fires.

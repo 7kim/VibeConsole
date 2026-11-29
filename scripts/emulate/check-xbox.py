@@ -222,11 +222,14 @@ def high_fire_point():
 
 def layer_button():
     """v7.8 ticket 23: with RB as the layer 2 button, LB fires its own mapping, RB held gives
-    A its layer 2 mapping, and let go A does its default again."""
-    LB, RB, A, LAYER_2 = 4, 5, 0, 238  # gamepad::BUTTONS indexes; mappings::GAMEPAD_LAYER_2
-    rows = [mapping(GAMEPAD, "Xbox LB", "button", 1, LB, "F3"), mapping(LAYER_2, "Xbox A", "button", 1, A, "F4")]
+    A its layer 2 mapping, and let go A does its default again. v7.9 ticket 11: Y is the layer
+    3 button: Y held gives A its layer 3 mapping; RB pressed meanwhile changes nothing (the
+    first held wins), and once Y is let go, RB still held does nothing: A does its default."""
+    LB, RB, Y, A, LAYER_2, LAYER_3 = 4, 5, 3, 0, 238, 223  # BUTTONS indexes; xbox_context(1, 2|3)
+    rows = [mapping(GAMEPAD, "Xbox LB", "button", 1, LB, "F3"), mapping(LAYER_2, "Xbox A", "button", 1, A, "F4"),
+            mapping(LAYER_3, "Xbox A", "button", 1, A, "F5")]
     with tempfile.TemporaryDirectory() as directory, Xbox() as xbox:
-        with Run(directory, rows, hide(xbox.node), tuning={"layer_button": "RB"}) as run:
+        with Run(directory, rows, hide(xbox.node), tuning={"layer_buttons": ["RB", "Y"]}) as run:
             run.xbox_ready(xbox)
             enters = run.recorded().count("key KEY_ENTER up")
             xbox.tap("LB")
@@ -243,7 +246,27 @@ def layer_button():
                 time.sleep(0.05)
             assert run.recorded().count("key KEY_ENTER up") == enters + 1, run.recorded()
             assert run.recorded().count("key KEY_F4 down") == 1, run.recorded()
-    print("ok: with RB as the layer 2 button, LB fires its mapping and RB held gives layer 2")
+            xbox.press("Y")
+            time.sleep(0.2)
+            xbox.tap("A")
+            run.wait_recorded("key KEY_F5 up")
+            xbox.press("RB")
+            time.sleep(0.2)
+            xbox.tap("A")
+            deadline = time.monotonic() + 5
+            while run.recorded().count("key KEY_F5 up") < 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert run.recorded().count("key KEY_F5 up") == 2, run.recorded()
+            xbox.release("Y")
+            time.sleep(0.2)
+            xbox.tap("A")
+            deadline = time.monotonic() + 5
+            while run.recorded().count("key KEY_ENTER up") == enters + 1 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            xbox.release("RB")
+            assert run.recorded().count("key KEY_ENTER up") == enters + 2, run.recorded()
+            assert run.recorded().count("key KEY_F4 down") == 1, run.recorded()
+    print("ok: RB layer 2 and Y layer 3; the first held layer button wins; let go, layer 1")
 
 
 def bluetooth():

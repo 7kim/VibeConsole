@@ -293,9 +293,10 @@ trait Ui {
     fn xbox_connected(&self) -> bool {
         false
     }
-    /// v7.8 ticket 23: the layer 2 button's name (Xbox tuning; LB by default).
-    fn layer_button(&self) -> &'static str {
-        "LB"
+    /// v7.8 ticket 23: the layer buttons (Xbox tuning; LB for layer 2 by default; v7.9 ticket
+    /// 11: index 0 for layer 2 up to index 6 for layer 8), as `gamepad::BUTTONS` indexes.
+    fn layer_buttons(&self) -> Vec<u8> {
+        vec![crate::gamepad::LAYER_DEFAULT]
     }
     /// v7.8 ticket 24: Xbox tuning's Test: one rumble with `tuning`, on the controller this
     /// session owns; what was done, in words (never that it was felt).
@@ -445,8 +446,10 @@ struct Terminal {
     /// v7 ticket 108: the controller headset as default speaker and mic; dropping it puts
     /// the old defaults back. None until the option is first on.
     headset_audio: Option<crate::gamepad::HeadsetAudio>,
-    /// LB held: Xbox buttons use layer 2 (v7 ticket 09).
-    layer2: bool,
+    /// LB held: Xbox buttons use layer 2 (v7 ticket 09). v7.9 ticket 11: the layer in use
+    /// (1–8) and the layer button holding it; the first held one wins.
+    layer: u8,
+    layer_key: Option<Control>,
     /// v7 ticket 115: the Xbox program in use (1–8), its View/Menu picker, and whether the
     /// last control used was the Xbox controller's (the header names that device's program).
     xbox_program: u8,
@@ -609,7 +612,8 @@ struct Terminal {
     login_on: Option<bool>,
     /// v7.7 ticket 160: the controller map shows Bank B / Layer 2 (the view only).
     map_bank_b: bool,
-    map_layer2: bool,
+    /// v7.9 ticket 11: the layer the map shows (1–8).
+    map_layer: u8,
     /// v7.7 ticket 161: per agent (or outside session), its state and since when; seconds
     /// busy (not idle) per 7½-minute slot, the last eight kept; in memory only.
     agent_since: BTreeMap<String, (&'static str, Instant)>,
@@ -896,7 +900,18 @@ impl Terminal {
             let name = mappings::load_config(&self.path)
                 .map(|c| mappings::xbox_program_name(&c, self.xbox_program))
                 .unwrap_or_default();
-            xbox_header(&name, self.xbox_program, &self.xbox_link)
+            // v7.9 ticket 11: the layer in use, while a layer button holds one.
+            let layer = match self.layer_key {
+                Some(key) if self.layer > 1 => {
+                    format!(" · layer {} ({})", self.layer, layer_label(key.id))
+                }
+                _ => String::new(),
+            };
+            xbox_header(
+                &name,
+                self.xbox_program,
+                &format!("{layer}{}", self.xbox_link),
+            )
         } else if self.context_verified {
             format!("{program} (hardware/RAM verified)")
         } else {
@@ -1738,7 +1753,8 @@ impl Terminal {
             gamepad: None,
             button_light: None,
             headset_audio: None,
-            layer2: false,
+            layer: 1,
+            layer_key: None,
             xbox_program: 1,
             xbox_link: String::new(),
             program_keys: crate::gamepad::ProgramKeys::default(),
@@ -1839,7 +1855,7 @@ impl Terminal {
             lookup_home: None,
             login_on: None,
             map_bank_b: false,
-            map_layer2: false,
+            map_layer: 1,
             agent_since: BTreeMap::new(),
             busy: BTreeMap::new(),
             tracked_at: Instant::now(),
@@ -3755,12 +3771,22 @@ impl Terminal {
             } else {
                 "View: [Bank A]  Bank B"
             };
-            let button = self.layer_button();
-            let layer = if self.map_layer2 {
-                format!("View: Layer 1  [Layer 2 ({button})]")
-            } else {
-                format!("View: [Layer 1]  Layer 2 ({button})")
-            };
+            let layer = std::iter::once("Layer 1".to_string())
+                .chain(
+                    (2..)
+                        .zip(&config.tuning.layers)
+                        .map(|(n, b)| format!("Layer {n} ({})", layer_label(*b))),
+                )
+                .enumerate()
+                .map(|(i, name)| {
+                    if i + 1 == usize::from(self.map_layer) {
+                        format!("[{name}]")
+                    } else {
+                        name
+                    }
+                })
+                .collect::<Vec<_>>();
+            let layer = format!("View: {}", layer.join("  "));
             let mut map = vec![
                 one(bank.into(), Some(Open::MapBank)),
                 one(layer.into(), Some(Open::MapLayer)),
@@ -3857,7 +3883,7 @@ impl Terminal {
         // transition (v7 ticket 75).
         // v7.8 ticket 23: so is a new layer 2 button (layer 1 again, held keys released).
         let layer =
-            (self.gamepad.as_ref()).is_some_and(|pad| pad.tuning.layer != config.tuning.layer);
+            (self.gamepad.as_ref()).is_some_and(|pad| pad.tuning.layers != config.tuning.layers);
         let trigger_points = self.gamepad.as_ref().is_some_and(|pad| {
             pad.tuning.trigger != config.tuning.trigger
                 || pad.tuning.hard_point != config.tuning.hard_point
@@ -3869,8 +3895,8 @@ impl Terminal {
         if modes || layer || trigger_points {
             let notice = match layer {
                 true => format!(
-                    "Layer 2 button is now {}: held keys released",
-                    layer_label(config.tuning.layer)
+                    "Layer buttons are now {}: held keys released",
+                    layer_names(&config.tuning.layers)
                 ),
                 false if trigger_points => "Trigger tuning changed: held keys released".into(),
                 false => "Stick mode changed: held keys released".into(),
@@ -4794,15 +4820,15 @@ impl Terminal {
         Ok(self.xbox_layout_in(&mappings::load_config(&self.path)?))
     }
     fn xbox_layout_in(&self, config: &mappings::Config) -> Vec<Mapping> {
-        self.xbox_layer_in(config, self.layer2)
+        self.xbox_layer_in(config, self.layer)
     }
-    fn xbox_layer_in(&self, config: &mappings::Config, layer2: bool) -> Vec<Mapping> {
-        let layer = crate::gamepad::layer_in(&config.mappings, self.xbox_program, layer2);
+    fn xbox_layer_in(&self, config: &mappings::Config, layer_n: u8) -> Vec<Mapping> {
+        let layer = crate::gamepad::layer_in(&config.mappings, self.xbox_program, layer_n);
         let profile = self
             .profile
             .as_deref()
             .and_then(|name| config.profile(name));
-        let context = mappings::xbox_context(self.xbox_program, layer2);
+        let context = mappings::xbox_context(self.xbox_program, layer_n);
         mappings::overlay(&layer, profile, context)
     }
     /// v7.7 ticket 160: one map cell `width` wide: a mark (◆ pressed in the last second,
@@ -4891,11 +4917,14 @@ impl Terminal {
             );
         }
         if both || self.last_xbox {
-            let layout = self.xbox_layer_in(config, self.map_layer2);
-            let layer = if self.map_layer2 {
-                format!("Layer 2 ({})", self.layer_button())
-            } else {
-                "Layer 1".into()
+            let layout = self.xbox_layer_in(config, self.map_layer);
+            let layer = match config
+                .tuning
+                .layers
+                .get(usize::from(self.map_layer).wrapping_sub(2))
+            {
+                Some(button) => format!("Layer {} ({})", self.map_layer, layer_label(*button)),
+                None => "Layer 1".into(),
             };
             rows.push(format!("── Xbox · {layer}"));
             let cell = width / 8;
@@ -5491,7 +5520,8 @@ impl Terminal {
     /// Plugging or unplugging a controller is a transition: held keys are released, queued
     /// buttons dropped, and the next fresh press fires.
     fn gamepad_transition(&mut self, notice: String) -> Result<()> {
-        self.set_layer(false)?;
+        self.layer_key = None; // a held layer button waits for a fresh press
+        self.set_layer(1)?;
         self.release_all()?;
         if let Some(pad) = &mut self.gamepad {
             pad.drain();
@@ -5564,8 +5594,7 @@ impl Terminal {
             };
             return Ok(format!(
                 "ok running | MIDI {midi} | Xbox Program {} layer {}",
-                self.xbox_program,
-                if self.layer2 { 2 } else { 1 }
+                self.xbox_program, self.layer
             ));
         }
         if let Some(args) = line.strip_prefix("agent ") {
@@ -5789,20 +5818,33 @@ impl Terminal {
         }
     }
     /// LB pressed or let go (v7 ticket 09): a transition. Held keys are released, held pads
-    /// and buttons wait for a fresh press, and the keyboard gets the other layer.
-    fn set_layer(&mut self, second: bool) -> Result<()> {
-        if self.layer2 == second {
+    /// and buttons wait for a fresh press, and the keyboard gets the other layer (v7.9 ticket
+    /// 11: 1–8).
+    fn set_layer(&mut self, layer: u8) -> Result<()> {
+        if self.layer == layer {
             return Ok(());
         }
         self.release_all()?;
-        self.layer2 = second;
+        self.layer = layer;
         self.reload_keyboard()?;
-        self.notice = if second {
-            format!("Xbox layer 2 ({} held)", self.layer_button())
-        } else {
-            "Xbox layer 1".into()
+        self.notice = match self.layer_key {
+            Some(key) if layer > 1 => format!("Xbox layer {layer} ({} held)", layer_label(key.id)),
+            _ => format!("Xbox layer {layer}"),
         };
         Ok(())
+    }
+    /// v7.9 ticket 11: a layer button pressed or let go: one layer at a time
+    /// ([`crate::gamepad::layer_holder`]).
+    fn layer_key_event(&mut self, control: Control) -> Result<()> {
+        let Some(pad) = &self.gamepad else {
+            return Ok(());
+        };
+        let held = pad.down.contains(&control);
+        let holder =
+            crate::gamepad::layer_holder(self.layer_key, control, held, &pad.tuning.layers);
+        let layer = holder.and_then(|k| pad.layer_of(k)).unwrap_or(1);
+        self.layer_key = holder;
+        self.set_layer(layer)
     }
     /// The mouse stick moves the pointer while output runs (v7 ticket 22); paused, it never
     /// moves.
@@ -6829,11 +6871,7 @@ impl Terminal {
                     .as_ref()
                     .is_some_and(|p| p.is_layer_key(control)) =>
                 {
-                    self.set_layer(
-                        self.gamepad
-                            .as_ref()
-                            .is_some_and(|p| p.down.contains(&control)),
-                    )?;
+                    self.layer_key_event(control)?;
                 }
                 crate::gamepad::Change::Event(
                     Event::DuplicatePress(control) | Event::UnmatchedRelease(control),
@@ -7610,10 +7648,10 @@ impl Ui for Terminal {
             tuning.rumble_ms
         ))
     }
-    fn layer_button(&self) -> &'static str {
-        layer_label(
-            (self.gamepad.as_ref()).map_or(crate::gamepad::LAYER_DEFAULT, |p| p.tuning.layer),
-        )
+    fn layer_buttons(&self) -> Vec<u8> {
+        mappings::load_config(&self.path)
+            .map(|c| c.tuning.layers)
+            .unwrap_or_else(|_| vec![crate::gamepad::LAYER_DEFAULT])
     }
     fn xbox_connected(&self) -> bool {
         self.gamepad
@@ -11459,8 +11497,8 @@ fn tuning_items(ui: &impl Ui, config: &mappings::Config) -> Vec<String> {
         ),
         // v7.8 ticket 23
         format!(
-            "Layer 2 button (hold for layer 2): {}",
-            layer_label(tuning.layer)
+            "Layer buttons (hold for a layer): {}",
+            layer_names(&tuning.layers)
         ),
         // v7.8 ticket 24
         format!("Rumble strength: {}", tuning.rumble_strength.word()),
@@ -11480,6 +11518,14 @@ fn tuning_items(ui: &impl Ui, config: &mappings::Config) -> Vec<String> {
     ]
 }
 
+/// v7.9 ticket 11: the layer buttons as "LB (layer 2), RB (layer 3)".
+fn layer_names(layers: &[u8]) -> String {
+    (2..)
+        .zip(layers)
+        .map(|(n, b)| format!("{} (layer {n})", layer_label(*b)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 /// v7.8 ticket 23: a layer button's name (a `gamepad::BUTTONS` index).
 fn layer_label(layer: u8) -> &'static str {
     crate::gamepad::BUTTONS
@@ -11529,27 +11575,62 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
         Some(11) => return light_rule_menu(ui),
         // v7.8 ticket 23: any button but the Xbox button, View and Menu; the old one becomes
         // mappable; a button with assignments is refused (by name) until they're moved.
+        // v7.9 ticket 11: one button per layer 2–8. Change one, add the next layer, or remove
+        // the last; a button already a layer button, one with assignments, the Xbox button,
+        // View and Menu are refused by the save, naming why.
         Some(12) => {
-            let offered = (0..crate::gamepad::BUTTONS.len() as u8)
-                .filter(|b| {
-                    mappings::Tuning {
-                        layer: *b,
-                        ..tuning.clone()
-                    }
-                    .validate()
-                    .is_ok()
-                })
+            let layers = &tuning.layers;
+            let mut rows = (2..)
+                .zip(layers)
+                .map(|(n, b)| format!("Layer {n}: {} (change)", layer_label(*b)))
                 .collect::<Vec<_>>();
-            let Some(i) = choose_saved(
+            let next = layers.len() + 2;
+            let add = (layers.len() < usize::from(mappings::XBOX_LAYERS) - 1).then(|| {
+                rows.push(format!("Add a button for layer {next}"));
+                rows.len() - 1
+            });
+            let remove = (layers.len() > 1).then(|| {
+                let last = layers[layers.len() - 1];
+                rows.push(format!("Remove layer {} ({})", next - 1, layer_label(last)));
+                rows.len() - 1
+            });
+            let Some(row) = choose(
                 ui,
-                "Layer 2 button: held, the other buttons do their layer 2 assignments. (The Xbox button, View and Menu have their own jobs.)",
-                offered.iter().map(|b| layer_label(*b).to_owned()).collect(),
-                offered.iter().position(|b| *b == tuning.layer),
+                "Layer buttons: held, the other buttons do that layer's assignments; one layer at a time (the first held wins).",
+                &rows,
             )?
             else {
                 return Ok(());
             };
-            config.tuning.layer = offered[i];
+            if Some(row) == remove {
+                config.tuning.layers.pop();
+            } else {
+                let layer = if Some(row) == add { next } else { row + 2 };
+                // The Xbox button, View and Menu have their own jobs: never offered.
+                let offered = (0..crate::gamepad::BUTTONS.len() as u8)
+                    .filter(|b| !matches!(layer_label(*b), "Xbox" | "View" | "Menu"))
+                    .collect::<Vec<_>>();
+                let names = offered.iter().map(|b| layer_label(*b).to_owned()).collect();
+                let saved = layers
+                    .get(layer - 2)
+                    .and_then(|b| offered.iter().position(|o| o == b));
+                let Some(i) = choose_saved(
+                    ui,
+                    &format!(
+                        "Layer {layer} button: held, the other buttons do their layer {layer} assignments. (The Xbox button, View and Menu have their own jobs.)"
+                    ),
+                    names,
+                    saved,
+                )?
+                else {
+                    return Ok(());
+                };
+                let button = offered[i];
+                match config.tuning.layers.get_mut(layer - 2) {
+                    Some(slot) => *slot = button,
+                    None => config.tuning.layers.push(button),
+                }
+            }
         }
         // v7.8 ticket 24: strength, length (refused outside 100–2000 ms), and a test.
         Some(13) => {
@@ -15838,24 +15919,25 @@ fn learn_target(
                 })
                 .unwrap_or_else(|| "free".into())
         };
-        let layers = vec![
+        // v7.9 ticket 11: layer 1 and each layer that has a layer button.
+        let program = ui.xbox_program();
+        let mut layers = vec![format!(
+            "Layer 1 (normal): {}",
+            now(mappings::xbox_context(program, 1))
+        )];
+        layers.extend((2..).zip(ui.layer_buttons()).map(|(n, button)| {
             format!(
-                "Layer 1 (normal): {}",
-                now(mappings::xbox_context(ui.xbox_program(), false))
-            ),
-            format!(
-                "Layer 2 (while {} is held): {}",
-                ui.layer_button(),
-                now(mappings::xbox_context(ui.xbox_program(), true))
-            ),
-        ];
+                "Layer {n} (while {} is held): {}",
+                layer_label(button),
+                now(mappings::xbox_context(program, n))
+            )
+        }));
         match choose(
             ui,
             &format!("Which layer is {} on?", control.label()),
             &layers,
         )? {
-            Some(1) => mappings::xbox_context(ui.xbox_program(), true),
-            Some(_) => mappings::xbox_context(ui.xbox_program(), false),
+            Some(i) => mappings::xbox_context(program, u8::try_from(i + 1)?),
             None => return Ok(None),
         }
     } else {
@@ -15890,7 +15972,7 @@ fn learn_target(
 
 /// v7 ticket 111: an Xbox button's built-in default (Default mappings, layer 1 only).
 fn builtin_default(profile: Option<&str>, context: u8, control: Control) -> Option<Mapping> {
-    (profile.is_none() && mappings::xbox_program(context).is_some_and(|(_, layer2)| !layer2))
+    (profile.is_none() && mappings::xbox_program(context).is_some_and(|(_, layer)| layer == 1))
         .then(|| {
             crate::gamepad::default_layout()
                 .into_iter()
@@ -16615,7 +16697,7 @@ fn configure_steps(
             // plugging it in.
             let is_xbox = |m: &Mapping| m.control.message == crate::Message::Button;
             let defaults = if profile.is_none() {
-                let context = mappings::xbox_context(ui.xbox_program(), false);
+                let context = mappings::xbox_context(ui.xbox_program(), 1);
                 crate::gamepad::default_layout()
                     .into_iter()
                     .filter(|d| {
@@ -17474,7 +17556,15 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
                         }
                     }
                     Some(Open::MapBank) => ui.map_bank_b = !ui.map_bank_b,
-                    Some(Open::MapLayer) => ui.map_layer2 = !ui.map_layer2,
+                    // v7.9 ticket 11: Layer 1, 2, … up to the last layer with a button.
+                    Some(Open::MapLayer) => {
+                        let last = ui.view.as_ref().map_or(2, |c| c.tuning.layers.len() + 1);
+                        ui.map_layer = if usize::from(ui.map_layer) >= last {
+                            1
+                        } else {
+                            ui.map_layer + 1
+                        };
+                    }
                     Some(Open::InstallSkills) => {
                         ui.notice = match home_dir() {
                             Some(home) => {
@@ -18770,7 +18860,7 @@ mod tests {
         let path = dir.join("mappings.tsv");
         let a = Control::button(0);
         let mut third = Mapping::new(a, "F9", "hold").unwrap();
-        third.context = mappings::xbox_context(3, false);
+        third.context = mappings::xbox_context(3, 1);
         let mut config = mappings::Config::default();
         config.mappings = vec![third];
         config.xbox_names[2] = "Editor".into();
@@ -18868,7 +18958,7 @@ mod tests {
         mappings::save(&path, &[]).unwrap();
         let mut current = Vec::new();
         let (a, b) = (Control::button(0), Control::button(1));
-        let program2 = mappings::xbox_context(2, false);
+        let program2 = mappings::xbox_context(2, 1);
         let does = |saved: &[Mapping], program, control| {
             crate::gamepad::layout_in(saved, program)
                 .into_iter()
@@ -19003,7 +19093,7 @@ mod tests {
         assert!(pad.is_some() && a.is_some() && pad < a, "{list}");
         // MIDI and an Xbox assignment saved: the defaults count beside it.
         let mut y = Mapping::new(Control::button(3), "Space", "tap").unwrap();
-        y.context = mappings::xbox_context(1, false);
+        y.context = mappings::xbox_context(1, 1);
         current = vec![midi, y];
         mappings::save(&path, &current).unwrap();
         ui.screens.clear();
@@ -19149,10 +19239,13 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// v7.8 ticket 23: Xbox tuning → Layer 2 button offers every button but the Xbox button,
-    /// View and Menu, opens on the one in use (LB) and saves the pick.
+    /// v7.8 ticket 23: Xbox tuning → Layer buttons offers every button but the Xbox button,
+    /// View and Menu, opens on the one in use (LB) and saves the pick. v7.9 ticket 11: a
+    /// button already a layer button, or one with assignments, is refused naming why and
+    /// nothing is saved; layer 3 is added; the last layer is removed only when it holds
+    /// nothing.
     #[test]
-    fn layer_2_button_is_picked_in_xbox_tuning() {
+    fn layer_buttons_are_picked_in_xbox_tuning() {
         use Key::*;
         let dir = std::env::temp_dir().join(format!("vibeconsole-layer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -19162,11 +19255,14 @@ mod tests {
         let mut ui = Script::default();
         let row = tuning_items(&ui, &mappings::load_config(&path).unwrap())
             .iter()
-            .position(|r| r == "Layer 2 button (hold for layer 2): LB")
+            .position(|r| r == "Layer buttons (hold for a layer): LB (layer 2)")
             .expect("the row, with LB");
-        ui.keys = [Down, Enter].into(); // LB is selected; one down is RB
+        ui.keys = [Enter, Down, Enter].into(); // Layer 2: LB -> LB is selected; one down is RB
         tuning_choice(&mut ui, &path, row).unwrap();
-        let list = ui.screens.first().unwrap().clone();
+        let list = (ui.screens.iter())
+            .find(|s| s.starts_with("Layer 2 button"))
+            .unwrap()
+            .clone();
         assert!(
             list.contains("> LB  [x] (saved)"),
             "opens on the one in use:\n{list}"
@@ -19178,10 +19274,64 @@ mod tests {
             );
         }
         assert_eq!(
-            mappings::load_config(&path).unwrap().tuning.layer,
-            5,
+            mappings::load_config(&path).unwrap().tuning.layers,
+            [5],
             "RB saved"
         );
+        // Add layer 3: RB is already the layer 2 button; refused, nothing saved.
+        let before = config_bytes(&path);
+        let add = |ui: &mut Script, downs: usize| {
+            ui.keys = [vec![Down, Enter], vec![Down; downs], vec![Enter]]
+                .concat()
+                .into();
+            tuning_choice(ui, &path, row)
+        };
+        let error = add(&mut ui, 5).unwrap_err().to_string();
+        assert!(
+            error.contains("RB is already the layer 2 button"),
+            "{error}"
+        );
+        assert_eq!(config_bytes(&path), before);
+        // Y has an assignment on the Xbox: refused, naming where.
+        let mut config = mappings::load_config(&path).unwrap();
+        let mut y = Mapping::new(Control::button(3), "F9", "tap").unwrap();
+        y.context = mappings::GAMEPAD_CONTEXT;
+        config.mappings.push(y);
+        mappings::save_config(&path, &config).unwrap();
+        let before = config_bytes(&path);
+        let error = add(&mut ui, 3).unwrap_err().to_string();
+        assert!(
+            error.contains("Xbox Y is the layer 3 button, but it is assigned in Xbox controller"),
+            "{error}"
+        );
+        assert_eq!(config_bytes(&path), before);
+        // LT for layer 3 is saved, and named on the row.
+        add(&mut ui, 6).unwrap();
+        let config = mappings::load_config(&path).unwrap();
+        assert_eq!(config.tuning.layers, [5, 6]);
+        assert!(
+            tuning_items(&ui, &config).contains(
+                &"Layer buttons (hold for a layer): RB (layer 2), LT (layer 3)".to_string()
+            )
+        );
+        // Removing layer 3 while it holds an assignment is refused; empty, it goes.
+        let mut held = config.clone();
+        let mut a = Mapping::new(Control::button(0), "F10", "tap").unwrap();
+        a.context = mappings::xbox_context(1, 3);
+        held.mappings.push(a);
+        mappings::save_config(&path, &held).unwrap();
+        let remove = |ui: &mut Script| {
+            ui.keys = [Down, Down, Down, Enter].into(); // Layer 2, Layer 3, Add, Remove
+            tuning_choice(ui, &path, row)
+        };
+        let error = remove(&mut ui).unwrap_err().to_string();
+        assert!(
+            error.contains("layer 3 Xbox A has an assignment, but that layer has no layer button"),
+            "{error}"
+        );
+        mappings::save_config(&path, &config).unwrap();
+        remove(&mut ui).unwrap();
+        assert_eq!(mappings::load_config(&path).unwrap().tuning.layers, [5]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -19415,8 +19565,8 @@ mod tests {
             m
         };
         let x = in_context(2, "F8", mappings::GAMEPAD_CONTEXT);
-        let b = in_context(1, "F9", mappings::xbox_context(2, false));
-        let y = in_context(3, "F10", mappings::xbox_context(2, true));
+        let b = in_context(1, "F9", mappings::xbox_context(2, 1));
+        let y = in_context(3, "F10", mappings::xbox_context(2, 2));
         let mut config = mappings::Config::default();
         config.mappings = vec![pad, x, b, y];
         config.xbox_names[1] = "Browser".into();
@@ -19477,7 +19627,7 @@ mod tests {
         let mut config = mappings::Config::default();
         config.xbox_names[4] = "Browser".into();
         let mut b = Mapping::new(Control::button(1), "Ctrl+W", "hold").unwrap();
-        b.context = mappings::xbox_context(5, false);
+        b.context = mappings::xbox_context(5, 1);
         config.mappings = vec![b];
         mappings::save_config(&path, &config).unwrap();
         let mut keys = typed("Which Xbox program is for browsing?");
@@ -19495,11 +19645,11 @@ mod tests {
             "{sent}"
         );
         assert!(
-            sent.contains("- context 231: Program 5 · Browser (layer 2: 230)"),
+            sent.contains("- context 231: Program 5 · Browser (layer 2 with LB held: 230)"),
             "{sent}"
         );
         assert!(
-            sent.contains("- context 239: Program 1 (layer 2: 238)"),
+            sent.contains("- context 239: Program 1 (layer 2 with LB held: 238)"),
             "{sent}"
         );
         assert!(
@@ -20437,7 +20587,7 @@ mod tests {
         };
         let right_down = Control::button(crate::gamepad::STICK_BASE + 5);
         let mut browser = Mapping::new(Control::button(0), "Ctrl+T", "hold").unwrap();
-        browser.context = mappings::xbox_context(5, false);
+        browser.context = mappings::xbox_context(5, 1);
         let command = Mapping::new_action(
             Control::button(2),
             mappings::Input::Pad,
@@ -20501,12 +20651,8 @@ mod tests {
         let config = mappings::load_config(&path).unwrap();
         let stick = mappings::default_on(&config, mappings::GAMEPAD_CONTEXT, right_down).unwrap();
         assert_eq!(stick.keys.join("+"), "PageDown");
-        let tab = mappings::default_on(
-            &config,
-            mappings::xbox_context(5, false),
-            Control::button(0),
-        )
-        .unwrap();
+        let tab = mappings::default_on(&config, mappings::xbox_context(5, 1), Control::button(0))
+            .unwrap();
         assert_eq!(tab.keys.join("+"), "Ctrl+T");
         assert!(config.profile("Firefox").is_some());
         assert!(
@@ -22236,9 +22382,9 @@ mod tests {
                 _ => m.label.clone(),
             };
         }
-        for (layer2, key) in [(false, "Enter"), (true, "Space")] {
+        for (layer, key) in [(1, "Enter"), (2, "Space")] {
             let mut a = Mapping::new(Control::button(0), key, "tap").unwrap();
-            a.context = mappings::xbox_context(1, layer2);
+            a.context = mappings::xbox_context(1, layer);
             config.mappings.push(a);
         }
         mappings::save_config(&path, &config).unwrap();
@@ -22270,7 +22416,7 @@ mod tests {
             rows[at + 1..].to_vec()
         };
         let layer1 = xbox(&ui);
-        ui.map_layer2 = true;
+        ui.map_layer = 2;
         let layer2 = xbox(&ui);
         let place = |rows: &[String]| {
             let row = rows.iter().position(|r| r.contains(" A ")).unwrap();
@@ -22444,7 +22590,7 @@ mod tests {
         let mut config = mappings::load_config(&path).unwrap();
         for (button, key) in [(0, "Enter"), (12, "Space")] {
             let mut m = Mapping::new(Control::button(button), key, "tap").unwrap();
-            m.context = mappings::xbox_context(1, false);
+            m.context = mappings::xbox_context(1, 1);
             config.mappings.push(m);
         }
         mappings::save_config(&path, &config).unwrap();
@@ -22513,7 +22659,7 @@ mod tests {
         let mut config = mappings::load_config(&path).unwrap();
         for (button, key) in [(0, "Space"), (3, "Enter")] {
             let mut m = Mapping::new(Control::button(button), key, "tap").unwrap();
-            m.context = mappings::xbox_context(1, false);
+            m.context = mappings::xbox_context(1, 1);
             config.mappings.push(m);
         }
         mappings::save_config(&path, &config).unwrap();
@@ -22538,11 +22684,11 @@ mod tests {
         let save = |ui: &mut Terminal, assign: &[(Control, &str)], mouse| {
             let mut config = mappings::load_config(&path).unwrap();
             for (control, key) in assign {
-                config.mappings.retain(|m| {
-                    m.control != *control || m.context != mappings::xbox_context(1, false)
-                });
+                config
+                    .mappings
+                    .retain(|m| m.control != *control || m.context != mappings::xbox_context(1, 1));
                 let mut m = Mapping::new(*control, key, "tap").unwrap();
-                m.context = mappings::xbox_context(1, false);
+                m.context = mappings::xbox_context(1, 1);
                 config.mappings.push(m);
             }
             config.xbox_mouse[0] = mouse; // v7.9 ticket 10: Program 1's
@@ -22649,7 +22795,7 @@ mod tests {
             let mut config = mappings::load_config(&path).unwrap();
             config.mappings.retain(|m| m.control != Control::button(2));
             let mut m = Mapping::new(Control::button(2), keys, "tap").unwrap();
-            m.context = mappings::xbox_context(1, false);
+            m.context = mappings::xbox_context(1, 1);
             config.mappings.push(m);
             mappings::save_config(&path, &config).unwrap();
             ui.refresh_hints(&config);
@@ -24187,7 +24333,7 @@ mod tests {
         let free = (0..64)
             .map(Control::button)
             .find(|c| {
-                !crate::gamepad::is_reserved(*c, crate::gamepad::LAYER_DEFAULT)
+                !crate::gamepad::is_reserved(*c, &[crate::gamepad::LAYER_DEFAULT])
                     && !crate::gamepad::default_layout()
                         .iter()
                         .any(|d| d.control == *c)
@@ -24276,7 +24422,7 @@ mod tests {
         assert_eq!(saved[0].behavior, mappings::Behavior::Hold);
         assert_eq!(
             (saved[1].control, saved[1].context),
-            (button, mappings::xbox_context(3, false))
+            (button, mappings::xbox_context(3, 1))
         );
         assert_eq!(saved[1].keys, ["F2"]);
         assert_eq!(saved[1].behavior, mappings::Behavior::Tap);
@@ -24956,9 +25102,9 @@ mod tests {
         );
         let saved = mappings::load_config(&path).unwrap().mappings;
         assert_eq!(saved[0].context, mappings::GAMEPAD_LAYER_2);
-        assert_eq!(crate::gamepad::layer(&saved, true).len(), 1);
+        assert_eq!(crate::gamepad::layer(&saved, 2).len(), 1);
         // Layer 1 keeps A's default.
-        let first = crate::gamepad::layer(&saved, false);
+        let first = crate::gamepad::layer(&saved, 1);
         assert_eq!(
             first.iter().find(|m| m.control == a).unwrap().keys,
             ["Enter"]
@@ -28485,11 +28631,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(ui.phases[&x], Phase::Done);
-        ui.set_layer(true).unwrap(); // LB held
+        ui.set_layer(2).unwrap(); // LB held
         let lines = ui.status_lines();
         assert_eq!(lines.len(), 1, "layer 2 only: {lines:?}");
         assert!(lines[0].starts_with("  Xbox B · "), "{lines:?}");
-        ui.set_layer(false).unwrap();
+        ui.set_layer(1).unwrap();
         assert!(ui.status_lines()[0].starts_with("  Xbox X · "));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -29040,9 +29186,9 @@ mod tests {
         let done = Arc::new(AtomicBool::new(false));
         ui.actions = slow_flow(Arc::clone(&done));
         ui.at_menu = true;
-        ui.set_layer(true).unwrap(); // LB held for the 1 s hold
+        ui.set_layer(2).unwrap(); // LB held for the 1 s hold
         ui.begin_flow(None).unwrap(); // the risky hold fired
-        ui.set_layer(false).unwrap(); // LB let go
+        ui.set_layer(1).unwrap(); // LB let go
         assert!(ui.flow_pending, "{}", ui.error);
         assert!(!ui.error.contains("cancelled"), "{}", ui.error);
         done.store(true, Ordering::SeqCst);
@@ -32140,7 +32286,7 @@ mod tests {
         };
         let pad = |note| Control::from_note(10, note).unwrap();
         let south = Control::button(0); // built-in default: Enter
-        let xbox2 = mappings::xbox_context(2, false);
+        let xbox2 = mappings::xbox_context(2, 1);
         let mut config = mappings::Config::default();
         config.mappings = vec![
             map(pad(36), 0, send("review")),
@@ -32438,8 +32584,8 @@ mod tests {
             0o600
         );
         ui.xbox_program = 2;
-        ui.layer2 = true;
-        let context = mappings::xbox_context(2, true);
+        ui.layer = 2;
+        let context = mappings::xbox_context(2, 2);
         let mut a = Mapping::new(Control::button(0), "F6", "hold").unwrap();
         a.context = context;
         let mut b = Mapping::new(Control::button(1), "F7", "hold").unwrap();

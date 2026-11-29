@@ -21,14 +21,17 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// a version 1 file loads as it is (it has none of them). An older VibeConsole refuses a
 /// version 2 file by its version, not by an unknown word.
 /// v3 adds a trigger's optional hard-press mapping. v4 (ticket 25) adds `sound-combo:<name>`.
-pub const MAPPINGS_VERSION: u64 = 4;
+/// v5 (v7.9 ticket 11) may hold Xbox layers 3–8 (contexts 176–223); older files have none.
+pub const MAPPINGS_VERSION: u64 = 5;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
 /// v5 (v7.8 ticket 25) adds `sound_combos`; older files load none.
 /// v6 (v7.9 ticket 10) moves the tuning's `mouse` to `xbox_mouse`, one per Xbox program;
 /// older files give every program their one `mouse`.
-pub const DEVICES_VERSION: u64 = 6;
+/// v7 (v7.9 ticket 11) holds `layer_buttons`, one per layer 2–8, for `layer_button`; older
+/// files have their one layer 2 button.
+pub const DEVICES_VERSION: u64 = 7;
 /// agents.json: v2 (v7.8 ticket 47) adds `agent_installer`; v1 files load Auto.
 pub const AGENTS_VERSION: u64 = 2;
 /// The files, in the order they are applied: each one's references (variables, MIDI
@@ -629,9 +632,9 @@ fn devices(config: &Config) -> Value {
             "rumble": t.rumble,
             "sticks": [t.sticks[0].text(), t.sticks[1].text()],
             "headset": t.headset,
-            "layer_button": crate::gamepad::BUTTONS
-                .get(usize::from(t.layer))
-                .map_or("LB", |(_, name)| *name),
+            "layer_buttons": t.layers.iter().map(|b| crate::gamepad::BUTTONS
+                .get(usize::from(*b))
+                .map_or("LB", |(_, name)| *name)).collect::<Vec<_>>(),
             "rumble_strength": t.rumble_strength.word(),
             "rumble_ms": t.rumble_ms,
         },
@@ -696,13 +699,17 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
         "rumble",
         "sticks",
         "headset",
-        "layer_button",
         "rumble_strength",
         "rumble_ms",
     ];
     if version < 6 {
         keys.push("mouse");
     }
+    keys.push(if version < 7 {
+        "layer_button"
+    } else {
+        "layer_buttons"
+    });
     t.only(&keys)?;
     // v7.9 ticket 10: v1–v5 files hold one mouse stick, for every Xbox program.
     let xbox_mouse = if version < 6 {
@@ -758,14 +765,16 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
             ..=2 => 300,
             _ => t.int("rumble_ms")?,
         },
-        // v7.8 ticket 23: v1 files have none: LB, as before.
-        layer: match at.int::<u64>("version")? {
-            1 => crate::gamepad::LAYER_DEFAULT,
+        // v7.8 ticket 23: v1 files have none: LB, as before. v7.9 ticket 11: v2–v6 files
+        // have one, for layer 2.
+        layers: match version {
+            1 => vec![crate::gamepad::LAYER_DEFAULT],
+            2..=6 => vec![layer_button(&t, "layer_button", t.get("layer_button")?)?],
             _ => {
-                let name = t.str("layer_button")?;
-                (crate::gamepad::BUTTONS.iter().position(|(_, n)| *n == name))
-                    .and_then(|i| u8::try_from(i).ok())
-                    .ok_or_else(|| t.err("layer_button", "must name an Xbox button, e.g. LB"))?
+                let list = t.list("layer_buttons")?;
+                (list.iter().enumerate())
+                    .map(|(i, v)| layer_button(&t, &format!("layer_buttons[{i}]"), v))
+                    .collect::<Result<_>>()?
             }
         },
     };
@@ -788,6 +797,13 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
     Ok(())
 }
 
+/// A layer button by its name (`LB`), as a `gamepad::BUTTONS` index.
+fn layer_button(t: &Obj, key: &str, value: &Value) -> Result<u8> {
+    (value.as_str())
+        .and_then(|name| crate::gamepad::BUTTONS.iter().position(|(_, n)| *n == name))
+        .and_then(|i| u8::try_from(i).ok())
+        .ok_or_else(|| t.err(key, "must name an Xbox button, e.g. LB"))
+}
 fn named_json(named: &crate::sound::Named) -> Value {
     json!({"name": named.name, "label": named.label})
 }
@@ -1514,11 +1530,15 @@ impl Lights {
 mod tests {
     use super::*;
     /// v7.9 ticket 10: a devices.json value as v5 and older held it: one `tuning.mouse`
-    /// (Program 1's), no `xbox_mouse`.
+    /// (Program 1's), no `xbox_mouse`; ticket 11: one `layer_button` (layer 2's).
     fn before_v6(devices: &mut Value) {
-        let first = devices["xbox_mouse"][0].clone();
-        devices.as_object_mut().unwrap().remove("xbox_mouse");
-        devices["tuning"]["mouse"] = first;
+        if let Some(first) = devices.as_object_mut().unwrap().remove("xbox_mouse") {
+            devices["tuning"]["mouse"] = first[0].clone();
+        }
+        let tuning = devices["tuning"].as_object_mut().unwrap();
+        if let Some(layers) = tuning.remove("layer_buttons") {
+            tuning.insert("layer_button".into(), layers[0].clone());
+        }
     }
 
     fn folder(name: &str) -> PathBuf {
@@ -1722,8 +1742,8 @@ mod tests {
         let path = dir.join("mappings.tsv");
         let (lb, rb) = (Control::button(4), Control::button(5));
         let mut config = Config::default();
-        assert_eq!(config.tuning.layer, LAYER_DEFAULT, "LB by default");
-        config.tuning.layer = 5;
+        assert_eq!(config.tuning.layers, [LAYER_DEFAULT], "LB by default");
+        config.tuning.layers = vec![5];
         let on = |control| {
             let mut m = mappings::Mapping::new(control, "F3", "hold").unwrap();
             m.context = mappings::GAMEPAD_CONTEXT;
@@ -1734,9 +1754,9 @@ mod tests {
         let saved: Value =
             serde_json::from_str(&fs::read_to_string(dir.join("devices.json")).unwrap()).unwrap();
         assert_eq!(saved["version"], DEVICES_VERSION);
-        assert_eq!(saved["tuning"]["layer_button"], "RB");
+        assert_eq!(saved["tuning"]["layer_buttons"], json!(["RB"]));
         let loaded = mappings::load_config(&path).unwrap();
-        assert_eq!(loaded.tuning.layer, 5);
+        assert_eq!(loaded.tuning.layers, [5]);
         assert_eq!(
             loaded.mappings[0].control, lb,
             "the old layer button is mappable"
@@ -1760,27 +1780,83 @@ mod tests {
             (40, "an Xbox button"),
         ] {
             let mut bad = loaded.clone();
-            bad.tuning.layer = layer;
+            bad.tuning.layers = vec![layer];
             let error = mappings::save_config(&path, &bad).unwrap_err().to_string();
             assert!(error.contains(name), "{name}: {error}");
         }
-        // An older devices.json (v1, no layer_button) loads with LB.
-        let v1 = fs::read_to_string(dir.join("devices.json"))
+        // v7.9 ticket 11: a v6 devices.json (one `layer_button`) loads with it as the only
+        // layer button.
+        let file = dir.join("devices.json");
+        let mut v6: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        v6["version"] = json!(6);
+        v6["tuning"]
+            .as_object_mut()
             .unwrap()
-            .replace(&format!("\"version\": {DEVICES_VERSION}"), "\"version\": 1")
-            .replace(",\n    \"layer_button\": \"RB\"", "")
-            .replace(
-                ",\n    \"rumble_strength\": \"medium\",\n    \"rumble_ms\": 300",
-                "",
-            );
-        assert!(!v1.contains("layer_button"));
-        let mut v1: Value = serde_json::from_str(&v1).unwrap();
+            .remove("layer_buttons");
+        v6["tuning"]["layer_button"] = json!("RB");
+        fs::write(&file, v6.to_string()).unwrap();
+        assert_eq!(mappings::load_config(&path).unwrap().tuning.layers, [5]);
+        // An older devices.json (v1, no layer_button) loads with LB.
+        let mut v1 = v6;
+        v1["version"] = json!(1);
+        for key in ["layer_button", "rumble_strength", "rumble_ms"] {
+            v1["tuning"].as_object_mut().unwrap().remove(key);
+        }
         before_v6(&mut v1);
         fs::write(dir.join("devices.json"), v1.to_string()).unwrap();
         let mut older = mappings::load_config(&path);
         // (Its LB mapping is now on the layer button: the file names it rather than load.)
         let error = older.as_mut().unwrap_err().to_string();
         assert!(error.contains("LB is the layer 2 button"), "{error}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 11: devices.json v7 saves one button per layer and mappings.json v5 an
+    /// assignment on layer 3 (context 223); both load back equal. A v5 devices.json loads
+    /// with LB as the only layer button, a v4 mappings.json as it is.
+    #[test]
+    fn layer_buttons_and_layer_3_round_trip_and_old_files_have_lb_only() {
+        use crate::{Control, gamepad::LAYER_DEFAULT};
+        let dir = folder("eight-layers");
+        let path = dir.join("mappings.tsv");
+        let mut config = Config::default();
+        config.tuning.layers = vec![LAYER_DEFAULT, 5]; // LB layer 2, RB layer 3
+        let mut a = mappings::Mapping::new(Control::button(0), "F3", "tap").unwrap();
+        a.context = mappings::xbox_context(1, 3);
+        config.mappings.push(a);
+        mappings::save_config(&path, &config).unwrap();
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+        let read = |file: &str| -> Value {
+            serde_json::from_str(&fs::read_to_string(dir.join(file)).unwrap()).unwrap()
+        };
+        let (devices, saved) = (read("devices.json"), read("mappings.json"));
+        assert_eq!(
+            (devices["version"].clone(), saved["version"].clone()),
+            (json!(7), json!(5))
+        );
+        assert_eq!(devices["tuning"]["layer_buttons"], json!(["LB", "RB"]));
+        assert_eq!(saved["mappings"][0]["context"], 223);
+        // Older files: devices.json v5 (one layer_button, LB), mappings.json v4 (no layer 3).
+        let mut old = devices;
+        old["version"] = json!(5);
+        old["tuning"]
+            .as_object_mut()
+            .unwrap()
+            .remove("layer_buttons");
+        old["tuning"]["layer_button"] = json!("LB");
+        before_v6(&mut old);
+        fs::write(dir.join("devices.json"), old.to_string()).unwrap();
+        let mut v4 = saved;
+        v4["version"] = json!(4);
+        v4["mappings"] = json!([]);
+        fs::write(dir.join("mappings.json"), v4.to_string()).unwrap();
+        let loaded = mappings::load_config(&path).unwrap();
+        assert_eq!(
+            loaded.tuning.layers,
+            [LAYER_DEFAULT],
+            "LB is the only layer button"
+        );
+        assert!(loaded.mappings.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2196,7 +2272,7 @@ mod tests {
         )
         .unwrap();
         let mut xbox = Mapping::new(crate::Control::button(0), "Enter", "tap").unwrap();
-        xbox.context = mappings::xbox_context(2, false);
+        xbox.context = mappings::xbox_context(2, 1);
         let mut other = Mapping::new(crate::Control::note(1, 60).unwrap(), "F5", "hold").unwrap();
         other.context = mappings::DEVICE_CONTEXT;
         other.label = "Launchkey note 60".into();

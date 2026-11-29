@@ -169,31 +169,47 @@ pub const GAMEPAD_LAYER_2: u8 = 238;
 /// v7 ticket 115: the Xbox controller has 8 programs, each with layer 1 and layer 2. Program 1
 /// keeps the contexts it always had (239, 238); program N takes the next two below.
 pub const XBOX_PROGRAMS: u8 = 8;
-const XBOX_LOWEST: u8 = GAMEPAD_CONTEXT + 1 - 2 * XBOX_PROGRAMS;
-pub fn xbox_context(program: u8, layer2: bool) -> u8 {
-    GAMEPAD_CONTEXT - 2 * (program.clamp(1, XBOX_PROGRAMS) - 1) - u8::from(layer2)
+/// v7.9 ticket 11: up to 8 layers per Xbox program, one at a time.
+pub const XBOX_LAYERS: u8 = 8;
+/// Layers 1 and 2 of every program (224–239, as before ticket 11).
+const XBOX_TWO_LAYERS: u8 = GAMEPAD_CONTEXT + 1 - 2 * XBOX_PROGRAMS;
+/// v7.9 ticket 11 (mappings.json v5): layers 3–8 take the six contexts per program below
+/// those (176–223), which no older file can hold, so no saved number changes meaning.
+const XBOX_LOWEST: u8 = XBOX_TWO_LAYERS - (XBOX_LAYERS - 2) * XBOX_PROGRAMS;
+/// The context of Xbox `program` (1–8), `layer` (1–8).
+pub fn xbox_context(program: u8, layer: u8) -> u8 {
+    let (program, layer) = (
+        program.clamp(1, XBOX_PROGRAMS) - 1,
+        layer.clamp(1, XBOX_LAYERS),
+    );
+    match layer {
+        1 | 2 => GAMEPAD_CONTEXT - 2 * program - (layer - 1),
+        _ => XBOX_TWO_LAYERS - 1 - (XBOX_LAYERS - 2) * program - (layer - 3),
+    }
 }
-/// The Xbox program (1–8) and layer a context is, if it is one.
-pub fn xbox_program(context: u8) -> Option<(u8, bool)> {
-    (XBOX_LOWEST..=GAMEPAD_CONTEXT).contains(&context).then(|| {
-        (
-            (GAMEPAD_CONTEXT - context) / 2 + 1,
-            (GAMEPAD_CONTEXT - context) % 2 == 1,
-        )
+/// The Xbox program (1–8) and layer (1–8) a context is, if it is one.
+pub fn xbox_program(context: u8) -> Option<(u8, u8)> {
+    if (XBOX_TWO_LAYERS..=GAMEPAD_CONTEXT).contains(&context) {
+        let n = GAMEPAD_CONTEXT - context;
+        return Some((n / 2 + 1, n % 2 + 1));
+    }
+    (XBOX_LOWEST..XBOX_TWO_LAYERS).contains(&context).then(|| {
+        let n = XBOX_TWO_LAYERS - 1 - context;
+        (n / (XBOX_LAYERS - 2) + 1, n % (XBOX_LAYERS - 2) + 3)
     })
 }
 pub fn gamepad_context(context: u8) -> bool {
     xbox_program(context).is_some()
 }
 pub fn program_label(context: u8) -> String {
-    if let Some((program, layer2)) = xbox_program(context) {
+    if let Some((program, layer)) = xbox_program(context) {
         let base = if program == 1 {
             "Xbox controller".to_string()
         } else {
             format!("Xbox Program {program}")
         };
-        if layer2 {
-            format!("{base}, layer 2")
+        if layer > 1 {
+            format!("{base}, layer {layer}")
         } else {
             base
         }
@@ -1135,7 +1151,7 @@ pub fn clear_uses(
         |a: &Action| names(a) || matches!(a, Action::SavedSequence(n) if emptied.contains(n));
     let defaults = crate::gamepad::default_layout();
     for m in config.mappings.iter_mut().filter(|m| gone(&m.action)) {
-        if xbox_program(m.context).is_some_and(|(_, layer2)| !layer2)
+        if xbox_program(m.context).is_some_and(|(_, layer)| layer == 1)
             && defaults.iter().any(|d| d.control == m.control)
         {
             let context = m.context;
@@ -1389,7 +1405,7 @@ pub fn profile_devices(
     // v7.7 ticket 266: the buttons, then the stick directions.
     let xbox = (0..crate::gamepad::STICK_BASE + 8)
         .map(Control::button)
-        .filter(|c| !crate::gamepad::is_reserved(*c, config.tuning.layer))
+        .filter(|c| !crate::gamepad::is_reserved(*c, &config.tuning.layers))
         .map(|c| (c, c.label()))
         .collect();
     vec![
@@ -1847,11 +1863,24 @@ pub fn programs_summary(
     }
     text += &format!("{XBOX_NAME} (in use: {}):\n", xbox_name(xbox_program));
     for program in 1..=XBOX_PROGRAMS {
+        // v7.9 ticket 11: each layer that has a layer button, with the button to hold.
+        let layers = (2..)
+            .zip(&config.tuning.layers)
+            .map(|(layer, button)| {
+                let button = crate::gamepad::BUTTONS
+                    .get(usize::from(*button))
+                    .map_or("?", |(_, n)| *n);
+                format!(
+                    "layer {layer} with {button} held: {}",
+                    xbox_context(program, layer)
+                )
+            })
+            .collect::<Vec<_>>();
         text += &format!(
-            "- context {}: {} (layer 2: {})\n",
-            xbox_context(program, false),
+            "- context {}: {} ({})\n",
+            xbox_context(program, 1),
             xbox_name(program),
-            xbox_context(program, true)
+            layers.join(", ")
         );
     }
     text + "Put a change in the program whose name fits it; when the program in use has no free control, suggest another program by its name.\n"
@@ -2218,8 +2247,9 @@ pub struct Tuning {
     /// while it's plugged in. Off by default.
     pub headset: bool,
     /// v7.8 ticket 23 (devices.json v2): the layer 2 button, a `gamepad::BUTTONS` index
-    /// (LB by default); never the Xbox button, View or Menu.
-    pub layer: u8,
+    /// (LB by default); never the Xbox button, View or Menu. v7.9 ticket 11 (devices.json
+    /// v7): one button per layer, index 0 for layer 2 up to index 6 for layer 8, each once.
+    pub layers: Vec<u8>,
     /// v7.8 ticket 24 (devices.json v3): how hard and how long the controller rumbles for
     /// agents (a long pattern is three times `rumble_ms`). Medium, 300 ms by default.
     pub rumble_strength: RumbleStrength,
@@ -2388,21 +2418,40 @@ impl Tuning {
         }
         // v7.8 ticket 23: the Xbox button cycles profiles and locks; View and Menu, held, pick
         // Xbox programs (so they never reach the layer switch).
-        match crate::gamepad::BUTTONS
-            .get(usize::from(self.layer))
-            .map(|(_, name)| *name)
-        {
-            None => return Err("tuning: the layer 2 button must be an Xbox button".into()),
-            Some("Xbox") => {
-                return Err("tuning: the Xbox button can't be the layer 2 button: it cycles profiles and locks".into());
+        // v7.9 ticket 11: one button per layer 2–8, each once.
+        if self.layers.is_empty() || self.layers.len() > usize::from(XBOX_LAYERS - 1) {
+            return Err("tuning: layers 2 to 8 need 1 to 7 layer buttons".into());
+        }
+        for (i, button) in self.layers.iter().enumerate() {
+            let layer = i + 2;
+            match crate::gamepad::BUTTONS
+                .get(usize::from(*button))
+                .map(|(_, name)| *name)
+            {
+                None => {
+                    return Err(
+                        format!("tuning: the layer {layer} button must be an Xbox button").into(),
+                    );
+                }
+                Some("Xbox") => {
+                    return Err(format!("tuning: the Xbox button can't be the layer {layer} button: it cycles profiles and locks").into());
+                }
+                Some(name @ ("View" | "Menu")) => {
+                    return Err(format!(
+                        "tuning: {name} can't be the layer {layer} button: held, it picks Xbox programs"
+                    )
+                    .into());
+                }
+                Some(name) => {
+                    if let Some(first) = self.layers[..i].iter().position(|b| b == button) {
+                        return Err(format!(
+                            "tuning: {name} is already the layer {} button",
+                            first + 2
+                        )
+                        .into());
+                    }
+                }
             }
-            Some(name @ ("View" | "Menu")) => {
-                return Err(format!(
-                    "tuning: {name} can't be the layer 2 button: held, it picks Xbox programs"
-                )
-                .into());
-            }
-            Some(_) => {}
         }
         for (stick, side, mouse) in [
             (0, "left", MouseStick::Left),
@@ -2458,7 +2507,7 @@ impl Config {
             light_other_on: lights.other_on,
             light_patterns: lights.patterns,
             tuning: Tuning {
-                layer: crate::gamepad::LAYER_DEFAULT,
+                layers: vec![crate::gamepad::LAYER_DEFAULT],
                 rumble_strength: RumbleStrength::Medium,
                 rumble_ms: 300,
                 dead_zone: 0,
@@ -3584,8 +3633,8 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         };
         let trigger = trigger.parse()?;
         Tuning {
-            layer: crate::gamepad::LAYER_DEFAULT,    // devices.json v2 only
-            rumble_strength: RumbleStrength::Medium, // devices.json v3 only
+            layers: vec![crate::gamepad::LAYER_DEFAULT], // devices.json v2 only
+            rumble_strength: RumbleStrength::Medium,     // devices.json v3 only
             rumble_ms: 300,
             dead_zone: dead_zone.parse()?,
             trigger,
@@ -3946,10 +3995,34 @@ pub fn save(path: &Path, mappings: &[Mapping]) -> Result<()> {
     save_config(path, &config)
 }
 
-/// v7.8 ticket 23: nothing is assigned to the layer 2 button in any Xbox program or profile
+/// v7.8 ticket 23: nothing is assigned to a layer button in any Xbox program or profile
 /// (it switches layers; the old one is mappable). Names where it is, so they can be moved.
+/// v7.9 ticket 11: and no layer without a layer button holds assignments.
 fn layer_button_free(config: &Config) -> Result<()> {
-    let layer = Control::button(config.tuning.layer);
+    let layers = &config.tuning.layers;
+    let all = || {
+        (config.mappings.iter().map(|m| (m, None))).chain(
+            (config.profiles.iter())
+                .flat_map(|p| p.mappings.iter().map(move |m| (m, Some(&p.name)))),
+        )
+    };
+    if let Some((m, _)) = all().find(|(m, _)| {
+        xbox_program(m.context).is_some_and(|(_, layer)| usize::from(layer) > layers.len() + 1)
+    }) {
+        return Err(format!(
+            "{} {} has an assignment, but that layer has no layer button",
+            program_label(m.context),
+            m.control.label()
+        )
+        .into());
+    }
+    let Some(layer) = all()
+        .filter(|(m, _)| gamepad_context(m.context))
+        .find_map(|(m, _)| crate::gamepad::layer_of(m.control, layers))
+    else {
+        return Ok(());
+    };
+    let button = Control::button(layers[usize::from(layer) - 2]);
     let mut used = config
         .mappings
         .iter()
@@ -3960,10 +4033,7 @@ fn layer_button_free(config: &Config) -> Result<()> {
                 .iter()
                 .flat_map(|p| p.mappings.iter().map(move |m| (m, Some(&p.name)))),
         )
-        .filter(|(m, _)| {
-            gamepad_context(m.context)
-                && crate::gamepad::is_layer_key(m.control, config.tuning.layer)
-        })
+        .filter(|(m, _)| gamepad_context(m.context) && m.control == button)
         .map(|(m, profile)| match profile {
             Some(name) => format!("{} (profile {name})", program_label(m.context)),
             None => program_label(m.context),
@@ -3974,8 +4044,8 @@ fn layer_button_free(config: &Config) -> Result<()> {
         return Ok(());
     }
     Err(format!(
-        "{} is the layer 2 button, but it is assigned in {}: move or remove those first",
-        layer.label(),
+        "{} is the layer {layer} button, but it is assigned in {}: move or remove those first",
+        button.label(),
         used.join(", ")
     )
     .into())
@@ -4923,7 +4993,7 @@ mod tests {
         assert_eq!(
             config.tuning,
             Tuning {
-                layer: crate::gamepad::LAYER_DEFAULT,
+                layers: vec![crate::gamepad::LAYER_DEFAULT],
                 rumble_strength: RumbleStrength::Medium,
                 rumble_ms: 300,
                 dead_zone: 15,
@@ -4948,7 +5018,7 @@ mod tests {
         // Saving writes v16 with the tuning line; it round-trips.
         let mut tuned = config.clone();
         tuned.tuning = Tuning {
-            layer: crate::gamepad::LAYER_DEFAULT,
+            layers: vec![crate::gamepad::LAYER_DEFAULT],
             rumble_strength: RumbleStrength::Medium,
             rumble_ms: 300,
             dead_zone: 20,
@@ -5586,7 +5656,7 @@ mod tests {
     fn xbox_programs_and_names_round_trip_in_v24() {
         let mut config = Config::default();
         let mut second = Mapping::new(Control::button(0), "F9", "hold").unwrap();
-        second.context = xbox_context(2, true);
+        second.context = xbox_context(2, 2);
         // In saved order (by context): program 2's layer 2 before program 1.
         config.mappings = vec![
             second,
@@ -5613,7 +5683,7 @@ mod tests {
             .replace("xbox-programs\t-\t-\t-\t-\t-\t-\t-\t-\n", "");
         let loaded = seen(parse_config(&old).unwrap());
         assert_eq!(loaded, config, "a v23 file loads as is");
-        assert_eq!(xbox_program(loaded.mappings[0].context), Some((1, false)));
+        assert_eq!(xbox_program(loaded.mappings[0].context), Some((1, 1)));
         let mut bad = config.clone();
         bad.xbox_names[0] = "a\tb".into();
         assert!(serialize_config(&bad).is_err());
@@ -6370,14 +6440,14 @@ mod tests {
             apps: Vec::new(),
             mappings: vec![
                 stick(right_down, GAMEPAD_CONTEXT),
-                stick(right_down, xbox_context(2, false)),
-                stick(right_down, xbox_context(5, true)),
+                stick(right_down, xbox_context(2, 1)),
+                stick(right_down, xbox_context(5, 2)),
             ],
         };
         check_profile_controls(&mut sticks, &devices).unwrap();
         assert_eq!(sticks.mappings[1].label, "Xbox Right stick down");
         let mut layer_key = Profile {
-            mappings: vec![stick(4, xbox_context(2, false))],
+            mappings: vec![stick(4, xbox_context(2, 1))],
             ..sticks.clone()
         };
         assert!(check_profile_controls(&mut layer_key, &devices).is_err());
