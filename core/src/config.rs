@@ -1901,6 +1901,61 @@ mod tests {
     /// (mappings.json v8). Refused, naming it, and the last valid files stay: a sequence that
     /// runs itself directly or through another (the cycle named), a run of an unknown saved
     /// step sequence, a next prompt of an unknown prompt sequence; in a v7 file, those steps.
+    /// v7.9 ticket 78: a control whose sequence runs a saved step sequence holding a step
+    /// that must be held (Suspend), directly or two levels down, must be held itself: saved
+    /// held it loads held; unheld it is refused at save (the last valid file stays) and at
+    /// load, naming the control and the saved sequence.
+    #[test]
+    fn a_sequence_running_a_held_saved_sequence_must_be_held() {
+        use crate::actions::{Action, Step, System};
+        let dir = folder("held-through-run");
+        let path = dir.join("mappings.tsv");
+        let pad = crate::Control::from_note(10, 36).unwrap();
+        let mut config = Config::default();
+        config.step_sequences = vec![
+            (
+                "off".into(),
+                vec![Step::Do(Action::System(System::Suspend))],
+            ),
+            ("outer".into(), vec![Step::Run("off".into())]),
+        ];
+        for name in ["off", "outer"] {
+            let run = Action::Sequence(vec![Step::Keys(vec!["F1".into()]), Step::Run(name.into())]);
+            let mut held = mappings::Mapping::new_action(pad, mappings::Input::Pad, run).unwrap();
+            held.risky = true;
+            config.mappings = vec![held];
+            mappings::save_config(&path, &config).unwrap();
+            assert!(
+                mappings::load_config(&path).unwrap().mappings[0].risky,
+                "{name}"
+            );
+            let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
+
+            let mut unheld = config.clone();
+            unheld.mappings[0].risky = false;
+            let error = mappings::save_config(&path, &unheld)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&pad.label()) && error.contains(name) && error.contains("held"),
+                "{error}"
+            );
+            assert_eq!(fs::read_to_string(dir.join("mappings.json")).unwrap(), text);
+
+            // A file that says it isn't held is refused when it's read, never run unheld.
+            let mut saved: Value = serde_json::from_str(&text).unwrap();
+            saved["mappings"][0]["risky"] = json!(false);
+            fs::write(dir.join("mappings.json"), saved.to_string()).unwrap();
+            let error = mappings::load_config(&path).unwrap_err().to_string();
+            assert!(
+                error.contains(&pad.label()) && error.contains(name),
+                "{error}"
+            );
+            fs::write(dir.join("mappings.json"), &text).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn saved_step_sequences_round_trip_and_cycles_are_refused() {
         use crate::actions::{Action, Step, Target};
