@@ -1394,6 +1394,28 @@ pub fn link_at(
         None => (None, None),
     }
 }
+/// v7.9 ticket 16: [`link_at`] for the first Xbox controller in `sys` (`/sys`), for the
+/// driver page: on Bluetooth the driver comes from the HID side (xpadneo, microsoft,
+/// hid-generic), on USB from the USB side. Its input devices share one parent, so any will do.
+pub fn xbox_link(sys: &std::path::Path) -> (Option<&'static str>, Option<String>) {
+    let mut inputs = std::fs::read_dir(sys.join("class/input"))
+        .map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    inputs.sort();
+    for input in inputs {
+        let read = |f: &str| {
+            std::fs::read_to_string(input.join(f))
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default()
+        };
+        let name = read("name");
+        if name.contains("Xbox") && crate::ours(&name) {
+            let hex = |f: &str| u16::from_str_radix(&read(f), 16).unwrap_or(0);
+            return link_at(sys, &name, hex("id/vendor"), hex("id/product"));
+        }
+    }
+    (None, None)
+}
 /// v7.8 ticket 09: xpadneo's selected profile (`ABS_PROFILE`, its raw value) when the device
 /// reports one; read only, from the controller's event device.
 pub fn profile_at(sys: &std::path::Path, name: &str, vendor: u16, product: u16) -> Option<i32> {
