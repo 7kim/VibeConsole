@@ -677,6 +677,8 @@ struct Terminal {
     /// Ticket 16: busy folder sources from sessions VibeConsole did not start
     /// (folder, state, light); empty while Status lights is Off.
     light_sessions: Vec<(String, &'static str, i8)>,
+    /// v7.9 ticket 47: each light session entry's reporting programs ("codex"), when known.
+    light_kinds: std::collections::HashMap<String, String>,
     /// Ticket 17: what each busy state shows, from Settings.
     light_patterns: crate::status::Patterns,
     /// Start of the status lights' once-a-second octave alternation.
@@ -1936,6 +1938,7 @@ impl Terminal {
             unknown_follows: Vec::new(),
             light_agents: None,
             light_sessions: Vec::new(),
+            light_kinds: Default::default(),
             light_patterns: crate::status::Patterns::default(),
             lights_since: Instant::now(),
             status_at: Instant::now(),
@@ -2194,9 +2197,13 @@ impl Terminal {
                     context: self.contexts.get(name).copied(),
                 }
             })
-            .chain(self.light_sessions.iter().map(|(folder, state, _)| {
-                let folder = Some(folder.clone());
-                let name = folder_name(folder.as_deref().unwrap_or_default()).to_owned();
+            .chain(self.light_sessions.iter().map(|(source, state, _)| {
+                let folder = Some(source.clone());
+                // Waits and hours stay keyed by the folder's name (`track_agents`).
+                let key = folder_name(source).to_owned();
+                // v7.9 ticket 47: the program that reported it, when the hook said; its
+                // project (or folder) shows beside it, so the row reads "codex · project".
+                let name = self.light_kinds.get(source).cloned().unwrap_or_else(|| key.clone());
                 AgentRow {
                     project: project(&folder),
                     window: String::new(),
@@ -2204,8 +2211,8 @@ impl Terminal {
                     workspace: None,
                     state,
                     host: None,
-                    wait: waiting(&name, state),
-                    hour: hour(&name),
+                    wait: waiting(&key, state),
+                    hour: hour(&key),
                     context: None,
                     name,
                 }
@@ -4027,14 +4034,16 @@ impl Terminal {
         } else {
             (Vec::new(), Vec::new())
         };
-        self.light_sessions = if config.status_lights {
-            crate::status::source_states(
-                &sessions,
-                &config.light_folders,
-                config.light_other_on.then_some(config.light_other),
+        let other = config.light_other_on.then_some(config.light_other);
+        (self.light_sessions, self.light_kinds) = if config.status_lights {
+            (
+                crate::status::source_states(&sessions, &config.light_folders, other),
+                crate::status::source_kinds(&sessions, &config.light_folders, other)
+                    .into_iter()
+                    .collect(),
             )
         } else {
-            Vec::new()
+            Default::default()
         };
         self.agent_cards = config.look.agent_cards;
         self.xbox_seen |= self
@@ -28014,6 +28023,37 @@ mod tests {
         };
         assert!(!window.is_empty(), "the window is named after the pad");
         assert_eq!(line, "sudo dnf update");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 47: a Live row for a session outside VibeConsole's agents names the program
+    /// that reported it, with its project beside it ("codex  customer-service-agent"); one whose
+    /// program isn't known shows the folder's name as before. Wide and narrow layouts fit.
+    #[test]
+    fn live_rows_name_the_program_that_reported_them() {
+        let (dir, mut ui, _, _) = configure_session("live-kinds");
+        ui.light_sessions = vec![
+            ("/work/customer-service-agent".into(), "thinking", 0),
+            ("/work/plain".into(), "finished", 0),
+        ];
+        ui.light_kinds = [("/work/customer-service-agent".to_owned(), "codex".to_owned())].into();
+        for folder in ["/work/customer-service-agent", "/work/plain"] {
+            ui.projects.insert(folder.into(), project_of(folder)); // as the status refresh does
+        }
+        for width in [60, 120] {
+            let panes = ui.live_panes(width, usize::MAX);
+            let (_, agents) = panes.iter().find(|(t, _)| t.starts_with("Agents")).unwrap();
+            let lines = agents.iter().map(|(l, _)| l[0].clone()).collect::<Vec<_>>();
+            let codex = (lines.iter())
+                .find(|l| l.split_whitespace().nth(1) == Some("codex"))
+                .unwrap_or_else(|| panic!("{width}: {lines:#?}"));
+            // Its project beside it (a long name is cut in the narrow layout, as any is).
+            let project = codex.split_whitespace().nth(2).unwrap();
+            assert!(project.starts_with("customer-serv"), "{width}: {codex}");
+            let plain = lines.iter().find(|l| l.contains("plain")).unwrap();
+            assert_eq!(plain.split_whitespace().nth(1), Some("plain"), "{width}: {plain}");
+            assert!(lines.iter().all(|l| l.chars().count() <= width), "{width}: {lines:#?}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
