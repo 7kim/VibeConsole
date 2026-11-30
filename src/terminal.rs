@@ -4885,6 +4885,76 @@ impl Terminal {
         crate::note(&self.error);
         Ok(false)
     }
+    /// v7.9 ticket 13: `steps` with each saved step sequence run in place (its steps, nested
+    /// ones too) and each prompt-sequence step as that sequence's next prompt for `pad` (the
+    /// pad pressed keeps its own place; the user, 30 Nov 2026: "Per pad; step uses its pad"),
+    /// read from the saved config now. `advanced` collects the prompt sequences to move on
+    /// once sent; one already finished is left out and named, and a one-second hold of `pad`
+    /// starts them over.
+    fn expand_steps(
+        &mut self,
+        pad: Control,
+        steps: &[crate::actions::Step],
+        advanced: &mut Vec<(String, Vec<crate::actions::Action>)>,
+    ) -> Result<Vec<crate::actions::Step>> {
+        use crate::actions::{Place, Step};
+        if !steps
+            .iter()
+            .any(|s| matches!(s, Step::Run(_) | Step::NextPrompt(_)))
+        {
+            return Ok(steps.to_vec());
+        }
+        let config = mappings::load_config(&self.path)?;
+        let mut out = Vec::new();
+        let mut finished = Vec::new();
+        // The saved config refuses cycles; the depth bound only guards a hand-made one.
+        let mut stack = vec![(steps.to_vec(), 0usize)];
+        while let Some((mut rest, depth)) = stack.pop() {
+            if rest.is_empty() {
+                continue;
+            }
+            let step = rest.remove(0);
+            stack.push((rest, depth));
+            match step {
+                Step::Run(name) => {
+                    let inner = (config.step_sequences.iter())
+                        .find(|(n, _)| *n == name)
+                        .ok_or_else(|| format!("validation: saved step sequence {name} is gone"))?;
+                    if depth >= 16 {
+                        return Err("validation: saved step sequences nest too deep".into());
+                    }
+                    stack.push((inner.1.clone(), depth + 1));
+                }
+                Step::NextPrompt(name) => {
+                    let prompts = mappings::saved_sequence(&config, &name)
+                        .ok_or_else(|| format!("validation: prompt sequence {name} is gone"))?;
+                    // The same prompt sequence twice in one press takes two prompts.
+                    let taken = advanced.iter().filter(|(n, _)| *n == name).count();
+                    let at = (self
+                        .positions
+                        .current(Place::Step(pad, name.clone()), prompts))
+                    .map(|at| at + taken)
+                    .filter(|at| *at < prompts.len());
+                    match at {
+                        Some(at) => {
+                            out.push(Step::Do(prompts[at].clone()));
+                            advanced.push((name, prompts.to_vec()));
+                        }
+                        None => finished.push(name),
+                    }
+                }
+                step => out.push(step),
+            }
+        }
+        if !finished.is_empty() {
+            self.holds.press(pad, Instant::now());
+            self.notice = format!(
+                "Prompt sequence {} finished, so its step was skipped · hold this pad 1 s to start over",
+                finished.join(", ")
+            );
+        }
+        Ok(out)
+    }
     fn transition(&mut self, pad: Control, active: bool) -> Result<()> {
         let fired = self.fired(pad)?;
         self.transition_mapping(pad, active, fired.as_ref())
@@ -4951,6 +5021,19 @@ impl Terminal {
                     if action == crate::actions::Action::Nothing {
                         return Ok(()); // v7 ticket 111: a silenced built-in default
                     }
+                    // v7.9 ticket 13: saved step sequences run in place; a prompt sequence used
+                    // as a step sends its next prompt (its place moves on once sent).
+                    let mut advanced = Vec::new();
+                    let action = match action {
+                        crate::actions::Action::Sequence(steps) => {
+                            let steps = self.expand_steps(pad, &steps, &mut advanced)?;
+                            if steps.is_empty() {
+                                return Ok(()); // only finished prompt sequences: said already
+                            }
+                            crate::actions::Action::Sequence(steps)
+                        }
+                        action => action,
+                    };
                     // v7.9 ticket 25: a terminal session pauses the login service while it
                     // runs, so this one is the session to open.
                     if action == crate::actions::Action::OpenVibeConsole && !self.service() {
@@ -4964,6 +5047,12 @@ impl Terminal {
                     };
                     if let (Some(steps), Ok(_)) = (sequence, &submitted) {
                         self.positions.sent(pad, &steps);
+                    }
+                    if submitted.is_ok() {
+                        for (name, steps) in advanced {
+                            self.positions
+                                .sent(crate::actions::Place::Step(pad, name), &steps);
+                        }
                     }
                     let knob = fired.is_some_and(|m| {
                         matches!(
@@ -6114,6 +6203,14 @@ impl Terminal {
             match self.fired(pad).ok().flatten().map(|m| m.action) {
                 Some(crate::actions::Action::AppToggleQuit(path)) => {
                     self.submit_quiet(crate::actions::Action::AppQuit(path))
+                }
+                // v7.9 ticket 13: its prompt-sequence steps start over.
+                Some(crate::actions::Action::Sequence(_)) => {
+                    self.positions.restart_steps(pad);
+                    self.notice = format!(
+                        "{}: its prompt-sequence steps start over at their first prompt",
+                        self.name(pad)
+                    );
                 }
                 Some(
                     crate::actions::Action::PromptSequence(_)
@@ -8645,6 +8742,8 @@ fn sequence_menu(
             .map(|(i, step)| format!("{}. {}", i + 1, step.description()))
             .collect::<Vec<_>>();
         rows.extend(strings(&["Add step", "Done", "Cancel"]));
+        // v7.9 ticket 13: keep these steps by name, to use them as a step elsewhere.
+        rows.push("Save these steps by name (then any sequence can run them as one step)".into());
         let Some(index) = choose(
             ui,
             "Sequence steps (run in order; a failing step stops the rest)",
@@ -8654,6 +8753,11 @@ fn sequence_menu(
             return Ok(None);
         };
         match index.checked_sub(steps.len()) {
+            Some(3) => {
+                if let Err(error) = save_step_sequence(ui, path, &steps) {
+                    not_saved(ui, &error)?;
+                }
+            }
             Some(0) if steps.len() < 32 => {
                 // v7.8 ticket 16: every family but knobs and sequences.
                 let Some(kind) = choose(
@@ -8674,6 +8778,8 @@ fn sequence_menu(
                         "T3 Code",
                         "herdr agent",
                         "tmux agent",
+                        "Saved step sequence (runs its steps here)",
+                        "Prompt sequence (sends its next prompt, as a tap on it does)",
                     ]),
                 )?
                 else {
@@ -8714,13 +8820,46 @@ fn sequence_menu(
                         choose(ui, "Focus which herdr agent?", &agents)?
                             .map(|i| Step::Do(Action::HerdrFocus(agents[i].clone())))
                     }
-                    _ => {
+                    13 => {
                         let windows = (mappings::load_config(path)?.agents.into_iter())
                             .filter(|a| a.host == mappings::Host::Tmux)
                             .map(|a| a.window)
                             .collect::<Vec<_>>();
                         choose(ui, "Go to which tmux agent?", &windows)?
                             .map(|i| Step::Do(Action::TmuxJump(windows[i].clone())))
+                    }
+                    // v7.9 ticket 13: by saved name; the saved config refuses a cycle.
+                    14 => {
+                        let names = (mappings::load_config(path)?.step_sequences.into_iter())
+                            .map(|(n, _)| n)
+                            .collect::<Vec<_>>();
+                        if names.is_empty() {
+                            choose(
+                                ui,
+                                "No saved step sequences yet: build one, then \"Save these steps by name\".",
+                                &strings(&["Back"]),
+                            )?;
+                            None
+                        } else {
+                            choose(ui, "Run which saved step sequence?", &names)?
+                                .map(|i| Step::Run(names[i].clone()))
+                        }
+                    }
+                    _ => {
+                        let names = (mappings::load_config(path)?.sequences.into_iter())
+                            .map(|(n, _)| n)
+                            .collect::<Vec<_>>();
+                        if names.is_empty() {
+                            choose(
+                                ui,
+                                "No saved prompt sequences yet (Prompt sequence family › save one).",
+                                &strings(&["Back"]),
+                            )?;
+                            None
+                        } else {
+                            choose(ui, "Send the next prompt of which prompt sequence?", &names)?
+                                .map(|i| Step::NextPrompt(names[i].clone()))
+                        }
                     }
                 };
                 if let Some(step) = step {
@@ -8746,6 +8885,46 @@ fn sequence_menu(
             },
         }
     }
+}
+
+/// v7.9 ticket 13: keep `steps` in the saved step sequences under a name (asks before
+/// replacing one); the whole config is checked, so a cycle is refused by name and the last
+/// valid file stays.
+fn save_step_sequence(ui: &mut impl Ui, path: &Path, steps: &[crate::actions::Step]) -> Result<()> {
+    if steps.is_empty() {
+        return Err("add at least one step".into());
+    }
+    let Some(name) = text_entry(ui, "Name for these steps (letters, digits, - and _)", "")? else {
+        return Ok(());
+    };
+    let name = name.trim().to_owned();
+    if !mappings::simple_name(&name) {
+        return Err("validation: a saved step sequence's name is letters, digits, - and _".into());
+    }
+    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    match config.step_sequences.iter().position(|(n, _)| *n == name) {
+        Some(at) => {
+            if question(
+                ui,
+                &format!(
+                    "Replace saved step sequence {name}? Every sequence that runs it changes too."
+                ),
+                &strings(&["Cancel", "Replace"]),
+            )? != Some(1)
+            {
+                return Ok(());
+            }
+            config.step_sequences[at].1 = steps.to_vec();
+        }
+        None => config.step_sequences.push((name.clone(), steps.to_vec())),
+    }
+    mappings::save_config(path, &config).map_err(|e| format!("validation: {e}"))?;
+    choose(
+        ui,
+        &format!("Saved as {name}: Add step › Saved step sequence runs it."),
+        &strings(&["Back"]),
+    )?;
+    Ok(())
 }
 
 /// A tmux window name made from a mapping's display name, e.g. "Bank A Pad 1" → "Bank-A-Pad-1".
@@ -31241,6 +31420,94 @@ mod tests {
             ui.run_state().starts_with("paused: Enter on Live ❚❚ Pause"),
             "{}",
             ui.run_state()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 13: a press runs a saved step sequence's steps in place (nested ones too)
+    /// and sends a prompt sequence's next prompt, from the place of the pad pressed (the user,
+    /// 30 Nov 2026: "Per pad; step uses its pad"): a tap on the prompt sequence's own pad keeps
+    /// its own place; a finished one is skipped and named; a one-second hold starts it over.
+    #[test]
+    fn saved_sequences_run_in_place_and_steps_keep_their_pads_place() {
+        use crate::actions::{Action, Step, Target};
+        let (dir, mut ui, ran, [a, b, ..]) = configure_session("steps-in-steps");
+        let path = dir.join("mappings.tsv");
+        let keys = |k: &str| Step::Keys(vec![k.into()]);
+        let prompt = |file: &str| Action::Prompt {
+            file: file.into(),
+            target: Target::Focused { shift: false },
+            enter: true,
+        };
+        let mut config = mappings::load_config(&path).unwrap();
+        config.sequences = vec![(
+            "notes".into(),
+            vec![prompt("plan"), prompt("review"), prompt("ship")],
+        )];
+        config.step_sequences = vec![
+            ("inner".into(), vec![keys("F2"), keys("F3")]),
+            (
+                "outer".into(),
+                vec![Step::Run("inner".into()), Step::NextPrompt("notes".into())],
+            ),
+        ];
+        mappings::save_config(&path, &config).unwrap();
+        let nested = Mapping::new_action(
+            a,
+            mappings::Input::Pad,
+            Action::Sequence(vec![keys("F1"), Step::Run("outer".into()), keys("F4")]),
+        )
+        .unwrap();
+        let tap = Mapping::new_action(
+            b,
+            mappings::Input::Pad,
+            Action::SavedSequence("notes".into()),
+        )
+        .unwrap();
+        let sent = |ui: &mut Terminal, m: &Mapping| {
+            ui.transition_mapping(m.control, true, Some(m)).unwrap();
+            ran.recv_timeout(Duration::from_secs(2)).ok()
+        };
+        assert_eq!(
+            sent(&mut ui, &nested),
+            Some(Action::Sequence(vec![
+                keys("F1"),
+                keys("F2"),
+                keys("F3"),
+                Step::Do(prompt("plan")),
+                keys("F4"),
+            ])),
+            "in order, nested steps in place, the first prompt"
+        );
+        assert_eq!(
+            sent(&mut ui, &tap),
+            Some(prompt("plan")),
+            "the tap pad keeps its own place"
+        );
+        let second = sent(&mut ui, &nested).unwrap();
+        assert!(
+            matches!(&second, Action::Sequence(s) if s[3] == Step::Do(prompt("review"))),
+            "{second:?}"
+        );
+        assert_eq!(sent(&mut ui, &tap), Some(prompt("review")));
+        sent(&mut ui, &nested); // ship
+        // Finished: the step is skipped and named; the rest still runs.
+        let fourth = sent(&mut ui, &nested).unwrap();
+        assert_eq!(
+            fourth,
+            Action::Sequence(vec![keys("F1"), keys("F2"), keys("F3"), keys("F4")])
+        );
+        assert!(
+            ui.notice.contains("Prompt sequence notes finished"),
+            "{}",
+            ui.notice
+        );
+        // A one-second hold of that pad starts its steps over.
+        ui.positions.restart_steps(a);
+        let again = sent(&mut ui, &nested).unwrap();
+        assert!(
+            matches!(&again, Action::Sequence(s) if s[3] == Step::Do(prompt("plan"))),
+            "{again:?}"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

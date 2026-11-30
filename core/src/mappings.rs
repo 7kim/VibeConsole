@@ -739,6 +739,8 @@ pub struct Config {
     pub favourites: Vec<String>,
     /// v7 ticket 116 (config v25): prompt sequences saved by name, each its steps.
     pub sequences: Vec<(String, Vec<crate::actions::Action>)>,
+    /// v7.9 ticket 13 (mappings.json v8): step sequences saved by name, used as a step.
+    pub step_sequences: Vec<(String, Vec<crate::actions::Step>)>,
     /// v7.7 ticket 149 (config v33): the screen's theme and views, and what the AI tab asks.
     pub look: Look,
     /// v7.8 ticket 25 (devices.json v5): named speaker, mic and card-mode combos.
@@ -1159,6 +1161,86 @@ pub(crate) fn validate_sequences(
             .into());
         }
         crate::actions::Action::PromptSequence(steps.clone()).validate()?;
+    }
+    Ok(())
+}
+/// v7.9 ticket 13: the saved step sequences: unique simple names, valid steps; every
+/// `run:` step (in the library, any mapping or profile) names a saved step sequence and every
+/// `next-prompt:` step a saved prompt sequence; none contains itself, directly or through
+/// others (the cycle is named).
+pub(crate) fn step_sequences_fit(config: &Config) -> Result<()> {
+    use crate::actions::{Action, Step};
+    let library = &config.step_sequences;
+    let mut seen = HashSet::new();
+    for (name, steps) in library {
+        if !simple_name(name) || !seen.insert(name.as_str()) {
+            return Err(format!(
+                "saved step sequence {name:?}: a unique name of letters, digits, - and _"
+            )
+            .into());
+        }
+        if steps.is_empty() {
+            return Err(format!("saved step sequence {name}: it has no steps").into());
+        }
+        Action::Sequence(steps.clone()).validate()?;
+    }
+    let mapped = (config.mappings.iter())
+        .chain(config.profiles.iter().flat_map(|p| &p.mappings))
+        .filter_map(|m| match &m.action {
+            Action::Sequence(steps) | Action::PressSequence(steps) => {
+                Some((m.control.label(), steps))
+            }
+            _ => None,
+        });
+    let owners = (library.iter())
+        .map(|(name, steps)| (format!("saved step sequence {name}"), steps))
+        .chain(mapped);
+    for (owner, steps) in owners {
+        for step in steps {
+            match step {
+                Step::Run(n) if !library.iter().any(|(l, _)| l == n) => {
+                    return Err(format!(
+                        "{owner} runs saved step sequence {n}, which doesn't exist"
+                    )
+                    .into());
+                }
+                Step::NextPrompt(n) if saved_sequence(config, n).is_none() => {
+                    return Err(format!(
+                        "{owner} sends the next prompt of {n}, which doesn't exist"
+                    )
+                    .into());
+                }
+                _ => {}
+            }
+        }
+    }
+    // Depth-first along `run:` steps; the path so far names the cycle.
+    fn walk<'a>(
+        name: &'a str,
+        library: &'a [(String, Vec<crate::actions::Step>)],
+        path: &mut Vec<&'a str>,
+    ) -> Result<()> {
+        if let Some(at) = path.iter().position(|n| *n == name) {
+            let mut cycle = path[at..].to_vec();
+            cycle.push(name);
+            return Err(format!(
+                "saved step sequences can't contain themselves: {}",
+                cycle.join(" → ")
+            )
+            .into());
+        }
+        path.push(name);
+        let steps = library.iter().find(|(n, _)| n == name).map(|(_, s)| s);
+        for step in steps.into_iter().flatten() {
+            if let crate::actions::Step::Run(next) = step {
+                walk(next, library, path)?;
+            }
+        }
+        path.pop();
+        Ok(())
+    }
+    for (name, _) in library {
+        walk(name, library, &mut Vec::new())?;
     }
     Ok(())
 }
@@ -2835,6 +2917,7 @@ impl Config {
             lock: None,
             favourites: Vec::new(),
             sequences: Vec::new(),
+            step_sequences: Vec::new(),
             look: Look {
                 theme: String::new(),
                 agent_cards: false,
@@ -4232,6 +4315,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         lock,
         favourites,
         sequences,
+        step_sequences: Vec::new(), // the TSV never held them
         look,
         sound_combos: Vec::new(), // the TSV never held them
     })
@@ -4467,6 +4551,7 @@ pub fn serialize_config(config: &Config) -> Result<String> {
     config.idle.validate()?;
     layer_button_free(config)?;
     presses_fit(config)?;
+    step_sequences_fit(config)?;
     if config.tuning.hard_point.is_none()
         && config
             .mappings

@@ -1,9 +1,10 @@
 {
-  "version": 7,
+  "version": 8,
   "vars": [],
   "mappings": [],
   "profiles": [],
   "lock": null,
   "favourites": [],
-  "sequences": []
+  "sequences": [],
+  "step_sequences": []
 }
