@@ -3311,6 +3311,7 @@ impl Terminal {
                         row(6),
                         row(16), // Hard point (v7.8 ticket 29)
                         row(12), // Layer 2 button (v7.8 ticket 23)
+                        row(17), // Restore Xbox button defaults (v7.9 ticket 19)
                         head("Feedback"),
                         row(2),
                         row(13), // Rumble strength, length, Test rumble (v7.8 ticket 24)
@@ -6853,7 +6854,16 @@ impl Terminal {
                         continue;
                     }
                 }
-                let (action, gesture) = self.guide.event(event, Instant::now());
+                // v7.9 ticket 19: an Xbox-button assignment (this program, layer and
+                // profile) replaces the built-in gesture; so does Detect or a Learn page,
+                // which show the button as pressed.
+                let builtin = match event {
+                    Event::Press(c) if crate::gamepad::is_guide(*c) => {
+                        !self.detecting && self.speed.is_none() && self.fired(*c)?.is_none()
+                    }
+                    _ => true,
+                };
+                let (action, gesture) = self.guide.event(event, Instant::now(), builtin);
                 if let Some(action) = action {
                     if let Err(error) = self.guide_action(action) {
                         self.error = format!("Profile switch failed: {error}");
@@ -11515,7 +11525,25 @@ fn tuning_items(ui: &impl Ui, config: &mappings::Config) -> Vec<String> {
                 |value| format!("{value}%")
             )
         ),
+        // v7.9 ticket 19
+        match xbox_button_assignments(config) {
+            0 => {
+                "Restore Xbox button defaults: built in (D-pad cycles profiles, hold locks)".into()
+            }
+            n => format!("Restore Xbox button defaults: {n} assignment(s) replace them"),
+        },
     ]
+}
+
+/// v7.9 ticket 19: an assignment of the Xbox button (any program, layer or app profile).
+fn is_xbox_button(m: &Mapping) -> bool {
+    mappings::gamepad_context(m.context) && crate::gamepad::is_guide(m.control)
+}
+fn xbox_button_assignments(config: &mappings::Config) -> usize {
+    (config.mappings.iter())
+        .chain(config.profiles.iter().flat_map(|p| &p.mappings))
+        .filter(|m| is_xbox_button(m))
+        .count()
 }
 
 /// v7.9 ticket 11: the layer buttons as "LB (layer 2), RB (layer 3)".
@@ -11680,6 +11708,33 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
                 return Ok(());
             };
             config.tuning.hard_point = Some(u8::try_from(value)?);
+        }
+        // v7.9 ticket 19: clear every Xbox-button assignment, after a confirm, in one save.
+        Some(17) => {
+            let n = xbox_button_assignments(&config);
+            let builtin = "the D-pad cycles profiles while it's held, and held alone for 1 s it toggles the lock";
+            if n == 0 {
+                choose(
+                    ui,
+                    &format!("The Xbox button has no assignment: {builtin}."),
+                    &strings(&["Back"]),
+                )?;
+                return Ok(());
+            }
+            let asked = question(
+                ui,
+                &format!(
+                    "Restore Xbox button defaults? Its {n} assignment(s) in every program, layer and profile are cleared; then {builtin}."
+                ),
+                &strings(&["Yes, restore", "Cancel"]),
+            )?;
+            if asked != Some(0) {
+                return Ok(());
+            }
+            config.mappings.retain(|m| !is_xbox_button(m));
+            for profile in &mut config.profiles {
+                profile.mappings.retain(|m| !is_xbox_button(m));
+            }
         }
         Some(3) => {
             // v7.9 ticket 10: each Xbox program has its own mouse stick.
@@ -18607,6 +18662,86 @@ mod tests {
             .map(|b| u8::from_str_radix(b, 16).unwrap())
             .collect::<Vec<_>>();
         (1, bytes.try_into().unwrap())
+    }
+
+    /// v7.9 ticket 19: Learn shows the Xbox button and saves an assignment for it like any
+    /// button; Xbox tuning counts its assignments (also in an app profile), and "Restore Xbox
+    /// button defaults" clears every one after a confirm, in one save.
+    #[test]
+    fn the_xbox_button_is_learned_and_restoring_its_defaults_clears_it() {
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-guide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let xbox = Control::button(10); // the Xbox button (gamepad::BUTTONS)
+        // "Learn an Xbox button", the Xbox button, layer 1, a Ctrl shortcut, save, finish.
+        let mut keys = vec![Down, Down, Down, Down, Enter, Enter];
+        keys.extend([Enter, Enter, Enter, Space, Enter]);
+        keys.extend(std::iter::repeat_n(Down, 7));
+        keys.extend([Enter, Enter, Enter, Enter, Tab, Tab, Enter]);
+        let mut ui = Script {
+            keys: keys.into(),
+            pads: vec![xbox].into(),
+            xbox: true,
+            ..Default::default()
+        };
+        let result = configure(&mut ui, &path, &mut Vec::new());
+        let screens = ui.screens.join("\n----\n");
+        assert!(
+            result.is_ok() && ui.keys.is_empty(),
+            "{result:?}\n{screens}"
+        );
+        assert!(screens.contains("Xbox Xbox"), "{screens}");
+        let mut config = mappings::load_config(&path).unwrap();
+        assert_eq!(
+            (config.mappings.iter())
+                .map(|m| (m.control, m.context))
+                .collect::<Vec<_>>(),
+            [(xbox, mappings::GAMEPAD_CONTEXT)],
+            "saved for the Xbox button"
+        );
+        let mut in_profile = config.mappings[0].clone();
+        in_profile.keys = vec!["F5".into()];
+        config.profiles.push(mappings::Profile {
+            name: "Editor".into(),
+            apps: vec!["org.gnome.TextEditor".into()],
+            mappings: vec![in_profile],
+        });
+        mappings::save_config(&path, &config).unwrap();
+        let row = |ui: &Script| {
+            let rows = tuning_items(ui, &mappings::load_config(&path).unwrap());
+            let at = rows
+                .iter()
+                .position(|r| r.starts_with("Restore Xbox button"))
+                .unwrap();
+            (at, rows[at].clone())
+        };
+        let (at, text) = row(&ui);
+        assert_eq!(
+            text,
+            "Restore Xbox button defaults: 2 assignment(s) replace them"
+        );
+        ui.screens.clear();
+        ui.keys = [Enter].into(); // the safe row: Cancel
+        tuning_choice(&mut ui, &path, at).unwrap();
+        assert!(
+            ui.screens[0]
+                .contains("Its 2 assignment(s) in every program, layer and profile are cleared"),
+            "{:?}",
+            ui.screens
+        );
+        assert_eq!(row(&ui).1, text, "cancel changes nothing");
+        ui.keys = [Up, Enter].into(); // Yes, restore
+        tuning_choice(&mut ui, &path, at).unwrap();
+        let config = mappings::load_config(&path).unwrap();
+        assert!(config.mappings.is_empty() && config.profiles[0].mappings.is_empty());
+        assert_eq!(
+            row(&ui).1,
+            "Restore Xbox button defaults: built in (D-pad cycles profiles, hold locks)"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// v7 ticket 45: every Learn page takes whatever control is pressed or moved and goes on
