@@ -333,7 +333,7 @@ trait Ui {
     fn learn_piano(&mut self) -> Result<Option<Control>> {
         Err("piano learning unavailable".into())
     }
-    fn record(&mut self) -> Result<Vec<String>> {
+    fn record(&mut self) -> Result<Vec<crate::actions::Step>> {
         Err("recording unavailable; use Select keys".into())
     }
     /// Settings -> Login service; the session overrides this with systemctl (ticket 21).
@@ -8222,11 +8222,11 @@ impl Ui for Terminal {
             },
         )
     }
-    fn record(&mut self) -> Result<Vec<String>> {
+    fn record(&mut self) -> Result<Vec<crate::actions::Step>> {
         self.detecting(|ui| {
-            ui.draw("Recording for up to 60 seconds. Release all keys, then press and release ONE chord.\nPhysical shortcuts also reach the desktop. Escape is recordable; Ctrl+C quits (select it via menus).\nCapture closes before Use / Record again / Cancel.")?;
-            let mut capture = crate::recording::Capture::open()?;
+            ui.draw("Release all keys, then type. Stop after 2 seconds of quiet or press Enter twice.\nPhysical shortcuts also reach the desktop. Escape is recordable. Ctrl+C quits (use Select keys for it).\nCapture closes before Use / Record again / Back.")?;
             let result = (|| {
+                let mut capture = crate::recording::Capture::open()?;
                 loop {
                     ui.tick()?;
                     if let Some(keys) = capture.poll()? {
@@ -8235,7 +8235,6 @@ impl Ui for Terminal {
                     ui.byte(20)?; // discard terminal text; physical events supply identities
                 }
             })();
-            drop(capture);
             // Discard pass-through bytes on success, cancellation, and capture failures.
             // SAFETY: borrowed terminal descriptor, flush input only.
             unsafe {
@@ -8734,7 +8733,7 @@ fn sequence_menu(
     path: &Path,
     mut steps: Vec<crate::actions::Step>,
 ) -> Result<Option<Vec<crate::actions::Step>>> {
-    use crate::actions::{Action, Step};
+    use crate::actions::{Action, MAX_SEQUENCE_STEPS, Step};
     loop {
         let mut rows = steps
             .iter()
@@ -8758,7 +8757,7 @@ fn sequence_menu(
                     not_saved(ui, &error)?;
                 }
             }
-            Some(0) if steps.len() < 32 => {
+            Some(0) if steps.len() < MAX_SEQUENCE_STEPS => {
                 // v7.8 ticket 16: every family but knobs and sequences.
                 let Some(kind) = choose(
                     ui,
@@ -8785,6 +8784,23 @@ fn sequence_menu(
                 else {
                     continue;
                 };
+                if kind == 4 {
+                    if let Some(shortcut) = shortcut(ui, &[])? {
+                        let added = match shortcut {
+                            ShortcutInput::Selected(keys) => vec![Step::Keys(keys)],
+                            ShortcutInput::Recorded(steps) => steps,
+                        };
+                        if steps.len() + added.len() <= MAX_SEQUENCE_STEPS {
+                            steps.extend(added);
+                        } else {
+                            not_saved(
+                                ui,
+                                &format!("a sequence holds at most {MAX_SEQUENCE_STEPS} steps"),
+                            )?;
+                        }
+                    }
+                    continue;
+                }
                 let step = match kind {
                     0 => {
                         let names = mappings::load_config(path)?
@@ -8797,7 +8813,6 @@ fn sequence_menu(
                     1 => prompt_action(ui, path, None, false)?.map(Step::Do),
                     2 => command_action(ui, None)?.map(Step::Do),
                     3 => action_menu(ui, 1, mappings::Input::Pad, None, false, None)?.map(Step::Do),
-                    4 => shortcut(ui, &[])?.map(Step::Keys),
                     5 => number(ui, "Wait (milliseconds)", 1000, 100, 60000)?
                         .map(|ms| Step::Wait(ms as u16)),
                     6 => action_menu(ui, 2, mappings::Input::Pad, None, false, None)?.map(Step::Do),
@@ -8867,7 +8882,9 @@ fn sequence_menu(
                     steps.push(step);
                 }
             }
-            Some(0) => return Err("a sequence holds at most 32 steps".into()),
+            Some(0) => {
+                return Err(format!("a sequence holds at most {MAX_SEQUENCE_STEPS} steps").into());
+            }
             Some(1) if steps.is_empty() => return Err("add at least one step".into()),
             Some(1) => return Ok(Some(steps)),
             Some(_) => return Ok(None),
@@ -14606,7 +14623,12 @@ fn select_keys(ui: &mut impl Ui, saved: &[String]) -> Result<Option<Vec<String>>
     }
 }
 
-fn shortcut(ui: &mut impl Ui, saved: &[String]) -> Result<Option<Vec<String>>> {
+enum ShortcutInput {
+    Selected(Vec<String>),
+    Recorded(Vec<crate::actions::Step>),
+}
+
+fn shortcut(ui: &mut impl Ui, saved: &[String]) -> Result<Option<ShortcutInput>> {
     let saved_line = if saved.is_empty() {
         String::new()
     } else {
@@ -14620,12 +14642,12 @@ fn shortcut(ui: &mut impl Ui, saved: &[String]) -> Result<Option<Vec<String>>> {
         )? {
             Some(0) => {
                 if let Some(keys) = select_keys(ui, saved)? {
-                    return Ok(Some(keys));
+                    return Ok(Some(ShortcutInput::Selected(keys)));
                 }
             }
             Some(1) => loop {
-                let keys = match ui.record() {
-                    Ok(keys) => keys,
+                let steps = match ui.record() {
+                    Ok(steps) => steps,
                     Err(error) => {
                         choose(
                             ui,
@@ -14637,12 +14659,20 @@ fn shortcut(ui: &mut impl Ui, saved: &[String]) -> Result<Option<Vec<String>>> {
                         break;
                     }
                 };
+                let captured = steps
+                    .iter()
+                    .filter_map(|step| match step {
+                        crate::actions::Step::Keys(keys) => Some(keys.join("+")),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 match question(
                     ui,
-                    &format!("Captured: {}{saved_line}", keys.join("+")),
+                    &format!("Captured: {captured}{saved_line}"),
                     &strings(&["Use", "Record again", "Back"]),
                 )? {
-                    Some(0) => return Ok(Some(keys)),
+                    Some(0) => return Ok(Some(ShortcutInput::Recorded(steps))),
                     Some(1) => continue,
                     _ => break,
                 }
@@ -14658,6 +14688,7 @@ fn shortcut_mapping(
     input: mappings::Input,
     saved: Option<&Mapping>,
 ) -> Result<Option<Mapping>> {
+    use crate::actions::{Action, Step};
     let saved_behavior = saved.and_then(|m| match m.behavior {
         mappings::Behavior::Hold => Some(0),
         mappings::Behavior::Toggle => Some(1),
@@ -14665,8 +14696,27 @@ fn shortcut_mapping(
         _ => None,
     });
     loop {
-        let Some(keys) = shortcut(ui, saved.map_or(&[], |m| &m.keys))? else {
-            return Ok(None);
+        let keys = match shortcut(ui, saved.map_or(&[], |m| &m.keys))? {
+            Some(ShortcutInput::Selected(keys)) => keys,
+            Some(ShortcutInput::Recorded(steps))
+                if matches!(input, mappings::Input::Pad | mappings::Input::Piano) =>
+            {
+                return Mapping::new_action(pad, input, Action::Sequence(steps))
+                    .map(Some)
+                    .map_err(stage("validation"));
+            }
+            Some(ShortcutInput::Recorded(steps)) => match steps.as_slice() {
+                [Step::Keys(keys)] => keys.clone(),
+                _ => {
+                    choose(
+                        ui,
+                        "Knobs and joysticks can use one chord. Assign a recording with multiple chords to a pad, button or piano key.",
+                        &strings(&["Back"]),
+                    )?;
+                    continue;
+                }
+            },
+            None => return Ok(None),
         };
         let behavior = match input {
             mappings::Input::Knob { .. } | mappings::Input::RelativeKnob { .. } => "pulse",
@@ -18812,7 +18862,7 @@ mod tests {
         lookup: (String, Option<PathBuf>, Option<PathBuf>),
         keys: VecDeque<Key>,
         pads: VecDeque<Control>,
-        recordings: VecDeque<Result<Vec<String>>>,
+        recordings: VecDeque<Result<Vec<crate::actions::Step>>>,
         screens: Vec<String>,
         /// Knob/joystick learning results, in order; empty means learning fails.
         motions: VecDeque<(Control, mappings::Input, String)>,
@@ -19041,7 +19091,7 @@ mod tests {
                 )
             })))
         }
-        fn record(&mut self) -> Result<Vec<String>> {
+        fn record(&mut self) -> Result<Vec<crate::actions::Step>> {
             self.recordings
                 .pop_front()
                 .expect("recording script exhausted")
@@ -21027,23 +21077,84 @@ mod tests {
     }
 
     #[test]
+    fn recording_saves_typed_chords_on_idle_or_two_enters() {
+        use crate::actions::{Action, Step};
+        use evdev::KeyCode;
+        let now = Instant::now();
+        let keys = |names: &[&str]| Step::Keys(names.iter().map(|name| (*name).into()).collect());
+        let expected = vec![keys(&["Shift", "T"]), keys(&["Shift", "H"]), keys(&["E"])];
+        for enter_twice in [false, true] {
+            let mut typing = crate::recording::Typing::new(Default::default(), now);
+            for (key, value) in [
+                (KeyCode::KEY_LEFTSHIFT, 1),
+                (KeyCode::KEY_T, 1),
+                (KeyCode::KEY_H, 1),
+                (KeyCode::KEY_H, 2),
+                (KeyCode::KEY_T, 0),
+                (KeyCode::KEY_H, 0),
+                (KeyCode::KEY_LEFTSHIFT, 0),
+                (KeyCode::KEY_E, 1),
+                (KeyCode::KEY_E, 0),
+            ] {
+                assert!(typing.event(0, key, value, now).unwrap().is_none());
+            }
+            let steps = if enter_twice {
+                for value in [1, 2, 0, 1] {
+                    assert!(
+                        typing
+                            .event(0, KeyCode::KEY_ENTER, value, now)
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                typing.event(0, KeyCode::KEY_ENTER, 0, now).unwrap()
+            } else {
+                assert!(
+                    typing
+                        .idle(now + Duration::from_millis(1999))
+                        .unwrap()
+                        .is_none()
+                );
+                typing.idle(now + Duration::from_secs(2)).unwrap()
+            };
+            let mut ui = Script {
+                keys: [Key::Down, Key::Enter, Key::Enter].into(),
+                recordings: [Ok(steps.unwrap())].into(),
+                ..Default::default()
+            };
+            let pad = Control::from_note(10, 36).unwrap();
+            let mapping = shortcut_mapping(&mut ui, pad, mappings::Input::Pad, None)
+                .unwrap()
+                .unwrap();
+            assert!(ui.screens.iter().any(|s| s.contains("Shift+T, Shift+H, E")));
+            assert_eq!(mapping.action, Action::Sequence(expected.clone()));
+            assert!(ui.keys.is_empty());
+        }
+    }
+
+    #[test]
     fn recording_review_retry_cancel_and_permission_fallback_stay_outside_capture() {
+        use crate::actions::Step;
         use Key::*;
         let mut ui = Script {
             keys: [Down, Enter, Down, Enter, Enter].into(),
             pads: VecDeque::new(),
             recordings: [
-                Ok(vec!["Ctrl".into(), "K".into()]),
-                Ok(vec!["Shift".into()]),
+                Ok(vec![Step::Keys(vec!["Ctrl".into(), "K".into()])]),
+                Ok(vec![Step::Keys(vec!["Shift".into(), "T".into()])]),
             ]
             .into(),
             ..Default::default()
         };
-        assert_eq!(shortcut(&mut ui, &[]).unwrap().unwrap(), ["Shift"]);
+        assert!(matches!(
+            shortcut(&mut ui, &[]).unwrap(),
+            Some(ShortcutInput::Recorded(steps))
+                if steps == [Step::Keys(vec!["Shift".into(), "T".into()])]
+        ));
         assert!(ui.recordings.is_empty());
         assert!(ui.keys.is_empty());
         ui.keys = [Down, Enter, Escape, Escape].into();
-        ui.recordings = [Ok(vec!["Escape".into()])].into();
+        ui.recordings = [Ok(vec![Step::Keys(vec!["Escape".into()])])].into();
         assert!(shortcut(&mut ui, &[]).unwrap().is_none());
         assert!(ui.keys.is_empty());
         ui.keys = [Down, Enter, Enter, Enter, Escape, Escape].into();

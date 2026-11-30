@@ -42,7 +42,7 @@ pub fn paste_keys(shift: bool) -> Vec<KeyCode> {
     keys
 }
 
-fn modifier(key: KeyCode) -> bool {
+pub(crate) fn modifier(key: KeyCode) -> bool {
     matches!(
         key,
         KeyCode::KEY_LEFTCTRL

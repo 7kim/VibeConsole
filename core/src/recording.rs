@@ -1,54 +1,112 @@
+use crate::actions::{MAX_SEQUENCE_STEPS, Step};
 use crate::{Result, keyboard, mappings};
 use evdev::{EventType, KeyCode, raw_stream::RawDevice};
 use std::collections::HashSet;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
-#[derive(Default)]
-struct Chord {
+const QUIET: Duration = Duration::from_secs(2);
+
+pub struct Typing {
     down: HashSet<(usize, KeyCode)>,
-    armed: bool,
-    keys: Vec<String>,
-    releasing: bool,
+    activity: Option<Instant>,
+    steps: Vec<Step>,
+    ending_on_release: Option<(usize, KeyCode)>,
 }
-impl Chord {
-    fn event(&mut self, device: usize, code: KeyCode, value: i32) -> Result<Option<Vec<String>>> {
-        if value == 2 {
-            return Ok(None);
-        } // autorepeat
+
+impl Typing {
+    pub fn new(down: HashSet<(usize, KeyCode)>, now: Instant) -> Self {
+        Self {
+            activity: down.is_empty().then_some(now),
+            down,
+            steps: Vec::new(),
+            ending_on_release: None,
+        }
+    }
+
+    pub fn event(
+        &mut self,
+        device: usize,
+        code: KeyCode,
+        value: i32,
+        now: Instant,
+    ) -> Result<Option<Vec<Step>>> {
         let identity = (device, code);
+        if let Some(ending) = self.ending_on_release {
+            // Let the second Enter come up before the review can receive terminal input.
+            return if identity == ending && value == 0 {
+                self.finish().map(Some)
+            } else {
+                Ok(None)
+            };
+        }
+
         match value {
-            1 if self.down.insert(identity) => {
-                if !self.armed {
-                    return Ok(None);
-                }
-                let name = mappings::key_groups()
-                    .into_iter()
-                    .flat_map(|(_, keys)| keys)
-                    .find(|name| keyboard::key_code(name).ok() == Some(code))
-                    .ok_or_else(|| format!("unsupported physical key {code:?}; use Select keys"))?;
-                if self.releasing {
-                    return Err("multiple overlapping shortcuts detected; record one chord or use Select keys".into());
-                }
-                if !self.keys.contains(&name) {
-                    self.keys.push(name);
+            0 if self.down.remove(&identity) => {
+                if self.activity.is_some() || self.down.is_empty() {
+                    self.activity = Some(now);
                 }
             }
-            0 => {
-                self.down.remove(&identity);
-                if self.armed && !self.keys.is_empty() {
-                    self.releasing = true;
-                }
-                if self.down.is_empty() {
-                    if !self.keys.is_empty() {
-                        return Ok(Some(mappings::parse_shortcut(&self.keys.join("+"))?));
-                    }
-                    self.armed = true;
+            1 if self.down.insert(identity) && self.activity.is_some() => {
+                self.activity = Some(now);
+                if !keyboard::modifier(code) {
+                    self.press(code, identity)?;
                 }
             }
-            _ => {}
+            _ => {} // Ignore autorepeat and unmatched releases.
         }
         Ok(None)
+    }
+
+    fn press(&mut self, code: KeyCode, identity: (usize, KeyCode)) -> Result<()> {
+        let mut groups = mappings::key_groups().into_iter();
+        let mut keys = groups.next().unwrap().1;
+        keys.retain(|name| {
+            keyboard::key_code(name)
+                .is_ok_and(|modifier| self.down.iter().any(|&(_, key)| key == modifier))
+        });
+        let name = groups
+            .flat_map(|(_, keys)| keys)
+            .find(|name| keyboard::key_code(name).ok() == Some(code))
+            .ok_or_else(|| format!("unsupported physical key {code:?}; use Select keys"))?;
+        let bare_enter = keys.is_empty() && code == KeyCode::KEY_ENTER;
+        if bare_enter && matches!(self.steps.last(), Some(Step::Keys(keys)) if keys == &["Enter"]) {
+            self.steps.pop();
+            self.ending_on_release = Some(identity);
+            return Ok(());
+        }
+        // Allow a pending Enter beyond the limit so it can still become the stop gesture.
+        if self.steps.len() >= MAX_SEQUENCE_STEPS + usize::from(bare_enter) {
+            return Err(
+                format!("a recording can hold at most {MAX_SEQUENCE_STEPS} keystrokes").into(),
+            );
+        }
+        keys.push(name);
+        self.steps.push(Step::Keys(keys));
+        Ok(())
+    }
+
+    pub fn idle(&mut self, now: Instant) -> Result<Option<Vec<Step>>> {
+        if self.ending_on_release.is_none()
+            && self
+                .activity
+                .is_some_and(|last| now.duration_since(last) >= QUIET)
+        {
+            return self.finish().map(Some);
+        }
+        Ok(None)
+    }
+
+    fn finish(&mut self) -> Result<Vec<Step>> {
+        if self.steps.is_empty() {
+            return Err("no keys recorded; type a key or use Select keys".into());
+        }
+        if self.steps.len() > MAX_SEQUENCE_STEPS {
+            return Err(
+                format!("a recording can hold at most {MAX_SEQUENCE_STEPS} keystrokes").into(),
+            );
+        }
+        Ok(std::mem::take(&mut self.steps))
     }
 }
 
@@ -112,13 +170,13 @@ pub fn permissions() -> Result<usize> {
 
 pub struct Capture {
     devices: Vec<RawDevice>,
-    chord: Chord,
+    typing: Typing,
     deadline: Instant,
 }
 impl Capture {
     pub fn open() -> Result<Self> {
         let mut devices = devices()?;
-        let mut chord = Chord::default();
+        let mut down = HashSet::new();
         for (index, device) in devices.iter_mut().enumerate() {
             // Discard pre-recording traffic before the current-key snapshot.
             loop {
@@ -132,19 +190,18 @@ impl Capture {
                     Err(error) => return Err(error.into()),
                 }
             }
-            chord
-                .down
-                .extend(device.get_key_state()?.iter().map(|key| (index, key)));
+            down.extend(device.get_key_state()?.iter().map(|key| (index, key)));
         }
-        chord.armed = chord.down.is_empty();
+        let now = Instant::now();
         Ok(Self {
             devices,
-            chord,
-            deadline: Instant::now() + Duration::from_secs(60),
+            typing: Typing::new(down, now),
+            deadline: now + Duration::from_secs(60),
         })
     }
-    pub fn poll(&mut self) -> Result<Option<Vec<String>>> {
-        if Instant::now() >= self.deadline {
+    pub fn poll(&mut self) -> Result<Option<Vec<Step>>> {
+        let now = Instant::now();
+        if now >= self.deadline {
             return Err(
                 "recording timed out (60 seconds); mapping unchanged; use Select keys or retry"
                     .into(),
@@ -166,16 +223,15 @@ impl Capture {
             if event.event_type() == EventType::SYNCHRONIZATION && event.code() == 3 {
                 return Err("physical input overflowed; retry recording".into());
             }
-            if event.event_type() == EventType::KEY {
-                if let Some(keys) = self
-                    .chord
-                    .event(index, KeyCode(event.code()), event.value())?
-                {
-                    return Ok(Some(keys));
-                }
+            if event.event_type() == EventType::KEY
+                && let Some(steps) =
+                    self.typing
+                        .event(index, KeyCode(event.code()), event.value(), now)?
+            {
+                return Ok(Some(steps));
             }
         }
-        Ok(None)
+        self.typing.idle(now)
     }
 }
 
@@ -183,46 +239,50 @@ impl Capture {
 mod tests {
     use super::*;
     #[test]
-    fn chords_start_clean_finish_on_release_reject_sequences_and_unsupported_keys() {
-        let mut chord = Chord {
-            down: HashSet::from([(0, KeyCode::KEY_ENTER)]),
-            ..Chord::default()
-        };
-        assert!(chord.event(0, KeyCode::KEY_ENTER, 0).unwrap().is_none());
-        assert!(chord.event(0, KeyCode::KEY_LEFTSHIFT, 1).unwrap().is_none());
-        assert!(chord.event(0, KeyCode::KEY_LEFTSHIFT, 2).unwrap().is_none());
-        assert!(chord.event(0, KeyCode::KEY_LEFTSHIFT, 1).unwrap().is_none());
+    fn typing_ignores_starting_keys_and_records_a_single_enter() {
+        let now = Instant::now();
+        let enter = KeyCode::KEY_ENTER;
+        let mut typing = Typing::new(HashSet::from([(0, enter)]), now);
+        assert!(typing.event(0, enter, 2, now).unwrap().is_none());
+        assert!(typing.event(0, enter, 0, now).unwrap().is_none());
+        assert!(typing.event(0, enter, 1, now).unwrap().is_none());
+        assert!(typing.event(0, enter, 0, now).unwrap().is_none());
         assert_eq!(
-            chord.event(0, KeyCode::KEY_LEFTSHIFT, 0).unwrap().unwrap(),
-            ["Shift"]
+            typing.idle(now + QUIET).unwrap().unwrap(),
+            [Step::Keys(vec!["Enter".into()])]
         );
-        let mut chord = Chord {
-            armed: true,
-            ..Chord::default()
-        };
-        for key in [KeyCode::KEY_LEFTCTRL, KeyCode::KEY_LEFTALT, KeyCode::KEY_K] {
-            assert!(chord.event(0, key, 1).unwrap().is_none());
+        let mut typing = Typing::new(HashSet::new(), now);
+        assert!(typing.event(0, KeyCode::KEY_VOLUMEUP, 1, now).is_err());
+    }
+
+    #[test]
+    fn a_full_recording_still_accepts_the_stop_gesture() {
+        let now = Instant::now();
+        let mut typing = Typing::new(HashSet::new(), now);
+        for _ in 0..MAX_SEQUENCE_STEPS {
+            typing.event(0, KeyCode::KEY_A, 1, now).unwrap();
+            typing.event(0, KeyCode::KEY_A, 0, now).unwrap();
         }
-        for key in [KeyCode::KEY_K, KeyCode::KEY_LEFTALT] {
-            assert!(chord.event(0, key, 0).unwrap().is_none());
+        for value in [1, 0, 1] {
+            assert!(
+                typing
+                    .event(0, KeyCode::KEY_ENTER, value, now)
+                    .unwrap()
+                    .is_none()
+            );
         }
+        let steps = typing
+            .event(0, KeyCode::KEY_ENTER, 0, now)
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            chord.event(0, KeyCode::KEY_LEFTCTRL, 0).unwrap().unwrap(),
-            ["Ctrl", "Alt", "K"]
+            steps,
+            vec![Step::Keys(vec!["A".into()]); MAX_SEQUENCE_STEPS]
         );
-        let mut chord = Chord {
-            armed: true,
-            ..Chord::default()
-        };
-        assert!(chord.event(0, KeyCode::KEY_VOLUMEUP, 1).is_err());
-        let mut chord = Chord {
-            armed: true,
-            ..Chord::default()
-        };
-        chord.event(0, KeyCode::KEY_LEFTCTRL, 1).unwrap();
-        chord.event(0, KeyCode::KEY_K, 1).unwrap();
-        chord.event(0, KeyCode::KEY_K, 0).unwrap();
-        assert!(chord.event(0, KeyCode::KEY_C, 1).is_err());
+    }
+
+    #[test]
+    fn input_selection_excludes_virtual_devices() {
         assert!(!physical_path(std::path::Path::new(
             "/sys/devices/virtual/input/input99"
         )));
