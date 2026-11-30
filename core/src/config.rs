@@ -33,7 +33,8 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// and `next-prompt:` steps; older files have neither.
 /// v9 (v7.9 ticket 79): every command, Empty trash and an app that closes on its second
 /// press must be held; an older file loads them held instead of being refused.
-pub const MAPPINGS_VERSION: u64 = 9;
+/// v10 (v7.9 ticket 32) may hold a pad or key's hard press (a note with direction 1).
+pub const MAPPINGS_VERSION: u64 = 10;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -43,7 +44,9 @@ pub const MAPPINGS_VERSION: u64 = 9;
 /// v7 (v7.9 ticket 11) holds `layer_buttons`, one per layer 2–8, for `layer_button`; older
 /// files have their one layer 2 button.
 /// v8 (v7.9 ticket 27) adds `hold_ms` and `double_ms`; older files load 400 and 300 ms.
-pub const DEVICES_VERSION: u64 = 8;
+/// v9 (v7.9 ticket 32) adds `hard_press`, each MIDI device's hard-press level; older files
+/// have none (every device at 100).
+pub const DEVICES_VERSION: u64 = 9;
 /// agents.json: v2 (v7.8 ticket 47) adds `agent_installer`; v1 files load Auto.
 pub const AGENTS_VERSION: u64 = 2;
 /// The files, in the order they are applied: each one's references (variables, MIDI
@@ -640,6 +643,7 @@ fn devices(config: &Config) -> Value {
         "version": DEVICES_VERSION,
         "midi_devices": config.midi_devices,
         "midi_active": config.midi_active,
+        "hard_press": config.hard_levels.iter().map(|(d, l)| (d.clone(), json!(l))).collect::<Map<_, _>>(),
         "idle": idle_json(config.idle),
         "program_idle": programs,
         "xbox_programs": config.xbox_names,
@@ -676,6 +680,7 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
         "version",
         "midi_devices",
         "midi_active",
+        "hard_press",
         "idle",
         "program_idle",
         "xbox_programs",
@@ -829,6 +834,20 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
     config.sound_combos = match at.int::<u64>("version")? {
         ..=4 => Vec::new(),
         _ => sound_combos(at)?,
+    };
+    config.hard_levels = match at.int::<u64>("version")? {
+        ..=8 => Vec::new(),
+        _ => {
+            let levels = at.obj("hard_press")?;
+            (levels.map.iter())
+                .map(|(device, level)| {
+                    let level = level.as_u64().and_then(|l| u8::try_from(l).ok());
+                    level
+                        .map(|l| (device.clone(), l))
+                        .ok_or_else(|| levels.err(device, "must be a number 1–127"))
+                })
+                .collect::<Result<_>>()?
+        }
     };
     config.midi_devices = midi_devices;
     config.midi_active = midi_active;
@@ -1064,6 +1083,7 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
     let allow_hard = at.int::<u64>("version")? >= 3;
     // v7.9 ticket 27: holds and double-taps come with v7; an older file has every mapping a press.
     let allow_presses = at.int::<u64>("version")? >= 7;
+    let allow_hard_notes = at.int::<u64>("version")? >= 10;
     // v7.9 ticket 79: a file from before v9 loads newly held actions held.
     let hold_old = at.int::<u64>("version")? < 9;
     let read = |at: &Obj, key: &str| -> Result<Vec<mappings::Mapping>> {
@@ -1077,6 +1097,12 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
                 }
                 if !allow_presses && crate::gamepad::press_of(m.control).is_some() {
                     return Err(row.err("direction", "a hold or double-tap needs version 7"));
+                }
+                if !allow_hard_notes
+                    && m.control == crate::hard_press(m.control)
+                    && m.control.message == crate::Message::Note
+                {
+                    return Err(row.err("direction", "a pad or key's hard press needs version 10"));
                 }
                 soft = Some((m.context, m.control));
                 list.push(m);
@@ -2078,6 +2104,54 @@ mod tests {
         config.mappings = vec![made];
         mappings::save_config(&path, &config).unwrap();
         assert!(!mappings::load_config(&path).unwrap().mappings[0].risky);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 32: a pad's hard press and each MIDI device's hard-press level save and
+    /// load; a level outside 1–127 or for an unknown device is refused; an older devices.json
+    /// loads every level at the default (100); a hard press in an older mappings.json is refused.
+    #[test]
+    fn hard_presses_and_levels_round_trip() {
+        let dir = folder("hard-press");
+        let path = dir.join("mappings.tsv");
+        let pad = crate::Control::from_note(10, 36).unwrap();
+        let mut config = Config::default();
+        config.midi_devices = vec!["Launchpad".into()];
+        config.hard_levels = vec![("Akai".into(), 90), ("Launchpad".into(), 120)];
+        config.mappings = vec![
+            mappings::Mapping::new(pad, "Shift", "hold").unwrap(),
+            mappings::Mapping::new(crate::hard_press(pad), "Ctrl", "hold").unwrap(),
+        ];
+        mappings::save_config(&path, &config).unwrap();
+        let loaded = mappings::load_config(&path).unwrap();
+        assert_eq!(loaded.hard_levels, config.hard_levels);
+        assert_eq!(loaded.mappings, config.mappings);
+        assert_eq!(loaded.hard_level(), 90, "the Akai is the device in use");
+        assert_eq!(Config::default().hard_level(), crate::HARD_LEVEL);
+
+        for bad in [
+            vec![("Akai".to_owned(), 0)],
+            vec![("Akai".into(), 128)],
+            vec![("Nope".into(), 90)],
+        ] {
+            let mut refused = config.clone();
+            refused.hard_levels = bad.clone();
+            assert!(mappings::save_config(&path, &refused).is_err(), "{bad:?}");
+        }
+        let devices = fs::read_to_string(dir.join("devices.json")).unwrap();
+        let mut old: Value = serde_json::from_str(&devices).unwrap();
+        old["version"] = json!(8);
+        old.as_object_mut().unwrap().remove("hard_press");
+        fs::write(dir.join("devices.json"), old.to_string()).unwrap();
+        assert!(mappings::load_config(&path).unwrap().hard_levels.is_empty());
+        fs::write(dir.join("devices.json"), &devices).unwrap();
+
+        let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
+        let mut old: Value = serde_json::from_str(&text).unwrap();
+        old["version"] = json!(9);
+        fs::write(dir.join("mappings.json"), old.to_string()).unwrap();
+        let error = mappings::load_config(&path).unwrap_err().to_string();
+        assert!(error.contains("hard press needs version 10"), "{error}");
         fs::remove_dir_all(dir).unwrap();
     }
 

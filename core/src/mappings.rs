@@ -725,6 +725,9 @@ pub struct Config {
     pub device_lights: crate::status::DevicePatterns,
     /// v7: other MIDI devices by device name; the n-th uses context `DEVICE_CONTEXT + n`.
     pub midi_devices: Vec<String>,
+    /// v7.9 ticket 32: each MIDI device's hard-press level (velocity 1–127), by "Akai" or a
+    /// `midi_devices` name; a device not listed uses `crate::HARD_LEVEL`.
+    pub hard_levels: Vec<(String, u8)>,
     /// The MIDI device the session uses: None is the Akai.
     pub midi_active: Option<String>,
     /// v7 ticket 115 (config v24): the Xbox programs' names; empty means "Program N".
@@ -2958,6 +2961,7 @@ impl Config {
             },
             device_lights: lights.devices.clone(),
             midi_devices: Vec::new(),
+            hard_levels: Vec::new(),
             midi_active: None,
             xbox_names: Default::default(),
             xbox_mouse: Default::default(),
@@ -3284,6 +3288,14 @@ impl Config {
             }
         }
         Ok(())
+    }
+    /// v7.9 ticket 32: the hard-press level of the MIDI device in use (the Akai unless
+    /// `midi_active` names another).
+    pub fn hard_level(&self) -> u8 {
+        let device = self.midi_active.as_deref().unwrap_or("Akai");
+        (self.hard_levels.iter())
+            .find(|(name, _)| name == device)
+            .map_or(crate::HARD_LEVEL, |(_, level)| *level)
     }
     pub fn idle_for(&self, context: u8) -> Settings {
         if context == 0 {
@@ -4370,6 +4382,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         step_sequences: Vec::new(), // the TSV never held them
         look,
         sound_combos: Vec::new(), // the TSV never held them
+        hard_levels: Vec::new(),  // nor hard-press levels (v7.9 ticket 32)
     })
 }
 
@@ -4604,6 +4617,19 @@ pub fn serialize_config(config: &Config) -> Result<String> {
     layer_button_free(config)?;
     presses_fit(config)?;
     step_sequences_fit(config)?;
+    // v7.9 ticket 32: one level per known device, each 1–127.
+    let mut named = HashSet::new();
+    for (device, level) in &config.hard_levels {
+        if !(device == "Akai" || config.midi_devices.contains(device)) || !named.insert(device) {
+            return Err(format!(
+                "hard-press level for {device:?}: not a MIDI device here (or named twice)"
+            )
+            .into());
+        }
+        if !(1..=127).contains(level) {
+            return Err(format!("hard-press level for {device}: {level} is not 1–127").into());
+        }
+    }
     if config.tuning.hard_point.is_none()
         && config
             .mappings
