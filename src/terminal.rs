@@ -15936,6 +15936,116 @@ const FAMILIES: [&str; 19] = [
     "Browser (Firefox, Google Chrome: tabs, open a URL)", // v7.8 ticket 14
 ];
 
+/// v7.9 ticket 21: a Mermaid mind map of the tabs, devices and action families, built from
+/// the lists above so it stays true (`docs/mind-map.md`; its test checks the file).
+#[cfg(test)]
+fn mind_map() -> String {
+    use crate::actions::{Browser, Media, System};
+    let mut lines = vec![
+        "# VibeConsole mind map".to_owned(),
+        String::new(),
+        "Generated from the terminal's own lists (tabs, devices, action families); a test \
+         fails when they disagree. Rebuild: `VIBECONSOLE_WRITE_MAP=1 cargo test mind_map`."
+            .to_owned(),
+        String::new(),
+        "```mermaid".to_owned(),
+        "mindmap".to_owned(),
+    ];
+    let mut id = 0;
+    let mut node = |depth: usize, text: &str| {
+        id += 1;
+        let text = text.replace(['"', '`'], "'");
+        lines.push(format!("{}n{id}[\"`{text}`\"]", "  ".repeat(depth + 1)));
+    };
+    let short = |f: usize| FAMILIES[f].split(" (").next().unwrap_or(FAMILIES[f]);
+    node(0, "VibeConsole");
+    node(1, "Tabs");
+    for (tab, rows) in TABS {
+        node(2, tab);
+        let mut rows: Vec<&str> = rows
+            .iter()
+            .filter(|(_, r)| r.is_some())
+            .map(|(row, _)| *row)
+            .collect();
+        if tab == "0 AI" {
+            rows.extend(ASK_SKILL_ROWS.iter().map(|(ask, _)| *ask));
+        }
+        if rows.is_empty() {
+            rows.push(match tab {
+                "4 Prompts" => "your saved prompts and prompt sequences",
+                "6 Apps & profiles" => "your app profiles",
+                "9 Insights" => "what you used most, from your usage counts",
+                _ => "rows built when the tab opens",
+            });
+        }
+        for row in rows {
+            node(3, row);
+        }
+    }
+    node(1, "Devices");
+    let offered = |input| {
+        families(input)
+            .into_iter()
+            .map(short)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    let knob = mappings::Input::Knob { step: 1 };
+    let relative = mappings::Input::RelativeKnob { step: 1 };
+    let joystick = mappings::Input::Joystick {
+        center: 0,
+        min: 0,
+        max: 0,
+        deadzone: 0,
+        hysteresis: 0,
+    };
+    node(2, "Akai MPK mini");
+    for (name, input) in [
+        ("Pads", mappings::Input::Pad),
+        ("Piano keys", mappings::Input::Piano),
+        ("Knobs", knob),
+        ("Relative knobs", relative),
+        ("Joystick", joystick),
+    ] {
+        node(3, name);
+        node(4, &offered(input));
+    }
+    node(2, "Xbox controller");
+    let buttons: Vec<_> = crate::gamepad::BUTTONS.iter().map(|(_, n)| *n).collect();
+    node(
+        3,
+        &format!("Buttons: {}; stick directions", buttons.join(", ")),
+    );
+    node(4, &offered(mappings::Input::Pad));
+    node(1, "Action families");
+    for (f, family) in FAMILIES.iter().enumerate() {
+        node(2, family);
+        let options: Vec<String> = match f {
+            2 => Media::ALL.iter().map(|m| m.label().to_owned()).collect(),
+            16 => mappings::MOUSE_KEYS
+                .iter()
+                .map(|(_, l)| (*l).to_owned())
+                .collect(),
+            17 => UPDATES
+                .iter()
+                .map(|(_, l)| l.split(':').next().unwrap_or(l).to_owned())
+                .chain(System::FIXED.iter().map(System::label))
+                .chain([format!(
+                    "Settings panel ({} panels)",
+                    crate::actions::SETTINGS_PANELS.len()
+                )])
+                .collect(),
+            18 => Browser::ALL.iter().map(|b| b.name().to_owned()).collect(),
+            _ => Vec::new(),
+        };
+        for option in options {
+            node(3, &option);
+        }
+    }
+    lines.push("```".to_owned());
+    lines.join("\n") + "\n"
+}
+
 fn configure(ui: &mut impl Ui, path: &Path, current: &mut Vec<Mapping>) -> Result<()> {
     configure_for(ui, path, current, None)
 }
@@ -18780,6 +18890,33 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// v7.9 ticket 21: `docs/mind-map.md` is built from the lists the terminal uses (TABS,
+    /// FAMILIES, `families`, the option lists); a list changed without the map fails here.
+    /// `VIBECONSOLE_WRITE_MAP=1 cargo test mind_map` rewrites it.
+    #[test]
+    fn mind_map_matches_the_terminals_lists() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/mind-map.md");
+        let map = mind_map();
+        if std::env::var_os("VIBECONSOLE_WRITE_MAP").is_some() {
+            std::fs::write(&file, &map).unwrap();
+        }
+        // Every family, tab and option list is in it.
+        for family in FAMILIES {
+            assert!(map.contains(family), "{family}");
+        }
+        for (tab, _) in TABS {
+            assert!(map.contains(tab), "{tab}");
+        }
+        for media in crate::actions::Media::ALL {
+            assert!(map.contains(media.label()));
+        }
+        let saved = std::fs::read_to_string(&file).unwrap_or_default();
+        assert!(
+            saved == map,
+            "docs/mind-map.md disagrees with the terminal's lists; run \
+             VIBECONSOLE_WRITE_MAP=1 cargo test mind_map and republish the page"
+        );
+    }
     /// Every config file's bytes (v7.7 ticket 197: the JSON files, no longer
     /// `mappings.tsv`): equal before and after means nothing was saved.
     fn config_bytes(path: &Path) -> Vec<u8> {
