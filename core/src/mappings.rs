@@ -1242,7 +1242,56 @@ pub(crate) fn step_sequences_fit(config: &Config) -> Result<()> {
     for (name, _) in library {
         walk(name, library, &mut Vec::new())?;
     }
+    // v7.9 ticket 78: a control that runs a saved sequence holding a held step is held too.
+    let controls = (config.mappings.iter()).chain(config.profiles.iter().flat_map(|p| &p.mappings));
+    let unheld = (controls.filter(|m| !m.risky))
+        .filter_map(|m| {
+            held_run(library, &m.action, &Action::must_hold)
+                .map(|name| format!("{} runs saved step sequence {name}", m.control.label()))
+        })
+        .collect::<Vec<_>>();
+    if !unheld.is_empty() {
+        return Err(format!(
+            "{}: it holds a step that must be held for one second, so these must be held too (risky)",
+            unheld.join("; ")
+        )
+        .into());
+    }
     Ok(())
+}
+/// v7.9 ticket 78: the first saved step sequence `action` runs (through `run:` steps, at any
+/// depth) that holds a step `held` says must be held for one second; such an action must be
+/// held too. Cycles are refused elsewhere; a name met twice is not walked again.
+pub fn held_run<'a>(
+    library: &[(String, Vec<crate::actions::Step>)],
+    action: &'a crate::actions::Action,
+    held: &dyn Fn(&crate::actions::Action) -> bool,
+) -> Option<&'a str> {
+    use crate::actions::{Action, Step};
+    fn holds<'l>(
+        library: &'l [(String, Vec<Step>)],
+        name: &'l str,
+        held: &dyn Fn(&Action) -> bool,
+        seen: &mut Vec<&'l str>,
+    ) -> bool {
+        if seen.contains(&name) {
+            return false;
+        }
+        seen.push(name);
+        let steps = library.iter().find(|(n, _)| n == name).map(|(_, s)| s);
+        steps.into_iter().flatten().any(|step| match step {
+            Step::Do(action) => held(action),
+            Step::Run(next) => holds(library, next, held, seen),
+            _ => false,
+        })
+    }
+    let (Action::Sequence(steps) | Action::PressSequence(steps)) = action else {
+        return None;
+    };
+    steps.iter().find_map(|step| match step {
+        Step::Run(name) if holds(library, name, held, &mut Vec::new()) => Some(name.as_str()),
+        _ => None,
+    })
 }
 /// v7 ticket 116: a saved sequence's steps by name.
 pub fn saved_sequence<'a>(config: &'a Config, name: &str) -> Option<&'a [crate::actions::Action]> {

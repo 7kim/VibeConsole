@@ -17587,8 +17587,13 @@ fn review_assignment(
         steps.push(Step::Feedback);
     }
     let press = matches!(mapping.input, mappings::Input::Pad | mappings::Input::Piano);
-    // Terminal commands and other risky actions still require a one-second hold.
-    if family == 12 || (matches!(family, 5 | 17) && must_hold(&mapping.action)) {
+    // Terminal commands and other risky actions still require a one-second hold; v7.9
+    // ticket 78: so does a sequence that runs a saved sequence holding one.
+    let library = mappings::load_config(path)
+        .map(|c| c.step_sequences)
+        .unwrap_or_default();
+    let held_step = mappings::held_run(&library, &mapping.action, &must_hold).is_some();
+    if family == 12 || (matches!(family, 5 | 17) && (must_hold(&mapping.action) || held_step)) {
         mapping.risky = true;
     } else if copied {
         mapping.risky &= press;
@@ -27798,6 +27803,50 @@ mod tests {
         };
         assert!(!window.is_empty(), "the window is named after the pad");
         assert_eq!(line, "sudo dnf update");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 78: a pad's sequence whose step runs a saved step sequence holding Suspend
+    /// is held for one second, never asked "Fire when", and saved held.
+    #[test]
+    fn a_sequence_running_a_held_saved_sequence_is_always_held() {
+        use crate::actions::{Action, Step, System};
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-held-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::Config::default();
+        config.step_sequences = vec![(
+            "off".into(),
+            vec![Step::Do(Action::System(System::Suspend))],
+        )];
+        mappings::save_config(&path, &config).unwrap();
+        let mut keys = vec![Enter]; // learn the pad
+        keys.extend(vec![Down; 5]); // Sequence of steps
+        keys.push(Enter);
+        keys.push(Enter); // Add step
+        keys.extend(vec![Down; 14]); // Saved step sequence
+        keys.extend([Enter, Enter]); // … off
+        keys.extend([Down, Down, Enter]); // Done
+        keys.push(Enter); // Sequence mode: all at once
+        keys.push(Enter); // Status feedback: Off
+        keys.extend([Down, Enter]); // save and finish
+        let mut ui = Script {
+            keys: keys.into(),
+            pads: [Control::from_note(10, 43).unwrap()].into(),
+            ..Default::default()
+        };
+        let mut current = Vec::new();
+        configure(&mut ui, &path, &mut current).unwrap();
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
+        assert!(!ui.screens.iter().any(|s| s.starts_with("Fire when")));
+        let saved = mappings::load_config(&path).unwrap().mappings;
+        assert_eq!(
+            saved[0].action,
+            Action::Sequence(vec![Step::Run("off".into())])
+        );
+        assert!(saved[0].risky, "fires only after a one-second hold");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
