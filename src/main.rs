@@ -143,6 +143,10 @@ fn help(color: bool) -> String {
                     "statusline",
                     "Claude Code's status line: report context, then run your own line".into(),
                 ),
+                (
+                    "codex-probe",
+                    "<prompt>  Prototype: one Codex turn through codex app-server, here, read-only".into(),
+                ),
                 ("", format!("state: {states}")),
             ],
         ),
@@ -329,6 +333,16 @@ fn main() -> Result<()> {
     // v7.7 ticket 162: Claude Code runs it for its status line; nothing else is opened.
     if args.first().is_some_and(|s| s == "statusline") {
         return runtime::statusline();
+    }
+    // v7.9 ticket 20: throwaway prototype, one Codex turn through `codex app-server`.
+    if let [command, prompt] = &args[..]
+        && command == "codex-probe"
+    {
+        plain_output();
+        let cwd = std::env::current_dir()?;
+        let cwd = cwd.to_str().ok_or("this folder's path isn't text")?;
+        println!("{}", vibeconsole_core::codex_probe::run(prompt, cwd)?);
+        return Ok(());
     }
     // v7 ticket 129: run as root by Settings -> Xbox tuning through pkexec.
     if let [command, driver] = &args[..]
