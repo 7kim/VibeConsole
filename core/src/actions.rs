@@ -139,6 +139,7 @@ impl Step {
 const STEP_SEPARATOR: char = '\x1f';
 /// The most text a sequence step can carry of its own (v7 ticket 81).
 const MAX_STEP_TEXT: usize = 64 * 1024;
+pub const MAX_SEQUENCE_STEPS: usize = 32;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
@@ -898,7 +899,7 @@ impl Action {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Sequence(steps) | Self::PressSequence(steps)
-                if steps.is_empty() || steps.len() > 32 =>
+                if steps.is_empty() || steps.len() > MAX_SEQUENCE_STEPS =>
             {
                 Err("a sequence needs 1–32 steps".into())
             }
@@ -5379,6 +5380,38 @@ mod tests {
         assert!(System::ControllerOff.risky());
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn typed_sequence_releases_each_chord_before_the_next() {
+        use evdev::KeyCode;
+        let mut output = crate::keyboard::Output::recording(&[]).unwrap();
+        output.keyboard.resume();
+        let action = Action::Sequence(
+            ["Shift+T", "Shift+H", "E"]
+                .map(|keys| Step::Keys(crate::mappings::parse_shortcut(keys).unwrap()))
+                .to_vec(),
+        );
+        let output = std::cell::RefCell::new(output);
+        perform(&action, None, &|| false, &|keys| {
+            output.borrow_mut().tap(&keys)
+        })
+        .unwrap();
+        assert_eq!(
+            output.into_inner().recorded,
+            [
+                (KeyCode::KEY_LEFTSHIFT, true),
+                (KeyCode::KEY_T, true),
+                (KeyCode::KEY_T, false),
+                (KeyCode::KEY_LEFTSHIFT, false),
+                (KeyCode::KEY_LEFTSHIFT, true),
+                (KeyCode::KEY_H, true),
+                (KeyCode::KEY_H, false),
+                (KeyCode::KEY_LEFTSHIFT, false),
+                (KeyCode::KEY_E, true),
+                (KeyCode::KEY_E, false),
+            ]
+        );
+    }
+
     #[test]
     fn repressing_a_running_sequence_is_ignored_and_taps_wait_for_the_session() {
         let (started, runs) = mpsc::channel();

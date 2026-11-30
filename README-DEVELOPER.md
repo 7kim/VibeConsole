@@ -181,7 +181,7 @@ Every screen uses one tiled layout: a header, the Commands pane, a Details pane 
 
 1. Open `/configure` and choose Learn a pad, Learn a piano key, Learn a knob, or Learn joystick. Observe the requested press/release or calibration sequence.
 2. Choose the action family: Keyboard shortcut, Launch application, Music & Sound (volume, mute, media keys), and the others, where supported.
-3. For a shortcut, use Select keys or Record shortcut. Review the chord, choose the supported behavior and optional feedback, then save.
+3. For a shortcut, use Select keys or Record shortcut. Review the result, then save. Select keys lets you choose behavior and optional feedback for one chord. A recording on a pad, button or piano key plays all its chords once per activation.
 4. Save and configure another, or Save and finish. Cancel and failed validation preserve earlier successful saves; removal requires confirmation.
 
 | Input | Supported behavior and conditions |
@@ -202,7 +202,7 @@ Absolute knobs emit at most one immediate shortcut pulse per sample crossing a c
 
 Shared keys remain down until their final owner releases them. Modifiers go down before other chord keys and come up afterward. Pressure and duplicate presses do not acquire extra ownership. Startup/resume/program transitions/reconnect never replay old toggles or earlier presses. The first press after a transition fires; a pad held through the transition fires only when pressed again.
 
-Recording reads physical keyboard devices only for the capture step, excludes virtual keyboards, and keeps no keystroke log. Release all keys before recording, then press/release one chord. Use, Retry, and Cancel happen after capture closes; unfinished capture times out after 60 seconds. Recording **does not suppress real desktop shortcuts**. Escape can be recorded; choose Ctrl+C through menus because it exits the session.
+Recording reads physical keyboard devices only for the capture step, excludes virtual keyboards, and keeps no keystroke log. Release all keys, then type up to 32 keystrokes. Each keystroke captures the modifiers held at the time. Stop by waiting 2 seconds or pressing Enter twice to finish with those two presses omitted. Use, Record again, and Back are available after capture closes. The recording screen times out after 60 seconds. Physical shortcuts still reach the desktop. Escape can be recorded. Use Select keys for Ctrl+C because it exits the session.
 
 ### Supported shortcut keys
 
