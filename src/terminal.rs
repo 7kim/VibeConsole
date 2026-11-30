@@ -16043,6 +16043,89 @@ fn mind_map() -> String {
             node(3, &option);
         }
     }
+    // v7.9: gaps, each found by calling the code (as the Whiteboard board of 29 Nov listed
+    // them by reading it); a fixed gap fails the map test until the map is rebuilt.
+    node(1, "Gaps");
+    use crate::actions::{Action, Step};
+    let command = |line: &str| Action::Command {
+        window: "w".into(),
+        dir: "/tmp".into(),
+        line: line.into(),
+    };
+    let pad = crate::Control::from_note(10, 36).expect("a pad");
+    let nested = {
+        let mut config = mappings::Config::default();
+        config.step_sequences = vec![(
+            "off".into(),
+            vec![Step::Do(Action::System(System::Suspend))],
+        )];
+        let run = Action::Sequence(vec![Step::Run("off".into())]);
+        let mapping = mappings::Mapping::new_action(pad, mappings::Input::Pad, run);
+        let held = mapping.as_ref().is_ok_and(|m| m.risky);
+        config.mappings = mapping.into_iter().collect();
+        !held && mappings::serialize_config(&config).is_ok()
+    };
+    let gaps = [
+        (
+            nested,
+            "Sequence of steps: a step that runs a saved sequence holding Suspend fires on a plain press",
+            "Mapping::new_action(Sequence[Run(off)]).risky is false and the config saves, with off = [Suspend]",
+        ),
+        (
+            !must_hold(&Action::Sequence(vec![Step::Do(command("rm -r ~/old"))])),
+            "Sequence of steps: a terminal command step doesn't make the sequence held",
+            "must_hold(Sequence[Command]) is false",
+        ),
+        (
+            !must_hold(&command("rm -r ~/old")),
+            "Run command in tmux: any command fires on a plain press; the 1 s hold is opt-in",
+            "must_hold(Command) is false for anything but the two updates",
+        ),
+        (
+            !System::EmptyTrash.risky(),
+            "Fedora System: Empty trash fires on a plain press",
+            "System::EmptyTrash.risky() is false",
+        ),
+        (
+            !must_hold(&Action::AppToggle {
+                path: "app.desktop".into(),
+                close: true,
+            }),
+            "Launch application: the second press closes the app with no hold",
+            "must_hold(AppToggle close) is false",
+        ),
+        (
+            Action::Value {
+                path: "/home/you/.bashrc".into(),
+                min: 0,
+                max: 1,
+                decimals: 0,
+            }
+            .validate()
+            .is_ok(),
+            "Value knob: may write a number into any absolute file",
+            "Value { path: ~/.bashrc }.validate() is ok",
+        ),
+        (
+            ![
+                mappings::Input::Pad,
+                mappings::Input::Piano,
+                knob,
+                relative,
+                joystick,
+            ]
+            .into_iter()
+            .any(|input| families(input).contains(&13)),
+            "Favourites: listed as a family but never offered (the star row covers it)",
+            "families(input) never holds 13",
+        ),
+    ];
+    for (found, gap, check) in gaps {
+        if found {
+            node(2, gap);
+            node(3, &format!("checked by: {check}"));
+        }
+    }
     lines.push("```".to_owned());
     lines.join("\n") + "\n"
 }
