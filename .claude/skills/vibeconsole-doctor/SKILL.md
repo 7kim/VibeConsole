@@ -1,6 +1,6 @@
 ---
 name: vibeconsole-doctor
-description: Use when the user pastes or asks about `vibeconsole doctor` output, or something is "unavailable", "missing" or "unverified": reads each line and gives the one fix.
+description: Use when the user pastes or asks about `vibeconsole doctor` output, something is "unavailable", "missing" or "unverified", a Bluetooth Xbox blinks without input, or LT/RT (L2/R2) triggers don't register: reads each line and gives the one fix.
 ---
 
 # Reading `vibeconsole doctor`
@@ -21,3 +21,11 @@ description: Use when the user pastes or asks about `vibeconsole doctor` output,
 | hooks not installed | agent states won't update | run `vibeconsole install` |
 
 Only one VibeConsole runs at a time: if the port is busy, run `vibeconsole startup-stop` first.
+
+## Xbox over Bluetooth on Fedora
+
+Start with USB unplugged. Get the Xbox address from `bluetoothctl devices`. Compare `bluetoothctl info ADDRESS` with the Xbox line in `vibeconsole doctor`.
+
+- **Xbox light blinks and no buttons register.** Check `rfkill list bluetooth` and `bluetoothctl show` for a blocked or powered-off radio. If Fedora repeatedly connects and drops the link before a gamepad appears, check the Bluetooth journal and whether `modinfo -n hid_xpadneo` finds the driver for the running kernel. On the verified Fedora PC, a fresh pairing recovered input. Get approval before removing the Xbox bond. Remove only that address, start discovery, ask the user to hold the small pairing button until the light flashes rapidly, then pair and trust the rediscovered Xbox. Verify the gamepad appears in VibeConsole.
+- **Buttons work but LT/RT are missing.** Check for `hid-generic`, vendor/product `0000:0000` and the gilrs default-mapping warning. If the installed xpadneo driver supports the Xbox ID shown in BlueZ, reconnect just the Xbox with its bond intact. Use `bluetoothctl disconnect ADDRESS` and `bluetoothctl connect ADDRESS`. If it needs waking, ask for one press of the large Xbox button. On the verified controller, doctor then showed `Bluetooth · xpadneo` and the Microsoft Xbox One Elite 2 mapping.
+- **Verify both triggers.** In the session’s **5 Devices › /detect**, have the user squeeze and release LT, then RT. Check that each rises and returns to zero, or record the user's confirmation. A connected status, an A-button press or declared axis ranges alone cannot establish that both triggers work.
