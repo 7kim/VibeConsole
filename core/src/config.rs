@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 
 /// Every file's format version.
 pub const VERSION: u64 = 1;
+/// settings.json's own version: v2 (v7.9 ticket 44) adds `spoken`, the spoken feedback
+/// switched on; a version 1 file has none (all off).
+pub const SETTINGS_VERSION: u64 = 2;
 /// v7.7 ticket 209: lights.json's own version: 2 holds the keyboard RGB brightness per
 /// state; a version 1 file's single brightness loads into all four. Ticket 212: 3 holds
 /// `rgb_in_step`; older files load it on (the shipped default). Ticket 237: 4 holds
@@ -343,6 +346,7 @@ fn apply(file: &str, value: &Value, config: &mut Config) -> Result<()> {
         "mappings.json" => Obj::top_of(value, MAPPINGS_VERSION)?,
         "devices.json" => Obj::top_of(value, DEVICES_VERSION)?,
         "agents.json" => Obj::top_of(value, AGENTS_VERSION)?,
+        "settings.json" => Obj::top_of(value, SETTINGS_VERSION)?,
         _ => Obj::top(value)?,
     };
     match file {
@@ -529,13 +533,14 @@ pub fn save_preset(path: &Path, config: &Config) -> Result<()> {
 fn settings(config: &Config) -> Value {
     let look = &config.look;
     json!({
-        "version": VERSION,
+        "version": SETTINGS_VERSION,
         "theme": look.theme,
         "agents_view": if look.agent_cards { "gallery" } else { "table" },
         "share_usage": look.share_usage,
         "seen_7_7": look.seen_moved,
         "start_flow": config.start_flow,
         "env": pairs_json(&config.env),
+        "spoken": look.spoken,
     })
 }
 fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
@@ -547,8 +552,22 @@ fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
         "seen_7_7",
         "start_flow",
         "env",
+        "spoken",
     ])?;
     let env = pairs(at, "env")?;
+    // v7.9 ticket 44: v1 files have no spoken feedback (all off).
+    let spoken = if at.int::<u64>("version")? >= 2 {
+        (at.list("spoken")?.iter())
+            .map(|word| {
+                word.as_str()
+                    .filter(|w| crate::status::SPOKEN.iter().any(|(s, _)| s == w))
+                    .map(str::to_owned)
+                    .ok_or_else(|| at.err("spoken", "unknown spoken feedback"))
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     at.check("env", mappings::validate_variables(&env, "startup"))?;
     let look = &mut config.look;
     // Lenient as in ticket 149: a theme or view this build doesn't know loads as its default
@@ -574,6 +593,7 @@ fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
     if !unknown.is_empty() {
         look.notice = Some(format!("settings.json: unknown {}", unknown.join(", ")));
     }
+    look.spoken = spoken;
     config.start_flow = at.bool("start_flow")?;
     config.env = env;
     Ok(())
@@ -1992,7 +2012,7 @@ mod tests {
         assert_eq!(mappings::load_config(&path).unwrap(), config);
         let saved: Value =
             serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
-        assert_eq!(saved["version"], 1);
+        assert_eq!(saved["version"], SETTINGS_VERSION);
         assert_eq!(saved["theme"], "Nord");
         assert_eq!(saved["agents_view"], "gallery");
         assert_eq!(saved["env"][0]["name"], "EDITOR");
@@ -2002,6 +2022,20 @@ mod tests {
             .replace("\"Nord\"", "\"Dracula\"");
         fs::write(dir.join("settings.json"), edited).unwrap();
         assert_eq!(mappings::load_config(&path).unwrap().look.theme, "Dracula");
+        // v7.9 ticket 44: the spoken feedback switched on round-trips; a v1 file has none.
+        let mut spoken = config.clone();
+        spoken.look.spoken = vec!["pause".into(), "input".into()];
+        mappings::save_config(&path, &spoken).unwrap();
+        assert_eq!(
+            mappings::load_config(&path).unwrap().look.spoken,
+            ["pause", "input"]
+        );
+        let mut v1: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+        v1["version"] = json!(1);
+        v1.as_object_mut().unwrap().remove("spoken");
+        fs::write(dir.join("settings.json"), v1.to_string()).unwrap();
+        assert!(mappings::load_config(&path).unwrap().look.spoken.is_empty());
     }
 
     /// v7.8 ticket 47: agents.json v2 keeps the agent installer; a v1 file (none saved)
@@ -2095,7 +2129,11 @@ mod tests {
             ),
             (good.replace("\"EDITOR\"", "\"1BAD\""), "env"),
             (good.replace("\"seen_7_7\"", "\"seen_77\""), "seen_77"),
-            (good.replace("\"version\": 1", "\"version\": 2"), "version"),
+            (good.replace("\"version\": 2", "\"version\": 3"), "version"),
+            (
+                good.replace("\"spoken\": []", "\"spoken\": [\"prompts\"]"),
+                "spoken",
+            ),
             (good.replace("\"start_flow\": false,", ""), "start_flow"),
         ] {
             fs::write(&file, &bad).unwrap();

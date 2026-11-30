@@ -3030,3 +3030,91 @@ mod tests {
         assert!(light_on(Light::SlowPulse, 900) && !light_on(Light::SlowPulse, 1500));
     }
 }
+
+/// v7.9 ticket 44: what spoken feedback may say (its settings.json word, and its row), each
+/// switched on by the user; all off by default. Only these fixed phrases with an agent's name,
+/// a program's name, a layer number or an error's stage: never prompt text.
+pub const SPOKEN: [(&str, &str); 7] = [
+    ("decision", "<Agent> needs a decision"),
+    ("input", "<Agent> needs input"),
+    ("finished", "<Agent> finished"),
+    ("pause", "Paused / Running"),
+    ("program", "Program <name>"),
+    ("layer", "Layer <n>"),
+    ("error", "Error: <stage>"),
+];
+/// v7.9 ticket 44: an agent's new state as a spoken phrase, with its `SPOKEN` switch.
+pub fn agent_phrase(name: &str, state: &str) -> Option<(&'static str, String)> {
+    match state {
+        "needs-decision" => Some(("decision", format!("{name} needs a decision"))),
+        "needs-input" => Some(("input", format!("{name} needs input"))),
+        "finished" => Some(("finished", format!("{name} finished"))),
+        _ => None,
+    }
+}
+/// v7.9 ticket 44: spoken feedback's queue: one phrase at a time; a newer phrase replaces
+/// the one waiting; the next starts at least `GAP` after the last one ended.
+#[derive(Default)]
+pub struct Speech {
+    waiting: Option<String>,
+    speaking: bool,
+    ended: Option<std::time::Instant>,
+}
+impl Speech {
+    pub const GAP: std::time::Duration = std::time::Duration::from_millis(1500);
+    pub fn say(&mut self, phrase: String) {
+        self.waiting = Some(phrase);
+    }
+    /// The phrase to start now, if one waits and nothing is in flight or too recent.
+    pub fn next(&mut self, now: std::time::Instant) -> Option<String> {
+        if self.speaking
+            || self
+                .ended
+                .is_some_and(|e| now.duration_since(e) < Self::GAP)
+        {
+            return None;
+        }
+        let phrase = self.waiting.take()?;
+        self.speaking = true;
+        Some(phrase)
+    }
+    /// The phrase in flight ended (spoken, failed or discarded) at `now`.
+    pub fn done(&mut self, now: std::time::Instant) {
+        self.speaking = false;
+        self.ended = Some(now);
+    }
+}
+
+#[cfg(test)]
+mod speech_tests {
+    use super::*;
+    /// v7.9 ticket 44: one phrase in flight; the newest waiting one wins; 1.5 s between the
+    /// end of one and the start of the next.
+    #[test]
+    fn one_phrase_at_a_time_newest_wins_and_spacing_is_kept() {
+        use std::time::{Duration, Instant};
+        let at = Instant::now();
+        let ms = |n| at + Duration::from_millis(n);
+        let mut speech = Speech::default();
+        assert_eq!(speech.next(ms(0)), None, "nothing to say");
+        speech.say("Paused".into());
+        assert_eq!(speech.next(ms(0)).as_deref(), Some("Paused"));
+        speech.say("Claude needs input".into());
+        speech.say("Layer 2".into());
+        assert_eq!(speech.next(ms(100)), None, "Paused is in flight");
+        speech.done(ms(800));
+        assert_eq!(speech.next(ms(2299)), None, "1.5 s after it ended");
+        assert_eq!(
+            speech.next(ms(2300)).as_deref(),
+            Some("Layer 2"),
+            "the newest won"
+        );
+        speech.done(ms(2600));
+        assert_eq!(speech.next(ms(9000)), None, "said once");
+        assert_eq!(
+            agent_phrase("Claude", "needs-input"),
+            Some(("input", "Claude needs input".into()))
+        );
+        assert_eq!(agent_phrase("Claude", "working"), None);
+    }
+}

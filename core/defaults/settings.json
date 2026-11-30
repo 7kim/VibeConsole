@@ -1,9 +1,10 @@
 {
-  "version": 1,
+  "version": 2,
   "theme": "Tokyo Night",
   "agents_view": "table",
   "share_usage": false,
   "seen_7_7": true,
   "start_flow": true,
-  "env": []
+  "env": [],
+  "spoken": []
 }
