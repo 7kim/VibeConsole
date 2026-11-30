@@ -8958,7 +8958,45 @@ fn save_step_sequence(ui: &mut impl Ui, path: &Path, steps: &[crate::actions::St
         }
         None => config.step_sequences.push((name.clone(), steps.to_vec())),
     }
-    mappings::save_config(path, &config).map_err(|e| format!("validation: {e}"))?;
+    // v7.9 ticket 81: controls that run it unheld while it now holds a step that must be
+    // held: list them and ask to hold them all, in the same save.
+    let library = config.step_sequences.clone();
+    let unheld = |m: &Mapping| !m.risky && mappings::held_run(&library, &m.action).is_some();
+    let mut runners = (config.mappings.iter().filter(|m| unheld(m)))
+        .map(|m| m.control.label())
+        .collect::<Vec<_>>();
+    for profile in &config.profiles {
+        runners.extend(
+            (profile.mappings.iter().filter(|m| unheld(m)))
+                .map(|m| format!("{} in profile {}", m.control.label(), profile.name)),
+        );
+    }
+    if !runners.is_empty() {
+        if question(
+            ui,
+            &format!(
+                "{name} now holds a step that must be held for one second, and these run it \
+                 without the hold: {}. Hold every pad that runs it? Nothing is saved otherwise.",
+                runners.join(", ")
+            ),
+            &strings(&["Cancel", "Hold every pad that runs it"]),
+        )? != Some(1)
+        {
+            return Ok(());
+        }
+        let controls = (config.mappings.iter_mut()).chain(
+            config
+                .profiles
+                .iter_mut()
+                .flat_map(|p| p.mappings.iter_mut()),
+        );
+        for m in controls.filter(|m| unheld(m)) {
+            m.risky = true;
+        }
+    }
+    mappings::serialize_config(&config).map_err(stage("validation"))?;
+    mappings::save_config(path, &config).map_err(stage("file I/O"))?;
+    ui.applied().map_err(stage("controller I/O"))?;
     choose(
         ui,
         &format!("Saved as {name}: Add step › Saved step sequence runs it."),
@@ -15718,7 +15756,17 @@ fn commit_all(
     changes: Vec<(Control, u8, Option<Mapping>)>,
     profile: Option<&str>,
 ) -> Result<()> {
-    let mut next = current.clone();
+    // v7.9 ticket 81: from the saved file, not `current`, so a save made meanwhile (pads held
+    // because a saved sequence they run gained a held step) is kept.
+    let mut next = match profile {
+        Some(name) => {
+            (mappings::load_config(path)?.profiles.into_iter())
+                .find(|p| p.name == name)
+                .ok_or("this profile no longer exists")?
+                .mappings
+        }
+        None => mappings::load(path)?,
+    };
     for (pad, context, replacement) in changes {
         next.retain(|mapping| mapping.context != context || mapping.control != pad);
         if let Some(mapping) = &replacement {
@@ -27802,6 +27850,111 @@ mod tests {
         };
         assert!(!window.is_empty(), "the window is named after the pad");
         assert_eq!(line, "sudo dnf update");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 81: saving a held step into a saved sequence that unheld pads run (a
+    /// default pad and a profile's) lists both and asks; Yes saves the sequence and holds
+    /// both in one save, and a later Configure save keeps them held; Cancel changes nothing;
+    /// a blocked save keeps the last valid file and names its stage.
+    #[test]
+    fn saving_a_held_step_offers_to_hold_every_pad_that_runs_it() {
+        use crate::actions::{Action, Step, System};
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-hold-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let (a, b) = (
+            Control::from_note(10, 36).unwrap(),
+            Control::from_note(10, 37).unwrap(),
+        );
+        let run = || Action::Sequence(vec![Step::Run("off".into())]);
+        let mut config = mappings::Config::default();
+        config.step_sequences = vec![("off".into(), vec![Step::Keys(vec!["F1".into()])])];
+        config.mappings = vec![Mapping::new_action(a, mappings::Input::Pad, run()).unwrap()];
+        config.profiles = vec![mappings::Profile {
+            name: "Firefox".into(),
+            apps: vec!["firefox".into()],
+            mappings: vec![Mapping::new_action(b, mappings::Input::Pad, run()).unwrap()],
+        }];
+        mappings::save_config(&path, &config).unwrap();
+        let held = [Step::Do(Action::System(System::Suspend))];
+        let name = |keys: &[Key]| {
+            [
+                vec![Character(b'o'), Character(b'f'), Character(b'f'), Enter],
+                keys.to_vec(),
+            ]
+            .concat()
+        };
+        let before = config_bytes(&path);
+
+        // Cancel: nothing changes.
+        let mut ui = Script {
+            keys: name(&[Down, Enter, Enter]).into(), // Replace, then Cancel
+            ..Default::default()
+        };
+        save_step_sequence(&mut ui, &path, &held).unwrap();
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
+        assert_eq!(config_bytes(&path), before);
+
+        // A blocked save: nothing changes, the stage is named.
+        block_saves(&path);
+        let mut ui = Script {
+            keys: name(&[Down, Enter, Down, Enter]).into(),
+            ..Default::default()
+        };
+        let error = save_step_sequence(&mut ui, &path, &held)
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("file I/O: "), "{error}");
+        for file in vibeconsole_core::config::FILES {
+            let _ = std::fs::remove_dir(path.with_file_name(format!("{file}.tmp")));
+        }
+        assert_eq!(config_bytes(&path), before);
+
+        // Yes: both listed, the sequence and both pads saved held, keys released.
+        let mut ui = Script {
+            keys: name(&[Down, Enter, Down, Enter, Enter]).into(), // Replace, Hold, Back
+            ..Default::default()
+        };
+        save_step_sequence(&mut ui, &path, &held).unwrap();
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
+        let asked = ui
+            .screens
+            .iter()
+            .find(|s| s.contains("Hold every pad that runs it"))
+            .unwrap();
+        assert!(
+            asked.contains(&a.label())
+                && asked.contains(&format!("{} in profile Firefox", b.label())),
+            "{asked}"
+        );
+        assert_eq!(ui.applied, 1, "held keys released after the save");
+        let saved = mappings::load_config(&path).unwrap();
+        assert_eq!(saved.step_sequences[0].1, held);
+        assert!(saved.mappings[0].risky && saved.profiles[0].mappings[0].risky);
+
+        // Configure's own list from before still saves: the pads stay held.
+        let mut stale = config.mappings.clone();
+        let c = Control::from_note(10, 38).unwrap();
+        commit(
+            &path,
+            &mut stale,
+            c,
+            0,
+            Some(Mapping::new(c, "F2", "hold").unwrap()),
+            None,
+        )
+        .unwrap();
+        assert!(
+            mappings::load_config(&path)
+                .unwrap()
+                .mappings
+                .iter()
+                .any(|m| m.control == a && m.risky)
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
