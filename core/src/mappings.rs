@@ -609,6 +609,71 @@ pub fn key_groups() -> Vec<(&'static str, Vec<String>)> {
     ]
 }
 
+/// v7.9 ticket 12: what Shift+1 … Shift+0 type on a GNOME (xkb) keyboard layout, for the
+/// layouts VibeConsole knows; None for any other, so nothing is guessed.
+/// ponytail: a fixed table of common layouts; read xkb's symbols files if more are needed.
+pub fn shift_symbols(layout: &str) -> Option<[&'static str; 10]> {
+    Some(match layout {
+        "us" => ["!", "@", "#", "$", "%", "^", "&", "*", "(", ")"],
+        "gb" => ["!", "\"", "£", "$", "%", "^", "&", "*", "(", ")"],
+        "de" => ["!", "\"", "§", "$", "%", "&", "/", "(", ")", "="],
+        "es" => ["!", "\"", "·", "$", "%", "&", "/", "(", ")", "="],
+        "it" => ["!", "\"", "£", "$", "%", "&", "/", "(", ")", "="],
+        _ => return None,
+    })
+}
+/// v7.9 ticket 12: the keyboard layout in use, from `gsettings get
+/// org.gnome.desktop.input-sources sources` (its first xkb source, e.g. `[('xkb', 'us')]`),
+/// variant included (`de+nodeadkeys`).
+pub fn xkb_layout(output: &str) -> Option<String> {
+    let after = output.split("('xkb', '").nth(1)?;
+    let layout = after.split('\'').next()?;
+    (!layout.is_empty()).then(|| layout.to_owned())
+}
+/// v7.9 ticket 12: the Shift+number symbols the layout types, as (row, keys) such as
+/// ("@ (Shift+2)", "Shift+2"), and what is left out, in words. Keys 1–9 then 0. A layout with
+/// a variant (dead keys and the like) or one VibeConsole doesn't know offers none.
+pub fn symbol_keys(layout: Option<&str>) -> (Vec<(String, String)>, Option<String>) {
+    let digits = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
+    let Some(layout) = layout else {
+        return (
+            Vec::new(),
+            Some("the keyboard layout couldn't be read, so no symbols are offered".into()),
+        );
+    };
+    let Some(symbols) = shift_symbols(layout) else {
+        return (
+            Vec::new(),
+            Some(format!(
+                "VibeConsole doesn't know what Shift+number types on the {layout} layout, so no symbols are offered"
+            )),
+        );
+    };
+    let rows = symbols
+        .iter()
+        .zip(digits)
+        .map(|(symbol, digit)| {
+            (
+                format!("{symbol} (Shift+{digit})"),
+                format!("Shift+{digit}"),
+            )
+        })
+        .collect();
+    let us = shift_symbols("us").expect("us is known");
+    let missing = us
+        .iter()
+        .filter(|s| !symbols.contains(s))
+        .copied()
+        .collect::<Vec<_>>();
+    let note = (!missing.is_empty()).then(|| {
+        format!(
+            "left out: {} (not Shift+number on the {layout} layout)",
+            missing.join(" ")
+        )
+    });
+    (rows, note)
+}
+
 pub fn config_path() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
         Some(value) => PathBuf::from(value),
@@ -7110,5 +7175,55 @@ mod pack_tests {
         ] {
             assert_eq!(gnome_shortcut(output).as_deref(), keys, "{output}");
         }
+    }
+}
+
+#[cfg(test)]
+mod symbol_tests {
+    use super::*;
+    /// v7.9 ticket 12: the layout from GNOME's input sources (this machine: `[('xkb', 'us')]`,
+    /// read 30 Nov 2026); US offers ! @ # $ % ^ & * ( ); GB its own, naming @ and # left out;
+    /// a variant, an unknown layout or an unreadable one offers none and says why.
+    #[test]
+    fn shift_number_symbols_follow_the_layout() {
+        assert_eq!(xkb_layout("[('xkb', 'us')]").as_deref(), Some("us"));
+        assert_eq!(
+            xkb_layout("[('xkb', 'de+nodeadkeys'), ('xkb', 'us')]").as_deref(),
+            Some("de+nodeadkeys")
+        );
+        assert_eq!(xkb_layout("@a(ss) []"), None);
+        let shown = |layout| {
+            symbol_keys(layout)
+                .0
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect::<Vec<_>>()
+        };
+        let (us, note) = symbol_keys(Some("us"));
+        assert_eq!(
+            us.iter()
+                .map(|(s, _)| s.split(' ').next().unwrap())
+                .collect::<Vec<_>>(),
+            ["!", "@", "#", "$", "%", "^", "&", "*", "(", ")"]
+        );
+        assert_eq!(us[1], ("@ (Shift+2)".into(), "Shift+2".into()));
+        assert_eq!(us[9], (") (Shift+0)".into(), "Shift+0".into()));
+        assert_eq!(note, None);
+        let (gb, note) = symbol_keys(Some("gb"));
+        assert_eq!(gb[1].0, "\" (Shift+2)");
+        assert_eq!(gb[2].0, "£ (Shift+3)");
+        assert_eq!(
+            note.as_deref(),
+            Some("left out: @ # (not Shift+number on the gb layout)")
+        );
+        for layout in ["de+nodeadkeys", "fr"] {
+            assert!(shown(Some(layout)).is_empty());
+            let note = symbol_keys(Some(layout)).1.unwrap();
+            assert!(
+                note.contains(&format!("the {layout} layout, so no symbols are offered")),
+                "{note}"
+            );
+        }
+        assert!(symbol_keys(None).1.unwrap().contains("couldn't be read"));
     }
 }

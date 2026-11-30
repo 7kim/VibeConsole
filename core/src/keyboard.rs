@@ -1447,6 +1447,29 @@ mod tests {
     use crate::{Detector, ReleaseType};
     use std::sync::mpsc;
 
+    /// v7.9 ticket 12: an uppercase letter is Shift+letter: Shift goes down first and both
+    /// are let go.
+    #[test]
+    fn an_uppercase_letter_sends_shift_and_the_letter_and_releases_both() {
+        let pad = Control::from_note(10, 36).unwrap();
+        let mut output =
+            Output::recording(&[Mapping::new(pad, "Shift+T", "tap").unwrap()]).unwrap();
+        output.keyboard.resume();
+        output.observe(Event::Press(pad)).unwrap();
+        output
+            .observe(Event::Release(pad, crate::ReleaseType::NoteOff))
+            .unwrap();
+        assert_eq!(
+            output.recorded,
+            [
+                (KeyCode::KEY_LEFTSHIFT, true),
+                (KeyCode::KEY_T, true),
+                (KeyCode::KEY_T, false),
+                (KeyCode::KEY_LEFTSHIFT, false)
+            ]
+        );
+    }
+
     /// v7.8 ticket 11: a held click holds the button until the control lets go; a pause lets
     /// go of a held one; a scroll is one wheel step per press, nothing on release.
     #[test]
