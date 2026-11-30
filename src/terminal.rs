@@ -315,6 +315,18 @@ trait Ui {
     fn xbox_audio(&self) -> (Option<&'static str>, String) {
         (None, String::new())
     }
+    /// v7.9 ticket 32: the hard-press meter: `on` starts listening (presses fire nothing),
+    /// off stops; `next_hit` gives each new pad or key press's velocity.
+    fn meter_mode(&mut self, _on: bool) -> Result<()> {
+        Ok(())
+    }
+    fn next_hit(&mut self) -> Result<Option<u8>> {
+        Ok(None)
+    }
+    /// v7.9 ticket 32: the learning press on `control` was hard: (its velocity, the level).
+    fn hard_hit(&self, _control: Control) -> Option<(u8, u8)> {
+        None
+    }
     /// v7.9 ticket 16: the Xbox controller's link and the driver holding it, read now.
     fn xbox_link(&self) -> (Option<&'static str>, Option<String>) {
         (None, None)
@@ -532,6 +544,8 @@ struct Terminal {
     /// v7.8 ticket 26: Detect's link and speed test; Some only while Detect is open.
     speed: Option<Speed>,
     detector: Detector,
+    /// v7.9 ticket 32: the hard-press level of the MIDI device in use, from the config.
+    hard_level: u8,
     motion: crate::motion::Motion,
     capture: Option<Vec<[u8; 3]>>,
     output: Option<crate::keyboard::Output>,
@@ -1071,6 +1085,19 @@ impl Terminal {
         screen
     }
 
+    /// v7.9 ticket 32: a MIDI message as a note event; a press at or above the level on a
+    /// pad or key with a hard mapping (in the mappings in use) is its hard press.
+    fn note_event(&mut self, message: [u8; 3]) -> Option<Event> {
+        let hard = (self.run_mappings.iter())
+            .filter(|m| m.control.message == crate::Message::Note && m.control.direction == 1)
+            .map(|m| Control {
+                direction: 0,
+                ..m.control
+            })
+            .collect();
+        self.detector.hard = Some((self.hard_level, hard));
+        self.detector.observe(message)
+    }
     fn reset_input_lights(&mut self) {
         self.detector = Detector::default();
         self.input_flash = None;
@@ -1821,6 +1848,7 @@ impl Terminal {
             input: None,
             speed: None,
             detector: Detector::default(),
+            hard_level: vibeconsole_core::HARD_LEVEL,
             motion: crate::motion::Motion::default(),
             capture: None,
             output: None,
@@ -3923,6 +3951,7 @@ impl Terminal {
             );
         }
         self.unknown_follows = unknown;
+        self.hard_level = config.hard_level(); // v7.9 ticket 32
         // Settings -> Xbox tuning applies within a status refresh; a stick mode change is a
         // transition (v7 ticket 75).
         // v7.8 ticket 23: so is a new layer 2 button (layer 1 again, held keys released).
@@ -6028,6 +6057,16 @@ impl Terminal {
         for event in events {
             self.observe_light(Some(&event), Instant::now());
             self.last_event = crate::describe_event(&event, |control| self.name(control));
+            // v7.9 ticket 32: Detect shows how hard a pad or key was hit.
+            if let (Event::Press(c), Some((pressed, velocity))) = (&event, self.detector.velocity)
+                && c.message == crate::Message::Note
+                && (Control { direction: 0, ..*c }) == pressed
+            {
+                self.last_event.push_str(&format!(
+                    " · hit {velocity}/127 (hard press from {})",
+                    self.hard_level
+                ));
+            }
             if let Event::Press(pad) = &event {
                 self.last_press = Some(*pad);
                 self.pressed = Some((*pad, Instant::now())); // v7.7 ticket 160: the map's ◆
@@ -7122,7 +7161,7 @@ impl Terminal {
                     Vec::new()
                 }
             };
-            if let Some(event) = self.detector.observe(message) {
+            if let Some(event) = self.note_event(message) {
                 self.last_xbox = false; // v7 ticket 115: the header follows the device used
                 self.midi_used = true;
                 events.push(event);
@@ -7762,7 +7801,10 @@ Changing musical settings while running is unsupported.",
                 }
             }
             if let Some(control) = learned {
-                let physical = if crate::gamepad::is_hard_trigger(control) {
+                // v7.9 ticket 32: a pad's hard press is the pad itself while it's down.
+                let physical = if crate::gamepad::is_hard_trigger(control)
+                    || control.message == crate::Message::Note
+                {
                     Control {
                         direction: 0,
                         ..control
@@ -7770,7 +7812,7 @@ Changing musical settings while running is unsupported.",
                 } else {
                     control
                 };
-                let held = self.detector.down.contains(&control)
+                let held = self.detector.down.contains(&physical)
                     || self
                         .gamepad
                         .as_ref()
@@ -7982,6 +8024,29 @@ impl Ui for Terminal {
     }
     fn xbox_link(&self) -> (Option<&'static str>, Option<String>) {
         crate::gamepad::xbox_link(std::path::Path::new("/sys"))
+    }
+    fn meter_mode(&mut self, on: bool) -> Result<()> {
+        if on {
+            if self.input.is_none() && !self.scripted() {
+                self.input = Some(self.open_input()?);
+            }
+            self.suspend()?; // a transition: held keys released; presses fire nothing
+            self.last_press = None;
+        }
+        self.detecting = on;
+        Ok(())
+    }
+    fn next_hit(&mut self) -> Result<Option<u8>> {
+        self.tick()?;
+        Ok(match self.last_press.take() {
+            Some(c) if c.message == crate::Message::Note => self.detector.velocity.map(|(_, v)| v),
+            _ => None,
+        })
+    }
+    fn hard_hit(&self, control: Control) -> Option<(u8, u8)> {
+        (self.detector.velocity)
+            .filter(|(pressed, velocity)| *pressed == control && *velocity >= self.hard_level)
+            .map(|(_, velocity)| (velocity, self.hard_level))
     }
     fn xbox_audio(&self) -> (Option<&'static str>, String) {
         let bound = crate::gamepad::bound_drivers();
@@ -9863,12 +9928,82 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
         12 => sound_menu(ui, path),
         13 => installer_menu(ui, path),
         14 => spoken_menu(ui, path),
+        15 => hard_level_menu(ui, path),
         _ => presets_menu(ui, path),
     };
     if let Err(error) = result {
         not_saved(ui, &error)?;
     }
     Ok(())
+}
+
+/// v7.9 ticket 32: a level between the soft and the hard hits: the middle of the widest gap
+/// between them (above the softest of the two groups, at most the hardest's lowest hit).
+/// None until there are soft and hard hits, or when every hit reads 127 (Full Level).
+fn suggest_level(hits: &[u8]) -> Option<u8> {
+    let mut sorted = hits.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let (soft, hard) = (sorted.windows(2))
+        .map(|w| (w[0], w[1]))
+        .max_by_key(|(a, b)| b - a)?;
+    (hard - soft >= 10).then(|| soft + (hard - soft).div_ceil(2))
+}
+/// v7.9 ticket 32: 5 Devices › Hard-press level: a live meter of the hits on the MIDI device in
+/// use, a suggested level, then use it, type one, or keep the level; saved for that device.
+fn hard_level_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
+    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let device = config.midi_active.clone().unwrap_or_else(|| "Akai".into());
+    let level = config.hard_level();
+    ui.meter_mode(true)?;
+    let mut hits = Vec::new();
+    let done = loop {
+        while let Some(hit) = ui.next_hit()? {
+            hits.push(hit);
+        }
+        let advice = if hits.len() >= 3 && hits.iter().all(|h| *h == 127) {
+            "Every hit reads 127: the Akai's Full Level is on. Press its Full Level button to \
+             turn it off, then hit again."
+                .to_owned()
+        } else {
+            match suggest_level(&hits) {
+                Some(s) => format!("Suggested level: {s} (a hit at {s} or harder is a hard press)"),
+                None => "Hit a pad softly a few times, then hard a few times.".into(),
+            }
+        };
+        let shown = hits.iter().map(u8::to_string).collect::<Vec<_>>().join(" ");
+        ui.draw(&format!(
+            "Hard-press level for {device}: now {level} (1–127). Enter when done, Esc to go back.\n\nHits: {shown}\n{advice}"
+        ))?;
+        match ui.key()? {
+            Some(Key::Enter) => break true,
+            Some(Key::Escape) => break false,
+            _ => {}
+        }
+    };
+    ui.meter_mode(false)?;
+    if !done {
+        return Ok(());
+    }
+    let suggested = suggest_level(&hits).filter(|_| !hits.iter().all(|h| *h == 127));
+    let mut rows = Vec::new();
+    if let Some(s) = suggested {
+        rows.push(format!("Use {s} (suggested)"));
+    }
+    rows.extend([format!("Type a level"), format!("Keep {level}")]);
+    let chosen = match choose(ui, &format!("Hard-press level for {device}"), &rows)? {
+        Some(0) if suggested.is_some() => suggested,
+        Some(i) if rows[i] == "Type a level" => {
+            number(ui, "Hard-press level (1–127)", i32::from(level), 1, 127)?.map(|n| n as u8)
+        }
+        _ => None,
+    };
+    let Some(chosen) = chosen else {
+        return Ok(());
+    };
+    config.hard_levels.retain(|(d, _)| *d != device);
+    config.hard_levels.push((device, chosen));
+    mappings::save_config(path, &config).map_err(stage("file I/O"))
 }
 
 /// v7.8 ticket 25: 8 System › Sound combos: use or delete a saved combo, or make one: a
@@ -16975,8 +17110,8 @@ fn learn_target(
         },
         Learned::Motion(control, input, label) => (control, Some((control, input, label))),
     };
-    if crate::gamepad::trigger_side(control).is_some() {
-        control.direction = 0;
+    if crate::gamepad::trigger_side(control).is_some() || control.message == crate::Message::Note {
+        control.direction = 0; // v7.9 ticket 32: a pad's hard press is chosen below
     }
     let context = if control.message == crate::Message::Button {
         let now = |control: Control, context| {
@@ -17039,7 +17174,11 @@ fn learn_target(
     } else {
         ui.context()
     };
-    if crate::gamepad::trigger_side(control).is_some() {
+    // v7.9 ticket 32: a pad or key learned with a hard hit may take its hard press.
+    let hard_hit = (control.message == crate::Message::Note && motion.is_none())
+        .then(|| ui.hard_hit(control))
+        .flatten();
+    if crate::gamepad::trigger_side(control).is_some() || hard_hit.is_some() {
         let hard = Control {
             direction: 1,
             ..control
@@ -17051,7 +17190,14 @@ fn learn_target(
                 .map_or_else(|| "unassigned".into(), Mapping::action_label);
             format!("{name}: {action}")
         });
-        let Some(pull) = choose(ui, &format!("{}: which pull?", control.label()), &rows)? else {
+        let title = match hard_hit {
+            Some((velocity, level)) => format!(
+                "{}: which press? You hit it at {velocity}, at or above the hard-press level {level} (Settings › Hard-press level).",
+                control.label()
+            ),
+            None => format!("{}: which pull?", control.label()),
+        };
+        let Some(pull) = choose(ui, &title, &rows)? else {
             return Ok(None);
         };
         if pull == 1 {
@@ -18427,6 +18573,14 @@ const TABS: [(&str, TabRows); 10] = [
                     "The MIDI device to use (takes effect next launch).",
                 )),
             ),
+            // v7.9 ticket 32
+            (
+                "Hard-press level",
+                Some((
+                    SETTING + 15,
+                    "How hard a hit must be for a pad's hard press (a live meter suggests one).",
+                )),
+            ),
         ],
     ),
     // v7.8 ticket 74: its rows are the profiles themselves (`Terminal::tab_panes`).
@@ -19257,6 +19411,10 @@ mod tests {
         /// `driver`. `switch_works`: a pkexec driver switch makes `driver` the one asked for.
         sys: Option<PathBuf>,
         switch_works: bool,
+        /// v7.9 ticket 32: the learning press was hard: (velocity, level).
+        hard_hit: Option<(u8, u8)>,
+        /// v7.9 ticket 32: the meter's hits, given all at once.
+        hits: VecDeque<u8>,
         /// v7.9 ticket 42: `gsettings get` answers (schema, key) → output; none: an error.
         gsettings: Option<fn(&str, &str) -> Option<String>>,
         rule: bool,
@@ -19274,6 +19432,12 @@ mod tests {
         }
         fn xbox_audio(&self) -> (Option<&'static str>, String) {
             (self.driver, self.cards.clone())
+        }
+        fn hard_hit(&self, _control: Control) -> Option<(u8, u8)> {
+            self.hard_hit
+        }
+        fn next_hit(&mut self) -> Result<Option<u8>> {
+            Ok(self.hits.pop_front())
         }
         fn xbox_link(&self) -> (Option<&'static str>, Option<String>) {
             match &self.sys {
@@ -27850,6 +28014,147 @@ mod tests {
         };
         assert!(!window.is_empty(), "the window is named after the pad");
         assert_eq!(line, "sudo dnf update");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 32: 5 Devices › Hard-press level shows the hits as they come, suggests a
+    /// level between the soft and the hard ones, and saves it for the device in use; when
+    /// every hit reads 127 it names the Akai's Full Level button instead.
+    #[test]
+    fn the_hard_press_meter_shows_hits_and_suggests_a_level() {
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-meter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let mut ui = Script {
+            keys: [Enter, Enter].into(), // done hitting, use the suggestion
+            hits: [30, 40, 35, 110, 120].into(),
+            ..Default::default()
+        };
+        setting(&mut ui, &path, 15).unwrap();
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
+        let meter = ui.screens.iter().find(|s| s.contains("Hits:")).unwrap();
+        assert!(meter.contains("30 40 35 110 120"), "{meter}");
+        assert!(meter.contains("Suggested level: 75"), "{meter}");
+        let config = mappings::load_config(&path).unwrap();
+        assert_eq!(config.hard_levels, [("Akai".to_owned(), 75)]);
+        assert_eq!(config.hard_level(), 75);
+
+        // Full Level on: every hit 127, no suggestion, the button named; Esc saves nothing.
+        let before = config_bytes(&path);
+        let mut ui = Script {
+            keys: [Escape].into(),
+            hits: [127, 127, 127].into(),
+            ..Default::default()
+        };
+        setting(&mut ui, &path, 15).unwrap();
+        let meter = ui.screens.iter().find(|s| s.contains("Hits:")).unwrap();
+        assert!(
+            meter.contains("Full Level") && !meter.contains("Suggested"),
+            "{meter}"
+        );
+        assert_eq!(config_bytes(&path), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 32: a pad learned with a hard hit (at or above the level) asks which press
+    /// to map and saves the hard press when chosen; a soft hit asks nothing (as before).
+    #[test]
+    fn a_hard_learning_hit_offers_the_pads_hard_press() {
+        use crate::actions::{Action, System};
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-hard-learn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let pad = Control::from_note(10, 40).unwrap();
+        let lock = |which: &[Key]| {
+            let mut keys = vec![Enter]; // learn
+            keys.extend(which);
+            keys.extend(vec![Down; 13]); // Fedora System
+            keys.push(Enter);
+            keys.extend([Down, Down, Enter]); // Lock
+            keys.extend([Enter, Down, Enter]); // fire when pressed; save and finish
+            keys
+        };
+        let mut ui = Script {
+            keys: lock(&[Down, Enter]).into(), // which press: Hard press
+            pads: [pad].into(),
+            hard_hit: Some((120, 100)),
+            ..Default::default()
+        };
+        configure(&mut ui, &path, &mut Vec::new()).unwrap();
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
+        let asked = ui
+            .screens
+            .iter()
+            .find(|s| s.contains("which press?"))
+            .unwrap();
+        assert!(asked.contains("120") && asked.contains("100"), "{asked}");
+        let saved = mappings::load(&path).unwrap();
+        assert_eq!(saved[0].control, vibeconsole_core::hard_press(pad));
+        assert_eq!(saved[0].action, Action::System(System::Lock));
+
+        // A soft learn: no question, the press.
+        let mut ui = Script {
+            keys: lock(&[]).into(),
+            pads: [Control::from_note(10, 41).unwrap()].into(),
+            ..Default::default()
+        };
+        configure(&mut ui, &path, &mut saved.clone()).unwrap();
+        assert!(!ui.screens.iter().any(|s| s.contains("which press?")));
+        assert!(
+            mappings::load(&path)
+                .unwrap()
+                .iter()
+                .any(|m| m.control == Control::from_note(10, 41).unwrap())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 32: in a running session a hard hit on a pad with a hard mapping fires the
+    /// hard action and a soft hit the press, at the level the config gives the Akai; the
+    /// release ends the one that fired.
+    #[test]
+    fn the_session_fires_a_pads_hard_press_at_its_level() {
+        let (dir, mut ui, _, _) = configure_session("hard-press");
+        let pad = Control::from_note(10, 36).unwrap();
+        ui.run_mappings = vec![
+            Mapping::new(pad, "Shift", "hold").unwrap(),
+            Mapping::new(vibeconsole_core::hard_press(pad), "Ctrl", "hold").unwrap(),
+        ];
+        let mut output = crate::keyboard::Output::recording(&ui.run_mappings).unwrap();
+        output.keyboard.resume();
+        ui.output = Some(output);
+        ui.context_verified = true;
+        ui.at_menu = true;
+        ui.hard_level = 90;
+        for bytes in [[0x99, 36, 95], [0x89, 36, 0], [0x99, 36, 89], [0x89, 36, 0]] {
+            let events = ui.note_event(bytes).into_iter().collect();
+            ui.handle_events(events).unwrap();
+        }
+        let recorded = &ui.output.as_ref().unwrap().recorded;
+        assert_eq!(
+            recorded.as_slice(),
+            [
+                (evdev::KeyCode::KEY_LEFTCTRL, true),
+                (evdev::KeyCode::KEY_LEFTCTRL, false),
+                (evdev::KeyCode::KEY_LEFTSHIFT, true),
+                (evdev::KeyCode::KEY_LEFTSHIFT, false),
+            ]
+        );
+        // Detect's line says how hard the last hit was.
+        let events = ui.note_event([0x99, 37, 64]).into_iter().collect();
+        ui.handle_events(events).unwrap();
+        assert!(
+            ui.last_event.contains("hit 64/127 (hard press from 90)"),
+            "{}",
+            ui.last_event
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

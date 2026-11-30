@@ -140,7 +140,7 @@ impl Control {
         if !(1..=16).contains(&self.channel)
             || (self.message != Message::Button && self.id > 127)
             || match self.message {
-                Message::Note => self.direction != 0,
+                Message::Note => ![0, 1].contains(&self.direction), // 1: hard press (ticket 32)
                 Message::Button => {
                     self.channel != 1
                         || !(self.direction == 0
@@ -178,11 +178,16 @@ impl Control {
                 self.direction
             );
         }
+        let hard = if self.direction == 1 {
+            " hard press"
+        } else {
+            ""
+        };
         if Self::from_note(self.channel, self.id).is_some() {
             let bank = if self.id < 44 { 'A' } else { 'B' };
-            format!("Bank {bank} Pad {}", (self.id - 36) % 8 + 1)
+            format!("Bank {bank} Pad {}{hard}", (self.id - 36) % 8 + 1)
         } else {
-            format!("Note channel {} note {}", self.channel, self.id)
+            format!("Note channel {} note {}{hard}", self.channel, self.id)
         }
     }
 }
@@ -207,10 +212,27 @@ pub enum ReleaseType {
     ButtonUp,
 }
 
+/// v7.9 ticket 32: a pad or key's hard press: the same note with direction 1, saved, listed
+/// and looked up like any other control (as an Xbox trigger's hard press is).
+pub fn hard_press(note: Control) -> Control {
+    Control {
+        direction: 1,
+        ..note
+    }
+}
+/// The default hard-press level of a MIDI device (velocity 1–127).
+pub const HARD_LEVEL: u8 = 100;
+
 #[derive(Default)]
 pub struct Detector {
     pub down: HashSet<Control>,
     pressure_seen: HashSet<Control>,
+    /// v7.9 ticket 32: the hard-press level and the notes with a hard mapping; a press at or
+    /// above the level on one of them is its hard press, and its release ends that.
+    pub hard: Option<(u8, HashSet<Control>)>,
+    hard_down: HashSet<Control>,
+    /// The last press and how hard it was (velocity), for Detect and the level meter.
+    pub velocity: Option<(Control, u8)>,
 }
 
 impl Detector {
@@ -222,27 +244,33 @@ impl Detector {
 
         match kind {
             0x90 if value > 0 => {
-                if self.down.insert(pad) {
-                    Some(Event::Press(pad))
-                } else {
-                    Some(Event::DuplicatePress(pad))
+                if !self.down.insert(pad) {
+                    return Some(Event::DuplicatePress(pad));
                 }
+                self.velocity = Some((pad, value));
+                let hard = (self.hard.as_ref())
+                    .is_some_and(|(level, mapped)| value >= *level && mapped.contains(&pad));
+                if hard {
+                    self.hard_down.insert(pad);
+                    return Some(Event::Press(hard_press(pad)));
+                }
+                Some(Event::Press(pad))
             }
-            0x80 => {
+            0x80 | 0x90 => {
+                let kind = match kind {
+                    0x80 => ReleaseType::NoteOff,
+                    _ => ReleaseType::NoteOnVelocityZero,
+                };
                 self.pressure_seen.remove(&pad);
-                if self.down.remove(&pad) {
-                    Some(Event::Release(pad, ReleaseType::NoteOff))
-                } else {
-                    Some(Event::UnmatchedRelease(pad))
+                if !self.down.remove(&pad) {
+                    return Some(Event::UnmatchedRelease(pad));
                 }
-            }
-            0x90 if value == 0 => {
-                self.pressure_seen.remove(&pad);
-                if self.down.remove(&pad) {
-                    Some(Event::Release(pad, ReleaseType::NoteOnVelocityZero))
-                } else {
-                    Some(Event::UnmatchedRelease(pad))
-                }
+                // The release ends whichever the press started.
+                let pressed = match self.hard_down.remove(&pad) {
+                    true => hard_press(pad),
+                    false => pad,
+                };
+                Some(Event::Release(pressed, kind))
             }
             0xA0 if self.down.contains(&pad) && self.pressure_seen.insert(pad) => {
                 Some(Event::Pressure(pad))

@@ -1702,6 +1702,59 @@ mod tests {
         assert!(view(&keyboard).starts_with("[○]"));
     }
 
+    /// v7.9 ticket 32: a note at or above the hard-press level, on a pad or key with a hard
+    /// mapping, fires the hard action; below it, the press action; the release ends the one
+    /// that fired. A pad without a hard mapping fires its press however hard it's hit.
+    #[test]
+    fn a_hard_note_fires_the_hard_action_and_its_release_ends_it() {
+        let pad = Control::from_note(10, 36).unwrap();
+        let hard = crate::hard_press(pad);
+        let other = Control::from_note(10, 37).unwrap();
+        assert_eq!(hard.label(), "Bank A Pad 1 hard press");
+        let mut keyboard = Keyboard::new(&[
+            Mapping::new(pad, "Shift", "hold").unwrap(),
+            Mapping::new(hard, "Ctrl", "hold").unwrap(),
+            Mapping::new(other, "Alt", "hold").unwrap(),
+        ])
+        .unwrap();
+        let mut detector = Detector::default();
+        detector.hard = Some((100, [pad].into()));
+        let mut recorded = Vec::new();
+        let mut emit = |key, down| {
+            recorded.push((key, down));
+            Ok(())
+        };
+        for bytes in [
+            [0x99, 36, 100], // at the level: hard
+            [0x89, 36, 0],
+            [0x99, 36, 99], // below: the press
+            [0x99, 36, 0],
+            [0x99, 37, 127], // no hard mapping: the press
+            [0x89, 37, 0],
+        ] {
+            if let Some(event) = detector.observe(bytes) {
+                keyboard.observe(event, &mut emit).unwrap();
+            }
+        }
+        assert_eq!(
+            recorded,
+            [
+                (KeyCode::KEY_LEFTCTRL, true),
+                (KeyCode::KEY_LEFTCTRL, false),
+                (KeyCode::KEY_LEFTSHIFT, true),
+                (KeyCode::KEY_LEFTSHIFT, false),
+                (KeyCode::KEY_LEFTALT, true),
+                (KeyCode::KEY_LEFTALT, false),
+            ]
+        );
+        assert!(keyboard.held.is_empty() && detector.down.is_empty());
+        assert_eq!(
+            detector.velocity,
+            Some((other, 127)),
+            "the last press's strength"
+        );
+    }
+
     #[test]
     fn observed_piano_note_release_and_pad_share_keys_and_cleanup() {
         // 2026-10-07 passive capture: 90 30 7f, 80 30 00; emitted pitch is the identity.

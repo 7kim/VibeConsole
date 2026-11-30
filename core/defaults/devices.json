@@ -1,7 +1,8 @@
 {
-  "version": 8,
+  "version": 9,
   "midi_devices": [],
   "midi_active": null,
+  "hard_press": {},
   "idle": {
     "octave": null,
     "tempo": null,
