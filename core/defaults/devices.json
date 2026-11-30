@@ -1,5 +1,5 @@
 {
-  "version": 7,
+  "version": 8,
   "midi_devices": [],
   "midi_active": null,
   "idle": {
@@ -80,6 +80,8 @@
       "LB"
     ],
     "rumble_strength": "medium",
-    "rumble_ms": 300
+    "rumble_ms": 300,
+    "hold_ms": 400,
+    "double_ms": 300
   }
 }

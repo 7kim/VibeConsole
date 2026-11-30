@@ -24,7 +24,9 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// v5 (v7.9 ticket 11) may hold Xbox layers 3–8 (contexts 176–223); older files have none.
 /// v6 may hold the Xbox button (v7.9 ticket 19) and `open-vibeconsole` (ticket 25); older
 /// files have neither, so the Xbox button keeps its built-in behaviour.
-pub const MAPPINGS_VERSION: u64 = 6;
+/// v7 (v7.9 ticket 27) may hold a button's hold and double-tap (direction 2 and 3); older
+/// files have every mapping a press.
+pub const MAPPINGS_VERSION: u64 = 7;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -33,7 +35,8 @@ pub const MAPPINGS_VERSION: u64 = 6;
 /// older files give every program their one `mouse`.
 /// v7 (v7.9 ticket 11) holds `layer_buttons`, one per layer 2–8, for `layer_button`; older
 /// files have their one layer 2 button.
-pub const DEVICES_VERSION: u64 = 7;
+/// v8 (v7.9 ticket 27) adds `hold_ms` and `double_ms`; older files load 400 and 300 ms.
+pub const DEVICES_VERSION: u64 = 8;
 /// agents.json: v2 (v7.8 ticket 47) adds `agent_installer`; v1 files load Auto.
 pub const AGENTS_VERSION: u64 = 2;
 /// The files, in the order they are applied: each one's references (variables, MIDI
@@ -639,6 +642,8 @@ fn devices(config: &Config) -> Value {
                 .map_or("LB", |(_, name)| *name)).collect::<Vec<_>>(),
             "rumble_strength": t.rumble_strength.word(),
             "rumble_ms": t.rumble_ms,
+            "hold_ms": t.hold_ms,
+            "double_ms": t.double_ms,
         },
     })
 }
@@ -704,6 +709,9 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
         "rumble_strength",
         "rumble_ms",
     ];
+    if version >= 8 {
+        keys.extend(["hold_ms", "double_ms"]);
+    }
     if version < 6 {
         keys.push("mouse");
     }
@@ -766,6 +774,13 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
         rumble_ms: match at.int::<u64>("version")? {
             ..=2 => 300,
             _ => t.int("rumble_ms")?,
+        },
+        // v7.9 ticket 27: v1–v7 files have none: 400 and 300 ms.
+        hold_ms: if version < 8 { 400 } else { t.int("hold_ms")? },
+        double_ms: if version < 8 {
+            300
+        } else {
+            t.int("double_ms")?
         },
         // v7.8 ticket 23: v1 files have none: LB, as before. v7.9 ticket 11: v2–v6 files
         // have one, for layer 2.
@@ -1010,6 +1025,8 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
     let vars = pairs(at, "vars")?;
     at.check("vars", mappings::validate_variables(&vars, "user"))?;
     let allow_hard = at.int::<u64>("version")? >= 3;
+    // v7.9 ticket 27: holds and double-taps come with v7; an older file has every mapping a press.
+    let allow_presses = at.int::<u64>("version")? >= 7;
     let read = |at: &Obj, key: &str| -> Result<Vec<mappings::Mapping>> {
         let mut list = Vec::new();
         for row in at.objects(key)? {
@@ -1018,6 +1035,9 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
                 let m = mapping(&row, &config.midi_devices, allow_hard)?;
                 if crate::gamepad::is_hard_trigger(m.control) {
                     return Err(row.err("direction", "hard presses belong in the hard field"));
+                }
+                if !allow_presses && crate::gamepad::press_of(m.control).is_some() {
+                    return Err(row.err("direction", "a hold or double-tap needs version 7"));
                 }
                 soft = Some((m.context, m.control));
                 list.push(m);
@@ -1541,6 +1561,13 @@ mod tests {
         if let Some(layers) = tuning.remove("layer_buttons") {
             tuning.insert("layer_button".into(), layers[0].clone());
         }
+        before_v8(devices);
+    }
+    /// v7.9 ticket 27: a devices.json before v8 has no hold and double-tap times.
+    fn before_v8(devices: &mut Value) {
+        let tuning = devices["tuning"].as_object_mut().unwrap();
+        tuning.remove("hold_ms");
+        tuning.remove("double_ms");
     }
 
     fn folder(name: &str) -> PathBuf {
@@ -1791,6 +1818,7 @@ mod tests {
         let file = dir.join("devices.json");
         let mut v6: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         v6["version"] = json!(6);
+        before_v8(&mut v6);
         v6["tuning"]
             .as_object_mut()
             .unwrap()
@@ -1810,6 +1838,98 @@ mod tests {
         // (Its LB mapping is now on the layer button: the file names it rather than load.)
         let error = older.as_mut().unwrap_err().to_string();
         assert!(error.contains("LB is the layer 2 button"), "{error}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 27: a button's tap, hold and double-tap, and the two times, round-trip
+    /// (mappings.json v7, devices.json v8). Older files: a v6 mappings.json has every mapping a
+    /// press (a hold in it is refused), a v7 devices.json loads 400 and 300 ms. Refused, naming
+    /// the button: a tap that holds its keys or is risky beside a hold or double-tap, a hold on
+    /// a layer button, times out of range; the last valid files stay.
+    #[test]
+    fn taps_holds_and_double_taps_round_trip_and_old_files_are_presses() {
+        use crate::gamepad::{Press, with_press};
+        let dir = folder("presses");
+        let path = dir.join("mappings.tsv");
+        let a = crate::Control::button(0);
+        let mut config = Config::default();
+        config.tuning.hold_ms = 550;
+        config.tuning.double_ms = 250;
+        config.mappings = vec![
+            mappings::Mapping::new(a, "F1", "tap").unwrap(),
+            mappings::Mapping::new(with_press(a, Press::Hold), "F2", "hold").unwrap(),
+            mappings::Mapping::new(with_press(a, Press::Double), "F3", "tap").unwrap(),
+        ];
+        mappings::save_config(&path, &config).unwrap();
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+        let read = |file: &str| -> Value {
+            serde_json::from_str(&fs::read_to_string(dir.join(file)).unwrap()).unwrap()
+        };
+        let (devices, saved) = (read("devices.json"), read("mappings.json"));
+        assert_eq!(
+            (saved["version"].clone(), devices["version"].clone()),
+            (json!(7), json!(8))
+        );
+        assert_eq!(
+            (
+                devices["tuning"]["hold_ms"].clone(),
+                devices["tuning"]["double_ms"].clone()
+            ),
+            (json!(550), json!(250))
+        );
+        let directions = (saved["mappings"].as_array().unwrap().iter())
+            .map(|m| m["direction"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(directions, [json!(0), json!(2), json!(3)]);
+        // Refused, and the last valid files stay.
+        let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
+        let refused = |change: &dyn Fn(&mut Config)| {
+            let mut bad = config.clone();
+            change(&mut bad);
+            let error = mappings::save_config(&path, &bad).unwrap_err().to_string();
+            assert_eq!(fs::read_to_string(dir.join("mappings.json")).unwrap(), text);
+            error
+        };
+        let held = refused(&|c| c.mappings[0] = mappings::Mapping::new(a, "F1", "hold").unwrap());
+        assert!(
+            held.contains("Xbox A holds its keys while pressed")
+                && held.contains("change its press to tap"),
+            "{held}"
+        );
+        let risky = refused(&|c| c.mappings[0].risky = true);
+        assert!(
+            risky.contains("put the risky action on the hold"),
+            "{risky}"
+        );
+        let lb = crate::Control::button(crate::gamepad::LAYER_DEFAULT);
+        let layer = refused(&|c| {
+            c.mappings
+                .push(mappings::Mapping::new(with_press(lb, Press::Hold), "F4", "tap").unwrap())
+        });
+        assert!(
+            layer.contains("Xbox LB is a layer button: it takes no hold"),
+            "{layer}"
+        );
+        let slow = refused(&|c| c.tuning.hold_ms = 1000);
+        assert!(slow.contains("hold time must be 200–900 ms"), "{slow}");
+        // A v6 mappings.json is presses only; a hold in one is refused by its version.
+        let mut v6 = saved.clone();
+        v6["version"] = json!(6);
+        fs::write(dir.join("mappings.json"), v6.to_string()).unwrap();
+        let error = mappings::load_config(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("a hold or double-tap needs version 7"),
+            "{error}"
+        );
+        v6["mappings"].as_array_mut().unwrap().truncate(1);
+        fs::write(dir.join("mappings.json"), v6.to_string()).unwrap();
+        let mut v7 = devices.clone();
+        v7["version"] = json!(7);
+        before_v8(&mut v7);
+        fs::write(dir.join("devices.json"), v7.to_string()).unwrap();
+        let old = mappings::load_config(&path).unwrap();
+        assert_eq!(old.mappings, config.mappings[..1]);
+        assert_eq!((old.tuning.hold_ms, old.tuning.double_ms), (400, 300));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1834,7 +1954,7 @@ mod tests {
         let (devices, saved) = (read("devices.json"), read("mappings.json"));
         assert_eq!(
             (devices["version"].clone(), saved["version"].clone()),
-            (json!(7), json!(MAPPINGS_VERSION))
+            (json!(DEVICES_VERSION), json!(MAPPINGS_VERSION))
         );
         assert_eq!(devices["tuning"]["layer_buttons"], json!(["LB", "RB"]));
         assert_eq!(saved["mappings"][0]["context"], 223);
