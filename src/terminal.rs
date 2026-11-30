@@ -9608,10 +9608,13 @@ fn presets_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
             .collect::<Vec<_>>();
         items.push(format!("Save Program Preset ({program})"));
         items.push("Save All Programs Preset".into());
+        items.push(format!("Starter packs ({})", mappings::PACKS.join(", ")));
         let Some(choice) = choose(ui, &format!("Presets ({})", dir.display()), &items)? else {
             return Ok(());
         };
-        let result = if choice >= files.len() {
+        let result = if choice == files.len() + 2 {
+            starter_packs(ui, path)
+        } else if choice >= files.len() {
             let one = choice == files.len();
             (|| {
                 let Some(name) = text_entry(ui, "Preset name", "")? else {
@@ -9695,6 +9698,78 @@ fn presets_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
             not_saved(ui, &error)?;
         }
     }
+}
+
+/// v7.9 ticket 42: Settings › Presets › Starter packs: a pack (and for Browser, which
+/// browser) into the Xbox program picked, layer 1. What it adds, replaces and leaves out is
+/// shown; nothing is saved without Install, and a pack the setup refuses changes nothing.
+fn starter_packs(ui: &mut impl Ui, path: &Path) -> Result<()> {
+    use crate::actions::Browser;
+    let Some(pack) = choose(
+        ui,
+        "Starter packs: ready-made buttons for one Xbox program (layer 1)",
+        &strings(&mappings::PACKS),
+    )?
+    else {
+        return Ok(());
+    };
+    let name = mappings::PACKS[pack];
+    let browser = if pack == 2 {
+        let names = Browser::ALL.map(|b| b.name().to_owned());
+        match choose(
+            ui,
+            "Which browser? Its tab keys are sent only while it is focused",
+            &names,
+        )? {
+            Some(i) => Browser::ALL[i],
+            None => return Ok(()),
+        }
+    } else {
+        Browser::Firefox
+    };
+    let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let programs = (1..=mappings::XBOX_PROGRAMS)
+        .map(|p| mappings::xbox_program_name(&config, p))
+        .collect::<Vec<_>>();
+    let Some(at) = choose(
+        ui,
+        &format!("Install {name} into which Xbox program?"),
+        &programs,
+    )?
+    else {
+        return Ok(());
+    };
+    let program = u8::try_from(at + 1)?;
+    // The Desktop pack reads GNOME's own shortcuts (identifiers, through the injected runner).
+    let mut read = |schema: &str, key: &str| ui.run(&["gsettings", "get", schema, key]).ok();
+    let (pack_mappings, left_out) =
+        mappings::starter_pack(pack, program, &config.tuning.layers, browser, &mut read)
+            .map_err(|e| format!("validation: {name} pack: {e}; nothing saved"))?;
+    let (next, added, replaced) = mappings::install_pack(&config, &pack_mappings)
+        .map_err(|e| format!("validation: {name} pack refused: {e}; nothing saved"))?;
+    let mut text = format!("Install {name} into {} (layer 1)?", programs[at]);
+    for (heading, rows) in [
+        ("Adds", &added),
+        ("Replaces", &replaced),
+        ("Left out", &left_out),
+    ] {
+        if !rows.is_empty() {
+            text += &format!("\n{heading}:\n  {}", rows.join("\n  "));
+        }
+    }
+    if pack == 0 && config.xbox_mouse[at] != mappings::MouseStick::Off {
+        text += "\nThis program's mouse stick moves the pointer, so that stick's caret keys don't fire (7 Xbox › Mouse).";
+    }
+    if question(ui, &text, &strings(&["Cancel", "Install"]))? != Some(1) {
+        return Ok(());
+    }
+    mappings::save_config(path, &next).map_err(stage("file I/O"))?;
+    choose(
+        ui,
+        &format!("Installed {name} into {}", programs[at]),
+        &strings(&["Back"]),
+    )?;
+    Ok(())
 }
 
 /// Profile files are shared through one folder beside the config (v7 ticket 14); names
@@ -18368,6 +18443,8 @@ mod tests {
         shown: Vec<Vec<String>>,
         run_error: Option<String>,
         xone_missing: bool,
+        /// v7.9 ticket 42: `gsettings get` answers (schema, key) → output; none: an error.
+        gsettings: Option<fn(&str, &str) -> Option<String>>,
         rule: bool,
         /// v7.8 ticket 20: transitions run after a save (the session releases held keys).
         applied: usize,
@@ -18387,6 +18464,9 @@ mod tests {
         fn run(&mut self, args: &[&str]) -> Result<String> {
             self.ran.push(args.join(" "));
             self.argv.push(args.iter().map(|a| a.to_string()).collect());
+            if let (Some(answer), ["gsettings", "get", schema, key]) = (self.gsettings, args) {
+                return answer(schema, key).ok_or_else(|| "No such key".into());
+            }
             if args.first() == Some(&"modinfo") {
                 return match self.xone_missing {
                     false => Ok("/lib/modules/7.3.3/extra/xone_wired.ko.xz\n".into()),
@@ -18851,6 +18931,118 @@ mod tests {
             .map(|b| u8::from_str_radix(b, 16).unwrap())
             .collect::<Vec<_>>();
         (1, bytes.try_into().unwrap())
+    }
+
+    /// v7.9 ticket 42: this machine's GNOME shortcuts (testdata/gsettings-gnome-50.tsv).
+    fn gnome_50(schema: &str, key: &str) -> Option<String> {
+        include_str!("../testdata/gsettings-gnome-50.tsv")
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .find(|(k, _)| *k == format!("{schema} {key}"))
+            .map(|(_, v)| v.to_owned())
+    }
+    /// v7.9 ticket 42: Presets › Starter packs › Desktop into Program 1 shows what it adds,
+    /// replaces and leaves out (GNOME's shortcuts from this machine's fixture, through the
+    /// runner); Cancel saves nothing; Install saves it (Close window a one-second hold). A pack
+    /// the setup refuses names why and changes nothing.
+    #[test]
+    fn a_starter_pack_shows_its_changes_and_installs_only_on_install() {
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-packs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let before = std::fs::read_to_string(dir.join("mappings.json")).unwrap();
+        // Presets (no files): Save Program, Save All, Starter packs; Desktop; Program 1.
+        let to_install = [Down, Down, Enter, Down, Enter, Enter];
+        let mut ui = Script {
+            keys: [&to_install[..], &[Enter, Escape]].concat().into(), // Cancel
+            gsettings: Some(gnome_50),
+            ..Default::default()
+        };
+        presets_menu(&mut ui, &path).unwrap();
+        let screens = ui.screens.join("\n----\n");
+        assert!(ui.keys.is_empty(), "{screens}");
+        assert!(
+            screens.contains("Starter packs (Text editing, Desktop, Browser, Media)"),
+            "{screens}"
+        );
+        assert!(
+            screens.contains("Install Desktop into Program 1 (layer 1)?"),
+            "{screens}"
+        );
+        assert!(
+            screens.contains("Replaces:\n  Xbox A: Enter (default) → Meta"),
+            "{screens}"
+        );
+        assert!(
+            screens.contains("Xbox B: Escape (default) → Alt+F4"),
+            "{screens}"
+        );
+        assert!(
+            screens.contains("Xbox Y: Tab (default) → Alt+F10"),
+            "{screens}"
+        );
+        assert!(
+            !screens.contains("Adds:"),
+            "every Desktop button has a default: {screens}"
+        );
+        assert!(
+            screens.contains(
+                "Left out:\n  Fullscreen: GNOME has no shortcut for it here\n  Tile left"
+            ),
+            "{screens}"
+        );
+        assert!(
+            ui.ran
+                .contains(&"gsettings get org.gnome.mutter overlay-key".to_string())
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("mappings.json")).unwrap(),
+            before,
+            "Cancel: nothing saved"
+        );
+        // Install.
+        ui.keys = [&to_install[..], &[Down, Enter, Enter, Escape]]
+            .concat()
+            .into();
+        presets_menu(&mut ui, &path).unwrap();
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.starts_with("Installed Desktop into Program 1"))
+        );
+        let saved = mappings::load(&path).unwrap();
+        let close = saved
+            .iter()
+            .find(|m| m.control == Control::button(1))
+            .unwrap();
+        assert_eq!((close.keys.join("+"), close.risky), ("Alt+F4".into(), true));
+        assert_eq!(saved.len(), 6, "{saved:?}");
+        // Refused: B has a hold, so its press can't be the risky Close window. Nothing changes.
+        let mut config = mappings::load_config(&path).unwrap();
+        config.mappings.retain(|m| m.control != Control::button(1));
+        let hold = crate::gamepad::with_press(Control::button(1), crate::gamepad::Press::Hold);
+        config
+            .mappings
+            .push(Mapping::new(hold, "F5", "tap").unwrap());
+        mappings::save_config(&path, &config).unwrap();
+        let kept = std::fs::read_to_string(dir.join("mappings.json")).unwrap();
+        ui.screens.clear();
+        ui.keys = [&to_install[..], &[Enter, Escape]].concat().into();
+        presets_menu(&mut ui, &path).unwrap();
+        let screens = ui.screens.join("\n----\n");
+        assert!(
+            screens.contains("Desktop pack refused: Xbox B's press needs the one-second hold"),
+            "{screens}"
+        );
+        assert!(screens.contains("nothing saved"), "{screens}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("mappings.json")).unwrap(),
+            kept
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// v7.9 ticket 27: Learn's layer question also offers each layer's hold and double-tap
