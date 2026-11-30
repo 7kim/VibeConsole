@@ -29,7 +29,9 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// files have neither, so the Xbox button keeps its built-in behaviour.
 /// v7 (v7.9 ticket 27) may hold a button's hold and double-tap (direction 2 and 3); older
 /// files have every mapping a press.
-pub const MAPPINGS_VERSION: u64 = 7;
+/// v8 (v7.9 ticket 13) adds `step_sequences` (step sequences saved by name) and the `run:`
+/// and `next-prompt:` steps; older files have neither.
+pub const MAPPINGS_VERSION: u64 = 8;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -1018,6 +1020,12 @@ fn mappings_json(config: &Config) -> Result<Value> {
             json!({"name": name, "sequence": encoded})
         })
         .collect::<Vec<_>>();
+    let step_sequences = (config.step_sequences.iter())
+        .map(|(name, steps)| {
+            let encoded = crate::actions::Action::Sequence(steps.clone()).encode();
+            json!({"name": name, "steps": encoded})
+        })
+        .collect::<Vec<_>>();
     Ok(json!({
         "version": MAPPINGS_VERSION,
         "vars": pairs_json(&config.vars),
@@ -1030,6 +1038,7 @@ fn mappings_json(config: &Config) -> Result<Value> {
         },
         "favourites": config.favourites,
         "sequences": sequences,
+        "step_sequences": step_sequences,
     }))
 }
 fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
@@ -1041,6 +1050,7 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
         "lock",
         "favourites",
         "sequences",
+        "step_sequences",
     ])?;
     let vars = pairs(at, "vars")?;
     at.check("vars", mappings::validate_variables(&vars, "user"))?;
@@ -1138,12 +1148,38 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
         sequences.push((item.str("name")?.to_owned(), steps));
     }
     at.check("sequences", mappings::validate_sequences(&sequences))?;
+    // v7.9 ticket 13: v1–v7 files have no saved step sequences (and no steps that use one).
+    let mut step_sequences = Vec::new();
+    if at.int::<u64>("version")? >= 8 {
+        for item in at.objects("step_sequences")? {
+            item.only(&["name", "steps"])?;
+            let action = item.check("steps", crate::actions::Action::parse(item.str("steps")?))?;
+            let crate::actions::Action::Sequence(steps) = action else {
+                return Err(item.err("steps", "a saved step sequence holds steps"));
+            };
+            step_sequences.push((item.str("name")?.to_owned(), steps));
+        }
+    } else {
+        use crate::actions::{Action, Step};
+        let uses = (list.iter().chain(profiles.iter().flat_map(|p| &p.mappings))).any(|m| match &m
+            .action
+        {
+            Action::Sequence(steps) | Action::PressSequence(steps) => steps
+                .iter()
+                .any(|s| matches!(s, Step::Run(_) | Step::NextPrompt(_))),
+            _ => false,
+        });
+        if uses {
+            return Err(at.err("version", "run: and next-prompt: steps need version 8"));
+        }
+    }
     config.vars = vars;
     config.mappings = list;
     config.profiles = profiles;
     config.lock = lock;
     config.favourites = favourites;
     config.sequences = sequences;
+    config.step_sequences = step_sequences;
     Ok(())
 }
 
@@ -1861,6 +1897,85 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 13: saved step sequences and the run:/next-prompt: steps round-trip
+    /// (mappings.json v8). Refused, naming it, and the last valid files stay: a sequence that
+    /// runs itself directly or through another (the cycle named), a run of an unknown saved
+    /// step sequence, a next prompt of an unknown prompt sequence; in a v7 file, those steps.
+    #[test]
+    fn saved_step_sequences_round_trip_and_cycles_are_refused() {
+        use crate::actions::{Action, Step, Target};
+        let dir = folder("step-sequences");
+        let path = dir.join("mappings.tsv");
+        let keys = |k: &str| Step::Keys(vec![k.into()]);
+        let mut config = Config::default();
+        let prompt = |file: &str| Action::Prompt {
+            file: file.into(),
+            target: Target::Focused { shift: false },
+            enter: true,
+        };
+        config.sequences = vec![("notes".into(), vec![prompt("plan"), prompt("notes")])];
+        config.step_sequences = vec![
+            ("inner".into(), vec![keys("F2"), keys("F3")]),
+            (
+                "outer".into(),
+                vec![Step::Run("inner".into()), Step::NextPrompt("notes".into())],
+            ),
+        ];
+        let pad = crate::Control::from_note(10, 36).unwrap();
+        config.mappings = vec![
+            mappings::Mapping::new_action(
+                pad,
+                mappings::Input::Pad,
+                Action::Sequence(vec![keys("F1"), Step::Run("outer".into())]),
+            )
+            .unwrap(),
+        ];
+        mappings::save_config(&path, &config).unwrap();
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("mappings.json")).unwrap()).unwrap();
+        assert_eq!(saved["version"], json!(MAPPINGS_VERSION));
+        assert_eq!(saved["step_sequences"][1]["name"], "outer");
+        let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
+        let refused = |change: &dyn Fn(&mut Config)| {
+            let mut bad = config.clone();
+            change(&mut bad);
+            let error = mappings::save_config(&path, &bad).unwrap_err().to_string();
+            assert_eq!(fs::read_to_string(dir.join("mappings.json")).unwrap(), text);
+            error
+        };
+        let direct = refused(&|c| c.step_sequences[0].1.push(Step::Run("inner".into())));
+        assert!(
+            direct.contains("can't contain themselves: inner → inner"),
+            "{direct}"
+        );
+        let indirect = refused(&|c| c.step_sequences[0].1.push(Step::Run("outer".into())));
+        assert!(indirect.contains("inner → outer → inner"), "{indirect}");
+        let unknown = refused(&|c| c.step_sequences[1].1.push(Step::Run("gone".into())));
+        assert!(
+            unknown.contains(
+                "saved step sequence outer runs saved step sequence gone, which doesn't exist"
+            ),
+            "{unknown}"
+        );
+        let no_prompts = refused(&|c| c.sequences.clear());
+        assert!(
+            no_prompts.contains("sends the next prompt of notes, which doesn't exist"),
+            "{no_prompts}"
+        );
+        // A v7 file can't hold them.
+        let mut v7 = saved.clone();
+        v7["version"] = json!(7);
+        v7.as_object_mut().unwrap().remove("step_sequences");
+        fs::write(dir.join("mappings.json"), v7.to_string()).unwrap();
+        let error = mappings::load_config(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("run: and next-prompt: steps need version 8"),
+            "{error}"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 27: a button's tap, hold and double-tap, and the two times, round-trip
     /// (mappings.json v7, devices.json v8). Older files: a v6 mappings.json has every mapping a
     /// press (a hold in it is refused), a v7 devices.json loads 400 and 300 ms. Refused, naming
@@ -1888,7 +2003,7 @@ mod tests {
         let (devices, saved) = (read("devices.json"), read("mappings.json"));
         assert_eq!(
             (saved["version"].clone(), devices["version"].clone()),
-            (json!(7), json!(8))
+            (json!(MAPPINGS_VERSION), json!(DEVICES_VERSION))
         );
         assert_eq!(
             (

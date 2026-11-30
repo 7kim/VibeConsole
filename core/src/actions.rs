@@ -57,6 +57,11 @@ pub enum Step {
     Keys(Vec<String>),
     /// Prompt, Command, Launch application, or a system action.
     Do(Action),
+    /// v7.9 ticket 13 (mappings.json v8): a saved step sequence, by name, run in place.
+    Run(String),
+    /// v7.9 ticket 13: a saved prompt sequence, by name: its next prompt is sent and its
+    /// place moves on, as a tap on it does.
+    NextPrompt(String),
 }
 impl Step {
     fn encode(&self) -> String {
@@ -65,6 +70,8 @@ impl Step {
             Self::Wait(ms) => format!("wait:{ms}"),
             Self::Keys(keys) => format!("keys:{}", keys.join("+")),
             Self::Do(action) => action.encode(),
+            Self::Run(name) => format!("run:{name}"),
+            Self::NextPrompt(name) => format!("next-prompt:{name}"),
         }
     }
     fn parse(value: &str) -> Result<Self> {
@@ -74,6 +81,10 @@ impl Step {
             Self::Wait(ms.parse()?)
         } else if let Some(keys) = value.strip_prefix("keys:") {
             Self::Keys(crate::mappings::parse_shortcut(keys)?)
+        } else if let Some(name) = value.strip_prefix("run:") {
+            Self::Run(name.into())
+        } else if let Some(name) = value.strip_prefix("next-prompt:") {
+            Self::NextPrompt(name.into())
         } else {
             Self::Do(Action::parse(value)?)
         };
@@ -84,6 +95,9 @@ impl Step {
         match self {
             Self::Agent(name) if !crate::mappings::simple_name(name) => {
                 Err("step agent must be a simple name".into())
+            }
+            Self::Run(name) | Self::NextPrompt(name) if !crate::mappings::simple_name(name) => {
+                Err("a saved sequence's name is letters, digits, - and _".into())
             }
             Self::Wait(ms) if !(100..=60000).contains(ms) => {
                 Err("wait must be 100–60000 ms".into())
@@ -112,6 +126,8 @@ impl Step {
     pub fn description(&self) -> String {
         match self {
             Self::Agent(name) => format!("Ensure agent {name} is running"),
+            Self::Run(name) => format!("Run saved sequence {name}"),
+            Self::NextPrompt(name) => format!("Next prompt of {name}"),
             Self::Wait(ms) => format!("Wait {ms} ms"),
             Self::Keys(keys) => format!("Press {}", keys.join("+")),
             Self::Do(action) => action.description(),
@@ -2063,7 +2079,20 @@ pub fn write_t3_key_file(text: &str) -> Result<std::path::PathBuf> {
 /// Which step of a prompt sequence a pad sends next (v7 ticket 20). Positions live only in
 /// the running session, so they start at step 1 after a restart.
 #[derive(Default)]
-pub struct Positions(std::collections::HashMap<crate::Control, (usize, u64)>);
+pub struct Positions(std::collections::HashMap<Place, (usize, u64)>);
+/// v7.9 ticket 13: whose place a prompt sequence keeps: a pad's own sequence (each pad its
+/// own, as v7 ticket 116 agreed), or a saved prompt sequence used as a step, in the step
+/// sequence of the pad pressed (the user, 30 Nov 2026: "Per pad; step uses its pad").
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum Place {
+    Pad(crate::Control),
+    Step(crate::Control, String),
+}
+impl From<crate::Control> for Place {
+    fn from(control: crate::Control) -> Self {
+        Self::Pad(control)
+    }
+}
 impl Positions {
     /// A sequence's identity: editing its steps (add, remove, reorder) starts it at step 1.
     fn steps_id(steps: &[Action]) -> u64 {
@@ -2076,26 +2105,33 @@ impl Positions {
         hash.finish()
     }
     /// The step this tap sends; None once the last step was sent (v7 ticket 88).
-    pub fn current(&self, control: crate::Control, steps: &[Action]) -> Option<usize> {
-        let at = match self.0.get(&control) {
+    pub fn current(&self, place: impl Into<Place>, steps: &[Action]) -> Option<usize> {
+        let at = match self.0.get(&place.into()) {
             Some(&(at, id)) if id == Self::steps_id(steps) => at,
             _ => 0,
         };
         (at < steps.len()).then_some(at)
     }
     /// Only a tap that was sent moves on; after the last step the sequence is finished.
-    pub fn sent(&mut self, control: crate::Control, steps: &[Action]) {
-        if let Some(at) = self.current(control, steps) {
-            self.0.insert(control, (at + 1, Self::steps_id(steps)));
+    pub fn sent(&mut self, place: impl Into<Place>, steps: &[Action]) {
+        let place = place.into();
+        if let Some(at) = self.current(place.clone(), steps) {
+            self.0.insert(place, (at + 1, Self::steps_id(steps)));
         }
     }
     /// A one-second hold on a finished sequence: the next tap sends step 1.
-    pub fn restart(&mut self, control: crate::Control) {
-        self.0.remove(&control);
+    pub fn restart(&mut self, place: impl Into<Place>) {
+        self.0.remove(&place.into());
+    }
+    /// v7.9 ticket 13: a one-second hold on a step sequence's pad: its prompt-sequence steps
+    /// start over at their first prompt.
+    pub fn restart_steps(&mut self, pad: crate::Control) {
+        self.0
+            .retain(|place, _| !matches!(place, Place::Step(p, _) if *p == pad));
     }
     /// "3/5", or "done · hold to start over", for the screens.
-    pub fn label(&self, control: crate::Control, steps: &[Action]) -> String {
-        match self.current(control, steps) {
+    pub fn label(&self, place: impl Into<Place>, steps: &[Action]) -> String {
+        match self.current(place, steps) {
             Some(at) => format!("{}/{}", at + 1, steps.len()),
             None => "done · hold to start over".into(),
         }
@@ -3271,6 +3307,10 @@ fn perform(
                     .map(|k| crate::keyboard::key_code(k))
                     .collect::<Result<_>>()?),
                 Step::Do(action) => perform(action, None, cancelled, tap).map(drop),
+                // The session expands these before a sequence reaches the worker.
+                Step::Run(_) | Step::NextPrompt(_) => {
+                    Err("a saved sequence step reached the worker unexpanded".into())
+                }
             })?;
             let mut done = format!("Sequence finished ({} steps)", steps.len());
             if !ensured.is_empty() {
