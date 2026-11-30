@@ -371,11 +371,16 @@ pub fn layout_in(saved: &[Mapping], program: u8) -> Vec<Mapping> {
 /// v7 ticket 115: what View and Menu do. Held, LB, LT, RB or RT picks an Xbox program
 /// (View: 1–4, Menu: 5–8) and nothing else fires; let go without a pick, View or Menu fires
 /// its own mapping then (fire on release: an exception the user agreed to on 12 Nov 2026).
+/// v7.9 ticket 25: View and Menu held together are the VibeConsole combo (see `event`).
 #[derive(Default)]
 pub struct ProgramKeys {
-    /// View or Menu held, and whether it picked a program.
+    /// View or Menu held, and whether it picked a program (or joined the combo).
     held: Option<(Control, bool)>,
+    /// The combo: when the second of View and Menu went down, and whether it panicked.
+    combo: Option<(std::time::Instant, bool)>,
 }
+/// v7.9 ticket 25: the combo held this long is the panic hold.
+pub const PANIC_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
 #[derive(Debug, PartialEq)]
 pub enum ProgramStep {
     /// Not ours: handle the event as usual.
@@ -386,13 +391,18 @@ pub enum ProgramStep {
     Select(u8),
     /// View or Menu tapped alone: fire its own mapping now.
     Tap(Control),
+    /// v7.9 ticket 25: View and Menu let go together before two seconds: pause or resume.
+    TogglePause,
 }
 impl ProgramKeys {
     pub fn held(&self) -> bool {
         self.held.is_some()
     }
 
-    pub fn event(&mut self, event: &Event) -> ProgramStep {
+    /// v7.9 ticket 25: the other of View and Menu pressed while one is held starts the combo;
+    /// the first release ends it (`TogglePause`, unless `tick` already panicked). Neither
+    /// button's own mapping fires after it.
+    pub fn event(&mut self, event: &Event, now: std::time::Instant) -> ProgramStep {
         let view = control(gilrs::Button::Select);
         let menu = control(gilrs::Button::Start);
         let picks = [
@@ -405,12 +415,26 @@ impl ProgramKeys {
         let key = |c: &Control| Some(*c) == view || Some(*c) == menu;
         match event {
             Event::Press(c) if key(c) => {
-                if self.held.is_none() {
-                    self.held = Some((*c, false));
+                match &mut self.held {
+                    None => self.held = Some((*c, false)),
+                    Some((held, used)) if held != c => {
+                        *used = true;
+                        self.combo = Some((now, false));
+                    }
+                    Some(_) => {}
                 }
                 ProgramStep::Swallow
             }
             Event::DuplicatePress(c) if key(c) => ProgramStep::Swallow,
+            Event::Release(c, _) | Event::UnmatchedRelease(c) if key(c) && self.combo.is_some() => {
+                if self.held.is_some_and(|(held, _)| held == *c) {
+                    self.held = None;
+                }
+                match self.combo.take() {
+                    Some((_, false)) => ProgramStep::TogglePause,
+                    _ => ProgramStep::Swallow,
+                }
+            }
             Event::Release(c, _) | Event::UnmatchedRelease(c) if key(c) => match self.held {
                 Some((held, used)) if held == *c => {
                     self.held = None;
@@ -433,9 +457,21 @@ impl ProgramKeys {
             _ => ProgramStep::Pass,
         }
     }
-    /// A transition: a View or Menu hold in progress is forgotten (its release fires nothing).
+    /// v7.9 ticket 25: true once, when the combo has been held for `PANIC_HOLD`.
+    pub fn tick(&mut self, now: std::time::Instant) -> bool {
+        match &mut self.combo {
+            Some((since, panicked)) if !*panicked && now.duration_since(*since) >= PANIC_HOLD => {
+                *panicked = true;
+                true
+            }
+            _ => false,
+        }
+    }
+    /// A transition: a View or Menu hold in progress, or the combo, is forgotten (its release
+    /// fires nothing).
     pub fn cancel(&mut self) {
         self.held = None;
+        self.combo = None;
     }
 }
 
@@ -4256,6 +4292,54 @@ mod tests {
         );
     }
 
+    /// v7.9 ticket 25: View and Menu held together are the VibeConsole combo: let go before
+    /// two seconds, it toggles pause (once, on the first release); still held at two seconds,
+    /// it panics, once, and the release does nothing more. Neither button's own mapping fires.
+    #[test]
+    fn view_and_menu_together_toggle_pause_or_panic_at_two_seconds() {
+        use std::time::{Duration, Instant};
+        let at = Instant::now();
+        let ms = |n| at + Duration::from_millis(n);
+        let b = |button| control(button).unwrap();
+        let (view, menu) = (b(gilrs::Button::Select), b(gilrs::Button::Start));
+        let up = |c| Event::Release(c, ReleaseType::ButtonUp);
+        let mut keys = ProgramKeys::default();
+        // A tap of both: one toggle, on the first release; no tap of either.
+        assert_eq!(keys.event(&Event::Press(menu), ms(0)), ProgramStep::Swallow);
+        assert_eq!(
+            keys.event(&Event::Press(view), ms(30)),
+            ProgramStep::Swallow
+        );
+        assert!(!keys.tick(ms(1900)), "no panic before two seconds");
+        assert_eq!(keys.event(&up(view), ms(1950)), ProgramStep::TogglePause);
+        assert_eq!(keys.event(&up(menu), ms(2000)), ProgramStep::Swallow);
+        assert!(!keys.tick(ms(4000)), "over: no panic later");
+        // Held two seconds: panic once; letting go toggles nothing.
+        keys.event(&Event::Press(view), ms(5000));
+        keys.event(&Event::Press(menu), ms(5010));
+        assert!(!keys.tick(ms(7009)));
+        assert!(keys.tick(ms(7010)), "panic at two seconds");
+        assert!(!keys.tick(ms(7500)), "once");
+        assert_eq!(keys.event(&up(menu), ms(8000)), ProgramStep::Swallow);
+        assert_eq!(keys.event(&up(view), ms(8010)), ProgramStep::Swallow);
+        // A transition (the pause itself) mid-combo: the releases do nothing.
+        keys.event(&Event::Press(view), ms(9000));
+        keys.event(&Event::Press(menu), ms(9010));
+        keys.cancel();
+        assert!(!keys.tick(ms(12000)));
+        assert_eq!(
+            keys.event(&Event::UnmatchedRelease(menu), ms(12100)),
+            ProgramStep::Swallow
+        );
+        assert_eq!(
+            keys.event(&Event::UnmatchedRelease(view), ms(12200)),
+            ProgramStep::Swallow
+        );
+        // Still a tap and a program pick alone.
+        keys.event(&Event::Press(view), ms(13000));
+        assert_eq!(keys.event(&up(view), ms(13100)), ProgramStep::Tap(view));
+    }
+
     /// v7 ticket 115: View or Menu held + LB/LT/RB/RT picks an Xbox program and fires
     /// nothing; View or Menu tapped alone fires its own mapping on release.
     #[test]
@@ -4268,30 +4352,31 @@ mod tests {
         );
         let up = |c| Event::Release(c, ReleaseType::ButtonUp);
         let mut keys = ProgramKeys::default();
-        assert_eq!(keys.event(&Event::Press(view)), ProgramStep::Swallow);
-        assert_eq!(keys.event(&Event::Press(rt)), ProgramStep::Select(4));
+        let now = std::time::Instant::now();
+        assert_eq!(keys.event(&Event::Press(view), now), ProgramStep::Swallow);
+        assert_eq!(keys.event(&Event::Press(rt), now), ProgramStep::Select(4));
         assert_eq!(
-            keys.event(&up(rt)),
+            keys.event(&up(rt), now),
             ProgramStep::Pass,
             "the keyboard never saw its press"
         );
         assert_eq!(
-            keys.event(&up(view)),
+            keys.event(&up(view), now),
             ProgramStep::Swallow,
             "a combo fires nothing"
         );
-        assert_eq!(keys.event(&Event::Press(menu)), ProgramStep::Swallow);
-        assert_eq!(keys.event(&Event::Press(lb)), ProgramStep::Select(5));
-        assert_eq!(keys.event(&up(menu)), ProgramStep::Swallow);
+        assert_eq!(keys.event(&Event::Press(menu), now), ProgramStep::Swallow);
+        assert_eq!(keys.event(&Event::Press(lb), now), ProgramStep::Select(5));
+        assert_eq!(keys.event(&up(menu), now), ProgramStep::Swallow);
         // A tap of View alone fires View, on release.
-        assert_eq!(keys.event(&Event::Press(view)), ProgramStep::Swallow);
-        assert_eq!(keys.event(&up(view)), ProgramStep::Tap(view));
+        assert_eq!(keys.event(&Event::Press(view), now), ProgramStep::Swallow);
+        assert_eq!(keys.event(&up(view), now), ProgramStep::Tap(view));
         // LB alone is LB (the layer key), and a View hold cut by a transition fires nothing.
-        assert_eq!(keys.event(&Event::Press(lb)), ProgramStep::Pass);
-        keys.event(&Event::Press(view));
+        assert_eq!(keys.event(&Event::Press(lb), now), ProgramStep::Pass);
+        keys.event(&Event::Press(view), now);
         keys.cancel();
         assert_eq!(
-            keys.event(&Event::UnmatchedRelease(view)),
+            keys.event(&Event::UnmatchedRelease(view), now),
             ProgramStep::Swallow
         );
         // Program 1 keeps the contexts it always had; programs 2–8 have their own.

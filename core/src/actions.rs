@@ -225,6 +225,9 @@ pub enum Action {
     /// v7 ticket 17: a T3 Code command (`chat.new`), pressed with whatever key the user's
     /// own T3 key file binds it to, read at press time.
     T3(String),
+    /// v7.9 ticket 25 (mappings v6): from the login service, open the terminal session in a
+    /// visible terminal; from a terminal session, say it's already open (the session decides).
+    OpenVibeConsole,
 }
 /// v7.8 ticket 10: the media keys a Music & Sound action taps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1093,6 +1096,7 @@ impl Action {
             Self::HerdrFocus(name) => format!("herdr-focus:{name}"),
             Self::TmuxJump(window) => format!("tmux-jump:{window}"),
             Self::Flow => "flow".into(),
+            Self::OpenVibeConsole => "open-vibeconsole".into(),
         }
     }
     pub fn parse(value: &str) -> Result<Self> {
@@ -1245,6 +1249,7 @@ impl Action {
             "microphone-mute" => Self::MicrophoneMute,
             // Mappings saved before the merge used separate start and repair actions.
             "flow" | "flow-start" | "flow-repair" => Self::Flow,
+            "open-vibeconsole" => Self::OpenVibeConsole,
             _ if value.starts_with("app:") => Self::Application(value[4..].into()),
             _ if value.starts_with("app-toggle:minimize+hold-quit:") => {
                 Self::AppToggleQuit(value["app-toggle:minimize+hold-quit:".len()..].into())
@@ -1416,6 +1421,7 @@ impl Action {
             Self::HerdrFocus(name) => format!("herdr: focus agent {name}"),
             Self::TmuxJump(window) => format!("tmux: go to agent {window}"),
             Self::Flow => "Start or repair Wispr Flow".into(),
+            Self::OpenVibeConsole => "Open VibeConsole".into(),
             Self::Shortcut => "Keyboard shortcut".into(),
         }
     }
@@ -2665,9 +2671,11 @@ fn entry_fields(text: &str) -> std::collections::HashMap<&str, &str> {
     values
 }
 
-/// argv attaching to the `vibe` session in the first terminal entry of `texts`: the entry's Exec
-/// program run directly (no shell), then its X-ExecArg (default `-e`), then tmux.
-fn terminal_argv(texts: &[&str]) -> Option<Vec<String>> {
+/// What a terminal opened on the `vibe` session runs.
+const ATTACH: [&str; 4] = ["tmux", "attach-session", "-t", "=vibe"];
+/// argv running `tail` in the first terminal entry of `texts`: the entry's Exec program run
+/// directly (no shell), then its X-ExecArg (default `-e`), then `tail` (e.g. `ATTACH`).
+fn terminal_argv(texts: &[&str], tail: &[&str]) -> Option<Vec<String>> {
     texts.iter().find_map(|text| {
         let fields = entry_fields(text);
         if !fields
@@ -2690,20 +2698,32 @@ fn terminal_argv(texts: &[&str]) -> Option<Vec<String>> {
             Some(arg) => argv.push(arg.to_string()),
             None => argv.push("-e".into()),
         }
-        argv.extend(strings(&["tmux", "attach-session", "-t", "=vibe"]));
+        argv.extend(strings(tail));
         Some(argv)
     })
 }
 
 /// Open the installed terminal (Ptyxis first) attached to the `vibe` session, detached from us.
 fn open_terminal() -> Result<()> {
+    open_terminal_running(&ATTACH)
+}
+/// v7.9 ticket 25: Open VibeConsole: this program's terminal session in a visible terminal,
+/// its own unit, so it outlives the login service it pauses. Each argument one argument.
+fn open_vibeconsole() -> Result<String> {
+    let exe = std::env::current_exe()?;
+    let exe = exe.to_str().ok_or("VibeConsole's path is not text")?;
+    open_terminal_running(&[exe])?;
+    Ok("VibeConsole opened in a terminal; it takes over from the login service".into())
+}
+/// The installed terminal (Ptyxis first) running `tail`, detached from us.
+fn open_terminal_running(tail: &[&str]) -> Result<()> {
     let mut paths = catalog()?.into_iter().map(|(_, p)| p).collect::<Vec<_>>();
     paths.sort_by_key(|p| !p.ends_with("/org.gnome.Ptyxis.desktop"));
     let texts = paths
         .iter()
         .filter_map(|p| fs::read_to_string(p).ok())
         .collect::<Vec<_>>();
-    let argv = terminal_argv(&texts.iter().map(String::as_str).collect::<Vec<_>>())
+    let argv = terminal_argv(&texts.iter().map(String::as_str).collect::<Vec<_>>(), tail)
         .ok_or("no terminal emulator desktop entry installed")?;
     use std::os::unix::process::CommandExt;
     let mut child = scoped(&argv[0], in_unit())
@@ -3258,6 +3278,7 @@ fn perform(
             || launch(path, &cancelled),
         ),
         Action::Flow => flow(node.ok_or("keyboard has not been registered")?, &cancelled),
+        Action::OpenVibeConsole => open_vibeconsole(),
         Action::AppToggleQuit(path) => app_toggle(
             path,
             false,
@@ -3555,7 +3576,7 @@ fn flow(node: &Path, cancelled: &impl Fn() -> bool) -> Result<String> {
 /// v7 ticket 141: every action as it is saved, with one example and what it does, for
 /// `vibeconsole describe` and the VibeConsole skills. `<US>` stands for the unit separator
 /// that joins steps. A test parses every example and checks the skills list each family.
-pub const ACTION_FORMS: [(&str, &str); 25] = [
+pub const ACTION_FORMS: [(&str, &str); 26] = [
     (
         "shortcut",
         "Press the keys in the keys field (a pad's default)",
@@ -3626,6 +3647,10 @@ pub const ACTION_FORMS: [(&str, &str); 25] = [
     ("microphone-mute", "Toggle the microphone mute"),
     ("flow", "Start or repair Wispr Flow"),
     (
+        "open-vibeconsole",
+        "Open VibeConsole: from the login service, the terminal session in a visible terminal",
+    ),
+    (
         "orca-jump:claude:/tmp",
         "Jump to an agent in Orca IDE for a folder",
     ),
@@ -3662,6 +3687,7 @@ impl Action {
             Self::Browser { .. } => "browser",
             Self::Playwright(_) => "playwright",
             Self::Flow => "flow",
+            Self::OpenVibeConsole => "open-vibeconsole",
             Self::OrcaJump { .. } => "orca-jump",
             Self::AppToggleQuit(_) => "app-toggle-quit",
             Self::AppQuit(_) => "app-quit",
@@ -5469,18 +5495,26 @@ mod tests {
         let xterm = "[Desktop Entry]\nType=Application\nName=XTerm\nExec=xterm %u\nCategories=System;TerminalEmulator;\n";
         let editor =
             "[Desktop Entry]\nType=Application\nName=Editor\nExec=gedit\nCategories=Utility;\n";
-        let attach = ["tmux", "attach-session", "-t", "=vibe"];
+        let attach = ATTACH;
         assert_eq!(
-            terminal_argv(&[editor, ptyxis]).unwrap()[..2],
+            terminal_argv(&[editor, ptyxis], &attach).unwrap()[..2],
             ["ptyxis", "--"]
         );
         assert_eq!(
-            terminal_argv(&[xterm]).unwrap(),
+            terminal_argv(&[xterm], &attach).unwrap(),
             ["xterm", "-e", attach[0], attach[1], attach[2], attach[3]]
         );
         let flatpak = "[Desktop Entry]\nType=Application\nName=T\nExec=/usr/bin/flatpak run org.x.T\nCategories=TerminalEmulator;\n";
-        assert_eq!(terminal_argv(&[flatpak, xterm]).unwrap()[0], "xterm"); // wrappers skipped
-        assert!(terminal_argv(&[editor]).is_none());
+        assert_eq!(
+            terminal_argv(&[flatpak, xterm], &attach).unwrap()[0],
+            "xterm"
+        ); // wrappers skipped
+        assert!(terminal_argv(&[editor], &attach).is_none());
+        // v7.9 ticket 25: Open VibeConsole runs the program itself, one argument.
+        assert_eq!(
+            terminal_argv(&[ptyxis], &["/home/u/.local/bin/vibeconsole"]).unwrap(),
+            ["ptyxis", "--", "/home/u/.local/bin/vibeconsole"]
+        );
     }
 
     /// Ticket 10: a status sequence is running while queued or running, stopped after.
@@ -5606,7 +5640,7 @@ mod forms_tests {
             assert_eq!(action.encode(), saved, "{example}");
             families.insert(action.family());
         }
-        // ponytail: 23 families (v7.7 ticket 182 added tmux-jump); a new Action breaks `family()`, then this count.
-        assert_eq!(families.len(), 23, "{families:?}");
+        // ponytail: 24 families (v7.9 ticket 25 added open-vibeconsole); a new Action breaks `family()`, then this count.
+        assert_eq!(families.len(), 24, "{families:?}");
     }
 }
