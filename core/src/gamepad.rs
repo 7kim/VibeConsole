@@ -239,13 +239,14 @@ pub fn layer_holder(
     }
 }
 /// The Xbox button (v7 ticket 13): held with the D-pad it cycles profiles; held alone
-/// for a second it toggles the lock. Reserved like LB.
+/// for a second it toggles the lock, unless it is mapped (v7.9 ticket 19).
 pub fn is_guide(control: Control) -> bool {
     Some(control) == self::control(gilrs::Button::Mode)
 }
-/// Buttons VibeConsole keeps for itself; they can't be mapped.
+/// Buttons VibeConsole keeps for itself; they can't be mapped. v7.9 ticket 19: only the
+/// layer buttons; the Xbox button is mappable.
 pub fn is_reserved(control: Control, layers: &[u8]) -> bool {
-    is_layer_key(control, layers) || is_guide(control)
+    is_layer_key(control, layers)
 }
 #[derive(Debug, PartialEq)]
 pub enum GuideAction {
@@ -259,24 +260,36 @@ pub enum GuideAction {
 pub struct Guide {
     since: Option<std::time::Instant>,
     used: bool,
+    /// v7.9 ticket 19: the last Xbox-button press went to its mapping, so its release does too.
+    passed: bool,
 }
 impl Guide {
     /// The action for `event`, and whether the event is the gesture's (not for mappings).
-    pub fn event(&mut self, event: &Event, now: std::time::Instant) -> (Option<GuideAction>, bool) {
+    /// `builtin`: the Xbox button has no assignment now (v7.9 ticket 19); a mapped press,
+    /// and everything until its release, goes to the mappings instead.
+    pub fn event(
+        &mut self,
+        event: &Event,
+        now: std::time::Instant,
+        builtin: bool,
+    ) -> (Option<GuideAction>, bool) {
         let dpad = |c: &Control, buttons: [gilrs::Button; 2]| {
             buttons.iter().any(|b| control(*b) == Some(*c))
         };
         match event {
             Event::Press(c) if is_guide(*c) => {
-                self.since = Some(now);
+                self.since = builtin.then_some(now);
                 self.used = false;
-                (None, true)
+                self.passed = !builtin;
+                (None, builtin)
             }
-            Event::Release(c, _) | Event::UnmatchedRelease(c) | Event::DuplicatePress(c)
-                if is_guide(*c) =>
-            {
+            Event::Release(c, _) | Event::UnmatchedRelease(c) if is_guide(*c) => {
                 self.since = None;
-                (None, true)
+                (None, !std::mem::take(&mut self.passed))
+            }
+            Event::DuplicatePress(c) if is_guide(*c) => {
+                self.since = None;
+                (None, !self.passed)
             }
             Event::Press(c) if self.since.is_some() => {
                 let forward = dpad(c, [gilrs::Button::DPadRight, gilrs::Button::DPadDown]);
@@ -3282,34 +3295,83 @@ mod tests {
         let a = control(gilrs::Button::South).unwrap();
         let mut g = Guide::default();
         assert_eq!(
-            g.event(&Event::Press(right), ms(0)),
+            g.event(&Event::Press(right), ms(0), true),
             (None, false),
             "D-pad alone is a mapping"
         );
-        assert_eq!(g.event(&Event::Press(guide), ms(0)), (None, true));
+        assert_eq!(g.event(&Event::Press(guide), ms(0), true), (None, true));
         assert_eq!(
-            g.event(&Event::Press(right), ms(100)),
+            g.event(&Event::Press(right), ms(100), true),
             (Some(GuideAction::Cycle { forward: true }), true)
         );
         assert_eq!(
-            g.event(&Event::Press(up), ms(200)),
+            g.event(&Event::Press(up), ms(200), true),
             (Some(GuideAction::Cycle { forward: false }), true)
         );
-        assert_eq!(g.event(&Event::Press(a), ms(250)), (None, false));
+        assert_eq!(g.event(&Event::Press(a), ms(250), true), (None, false));
         assert_eq!(g.tick(ms(1500)), None, "used for cycling: no lock toggle");
-        g.event(&Event::Release(guide, ReleaseType::ButtonUp), ms(1600));
-        g.event(&Event::Press(guide), ms(2000));
+        g.event(
+            &Event::Release(guide, ReleaseType::ButtonUp),
+            ms(1600),
+            true,
+        );
+        g.event(&Event::Press(guide), ms(2000), true);
         assert_eq!(g.tick(ms(2900)), None);
         assert_eq!(g.tick(ms(3000)), Some(GuideAction::ToggleLock));
         assert_eq!(g.tick(ms(3500)), None, "once per hold");
-        g.event(&Event::Release(guide, ReleaseType::ButtonUp), ms(3600));
-        g.event(&Event::Press(guide), ms(4000));
-        g.event(&Event::Release(guide, ReleaseType::ButtonUp), ms(4500));
+        g.event(
+            &Event::Release(guide, ReleaseType::ButtonUp),
+            ms(3600),
+            true,
+        );
+        g.event(&Event::Press(guide), ms(4000), true);
+        g.event(
+            &Event::Release(guide, ReleaseType::ButtonUp),
+            ms(4500),
+            true,
+        );
         assert_eq!(g.tick(ms(5500)), None, "letting go early cancels");
-        g.event(&Event::Press(guide), ms(6000));
+        g.event(&Event::Press(guide), ms(6000), true);
         g.cancel();
         assert_eq!(g.tick(ms(7500)), None, "a pause or clear cancels");
-        assert!(is_reserved(guide, &[LAYER_DEFAULT]) && !is_reserved(a, &[LAYER_DEFAULT]));
+    }
+
+    /// v7.9 ticket 19: an Xbox-button assignment replaces the built-in gesture for that
+    /// press: the press, the D-pad and the release all pass to the mappings and nothing
+    /// cycles or locks. With the assignment gone (restored), the gesture is back. A press
+    /// keeps its kind until its release, whatever the assignment does meanwhile.
+    #[test]
+    fn a_mapped_xbox_button_fires_instead_and_restoring_brings_the_built_in_back() {
+        use std::time::{Duration, Instant};
+        let at = Instant::now();
+        let ms = |n| at + Duration::from_millis(n);
+        let guide = control(gilrs::Button::Mode).unwrap();
+        let right = control(gilrs::Button::DPadRight).unwrap();
+        let up = Event::Release(guide, ReleaseType::ButtonUp);
+        let mut g = Guide::default();
+        assert!(!is_reserved(guide, &[LAYER_DEFAULT]), "mappable");
+        // Mapped: every event is the mapping's.
+        assert_eq!(g.event(&Event::Press(guide), ms(0), false), (None, false));
+        assert_eq!(g.event(&Event::Press(right), ms(100), false), (None, false));
+        assert_eq!(g.tick(ms(1500)), None, "no lock toggle");
+        assert_eq!(g.event(&up, ms(1600), false), (None, false));
+        // Restored: the gesture again.
+        assert_eq!(g.event(&Event::Press(guide), ms(2000), true), (None, true));
+        assert_eq!(
+            g.event(&Event::Press(right), ms(2100), true),
+            (Some(GuideAction::Cycle { forward: true }), true)
+        );
+        assert_eq!(g.event(&up, ms(2200), true), (None, true));
+        assert_eq!(g.event(&Event::Press(guide), ms(3000), true), (None, true));
+        assert_eq!(g.tick(ms(4000)), Some(GuideAction::ToggleLock));
+        // Mapped mid-press: the gesture's press keeps its release; and the other way round.
+        assert_eq!(g.event(&up, ms(4100), false), (None, true));
+        assert_eq!(
+            g.event(&Event::Press(guide), ms(5000), false),
+            (None, false)
+        );
+        assert_eq!(g.event(&up, ms(5100), true), (None, false));
+        assert_eq!(g.event(&up, ms(5200), true), (None, true), "no press seen");
     }
 
     /// v7 ticket 22: the mouse stick moves the pointer by its push past the dead zone, scaled

@@ -33,6 +33,7 @@ Generated from the code (`UPDATE_SKILLS=1 cargo test vibeconsole_skills`). Profi
 - Xbox RT
 - Xbox View
 - Xbox Menu
+- Xbox Xbox
 - Xbox Left stick press
 - Xbox Right stick press
 - Xbox D-pad up

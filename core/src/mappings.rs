@@ -380,7 +380,7 @@ impl Mapping {
         if (self.context > 16 && self.context < XBOX_LOWEST)
             || gamepad_context(self.context) != (self.control.message == crate::Message::Button)
             // v7.8 ticket 23: the layer button is tuning's, checked with the whole config.
-            || (gamepad_context(self.context) && crate::gamepad::is_guide(self.control))
+            // v7.9 ticket 19: the Xbox button is mappable.
             || self.label.is_empty()
             || self.label.len() > 80
             || self.label.chars().any(char::is_control)
@@ -2111,7 +2111,7 @@ pub fn describe_text(config: &Config, akai: Option<&str>, xbox: &[String]) -> St
         if device.name == AKAI_NAME {
             out += "  Also on it (not profile controls): Knobs 1-8 (increase and decrease), the joystick, piano keys\n  Pad names come from the program in use; with none verified, from what this setup saved.\n";
         } else {
-            out += "  VibeConsole keeps for itself: LB (layer 2) and the Xbox button (profiles and lock)\n  Also on it (not profile controls): sticks, triggers' ranges and gestures\n";
+            out += "  VibeConsole keeps for itself: the layer buttons (LB is layer 2); the Xbox button cycles profiles and locks until it is mapped\n  Also on it (not profile controls): sticks, triggers' ranges and gestures\n";
         }
     }
     out += "\nActions (as saved; <US> joins steps):\n";
