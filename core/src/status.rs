@@ -136,7 +136,99 @@ fn report_named(
 }
 
 /// v7.9 ticket 03: the most a hook may send; PostToolUse carries the tool's output.
-const EVENT_LIMIT: u64 = 1 << 20;
+/// v7.9 ticket 50: the most a hook body may be; it's streamed, never held, so this only
+/// bounds the time spent reading (a PostToolUse can carry megabytes of tool output).
+const STREAM_LIMIT: u64 = 64 << 20;
+/// The fields a hook event keeps; a value that isn't a string counts as missing.
+#[derive(Default)]
+struct Kept {
+    name: Option<String>,
+    session_id: Option<String>,
+    cwd: Option<String>,
+}
+struct KeptVisitor;
+impl<'de> serde::de::Visitor<'de> for KeptVisitor {
+    type Value = Kept;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a hook's JSON object")
+    }
+    fn visit_map<M: serde::de::MapAccess<'de>>(
+        self,
+        mut map: M,
+    ) -> std::result::Result<Kept, M::Error> {
+        let mut kept = Kept::default();
+        while let Some(key) = map.next_key::<String>()? {
+            let field = match key.as_str() {
+                "hook_event_name" => &mut kept.name,
+                "session_id" => &mut kept.session_id,
+                "cwd" => &mut kept.cwd,
+                _ => {
+                    map.next_value::<serde::de::IgnoredAny>()?; // read past, never kept
+                    continue;
+                }
+            };
+            *field = map.next_value::<StringOrSkip>()?.0;
+        }
+        Ok(kept)
+    }
+    // Anything but an object keeps nothing (refused when checked).
+    fn visit_seq<S: serde::de::SeqAccess<'de>>(
+        self,
+        mut seq: S,
+    ) -> std::result::Result<Kept, S::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(Kept::default())
+    }
+}
+/// A kept field's value: a string, or None for any other JSON value (read past).
+struct StringOrSkip(Option<String>);
+impl<'de> serde::Deserialize<'de> for StringOrSkip {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = StringOrSkip;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E>(self, v: &str) -> std::result::Result<StringOrSkip, E> {
+                Ok(StringOrSkip(Some(v.to_owned())))
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<StringOrSkip, E> {
+                Ok(StringOrSkip(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<StringOrSkip, E> {
+                Ok(StringOrSkip(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<StringOrSkip, E> {
+                Ok(StringOrSkip(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<StringOrSkip, E> {
+                Ok(StringOrSkip(None))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<StringOrSkip, E> {
+                Ok(StringOrSkip(None))
+            }
+            fn visit_seq<S: serde::de::SeqAccess<'de>>(
+                self,
+                mut s: S,
+            ) -> std::result::Result<StringOrSkip, S::Error> {
+                while s.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(StringOrSkip(None))
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut m: M,
+            ) -> std::result::Result<StringOrSkip, M::Error> {
+                while m
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(StringOrSkip(None))
+            }
+        }
+        d.deserialize_any(Visit)
+    }
+}
 
 /// v7.9 ticket 03: all that is kept of a hook's JSON. Prompt text, tool input and the
 /// transcript path are dropped on arrival, never saved, logged or opened.
@@ -155,18 +247,27 @@ fn valid_session_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// Reads at most `EVENT_LIMIT` bytes of hook JSON and keeps the event's state, session id
+/// Reads hook JSON (at most `STREAM_LIMIT` bytes) and keeps the event's state, session id
 /// and folder. Errors name their stage and never quote the input.
 fn read_event(input: impl std::io::Read, events: &Events) -> Result<HookEvent> {
+    read_bounded(input, events, STREAM_LIMIT)
+}
+/// v7.9 ticket 50: the hook JSON is read as a stream: only `hook_event_name`, `session_id`
+/// and `cwd` are kept; every other value (prompt text, tool input and output) is skipped as
+/// it's read, never held. At most `limit` bytes are read.
+fn read_bounded(input: impl std::io::Read, events: &Events, limit: u64) -> Result<HookEvent> {
     let reading = "agent-event: reading the hook input";
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut input.take(EVENT_LIMIT + 1), &mut bytes)
-        .map_err(|e| format!("{reading}: {e}"))?;
-    if bytes.len() as u64 > EVENT_LIMIT {
-        return Err(format!("{reading}: over {} KiB", EVENT_LIMIT >> 10).into());
+    let mut input = std::io::Read::take(std::io::BufReader::new(input), limit + 1);
+    let mut de = serde_json::Deserializer::from_reader(&mut input);
+    let kept = serde::Deserializer::deserialize_any(&mut de, KeptVisitor).and_then(|kept| {
+        de.end()?;
+        Ok(kept)
+    });
+    if input.limit() == 0 {
+        return Err(format!("{reading}: over {} MiB", limit >> 20).into());
     }
     // A syntax error names a line and column, never the text.
-    let hook: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+    let kept = kept.map_err(|e| {
         format!(
             "{reading}: not valid JSON at line {} column {}",
             e.line(),
@@ -174,7 +275,7 @@ fn read_event(input: impl std::io::Read, events: &Events) -> Result<HookEvent> {
         )
     })?;
     let checking = "agent-event: checking the hook input";
-    let name = hook["hook_event_name"].as_str().unwrap_or_default();
+    let name = kept.name.as_deref().unwrap_or_default();
     let state = events
         .iter()
         .find(|(event, _, _)| *event == name)
@@ -182,14 +283,12 @@ fn read_event(input: impl std::io::Read, events: &Events) -> Result<HookEvent> {
         .ok_or(format!(
             "{checking}: hook_event_name is missing or not a hook VibeConsole installs"
         ))?;
-    let session_id = hook["session_id"]
-        .as_str()
+    let session_id = (kept.session_id.as_deref())
         .filter(|id| valid_session_id(id))
         .ok_or(format!(
             "{checking}: session_id is missing or not letters, digits, - and _"
         ))?;
-    let cwd = hook["cwd"]
-        .as_str()
+    let cwd = (kept.cwd.as_deref())
         .filter(|cwd| Path::new(cwd).is_absolute() && !cwd.contains(['\t', '\n']))
         .ok_or(format!(
             "{checking}: cwd is missing or not an absolute path"
@@ -2661,6 +2760,55 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 50: a hook body far over 1 MiB (a PostToolUse with huge tool output, the
+    /// kept fields before and after it) still sets its session's state; the output is read
+    /// past, never kept. One without valid kept fields is refused with its stage, writing
+    /// nothing; past the stream's cap it's refused as over.
+    #[test]
+    fn large_hook_bodies_still_set_the_state() {
+        let dir = std::env::temp_dir().join(format!("vibeconsole-big-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        const OUTPUT: &str = "SECRET-TOOL-OUTPUT ";
+        let body = |id: &str| {
+            format!(
+                r#"{{"session_id": "{id}", "tool_response": {{"stdout": "{}", "lines": [1, 2, {{"x": null}}]}}, "cwd": "/work/big", "hook_event_name": "PostToolUse"}}"#,
+                OUTPUT.repeat(5 * (1 << 20) / OUTPUT.len())
+            )
+        };
+        let tool = TOOLS[0];
+        let big = body("big-1");
+        assert!(big.len() > 5 << 20);
+        let event = read_event(big.as_bytes(), tool.events).unwrap();
+        assert_eq!(
+            (event.state, event.session_id.as_str(), event.cwd.as_str()),
+            ("thinking", "big-1", "/work/big")
+        );
+        write_session(&dir, &event, 0, tool.program, None).unwrap();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            assert!(!text.contains("SECRET"), "{text}");
+        }
+        let before = std::fs::read_dir(&dir).unwrap().count();
+        let error = read_event(body("../x").as_bytes(), tool.events)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("agent-event: checking the hook input: session_id"),
+            "{error}"
+        );
+        assert!(!error.contains("SECRET"), "{error}");
+        let error = read_bounded(big.as_bytes(), tool.events, 1 << 20)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "agent-event: reading the hook input: over 1 MiB");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            before,
+            "nothing written"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 03: Claude Code and Codex hook JSON, prompt text and tool input included,
     /// set each session's state; only the event, session id, folder and kind are kept; bad
     /// input is refused with its stage and writes nothing; old `agent-status` still works.
@@ -2723,12 +2871,8 @@ mod tests {
         send(codex, &fixture("SessionEnd", "codex-1", "/work/codex")).unwrap();
         assert_eq!(states(), [("claude", "/work/claude".into(), "finished")]);
         let before = std::fs::read_dir(&dir).unwrap().count();
-        let big = format!(
-            r#"{{"session_id": "s", "cwd": "/w", "hook_event_name": "Stop", "x": "{}"}}"#,
-            "a".repeat(EVENT_LIMIT as usize)
-        );
+        // (A large body is read as a stream since v7.9 ticket 50: large_hook_bodies_…)
         for (json, stage) in [
-            (big, "reading the hook input: over 1024 KiB"),
             (
                 format!("{{\"prompt\": \"{SECRET}"),
                 "reading the hook input: not valid JSON",

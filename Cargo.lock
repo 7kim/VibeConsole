@@ -800,6 +800,7 @@ dependencies = [
  "gilrs",
  "libc",
  "midir",
+ "serde",
  "serde_json",
 ]
 
