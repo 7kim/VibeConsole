@@ -3031,7 +3031,7 @@ impl Terminal {
                     one("/list".into(), Some(2)),
                     head("Keep"),
                     one(
-                        format!("Favourites ({})", favourite_actions(config).len()),
+                        format!("Favourites ({})", favourite_rows(config).len()),
                         Some(SETTING + 10),
                     ),
                     one("Presets".into(), Some(SETTING + 11)),
@@ -14079,16 +14079,35 @@ fn starred_action(key: &str) -> Option<(usize, &str)> {
     Some((FAMILY_WORDS.iter().position(|w| *w == word)?, label))
 }
 
-fn favourite_actions(config: &mappings::Config) -> Vec<(String, String)> {
+/// v7.9 ticket 01: Favourites' rows (label, star): starred families first, as their own
+/// group, then each starred action under its family ("Music & Sound → Next track"), in
+/// family order. A star whose family is gone is skipped; profile stars belong to 6 Apps &
+/// profiles. (Before, only action stars counted, so family stars showed "Favourites (0)".)
+fn favourite_rows(config: &mappings::Config) -> Vec<(String, String)> {
     let migrated = migrated_stars(config);
-    migrated
-        .as_deref()
-        .unwrap_or(&config.favourites)
+    let stars = migrated.as_deref().unwrap_or(&config.favourites);
+    let families = stars.iter().filter_map(|key| {
+        let word = key.strip_prefix("family:")?;
+        let family = FAMILY_WORDS.iter().position(|w| *w == word)?;
+        Some((family, format!("★ {}", FAMILIES[family]), key.clone()))
+    });
+    let mut actions = stars
         .iter()
         .filter_map(|key| {
             let (family, label) = starred_action(key)?;
-            Some((format!("★ {label} · {}", FAMILIES[family]), key.clone()))
+            Some((
+                family,
+                format!("★ {} → {label}", FAMILIES[family]),
+                key.clone(),
+            ))
         })
+        .collect::<Vec<_>>();
+    actions.sort_by_key(|(family, _, _)| *family);
+    let mut rows = families.collect::<Vec<_>>();
+    rows.sort_by_key(|(family, _, _)| *family);
+    rows.into_iter()
+        .chain(actions)
+        .map(|(_, label, key)| (label, key))
         .collect()
 }
 
@@ -14096,16 +14115,16 @@ fn favourites_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let mut cursor = 0;
     loop {
         let config = mappings::load_config(path).map_err(stage("file I/O"))?;
-        let actions = favourite_actions(&config);
+        let actions = favourite_rows(&config);
         let mut rows = actions
             .iter()
             .map(|(label, _)| label.clone())
             .collect::<Vec<_>>();
         rows.push("Back".into());
         let title = if actions.is_empty() {
-            "No favourite actions yet. Use F in Configure to star an action."
+            "No favourites yet. Use F in Configure to star an action family or an action."
         } else {
-            "Favourite actions\nF: unstar the selected action"
+            "Favourites: starred action families, then starred actions under their family\nF: unstar the selected row"
         };
         match pick_inner(ui, title, &rows, cursor, false, true, None)? {
             Some((row, true)) if row < actions.len() => {
@@ -27267,8 +27286,73 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 01: the user's stars (29 Nov 2026: 10 family stars, no action stars) show
+    /// "Favourites (10)" and list the 10 families; a family and an action inside it both
+    /// show; a star whose family is gone is skipped.
     #[test]
-    fn mappings_favourites_counts_and_lists_only_starred_actions() {
+    fn favourites_show_the_users_ten_family_stars() {
+        let (dir, mut terminal, _ran, _) = configure_session("favourites-ten");
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::load_config(&path).unwrap();
+        config.favourites = strings(&[
+            "family:browser",
+            "family:fedora",
+            "family:mouse",
+            "family:prompt-sequence",
+            "family:orca",
+            "family:sequence",
+            "family:prompt",
+            "family:app",
+            "family:shortcut",
+            "family:music",
+        ]);
+        mappings::save_config(&path, &config).unwrap();
+        terminal.tab = 1;
+        terminal.at_menu = true;
+        terminal.read_view(None);
+        let frame = terminal.screen("").render(100, 30, false);
+        assert!(frame.contains("Favourites (10)"), "{frame}");
+        let mut ui = Script {
+            keys: [Key::Escape].into(),
+            ..Default::default()
+        };
+        tab_row(&mut ui, &path, SETTING + 10).unwrap();
+        let list = &ui.screens[0];
+        for word in &config.favourites {
+            let family = FAMILY_WORDS
+                .iter()
+                .position(|w| Some(*w) == word.strip_prefix("family:"))
+                .unwrap();
+            assert!(
+                list.contains(&format!("★ {}", FAMILIES[family])),
+                "{word}: {list}"
+            );
+        }
+        assert!(!list.contains("No favourites yet"), "{list}");
+        // A family and an action inside it both show; a gone family's star is skipped.
+        config.favourites = strings(&[
+            "family:music",
+            "action:music:Next track",
+            "family:gone",
+            "action:gone:x",
+        ]);
+        mappings::save_config(&path, &config).unwrap();
+        ui.keys = [Key::Escape].into();
+        ui.screens.clear();
+        tab_row(&mut ui, &path, SETTING + 10).unwrap();
+        let list = &ui.screens[0];
+        assert!(
+            list.contains("★ Music & Sound\n") && list.contains("★ Music & Sound → Next track"),
+            "{list}"
+        );
+        assert!(!list.contains("gone"), "{list}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 01: Favourites counts and lists starred families and starred actions (not
+    /// profile stars); F unstars the selected row.
+    #[test]
+    fn mappings_favourites_counts_and_lists_families_and_actions() {
         let (dir, mut terminal, _ran, _) = configure_session("mappings-favourites");
         let path = dir.join("mappings.tsv");
         let mut config = mappings::load_config(&path).unwrap();
@@ -27283,18 +27367,26 @@ mod tests {
         terminal.at_menu = true;
         terminal.read_view(None);
         let frame = terminal.screen("").render(100, 30, false);
-        assert!(frame.contains("Favourites (2)"), "{frame}");
+        assert!(frame.contains("Favourites (3)"), "{frame}");
 
+        // The family first, then the actions under theirs; F on the first action unstars it.
         let mut ui = Script {
-            keys: [Key::Character(b'f'), Key::Escape].into(),
+            keys: [Key::Down, Key::Character(b'f'), Key::Escape].into(),
             ..Default::default()
         };
         tab_row(&mut ui, &path, SETTING + 10).unwrap();
-        assert!(ui.screens[0].contains("★ Next track"));
-        assert!(ui.screens[0].contains("★ Previous track"));
-        assert!(!ui.screens[0].contains("Output mute"));
-        assert!(!ui.screens[0].contains("Firefox"));
-        assert!(!ui.screens[1].contains("Next track"));
+        let list = &ui.screens[0];
+        let at = |row: &str| list.find(row).unwrap_or_else(|| panic!("{row}: {list}"));
+        assert!(
+            at("★ Keyboard shortcut") < at("★ Music & Sound → Next track"),
+            "{list}"
+        );
+        assert!(at("★ Music & Sound → Next track") < at("★ Music & Sound → Previous track"));
+        assert!(
+            !list.contains("Output mute") && !list.contains("Firefox"),
+            "{list}"
+        );
+        assert!(!ui.screens.last().unwrap().contains("Next track"));
         assert_eq!(
             mappings::load_config(&path).unwrap().favourites,
             config.favourites[1..]
