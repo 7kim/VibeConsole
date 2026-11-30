@@ -163,10 +163,11 @@ def agent_rumble():
         d.run.xbox_ready(d.xbox)
         env = without_bus(HOME=str(d.run.dir), XDG_RUNTIME_DIR=str(d.run.dir / "run"))
         env.pop("VIBECONSOLE_AGENT", None)
-        for count, (session, state, ms) in enumerate([("one", "needs-decision", 200),
-                                                      ("two", "finished", 600)], 1):
-            hook = json.dumps({"session_id": session, "cwd": f"/srv/{session}"})
-            subprocess.run([BINARY, "agent-status", "-", state], input=hook, text=True, env=env, check=True)
+        # v7.9 ticket 49: as installed hooks report now: the event's JSON into agent-event.
+        for count, (session, event, state, ms) in enumerate([("one", "PreToolUse", "needs-decision", 200),
+                                                             ("two", "Stop", "finished", 600)], 1):
+            hook = json.dumps({"hook_event_name": event, "session_id": session, "cwd": f"/srv/{session}"})
+            subprocess.run([BINARY, "agent-event", "claude"], input=hook, text=True, env=env, check=True)
             strong, weak, length = rumbles(d, count)[-1]
             assert (strong, weak) == (20_000, 0) and abs(length - ms) <= 60, (session, state, rumbles(d, count))
             print(f"ok: an agent newly {state} rumbled {strong} for {length} ms (set: {ms} ms)")
