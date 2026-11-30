@@ -123,8 +123,6 @@ mindmap
     n117["`Gaps`"]
       n118["`Sequence of steps: a terminal command step doesn't make the sequence held`"]
         n119["`checked by: must_hold(Sequence[Command]) is false`"]
-      n120["`Value knob: may write a number into any absolute file`"]
-        n121["`checked by: Value { path: ~/.bashrc }.validate() is ok`"]
-      n122["`Favourites: listed as a family but never offered (the star row covers it)`"]
-        n123["`checked by: families(input) never holds 13`"]
+      n120["`Favourites: listed as a family but never offered (the star row covers it)`"]
+        n121["`checked by: families(input) never holds 13`"]
 ```

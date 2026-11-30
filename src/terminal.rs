@@ -4401,7 +4401,14 @@ impl Terminal {
                 }
             }
             crate::motion::Dialed::Write(path, text) => {
-                if let Err(error) = crate::actions::write_atomic(Path::new(&path), &text) {
+                // v7.9 ticket 80: an older config's knob may point outside the home folder.
+                let allowed = match self.lookup_env().1 {
+                    Some(home) => crate::actions::value_path_allowed(&path, &home),
+                    None => Err("Value knob: refused: no home folder is known".into()),
+                };
+                if let Err(error) = allowed {
+                    self.error = format!("Value not written to {path}: {error}");
+                } else if let Err(error) = crate::actions::write_atomic(Path::new(&path), &text) {
                     self.error = format!("Value not written to {path}: {error}");
                 } else {
                     self.notice = format!("Value {} → {path}", text.trim_end());
@@ -8724,6 +8731,15 @@ fn value_menu(
         }
         Ok(scaled as i64)
     };
+    // v7.9 ticket 80: only inside the home folder; refused before anything is saved.
+    let home = ui
+        .lookup_env()
+        .1
+        .ok_or("validation: Value knob: no home folder is known")?;
+    if let Err(error) = crate::actions::value_path_allowed(&path, &home) {
+        not_saved(ui, &stage("validation")(error))?;
+        return Ok(None);
+    }
     let action = Action::Value {
         path,
         min: scale(&min)?,
@@ -16074,16 +16090,10 @@ fn mind_map() -> String {
             "must_hold(AppToggle close) is false",
         ),
         (
-            Action::Value {
-                path: "/home/you/.bashrc".into(),
-                min: 0,
-                max: 1,
-                decimals: 0,
-            }
-            .validate()
-            .is_ok(),
+            // v7.9 ticket 80: checked in Configure and before every write.
+            crate::actions::value_path_allowed("/etc/vibeconsole-value", Path::new("/tmp")).is_ok(),
             "Value knob: may write a number into any absolute file",
-            "Value { path: ~/.bashrc }.validate() is ok",
+            "value_path_allowed(/etc/…, home /tmp) is ok",
         ),
         (
             ![
@@ -25591,6 +25601,8 @@ mod tests {
                     t3: r#"[{"key":"mod+]","command":"thread.next"}]"#.into(),
                     herdr: vec!["api".into()],
                     rows: Some(40), // every family on one screen (ticket 182)
+                    // v7.9 ticket 80: the Value knob's file is inside this home folder.
+                    lookup: (String::new(), Some(dir.clone()), None),
                     ..Default::default()
                 };
                 let mut current = config.mappings.clone();
@@ -27790,6 +27802,88 @@ mod tests {
         };
         assert!(!window.is_empty(), "the window is named after the pad");
         assert_eq!(line, "sudo dnf update");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 80: Configure saves a Value knob inside the home folder and refuses one
+    /// outside it (the config stays as it was); a knob already saved with an outside path
+    /// (an older config) writes nothing and names the refusal.
+    #[test]
+    fn value_knob_writes_only_inside_home() {
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-value-knob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (home, outside) = (dir.join("home"), dir.join("outside"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let knob = Control {
+            channel: 1,
+            id: 70,
+            message: crate::Message::Cc,
+            direction: 1,
+        };
+        let text = |s: &str| s.bytes().map(Character).collect::<Vec<_>>();
+        let keys = |file: &str| {
+            let mut keys = vec![Down, Down, Enter]; // learn a knob
+            keys.extend([Down, Down, Down, Enter]); // Value knob
+            keys.extend(text(file));
+            keys.extend([Enter, Enter, Enter, Enter]); // the path, min, max, decimals
+            keys.extend([Down, Enter]); // save and finish
+            keys
+        };
+        let script = |file: &str| Script {
+            keys: keys(file).into(),
+            motions: [(knob, mappings::Input::Knob { step: 4 }, "knob".into())].into(),
+            lookup: (String::new(), Some(home.clone()), None),
+            rows: Some(40), // every family on one screen (ticket 182)
+            ..Default::default()
+        };
+        let before = config_bytes(&path);
+        let mut ui = script(&outside.join("value").to_string_lossy());
+        // Up to decimals, then Not saved › Back, and leave the family menu and Configure.
+        ui.keys = [
+            ui.keys
+                .iter()
+                .take(ui.keys.len() - 2)
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![Enter, Escape, Escape],
+        ]
+        .concat()
+        .into();
+        configure(&mut ui, &path, &mut Vec::new()).unwrap();
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
+        let screens = ui.screens.join("\n---\n");
+        assert!(
+            screens.contains("Not saved") && screens.contains("outside your home folder"),
+            "{screens}"
+        );
+        assert_eq!(config_bytes(&path), before, "the last valid config stays");
+
+        let inside = home.join("value").to_string_lossy().into_owned();
+        let mut ui = script(&inside);
+        configure(&mut ui, &path, &mut Vec::new()).unwrap();
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
+        let saved = mappings::load(&path).unwrap();
+        assert!(
+            matches!(&saved[0].action, crate::actions::Action::Value { path, .. } if *path == inside)
+        );
+
+        // A knob saved earlier with an outside path writes nothing and says why.
+        let (session, mut ui, _, _) = configure_session("value-home");
+        ui.lookup_home = Some(home.clone());
+        let out = outside.join("old-value").to_string_lossy().into_owned();
+        ui.dialed(crate::motion::Dialed::Write(out.clone(), "0.42\n".into()));
+        assert!(
+            ui.error.contains("refused") && ui.error.contains(&out),
+            "{}",
+            ui.error
+        );
+        assert!(!outside.join("old-value").exists(), "nothing written");
+        std::fs::remove_dir_all(session).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

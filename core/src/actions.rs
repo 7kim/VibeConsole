@@ -2580,6 +2580,40 @@ pub fn copy_text(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// v7.9 ticket 80: a Value knob writes only inside the home folder. The file's folder is
+/// resolved (`..` and symlinks), and a file that is itself a symlink is followed, so neither
+/// leads out. Checked when Configure saves the knob and before every write.
+pub fn value_path_allowed(path: &str, home: &Path) -> Result<()> {
+    let refused = || -> Box<dyn std::error::Error> {
+        format!(
+            "Value knob: refused: {path} is outside your home folder ({}); it writes only inside it",
+            home.display()
+        )
+        .into()
+    };
+    let home = home
+        .canonicalize()
+        .map_err(|e| format!("Value knob: your home folder {}: {e}", home.display()))?;
+    let file = Path::new(path);
+    let (Some(folder), Some(name)) = (file.parent(), file.file_name()) else {
+        return Err(refused());
+    };
+    let folder = folder
+        .canonicalize()
+        .map_err(|e| format!("Value knob: folder {}: {e}", folder.display()))?;
+    let target = match file.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() => match file.canonicalize() {
+            Ok(target) => target,
+            Err(_) => return Err(refused()), // a link to nowhere: never follow it blind
+        },
+        _ => folder.join(name),
+    };
+    if target.starts_with(&home) && target != home {
+        Ok(())
+    } else {
+        Err(refused())
+    }
+}
 /// Write `contents` so readers see the old or the new file, never a partial one.
 pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
     let mut temporary = path.as_os_str().to_owned();
@@ -3822,6 +3856,39 @@ impl Action {
 
 #[cfg(test)]
 mod tests {
+    /// v7.9 ticket 80: a Value knob writes only inside the home folder; `..`, a symlinked
+    /// folder and a symlinked file that lead out are refused, naming the rule.
+    #[test]
+    fn value_knob_writes_only_inside_home() {
+        use super::value_path_allowed;
+        let root = std::env::temp_dir().join(format!("vibeconsole-value-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (home, outside) = (root.join("home"), root.join("outside"));
+        std::fs::create_dir_all(home.join("dials")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("out")).unwrap();
+        std::os::unix::fs::symlink(outside.join("x"), home.join("x-link")).unwrap();
+        let at = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        assert!(value_path_allowed(&at(&home.join("dials/value")), &home).is_ok());
+        assert!(value_path_allowed(&at(&home.join("value")), &home).is_ok());
+        for bad in [
+            outside.join("value"),
+            home.join("../outside/value"),
+            home.join("out/value"),
+            home.join("x-link"),
+            home.clone(),
+        ] {
+            let error = value_path_allowed(&at(&bad), &home)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("outside your home folder"),
+                "{bad:?}: {error}"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// v7.7 ticket 208: the focused window's title from the extension; an extension without
     /// `FocusedTitle` (before a re-login) is "own terminal focus unavailable".
     #[test]
