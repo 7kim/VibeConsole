@@ -22,7 +22,9 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// version 2 file by its version, not by an unknown word.
 /// v3 adds a trigger's optional hard-press mapping. v4 (ticket 25) adds `sound-combo:<name>`.
 /// v5 (v7.9 ticket 11) may hold Xbox layers 3–8 (contexts 176–223); older files have none.
-pub const MAPPINGS_VERSION: u64 = 5;
+/// v6 may hold the Xbox button (v7.9 ticket 19) and `open-vibeconsole` (ticket 25); older
+/// files have neither, so the Xbox button keeps its built-in behaviour.
+pub const MAPPINGS_VERSION: u64 = 6;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -1832,7 +1834,7 @@ mod tests {
         let (devices, saved) = (read("devices.json"), read("mappings.json"));
         assert_eq!(
             (devices["version"].clone(), saved["version"].clone()),
-            (json!(7), json!(5))
+            (json!(7), json!(MAPPINGS_VERSION))
         );
         assert_eq!(devices["tuning"]["layer_buttons"], json!(["LB", "RB"]));
         assert_eq!(saved["mappings"][0]["context"], 223);

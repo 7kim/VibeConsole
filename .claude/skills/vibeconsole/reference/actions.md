@@ -23,6 +23,7 @@ Generated from the code (`UPDATE_SKILLS=1 cargo test vibeconsole_skills`). `<US>
 - `output-mute`: Toggle the default output mute
 - `microphone-mute`: Toggle the microphone mute
 - `flow`: Start or repair Wispr Flow
+- `open-vibeconsole`: Open VibeConsole: from the login service, the terminal session in a visible terminal
 - `orca-jump:claude:/tmp`: Jump to an agent in Orca IDE for a folder
 - `t3:chat.new`: Run a T3 Code command
 - `herdr-focus:claude`: Focus a herdr agent

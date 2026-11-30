@@ -531,6 +531,8 @@ struct Terminal {
     probe: Option<std::sync::mpsc::Receiver<BTreeMap<Control, Option<bool>>>>,
     /// Return to running once the Flow capture is confirmed and the command list is shown.
     flow_resume: bool,
+    /// v7.9 ticket 25: View + Menu asked to resume; done on the main screen, as Flow's.
+    combo_resume: bool,
     /// (agent, tmux window, state), refreshed every `STATUS_EVERY`.
     agent_states: Vec<(String, String, &'static str)>,
     /// v7.7 ticket 211: Test the lights: the state every light shows instead of the agents'.
@@ -1801,6 +1803,7 @@ impl Terminal {
             actions: crate::actions::Dispatcher::new(),
             flow_pending: false,
             flow_resume: false,
+            combo_resume: false,
             phases: BTreeMap::new(),
             probed: BTreeMap::new(),
             xbox_status: Vec::new(),
@@ -4352,6 +4355,71 @@ impl Terminal {
         }
         Ok(())
     }
+    /// v7.9 ticket 25: the VibeConsole combo (View + Menu) tapped: pause, or resume, also
+    /// while paused (on the main screen; elsewhere once you're back there). A second tap
+    /// before that cancels the resume. Detect and Learn capture every press: nothing here.
+    fn combo_toggle(&mut self) -> Result<()> {
+        if self.detecting || self.speed.is_some() {
+            return Ok(());
+        }
+        if self.wanted_run {
+            self.pause("View + Menu")?;
+            self.notice = "Paused (View + Menu): press both again to resume".into();
+        } else if std::mem::take(&mut self.combo_resume) {
+            self.notice = "Resume cancelled (View + Menu): still paused".into();
+        } else {
+            self.combo_resume = true;
+            self.notice = if self.at_menu {
+                "Resuming (View + Menu)…"
+            } else {
+                "Resuming when you're back on the main screen (View + Menu)"
+            }
+            .into();
+        }
+        Ok(())
+    }
+    /// v7.9 ticket 25: View + Menu held two seconds: release every key and mouse button,
+    /// stop rumble, restore owned lights (all `suspend`'s), pause; a pending resume is dropped.
+    fn combo_panic(&mut self) -> Result<()> {
+        if self.detecting || self.speed.is_some() {
+            return Ok(());
+        }
+        self.combo_resume = false;
+        self.pause("panic hold (View + Menu, 2 s)")?;
+        self.notice = "Panic: every key released, rumble stopped, lights restored; paused. View + Menu resumes.".into();
+        Ok(())
+    }
+    /// Resume from `tick` without Run's questions (Flow's resume, v7.9 ticket 25's combo).
+    /// Piano mappings need Run's confirmation: refused. A failed service resume pauses with
+    /// `cause`.
+    fn resume_from_tick(&mut self, cause: &str) -> Result<std::result::Result<(), Resume>> {
+        // Piano mappings need an explicit Run confirmation; never prompt from tick.
+        if self
+            .run_mappings
+            .iter()
+            .any(|m| m.input == mappings::Input::Piano)
+        {
+            return Ok(Err(Resume::Refused(
+                "Piano mappings: select Run to confirm",
+            )));
+        }
+        if !self.service() {
+            return Ok(self
+                .run_mode(&self.run_mappings.clone(), false)
+                .map_err(|e| Resume::Failed(e.to_string())));
+        }
+        // Service: resume as program detection does; run_mode's interactive-only guards
+        // would keep every program but Program 1 paused.
+        self.wanted_run = true;
+        self.suspended = false;
+        self.connecting = true;
+        if let Err(error) = self.prepare_connection() {
+            self.pause(cause)?;
+            self.connecting = false;
+            return Ok(Err(Resume::Failed(error.to_string())));
+        }
+        Ok(Ok(()))
+    }
     /// v7.7 ticket 204: Live's ❚❚ Pause, named by the key, the click, or Find's /pause.
     fn pause_by(&mut self, opened_by: &str) -> Result<()> {
         self.pause(match opened_by {
@@ -4733,6 +4801,12 @@ impl Terminal {
                     };
                     if action == crate::actions::Action::Nothing {
                         return Ok(()); // v7 ticket 111: a silenced built-in default
+                    }
+                    // v7.9 ticket 25: a terminal session pauses the login service while it
+                    // runs, so this one is the session to open.
+                    if action == crate::actions::Action::OpenVibeConsole && !self.service() {
+                        self.notice = "VibeConsole is already open in a terminal".into();
+                        return Ok(());
                     }
                     let submitted = if action.flow() {
                         self.start_flow()
@@ -6652,31 +6726,23 @@ impl Terminal {
             if let Some(why) = self.flow_rescue.take() {
                 notice = self.flow_rescued(&why);
             }
-            // Piano mappings need an explicit Run confirmation; never prompt from tick.
-            if self
-                .run_mappings
-                .iter()
-                .any(|m| m.input == mappings::Input::Piano)
-            {
-                self.notice = format!("{notice} Piano mappings: select Run to confirm.");
-            } else if self.original.is_none() {
-                // Service: resume as program detection does; run_mode's interactive-only
-                // guards would keep every program but Program 1 paused.
-                self.wanted_run = true;
-                self.suspended = false;
-                self.connecting = true;
-                match self.prepare_connection() {
-                    Ok(()) => self.notice = notice,
-                    Err(error) => {
-                        self.pause("resume after Flow failed")?;
-                        self.connecting = false;
-                        self.error = format!("Flow ready, but output stays paused: {error}");
-                    }
+            match self.resume_from_tick("resume after Flow failed")? {
+                Ok(()) => self.notice = notice,
+                Err(Resume::Refused(why)) => self.notice = format!("{notice} {why}."),
+                Err(Resume::Failed(error)) => {
+                    self.error = format!("Flow ready, but output stays paused: {error}")
                 }
-            } else if let Err(error) = self.run_mode(&self.run_mappings.clone(), false) {
-                self.error = format!("Flow ready, but output stays paused: {error}");
-            } else {
-                self.notice = notice;
+            }
+        }
+        // v7.9 ticket 25: View + Menu's resume, on the main screen as Flow's.
+        if self.combo_resume && !self.flow_pending && self.at_menu && !self.actions.busy() {
+            self.combo_resume = false;
+            match self.resume_from_tick("View + Menu resume failed")? {
+                Ok(()) => self.notice = "Running again (View + Menu)".into(),
+                Err(Resume::Refused(why)) => self.notice = format!("Still paused: {why}."),
+                Err(Resume::Failed(error)) => {
+                    self.error = format!("View + Menu: {error}; still paused")
+                }
             }
         }
         // Keep draining while menus are open so held pads stay tracked during configuration.
@@ -6835,7 +6901,7 @@ impl Terminal {
                 // v7 ticket 115: View/Menu held + LB/LT/RB/RT picks an Xbox program; a tap of
                 // View or Menu alone fires its own mapping on release.
                 let program = if matches!(change, crate::gamepad::Change::Event(_)) {
-                    self.program_keys.event(event)
+                    self.program_keys.event(event, Instant::now())
                 } else {
                     crate::gamepad::ProgramStep::Pass
                 };
@@ -6844,6 +6910,10 @@ impl Terminal {
                     crate::gamepad::ProgramStep::Swallow => continue,
                     crate::gamepad::ProgramStep::Select(program) => {
                         self.set_xbox_program(program)?;
+                        continue;
+                    }
+                    crate::gamepad::ProgramStep::TogglePause => {
+                        self.combo_toggle()?;
                         continue;
                     }
                     crate::gamepad::ProgramStep::Tap(control) => {
@@ -6928,6 +6998,9 @@ impl Terminal {
             if let Err(error) = self.guide_action(action) {
                 self.error = format!("Profile lock failed: {error}");
             }
+        }
+        if self.program_keys.tick(Instant::now()) {
+            self.combo_panic()?;
         }
         for dialed in self.motion.settle(Instant::now()) {
             self.dialed(dialed);
@@ -8003,6 +8076,13 @@ fn xbox_group(
         ));
     }
     group(&format!("Xbox · {}", names.join(", ")), &lines, width)
+}
+
+/// Why `resume_from_tick` didn't resume.
+enum Resume {
+    /// Left paused on purpose, with the reason.
+    Refused(&'static str),
+    Failed(String),
 }
 
 /// v7.8 ticket 07: a program picked in program select.
@@ -13711,7 +13791,7 @@ fn available_favourite_rows(
             .map(|(apps, _)| {
                 apps.into_iter()
                     .map(|(label, _)| label)
-                    .chain([FLOW_ROW.into()])
+                    .chain([FLOW_ROW.into(), OPEN_ROW.into()])
                     .collect()
             })
             .unwrap_or_default(),
@@ -14396,6 +14476,8 @@ fn calibrate_motion(
 }
 
 const FLOW_ROW: &str = "Start or repair Wispr Flow";
+/// v7.9 ticket 25: Launch application's Open VibeConsole row.
+const OPEN_ROW: &str = "Open VibeConsole (the terminal session, from the login service)";
 
 fn application_rows(ui: &impl Ui) -> Result<(Vec<(String, String)>, Vec<&'static str>)> {
     use crate::actions::{AGENT_APPS, agent_app, desktop_id};
@@ -14477,7 +14559,10 @@ fn action_menu(
                     .iter()
                     .map(|a| (format!("Agent app: {a} (not installed)"), String::new())),
             )
-            .chain([(FLOW_ROW.into(), FLOW_ROW.into())])
+            .chain([
+                (FLOW_ROW.into(), FLOW_ROW.into()),
+                (OPEN_ROW.into(), OPEN_ROW.into()),
+            ])
             .collect();
         let saved_action = saved;
         let saved = match saved {
@@ -14485,6 +14570,7 @@ fn action_menu(
                 apps.iter().position(|(_, p)| p == path)
             }
             Some(Action::Flow) => Some(apps.len() + missing.len()),
+            Some(Action::OpenVibeConsole) => Some(apps.len() + missing.len() + 1),
             _ => None,
         };
         loop {
@@ -14505,6 +14591,9 @@ fn action_menu(
             }
             if i == apps.len() + missing.len() {
                 return Ok(Some(Action::Flow));
+            }
+            if i == apps.len() + missing.len() + 1 {
+                return Ok(Some(Action::OpenVibeConsole));
             }
             let path = apps[i].1.clone();
             if !second_press {
@@ -30405,6 +30494,106 @@ mod tests {
             "{}",
             ui.run_state()
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 25: View + Menu tapped pauses (a held key is let go), tapped again while
+    /// paused resumes on the main screen, and held two seconds panics: every key released,
+    /// paused, whatever the state. Detect captures every press: the combo does nothing there.
+    #[test]
+    fn the_view_and_menu_combo_pauses_resumes_and_panics() {
+        let (dir, mut ui, _ran, [.., shift]) = configure_session("combo");
+        ui.at_menu = true;
+        let held = |ui: &Terminal| {
+            (ui.output.as_ref().unwrap().recorded.iter().rev())
+                .find(|(k, _)| *k == evdev::KeyCode::KEY_LEFTSHIFT)
+                .is_some_and(|(_, down)| *down)
+        };
+        ui.handle_events(vec![Event::Press(shift)]).unwrap();
+        assert!(held(&ui), "Shift is held");
+        ui.combo_toggle().unwrap();
+        assert!(!ui.wanted_run && !held(&ui), "paused, Shift let go");
+        assert!(
+            ui.run_state().starts_with("paused: View + Menu"),
+            "{}",
+            ui.run_state()
+        );
+        assert_eq!(
+            ui.notice,
+            "Paused (View + Menu): press both again to resume"
+        );
+        // Paused: the combo still works, and resumes on the main screen.
+        ui.combo_toggle().unwrap();
+        ui.tick().unwrap();
+        assert!(ui.wanted_run && !ui.suspended, "{} {}", ui.notice, ui.error);
+        assert_eq!(ui.notice, "Running again (View + Menu)");
+        // Away from the main screen it waits; a second tap cancels it.
+        ui.combo_toggle().unwrap();
+        ui.at_menu = false;
+        ui.combo_toggle().unwrap();
+        assert!(
+            ui.notice.starts_with("Resuming when you're back"),
+            "{}",
+            ui.notice
+        );
+        ui.combo_toggle().unwrap();
+        ui.at_menu = true;
+        ui.tick().unwrap();
+        assert!(!ui.wanted_run, "cancelled: {}", ui.notice);
+        // Panic, from running: Shift let go, paused, a pending resume dropped.
+        ui.combo_toggle().unwrap();
+        ui.tick().unwrap();
+        assert!(ui.wanted_run);
+        ui.handle_events(vec![Event::Press(shift)]).unwrap();
+        assert!(held(&ui));
+        ui.combo_panic().unwrap();
+        assert!(!ui.wanted_run && !held(&ui));
+        assert!(
+            ui.notice.starts_with("Panic: every key released"),
+            "{}",
+            ui.notice
+        );
+        assert!(
+            ui.run_state().starts_with("paused: panic hold"),
+            "{}",
+            ui.run_state()
+        );
+        // On Detect, nothing.
+        ui.detecting = true;
+        ui.combo_toggle().unwrap();
+        ui.detecting = false;
+        ui.tick().unwrap();
+        assert!(!ui.wanted_run);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 25: Open VibeConsole from the login service goes to the injected runner
+    /// (which opens the terminal); from a terminal session nothing runs and it says the
+    /// session is already open. Saved as `open-vibeconsole`.
+    #[test]
+    fn open_vibeconsole_runs_only_from_the_login_service() {
+        use crate::actions::Action;
+        let (dir, mut ui, ran, [pad, ..]) = configure_session("open-vibeconsole");
+        let mapping =
+            Mapping::new_action(pad, mappings::Input::Pad, Action::OpenVibeConsole).unwrap();
+        assert_eq!(
+            Action::parse(&Action::OpenVibeConsole.encode()).unwrap(),
+            Action::OpenVibeConsole
+        );
+        assert_eq!(Action::OpenVibeConsole.encode(), "open-vibeconsole");
+        ui.terminal_run = true;
+        ui.transition_mapping(pad, true, Some(&mapping)).unwrap();
+        assert_eq!(ui.notice, "VibeConsole is already open in a terminal");
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(ran.try_recv().is_err(), "nothing ran");
+        ui.terminal_run = false;
+        ui.notice.clear();
+        ui.transition_mapping(pad, true, Some(&mapping)).unwrap();
+        assert_eq!(
+            ran.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Action::OpenVibeConsole
+        );
+        assert!(ui.notice.is_empty(), "{}", ui.notice);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
