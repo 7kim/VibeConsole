@@ -494,6 +494,16 @@ struct Terminal {
     guide: crate::gamepad::Guide,
     /// v7.9 ticket 27: buttons with a hold or double-tap deciding which.
     taps: crate::gamepad::Taps,
+    /// v7.9 ticket 44: spoken feedback: the switches on (from the config), the queue, the
+    /// `spd-say` in flight, and what was last heard of each thing it speaks about.
+    spoken: Vec<String>,
+    speech: crate::status::Speech,
+    speaker: Option<std::process::Child>,
+    said_run: Option<bool>,
+    said_programs: Option<(u8, u8)>,
+    said_layer: Option<u8>,
+    said_error: String,
+    agents_heard: bool,
     /// Each prompt-sequence pad's next step (v7 ticket 20); step 1 after a restart.
     positions: crate::actions::Positions,
     /// Hold-to-quit launcher pads being held (v7 ticket 21).
@@ -1781,6 +1791,14 @@ impl Terminal {
             last_focus: None,
             guide: crate::gamepad::Guide::default(),
             taps: crate::gamepad::Taps::default(),
+            spoken: Vec::new(),
+            speech: crate::status::Speech::default(),
+            speaker: None,
+            said_run: None,
+            said_programs: None,
+            said_layer: None,
+            said_error: String::new(),
+            agents_heard: false,
             positions: crate::actions::Positions::default(),
             holds: crate::actions::Holds::default(),
             pointer: None,
@@ -3143,6 +3161,18 @@ impl Terminal {
                         ),
                         Some(SETTING + 13),
                     ),
+                    // v7.9 ticket 44
+                    one(
+                        format!(
+                            "Spoken feedback · {} · Enter: choose what is said",
+                            if config.look.spoken.is_empty() {
+                                "off".to_owned()
+                            } else {
+                                format!("{} of {} on", config.look.spoken.len(), crate::status::SPOKEN.len())
+                            }
+                        ),
+                        Some(SETTING + 14),
+                    ),
                 ]);
                 // v7.7 ticket 176: each agent found on PATH, or how it would be installed
                 // (v7.8 ticket 47: the method and command, or why it can't be).
@@ -3869,6 +3899,7 @@ impl Terminal {
             return;
         };
         let before = self.alert_states();
+        self.spoken = config.look.spoken.clone();
         self.light_agents = config.status_lights.then(|| config.agents.clone());
         self.device_lights = config.status_lights.then(|| config.device_lights.clone());
         // v7.8 ticket 28: an unknown agent loads as every agent, said once.
@@ -4051,6 +4082,116 @@ impl Terminal {
         self.read_contexts();
         self.rumble_since(&before);
     }
+    /// v7.9 ticket 44: queue `phrase` when its `status::SPOKEN` switch is on.
+    fn speak(&mut self, switch: &str, phrase: String) {
+        if self.spoken.iter().any(|s| s == switch) {
+            self.speech.say(phrase);
+        }
+    }
+    /// v7.9 ticket 44: a named agent that moved into needs-decision, needs-input or finished.
+    /// The first reading after start only records (no stale "finished").
+    fn speak_agents(&mut self, before: &[(String, &'static str)]) {
+        if self.light_test.is_some() {
+            return;
+        }
+        if !std::mem::replace(&mut self.agents_heard, true) {
+            return;
+        }
+        let changed = (self.agent_states.iter())
+            .filter(|(name, _, state)| !before.iter().any(|(n, s)| n == name && s == state))
+            .filter_map(|(name, _, state)| crate::status::agent_phrase(name, state))
+            .collect::<Vec<_>>();
+        for (switch, phrase) in changed {
+            self.speak(switch, phrase);
+        }
+    }
+    /// v7.9 ticket 44: Paused or Running, a program or layer change, a new error's stage. The
+    /// first reading only records.
+    fn speak_changes(&mut self) {
+        let run = self.wanted_run;
+        if self.said_run.replace(run).is_some_and(|was| was != run) {
+            self.speak("pause", if run { "Running" } else { "Paused" }.into());
+        }
+        let programs = (self.context, self.xbox_program);
+        match self.said_programs.replace(programs) {
+            Some((_, xbox)) if xbox != programs.1 => {
+                let name = mappings::load_config(&self.path)
+                    .map(|c| mappings::xbox_program_name(&c, programs.1))
+                    .unwrap_or_else(|_| format!("Program {}", programs.1));
+                let phrase = if name.starts_with("Program ") {
+                    name
+                } else {
+                    format!("Program {name}")
+                };
+                self.speak("program", phrase);
+            }
+            Some((akai, _)) if akai != programs.0 && self.context_verified => {
+                self.speak("program", mappings::program_label(programs.0));
+            }
+            _ => {}
+        }
+        if self
+            .said_layer
+            .replace(self.layer)
+            .is_some_and(|was| was != self.layer)
+        {
+            self.speak("layer", format!("Layer {}", self.layer));
+        }
+        if self.error != self.said_error {
+            self.said_error = self.error.clone();
+            // Its stage only (the words before the first colon), never what follows.
+            let stage = self.error.split(':').next().unwrap_or("").trim();
+            if !stage.is_empty() {
+                let stage = stage.chars().take(60).collect::<String>();
+                self.speak("error", format!("Error: {stage}"));
+            }
+        }
+    }
+    /// v7.9 ticket 44: when the phrase in flight is done (and the gap passed), say the next.
+    fn speak_next(&mut self) {
+        let now = Instant::now();
+        if let Some(child) = &mut self.speaker {
+            if matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            self.speaker = None;
+            self.speech.done(now);
+        }
+        let Some(phrase) = self.speech.next(now) else {
+            return;
+        };
+        match self.start_speaking(&phrase) {
+            Ok(Some(child)) => self.speaker = Some(child),
+            Ok(None) => self.speech.done(now),
+            Err(error) => {
+                self.speech.done(now);
+                self.notice = format!("Spoken feedback unavailable: {error}");
+            }
+        }
+    }
+    /// `spd-say --wait -- <phrase>`, one argument, no shell; tests record it.
+    fn start_speaking(&mut self, phrase: &str) -> Result<Option<std::process::Child>> {
+        #[cfg(test)]
+        {
+            let Some(play) = &mut self.script else {
+                return Err("spd-say: not started in tests".into());
+            };
+            play.ran.push(format!("spd-say --wait -- {phrase}"));
+            Ok(None)
+        }
+        #[cfg(not(test))]
+        vibeconsole_core::program("spd-say")
+            .args(["--wait", "--", phrase])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(Some)
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => SPD_SAY_MISSING.into(),
+                _ => format!("spd-say: {e}").into(),
+            })
+    }
     /// Orca agents take their light state from their place, else from the hooks.
     fn apply_orca_places(&mut self, hosted: &[(String, &'static str)]) {
         for (name, _, state) in &mut self.agent_states {
@@ -4070,6 +4211,7 @@ impl Terminal {
     /// v7 tickets 11 and 86: rumble as a source newly enters a state whose Xbox pattern
     /// rumbles, under the Status lights and Xbox switches.
     fn rumble_since(&mut self, before: &[(String, &'static str)]) {
+        self.speak_agents(before);
         let rumble = self.device_lights.as_ref().filter(|p| p.on[1]).map_or(
             crate::status::Rumble::Off,
             |p| {
@@ -7027,6 +7169,8 @@ impl Terminal {
         if self.program_keys.tick(Instant::now()) {
             self.combo_panic()?;
         }
+        self.speak_changes();
+        self.speak_next();
         // v7.9 ticket 27: holds reached and double-tap waits over.
         let (hold, double) =
             (self.gamepad.as_ref()).map_or((400, 300), |p| (p.tuning.hold_ms, p.tuning.double_ms));
@@ -9378,6 +9522,52 @@ fn settings_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     }
 }
 
+/// v7.9 ticket 44: what to say when `spd-say` isn't installed.
+const SPD_SAY_MISSING: &str =
+    "spd-say isn't installed: install it with sudo dnf install speech-dispatcher-utils";
+/// v7.9 ticket 44: 3 Agents › Spoken feedback: each phrase switched on or off (Enter), saved
+/// at once. Turning one on without `spd-say` on PATH is refused, naming what to install.
+fn spoken_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
+    let mut at = 0;
+    loop {
+        let mut config = mappings::load_config(path)?;
+        let mut rows = (crate::status::SPOKEN.iter())
+            .map(|(word, what)| {
+                let on = config.look.spoken.iter().any(|s| s == word);
+                format!("[{}] {what}", if on { "x" } else { " " })
+            })
+            .collect::<Vec<_>>();
+        rows.push("Back".into());
+        let Some(row) = pick(
+            ui,
+            "Spoken feedback: VibeConsole says these out loud with spd-say, one at a time (never prompt text). Enter switches one.",
+            &rows,
+            at,
+            false,
+        )?
+        else {
+            return Ok(());
+        };
+        let Some((word, _)) = crate::status::SPOKEN.get(row) else {
+            return Ok(());
+        };
+        at = row;
+        let spoken = &mut config.look.spoken;
+        if let Some(i) = spoken.iter().position(|s| s == word) {
+            spoken.remove(i);
+        } else {
+            let (path_var, _, _) = ui.lookup_env();
+            if !mappings::executable_on_path(&path_var, "spd-say") {
+                return Err(format!("unavailable: {SPD_SAY_MISSING}").into());
+            }
+            // In SPOKEN's order, so the file reads the same way each time.
+            spoken.push((*word).into());
+            spoken.sort_by_key(|w| crate::status::SPOKEN.iter().position(|(s, _)| s == w));
+        }
+        mappings::save_config(path, &config).map_err(stage("file I/O"))?;
+    }
+}
+
 /// Settings row `choice` (v7.7 ticket 150: also opened from its tab); a failure is shown as
 /// "Not saved" and leaves the file as it was.
 fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
@@ -9415,6 +9605,7 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
         10 => favourites_menu(ui, path),
         12 => sound_menu(ui, path),
         13 => installer_menu(ui, path),
+        14 => spoken_menu(ui, path),
         _ => presets_menu(ui, path),
     };
     if let Err(error) = result {
@@ -20802,7 +20993,7 @@ mod tests {
             0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 19, 20, 21, 23, 24,
         ];
         // v7.8 ticket 47: 13 is 3 Agents › Agent installer.
-        let settings = [0, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13].map(|row| SETTING + row);
+        let settings = [0, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14].map(|row| SETTING + row);
         // Each agent, then Add agent, the two hooks rows and Status lights; no prompts,
         // sequences or profiles, so each of those lists is its "New …" row.
         let agents = mappings::load_config(&dir.join("mappings.tsv"))
@@ -30878,6 +31069,91 @@ mod tests {
             "{}",
             ui.run_state()
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 44: with Paused/Running, Error and Needs input switched on, the session says
+    /// "Paused", an error's stage only (never the rest), and "claude needs input" through
+    /// spd-say (recorded, never run), one at a time; switched-off kinds say nothing; the first
+    /// reading after start says nothing.
+    #[test]
+    fn spoken_feedback_says_switched_on_phrases_through_spd_say() {
+        let (dir, mut ui, _ran, _) = configure_session("spoken");
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::load_config(&path).unwrap();
+        config.look.spoken = vec!["input".into(), "pause".into(), "error".into()];
+        mappings::save_config(&path, &config).unwrap();
+        ui.script = Some(Play::default());
+        ui.refresh_agent_states(); // reads the switches; the first agent reading only records
+        ui.tick().unwrap(); // the first reading of the rest only records
+        let said = |ui: &Terminal| {
+            (ui.script.as_ref().unwrap().ran.iter())
+                .filter_map(|r| r.strip_prefix("spd-say --wait -- "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert!(said(&ui).is_empty(), "nothing at start: {:?}", said(&ui));
+        ui.pause_by("key").unwrap();
+        ui.layer = 2; // Layer is off: not said
+        ui.tick().unwrap();
+        assert_eq!(said(&ui), ["Paused"]);
+        // The next one waits 1.5 s after the last ended; a fresh queue skips the wait here.
+        ui.speech = crate::status::Speech::default();
+        ui.error = "Keyboard output failed: /home/u/secret prompt text".into();
+        ui.tick().unwrap();
+        assert_eq!(said(&ui)[1], "Error: Keyboard output failed");
+        ui.speech = crate::status::Speech::default();
+        let before = ui.alert_states();
+        ui.agent_states = vec![("claude".into(), "w".into(), "needs-input")];
+        ui.rumble_since(&before);
+        ui.tick().unwrap();
+        assert_eq!(said(&ui)[2], "claude needs input");
+        assert_eq!(said(&ui).len(), 3, "{:?}", said(&ui));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 44: 3 Agents › Spoken feedback switches each phrase and saves at once;
+    /// without spd-say on PATH, switching one on is refused, naming what to install.
+    #[test]
+    fn spoken_feedback_switches_save_and_need_spd_say() {
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-spd-say-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let mut ui = Script {
+            keys: [Down, Down, Down, Enter, Escape].into(), // Paused / Running
+            lookup: (dir.display().to_string(), None, None),
+            ..Default::default()
+        };
+        setting(&mut ui, &path, 14).unwrap();
+        let screens = ui.screens.join("\n----\n");
+        assert!(
+            screens.contains("Not saved") && screens.contains("spd-say isn't installed: install it with sudo dnf install speech-dispatcher-utils"),
+            "{screens}"
+        );
+        assert!(mappings::load_config(&path).unwrap().look.spoken.is_empty());
+        let spd_say = bin.join("spd-say");
+        std::fs::write(&spd_say, "").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&spd_say, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ui.lookup.0 = bin.display().to_string();
+        ui.keys = [Down, Down, Down, Enter, Up, Up, Enter, Escape].into(); // pause, then input
+        setting(&mut ui, &path, 14).unwrap();
+        assert_eq!(
+            mappings::load_config(&path).unwrap().look.spoken,
+            ["input", "pause"]
+        );
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.contains("[x] Paused / Running"))
+        );
+        ui.keys = [Down, Enter, Escape].into(); // input off again
+        setting(&mut ui, &path, 14).unwrap();
+        assert_eq!(mappings::load_config(&path).unwrap().look.spoken, ["pause"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

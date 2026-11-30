@@ -725,6 +725,9 @@ pub struct Look {
     pub agent_model: String,
     /// v7.8 ticket 47: how Install agents installs (agents.json v2; older files: Auto).
     pub agent_installer: Installer,
+    /// v7.9 ticket 44 (settings.json v2): the spoken feedback switched on, `status::SPOKEN`
+    /// words; empty (all off) by default and in older files.
+    pub spoken: Vec<String>,
     /// Why a saved value was replaced by its default while loading; never saved.
     pub notice: Option<String>,
 }
@@ -2775,6 +2778,7 @@ impl Config {
                 default_agent: String::new(),
                 agent_model: String::new(),
                 agent_installer: Installer::Auto,
+                spoken: Vec::new(),
                 notice: None,
             },
             sound_combos: Vec::new(),
@@ -5481,6 +5485,7 @@ mod tests {
             default_agent: "Codex".into(),
             agent_model: String::new(),
             agent_installer: Installer::Auto,
+            spoken: Vec::new(),
             notice: None,
         };
         let text = serialize_config(&config).unwrap();
