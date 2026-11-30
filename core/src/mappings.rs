@@ -2169,6 +2169,223 @@ pub fn apply_program_preset(config: &Config, preset: &Config, context: u8) -> Re
     next.mappings.sort_by_key(|m| (m.context, m.control));
     Ok(next)
 }
+/// v7.9 ticket 42: the starter packs (Settings › Presets › Starter packs), built in.
+pub const PACKS: [&str; 4] = ["Text editing", "Desktop", "Browser", "Media"];
+/// v7.9 ticket 42: what a pack puts on one control.
+enum PackDoes {
+    Keys(&'static str, &'static str),
+    Act(crate::actions::Action),
+    /// GNOME's own shortcut for this (schema, key), its first one; `risky`: a one-second hold.
+    Desktop(&'static str, &'static str, &'static str, bool),
+}
+/// v7.9 ticket 42: starter pack `pack` (a `PACKS` index) for Xbox `program`, layer 1: its
+/// mappings, and what it leaves out, each with why. `browser`: the Browser pack's. The
+/// Desktop pack reads GNOME's shortcuts with `gsettings(schema, key)` (its raw output; None
+/// when unreadable). A layer button is left out (it switches layers).
+pub fn starter_pack(
+    pack: usize,
+    program: u8,
+    layers: &[u8],
+    browser: crate::actions::Browser,
+    gsettings: &mut dyn FnMut(&str, &str) -> Option<String>,
+) -> Result<(Vec<Mapping>, Vec<String>)> {
+    use crate::actions::{Action, BrowserDo, Media};
+    use PackDoes::*;
+    use gilrs::Button::*;
+    let b = |button| crate::gamepad::control(button).expect("listed button");
+    let stick = |i: u8| Control::button(crate::gamepad::STICK_BASE + i);
+    let wm = "org.gnome.desktop.wm.keybindings";
+    let tiles = "org.gnome.mutter.keybindings";
+    let browse = |what| Act(Action::Browser { browser, what });
+    let rows: Vec<(Control, PackDoes)> = match pack {
+        0 => vec![
+            (stick(0), Keys("Up", "hold")),
+            (stick(1), Keys("Down", "hold")),
+            (stick(2), Keys("Left", "hold")),
+            (stick(3), Keys("Right", "hold")),
+            (stick(4), Keys("Shift+Up", "hold")),
+            (stick(5), Keys("Shift+Down", "hold")),
+            (stick(6), Keys("Shift+Left", "hold")),
+            (stick(7), Keys("Shift+Right", "hold")),
+            (b(LeftTrigger), Keys("Ctrl+Left", "tap")),
+            (b(RightTrigger), Keys("Ctrl+Right", "tap")),
+            (b(LeftTrigger2), Keys("Home", "tap")),
+            (b(RightTrigger2), Keys("End", "tap")),
+            (b(South), Keys("Enter", "tap")),
+            (b(East), Keys("Backspace", "tap")),
+            (b(West), Keys("Ctrl+X", "tap")),
+            (b(North), Keys("Ctrl+C", "tap")),
+            (b(DPadDown), Keys("Ctrl+V", "tap")),
+            (b(Select), Keys("Ctrl+Z", "tap")),
+            (b(Start), Keys("Ctrl+Shift+Z", "tap")),
+        ],
+        1 => vec![
+            (
+                b(South),
+                Desktop("Overview", "org.gnome.mutter", "overlay-key", false),
+            ),
+            (
+                b(West),
+                Desktop("Switch window", wm, "switch-applications", false),
+            ),
+            (
+                b(DPadLeft),
+                Desktop("Workspace left", wm, "switch-to-workspace-left", false),
+            ),
+            (
+                b(DPadRight),
+                Desktop("Workspace right", wm, "switch-to-workspace-right", false),
+            ),
+            (b(East), Desktop("Close window", wm, "close", true)),
+            (
+                b(North),
+                Desktop("Maximize or restore", wm, "toggle-maximized", false),
+            ),
+            (
+                b(DPadUp),
+                Desktop("Fullscreen", wm, "toggle-fullscreen", false),
+            ),
+            (
+                b(LeftTrigger2),
+                Desktop("Tile left", tiles, "toggle-tiled-left", false),
+            ),
+            (
+                b(RightTrigger2),
+                Desktop("Tile right", tiles, "toggle-tiled-right", false),
+            ),
+        ],
+        2 => {
+            let mut rows = vec![
+                (b(West), browse(BrowserDo::NewTab)),
+                (b(North), browse(BrowserDo::ReopenTab)),
+                (b(DPadRight), browse(BrowserDo::NextTab)),
+                (b(DPadLeft), browse(BrowserDo::PreviousTab)),
+            ];
+            if browser == crate::actions::Browser::Firefox {
+                rows.push((b(East), browse(BrowserDo::SearchTabs)));
+            }
+            rows
+        }
+        3 => vec![
+            (b(South), Act(Action::Media(Media::PlayPause))),
+            (b(East), Act(Action::Media(Media::Stop))),
+            (b(DPadRight), Act(Action::Media(Media::Next))),
+            (b(DPadLeft), Act(Action::Media(Media::Previous))),
+            (b(DPadUp), Act(Action::Volume { up: true, step: 5 })),
+            (b(DPadDown), Act(Action::Volume { up: false, step: 5 })),
+            (b(West), Act(Action::OutputMute)),
+            (b(North), Act(Action::MicrophoneMute)),
+        ],
+        _ => return Err("no such starter pack".into()),
+    };
+    let mut left_out = Vec::new();
+    if pack == 2 && browser != crate::actions::Browser::Firefox {
+        left_out.push(format!(
+            "Search tabs: {} has no shortcut for it",
+            browser.name()
+        ));
+    }
+    let mut out = Vec::new();
+    for (control, does) in rows {
+        let mut mapping = match does {
+            Keys(keys, behavior) => Mapping::new(control, keys, behavior)?,
+            Act(action) => Mapping::new_action(control, Input::Pad, action)?,
+            Desktop(what, schema, key, risky) => {
+                let Some(keys) = gsettings(schema, key).and_then(|o| gnome_shortcut(&o)) else {
+                    left_out.push(format!("{what}: GNOME has no shortcut for it here"));
+                    continue;
+                };
+                let mut m = Mapping::new(control, &keys, "tap")?;
+                m.risky = risky;
+                m
+            }
+        };
+        if let Some(layer) = crate::gamepad::layer_of(control, layers) {
+            left_out.push(format!(
+                "{}: it is the layer {layer} button",
+                control.label()
+            ));
+            continue;
+        }
+        mapping.context = xbox_context(program, 1);
+        mapping.validate()?;
+        out.push(mapping);
+    }
+    Ok((out, left_out))
+}
+/// v7.9 ticket 42: the first shortcut in a `gsettings get` answer ('Super', or a list like
+/// ['<Super>Page_Up', …]) in VibeConsole's key names; None for an empty list or a key it
+/// can't send.
+pub fn gnome_shortcut(output: &str) -> Option<String> {
+    let first = output.split('\'').nth(1)?;
+    let (mut keys, mut rest) = (Vec::new(), first);
+    while let Some(after) = rest.strip_prefix('<') {
+        let (modifier, tail) = after.split_once('>')?;
+        keys.push(match modifier {
+            "Super" => "Meta",
+            "Control" | "Primary" | "Ctrl" => "Ctrl",
+            "Shift" => "Shift",
+            "Alt" => "Alt",
+            _ => return None,
+        });
+        rest = tail;
+    }
+    let key = match rest {
+        "Super" | "Super_L" | "Super_R" if keys.is_empty() => "Meta".to_owned(),
+        "Page_Up" => "PageUp".into(),
+        "Page_Down" => "PageDown".into(),
+        "Above_Tab" => "Grave".into(),
+        "space" => "Space".into(),
+        key if key.len() == 1 && key.chars().all(|c| c.is_ascii_alphanumeric()) => {
+            key.to_ascii_uppercase()
+        }
+        key if key.chars().all(|c| c.is_ascii_alphanumeric()) && !key.is_empty() => key.into(),
+        _ => return None,
+    };
+    let joined = keys
+        .iter()
+        .map(|k| k.to_string())
+        .chain([key])
+        .collect::<Vec<_>>()
+        .join("+");
+    parse_shortcut(&joined).ok().map(|_| joined)
+}
+/// v7.9 ticket 42: `pack` installed into its program's layer 1: each of its controls
+/// replaces what was there (saved or built in), the rest stays. Returns the next config,
+/// validated in full, and what is added and what replaced, in words.
+pub fn install_pack(
+    config: &Config,
+    pack: &[Mapping],
+) -> Result<(Config, Vec<String>, Vec<String>)> {
+    let (mut added, mut replaced) = (Vec::new(), Vec::new());
+    let mut next = config.clone();
+    for m in pack {
+        let program = xbox_program(m.context).map_or(1, |(p, _)| p);
+        let before = crate::gamepad::layout_in(&config.mappings, program)
+            .into_iter()
+            .find(|d| d.context == m.context && d.control == m.control);
+        let saved = config
+            .mappings
+            .iter()
+            .any(|d| d.context == m.context && d.control == m.control);
+        match before {
+            Some(d) => replaced.push(format!(
+                "{}: {}{} → {}",
+                m.control.label(),
+                d.action_label(),
+                if saved { "" } else { " (default)" },
+                m.action_label()
+            )),
+            None => added.push(format!("{}: {}", m.control.label(), m.action_label())),
+        }
+        next.mappings
+            .retain(|d| !(d.context == m.context && d.control == m.control));
+        next.mappings.push(m.clone());
+    }
+    next.mappings.sort_by_key(|m| (m.context, m.control));
+    serialize_config(&next)?;
+    Ok((next, added, replaced))
+}
 fn safe_file_name(name: &str, extension: &str) -> String {
     let mut file = String::new();
     for c in name.chars() {
@@ -6792,5 +7009,101 @@ mod tests {
             assert_eq!(config_bytes(&path), before);
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod pack_tests {
+    use super::*;
+    /// v7.9 ticket 42: this machine's GNOME shortcuts (testdata/gsettings-gnome-50.tsv).
+    pub fn gnome_50(schema: &str, key: &str) -> Option<String> {
+        include_str!("../../testdata/gsettings-gnome-50.tsv")
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .find(|(k, _)| *k == format!("{schema} {key}"))
+            .map(|(_, v)| v.to_owned())
+    }
+    /// v7.9 ticket 42: every built-in pack (each browser too) builds, validates and installs
+    /// into a fresh setup; the Desktop pack uses this machine's shortcuts and leaves out and
+    /// names what GNOME has none for; a layer button is left out, named.
+    #[test]
+    fn every_starter_pack_loads_and_validates() {
+        use crate::actions::Browser;
+        let layers = [crate::gamepad::LAYER_DEFAULT];
+        for pack in 0..PACKS.len() {
+            for browser in Browser::ALL {
+                let (mappings, _) = starter_pack(pack, 3, &layers, browser, &mut gnome_50).unwrap();
+                assert!(!mappings.is_empty(), "{}", PACKS[pack]);
+                assert!(mappings.iter().all(|m| m.context == xbox_context(3, 1)));
+                let (next, added, replaced) = install_pack(&Config::default(), &mappings).unwrap();
+                assert_eq!(added.len() + replaced.len(), mappings.len());
+                serialize_config(&next).unwrap();
+            }
+        }
+        let (desktop, left_out) =
+            starter_pack(1, 1, &layers, Browser::Firefox, &mut gnome_50).unwrap();
+        let keys = |label: &str| {
+            desktop
+                .iter()
+                .find(|m| m.control.label() == label)
+                .map(|m| (m.keys.join("+"), m.risky))
+        };
+        assert_eq!(
+            keys("Xbox A"),
+            Some(("Meta".into(), false)),
+            "overview: Super"
+        );
+        assert_eq!(keys("Xbox X"), Some(("Meta+Tab".into(), false)));
+        assert_eq!(keys("Xbox D-pad left"), Some(("Meta+PageUp".into(), false)));
+        assert_eq!(
+            keys("Xbox B"),
+            Some(("Alt+F4".into(), true)),
+            "close: a 1 s hold"
+        );
+        assert_eq!(keys("Xbox Y"), Some(("Alt+F10".into(), false)));
+        assert_eq!(
+            left_out,
+            [
+                "Fullscreen: GNOME has no shortcut for it here",
+                "Tile left: GNOME has no shortcut for it here",
+                "Tile right: GNOME has no shortcut for it here"
+            ]
+        );
+        // Without a maximize shortcut (as on 15 Nov 2026) it is left out too.
+        let mut no_max = |schema: &str, key: &str| {
+            (key != "toggle-maximized")
+                .then(|| gnome_50(schema, key))
+                .flatten()
+        };
+        let (_, left_out) = starter_pack(1, 1, &layers, Browser::Firefox, &mut no_max).unwrap();
+        assert!(
+            left_out.contains(&"Maximize or restore: GNOME has no shortcut for it here".into())
+        );
+        // Text editing: LB is the layer 2 button, so its word jump is left out.
+        let (text, left_out) =
+            starter_pack(0, 1, &layers, Browser::Firefox, &mut gnome_50).unwrap();
+        assert_eq!(left_out, ["Xbox LB: it is the layer 2 button"]);
+        assert!(
+            text.iter()
+                .any(|m| m.control.label() == "Xbox RB" && m.keys == ["Ctrl", "Right"])
+        );
+        // Chrome has no tab search.
+        let (_, left_out) = starter_pack(2, 1, &layers, Browser::Chrome, &mut gnome_50).unwrap();
+        assert_eq!(
+            left_out,
+            ["Search tabs: Google Chrome has no shortcut for it"]
+        );
+        // GNOME's shortcut words.
+        for (output, keys) in [
+            ("'Super'", Some("Meta")),
+            ("['<Super><Alt>Left']", Some("Meta+Alt+Left")),
+            ("['<Primary><Shift>z']", Some("Ctrl+Shift+Z")),
+            ("['<Super>Above_Tab']", Some("Meta+Grave")),
+            ("@as []", None),
+            ("['<Hyper>x']", None),
+            ("['<Super>XF86Explorer']", None),
+        ] {
+            assert_eq!(gnome_shortcut(output).as_deref(), keys, "{output}");
+        }
     }
 }

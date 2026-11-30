@@ -1,0 +1,10 @@
+# GNOME 50.6 on this machine, 30 Nov 2026: schema key<TAB>gsettings get output (v7.9 ticket 42)
+org.gnome.mutter overlay-key	'Super'
+org.gnome.desktop.wm.keybindings switch-applications	['<Super>Tab', '<Alt>Tab']
+org.gnome.desktop.wm.keybindings switch-to-workspace-left	['<Super>Page_Up', '<Super>KP_Prior', '<Super><Alt>Left', '<Control><Alt>Left']
+org.gnome.desktop.wm.keybindings switch-to-workspace-right	['<Super>Page_Down', '<Super>KP_Next', '<Super><Alt>Right', '<Control><Alt>Right']
+org.gnome.desktop.wm.keybindings close	['<Alt>F4']
+org.gnome.desktop.wm.keybindings toggle-maximized	['<Alt>F10']
+org.gnome.desktop.wm.keybindings toggle-fullscreen	@as []
+org.gnome.mutter.keybindings toggle-tiled-left	@as []
+org.gnome.mutter.keybindings toggle-tiled-right	@as []
