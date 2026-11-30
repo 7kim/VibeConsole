@@ -2773,8 +2773,8 @@ fn wait(duration: Duration, cancelled: &dyn Fn() -> bool) -> Result<()> {
 
 /// Where a prompt for an agent goes, once the agent is running (v7 ticket 49).
 enum Reached {
-    /// Its tmux window in the `vibe` session.
-    Tmux(String),
+    /// Its tmux window in the `vibe` session, and whether this call started it.
+    Tmux(String, bool),
     /// Its Orca terminal handle.
     Orca(String),
     /// Its herdr name; herdr checks it is running when prompted.
@@ -2789,7 +2789,12 @@ fn reach_agent(agent_name: &str, cancelled: &dyn Fn() -> bool) -> Result<Reached
         .find(|a| a.name == agent_name)
         .ok_or("target agent was removed; edit this mapping")?;
     match agent.host {
-        crate::mappings::Host::Tmux => ensure_agent(&config, agent, cancelled).map(Reached::Tmux),
+        crate::mappings::Host::Tmux => {
+            ensure_agent(&config, agent, &mut |args| tmux(args), &mut || {
+                wait(AGENT_START, cancelled)
+            })
+            .map(|(window, started)| Reached::Tmux(window, started))
+        }
         crate::mappings::Host::Orca => {
             let folder = config.agent_directory(agent)?.ok_or_else(|| {
                 format!("Orca agent {agent_name} needs a folder; set one in Settings or Agents")
@@ -2809,17 +2814,22 @@ fn reach_agent(agent_name: &str, cancelled: &dyn Fn() -> bool) -> Result<Reached
     }
 }
 
-/// Start the agent's tmux window when missing; returns its window name.
+/// Start the agent's tmux window when missing (`tmux` runs one tmux call, each argument one
+/// argument; `started` waits for a new agent to start); returns its window name and whether
+/// it was started now.
 fn ensure_agent(
     config: &crate::mappings::Config,
     agent: &crate::mappings::Agent,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<String> {
+    tmux: &mut dyn FnMut(&[&str]) -> Result<std::process::Output>,
+    started: &mut dyn FnMut() -> Result<()>,
+) -> Result<(String, bool)> {
     // Lets `agent-status -` hooks know which agent they run in.
     let tag = format!("{}={}", crate::status::AGENT_ENV, agent.name);
     let env = startup_env(config);
     // The directory matters only when a window starts; a running agent ignores it.
-    let start = |session: bool| -> Result<()> {
+    let start = |session: bool,
+                 tmux: &mut dyn FnMut(&[&str]) -> Result<std::process::Output>|
+     -> Result<()> {
         let dir = config.agent_directory(agent)?;
         if let Some(dir) = &dir {
             if !Path::new(dir).is_dir() {
@@ -2837,10 +2847,20 @@ fn ensure_agent(
             dir.as_deref(),
             &env,
         );
-        tmux_ok(&args.iter().map(String::as_str).collect::<Vec<_>>())
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let output = tmux(&args)?;
+        if !output.status.success() {
+            return Err(format!(
+                "tmux {}: {}",
+                args[0],
+                String::from_utf8_lossy(&output.stderr).trim()
+            )
+            .into());
+        }
+        Ok(())
     };
-    let started = if !tmux(&["has-session", "-t", "=vibe"])?.status.success() {
-        start(false)?;
+    let new = if !tmux(&["has-session", "-t", "=vibe"])?.status.success() {
+        start(false, tmux)?;
         true
     } else {
         let windows = tmux(&["list-windows", "-t", "=vibe", "-F", "#{window_name}"])?;
@@ -2851,14 +2871,27 @@ fn ensure_agent(
             .lines()
             .any(|name| name == agent.window);
         if missing {
-            start(true)?;
+            start(true, tmux)?;
         }
         missing
     };
-    if started {
-        wait(AGENT_START, cancelled)?;
+    if new {
+        started()?;
     }
-    Ok(agent.window.clone())
+    Ok((agent.window.clone(), new))
+}
+/// v7.9 ticket 04: what an Ensure agent step did, and where to see it.
+fn ensure_report(name: &str, reached: &Reached) -> String {
+    match reached {
+        Reached::Tmux(window, true) => {
+            format!("started {name} in tmux window vibe:{window} (Live › Go to shows it)")
+        }
+        Reached::Tmux(window, false) => {
+            format!("{name} already running in tmux window vibe:{window}")
+        }
+        Reached::Orca(handle) => format!("{name} ready in Orca (terminal {handle})"),
+        Reached::Herdr(_) => format!("{name} running in herdr"),
+    }
 }
 
 /// tmux argv starting an agent: a new `vibe` session, or a window in it when `session` exists.
@@ -2938,7 +2971,7 @@ fn send_prompt_at(
         return Err("prompt cancelled".into());
     }
     let window = match reach_agent(agent_name, cancelled)? {
-        Reached::Tmux(window) => window,
+        Reached::Tmux(window, _) => window,
         Reached::Orca(handle) => {
             let text = hosted_text(&fs::read_to_string(&path)?, enter)?;
             if cancelled() {
@@ -3212,8 +3245,11 @@ fn perform(
         Action::OrcaKeys(steps) => orca_keys(steps, focused_app(gdbus_output), cancelled, tap)
             .map(|sent| sent.unwrap_or_else(|| action.description())),
         Action::Sequence(steps) => {
+            // v7.9 ticket 04: each Ensure agent step says what it did, in the result.
+            let mut ensured = Vec::new();
             run_sequence(steps, cancelled, |step| match step {
-                Step::Agent(name) => reach_agent(name, cancelled).map(drop),
+                Step::Agent(name) => reach_agent(name, cancelled)
+                    .map(|reached| ensured.push(ensure_report(name, &reached))),
                 Step::Wait(ms) => wait(Duration::from_millis(u64::from(*ms)), cancelled),
                 Step::Keys(keys) => tap(keys
                     .iter()
@@ -3221,7 +3257,11 @@ fn perform(
                     .collect::<Result<_>>()?),
                 Step::Do(action) => perform(action, None, cancelled, tap).map(drop),
             })?;
-            Ok(format!("Sequence finished ({} steps)", steps.len()))
+            let mut done = format!("Sequence finished ({} steps)", steps.len());
+            if !ensured.is_empty() {
+                done = format!("{done}: {}", ensured.join("; "));
+            }
+            Ok(done)
         }
         Action::Prompt {
             file,
@@ -5642,5 +5682,98 @@ mod forms_tests {
         }
         // ponytail: 24 families (v7.9 ticket 25 added open-vibeconsole); a new Action breaks `family()`, then this count.
         assert_eq!(families.len(), 24, "{families:?}");
+    }
+}
+
+#[cfg(test)]
+mod ensure_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    /// v7.9 ticket 04: Ensure agent through an injected tmux: no `vibe` session or no window
+    /// starts it and says "started … in tmux window vibe:<window>" (after the start wait);
+    /// an existing window says "already running"; a tmux failure names its stage. Each name
+    /// is one argument; no shell.
+    #[test]
+    fn ensure_agent_says_what_it_did_and_where() {
+        let config = crate::mappings::Config::default();
+        let agent = config
+            .agents
+            .iter()
+            .find(|a| a.name == "codex")
+            .unwrap()
+            .clone();
+        let out = |ok: bool, stdout: &str, stderr: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(if ok { 0 } else { 256 }),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        };
+        let run = |session: bool, windows: &str, start_ok: bool| {
+            let mut calls = Vec::<Vec<String>>::new();
+            let mut waited = 0;
+            let result = ensure_agent(
+                &config,
+                &agent,
+                &mut |args: &[&str]| {
+                    calls.push(args.iter().map(|a| a.to_string()).collect());
+                    Ok(match args[0] {
+                        "has-session" => out(session, "", ""),
+                        "list-windows" => out(true, windows, ""),
+                        _ => out(start_ok, "", "no server running on /tmp/tmux-1000/default"),
+                    })
+                },
+                &mut || {
+                    waited += 1;
+                    Ok(())
+                },
+            );
+            (
+                result.map(|(w, started)| ensure_report("codex", &Reached::Tmux(w, started))),
+                calls,
+                waited,
+            )
+        };
+        let (said, calls, waited) = run(true, "claude\n", true);
+        assert_eq!(
+            said.unwrap(),
+            "started codex in tmux window vibe:codex (Live › Go to shows it)"
+        );
+        assert_eq!(calls[2][..5], ["new-window", "-t", "=vibe:", "-n", "codex"]);
+        assert_eq!(
+            calls[2].last().unwrap(),
+            &agent.launch,
+            "the launch is one argument"
+        );
+        assert_eq!(waited, 1);
+        let (said, calls, waited) = run(false, "", true);
+        assert!(said.unwrap().starts_with("started codex"));
+        assert_eq!(calls[1][0], "new-session");
+        assert_eq!(waited, 1);
+        let (said, calls, waited) = run(true, "claude\ncodex\n", true);
+        assert_eq!(
+            said.unwrap(),
+            "codex already running in tmux window vibe:codex"
+        );
+        assert_eq!((calls.len(), waited), (2, 0), "nothing started, no wait");
+        let (said, _, waited) = run(true, "claude\n", false);
+        let error = said.unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "tmux new-window: no server running on /tmp/tmux-1000/default"
+        );
+        assert_eq!(waited, 0);
+        // In a sequence, the step's failure is named with the step.
+        let failed = run_sequence(&[Step::Agent("codex".into())], &|| false, |_| {
+            Err(error.clone().into())
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            failed,
+            "step 1 (Ensure agent codex is running) failed: tmux new-window: no server running on /tmp/tmux-1000/default"
+        );
+        assert_eq!(
+            ensure_report("orca-claude", &Reached::Orca("t1".into())),
+            "orca-claude ready in Orca (terminal t1)"
+        );
     }
 }
