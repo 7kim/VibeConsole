@@ -14535,10 +14535,13 @@ fn migrate_stars(path: &Path) -> Result<()> {
 }
 
 fn migrated_stars(config: &mappings::Config) -> Option<Vec<String>> {
+    // v7.9 ticket 83: a star on "Run command in tmux" moves to Terminal command.
+    let merged = |k: &String| k == "family:command" || k.starts_with("action:command:");
     let old = |k: &String| {
-        !["family:", "action:", "profile:"]
-            .iter()
-            .any(|p| k.starts_with(p))
+        merged(k)
+            || !["family:", "action:", "profile:"]
+                .iter()
+                .any(|p| k.starts_with(p))
     };
     if !config.favourites.iter().any(old) {
         return None;
@@ -14547,6 +14550,7 @@ fn migrated_stars(config: &mappings::Config) -> Option<Vec<String>> {
     for key in &config.favourites {
         let new = match old(key) {
             false => vec![key.clone()],
+            true if merged(key) => vec![key.replacen("command", "terminal", 1)],
             true => config
                 .mappings
                 .iter()
@@ -15910,7 +15914,8 @@ fn stage<E: std::fmt::Display>(name: &'static str) -> impl Fn(E) -> Box<dyn std:
 /// Action families (indexes into `FAMILIES`) a control can use; others are not offered.
 fn families(input: mappings::Input) -> Vec<usize> {
     let mut offered = match input {
-        mappings::Input::Pad | mappings::Input::Piano => (0..6).chain([8, 9, 10, 11, 12]).collect(),
+        // v7.9 ticket 83: no 4; every command is held, so Terminal command (12) is the one.
+        mappings::Input::Pad | mappings::Input::Piano => vec![0, 1, 2, 3, 5, 8, 9, 10, 11, 12],
         mappings::Input::Knob { .. } => vec![0, 2, 6, 7],
         mappings::Input::RelativeKnob { .. } => vec![0, 2],
         mappings::Input::Joystick { .. } => vec![0],
@@ -15961,7 +15966,7 @@ const FAMILIES: [&str; 19] = [
     "Launch application",
     "Music & Sound", // v7.8 ticket 10: was "Fedora system action" (volume and mute only)
     "Prompt",
-    "Run command in tmux",
+    "Run command in tmux", // v7.9 ticket 83: merged into 12, never offered; kept so indexes stay
     "Sequence of steps",
     "Choice knob (one prompt per zone)",
     "Value knob (number written to a file)",
@@ -15969,7 +15974,7 @@ const FAMILIES: [&str; 19] = [
     "T3 Code (keys from its own key file)",
     "herdr (focus an agent)",
     "Prompt sequence (tap 1 sends prompt 1, tap 2 prompt 2, …)",
-    "Terminal command, e.g. sudo dnf update (visible terminal, hold 1 second)",
+    "Terminal command (runs in tmux, hold 1 second)", // v7.9 ticket 83: the one command family
     "Favourites (the same action as a starred assignment)",
     "Your families (named groups made in 0 AI)",
     "tmux agent (go to its window)",
@@ -16061,7 +16066,8 @@ fn mind_map() -> String {
     );
     node(4, &offered(mappings::Input::Pad));
     node(1, "Action families");
-    for (f, family) in FAMILIES.iter().enumerate() {
+    // v7.9 ticket 83: family 4 is merged into 12 and kept only so indexes stay.
+    for (f, family) in FAMILIES.iter().enumerate().filter(|(f, _)| *f != 4) {
         node(2, family);
         let options: Vec<String> = match f {
             2 => Media::ALL.iter().map(|m| m.label().to_owned()).collect(),
@@ -19028,8 +19034,8 @@ mod tests {
             std::fs::write(&file, &map).unwrap();
         }
         // Every family, tab and option list is in it.
-        for family in FAMILIES {
-            assert!(map.contains(family), "{family}");
+        for (f, family) in FAMILIES.iter().enumerate().filter(|(f, _)| *f != 4) {
+            assert!(map.contains(family), "{f} {family}");
         }
         for (tab, _) in TABS {
             assert!(map.contains(tab), "{tab}");
@@ -25388,17 +25394,11 @@ mod tests {
                 vec![Enter, Enter, Enter, Down, Enter], // layer, fire when, status off, finish
                 |a| matches!(a, Action::Prompt { .. }),
             ),
-            (
-                "run command in tmux",
-                [family(4), command("claude")].concat(),
-                // layer, status, finish (v7.9 ticket 79: always held, so no fire when)
-                vec![Enter, Enter, Down, Enter],
-                |a| matches!(a, Action::Command { .. }),
-            ),
+            // v7.9 ticket 83: no "Run command in tmux"; Terminal command (below) is the one.
             (
                 "sequence of steps",
                 [
-                    family(5),
+                    family(4),
                     vec![
                         Enter, Down, Enter, Enter, Enter, Enter, Enter, Down, Down, Enter,
                         Enter, // v7.8 ticket 17: all at once
@@ -25410,26 +25410,26 @@ mod tests {
             ),
             (
                 "orca needs me",
-                [family(6), vec![Enter]].concat(),
+                [family(5), vec![Enter]].concat(),
                 vec![Enter, Enter, Down, Enter], // layer, fire when, finish (Orca keys: no status)
                 |a| a.encode().contains("Ctrl+J"),
             ),
             (
                 "t3 code",
-                [family(7), vec![Down, Down, Enter]].concat(),
+                [family(6), vec![Down, Down, Enter]].concat(),
                 vec![Enter, Enter, Down, Enter],
                 |a| matches!(a, Action::T3(_)),
             ),
             (
                 "herdr",
-                [family(8), vec![Down, Enter]].concat(),
+                [family(7), vec![Down, Enter]].concat(),
                 vec![Enter, Enter, Down, Enter],
                 |a| matches!(a, Action::HerdrFocus(_)),
             ),
             (
                 "prompt sequence",
                 [
-                    family(9),
+                    family(8),
                     vec![Enter, Enter, Enter, Enter, Down, Enter, Down, Down, Enter],
                 ]
                 .concat(),
@@ -25438,7 +25438,7 @@ mod tests {
             ),
             (
                 "terminal command",
-                [family(10), command("sudo dnf update")].concat(),
+                [family(9), command("sudo dnf update")].concat(),
                 vec![Enter, Enter, Down, Enter], // layer, status off, finish (always held)
                 |a| matches!(a, Action::Command { .. }),
             ),
@@ -25570,7 +25570,7 @@ mod tests {
             deadzone: 1024,
             hysteresis: 128,
         };
-        let pressed = vec![0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 16, 14, 15, 17, 18];
+        let pressed = vec![0, 1, 2, 3, 5, 8, 9, 10, 11, 12, 16, 14, 15, 17, 18]; // v7.9 ticket 83: no 4
         // (kind, learn page, control, motion, families offered)
         let kinds: Vec<(&str, usize, Control, Option<Input>, Vec<usize>)> = vec![
             (
@@ -26142,7 +26142,7 @@ mod tests {
         mappings::save(&path, &[]).unwrap();
         let before = config_bytes(&path);
         let mut keys = vec![Enter, Enter]; // learn, layer 1 (v7 ticket 97)
-        keys.extend(vec![Down; 8]); // herdr, with no agents running
+        keys.extend(vec![Down; 7]); // herdr, with no agents running
         keys.extend([Enter, Enter]); // herdr -> Back
         keys.extend([Escape, Tab, Tab, Enter]); // Action family → Configure → Finish
         let mut ui = Script {
@@ -26983,7 +26983,7 @@ mod tests {
         let path = dir.join("mappings.tsv");
         mappings::save(&path, &[]).unwrap();
         let pads = [36, 37, 38].map(|n| Control::from_note(10, n).unwrap());
-        let family = vec![Down; 6]; // Orca is the 7th family offered for a pad
+        let family = vec![Down; 5]; // Orca is the 6th family offered for a pad (v7.9 ticket 83)
         let save = [Enter, Enter]; // fire when pressed, save and another (Orca keys: no status)
         let mut keys = vec![Enter];
         keys.extend(family.clone());
@@ -27046,7 +27046,7 @@ mod tests {
         let path = dir.join("mappings.tsv");
         mappings::save(&path, &[]).unwrap();
         let mut keys = vec![Enter];
-        keys.extend(vec![Down; 7]); // T3 Code is the 8th family for a pad
+        keys.extend(vec![Down; 6]); // T3 Code is the 7th family for a pad (v7.9 ticket 83)
         keys.extend([Enter, Down, Down, Enter]); // Next thread
         keys.extend([Enter, Enter]); // fire when pressed, save
         keys.extend([Tab, Tab, Enter]);
@@ -27087,7 +27087,7 @@ mod tests {
         let path = dir.join("mappings.tsv");
         mappings::save(&path, &[]).unwrap();
         let mut keys = vec![Enter];
-        keys.extend(vec![Down; 8]); // herdr is the 9th family for a pad
+        keys.extend(vec![Down; 7]); // herdr is the 8th family for a pad (v7.9 ticket 83)
         keys.extend([Enter, Down, Enter]); // docs
         keys.extend([Enter, Enter, Tab, Tab, Enter]);
         let mut ui = Script {
@@ -27118,7 +27118,7 @@ mod tests {
         let path = dir.join("mappings.tsv");
         mappings::save(&path, &[]).unwrap();
         let mut keys = vec![Enter];
-        keys.extend(vec![Down; 7]); // T3 Code
+        keys.extend(vec![Down; 6]); // T3 Code
         keys.extend([Enter, Enter]); // New chat (not bound)
         keys.extend([Down, Enter, Enter]); // add the free key, continue
         keys.extend([Enter, Enter, Tab, Tab, Enter]);
@@ -27159,7 +27159,7 @@ mod tests {
         let path = dir.join("mappings.tsv");
         mappings::save(&path, &[]).unwrap();
         let mut keys = vec![Enter];
-        keys.extend(vec![Down; 9]); // Prompt sequence family
+        keys.extend(vec![Down; 8]); // Prompt sequence family
         keys.push(Enter);
         keys.push(Enter); // Add step 1
         keys.extend([Enter, Enter, Enter, Down, Enter]); // build, use, target, paste and Enter
@@ -27824,7 +27824,7 @@ mod tests {
         let path = dir.join("mappings.tsv");
         mappings::save(&path, &[]).unwrap();
         let mut keys = vec![Enter];
-        keys.extend(vec![Down; 10]); // Terminal command family
+        keys.extend(vec![Down; 9]); // Terminal command family
         keys.push(Enter);
         keys.extend(b"sudo dnf update".map(|b| if b == b' ' { Space } else { Character(b) }));
         keys.push(Enter);
@@ -27850,6 +27850,70 @@ mod tests {
         };
         assert!(!window.is_empty(), "the window is named after the pad");
         assert_eq!(line, "sudo dnf update");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 83: one command family. Configure lists "Terminal command" once (no "Run
+    /// command in tmux"); a command saved from it reopens on it; a command saved before the
+    /// change loads unchanged; a star on the old family shows on the kept one.
+    #[test]
+    fn one_command_family() {
+        use crate::actions::Action;
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-one-command-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        // Saved before: a command from "Run command in tmux", a star on that family.
+        let a = Control::from_note(10, 36).unwrap();
+        let old = Action::Command {
+            window: "build".into(),
+            dir: dir.to_string_lossy().into_owned(),
+            line: "make".into(),
+        };
+        let mut config = mappings::Config::default();
+        config.mappings = vec![Mapping::new_action(a, mappings::Input::Pad, old.clone()).unwrap()];
+        config.favourites = vec!["family:command".into(), "family:music".into()];
+        mappings::save_config(&path, &config).unwrap();
+        assert_eq!(
+            mappings::load_config(&path).unwrap().mappings[0].action,
+            old
+        );
+        let rows = favourite_rows(&mappings::load_config(&path).unwrap());
+        assert!(
+            rows.iter()
+                .any(|(label, _)| label == &format!("★ {}", FAMILIES[12])),
+            "{rows:?}"
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|(label, _)| label.contains("Run command in tmux")),
+            "{rows:?}"
+        );
+
+        // Configure lists one command family and an edit opens on it.
+        let mut ui = Script {
+            keys: [Tab, Enter, Enter, Enter, Escape, Escape].into(), // Edit saved › the pad › Change action › leave
+            rows: Some(40),
+            ..Default::default()
+        };
+        let mut current = mappings::load(&path).unwrap();
+        configure(&mut ui, &path, &mut current).unwrap();
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
+        let menu = ui
+            .screens
+            .iter()
+            .find(|s| s.starts_with("Action family"))
+            .unwrap();
+        assert!(!menu.contains("Run command in tmux"), "{menu}");
+        assert_eq!(menu.matches("Terminal command").count(), 1, "{menu}");
+        assert!(
+            menu.lines()
+                .any(|l| l.starts_with(&format!("> ★ {}", FAMILIES[12]))),
+            "{menu}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -28057,7 +28121,7 @@ mod tests {
         )];
         mappings::save_config(&path, &config).unwrap();
         let mut keys = vec![Enter]; // learn the pad
-        keys.extend(vec![Down; 5]); // Sequence of steps
+        keys.extend(vec![Down; 4]); // Sequence of steps
         keys.push(Enter);
         keys.push(Enter); // Add step
         keys.extend(vec![Down; 14]); // Saved step sequence
@@ -28096,7 +28160,7 @@ mod tests {
         mappings::save(&path, &[]).unwrap();
         let family = |row: usize| {
             let mut keys = vec![Enter];
-            keys.extend(vec![Down; 14]); // Fedora System
+            keys.extend(vec![Down; 13]); // Fedora System
             keys.push(Enter);
             keys.extend(vec![Down; row]);
             keys.push(Enter);
@@ -28579,7 +28643,7 @@ mod tests {
         mappings::save(&path, &[]).unwrap();
         let keys = |after: &[Key]| {
             let mut keys = vec![Enter];
-            keys.extend(vec![Down; 15]); // Browser
+            keys.extend(vec![Down; 14]); // Browser
             keys.extend([Enter, Down, Down, Enter, Down, Enter]); // Playwright, a saved script
             keys.extend(after);
             keys
@@ -28630,7 +28694,7 @@ mod tests {
         let rows = 2 + 14 + 1; // updates, fixed actions, Settings panel
         let pick = |row: usize, after: &[Key]| {
             let mut keys = vec![Enter];
-            keys.extend(vec![Down; 14]); // Fedora System
+            keys.extend(vec![Down; 13]); // Fedora System
             keys.push(Enter);
             keys.extend(vec![Down; row]);
             keys.push(Enter);
@@ -29403,7 +29467,7 @@ mod tests {
         let mut keys = vec![Enter, Down, Down, Down, Enter]; // learn A -> Prompt
         keys.extend(new_prompt(b"review"));
         keys.extend([Enter, Down, Enter, Enter]); // fire when pressed, status On, save (Script labels the pad itself)
-        keys.extend([Enter, Down, Down, Down, Down, Down, Enter]); // learn B -> sequence
+        keys.extend([Enter, Down, Down, Down, Down, Enter]); // learn B -> sequence
         keys.extend([Enter, Down, Enter]); // add step -> prompt
         keys.extend([Enter, Enter, Enter, Enter]); // review, use existing, claude, paste only
         keys.extend([Down, Down, Enter, Enter]); // done, all at once (v7.8 ticket 17)
