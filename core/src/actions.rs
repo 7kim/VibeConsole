@@ -681,7 +681,7 @@ impl System {
             Self::DarkStyle(o) => format!("Dark style {}", on(*o)),
             Self::WiFi(o) => format!("Wi-Fi {}", on(*o)),
             Self::Bluetooth(o) => format!("Bluetooth {}", on(*o)),
-            Self::EmptyTrash => "Empty trash".into(),
+            Self::EmptyTrash => "Empty trash (hold 1 second)".into(),
             Self::Settings(panel) => format!("Open Settings: {panel}"),
             Self::BluetoothDevice { address, connect } => {
                 format!(
@@ -694,7 +694,8 @@ impl System {
     }
     /// Risky: fires only after a one-second hold (suspend).
     pub fn risky(&self) -> bool {
-        matches!(self, Self::Suspend | Self::ControllerOff)
+        // v7.9 ticket 79: Empty trash too (the user's choice).
+        matches!(self, Self::Suspend | Self::ControllerOff | Self::EmptyTrash)
     }
     /// The program and its single arguments; None for the screenshot (a key, not a program).
     pub fn command(&self) -> Option<(&'static str, Vec<String>)> {
@@ -804,12 +805,21 @@ impl Action {
     /// controller off, and a sequence holding one of them.
     pub fn must_hold(&self) -> bool {
         match self {
-            Self::System(system) => system.risky(),
-            // v7.9 ticket 82: the two ready-made updates, wherever they sit.
-            Self::Command { line, .. } => UPDATES.iter().any(|(l, _)| l == line),
+            // v7.9 ticket 79, the user's choice (30 Nov 2026): every command and an app that
+            // closes on its second press are held as controls.
+            Self::Command { .. } | Self::AppToggle { close: true, .. } => true,
             Self::Sequence(steps) | Self::PressSequence(steps) => steps
                 .iter()
-                .any(|step| matches!(step, Step::Do(action) if action.must_hold())),
+                .any(|step| matches!(step, Step::Do(action) if action.holds_sequence())),
+            action => action.holds_sequence(),
+        }
+    }
+    /// A step that makes its sequence held too: Suspend, Controller off, Empty trash and the
+    /// two ready-made updates (v7.9 ticket 82). Other commands as steps stay opt-in (ticket 79).
+    pub fn holds_sequence(&self) -> bool {
+        match self {
+            Self::System(system) => system.risky(),
+            Self::Command { line, .. } => UPDATES.iter().any(|(l, _)| l == line),
             _ => false,
         }
     }

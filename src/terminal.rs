@@ -15872,7 +15872,7 @@ fn action_family(mapping: &Mapping) -> usize {
         Action::Shortcut if mappings::mouse_action(&mapping.keys) => 16,
         Action::Shortcut => 0,
         // v7.8 ticket 12: the ready-made updates edit in Fedora System.
-        Action::Command { .. } if mapping.risky && mapping.action.must_hold() => 17,
+        Action::Command { .. } if mapping.risky && mapping.action.holds_sequence() => 17,
         Action::Command { .. } if mapping.risky => 12,
         Action::Command { .. } => 4,
         Action::Prompt { .. } => 3,
@@ -17572,7 +17572,8 @@ fn review_assignment(
         .map(|c| c.step_sequences)
         .unwrap_or_default();
     let held_step = mappings::held_run(&library, &mapping.action).is_some();
-    if family == 12 || (matches!(family, 5 | 17) && (mapping.action.must_hold() || held_step)) {
+    // v7.9 ticket 79: any family (a command in tmux, an app that closes, Empty trash).
+    if family == 12 || mapping.action.must_hold() || held_step {
         mapping.risky = true;
     } else if copied {
         mapping.risky &= press;
@@ -21564,9 +21565,10 @@ mod tests {
         let mut current = vec![Mapping::new(a, "Shift", "hold").unwrap()];
         mappings::save(&path, &current).unwrap();
         let mut ui = Script {
-            // learn, Launch application, the app, second press Close, fire when pressed, save and finish
+            // learn, Launch application, the app, second press Close (v7.9 ticket 79: always
+            // held, so no fire when), status, save and finish
             keys: [
-                Enter, Down, Enter, Enter, Down, Down, Enter, Enter, Enter, Down, Enter,
+                Enter, Down, Enter, Enter, Down, Down, Enter, Enter, Down, Enter,
             ]
             .into(),
             pads: [b].into(),
@@ -21582,6 +21584,8 @@ mod tests {
             }
         );
         assert!(ui.screens.iter().any(|s| s.starts_with("Second press")));
+        assert!(current[1].risky, "an app that closes is held");
+        assert!(!ui.screens.iter().any(|s| s.starts_with("Fire when")));
         // A sequence step launches only; it never asks for a second press.
         let mut step = Script {
             keys: [Enter].into(),
@@ -25329,7 +25333,8 @@ mod tests {
             (
                 "run command in tmux",
                 [family(4), command("claude")].concat(),
-                vec![Enter, Enter, Enter, Down, Enter],
+                // layer, status, finish (v7.9 ticket 79: always held, so no fire when)
+                vec![Enter, Enter, Down, Enter],
                 |a| matches!(a, Action::Command { .. }),
             ),
             (
@@ -25446,7 +25451,7 @@ mod tests {
                 1 => vec![Enter; 4], // app, second press, fire when, status
                 2 => vec![Enter; 3],
                 3 => [prompt.clone(), vec![Enter, Enter]].concat(),
-                4 => [command("claude"), vec![Enter, Enter]].concat(),
+                4 => [command("claude"), vec![Enter]].concat(), // v7.9 ticket 79: no fire when
                 5 => vec![
                     Enter, Down, Enter, Enter, Enter, Enter, Enter, Down, Down, Enter, Enter,
                     Enter, Enter, // v7.8 ticket 17: the mode, all at once
@@ -25608,6 +25613,9 @@ mod tests {
                 let want = match family {
                     13 => 2,
                     14 => 0,
+                    // v7.9 ticket 79: every command is held, so a tmux command saves the same
+                    // action as a terminal command and edits as one.
+                    4 => 12,
                     f => f,
                 };
                 // v7 ticket 55: editing the saved copy opens the family menu on its family
@@ -27894,6 +27902,23 @@ mod tests {
             matches!(&m.action, Action::Command { line, .. } if line == "sudo dnf upgrade --refresh")
         });
         assert!(update.is_some_and(|m| m.risky), "System update is held");
+        // v7.9 ticket 79: Empty trash (row 15: two updates, 13 fixed) is held, never asked.
+        let mut keys = family(15);
+        keys.extend([Down, Enter]); // save and finish
+        let mut ui = Script {
+            keys: keys.into(),
+            pads: [Control::from_note(10, 46).unwrap()].into(),
+            ..Default::default()
+        };
+        let mut current = mappings::load(&path).unwrap();
+        configure(&mut ui, &path, &mut current).unwrap();
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
+        assert!(!ui.screens.iter().any(|s| s.starts_with("Fire when")));
+        let trash = mappings::load(&path)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.action == Action::System(System::EmptyTrash));
+        assert!(trash.is_some_and(|m| m.risky), "Empty trash is held");
         // A suspend the file says isn't held is refused, never run unheld.
         let mut unheld = saved[0].clone();
         unheld.risky = false;
