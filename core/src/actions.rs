@@ -805,6 +805,8 @@ impl Action {
     pub fn must_hold(&self) -> bool {
         match self {
             Self::System(system) => system.risky(),
+            // v7.9 ticket 82: the two ready-made updates, wherever they sit.
+            Self::Command { line, .. } => UPDATES.iter().any(|(l, _)| l == line),
             Self::Sequence(steps) | Self::PressSequence(steps) => steps
                 .iter()
                 .any(|step| matches!(step, Step::Do(action) if action.must_hold())),
@@ -3669,6 +3671,18 @@ fn flow(node: &Path, cancelled: &impl Fn() -> bool) -> Result<String> {
     result.map_err(|e| format!("{e}. Manual recovery: fully Quit Wispr Flow from its tray; keep VibeConsole's keyboard ready; reopen Wispr Flow; test physical Shift; then select Run. No forced stop or settings reset was attempted.").into())
 }
 
+/// v7.8 ticket 12: the ready-made updates, as terminal commands (visible, hold 1 second);
+/// v7.9 ticket 82: in core, so `Action::must_hold` (and every load) knows them.
+pub const UPDATES: [(&str, &str); 2] = [
+    (
+        "sudo dnf upgrade --refresh",
+        "System update: sudo dnf upgrade --refresh (visible terminal, hold 1 second)",
+    ),
+    (
+        "flatpak update",
+        "Flatpak update: flatpak update (visible terminal, hold 1 second)",
+    ),
+];
 /// v7 ticket 141: every action as it is saved, with one example and what it does, for
 /// `vibeconsole describe` and the VibeConsole skills. `<US>` stands for the unit separator
 /// that joins steps. A test parses every example and checks the skills list each family.

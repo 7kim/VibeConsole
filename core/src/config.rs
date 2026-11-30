@@ -1956,6 +1956,62 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 82: the two Fedora updates are held commands in core: as a control, a
+    /// sequence step or inside a saved sequence, unheld they are refused at save (the last
+    /// valid file stays) and at load, naming the control; held they round-trip.
+    #[test]
+    fn fedora_updates_must_be_held_wherever_they_sit() {
+        use crate::actions::{Action, Step, UPDATES};
+        let dir = folder("updates-held");
+        let path = dir.join("mappings.tsv");
+        let pad = crate::Control::from_note(10, 36).unwrap();
+        for (line, _) in UPDATES {
+            let update = Action::Command {
+                window: "updates".into(),
+                dir: "/tmp".into(),
+                line: line.into(),
+            };
+            let forms = [
+                (update.clone(), Vec::new()),
+                (Action::Sequence(vec![Step::Do(update.clone())]), Vec::new()),
+                (
+                    Action::Sequence(vec![Step::Run("upd".into())]),
+                    vec![("upd".to_owned(), vec![Step::Do(update.clone())])],
+                ),
+            ];
+            for (action, library) in forms {
+                let mut config = Config::default();
+                config.step_sequences = library;
+                let made = mappings::Mapping::new_action(pad, mappings::Input::Pad, action.clone())
+                    .unwrap();
+                config.mappings = vec![made];
+                config.mappings[0].risky = true;
+                mappings::save_config(&path, &config).unwrap();
+                assert!(
+                    mappings::load_config(&path).unwrap().mappings[0].risky,
+                    "{action:?}"
+                );
+                let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
+
+                let mut unheld = config.clone();
+                unheld.mappings[0].risky = false;
+                let error = mappings::save_config(&path, &unheld)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("held"), "{action:?}: {error}");
+                assert_eq!(fs::read_to_string(dir.join("mappings.json")).unwrap(), text);
+
+                let mut saved: Value = serde_json::from_str(&text).unwrap();
+                saved["mappings"][0]["risky"] = json!(false);
+                fs::write(dir.join("mappings.json"), saved.to_string()).unwrap();
+                let error = mappings::load_config(&path).unwrap_err().to_string();
+                assert!(error.contains("held"), "{action:?}: {error}");
+                fs::write(dir.join("mappings.json"), &text).unwrap();
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn saved_step_sequences_round_trip_and_cycles_are_refused() {
         use crate::actions::{Action, Step, Target};
