@@ -31,7 +31,9 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// files have every mapping a press.
 /// v8 (v7.9 ticket 13) adds `step_sequences` (step sequences saved by name) and the `run:`
 /// and `next-prompt:` steps; older files have neither.
-pub const MAPPINGS_VERSION: u64 = 8;
+/// v9 (v7.9 ticket 79): every command, Empty trash and an app that closes on its second
+/// press must be held; an older file loads them held instead of being refused.
+pub const MAPPINGS_VERSION: u64 = 9;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -941,7 +943,12 @@ fn mapping_json(mapping: &mappings::Mapping) -> Result<Value> {
     Ok(out.into())
 }
 /// A mapping object read back through the TSV record's own parser, so every rule stays.
-fn mapping(at: &Obj, midi_devices: &[String], allow_hard: bool) -> Result<mappings::Mapping> {
+fn mapping(
+    at: &Obj,
+    midi_devices: &[String],
+    allow_hard: bool,
+    hold_old: bool,
+) -> Result<mappings::Mapping> {
     let mut keys = COLUMNS
         .iter()
         .copied()
@@ -971,7 +978,7 @@ fn mapping(at: &Obj, midi_devices: &[String], allow_hard: bool) -> Result<mappin
         fields.push(field);
     }
     let line = fields.join("\t");
-    mappings::parse_mapping_line(&line, 34, midi_devices).map_err(|e| {
+    mappings::parse_mapping_line(&line, 34, midi_devices, hold_old).map_err(|e| {
         let at = at.at.trim_end_matches('.');
         format!("field `{at}`: {e}").into()
     })
@@ -1057,12 +1064,14 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
     let allow_hard = at.int::<u64>("version")? >= 3;
     // v7.9 ticket 27: holds and double-taps come with v7; an older file has every mapping a press.
     let allow_presses = at.int::<u64>("version")? >= 7;
+    // v7.9 ticket 79: a file from before v9 loads newly held actions held.
+    let hold_old = at.int::<u64>("version")? < 9;
     let read = |at: &Obj, key: &str| -> Result<Vec<mappings::Mapping>> {
         let mut list = Vec::new();
         for row in at.objects(key)? {
             let mut soft = None;
             if !allow_hard || row.map.len() != 1 || !row.map.contains_key("hard") {
-                let m = mapping(&row, &config.midi_devices, allow_hard)?;
+                let m = mapping(&row, &config.midi_devices, allow_hard, hold_old)?;
                 if crate::gamepad::is_hard_trigger(m.control) {
                     return Err(row.err("direction", "hard presses belong in the hard field"));
                 }
@@ -1073,7 +1082,7 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
                 list.push(m);
             }
             if allow_hard && row.map.contains_key("hard") {
-                let hard = mapping(&row.obj("hard")?, &config.midi_devices, false)?;
+                let hard = mapping(&row.obj("hard")?, &config.midi_devices, false, hold_old)?;
                 if !crate::gamepad::is_hard_trigger(hard.control)
                     || soft.is_some_and(|(context, control)| {
                         context != hard.context
@@ -2010,6 +2019,65 @@ mod tests {
                 fs::write(dir.join("mappings.json"), &text).unwrap();
             }
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 79, the user's choice (30 Nov 2026): Empty trash, an app that closes on
+    /// its second press and any command are always held. Unheld in a current file they are
+    /// refused at load; an older file (mappings.json v8) loads them held. A command as a
+    /// sequence step stays opt-in (not chosen).
+    #[test]
+    fn chosen_actions_are_always_held_and_older_files_load_them_held() {
+        use crate::actions::{Action, Step, System};
+        let dir = folder("forced-holds");
+        let path = dir.join("mappings.tsv");
+        let pad = crate::Control::from_note(10, 36).unwrap();
+        let command = Action::Command {
+            window: "w".into(),
+            dir: "/tmp".into(),
+            line: "make test".into(),
+        };
+        let chosen = [
+            Action::System(System::EmptyTrash),
+            Action::AppToggle {
+                path: "/usr/share/applications/org.gnome.Nautilus.desktop".into(),
+                close: true,
+            },
+            command.clone(),
+        ];
+        for action in chosen {
+            let made =
+                mappings::Mapping::new_action(pad, mappings::Input::Pad, action.clone()).unwrap();
+            assert!(made.risky, "{action:?} starts held");
+            let mut config = Config::default();
+            config.mappings = vec![made];
+            mappings::save_config(&path, &config).unwrap();
+            assert!(mappings::load_config(&path).unwrap().mappings[0].risky);
+            let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
+            let mut saved: Value = serde_json::from_str(&text).unwrap();
+            saved["mappings"][0]["risky"] = json!(false);
+            fs::write(dir.join("mappings.json"), saved.to_string()).unwrap();
+            let error = mappings::load_config(&path).unwrap_err().to_string();
+            assert!(
+                error.contains("held") && error.contains(&pad.label()),
+                "{error}"
+            );
+            // The same in a file from before the change: loads held (a safe default).
+            saved["version"] = json!(8);
+            fs::write(dir.join("mappings.json"), saved.to_string()).unwrap();
+            assert!(
+                mappings::load_config(&path).unwrap().mappings[0].risky,
+                "{action:?}"
+            );
+        }
+        // Not chosen: a sequence with a command step can still fire on a press.
+        let step = Action::Sequence(vec![Step::Do(command)]);
+        let made = mappings::Mapping::new_action(pad, mappings::Input::Pad, step).unwrap();
+        assert!(!made.risky);
+        let mut config = Config::default();
+        config.mappings = vec![made];
+        mappings::save_config(&path, &config).unwrap();
+        assert!(!mappings::load_config(&path).unwrap().mappings[0].risky);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1279,7 +1279,7 @@ pub fn held_run<'a>(
         seen.push(name);
         let steps = library.iter().find(|(n, _)| n == name).map(|(_, s)| s);
         steps.into_iter().flatten().any(|step| match step {
-            Step::Do(action) => action.must_hold(),
+            Step::Do(action) => action.holds_sequence(),
             Step::Run(next) => holds(library, next, seen),
             _ => false,
         })
@@ -1510,7 +1510,7 @@ pub fn import_profile(text: &str, config: &Config) -> Result<Profile> {
         let line = lines
             .next()
             .ok_or("fewer overrides than the profile line says")?;
-        let mapping = parse_mapping_line(line, CONFIG_VERSION, &config.midi_devices)
+        let mapping = parse_mapping_line(line, CONFIG_VERSION, &config.midi_devices, true)
             .map_err(|e| format!("override {}: {e}", n + 1))?;
         if !hard && crate::gamepad::is_hard_trigger(mapping.control) {
             return Err(format!("override {}: a hard trigger needs a v2 profile", n + 1).into());
@@ -3351,10 +3351,13 @@ pub fn orca_needs_me_steps() -> Vec<crate::actions::Step> {
 fn is_orca_needs_me(steps: &[crate::actions::Step]) -> bool {
     steps == orca_needs_me_steps().as_slice()
 }
+/// `hold_old`: the line comes from a file older than v7.9 ticket 79 (mappings.json v8, or
+/// any TSV file): an action that must be held loads held (a safe default) instead of refused.
 pub(crate) fn parse_mapping_line(
     line: &str,
     version: u32,
     midi_devices: &[String],
+    hold_old: bool,
 ) -> Result<Mapping> {
     let fields: Vec<_> = line.split('\t').collect();
     if fields.len()
@@ -3448,6 +3451,7 @@ pub(crate) fn parse_mapping_line(
         Some(&"risky") => true,
         Some(_) => return Err("expected risky or -".into()),
     };
+    mapping.risky |= hold_old && mapping.action.must_hold();
     mapping.status = match fields.get(12).filter(|_| version >= 11) {
         None | Some(&"-") => false,
         Some(&"status") => true,
@@ -4171,7 +4175,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         }
         validate_xbox_names(&xbox_names)?;
     }
-    let parse_mapping = |line: &str| parse_mapping_line(line, version, &midi_devices);
+    let parse_mapping = |line: &str| parse_mapping_line(line, version, &midi_devices, true);
     let mut profiles = Vec::new();
     if has(&mut lines, "profiles\t") {
         let count: usize = lines
