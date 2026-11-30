@@ -475,7 +475,10 @@ struct Terminal {
     last_xbox: bool,
     /// v7.8 ticket 19: the key VibeConsole sent for the last Xbox press, and when: that key
     /// arriving back in the terminal keeps the Xbox hints. Ticket 38: a combination too.
-    xbox_sent: Option<(Vec<String>, Instant)>,
+    /// v7.9 ticket 51: the Akai's too.
+    sent: Option<(Vec<String>, Instant)>,
+    /// v7.9 ticket 51: an Akai press was the last input (until a typed key or an Xbox press).
+    akai_last: bool,
     /// v7.8 ticket 19: the Xbox hint lines (tab menu, other screens), built with `hint_line`.
     xbox_hints: [String; 2],
     /// v7 ticket 113: the keyboard's lock-key LEDs, opened when first needed; a failure to
@@ -622,7 +625,8 @@ struct Terminal {
     /// Xbox controller was connected at some point; the hint line for the device used last.
     midi_used: bool,
     xbox_seen: bool,
-    hint_line: String,
+    /// The Akai's hint lines (tab menu, other screens; v7.9 ticket 51), built with `hints_for`.
+    hint_line: [String; 2],
     /// v7.7 ticket 157: doctor's problems with a fix, read on 8 System and every 30 s.
     problems: Vec<crate::runtime::Problem>,
     problems_at: Option<Instant>,
@@ -998,10 +1002,11 @@ impl Terminal {
         };
         // v7.8 ticket 19: after an Xbox press its buttons; else the Akai's or the keys'.
         let xbox = &self.xbox_hints[usize::from(!self.at_menu)];
+        let akai = &self.hint_line[usize::from(!self.at_menu)];
         let hints = if self.last_xbox && !xbox.is_empty() {
             xbox
-        } else if self.at_menu && !self.hint_line.is_empty() {
-            &self.hint_line
+        } else if (self.at_menu || self.akai_last) && !akai.is_empty() {
+            akai // v7.9 ticket 51: other screens too, after an Akai press
         } else {
             hints
         };
@@ -1806,7 +1811,8 @@ impl Terminal {
             xbox_link: String::new(),
             program_keys: crate::gamepad::ProgramKeys::default(),
             last_xbox: false,
-            xbox_sent: None,
+            sent: None,
+            akai_last: false,
             xbox_hints: [String::new(), String::new()],
             lock_lights: None,
             lock_failed: false,
@@ -1900,7 +1906,7 @@ impl Terminal {
             tuning_rows: Vec::new(),
             midi_used: false,
             xbox_seen: false,
-            hint_line: String::new(),
+            hint_line: Default::default(),
             problems: Vec::new(),
             problems_at: None,
             skills_installed: false,
@@ -5312,12 +5318,17 @@ impl Terminal {
     /// v7.7 ticket 156: the tab menu's hints for the keyboard, or after an Akai press the
     /// pads its open program saves as each key (v7.9 ticket 06: else "no button for" it).
     /// Never fires anything. The Xbox has its own lines (`xbox_hints_for`).
-    fn hints_for(&self) -> String {
-        if !self.midi_used {
-            return "Keys: tabs 1–0 · Tab · ←→ | find / | move ↑↓ | open Enter | select Space | back Esc | quit Ctrl+C".into();
+    /// v7.9 ticket 51: `menu` the tab menu's keys, else another screen's (empty before any
+    /// Akai press: the keyboard's fixed line shows there).
+    fn hints_for(&self, menu: bool) -> String {
+        match (self.midi_used, menu) {
+            (false, true) => return "Keys: tabs 1–0 · Tab · ←→ | find / | move ↑↓ | open Enter | select Space | back Esc | quit Ctrl+C".into(),
+            (false, false) => return String::new(),
+            _ => {}
         }
+        let keys: &[(&str, &[&str])] = if menu { &MENU_KEYS } else { &SCREEN_KEYS };
         let mouse = mappings::MouseStick::Off; // the Akai has no mouse stick
-        let parts = saved_hints(&self.run_mappings, mouse, &MENU_KEYS, |c| self.name(c));
+        let parts = saved_hints(&self.run_mappings, mouse, keys, |c| self.name(c));
         format!("Akai (used last): {}", parts.join(" · "))
     }
     /// v7.8 ticket 19: the hint line while the Xbox is the device used last: the buttons
@@ -5332,7 +5343,7 @@ impl Terminal {
     }
     /// The hint lines for each device, rebuilt with the status refresh (never while drawing).
     fn refresh_hints(&mut self, config: &mappings::Config) {
-        self.hint_line = self.hints_for();
+        self.hint_line = [true, false].map(|menu| self.hints_for(menu));
         self.xbox_hints = [true, false].map(|menu| self.xbox_hints_for(config, menu));
     }
     /// v7.8 ticket 19: an Xbox event: the hints follow the Xbox, and a press remembers the
@@ -5340,10 +5351,25 @@ impl Terminal {
     /// terminal.
     fn xbox_used(&mut self, event: &Event) {
         self.last_xbox = true;
+        self.akai_last = false;
         if let Event::Press(control) = event {
             if let Ok(Some(m)) = self.fired(*control) {
                 if m.action == crate::actions::Action::Shortcut && !m.keys.is_empty() {
-                    self.xbox_sent = Some((m.keys, Instant::now()));
+                    self.sent = Some((m.keys, Instant::now()));
+                }
+            }
+        }
+    }
+    /// v7.9 ticket 51: an Akai event: its hints on every screen; a press remembers the key
+    /// its pad sends, which then arrives back in the terminal (as for the Xbox).
+    fn akai_used(&mut self, event: &Event) {
+        self.last_xbox = false; // v7 ticket 115: the header follows the device used
+        self.midi_used = true;
+        if let Event::Press(control) = event {
+            self.akai_last = true;
+            if let Ok(Some(m)) = self.fired(*control) {
+                if m.action == crate::actions::Action::Shortcut && !m.keys.is_empty() {
+                    self.sent = Some((m.keys, Instant::now()));
                 }
             }
         }
@@ -5372,7 +5398,7 @@ impl Terminal {
         // Ticket 38: a combination (RB's built-in Ctrl+Tab) arrives as its last key when the terminal
         // drops the modifiers, or as the form its modifiers give it: a CSI `u`/`~` report
         // (any modifier), Shift+Tab, Ctrl+letter's control byte, Alt's ESC prefix.
-        let echo = (self.xbox_sent.as_ref()).is_some_and(|(sent, at)| {
+        let echo = (self.sent.as_ref()).is_some_and(|(sent, at)| {
             let Some((last, modifiers)) = sent.split_last() else {
                 return false;
             };
@@ -5403,10 +5429,11 @@ impl Terminal {
                     || modified)
         });
         if echo {
-            self.xbox_sent = None; // one echo per press
+            self.sent = None; // one echo per press
         } else {
-            // (The Akai's line, v7.7 ticket 156, stays: its pads' keys echo here too.)
+            // (The tab menu's Akai line, v7.7 ticket 156, stays.)
             self.last_xbox = false;
+            self.akai_last = false; // v7.9 ticket 51: other screens show the keyboard's again
         }
     }
     /// The mapping a press fires, as the keyboard has it: the open context's, or for an Xbox
@@ -7175,8 +7202,7 @@ impl Terminal {
                 }
             };
             if let Some(event) = self.note_event(message) {
-                self.last_xbox = false; // v7 ticket 115: the header follows the device used
-                self.midi_used = true;
+                self.akai_used(&event);
                 events.push(event);
             }
             self.handle_events(events)?;
@@ -24344,11 +24370,11 @@ mod tests {
         }
         mappings::save_config(&path, &config).unwrap();
         assert!(
-            ui.hints_for()
+            ui.hints_for(true)
                 .starts_with("Keys: tabs 1–0 · Tab · ←→ | find /")
         );
         ui.midi_used = true;
-        let akai = ui.hints_for();
+        let akai = ui.hints_for(true);
         assert!(akai.starts_with("Akai (used last): "), "{akai}");
         for part in [
             format!("{} Move", ui.name(down)),
@@ -24366,6 +24392,53 @@ mod tests {
         assert_eq!(ui.screen("").tabs[4], "5 Devices !", "no MIDI device open");
         ui.agent_states[0].2 = "thinking";
         assert_eq!(ui.screen("").tabs[2], "3 Agents", "gone when it clears");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 51: after an Akai press every screen (not only the tab menu) shows the
+    /// Akai's own line from its saved pads: the pad saved as Enter, "no button for Back" when
+    /// no pad is Escape. The pad's Enter arriving back keeps it; a typed key brings the
+    /// keyboard's back; an Xbox press shows the Xbox's.
+    #[test]
+    fn akai_hints_on_every_screen() {
+        let (dir, mut ui, _ran, [_, down, enter, _]) = configure_session("akai-screens");
+        let config = mappings::load_config(&dir.join("mappings.tsv")).unwrap();
+        ui.refresh_hints(&config);
+        let keyboard = ui.screen("").hints;
+        assert!(keyboard.contains("Enter: confirm"), "{keyboard}");
+        ui.akai_used(&Event::Press(enter));
+        ui.refresh_hints(&config); // the status refresh, as the running session does
+        let akai = ui.screen("").hints;
+        assert!(akai.starts_with("Akai (used last): "), "{akai}");
+        for part in [
+            format!("{} Move", ui.name(down)),
+            format!("{} Enter", ui.name(enter)),
+            "no button for Back".into(),
+        ] {
+            assert!(akai.contains(&part), "{part} in {akai}");
+        }
+        assert!(
+            !akai.contains("Tabs") && !akai.contains("Find"),
+            "a screen's keys: {akai}"
+        );
+        ui.keyboard_used(&Key::Enter);
+        assert_eq!(
+            ui.screen("").hints,
+            akai,
+            "the pad's own Enter coming back keeps it"
+        );
+        ui.keyboard_used(&Key::Down);
+        assert_eq!(
+            ui.screen("").hints,
+            keyboard,
+            "a typed key brings the keyboard's back"
+        );
+        ui.akai_used(&Event::Press(down));
+        ui.xbox_used(&Event::Press(Control::button(0)));
+        assert!(
+            ui.screen("").hints.contains("Ⓐ Enter"),
+            "the Xbox's after an Xbox press"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
