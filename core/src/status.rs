@@ -648,6 +648,40 @@ pub fn hosted_states(
 /// Per light source, the most urgent state of the sessions it matches: the most specific
 /// folder containing the session's `cwd`, else Every other session when it is on (one entry
 /// per session folder). Returns (folder, state, octave) for busy sources only.
+/// v7.9 ticket 47: for each `source_states` entry, the programs that reported its sessions
+/// (`claude`, `codex`; from each session file's validated kind, "" ones left out), joined
+/// "claude+codex"; entries with none known are left out.
+pub fn source_kinds(
+    sessions: &[Session],
+    folders: &[(String, i8)],
+    other: Option<i8>,
+) -> Vec<(String, String)> {
+    source_states(sessions, folders, other)
+        .into_iter()
+        .filter_map(|(name, _, _)| {
+            let mut kinds = (sessions.iter())
+                .filter(|s| s.state != "idle" && !s.kind.is_empty())
+                .filter(|s| source_of(&s.cwd, folders, other).as_deref() == Some(name.as_str()))
+                .map(|s| s.kind)
+                .collect::<Vec<_>>();
+            kinds.sort_unstable();
+            kinds.dedup();
+            (!kinds.is_empty()).then(|| (name, kinds.join("+")))
+        })
+        .collect()
+}
+/// The `source_states` entry a session in `cwd` belongs to: the deepest light folder holding
+/// it, else (with `other`) its own folder.
+fn source_of(cwd: &str, folders: &[(String, i8)], other: Option<i8>) -> Option<String> {
+    let folder = (folders.iter())
+        .filter(|(folder, _)| within(cwd, folder))
+        .max_by_key(|(folder, _)| folder.len());
+    match (folder, other) {
+        (Some((folder, _)), _) => Some(folder.clone()),
+        (None, Some(_)) => Some(cwd.to_owned()),
+        (None, None) => None,
+    }
+}
 pub fn source_states(
     sessions: &[Session],
     folders: &[(String, i8)],
@@ -2898,6 +2932,20 @@ mod tests {
         let other = source_states(&sessions, &folders, Some(light(-2)));
         assert_eq!(other[2], ("/home/me".to_owned(), "thinking", light(-2)));
         assert!(source_states(&sessions, &[], None).is_empty());
+        // v7.9 ticket 47: each entry's reporting programs, from the sessions' kinds; an entry
+        // with none known is left out, never guessed.
+        let mut kinds = sessions.clone();
+        kinds[0].kind = "codex";
+        kinds[1].kind = "claude";
+        kinds[3].kind = "codex";
+        assert_eq!(
+            source_kinds(&kinds, &folders, Some(light(-2))),
+            [
+                ("/work/app/".to_owned(), "claude+codex".to_owned()),
+                ("/home/me".to_owned(), "codex".to_owned()),
+            ]
+        );
+        assert!(source_kinds(&sessions, &folders, Some(light(-2))).is_empty());
         assert!(within("/a/b", "/a/b") && within("/a/b/c", "/a/b/") && !within("/a/bc", "/a/b"));
         std::fs::remove_dir_all(dir).unwrap();
     }
