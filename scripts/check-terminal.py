@@ -133,7 +133,7 @@ def pick(master, label, limit=20):
 # started it, a CRLF, a kitty key-release report, or a held Enter's repeats (31 ms apart).
 STARTUP = {"startup_cr": b"\r", "startup_crlf": b"\r\n", "startup_kitty_release": b"\x1b[13;1:3u",
            "startup_enter_held": b"\r" * 10}
-for ending in (*STARTUP, "quit", "sigint", "sigterm", "configuration_error", "current_settings", "contexts", "default_running", "run_subcommand", "toggle_run_pause", "modified_navigation", "flow_setting", "panes", "narrow_resize", "toggle_panel", "idle_no_device", "unverified_run"):
+for ending in (*STARTUP, "quit", "sigint", "ctrl_c_key", "sigterm", "configuration_error", "current_settings", "contexts", "default_running", "run_subcommand", "toggle_run_pause", "modified_navigation", "flow_setting", "panes", "narrow_resize", "toggle_panel", "idle_no_device", "unverified_run"):
     with tempfile.TemporaryDirectory(prefix="vibeconsole-pty-") as directory:
         config = Path(directory) / "vibeconsole"
         config.mkdir()
@@ -167,6 +167,10 @@ for ending in (*STARTUP, "quit", "sigint", "sigterm", "configuration_error", "cu
         child = subprocess.Popen(
             [*HIDE_INPUT, binary, *(["run"] if ending == "run_subcommand" else [] if ending in ("default_running", "toggle_run_pause", "idle_no_device", *STARTUP) else ["--paused"])], stdin=slave, stdout=slave, stderr=slave,
             env=dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"], XDG_CONFIG_HOME=directory, XDG_RUNTIME_DIR=directory, XDG_DATA_HOME=directory, XDG_DATA_DIRS=directory, XDG_STATE_HOME=directory, TERM="xterm-256color", **({"NO_COLOR": "1"} if ending == "narrow_resize" else {})),
+            # v7.9 ticket 46: the PTY is the app's controlling terminal, as a real window is,
+            # so the Ctrl+C key becomes SIGINT for its foreground group (bwrap and the app).
+            **({"start_new_session": True, "preexec_fn": lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0)}
+               if ending == "ctrl_c_key" else {}),
         )
         try:
             # v7.7 ticket 155: these configs are older than 7.7, so What moved shows first; Esc
@@ -381,16 +385,26 @@ for ending in (*STARTUP, "quit", "sigint", "sigterm", "configuration_error", "cu
             else:
                 go(master, "Run", "/configure")
                 read_until(master, b"Configure controls")
-                signal_app(child, signal.SIGINT if ending == "sigint" else signal.SIGTERM)
+                if ending == "ctrl_c_key":
+                    pressed = time.monotonic()
+                    os.write(master, b"\x03")  # the Ctrl+C key itself
+                else:
+                    signal_app(child, signal.SIGINT if ending == "sigint" else signal.SIGTERM)
             # Drain full-screen frames while quitting; a PTY is a bounded output buffer.
             restored = read_until(master, b"\x1b[?1049l")
             assert b"\x1b[?25h" in restored
             # v7.7 ticket 159: mouse reporting was on while drawn and is off on every exit.
-            assert b"\x1b[?1000h" in initial_screen or ending in ("sigint", "sigterm")
+            assert b"\x1b[?1000h" in initial_screen or ending in ("sigint", "sigterm", "ctrl_c_key")
             assert b"\x1b[?1000l" in restored, restored[-200:]
             assert b"journal" not in initial_screen + restored  # no journal: no error shown
             child.wait(timeout=3)
-            assert child.returncode == (1 if ending in ("sigint", "sigterm") else 0)
+            if ending == "ctrl_c_key":
+                # Quit within 2 s, the app's own clean exit (restored above); bwrap itself
+                # takes the terminal's SIGINT (-2); without bwrap the app exits 1, as on SIGINT.
+                assert time.monotonic() - pressed < 2, time.monotonic() - pressed
+                assert child.returncode == (-signal.SIGINT if HIDE_INPUT else 1), child.returncode
+            else:
+                assert child.returncode == (1 if ending in ("sigint", "sigterm") else 0)
             assert termios.tcgetattr(slave) == original
             if ending == "flow_setting":
                 assert b'"start_flow": false' in (config / "settings.json").read_bytes()
