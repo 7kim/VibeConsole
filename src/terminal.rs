@@ -14328,10 +14328,45 @@ fn number(ui: &mut impl Ui, title: &str, initial: i32, min: i32, max: i32) -> Re
 }
 
 fn select_keys(ui: &mut impl Ui, saved: &[String]) -> Result<Option<Vec<String>>> {
-    let groups = mappings::key_groups();
+    // Each group's rows are (shown, keys sent); a group may say what it leaves out.
+    let mut groups = mappings::key_groups()
+        .into_iter()
+        .map(|(name, keys)| {
+            let rows = keys.into_iter().map(|k| (k.clone(), k)).collect::<Vec<_>>();
+            (name.to_owned(), rows, None)
+        })
+        .collect::<Vec<(String, Vec<(String, String)>, Option<String>)>>();
+    // v7.9 ticket 12: Letters show what they type (a–z), then the uppercase ones (Shift+
+    // letter); Numbers add the Shift+number symbols the layout GNOME reports really types
+    // (read through the runner, never guessed). The group list itself stays as it was.
+    let letters = &mut groups[1];
+    letters.0 = "Letters (a–z, then A–Z)".into();
+    for row in &mut letters.1 {
+        row.0 = row.0.to_lowercase();
+    }
+    letters
+        .1
+        .extend(('A'..='Z').map(|c| (format!("{c} (Shift+{c})"), format!("Shift+{c}"))));
+    let layout = ui
+        .run(&[
+            "gsettings",
+            "get",
+            "org.gnome.desktop.input-sources",
+            "sources",
+        ])
+        .ok()
+        .and_then(|out| mappings::xkb_layout(&out));
+    let (symbols, left_out) = mappings::symbol_keys(layout.as_deref());
+    let numbers = &mut groups[2];
+    numbers.0 = format!(
+        "Numbers, then Shift+number symbols ({} layout)",
+        layout.as_deref().unwrap_or("unknown")
+    );
+    numbers.1.extend(symbols);
+    numbers.2 = left_out;
     let mut selected = saved.to_vec();
     loop {
-        let mut menu: Vec<_> = groups.iter().map(|(name, _)| name.to_string()).collect();
+        let mut menu: Vec<_> = groups.iter().map(|(name, _, _)| name.clone()).collect();
         menu.push("Done selecting".into());
         let Some(group) = choose(ui, &format!("Shortcut: {}", selected.join("+")), &menu)? else {
             return Ok(None);
@@ -14340,9 +14375,17 @@ fn select_keys(ui: &mut impl Ui, saved: &[String]) -> Result<Option<Vec<String>>
             if selected.is_empty() {
                 continue;
             }
-            return Ok(Some(mappings::parse_shortcut(&selected.join("+"))?));
+            // An uppercase letter or symbol is Shift plus a key: Shift counts once.
+            let mut keys = Vec::new();
+            for key in selected.iter().flat_map(|k| k.split('+')) {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            return Ok(Some(mappings::parse_shortcut(&keys.join("+"))?));
         }
-        let keys = &groups[group].1;
+        let (name, keys, note) = &groups[group];
+        let note = note.as_ref().map_or(String::new(), |n| format!("\n{n}"));
         let mut cursor: usize = 0;
         loop {
             let visible = ui.height().saturating_sub(12).max(3);
@@ -14352,9 +14395,9 @@ fn select_keys(ui: &mut impl Ui, saved: &[String]) -> Result<Option<Vec<String>>
                 .enumerate()
                 .skip(first)
                 .take(visible)
-                .map(|(i, k)| {
+                .map(|(i, (shown, k))| {
                     format!(
-                        "{} [{}] {k}{}",
+                        "{} [{}] {shown}{}",
                         if i == cursor { ">" } else { " " },
                         if selected.contains(k) { "x" } else { " " },
                         if saved.contains(k) { " (saved)" } else { "" }
@@ -14363,18 +14406,18 @@ fn select_keys(ui: &mut impl Ui, saved: &[String]) -> Result<Option<Vec<String>>
                 .collect::<Vec<_>>()
                 .join("\n");
             ui.draw(&format!(
-                "{} | Shortcut: {}\nSpace: toggle | Enter: return to groups\n{rows}",
-                groups[group].0,
+                "{name} | Shortcut: {}\nSpace: toggle | Enter: return to groups{note}\n{rows}",
                 selected.join("+")
             ))?;
             match ui.key()? {
                 Some(Key::Up) => cursor = (cursor + keys.len() - 1) % keys.len(),
                 Some(Key::Down) => cursor = (cursor + 1) % keys.len(),
                 Some(Key::Space) => {
-                    if selected.contains(&keys[cursor]) {
-                        selected.retain(|k| k != &keys[cursor]);
+                    let key = &keys[cursor].1;
+                    if selected.contains(key) {
+                        selected.retain(|k| k != key);
                     } else {
-                        selected.push(keys[cursor].clone());
+                        selected.push(key.clone());
                     }
                 }
                 Some(Key::Enter | Key::Escape) => break,
@@ -19141,6 +19184,44 @@ mod tests {
             .map(|b| u8::from_str_radix(b, 16).unwrap())
             .collect::<Vec<_>>();
         (1, bytes.try_into().unwrap())
+    }
+
+    /// v7.9 ticket 12: Select keys › Letters offers A–Z as Shift+letter after a–z, and
+    /// Numbers offers the layout's Shift+number symbols (this machine's US layout through the
+    /// runner), each saved as Shift plus its key.
+    #[test]
+    fn select_keys_offers_uppercase_letters_and_the_layouts_symbols() {
+        use Key::*;
+        fn us(schema: &str, key: &str) -> Option<String> {
+            (schema == "org.gnome.desktop.input-sources" && key == "sources")
+                .then(|| "[('xkb', 'us')]".into())
+        }
+        let pick = |group: usize, row: usize| {
+            let mut keys = vec![Down; group];
+            keys.push(Enter);
+            keys.extend(vec![Down; row]);
+            keys.extend([Space, Enter]);
+            keys.extend(vec![Down; 7]); // Done selecting
+            keys.push(Enter);
+            let mut ui = Script {
+                keys: keys.into(),
+                gsettings: Some(us),
+                ..Default::default()
+            };
+            let keys = select_keys(&mut ui, &[]).unwrap().unwrap();
+            (keys, ui.screens.join("\n----\n"))
+        };
+        let (t, screens) = pick(1, 26 + 19); // a–z, then A–Z: T
+        assert_eq!(t, ["Shift", "T"]);
+        assert!(screens.contains("Letters (a–z, then A–Z)"), "{screens}");
+        assert!(screens.contains("> [ ] T (Shift+T)"), "{screens}");
+        let (at, screens) = pick(2, 10 + 1); // 0–9, then the symbols: @
+        assert_eq!(at, ["Shift", "2"]);
+        assert!(
+            screens.contains("Numbers, then Shift+number symbols (us layout)"),
+            "{screens}"
+        );
+        assert!(screens.contains("> [ ] @ (Shift+2)"), "{screens}");
     }
 
     /// v7.9 ticket 42: this machine's GNOME shortcuts (testdata/gsettings-gnome-50.tsv).
