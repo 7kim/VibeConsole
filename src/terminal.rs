@@ -627,6 +627,8 @@ struct Terminal {
     xbox_seen: bool,
     /// The Akai's hint lines (tab menu, other screens; v7.9 ticket 51), built with `hints_for`.
     hint_line: [String; 2],
+    /// v7.9 ticket 52: the config's save count the hints were last built at.
+    seen_saves: u64,
     /// v7.7 ticket 157: doctor's problems with a fix, read on 8 System and every 30 s.
     problems: Vec<crate::runtime::Problem>,
     problems_at: Option<Instant>,
@@ -1907,6 +1909,7 @@ impl Terminal {
             midi_used: false,
             xbox_seen: false,
             hint_line: Default::default(),
+            seen_saves: 0,
             problems: Vec::new(),
             problems_at: None,
             skills_installed: false,
@@ -7006,6 +7009,15 @@ impl Terminal {
             self.own_focus_at = Instant::now();
             if let Err(error) = self.follow_own_focus() {
                 self.error = format!("own terminal focus: {error}");
+            }
+        }
+        // v7.9 ticket 52: a save (any path) rebuilds the hints now, not at the next refresh;
+        // tick runs before every draw, and drawing itself never reads the config.
+        let saves = vibeconsole_core::config::saves(&self.path);
+        if saves != self.seen_saves {
+            self.seen_saves = saves;
+            if let Ok(config) = mappings::load_config(&self.path) {
+                self.refresh_hints(&config);
             }
         }
         if self.status_at.elapsed() >= STATUS_EVERY {
@@ -24392,6 +24404,40 @@ mod tests {
         assert_eq!(ui.screen("").tabs[4], "5 Devices !", "no MIDI device open");
         ui.agent_states[0].2 = "thinking";
         assert_eq!(ui.screen("").tabs[2], "3 Agents", "gone when it clears");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 52: the first screen after a save shows hints from the saved config, with
+    /// no wait for the 500 ms status refresh; a refused save keeps the old hints.
+    #[test]
+    fn hints_refresh_the_moment_a_save_happens() {
+        let (dir, mut ui, _ran, _) = configure_session("save-hints");
+        let path = dir.join("mappings.tsv");
+        ui.refresh_hints(&mappings::load_config(&path).unwrap());
+        ui.tick().unwrap(); // catch up with the session's own start-up saves
+        ui.xbox_used(&Event::Press(Control::button(0)));
+        let before = ui.screen("").hints;
+        assert!(before.contains("Ⓐ Enter"), "{before}");
+        ui.status_at = Instant::now() + Duration::from_secs(3600); // no status refresh
+        let mut config = mappings::load_config(&path).unwrap();
+        for (button, key) in [(0, "Space"), (3, "Enter")] {
+            let mut m = Mapping::new(Control::button(button), key, "tap").unwrap();
+            m.context = mappings::xbox_context(1, 1);
+            config.mappings.push(m);
+        }
+        // Refused (two layer buttons the same): nothing saved, the hints stay.
+        let mut refused = config.clone();
+        refused.tuning.layers = vec![4, 4];
+        assert!(mappings::save_config(&path, &refused).is_err());
+        ui.tick().unwrap(); // as draw does before the screen
+        assert_eq!(ui.screen("").hints, before);
+        mappings::save_config(&path, &config).unwrap();
+        ui.tick().unwrap();
+        let after = ui.screen("").hints;
+        assert!(
+            after.contains("Ⓨ Enter") && !after.contains("Ⓐ Enter"),
+            "{after}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
