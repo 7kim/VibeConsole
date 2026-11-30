@@ -15945,7 +15945,8 @@ fn mind_map() -> String {
         "# VibeConsole mind map".to_owned(),
         String::new(),
         "Generated from the terminal's own lists (tabs, devices, action families); a test \
-         fails when they disagree. Rebuild: `VIBECONSOLE_WRITE_MAP=1 cargo test mind_map`."
+         fails when they disagree. Rebuild: `VIBECONSOLE_WRITE_MAP=1 cargo test mind_map`; \
+         the page: `python3 scripts/build-mind-map-page.py`."
             .to_owned(),
         String::new(),
         "```mermaid".to_owned(),
