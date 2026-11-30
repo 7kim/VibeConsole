@@ -197,7 +197,24 @@ pub fn save(path: &Path, config: &Config) -> Result<()> {
     for file in FILES {
         files.push((dir.join(file), text(file, config)?));
     }
-    write_all(&files, Some(&mappings::history_dir(path)))
+    write_all(&files, Some(&mappings::history_dir(path)))?;
+    // v7.9 ticket 52: counted only once every file is in place (a refused save isn't).
+    if let Ok(mut saves) = SAVES.lock() {
+        *saves.entry(dir.to_path_buf()).or_default() += 1;
+    }
+    Ok(())
+}
+/// v7.9 ticket 52: successful saves per config folder in this process, so a running session
+/// rebuilds what it shows from the saved config at once, every save path alike.
+static SAVES: std::sync::Mutex<std::collections::BTreeMap<PathBuf, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+pub fn saves(path: &Path) -> u64 {
+    let Ok(dir) = folder(path) else { return 0 };
+    SAVES
+        .lock()
+        .ok()
+        .and_then(|s| s.get(dir).copied())
+        .unwrap_or(0)
 }
 
 /// Write each changed file through a staging file, then rename them all; if a rename fails
