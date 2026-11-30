@@ -2211,8 +2211,11 @@ fn orca_reach(
     mut orca: impl FnMut(&[String]) -> Result<String>,
     settle: impl FnOnce() -> Result<()>,
 ) -> Result<String> {
+    // v7.9 ticket 05: each stage names itself when it fails, and nothing runs after it.
     let find = |orca: &mut dyn FnMut(&[String]) -> Result<String>| -> Result<Option<String>> {
-        let list = orca_reply(orca(&strings(&["terminal", "list", "--json"]))?)?;
+        let list = orca(&strings(&["terminal", "list", "--json"]))
+            .and_then(orca_reply)
+            .map_err(|e| format!("Orca terminal list (is Orca running?): {e}"))?;
         Ok(orca_terminals(&list)?
             .into_iter()
             .find(|(a, f, _)| a == kind && f == folder)
@@ -2222,7 +2225,7 @@ fn orca_reach(
         return Ok(handle);
     }
     let worktree = format!("path:{folder}");
-    orca_reply(orca(&strings(&[
+    orca(&strings(&[
         "agent",
         "launch",
         "--agent",
@@ -2232,7 +2235,16 @@ fn orca_reach(
         "--surface",
         "terminal",
         "--json",
-    ]))?)?;
+    ]))
+    .and_then(orca_reply)
+    .map_err(|e| match e.to_string().as_str() {
+        // v7.9 ticket 05: Orca starts agents only in a folder it has as a workspace
+        // (`orca worktree list`); a parent folder such as ~/Documents isn't one.
+        "Orca: selector_not_found" => format!(
+            "Orca agent launch: {folder} isn't an Orca workspace; give this agent a project folder Orca has open (3 Agents › the agent's folder)"
+        ),
+        error => format!("Orca agent launch: {error}"),
+    })?;
     settle()?;
     find(&mut orca)?.ok_or_else(|| {
         format!("Orca: started {kind} in {folder}, but its terminal isn't listed yet; press again")
@@ -2252,7 +2264,10 @@ fn orca_send(
         args.push("--enter".into());
     }
     args.push("--json".into());
-    orca_reply(orca(&args)?).map(drop)
+    orca(&args)
+        .and_then(orca_reply)
+        .map(drop)
+        .map_err(|e| format!("Orca terminal send (paste): {e}").into())
 }
 /// v7 ticket 49: a prompt file's text for a hosted agent, passed as one argument. Orca writes
 /// text without Enter to the terminal verbatim, so control characters, and line breaks or
@@ -4298,6 +4313,95 @@ mod tests {
         // Started but not listed yet: say so, never guess a terminal.
         let late = orca_reach("claude", "/work/app", |_| Ok(none.into()), || Ok(())).unwrap_err();
         assert!(late.to_string().contains("press again"), "{late}");
+        // v7.9 ticket 05: the user's failure. Orca's real reply (30 Nov 2026) when the folder
+        // isn't one of its workspaces (~/Documents): named, with what to do; no wait, no
+        // second look, nothing sent.
+        let not_found =
+            r#"{"ok":false,"error":{"code":"selector_not_found","message":"selector_not_found"}}"#;
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let mut settled = 0;
+        let error = orca_reach(
+            "claude",
+            "/home/u/Documents",
+            |args| {
+                calls.push(args.to_vec());
+                Ok(if args[0] == "agent" { not_found } else { none }.into())
+            },
+            || {
+                settled += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            error,
+            "Orca agent launch: /home/u/Documents isn't an Orca workspace; give this agent a project folder Orca has open (3 Agents › the agent's folder)"
+        );
+        assert_eq!((calls.len(), settled), (2, 0), "{calls:?}");
+        // Orca not answering: the list stage, and nothing after it.
+        let mut calls = 0;
+        let error = orca_reach(
+            "claude",
+            "/work/app",
+            |_| {
+                calls += 1;
+                Err("Orca CLI exited: connect ECONNREFUSED".into())
+            },
+            || Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            error,
+            "Orca terminal list (is Orca running?): Orca CLI exited: connect ECONNREFUSED"
+        );
+        assert_eq!(calls, 1);
+        // Another refusal keeps Orca's words, under its stage.
+        let other = r#"{"ok":false,"error":{"message":"agent claude is not installed"}}"#;
+        let error = orca_reach(
+            "claude",
+            "/work/app",
+            |a| Ok(if a[0] == "agent" { other } else { none }.into()),
+            || Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            error,
+            "Orca agent launch: Orca: agent claude is not installed"
+        );
+        // The whole send, as `send_prompt_at` runs it: look, start, look again, paste.
+        let mut verbs = Vec::new();
+        let mut log = |args: &[String]| -> Result<String> {
+            verbs.push(format!("{} {}", args[0], args[1]));
+            Ok(match (args[0].as_str(), verbs.len()) {
+                ("terminal", 1) => none.into(),
+                ("terminal", _) => one.into(),
+                _ => r#"{"ok":true,"result":{}}"#.into(),
+            })
+        };
+        let handle = orca_reach("claude", "/work/app", &mut log, || Ok(())).unwrap();
+        orca_send(&handle, "Review this", true, &mut log).unwrap();
+        assert_eq!(
+            verbs,
+            [
+                "terminal list",
+                "agent launch",
+                "terminal list",
+                "terminal send"
+            ]
+        );
+        // A refused paste names its stage.
+        let refused = orca_send("term_9", "x", true, |_| {
+            Ok(r#"{"ok":false,"error":{"message":"terminal_not_found"}}"#.into())
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            refused,
+            "Orca terminal send (paste): Orca: terminal_not_found"
+        );
 
         let mut sent = Vec::new();
         orca_send("term_9", "Review this; rm -rf /", true, |args| {
@@ -4322,7 +4426,10 @@ mod tests {
             Ok(r#"{"ok":false,"error":{"code":"runtime_unavailable","message":"Start the Orca app first."}}"#.into())
         })
         .unwrap_err();
-        assert_eq!(refused.to_string(), "Orca: Start the Orca app first.");
+        assert_eq!(
+            refused.to_string(),
+            "Orca terminal send (paste): Orca: Start the Orca app first."
+        );
     }
 
     /// v7 ticket 49: what a hosted agent is sent. Orca types text without Enter verbatim, so a
