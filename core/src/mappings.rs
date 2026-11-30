@@ -372,7 +372,8 @@ impl Mapping {
         // only after a one-second hold, whatever the file says.
         if self.action.must_hold() && !self.risky {
             return Err(format!(
-                "{} must be held for one second (risky)",
+                "{}: {} must be held for one second (risky)",
+                self.control.label(),
                 self.action.description()
             )
             .into());

@@ -2006,6 +2006,7 @@ mod tests {
                 fs::write(dir.join("mappings.json"), saved.to_string()).unwrap();
                 let error = mappings::load_config(&path).unwrap_err().to_string();
                 assert!(error.contains("held"), "{action:?}: {error}");
+                assert!(error.contains(&pad.label()), "names the control: {error}");
                 fs::write(dir.join("mappings.json"), &text).unwrap();
             }
         }
