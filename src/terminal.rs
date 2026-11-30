@@ -22817,6 +22817,37 @@ mod tests {
             codex.contains("· hooks incomplete (4 of 5 missing) · no report received yet"),
             "{codex}"
         );
+        // v7.9 ticket 48: only the old `agent-status -` entries: out of date, not missing.
+        let all_old: serde_json::Value =
+            serde_json::from_str(&(crate::status::TOOLS[1].hooks()).replace(
+                "vibeconsole agent-event codex",
+                "vibeconsole agent-status - thinking",
+            ))
+            .unwrap();
+        std::fs::write(dir.join(".codex/hooks.json"), all_old.to_string()).unwrap();
+        let ((_, _), (codex, _)) = rows(&mut ui);
+        assert!(
+            codex.contains("· hooks out of date (old agent-status entries; Enter: update) ·"),
+            "{codex}"
+        );
+        // Two old, one new, two with nothing: only the truly missing count.
+        let events = all_old["hooks"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut mixed = all_old.clone();
+        for event in &events[3..] {
+            mixed["hooks"].as_object_mut().unwrap().remove(event);
+        }
+        mixed["hooks"][&events[2]] = serde_json::json!([{"hooks": [{"type": "command", "command": "vibeconsole agent-event codex"}]}]);
+        std::fs::write(dir.join(".codex/hooks.json"), mixed.to_string()).unwrap();
+        let ((_, _), (codex, _)) = rows(&mut ui);
+        assert!(
+            codex.contains("· hooks incomplete (2 of 5 missing, 2 out of date) ·"),
+            "{codex}"
+        );
         std::fs::write(dir.join(".codex/hooks.json"), "{ not json").unwrap();
         assert!(rows(&mut ui).1.0.contains("· hooks unreadable ·"));
         // A report from Codex shows on Codex's row only.

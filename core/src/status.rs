@@ -1710,12 +1710,25 @@ impl Tool {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return "hooks not set up".into(),
             Err(_) => return "hooks unreadable".into(),
         };
-        let settings = serde_json::from_str(&text).map_err(|e| e.to_string().into());
-        match settings.and_then(|settings| missing(&settings, self)) {
-            Ok(missing) if missing.is_empty() => "hooks installed".into(),
-            Ok(missing) => format!(
-                "hooks incomplete ({} of {} missing)",
-                missing.len(),
+        let settings: Result<serde_json::Value> =
+            serde_json::from_str(&text).map_err(|e| e.to_string().into());
+        let found = settings.and_then(|settings| {
+            let missing = missing(&settings, self)?;
+            let old = outdated(&settings, &missing);
+            Ok((missing.len() - old.len(), old.len()))
+        });
+        match found {
+            Ok((0, 0)) => "hooks installed".into(),
+            // v7.9 ticket 48: only old entries: out of date (they still work); Enter updates.
+            Ok((0, _)) => "hooks out of date (old agent-status entries; Enter: update)".into(),
+            Ok((missing, 0)) => {
+                format!(
+                    "hooks incomplete ({missing} of {} missing)",
+                    self.events.len()
+                )
+            }
+            Ok((missing, old)) => format!(
+                "hooks incomplete ({missing} of {} missing, {old} out of date)",
                 self.events.len()
             ),
             Err(_) => "hooks unreadable".into(),
@@ -1762,6 +1775,26 @@ fn missing(settings: &serde_json::Value, tool: Tool) -> Result<Vec<&'static str>
         })
         .map(|(event, _, _)| *event)
         .collect())
+}
+
+/// v7.9 ticket 48: of the `missing` events, those whose groups hold VibeConsole's old
+/// `agent-status -` entry (by its exact prefix): out of date, not missing.
+fn outdated(settings: &serde_json::Value, missing: &[&'static str]) -> Vec<&'static str> {
+    let old = |event: &str| {
+        let groups = settings
+            .get("hooks")
+            .and_then(|h| h.get(event))
+            .and_then(|g| g.as_array());
+        groups.into_iter().flatten().any(|group| {
+            let hooks = group.get("hooks").and_then(|h| h.as_array());
+            hooks.into_iter().flatten().any(|hook| {
+                hook["command"]
+                    .as_str()
+                    .is_some_and(|c| c.starts_with(OLD_HOOK))
+            })
+        })
+    };
+    missing.iter().copied().filter(|event| old(event)).collect()
 }
 
 /// Drops VibeConsole's old `agent-status -` entries from one event's groups, and a group
@@ -1849,14 +1882,31 @@ fn status_in(path: &Path, tool: Tool) -> Result<String> {
         };
         let settings = serde_json::from_str(&text).map_err(|e| format!("not valid JSON: {e}"))?;
         let missing = missing(&settings, tool)?;
-        Ok(if missing.is_empty() {
-            format!("installed ({})", path.display())
-        } else {
-            format!(
-                "missing {} in {}; Agents can install them",
-                missing.join(", "),
+        // v7.9 ticket 48: old `agent-status -` entries are out of date, not missing.
+        let old = outdated(&settings, &missing);
+        let absent = missing
+            .iter()
+            .filter(|e| !old.contains(e))
+            .copied()
+            .collect::<Vec<_>>();
+        Ok(match (absent.is_empty(), old.is_empty()) {
+            (true, true) => format!("installed ({})", path.display()),
+            (true, false) => format!(
+                "out of date: old agent-status entries for {} in {}; Agents can update them",
+                old.join(", "),
                 path.display()
-            )
+            ),
+            (false, true) => format!(
+                "missing {} in {}; Agents can install them",
+                absent.join(", "),
+                path.display()
+            ),
+            (false, false) => format!(
+                "missing {} and old agent-status entries for {} in {}; Agents can install and update them",
+                absent.join(", "),
+                old.join(", "),
+                path.display()
+            ),
         })
     }
 }
@@ -2461,6 +2511,46 @@ mod tests {
 
     /// Ticket 15: install merges only VibeConsole's missing hooks, keeps everything else and its
     /// order, backs up first, refuses invalid files unchanged; doctor names what is missing.
+    /// v7.9 ticket 48: doctor names a file whose VibeConsole hooks are all the old
+    /// `agent-status -` entries as out of date, never as missing; the file is only read.
+    #[test]
+    fn doctor_names_old_hooks_out_of_date() {
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-old-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hooks.json");
+        let tool = TOOLS[1];
+        let hooks = (tool.events.iter())
+            .map(|(e, _, _)| (e.to_string(), serde_json::json!([{"hooks": [{"type": "command", "command": "vibeconsole agent-status - finished"}]}])))
+            .collect::<serde_json::Map<_, _>>();
+        let text = serde_json::json!({ "hooks": hooks }).to_string();
+        std::fs::write(&path, &text).unwrap();
+        let line = status_in(&path, tool).unwrap();
+        assert!(
+            line.starts_with("out of date: old agent-status entries for "),
+            "{line}"
+        );
+        assert!(line.ends_with("; Agents can update them"), "{line}");
+        assert!(!line.contains("missing"), "{line}");
+        assert_eq!(
+            tool.hooks_summary(&path),
+            "hooks out of date (old agent-status entries; Enter: update)"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "only read");
+        // A look-alike command isn't VibeConsole's old hook.
+        let other = text.replace(
+            "vibeconsole agent-status - finished",
+            "echo vibeconsole agent-status - finished",
+        );
+        std::fs::write(&path, other).unwrap();
+        assert!(
+            tool.hooks_summary(&path)
+                .starts_with("hooks incomplete (5 of 5 missing)")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn hooks_install_merges_backs_up_and_refuses_invalid_files() {
         let dir = std::env::temp_dir().join(format!("vibeconsole-hooks-{}", std::process::id()));
