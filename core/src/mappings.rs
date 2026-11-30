@@ -2254,7 +2254,14 @@ pub struct Tuning {
     /// agents (a long pattern is three times `rumble_ms`). Medium, 300 ms by default.
     pub rumble_strength: RumbleStrength,
     pub rumble_ms: u16,
+    /// v7.9 ticket 27 (devices.json v8): how long a button with a hold is held before its hold
+    /// fires, and how long after a tap a second press is its double-tap. 400 and 300 ms.
+    pub hold_ms: u16,
+    pub double_ms: u16,
 }
+/// v7.9 ticket 27: the hold and double-tap times' ranges, in milliseconds.
+pub const HOLD_MS: std::ops::RangeInclusive<u16> = 200..=900;
+pub const DOUBLE_MS: std::ops::RangeInclusive<u16> = 150..=500;
 /// v7.8 ticket 24: the strong motor's strength.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RumbleStrength {
@@ -2408,6 +2415,19 @@ impl Tuning {
     }
 
     pub fn validate(self) -> Result<Self> {
+        for (ms, range, what) in [
+            (self.hold_ms, HOLD_MS, "hold time"),
+            (self.double_ms, DOUBLE_MS, "double-tap time"),
+        ] {
+            if !range.contains(&ms) {
+                return Err(format!(
+                    "tuning: the {what} must be {}–{} ms",
+                    range.start(),
+                    range.end()
+                )
+                .into());
+            }
+        }
         if !RUMBLE_MS.contains(&self.rumble_ms) {
             return Err(format!(
                 "tuning: rumble length must be {}–{} ms",
@@ -2510,6 +2530,8 @@ impl Config {
                 layers: vec![crate::gamepad::LAYER_DEFAULT],
                 rumble_strength: RumbleStrength::Medium,
                 rumble_ms: 300,
+                hold_ms: 400,
+                double_ms: 300,
                 dead_zone: 0,
                 trigger: 0,
                 hard_point: Some(90),
@@ -3636,6 +3658,8 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
             layers: vec![crate::gamepad::LAYER_DEFAULT], // devices.json v2 only
             rumble_strength: RumbleStrength::Medium,     // devices.json v3 only
             rumble_ms: 300,
+            hold_ms: 400,
+            double_ms: 300,
             dead_zone: dead_zone.parse()?,
             trigger,
             hard_point: Tuning::default_hard_point(trigger),
@@ -4051,6 +4075,57 @@ fn layer_button_free(config: &Config) -> Result<()> {
     .into())
 }
 
+/// v7.9 ticket 27: a button's hold and double-tap fit its tap. Not on a layer button. The
+/// tap of a button with either is sent as one quick press after the decision, so a saved tap
+/// that holds its keys or needs the one-second hold (risky) is refused, naming the button.
+/// (A built-in default tap is sent as one quick press too.)
+fn presses_fit(config: &Config) -> Result<()> {
+    let lists = std::iter::once((None, &config.mappings))
+        .chain(config.profiles.iter().map(|p| (Some(&p.name), &p.mappings)));
+    for (profile, list) in lists {
+        for m in list {
+            let Some(press) = crate::gamepad::press_of(m.control) else {
+                continue;
+            };
+            let button = crate::gamepad::with_press(m.control, crate::gamepad::Press::Tap);
+            let what = match press {
+                crate::gamepad::Press::Hold => "hold",
+                _ => "double-tap",
+            };
+            let place = match profile {
+                Some(name) => format!("{} (profile {name})", program_label(m.context)),
+                None => program_label(m.context),
+            };
+            if crate::gamepad::is_layer_key(button, &config.tuning.layers) {
+                return Err(format!(
+                    "{} is a layer button: it takes no {what} ({place})",
+                    button.label()
+                )
+                .into());
+            }
+            let tap = list
+                .iter()
+                .find(|t| t.context == m.context && t.control == button);
+            if let Some(tap) = tap.filter(|t| t.behavior == Behavior::Hold) {
+                return Err(format!(
+                    "{} holds its keys while pressed ({}), so it can't also have a {what} ({place}): change its press to tap or remove the {what}",
+                    button.label(),
+                    tap.action_label()
+                )
+                .into());
+            }
+            if tap.is_some_and(|t| t.risky) {
+                return Err(format!(
+                    "{}'s press needs the one-second hold, so it can't also have a {what} ({place}): put the risky action on the hold",
+                    button.label()
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_favourites(favourites: &[String]) -> Result<()> {
     if favourites.len() > 1024 {
         return Err("too many favourites".into());
@@ -4105,6 +4180,7 @@ const CONFIG_VERSION: u32 = 34;
 pub fn serialize_config(config: &Config) -> Result<String> {
     config.idle.validate()?;
     layer_button_free(config)?;
+    presses_fit(config)?;
     if config.tuning.hard_point.is_none()
         && config
             .mappings
@@ -4996,6 +5072,8 @@ mod tests {
                 layers: vec![crate::gamepad::LAYER_DEFAULT],
                 rumble_strength: RumbleStrength::Medium,
                 rumble_ms: 300,
+                hold_ms: 400,
+                double_ms: 300,
                 dead_zone: 15,
                 trigger: 30,
                 hard_point: Some(90),
@@ -5021,6 +5099,8 @@ mod tests {
             layers: vec![crate::gamepad::LAYER_DEFAULT],
             rumble_strength: RumbleStrength::Medium,
             rumble_ms: 300,
+            hold_ms: 400,
+            double_ms: 300,
             dead_zone: 20,
             trigger: 60,
             hard_point: Some(90),

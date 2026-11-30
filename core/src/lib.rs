@@ -142,7 +142,9 @@ impl Control {
                 Message::Note => self.direction != 0,
                 Message::Button => {
                     self.channel != 1
-                        || !(self.direction == 0 || gamepad::is_hard_trigger(self))
+                        || !(self.direction == 0
+                            || gamepad::is_hard_trigger(self)
+                            || gamepad::press_of(self).is_some())
                         || usize::from(self.id) >= gamepad::CONTROLS
                 }
                 Message::Cc => ![-1, 1].contains(&self.direction),
@@ -158,7 +160,11 @@ impl Control {
             let press = if gamepad::is_hard_trigger(self) {
                 " hard press"
             } else {
-                ""
+                match gamepad::press_of(self) {
+                    Some(gamepad::Press::Hold) => " hold",
+                    Some(gamepad::Press::Double) => " double-tap",
+                    _ => "",
+                }
             };
             return format!("Xbox {}{press}", gamepad::button_name(self.id));
         }
@@ -180,7 +186,7 @@ impl Control {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Press(Control),
     Release(Control, ReleaseType),
@@ -190,7 +196,7 @@ pub enum Event {
     Pulse(Control),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ReleaseType {
     NoteOff,
     NoteOnVelocityZero,

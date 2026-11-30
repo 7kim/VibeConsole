@@ -116,6 +116,165 @@ pub fn trigger_side(control: Control) -> Option<usize> {
     (control.message == crate::Message::Button && matches!(control.id, 6 | 7))
         .then(|| usize::from(control.id - 6))
 }
+/// v7.9 ticket 27: a button's press kinds. The tap is the button itself; its hold and its
+/// double-tap are the same button with direction 2 and 3 (as a trigger's hard press is 1),
+/// so each is a control of its own: saved, listed and looked up like any other.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Press {
+    Tap,
+    Hold,
+    Double,
+}
+impl Press {
+    fn direction(self) -> i8 {
+        match self {
+            Self::Tap => 0,
+            Self::Hold => 2,
+            Self::Double => 3,
+        }
+    }
+}
+/// v7.9 ticket 27: a button that takes a hold and a double-tap. Not the triggers (their second
+/// action is the hard press), View and Menu (held, they pick programs; they fire on release)
+/// or the Xbox button (its own gesture; ticket 31). Layer buttons are refused with the config.
+pub fn takes_presses(button: Control) -> bool {
+    use gilrs::Button::*;
+    button.message == crate::Message::Button
+        && button.direction == 0
+        && BUTTONS.get(usize::from(button.id)).is_some_and(|(b, _)| {
+            !matches!(b, LeftTrigger2 | RightTrigger2 | Select | Start | Mode)
+        })
+}
+/// The press kind of a button's hold or double-tap control; None for anything else.
+pub fn press_of(control: Control) -> Option<Press> {
+    let press = match control.direction {
+        2 => Press::Hold,
+        3 => Press::Double,
+        _ => return None,
+    };
+    takes_presses(Control {
+        direction: 0,
+        ..control
+    })
+    .then_some(press)
+}
+/// `button`'s control for `press`.
+pub fn with_press(button: Control, press: Press) -> Control {
+    Control {
+        direction: press.direction(),
+        ..button
+    }
+}
+/// v7.9 ticket 27: where a button with a hold or double-tap mapped is in deciding.
+#[derive(Clone, Copy, Debug)]
+enum Deciding {
+    /// Down since, waiting: the hold fires at the hold time; with a double-tap mapped, letting
+    /// go waits for a second press.
+    Down {
+        since: std::time::Instant,
+        hold: bool,
+        double: bool,
+    },
+    /// Let go, waiting for a second press until the double-tap time.
+    Up { at: std::time::Instant },
+    /// Its hold or double-tap control is down; the button's release lets it go.
+    Fired(Control),
+    /// A transition cut it: its release does nothing.
+    Inert,
+}
+/// v7.9 ticket 27: tap, hold and double-tap on one button. A button with only a tap fires on
+/// the press, as always. One with a hold or double-tap decides after the press (the press-rule
+/// exception agreed on 15 Nov 2026): held to the hold time, its hold control goes down (up on
+/// release); let go sooner, its tap (press and release), or with a double-tap mapped, a second
+/// press within the double-tap time is its double-tap control (up on that release), and none
+/// is the tap. A transition drops what is deciding; nothing replays.
+#[derive(Default)]
+pub struct Taps {
+    buttons: std::collections::BTreeMap<Control, Deciding>,
+}
+impl Taps {
+    /// The events `event` stands for now. `mapped(button)`: whether its (hold, double-tap) is
+    /// mapped where it was pressed; asked on a fresh press only.
+    pub fn event(
+        &mut self,
+        event: &Event,
+        now: std::time::Instant,
+        mapped: impl FnOnce(Control) -> (bool, bool),
+    ) -> Vec<Event> {
+        let up = |c| Event::Release(c, ReleaseType::ButtonUp);
+        match event {
+            Event::Press(c) if takes_presses(*c) => match self.buttons.get(c) {
+                Some(Deciding::Up { .. }) => {
+                    let double = with_press(*c, Press::Double);
+                    self.buttons.insert(*c, Deciding::Fired(double));
+                    vec![Event::Press(double)]
+                }
+                Some(_) => Vec::new(),
+                None => match mapped(*c) {
+                    (false, false) => vec![event.clone()],
+                    (hold, double) => {
+                        let since = now;
+                        self.buttons.insert(
+                            *c,
+                            Deciding::Down {
+                                since,
+                                hold,
+                                double,
+                            },
+                        );
+                        Vec::new()
+                    }
+                },
+            },
+            Event::Release(c, _) | Event::UnmatchedRelease(c) if self.buttons.contains_key(c) => {
+                match self.buttons.remove(c) {
+                    Some(Deciding::Down { double: true, .. }) => {
+                        self.buttons.insert(*c, Deciding::Up { at: now });
+                        Vec::new()
+                    }
+                    Some(Deciding::Down { .. }) => vec![Event::Press(*c), up(*c)],
+                    Some(Deciding::Fired(fired)) => vec![up(fired)],
+                    _ => Vec::new(),
+                }
+            }
+            Event::DuplicatePress(c) if self.buttons.contains_key(c) => Vec::new(),
+            _ => vec![event.clone()],
+        }
+    }
+    /// What the times decided by `now`: holds that went down, double-tap waits that ended (taps).
+    pub fn tick(&mut self, now: std::time::Instant, hold_ms: u16, double_ms: u16) -> Vec<Event> {
+        let after = |at: std::time::Instant, ms: u16| {
+            now.duration_since(at) >= std::time::Duration::from_millis(ms.into())
+        };
+        let mut events = Vec::new();
+        self.buttons.retain(|c, deciding| match *deciding {
+            Deciding::Down {
+                since, hold: true, ..
+            } if after(since, hold_ms) => {
+                let hold = with_press(*c, Press::Hold);
+                *deciding = Deciding::Fired(hold);
+                events.push(Event::Press(hold));
+                true
+            }
+            Deciding::Up { at } if after(at, double_ms) => {
+                events.push(Event::Press(*c));
+                events.push(Event::Release(*c, ReleaseType::ButtonUp));
+                false
+            }
+            _ => true,
+        });
+        events
+    }
+    /// A transition: a button still down does nothing more until let go; a double-tap wait
+    /// ends with nothing fired.
+    pub fn cancel(&mut self) {
+        self.buttons
+            .retain(|_, d| !matches!(d, Deciding::Up { .. }));
+        for deciding in self.buttons.values_mut() {
+            *deciding = Deciding::Inert;
+        }
+    }
+}
 pub fn is_hard_trigger(control: Control) -> bool {
     control.direction == 1 && trigger_side(control).is_some()
 }
@@ -2971,6 +3130,8 @@ mod tests {
             layers: vec![LAYER_DEFAULT],
             rumble_strength: crate::mappings::RumbleStrength::Medium,
             rumble_ms: 300,
+            hold_ms: 400,
+            double_ms: 300,
             dead_zone: 15,
             trigger: 30,
             ..Default::default()
@@ -3001,6 +3162,8 @@ mod tests {
             layers: vec![LAYER_DEFAULT],
             rumble_strength: crate::mappings::RumbleStrength::Medium,
             rumble_ms: 300,
+            hold_ms: 400,
+            double_ms: 300,
             trigger: 3,
             ..Default::default()
         };
@@ -3465,6 +3628,8 @@ mod tests {
             layers: vec![LAYER_DEFAULT],
             rumble_strength: crate::mappings::RumbleStrength::Medium,
             rumble_ms: 300,
+            hold_ms: 400,
+            double_ms: 300,
             dead_zone: 15,
             mouse_speed: 10,
             mouse: crate::mappings::MouseStick::Left,
@@ -4292,6 +4457,140 @@ mod tests {
         );
     }
 
+    /// v7.9 ticket 27: tap, hold and double-tap, with simulated times (hold 400 ms,
+    /// double-tap 300 ms): each fires once at its moment; a button with only a tap fires on
+    /// the press; a transition mid-decision fires nothing later.
+    #[test]
+    fn tap_hold_and_double_tap_each_fire_once_at_their_moment() {
+        use std::time::{Duration, Instant};
+        let at = Instant::now();
+        let ms = |n| at + Duration::from_millis(n);
+        let a = control(gilrs::Button::South).unwrap();
+        let (hold, double) = (with_press(a, Press::Hold), with_press(a, Press::Double));
+        let up = |c| Event::Release(c, ReleaseType::ButtonUp);
+        let both = |_| (true, true);
+        let mut taps = Taps::default();
+        let tick = |taps: &mut Taps, n| taps.tick(ms(n), 400, 300);
+        // Only a tap: fires on the press, as always.
+        assert_eq!(
+            taps.event(&Event::Press(a), ms(0), |_| (false, false)),
+            [Event::Press(a)]
+        );
+        assert_eq!(taps.event(&up(a), ms(50), |_| unreachable!()), [up(a)]);
+        // Tap with a double-tap mapped: fires once the double-tap time passes.
+        assert!(taps.event(&Event::Press(a), ms(1000), both).is_empty());
+        assert!(taps.event(&up(a), ms(1100), both).is_empty());
+        assert!(tick(&mut taps, 1399).is_empty());
+        assert_eq!(tick(&mut taps, 1400), [Event::Press(a), up(a)]);
+        assert!(tick(&mut taps, 2000).is_empty(), "once");
+        // Hold: its control goes down at 400 ms, up on release; no tap.
+        assert!(taps.event(&Event::Press(a), ms(3000), both).is_empty());
+        assert!(tick(&mut taps, 3399).is_empty());
+        assert_eq!(tick(&mut taps, 3400), [Event::Press(hold)]);
+        assert!(tick(&mut taps, 3900).is_empty(), "once");
+        assert_eq!(taps.event(&up(a), ms(4000), both), [up(hold)]);
+        assert!(tick(&mut taps, 5000).is_empty());
+        // Double-tap: the second press within 300 ms; down until that release.
+        assert!(taps.event(&Event::Press(a), ms(6000), both).is_empty());
+        assert!(taps.event(&up(a), ms(6100), both).is_empty());
+        assert_eq!(
+            taps.event(&Event::Press(a), ms(6350), both),
+            [Event::Press(double)]
+        );
+        assert!(tick(&mut taps, 7000).is_empty(), "no tap or hold");
+        assert_eq!(taps.event(&up(a), ms(7100), both), [up(double)]);
+        // A hold without a double-tap: a short press is the tap at once.
+        let hold_only = |_| (true, false);
+        assert!(taps.event(&Event::Press(a), ms(8000), hold_only).is_empty());
+        assert_eq!(
+            taps.event(&up(a), ms(8100), hold_only),
+            [Event::Press(a), up(a)]
+        );
+        // A transition mid-decision: nothing later, the release ignored, nothing replayed.
+        assert!(taps.event(&Event::Press(a), ms(9000), both).is_empty());
+        taps.cancel();
+        assert!(tick(&mut taps, 9500).is_empty());
+        assert!(taps.event(&up(a), ms(9600), both).is_empty());
+        assert!(taps.event(&Event::Press(a), ms(10000), both).is_empty());
+        assert!(taps.event(&up(a), ms(10100), both).is_empty());
+        taps.cancel(); // during the double-tap wait
+        assert!(tick(&mut taps, 11000).is_empty());
+        taps.event(&Event::Press(a), ms(12000), both);
+        assert_eq!(tick(&mut taps, 12400), [Event::Press(hold)]);
+        taps.cancel(); // while the hold is down: its release does nothing
+        assert!(taps.event(&up(a), ms(12500), both).is_empty());
+        // The triggers, View, Menu and the Xbox button take no hold or double-tap.
+        for b in [
+            gilrs::Button::LeftTrigger2,
+            gilrs::Button::Select,
+            gilrs::Button::Start,
+            gilrs::Button::Mode,
+        ] {
+            let c = control(b).unwrap();
+            assert!(!takes_presses(c) && press_of(with_press(c, Press::Hold)).is_none());
+            assert_eq!(
+                taps.event(&Event::Press(c), ms(13000), |_| unreachable!()),
+                [Event::Press(c)]
+            );
+        }
+        assert_eq!(hold.label(), "Xbox A hold");
+        assert_eq!(double.label(), "Xbox A double-tap");
+        assert!(hold.validate().is_ok() && double.validate().is_ok());
+    }
+
+    /// v7.9 ticket 27: a risky action on a hold still takes a full second once the hold is
+    /// recognised (hold time + 1 s from the press), and letting go before cancels it.
+    #[test]
+    fn a_risky_hold_takes_one_second_and_cancels_on_release() {
+        use std::time::{Duration, Instant};
+        let at = Instant::now();
+        let ms = |n| at + Duration::from_millis(n);
+        let a = control(gilrs::Button::South).unwrap();
+        let hold = with_press(a, Press::Hold);
+        let mut mute = Mapping::new_action(
+            hold,
+            crate::mappings::Input::Pad,
+            crate::actions::Action::OutputMute,
+        )
+        .unwrap();
+        mute.risky = true;
+        let mut keyboard = crate::keyboard::Keyboard::new(&[mute]).unwrap();
+        keyboard.resume();
+        let mut emit = |_, _| Ok(());
+        let mut taps = Taps::default();
+        let up = |c| Event::Release(c, ReleaseType::ButtonUp);
+        let hold_only = |_| (true, false);
+        assert!(taps.event(&Event::Press(a), ms(0), hold_only).is_empty());
+        for event in taps.tick(ms(400), 400, 300) {
+            assert_eq!(
+                keyboard.observe_at(event, ms(400), &mut emit).unwrap(),
+                None,
+                "armed"
+            );
+        }
+        assert!(keyboard.fire_due(ms(1399), &mut emit).unwrap().is_empty());
+        assert_eq!(
+            keyboard.fire_due(ms(1400), &mut emit).unwrap(),
+            [(hold, true)]
+        );
+        for event in taps.event(&up(a), ms(1500), hold_only) {
+            keyboard.observe_at(event, ms(1500), &mut emit).unwrap();
+        }
+        // Let go after the hold was recognised but before its second: nothing, ever.
+        taps.event(&Event::Press(a), ms(3000), hold_only);
+        for event in taps.tick(ms(3400), 400, 300) {
+            keyboard.observe_at(event, ms(3400), &mut emit).unwrap();
+        }
+        for event in taps.event(&up(a), ms(3900), hold_only) {
+            assert_eq!(
+                keyboard.observe_at(event, ms(3900), &mut emit).unwrap(),
+                None
+            );
+        }
+        assert!(keyboard.fire_due(ms(9000), &mut emit).unwrap().is_empty());
+        assert_eq!(keyboard.take_early(), Some(hold), "told: hold 1 s");
+    }
+
     /// v7.9 ticket 25: View and Menu held together are the VibeConsole combo: let go before
     /// two seconds, it toggles pause (once, on the first release); still held at two seconds,
     /// it panics, once, and the release does nothing more. Neither button's own mapping fires.
@@ -4414,6 +4713,8 @@ mod tests {
             let tuned = Tuning {
                 rumble_strength: strength,
                 rumble_ms: 1500,
+                hold_ms: 400,
+                double_ms: 300,
                 ..tuning.clone()
             };
             assert_eq!(
@@ -4425,6 +4726,8 @@ mod tests {
         for (ms, ok) in [(99, false), (100, true), (2000, true), (2001, false)] {
             let tuned = Tuning {
                 rumble_ms: ms,
+                hold_ms: 400,
+                double_ms: 300,
                 ..tuning.clone()
             };
             assert_eq!(tuned.validate().is_ok(), ok, "{ms} ms");

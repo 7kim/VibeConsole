@@ -492,6 +492,8 @@ struct Terminal {
     last_focus: Option<String>,
     /// The Xbox-button gesture (cycle profiles, toggle the lock).
     guide: crate::gamepad::Guide,
+    /// v7.9 ticket 27: buttons with a hold or double-tap deciding which.
+    taps: crate::gamepad::Taps,
     /// Each prompt-sequence pad's next step (v7 ticket 20); step 1 after a restart.
     positions: crate::actions::Positions,
     /// Hold-to-quit launcher pads being held (v7 ticket 21).
@@ -1778,6 +1780,7 @@ impl Terminal {
             focus_unavailable: false,
             last_focus: None,
             guide: crate::gamepad::Guide::default(),
+            taps: crate::gamepad::Taps::default(),
             positions: crate::actions::Positions::default(),
             holds: crate::actions::Holds::default(),
             pointer: None,
@@ -3315,6 +3318,8 @@ impl Terminal {
                         row(16), // Hard point (v7.8 ticket 29)
                         row(12), // Layer 2 button (v7.8 ticket 23)
                         row(17), // Restore Xbox button defaults (v7.9 ticket 19)
+                        row(18), // Hold and double-tap times (v7.9 ticket 27)
+                        row(19),
                         head("Feedback"),
                         row(2),
                         row(13), // Rumble strength, length, Test rumble (v7.8 ticket 24)
@@ -4456,6 +4461,7 @@ impl Terminal {
             self.light_test_stopped = true;
         }
         self.guide.cancel();
+        self.taps.cancel();
         self.program_keys.cancel();
         if let Some(lights) = &mut self.lock_lights {
             lights.restore(); // v7 ticket 113: paused, the keyboard LED shows its own state
@@ -4611,6 +4617,7 @@ impl Terminal {
         }
         self.holds.clear();
         self.guide.cancel();
+        self.taps.cancel();
         if let Some(pad) = &mut self.gamepad {
             pad.cancel_trigger_pulls();
         }
@@ -6961,6 +6968,24 @@ impl Terminal {
                     .gamepad
                     .as_ref()
                     .is_some_and(|p| p.is_layer_key(control)) => {}
+                // v7.9 ticket 27: a button with a hold or double-tap decides after the press;
+                // Detect and Learn see every press as it is.
+                crate::gamepad::Change::Event(event)
+                    if !(self.detecting || self.speed.is_some()) =>
+                {
+                    let mapped = match &event {
+                        Event::Press(c) if crate::gamepad::takes_presses(*c) => {
+                            let press = |p| crate::gamepad::with_press(*c, p);
+                            (
+                                self.fired(press(crate::gamepad::Press::Hold))?.is_some(),
+                                self.fired(press(crate::gamepad::Press::Double))?.is_some(),
+                            )
+                        }
+                        _ => (false, false),
+                    };
+                    let events = self.taps.event(&event, Instant::now(), |_| mapped);
+                    self.handle_events(events)?
+                }
                 crate::gamepad::Change::Event(event)
                 | crate::gamepad::Change::TriggerAction(event) => {
                     self.handle_events(vec![event])?
@@ -7001,6 +7026,13 @@ impl Terminal {
         }
         if self.program_keys.tick(Instant::now()) {
             self.combo_panic()?;
+        }
+        // v7.9 ticket 27: holds reached and double-tap waits over.
+        let (hold, double) =
+            (self.gamepad.as_ref()).map_or((400, 300), |p| (p.tuning.hold_ms, p.tuning.double_ms));
+        let decided = self.taps.tick(Instant::now(), hold, double);
+        if !decided.is_empty() {
+            self.handle_events(decided)?;
         }
         for dialed in self.motion.settle(Instant::now()) {
             self.dialed(dialed);
@@ -11614,6 +11646,15 @@ fn tuning_items(ui: &impl Ui, config: &mappings::Config) -> Vec<String> {
             }
             n => format!("Restore Xbox button defaults: {n} assignment(s) replace them"),
         },
+        // v7.9 ticket 27
+        format!(
+            "Hold time: {} ms (a button's hold fires after it)",
+            tuning.hold_ms
+        ),
+        format!(
+            "Double-tap time: {} ms (a second press within it is the double-tap)",
+            tuning.double_ms
+        ),
     ]
 }
 
@@ -11790,6 +11831,38 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
                 return Ok(());
             };
             config.tuning.hard_point = Some(u8::try_from(value)?);
+        }
+        // v7.9 ticket 27: the hold and double-tap times, refused outside their ranges.
+        Some(choice @ (18 | 19)) => {
+            let (title, now, range) = if choice == 18 {
+                (
+                    "Hold time in milliseconds (200–900): a button with a hold, held this long, does its hold",
+                    tuning.hold_ms,
+                    mappings::HOLD_MS,
+                )
+            } else {
+                (
+                    "Double-tap time in milliseconds (150–500): a second press within it is the double-tap; a single press waits this long",
+                    tuning.double_ms,
+                    mappings::DOUBLE_MS,
+                )
+            };
+            let Some(value) = number(
+                ui,
+                title,
+                i32::from(now),
+                i32::from(*range.start()),
+                i32::from(*range.end()),
+            )?
+            else {
+                return Ok(());
+            };
+            let value = u16::try_from(value)?;
+            if choice == 18 {
+                config.tuning.hold_ms = value;
+            } else {
+                config.tuning.double_ms = value;
+            }
         }
         // v7.9 ticket 19: clear every Xbox-button assignment, after a confirm, in one save.
         Some(17) => {
@@ -16054,7 +16127,7 @@ fn learn_target(
         control.direction = 0;
     }
     let context = if control.message == crate::Message::Button {
-        let now = |context| {
+        let now = |control: Control, context| {
             current
                 .iter()
                 .find(|m| m.context == context && m.control == control)
@@ -16069,21 +16142,46 @@ fn learn_target(
         let program = ui.xbox_program();
         let mut layers = vec![format!(
             "Layer 1 (normal): {}",
-            now(mappings::xbox_context(program, 1))
+            now(control, mappings::xbox_context(program, 1))
         )];
         layers.extend((2..).zip(ui.layer_buttons()).map(|(n, button)| {
             format!(
                 "Layer {n} (while {} is held): {}",
                 layer_label(button),
-                now(mappings::xbox_context(program, n))
+                now(control, mappings::xbox_context(program, n))
             )
         }));
-        match choose(
-            ui,
-            &format!("Which layer is {} on?", control.label()),
-            &layers,
-        )? {
-            Some(i) => mappings::xbox_context(program, u8::try_from(i + 1)?),
+        // v7.9 ticket 27: then each layer's hold and double-tap, for a button that takes them.
+        use crate::gamepad::{Press, with_press};
+        let count = layers.len();
+        let mut presses = Vec::new();
+        if crate::gamepad::takes_presses(control) && !ui.layer_buttons().contains(&control.id) {
+            for n in 1..=count {
+                for (press, name) in [(Press::Hold, "hold"), (Press::Double, "double-tap")] {
+                    let context = mappings::xbox_context(program, u8::try_from(n)?);
+                    layers.push(format!(
+                        "Layer {n} {name}: {}",
+                        now(with_press(control, press), context)
+                    ));
+                    presses.push((n, press));
+                }
+            }
+        }
+        let title = if presses.is_empty() {
+            format!("Which layer is {} on?", control.label())
+        } else {
+            format!(
+                "Which layer is {} on? Or its hold or double-tap: then a press waits to tell them apart (Xbox tuning sets the times), and with a double-tap a single press fires a moment after you let go.",
+                control.label()
+            )
+        };
+        match choose(ui, &title, &layers)? {
+            Some(i) if i < count => mappings::xbox_context(program, u8::try_from(i + 1)?),
+            Some(i) => {
+                let (n, press) = presses[i - count];
+                control = with_press(control, press);
+                mappings::xbox_context(program, u8::try_from(n)?)
+            }
             None => return Ok(None),
         }
     } else {
@@ -18753,6 +18851,100 @@ mod tests {
             .map(|b| u8::from_str_radix(b, 16).unwrap())
             .collect::<Vec<_>>();
         (1, bytes.try_into().unwrap())
+    }
+
+    /// v7.9 ticket 27: Learn's layer question also offers each layer's hold and double-tap
+    /// (saying a press then waits); picking one saves the button's hold or double-tap, and
+    /// /list-style labels name it. Xbox tuning sets the two times, within their ranges.
+    #[test]
+    fn learning_a_button_offers_its_hold_and_double_tap_and_tuning_sets_the_times() {
+        use crate::gamepad::{Press, with_press};
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-presses-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let a = Control::button(0);
+        let mut current = Vec::new();
+        let mut learn = |ui: &mut Script, rows: usize| {
+            // learn, the row (Layer 1, Layer 2, then each one's hold and double-tap), Ctrl
+            let mut keys = vec![Enter];
+            keys.extend(std::iter::repeat_n(Down, rows));
+            keys.extend([Enter, Enter, Enter, Enter, Space, Enter]);
+            keys.extend(std::iter::repeat_n(Down, 7));
+            keys.extend([Enter, Enter, Enter, Enter, Tab, Tab, Enter]);
+            ui.keys = keys.into();
+            ui.pads = [a].into();
+            ui.screens.clear();
+            let result = configure(ui, &path, &mut current);
+            let screens = ui.screens.join("\n----\n");
+            assert!(
+                result.is_ok() && ui.keys.is_empty(),
+                "{result:?}\n{screens}"
+            );
+            screens
+        };
+        let mut ui = Script::default();
+        let screens = learn(&mut ui, 2);
+        assert!(
+            screens.contains(
+                "Which layer is Xbox A on? Or its hold or double-tap: then a press waits"
+            ),
+            "{screens}"
+        );
+        assert!(screens.contains("Layer 1 hold: free"), "{screens}");
+        assert!(screens.contains("Layer 2 double-tap: free"), "{screens}");
+        learn(&mut ui, 3);
+        let saved = mappings::load_config(&path).unwrap().mappings;
+        let controls = saved
+            .iter()
+            .map(|m| (m.control, m.context))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            controls,
+            [
+                (with_press(a, Press::Hold), mappings::GAMEPAD_CONTEXT),
+                (with_press(a, Press::Double), mappings::GAMEPAD_CONTEXT)
+            ]
+        );
+        assert_eq!(saved[0].label, "Xbox A hold");
+        // Learning it again shows what each already does.
+        ui.keys = [Enter, Escape, Escape, Escape, Escape].into();
+        ui.pads = [a].into();
+        ui.screens.clear();
+        let _ = configure(&mut ui, &path, &mut saved.clone());
+        let screens = ui.screens.join("\n----\n");
+        assert!(screens.contains("Layer 1 hold: Ctrl"), "{screens}");
+        assert!(
+            screens.contains("Layer 1 (normal): Enter (default)"),
+            "{screens}"
+        );
+        // A trigger has its hard press instead: no hold or double-tap rows.
+        ui.keys = [Enter, Escape, Escape, Escape, Escape].into();
+        ui.pads = [Control::button(7)].into();
+        ui.screens.clear();
+        let _ = configure(&mut ui, &path, &mut saved.clone());
+        let screens = ui.screens.join("\n----\n");
+        assert!(
+            screens.contains("Which layer is Xbox RT on?")
+                && !screens.contains("RT on? Or its hold"),
+            "{screens}"
+        );
+        // Xbox tuning: the times, ±100 ms steps, within their ranges.
+        let rows = tuning_items(&ui, &mappings::load_config(&path).unwrap());
+        let row = |start: &str| rows.iter().position(|r| r.starts_with(start)).unwrap();
+        assert_eq!(
+            rows[row("Hold time")],
+            "Hold time: 400 ms (a button's hold fires after it)"
+        );
+        ui.keys = [Right, Enter].into();
+        tuning_choice(&mut ui, &path, row("Hold time")).unwrap();
+        ui.keys = [Left, Left, Enter].into(); // stops at 150
+        tuning_choice(&mut ui, &path, row("Double-tap time")).unwrap();
+        let tuning = mappings::load_config(&path).unwrap().tuning;
+        assert_eq!((tuning.hold_ms, tuning.double_ms), (500, 150));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// v7.9 ticket 19: Learn shows the Xbox button and saves an assignment for it like any
