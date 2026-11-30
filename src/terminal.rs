@@ -2203,7 +2203,11 @@ impl Terminal {
                 let key = folder_name(source).to_owned();
                 // v7.9 ticket 47: the program that reported it, when the hook said; its
                 // project (or folder) shows beside it, so the row reads "codex · project".
-                let name = self.light_kinds.get(source).cloned().unwrap_or_else(|| key.clone());
+                let name = self
+                    .light_kinds
+                    .get(source)
+                    .cloned()
+                    .unwrap_or_else(|| key.clone());
                 AgentRow {
                     project: project(&folder),
                     window: String::new(),
@@ -28036,7 +28040,11 @@ mod tests {
             ("/work/customer-service-agent".into(), "thinking", 0),
             ("/work/plain".into(), "finished", 0),
         ];
-        ui.light_kinds = [("/work/customer-service-agent".to_owned(), "codex".to_owned())].into();
+        ui.light_kinds = [(
+            "/work/customer-service-agent".to_owned(),
+            "codex".to_owned(),
+        )]
+        .into();
         for folder in ["/work/customer-service-agent", "/work/plain"] {
             ui.projects.insert(folder.into(), project_of(folder)); // as the status refresh does
         }
@@ -28051,8 +28059,15 @@ mod tests {
             let project = codex.split_whitespace().nth(2).unwrap();
             assert!(project.starts_with("customer-serv"), "{width}: {codex}");
             let plain = lines.iter().find(|l| l.contains("plain")).unwrap();
-            assert_eq!(plain.split_whitespace().nth(1), Some("plain"), "{width}: {plain}");
-            assert!(lines.iter().all(|l| l.chars().count() <= width), "{width}: {lines:#?}");
+            assert_eq!(
+                plain.split_whitespace().nth(1),
+                Some("plain"),
+                "{width}: {plain}"
+            );
+            assert!(
+                lines.iter().all(|l| l.chars().count() <= width),
+                "{width}: {lines:#?}"
+            );
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
