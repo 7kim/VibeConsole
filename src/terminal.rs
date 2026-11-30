@@ -15534,17 +15534,7 @@ fn playwright_action(
     )
 }
 
-/// v7.8 ticket 12: the ready-made updates, as terminal commands (visible, hold 1 second).
-const UPDATES: [(&str, &str); 2] = [
-    (
-        "sudo dnf upgrade --refresh",
-        "System update: sudo dnf upgrade --refresh (visible terminal, hold 1 second)",
-    ),
-    (
-        "flatpak update",
-        "Flatpak update: flatpak update (visible terminal, hold 1 second)",
-    ),
-];
+use crate::actions::UPDATES;
 /// v7.8 ticket 13: `bluetoothctl devices Paired` lines (`Device <address> <name>`) as
 /// (address, name); anything else is skipped, and only well-formed addresses are kept.
 fn paired_devices(text: &str) -> Vec<(String, String)> {
@@ -15558,18 +15548,6 @@ fn paired_devices(text: &str) -> Vec<(String, String)> {
                 .then(|| (address, name.chars().filter(|c| !c.is_control()).collect()))
         })
         .collect()
-}
-/// v7.8 ticket 12: Fedora System actions that fire only after a one-second hold.
-fn must_hold(action: &crate::actions::Action) -> bool {
-    use crate::actions::{Action, Step};
-    match action {
-        Action::Command { line, .. } => UPDATES.iter().any(|(l, _)| l == line),
-        // v7.8 ticket 16: a sequence holding a held step is held too.
-        Action::Sequence(steps) | Action::PressSequence(steps) => steps
-            .iter()
-            .any(|step| matches!(step, Step::Do(action) if must_hold(action))),
-        action => action.must_hold(),
-    }
 }
 fn fedora_rows() -> (Vec<crate::actions::System>, Vec<String>) {
     use crate::actions::System;
@@ -15894,7 +15872,7 @@ fn action_family(mapping: &Mapping) -> usize {
         Action::Shortcut if mappings::mouse_action(&mapping.keys) => 16,
         Action::Shortcut => 0,
         // v7.8 ticket 12: the ready-made updates edit in Fedora System.
-        Action::Command { .. } if mapping.risky && must_hold(&mapping.action) => 17,
+        Action::Command { .. } if mapping.risky && mapping.action.must_hold() => 17,
         Action::Command { .. } if mapping.risky => 12,
         Action::Command { .. } => 4,
         Action::Prompt { .. } => 3,
@@ -16072,12 +16050,12 @@ fn mind_map() -> String {
             "Mapping::new_action(Sequence[Run(off)]).risky is false and the config saves, with off = [Suspend]",
         ),
         (
-            !must_hold(&Action::Sequence(vec![Step::Do(command("rm -r ~/old"))])),
+            !Action::Sequence(vec![Step::Do(command("rm -r ~/old"))]).must_hold(),
             "Sequence of steps: a terminal command step doesn't make the sequence held",
             "must_hold(Sequence[Command]) is false",
         ),
         (
-            !must_hold(&command("rm -r ~/old")),
+            !command("rm -r ~/old").must_hold(),
             "Run command in tmux: any command fires on a plain press; the 1 s hold is opt-in",
             "must_hold(Command) is false for anything but the two updates",
         ),
@@ -16087,10 +16065,11 @@ fn mind_map() -> String {
             "System::EmptyTrash.risky() is false",
         ),
         (
-            !must_hold(&Action::AppToggle {
+            !Action::AppToggle {
                 path: "app.desktop".into(),
                 close: true,
-            }),
+            }
+            .must_hold(),
             "Launch application: the second press closes the app with no hold",
             "must_hold(AppToggle close) is false",
         ),
@@ -17592,8 +17571,8 @@ fn review_assignment(
     let library = mappings::load_config(path)
         .map(|c| c.step_sequences)
         .unwrap_or_default();
-    let held_step = mappings::held_run(&library, &mapping.action, &must_hold).is_some();
-    if family == 12 || (matches!(family, 5 | 17) && (must_hold(&mapping.action) || held_step)) {
+    let held_step = mappings::held_run(&library, &mapping.action).is_some();
+    if family == 12 || (matches!(family, 5 | 17) && (mapping.action.must_hold() || held_step)) {
         mapping.risky = true;
     } else if copied {
         mapping.risky &= press;
@@ -27899,6 +27878,22 @@ mod tests {
             .find(|m| m.action == Action::System(System::Lock))
             .unwrap();
         assert!(!lock.risky);
+        // v7.9 ticket 82: System update (row 0) is held the same way, never asked.
+        let mut keys = family(0);
+        keys.extend([Enter, Down, Enter]); // status feedback: Off; save and finish
+        let mut ui = Script {
+            keys: keys.into(),
+            pads: [Control::from_note(10, 45).unwrap()].into(),
+            ..Default::default()
+        };
+        let mut current = saved.clone();
+        configure(&mut ui, &path, &mut current).unwrap();
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
+        assert!(!ui.screens.iter().any(|s| s.starts_with("Fire when")));
+        let update = mappings::load(&path).unwrap().into_iter().find(|m| {
+            matches!(&m.action, Action::Command { line, .. } if line == "sudo dnf upgrade --refresh")
+        });
+        assert!(update.is_some_and(|m| m.risky), "System update is held");
         // A suspend the file says isn't held is refused, never run unheld.
         let mut unheld = saved[0].clone();
         unheld.risky = false;

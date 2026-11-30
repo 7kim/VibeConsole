@@ -1246,7 +1246,7 @@ pub(crate) fn step_sequences_fit(config: &Config) -> Result<()> {
     let controls = (config.mappings.iter()).chain(config.profiles.iter().flat_map(|p| &p.mappings));
     let unheld = (controls.filter(|m| !m.risky))
         .filter_map(|m| {
-            held_run(library, &m.action, &Action::must_hold)
+            held_run(library, &m.action)
                 .map(|name| format!("{} runs saved step sequence {name}", m.control.label()))
         })
         .collect::<Vec<_>>();
@@ -1260,18 +1260,16 @@ pub(crate) fn step_sequences_fit(config: &Config) -> Result<()> {
     Ok(())
 }
 /// v7.9 ticket 78: the first saved step sequence `action` runs (through `run:` steps, at any
-/// depth) that holds a step `held` says must be held for one second; such an action must be
-/// held too. Cycles are refused elsewhere; a name met twice is not walked again.
+/// depth) that holds a step that must be held for one second (`Action::must_hold`); such an
+/// action must be held too. Cycles are refused elsewhere; a name met twice is not walked again.
 pub fn held_run<'a>(
     library: &[(String, Vec<crate::actions::Step>)],
     action: &'a crate::actions::Action,
-    held: &dyn Fn(&crate::actions::Action) -> bool,
 ) -> Option<&'a str> {
     use crate::actions::{Action, Step};
     fn holds<'l>(
         library: &'l [(String, Vec<Step>)],
         name: &'l str,
-        held: &dyn Fn(&Action) -> bool,
         seen: &mut Vec<&'l str>,
     ) -> bool {
         if seen.contains(&name) {
@@ -1280,8 +1278,8 @@ pub fn held_run<'a>(
         seen.push(name);
         let steps = library.iter().find(|(n, _)| n == name).map(|(_, s)| s);
         steps.into_iter().flatten().any(|step| match step {
-            Step::Do(action) => held(action),
-            Step::Run(next) => holds(library, next, held, seen),
+            Step::Do(action) => action.must_hold(),
+            Step::Run(next) => holds(library, next, seen),
             _ => false,
         })
     }
@@ -1289,7 +1287,7 @@ pub fn held_run<'a>(
         return None;
     };
     steps.iter().find_map(|step| match step {
-        Step::Run(name) if holds(library, name, held, &mut Vec::new()) => Some(name.as_str()),
+        Step::Run(name) if holds(library, name, &mut Vec::new()) => Some(name.as_str()),
         _ => None,
     })
 }
