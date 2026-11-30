@@ -315,6 +315,10 @@ trait Ui {
     fn xbox_audio(&self) -> (Option<&'static str>, String) {
         (None, String::new())
     }
+    /// v7.9 ticket 16: the Xbox controller's link and the driver holding it, read now.
+    fn xbox_link(&self) -> (Option<&'static str>, Option<String>) {
+        (None, None)
+    }
     /// v7 ticket 129: runs a program with fixed arguments (pkexec, speaker-test, arecord,
     /// aplay); unavailable unless the real terminal provides it.
     fn run(&mut self, _args: &[&str]) -> Result<String> {
@@ -7969,6 +7973,9 @@ impl Ui for Terminal {
     fn program_names(&self) -> Vec<String> {
         self.program_names.clone()
     }
+    fn xbox_link(&self) -> (Option<&'static str>, Option<String>) {
+        crate::gamepad::xbox_link(std::path::Path::new("/sys"))
+    }
     fn xbox_audio(&self) -> (Option<&'static str>, String) {
         let bound = crate::gamepad::bound_drivers();
         let cards = std::fs::read_to_string("/proc/asound/cards").unwrap_or_default();
@@ -11767,17 +11774,38 @@ fn profile_menu(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
 /// v7 ticket 129: switch the Xbox driver. Confirm first; the switch itself runs as root
 /// through pkexec (`vibeconsole xbox-driver <xpad|xone>`), which asks for the password.
 /// Afterwards it says which driver holds the controller now.
+/// v7.9 ticket 16: by link. USB offers xpad and xone; Bluetooth shows the driver in use
+/// (xpadneo) with nothing to switch. The link and driver are read again just before the
+/// switch and after it, never assumed.
 fn driver_menu(ui: &mut impl Ui) -> Result<()> {
     let driver = loop {
-        let now = ui.xbox_audio().0;
+        let (link, now) = ui.xbox_link();
+        if link == Some("Bluetooth") {
+            let driver = now.as_deref().unwrap_or("an unknown driver");
+            let only = if driver == "xpadneo" {
+                ", the only Bluetooth driver installed"
+            } else {
+                ""
+            };
+            choose(
+                ui,
+                &format!(
+                    "Xbox driver on Bluetooth: {driver} in use{only}. Nothing to switch on \
+                     Bluetooth; plug in the USB cable to choose xpad or xone."
+                ),
+                &strings(&["Back"]),
+            )?;
+            return Ok(());
+        }
         let Some(choice) = choose_at(
             ui,
             &format!(
-                "Xbox driver (now: {}). xpad: no headset, no button light. xone: headset and light.",
-                now.unwrap_or("no controller connected")
+                "Xbox driver on {} (now: {}). xpad: no headset, no button light. xone: headset and light.",
+                link.unwrap_or("USB"),
+                now.as_deref().unwrap_or("no controller connected")
             ),
             &strings(&["xpad", "xone", "Back"]),
-            usize::from(now == Some("xone")),
+            usize::from(now.as_deref() == Some("xone")),
         )?
         else {
             return Ok(());
@@ -11787,7 +11815,7 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
             1 => "xone",
             _ => return Ok(()),
         };
-        if Some(driver) == now {
+        if Some(driver) == now.as_deref() {
             choose(
                 ui,
                 &format!("{driver} already holds the controller."),
@@ -11820,6 +11848,20 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
         {
             continue;
         }
+        // Recheck right before the real switch: the controller may have moved or changed.
+        let (link_now, held) = ui.xbox_link();
+        if (link_now, held.as_deref()) != (link, now.as_deref()) {
+            choose(
+                ui,
+                &format!(
+                    "Not switched: the controller changed since this page opened (now: {} on {}). Nothing changed.",
+                    held.as_deref().unwrap_or("no driver"),
+                    link_now.unwrap_or("no link")
+                ),
+                &strings(&["Back"]),
+            )?;
+            continue;
+        }
         break driver;
     };
     let exe = std::env::current_exe()?;
@@ -11837,9 +11879,18 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
                 error.to_string()
             }
         ),
-        Ok(_) => match ui.xbox_audio().0 {
-            Some(found) if found == driver => format!("Switched: {driver} holds the controller."),
-            _ => format!("Switched to {driver}. Replug the controller so {driver} picks it up."),
+        Ok(_) => match ui.xbox_link().1 {
+            Some(found) if found == driver => {
+                format!("Switched: {driver} holds the controller (read back from the system).")
+            }
+            Some(found) => format!(
+                "Asked for {driver}, but {found} still holds the controller (read back from the system). \
+                 Replug the controller so {driver} picks it up."
+            ),
+            None => format!(
+                "Switched to {driver}, but no controller is found now (read back from the system). \
+                 Replug the controller so {driver} picks it up."
+            ),
         },
     };
     choose(ui, &message, &strings(&["Back"]))?;
@@ -12067,10 +12118,17 @@ fn tuning_items(ui: &impl Ui, config: &mappings::Config) -> Vec<String> {
             if tuning.headset { "On" } else { "Off" }
         ),
         // v7 ticket 129: what the system uses, not a saved copy.
-        format!(
-            "Xbox driver: {} (xpad is the default)",
-            ui.xbox_audio().0.unwrap_or("no controller connected")
-        ),
+        match ui.xbox_link() {
+            (Some("Bluetooth"), driver) => format!(
+                "Xbox driver: {} (Bluetooth)",
+                driver.as_deref().unwrap_or("unknown")
+            ),
+            (link, Some(driver)) => format!(
+                "Xbox driver: {driver} ({}; xpad is the default)",
+                link.unwrap_or("USB")
+            ),
+            (_, None) => "Xbox driver: no controller connected".into(),
+        },
         "Test speaker (plays a test sound in the controller headset; xone only)".into(),
         "Test mic (records 5 s, then plays it back; xone only)".into(),
         format!(
@@ -18925,6 +18983,10 @@ mod tests {
         shown: Vec<Vec<String>>,
         run_error: Option<String>,
         xone_missing: bool,
+        /// v7.9 ticket 16: a stand-in /sys tree for the Xbox link and driver; none: USB with
+        /// `driver`. `switch_works`: a pkexec driver switch makes `driver` the one asked for.
+        sys: Option<PathBuf>,
+        switch_works: bool,
         /// v7.9 ticket 42: `gsettings get` answers (schema, key) → output; none: an error.
         gsettings: Option<fn(&str, &str) -> Option<String>>,
         rule: bool,
@@ -18943,8 +19005,23 @@ mod tests {
         fn xbox_audio(&self) -> (Option<&'static str>, String) {
             (self.driver, self.cards.clone())
         }
+        fn xbox_link(&self) -> (Option<&'static str>, Option<String>) {
+            match &self.sys {
+                Some(sys) => crate::gamepad::xbox_link(sys),
+                None => (self.driver.map(|_| "USB"), self.driver.map(Into::into)),
+            }
+        }
         fn run(&mut self, args: &[&str]) -> Result<String> {
             self.ran.push(args.join(" "));
+            if let ["pkexec", _, "xbox-driver", to] = args
+                && self.switch_works
+            {
+                self.driver = match *to {
+                    "xpad" => Some("xpad"),
+                    "xone" => Some("xone"),
+                    _ => None,
+                };
+            }
             self.argv.push(args.iter().map(|a| a.to_string()).collect());
             if let (Some(answer), ["gsettings", "get", schema, key]) = (self.gsettings, args) {
                 return answer(schema, key).ok_or_else(|| "No such key".into());
@@ -26047,7 +26124,7 @@ mod tests {
         assert!(
             ui.screens
                 .iter()
-                .any(|s| s.contains("Xbox driver: xpad (xpad is the default)"))
+                .any(|s| s.contains("Xbox driver: xpad (USB; xpad is the default)"))
         );
         assert!(
             ui.screens
@@ -26108,7 +26185,7 @@ mod tests {
         };
         settings_menu(&mut ui, &path).unwrap();
         assert_eq!(ui.ran, ["modinfo -n xone_wired"]);
-        assert!(ui.screens[ui.screens.len() - 2].starts_with("Xbox driver (now: xpad)"));
+        assert!(ui.screens[ui.screens.len() - 2].starts_with("Xbox driver on USB (now: xpad)"));
 
         // Test speaker and Test mic on xone with the headset card.
         let cards = " 0 [Chroma         ]: USB-Audio - Razer Nommo Chroma\n 3 [Headset        ]: xone-gip-headse - Microsoft Xbox Headset\n".to_owned();
@@ -26183,6 +26260,148 @@ mod tests {
         };
         settings_menu(&mut ui, &path).unwrap();
         assert!(ui.ran.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 16: the driver page reads the link from stand-in /sys trees shaped like the
+    /// real ones: on USB it offers xpad and xone; on Bluetooth it shows xpadneo in use with
+    /// nothing to switch, and runs nothing. After a switch it reports the driver it read back,
+    /// also when that didn't change.
+    #[test]
+    fn xbox_driver_page_shows_the_link_and_reads_the_driver_back() {
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-link16-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let sys = |name: &str, device: &str, bus: &str, driver: &str| {
+            let root = dir.join(name);
+            let input = root.join("devices").join(device).join("input/input55");
+            std::fs::create_dir_all(input.join("id")).unwrap();
+            std::fs::write(input.join("name"), "Xbox Wireless Controller\n").unwrap();
+            std::fs::write(input.join("id/bustype"), bus).unwrap();
+            std::fs::write(input.join("id/vendor"), "045e").unwrap();
+            std::fs::write(input.join("id/product"), "0b13").unwrap();
+            let target = root.join("bus/drivers").join(driver);
+            std::fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(target, root.join("devices").join(device).join("driver"))
+                .unwrap();
+            std::fs::create_dir_all(root.join("class/input")).unwrap();
+            std::os::unix::fs::symlink(&input, root.join("class/input/input55")).unwrap();
+            root
+        };
+        let tuning = |then: &[Key]| {
+            let mut keys = vec![Down; 8];
+            keys.push(Enter); // Xbox tuning
+            keys.extend(vec![Down; 8]);
+            keys.push(Enter); // Xbox driver
+            keys.extend(then);
+            keys.push(Escape);
+            keys
+        };
+
+        // Bluetooth: xpadneo in use, the only Bluetooth driver, nothing to choose.
+        let bluetooth = sys(
+            "bt",
+            "virtual/misc/uhid/0005:045E:0B13.000D",
+            "0005",
+            "xpadneo",
+        );
+        let mut ui = Script {
+            keys: tuning(&[Enter]).into(),
+            sys: Some(bluetooth),
+            ..Default::default()
+        };
+        settings_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.contains("Xbox driver: xpadneo (Bluetooth)"))
+        );
+        let page = ui
+            .screens
+            .iter()
+            .find(|s| s.starts_with("Xbox driver on Bluetooth"))
+            .expect("the Bluetooth driver page");
+        assert!(page.contains("xpadneo in use"), "{page}");
+        assert!(
+            page.contains("the only Bluetooth driver installed"),
+            "{page}"
+        );
+        assert!(
+            !page.contains("xone:") && !page.contains("Back\n"),
+            "{page}"
+        );
+        assert!(
+            !page
+                .lines()
+                .any(|l| l.contains("xpad") && !l.contains("xpadneo")),
+            "{page}"
+        );
+        assert!(ui.ran.is_empty(), "nothing runs on Bluetooth: {:?}", ui.ran);
+
+        // USB: xpad in use, xpad and xone offered.
+        let usb = sys("usb", "usb2/2-1:1.0", "0003", "xpad");
+        let mut ui = Script {
+            keys: tuning(&[Escape]).into(),
+            sys: Some(usb),
+            ..Default::default()
+        };
+        settings_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.contains("Xbox driver: xpad (USB; xpad is the default)"))
+        );
+        let page = ui
+            .screens
+            .iter()
+            .find(|s| s.starts_with("Xbox driver on USB (now: xpad)"))
+            .expect("the USB driver page");
+        assert!(page.contains("xpad") && page.contains("xone"), "{page}");
+        assert!(ui.ran.is_empty());
+
+        // A switch that took: the page names the driver it read back.
+        let exe = std::env::current_exe().unwrap();
+        let switch = [Down, Enter, Up, Enter, Enter];
+        let mut ui = Script {
+            keys: tuning(&switch).into(),
+            driver: Some("xpad"),
+            switch_works: true,
+            ..Default::default()
+        };
+        settings_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert_eq!(
+            ui.ran[1],
+            format!("pkexec {} xbox-driver xone", exe.display())
+        );
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.contains("Switched: xone holds the controller (read back")),
+            "{:?}",
+            ui.screens
+        );
+
+        // A switch that didn't take: still names the driver it read back.
+        let mut ui = Script {
+            keys: tuning(&switch).into(),
+            driver: Some("xpad"),
+            ..Default::default()
+        };
+        settings_menu(&mut ui, &path).unwrap();
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s
+                    .contains("Asked for xone, but xpad still holds the controller (read back")),
+            "{:?}",
+            ui.screens
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
