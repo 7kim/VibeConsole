@@ -6855,15 +6855,17 @@ impl Terminal {
                     }
                 }
                 // v7.9 ticket 19: an Xbox-button assignment (this program, layer and
-                // profile) replaces the built-in gesture; so does Detect or a Learn page,
-                // which show the button as pressed.
+                // profile) replaces its press and lock hold; Xbox + D-pad still cycles
+                // (ticket 63). Detect and Learn pages only show: no gesture at all.
                 let builtin = match event {
-                    Event::Press(c) if crate::gamepad::is_guide(*c) => {
-                        !self.detecting && self.speed.is_none() && self.fired(*c)?.is_none()
-                    }
+                    Event::Press(c) if crate::gamepad::is_guide(*c) => self.fired(*c)?.is_none(),
                     _ => true,
                 };
-                let (action, gesture) = self.guide.event(event, Instant::now(), builtin);
+                let (action, gesture) = if self.detecting || self.speed.is_some() {
+                    (None, false)
+                } else {
+                    self.guide.event(event, Instant::now(), builtin)
+                };
                 if let Some(action) = action {
                     if let Err(error) = self.guide_action(action) {
                         self.error = format!("Profile switch failed: {error}");
