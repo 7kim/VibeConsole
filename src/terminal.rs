@@ -187,6 +187,17 @@ const SCREEN_KEYS: [(&str, &[&str]); 5] = [
     ("Back", &["Escape", "Esc"]),
     ("Quit", &["Ctrl+C"]),
 ];
+/// v7.9 ticket 07: the prompt-writing page's keys, by meaning, and the key each one is on
+/// the page (same order). A controller press saved as one of them does that on the page.
+const PAGE_KEYS: [(&str, &[&str]); 4] = [
+    ("New line", &["Enter", "Return"]),
+    ("Save", &["Ctrl+S"]),
+    ("Cancel", &["Escape", "Esc"]),
+    ("Editor", &["Ctrl+E"]),
+];
+const PAGE_KEY_PRESSES: [Key; 4] = [Key::Enter, Key::CtrlS, Key::Escape, Key::CtrlE];
+/// The prompt-writing page's keyboard line.
+const PROMPT_KEYS: &str = "Enter: new line | Ctrl+S: save | Esc: cancel | Ctrl+E: external editor";
 
 /// v7.8 ticket 26: one device on Detect's speed rows.
 #[derive(Default)]
@@ -258,6 +269,17 @@ trait Ui {
     }
     fn edit_file(&mut self, _path: &Path) -> Result<()> {
         Err("editor unavailable".into())
+    }
+    /// v7.9 ticket 07: the prompt-writing page opens (`on`) or closes. While it is open a
+    /// controller press fires nothing; one saved as Enter, Ctrl+S, Escape or Ctrl+E comes
+    /// back from `key` as that key. Opening is a transition: held keys are released and
+    /// queued presses dropped.
+    fn prompt_page(&mut self, _on: bool) -> Result<()> {
+        Ok(())
+    }
+    /// v7.9 ticket 07: the page's hint line for each connected device ("Xbox: Ⓐ New line · …").
+    fn page_hints(&self) -> Vec<String> {
+        Vec::new()
     }
     fn height(&self) -> usize {
         24
@@ -481,6 +503,11 @@ struct Terminal {
     akai_last: bool,
     /// v7.8 ticket 19: the Xbox hint lines (tab menu, other screens), built with `hint_line`.
     xbox_hints: [String; 2],
+    /// v7.9 ticket 07: the prompt-writing page is open, the page keys its controller presses
+    /// gave (not read yet), and its hint lines for the Akai and the Xbox (`PAGE_KEYS`).
+    prompt_page: bool,
+    page_keys: std::collections::VecDeque<Key>,
+    page_hints: [String; 2],
     /// v7 ticket 113: the keyboard's lock-key LEDs, opened when first needed; a failure to
     /// open is said once, not retried every tick.
     lock_lights: Option<crate::keyboard::LockLights>,
@@ -1005,7 +1032,14 @@ impl Terminal {
         // v7.8 ticket 19: after an Xbox press its buttons; else the Akai's or the keys'.
         let xbox = &self.xbox_hints[usize::from(!self.at_menu)];
         let akai = &self.hint_line[usize::from(!self.at_menu)];
-        let hints = if self.last_xbox && !xbox.is_empty() {
+        let hints = if self.prompt_page {
+            // v7.9 ticket 07: the prompt-writing page's own keys, for the device used last.
+            match (self.last_xbox, self.akai_last) {
+                (true, _) => &self.page_hints[1],
+                (false, true) => &self.page_hints[0],
+                (false, false) => PROMPT_KEYS,
+            }
+        } else if self.last_xbox && !xbox.is_empty() {
             xbox
         } else if (self.at_menu || self.akai_last) && !akai.is_empty() {
             akai // v7.9 ticket 51: other screens too, after an Akai press
@@ -1816,6 +1850,9 @@ impl Terminal {
             sent: None,
             akai_last: false,
             xbox_hints: [String::new(), String::new()],
+            prompt_page: false,
+            page_keys: Default::default(),
+            page_hints: Default::default(),
             lock_lights: None,
             lock_failed: false,
             lock_choice: [false; 4],
@@ -5340,14 +5377,55 @@ impl Terminal {
     fn xbox_hints_for(&self, config: &mappings::Config, menu: bool) -> String {
         let keys: &[(&str, &[&str])] = if menu { &MENU_KEYS } else { &SCREEN_KEYS };
         let mapped = self.xbox_layout_in(config);
-        let mouse =
-            config.xbox_mouse[usize::from(self.xbox_program.clamp(1, mappings::XBOX_PROGRAMS) - 1)];
-        saved_hints(&mapped, mouse, keys, xbox_hint_name).join(" · ")
+        saved_hints(&mapped, self.xbox_mouse_in(config), keys, xbox_hint_name).join(" · ")
+    }
+    /// The active Xbox program's mouse stick.
+    fn xbox_mouse_in(&self, config: &mappings::Config) -> mappings::MouseStick {
+        config.xbox_mouse[usize::from(self.xbox_program.clamp(1, mappings::XBOX_PROGRAMS) - 1)]
     }
     /// The hint lines for each device, rebuilt with the status refresh (never while drawing).
     fn refresh_hints(&mut self, config: &mappings::Config) {
         self.hint_line = [true, false].map(|menu| self.hints_for(menu));
         self.xbox_hints = [true, false].map(|menu| self.xbox_hints_for(config, menu));
+        // v7.9 ticket 07: a risky control needs its one-second hold, which the page doesn't
+        // take, so it is never offered there.
+        let mut akai = self.run_mappings.clone();
+        akai.retain(|m| !m.risky);
+        let mut xbox = self.xbox_layout_in(config);
+        xbox.retain(|m| !m.risky);
+        let mouse = mappings::MouseStick::Off; // the Akai has no mouse stick
+        self.page_hints = [
+            saved_hints(&akai, mouse, &PAGE_KEYS, |c| self.name(c)).join(" · "),
+            saved_hints(
+                &xbox,
+                self.xbox_mouse_in(config),
+                &PAGE_KEYS,
+                xbox_hint_name,
+            )
+            .join(" · "),
+        ];
+    }
+    /// v7.9 ticket 07: the key a press of `control` is on the prompt-writing page: what its
+    /// mapping (this program, layer and profile) saves, if that is one of `PAGE_KEYS`. Never
+    /// the mouse stick or a risky control.
+    fn page_key(&self, control: Control) -> Result<Option<Key>> {
+        let xbox;
+        let (mapped, mouse) = if control.message == crate::Message::Button {
+            let config = mappings::load_config(&self.path)?;
+            xbox = self.xbox_layout_in(&config);
+            (&xbox, self.xbox_mouse_in(&config))
+        } else {
+            (&self.run_mappings, mappings::MouseStick::Off)
+        };
+        let Some(mapping) = mapped.iter().find(|m| m.control == control && !m.risky) else {
+            return Ok(None);
+        };
+        let mapping = std::slice::from_ref(mapping);
+        Ok(PAGE_KEYS
+            .iter()
+            .zip(PAGE_KEY_PRESSES)
+            .find(|((_, keys), _)| !mappings::controls_saved_as(mapping, keys, mouse).is_empty())
+            .map(|(_, key)| key))
     }
     /// v7.8 ticket 19: an Xbox event: the hints follow the Xbox, and a press remembers the
     /// key (ticket 38: or combination) its mapping sends, which then arrives back in the
@@ -6113,6 +6191,16 @@ impl Terminal {
             if let Event::Press(pad) = &event {
                 self.last_press = Some(*pad);
                 self.pressed = Some((*pad, Instant::now())); // v7.7 ticket 160: the map's ◆
+            }
+            // v7.9 ticket 07: on the prompt-writing page a press is the page's key or nothing;
+            // nothing fires and nothing reaches the desktop.
+            if self.prompt_page {
+                if let Event::Press(control) = &event
+                    && let Some(key) = self.page_key(*control)?
+                {
+                    self.page_keys.push_back(key);
+                }
+                continue;
             }
             // v7 ticket 21: hold-to-quit pads decide on release (tap) or at one second (quit).
             if let Event::Press(pad) | Event::Release(pad, _) = &event {
@@ -7905,6 +7993,14 @@ Changing musical settings while running is unsupported.",
         #[cfg(not(test))]
         false
     }
+    /// Never confirm an action whose menu cannot be displayed.
+    fn displayable(&self, key: Option<Key>) -> Option<Key> {
+        if (self.size().0 < 40 || self.size().1 < 16) && key != Some(Key::Escape) {
+            None
+        } else {
+            key
+        }
+    }
 
     fn byte(&self, timeout: i32) -> Result<Option<u8>> {
         self.byte_or_wake(timeout, false)
@@ -8086,6 +8182,34 @@ impl Ui for Terminal {
         }
         self.detecting = on;
         Ok(())
+    }
+    fn prompt_page(&mut self, on: bool) -> Result<()> {
+        self.prompt_page = false;
+        self.page_keys.clear();
+        if on {
+            self.suspend()?; // a transition: held keys released; presses fire nothing
+            self.detecting = true;
+            self.tick()?; // presses queued before the page are read and dropped: no replay
+            self.page_keys.clear();
+            self.prompt_page = true;
+        } else {
+            self.detecting = false; // the next menu key read resumes output
+        }
+        Ok(())
+    }
+    fn page_hints(&self) -> Vec<String> {
+        let akai = self.input.is_some() || self.midi_used;
+        let xbox =
+            self.last_xbox || (self.gamepad.as_ref()).is_some_and(|p| !p.connected().is_empty());
+        let name = self.device.as_deref().unwrap_or("Akai");
+        [
+            (akai, name, &self.page_hints[0]),
+            (xbox, "Xbox", &self.page_hints[1]),
+        ]
+        .into_iter()
+        .filter(|(shown, ..)| *shown)
+        .map(|(_, name, line)| format!("{name}: {line}"))
+        .collect()
     }
     fn next_hit(&mut self) -> Result<Option<u8>> {
         self.tick()?;
@@ -8279,6 +8403,10 @@ impl Ui for Terminal {
     fn key(&mut self) -> Result<Option<Key>> {
         self.resume_configure()?;
         self.tick()?;
+        // v7.9 ticket 07: a controller press on the prompt-writing page, as the page's key.
+        if let Some(key) = self.page_keys.pop_front() {
+            return Ok(self.displayable(Some(key)));
+        }
         #[cfg(test)]
         if self.script.is_some() {
             let key = self.scripted_key()?;
@@ -8343,14 +8471,7 @@ impl Ui for Terminal {
         if let Some(key) = &key {
             self.keyboard_used(key);
         }
-        // Never confirm an action whose menu cannot be displayed.
-        Ok(
-            if (self.size().0 < 40 || self.size().1 < 16) && key != Some(Key::Escape) {
-                None
-            } else {
-                key
-            },
-        )
+        Ok(self.displayable(key))
     }
     fn record(&mut self) -> Result<Vec<crate::actions::Step>> {
         self.detecting(|ui| {
@@ -8615,14 +8736,30 @@ fn text_entry(ui: &mut impl Ui, title: &str, initial: &str) -> Result<Option<Str
 /// v7.8 ticket 49: prompt text in a box inside VibeConsole, opened on `scratch`'s draft:
 /// Enter is a new line, Ctrl+S accepts (the draft is then in `scratch`), Esc cancels, Ctrl+E
 /// opens the configured editor on the current draft and comes back with what it saved.
+/// v7.9 ticket 07: a controller press saved as one of those keys does the same; other
+/// presses do nothing on the page.
 fn prompt_box(ui: &mut impl Ui, title: &str, scratch: &Path) -> Result<bool> {
+    ui.prompt_page(true)?;
+    let saved = prompt_box_keys(ui, title, scratch);
+    let left = ui.prompt_page(false);
+    let saved = saved?;
+    left?;
+    Ok(saved)
+}
+fn prompt_box_keys(ui: &mut impl Ui, title: &str, scratch: &Path) -> Result<bool> {
     let mut text: Vec<char> = std::fs::read_to_string(scratch)?.chars().collect();
     let mut at = text.len();
     loop {
-        let rows = ui.height().saturating_sub(11).max(3);
+        let mut head = format!("{title}\n{PROMPT_KEYS}");
+        let devices = ui.page_hints();
+        for line in &devices {
+            head.push('\n');
+            head.push_str(line);
+        }
+        let rows = ui.height().saturating_sub(11 + devices.len()).max(3);
         let width = ui.width().saturating_sub(9).max(10);
         ui.draw(&format!(
-            "{title}\nEnter: new line | Ctrl+S: save | Esc: cancel | Ctrl+E: external editor\n\n{}",
+            "{head}\n\n{}",
             prompt_box_rows(&text, at, width, rows).join("\n")
         ))?;
         let line_start = |at: usize| {
@@ -8640,6 +8777,7 @@ fn prompt_box(ui: &mut impl Ui, title: &str, scratch: &Path) -> Result<bool> {
             Some(Key::CtrlE) => {
                 std::fs::write(scratch, String::from_iter(&text))?;
                 ui.edit_file(scratch)?;
+                ui.prompt_page(true)?; // presses made in the editor are dropped, never replayed
                 text = std::fs::read_to_string(scratch)?.chars().collect();
                 at = text.len();
             }
@@ -24493,6 +24631,83 @@ mod tests {
             ui.screen("").hints.contains("Ⓐ Enter"),
             "the Xbox's after an Xbox press"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 07: on the prompt-writing page a press of the control saved as Ctrl+S
+    /// saves the prompt, Escape's cancels and Enter's adds a new line, from the Akai or the
+    /// Xbox; the page names each device's four controls. Any other press (a pad's action, a
+    /// pad saved as Down, a held Shift, Ⓧ Backspace, the D-pad) sends nothing and changes
+    /// nothing.
+    #[test]
+    fn prompt_page_takes_its_keys_from_any_device() {
+        let (dir, mut ui, ran, [mute, down, enter, shift]) = configure_session("prompt-page");
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::load_config(&path).unwrap();
+        let save = Control::button(3);
+        let mut m = Mapping::new(save, "Ctrl+S", "tap").unwrap();
+        m.context = mappings::xbox_context(1, 1);
+        config.mappings.push(m);
+        mappings::save_config(&path, &config).unwrap();
+        ui.midi_used = true;
+        ui.last_xbox = true;
+        ui.refresh_hints(&mappings::load_config(&path).unwrap());
+        assert_eq!(
+            ui.page_hints(),
+            [
+                format!(
+                    "Akai: {} New line · no button for Save · no button for Cancel · no button for Editor",
+                    ui.name(enter)
+                ),
+                "Xbox: Ⓐ New line · Ⓨ Save · Ⓑ Cancel · no button for Editor".into(),
+            ]
+        );
+        let prompts = dir.join("prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        let [a, b, x, dpad_down] = [0, 1, 2, 14].map(Control::button);
+        let xtap = |button| {
+            Step::Events(vec![
+                Event::Press(button),
+                Event::Release(button, crate::ReleaseType::ButtonUp),
+            ])
+        };
+        let typed = |c: u8| Step::Key(Key::Character(c));
+        let before = ui.output.as_ref().unwrap().recorded.len();
+        ui.script = Some(Play {
+            steps: [
+                typed(b'h'),
+                typed(b'i'),
+                xtap(a),
+                typed(b'y'),
+                tap(enter),
+                typed(b'o'),
+                tap(mute),
+                tap(down),
+                tap(shift),
+                xtap(x),
+                xtap(dpad_down),
+                xtap(save),
+            ]
+            .into(),
+            ..Play::default()
+        });
+        edit_prompt_from(&mut ui, &prompts, "review", None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(prompts.join("review")).unwrap(),
+            "hi\ny\no"
+        );
+        let recorded = &ui.output.as_ref().unwrap().recorded[before..];
+        assert!(recorded.iter().all(|(_, down)| !down), "{recorded:?}");
+        assert!(ran.try_recv().is_err(), "the pad's action never ran");
+        assert!(!ui.prompt_page && !ui.detecting, "the page closed");
+        // Ⓑ (Escape) cancels: the saved prompt stays as it was.
+        ui.script.as_mut().unwrap().steps = [typed(b'z'), xtap(b)].into();
+        edit_prompt_from(&mut ui, &prompts, "review", None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(prompts.join("review")).unwrap(),
+            "hi\ny\no"
+        );
+        assert_eq!(std::fs::read_dir(&prompts).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
