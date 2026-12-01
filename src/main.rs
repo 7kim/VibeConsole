@@ -133,7 +133,7 @@ fn help(color: bool) -> String {
             vec![
                 (
                     "agent-event",
-                    "<claude|codex>  Report a hook's event from its JSON on stdin (for hooks)".into(),
+                    "<claude|codex|omp>  Report a hook's event from its JSON on stdin (for hooks)".into(),
                 ),
                 (
                     "agent-status",

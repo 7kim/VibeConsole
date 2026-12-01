@@ -62,7 +62,7 @@ for a in claude codex orca-claude; do vibeconsole agent-status "$a" idle; done
 
 ## A session outside VibeConsole (folder lights)
 
-The hooks also report sessions VibeConsole didn't start (an agent you opened yourself, or one in Orca). Those light the folder's light, or "Every other session" (Settings → Status lights). To fake one, pass the hook's JSON on stdin to `vibeconsole agent-event <claude|codex>`, as the installed hooks do: the state comes from the event name.
+The hooks also report sessions VibeConsole didn't start (an agent you opened yourself, or one in Orca). Those light the folder's light, or "Every other session" (Settings → Status lights). To fake one, pass the hook's JSON on stdin to `vibeconsole agent-event <claude|codex|omp>`, as the installed hooks do: the state comes from the event name.
 
 ```bash
 echo '{"hook_event_name":"UserPromptSubmit","session_id":"manual-test","cwd":"'"$PWD"'"}' | vibeconsole agent-event claude    # thinking
@@ -71,6 +71,8 @@ echo '{"hook_event_name":"SessionEnd","session_id":"manual-test","cwd":"'"$PWD"'
 ```
 
 Other events: `PreToolUse` (Claude's AskUserQuestion) needs a decision, `PostToolUse` is thinking again, `Stop` is finished. Older hooks (`vibeconsole agent-status - <state>` with the same JSON) still work; Agents › hooks shows them as out of date.
+
+Oh My Pi has no JSON hooks: Agents › Oh My Pi status hooks installs VibeConsole's extension (`~/.omp/agent/extensions/vibeconsole.ts`), which sends `agent_start` (thinking), `tool_call` for its `ask` tool (needs a decision), `tool_approval_requested` (needs input), `tool_result` (thinking), `agent_end` (finished) and `session_shutdown` (ends it) to `vibeconsole agent-event omp`.
 
 Run these outside a VibeConsole tmux window: inside one, `-` reports for that window's own agent instead.
 
