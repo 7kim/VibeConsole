@@ -300,7 +300,7 @@ fn read_bounded(input: impl std::io::Read, events: &Events, limit: u64) -> Resul
     })
 }
 
-/// v7.9 ticket 03: `agent-event <claude|codex>`, the command both agents' hooks run with the
+/// v7.9 ticket 03: `agent-event <claude|codex|omp>`, the command every agent's hooks run with the
 /// event's JSON on stdin. Its state comes from the event name; in an agent's own VibeConsole
 /// window it reports for that agent, elsewhere for its session. Prints nothing.
 pub fn event_command(args: &[String]) -> Result<()> {
@@ -308,7 +308,7 @@ pub fn event_command(args: &[String]) -> Result<()> {
         [kind] => TOOLS.iter().find(|tool| tool.program == kind),
         _ => None,
     }
-    .ok_or("usage: vibeconsole agent-event <claude|codex>, run by an agent's hook with its JSON on stdin")?;
+    .ok_or("usage: vibeconsole agent-event <claude|codex|omp>, run by an agent's hook with its JSON on stdin")?;
     // SAFETY: isatty only inspects descriptor 0.
     if unsafe { libc::isatty(0) } == 1 {
         return Err("agent-event: reading the hook input: stdin is a terminal, not a hook".into());
@@ -405,7 +405,7 @@ fn write_session(
     crate::actions::write_atomic(&file, &format!("{state}\t{pid}\t{kind}\t{cwd}\t{pane}\n"))
 }
 
-/// The Claude Code or Codex process this hook runs under (it runs hooks through a shell) and
+/// The agent process (`claude`, `codex`, `omp`) this hook runs under (Claude Code and Codex run hooks through a shell) and
 /// its program name, or (0, "") when none is found; a session whose process is gone is dropped.
 fn agent_process() -> (u32, &'static str) {
     // SAFETY: getppid has no preconditions.
@@ -1742,6 +1742,27 @@ const CODEX: &Events = &[
     ("Stop", None, "finished"),
     ("SessionEnd", None, "ended"),
 ];
+/// Oh My Pi has no JSON hooks: its extension ([`OMP_EXTENSION`]) sends these event names,
+/// `tool_call` only for its `ask` tool (the matcher).
+const OMP: &Events = &[
+    ("agent_start", None, "thinking"),
+    ("tool_call", Some("ask"), "needs-decision"),
+    ("tool_approval_requested", None, "needs-input"),
+    ("tool_result", None, "thinking"),
+    ("agent_end", None, "finished"),
+    ("session_shutdown", None, "ended"),
+];
+/// The extension VibeConsole installs for Oh My Pi: its hooks and its status line.
+pub const OMP_EXTENSION: &str = include_str!("../agents/omp.ts");
+
+/// How an agent tool takes VibeConsole's hooks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Install {
+    /// Merged into its JSON settings file.
+    Json,
+    /// A file of its own holding exactly this text.
+    File(&'static str),
+}
 
 /// v7.8 ticket 74: an agent tool whose hooks report to VibeConsole: its name, its program,
 /// the settings file it reads hooks from, and the hooks VibeConsole puts there.
@@ -1754,12 +1775,13 @@ pub struct Tool {
     pub folder: &'static str,
     pub file: &'static str,
     events: &'static Events,
+    install: Install,
     /// Said after an install, before "Restart running agents".
     install_note: &'static str,
     /// Its status line reports context and tokens (v7.7 ticket 162).
     pub statusline: bool,
 }
-pub const TOOLS: [Tool; 2] = [
+pub const TOOLS: [Tool; 3] = [
     Tool {
         name: "Claude Code",
         program: "claude",
@@ -1767,6 +1789,7 @@ pub const TOOLS: [Tool; 2] = [
         folder: ".claude",
         file: "settings.json",
         events: CLAUDE,
+        install: Install::Json,
         install_note: "",
         statusline: true,
     },
@@ -1777,7 +1800,20 @@ pub const TOOLS: [Tool; 2] = [
         folder: ".codex",
         file: "hooks.json",
         events: CODEX,
+        install: Install::Json,
         install_note: ". Codex runs new hooks only after you trust them in Codex",
+        statusline: false,
+    },
+    // Its extension shows `vibeconsole statusline` itself; nothing goes in a settings file.
+    Tool {
+        name: "Oh My Pi",
+        program: "omp",
+        folder_variable: "PI_CODING_AGENT_DIR",
+        folder: ".omp/agent",
+        file: "extensions/vibeconsole.ts",
+        events: OMP,
+        install: Install::File(OMP_EXTENSION),
+        install_note: "",
         statusline: false,
     },
 ];
@@ -1787,9 +1823,29 @@ fn programs() -> impl Iterator<Item = &'static str> {
 }
 
 impl Tool {
-    /// The hooks to paste into its settings file.
+    /// The hooks to paste into its settings file, or its whole extension file.
     pub fn hooks(self) -> String {
-        hooks(self)
+        match self.install {
+            Install::Json => hooks(self),
+            Install::File(text) => text.into(),
+        }
+    }
+    /// The Agents setup's words for what Install does, and its button.
+    pub fn install_words(self) -> (&'static str, &'static str) {
+        match self.install {
+            Install::Json => (
+                "Install merges only the missing entries (replacing VibeConsole's old agent-status ones), after a backup; `vibeconsole` must be on PATH.",
+                "Install (merge, with backup)",
+            ),
+            Install::File(_) => (
+                "Install writes VibeConsole's extension: status lights, and `vibeconsole statusline` under the status bar. A changed copy is backed up first; `vibeconsole` must be on PATH. Copy puts the extension on the clipboard.",
+                "Install (with backup)",
+            ),
+        }
+    }
+    /// Whether Agents shows the hooks themselves (a whole extension file is too long).
+    pub fn shows_hooks(self) -> bool {
+        self.install == Install::Json
     }
     /// Ticket 15: the user settings file it reads hooks from.
     pub fn hooks_file(self) -> Result<PathBuf> {
@@ -1804,6 +1860,15 @@ impl Tool {
     /// v7.8 ticket 50: Agents' words for its settings file at `path`: hooks installed, not
     /// set up, incomplete (how many missing) or unreadable.
     pub fn hooks_summary(self, path: &Path) -> String {
+        if let Install::File(want) = self.install {
+            return match std::fs::read(path) {
+                Ok(text) if text == want.as_bytes() => "hooks installed",
+                Ok(_) => "hooks out of date (not this VibeConsole's extension; Enter: update)",
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "hooks not set up",
+                Err(_) => "hooks unreadable",
+            }
+            .into();
+        }
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return "hooks not set up".into(),
@@ -1968,6 +2033,20 @@ pub fn last_report(dir: &Path, kind: &str) -> Option<(std::time::SystemTime, &'s
 }
 
 fn status_in(path: &Path, tool: Tool) -> Result<String> {
+    if let Install::File(want) = tool.install {
+        return match std::fs::read(path) {
+            Ok(text) if text == want.as_bytes() => Ok(format!("installed ({})", path.display())),
+            Ok(_) => Ok(format!(
+                "out of date: {} isn't this VibeConsole's extension; Agents can update it",
+                path.display()
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(format!(
+                "missing (no {}); Agents can install them",
+                path.display()
+            )),
+            Err(e) => Err(e.into()),
+        };
+    }
     {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -2081,6 +2160,10 @@ pub fn transcript_tokens(path: &Path, cache: &mut (u64, u64)) -> std::io::Result
             "input_tokens",
             "output_tokens",
             "cache_creation_input_tokens",
+            // Oh My Pi's transcript names the same counts `input`, `output` and `cacheWrite`.
+            "input",
+            "output",
+            "cacheWrite",
         ]
         .iter()
         .filter_map(|k| usage[*k].as_u64())
@@ -2157,9 +2240,13 @@ fn install_in(path: &Path, tool: Tool) -> Result<String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    let Some(merged) =
-        merge(text.as_deref(), tool).map_err(|e| format!("{} not changed: {e}", path.display()))?
-    else {
+    let merged = match tool.install {
+        Install::Json => merge(text.as_deref(), tool)
+            .map_err(|e| format!("{} not changed: {e}", path.display()))?,
+        // Its own file: anything but VibeConsole's exact text is replaced, after the backup.
+        Install::File(want) => (text.as_deref() != Some(want)).then(|| want.to_owned()),
+    };
+    let Some(merged) = merged else {
         return Ok(format!("Already installed in {}", path.display()));
     };
     let mut note = format!("Installed in {}", path.display());
@@ -2372,6 +2459,10 @@ mod tests {
         std::io::Write::write_all(&mut file, more.as_bytes()).unwrap();
         assert_eq!(transcript_tokens(&transcript, &mut cache).unwrap(), 166);
         assert!(cache.0 > read, "only the new line was read");
+        // Oh My Pi's assistant lines: input, output and cache writes count; cache reads don't.
+        let omp = r#"{"type":"message","message":{"role":"assistant","usage":{"input":5,"output":7,"cacheRead":900,"cacheWrite":11,"totalTokens":923}}}"#;
+        std::fs::write(&transcript, format!("{omp}\n")).unwrap();
+        assert_eq!(transcript_tokens(&transcript, &mut (0, 0)).unwrap(), 23);
 
         let settings = dir.join(".claude/settings.json");
         let saved = dir.join("statusline-command");
@@ -2650,6 +2741,50 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Oh My Pi's hooks are VibeConsole's extension file: written whole when missing, a
+    /// changed copy is out of date and backed up before it's replaced, an equal one is kept.
+    #[test]
+    fn omp_extension_installs_whole_and_backs_up_a_changed_copy() {
+        let dir = std::env::temp_dir().join(format!("vibeconsole-omp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tool = TOOLS[2];
+        let path = dir.join(tool.folder).join(tool.file);
+        assert_eq!(tool.hooks_summary(&path), "hooks not set up");
+        assert!(status_in(&path, tool).unwrap().starts_with("missing (no "));
+        let note = install_in(&path, tool).unwrap();
+        assert!(
+            note.starts_with("Installed in ") && !note.contains("backup"),
+            "{note}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), OMP_EXTENSION);
+        assert_eq!(tool.hooks_summary(&path), "hooks installed");
+        assert!(status_in(&path, tool).unwrap().starts_with("installed ("));
+        assert!(
+            install_in(&path, tool)
+                .unwrap()
+                .starts_with("Already installed")
+        );
+        std::fs::write(&path, "// my own edit\n").unwrap();
+        assert!(tool.hooks_summary(&path).starts_with("hooks out of date"));
+        assert!(status_in(&path, tool).unwrap().starts_with("out of date: "));
+        let note = install_in(&path, tool).unwrap();
+        assert!(note.contains("; backup "), "{note}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), OMP_EXTENSION);
+        let backups = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p != &path)
+            .collect::<Vec<_>>();
+        assert_eq!(backups.len(), 1, "{backups:?}");
+        // Oh My Pi loads only `.ts`/`.js` files from the folder: the backup stays unloaded.
+        assert!(!backups[0].to_string_lossy().ends_with(".ts"));
+        assert_eq!(
+            std::fs::read_to_string(&backups[0]).unwrap(),
+            "// my own edit\n"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn hooks_install_merges_backs_up_and_refuses_invalid_files() {
         let dir = std::env::temp_dir().join(format!("vibeconsole-hooks-{}", std::process::id()));
@@ -2839,7 +2974,7 @@ mod tests {
             found.sort();
             found
         };
-        let (claude, codex) = (TOOLS[0], TOOLS[1]);
+        let (claude, codex, omp) = (TOOLS[0], TOOLS[1], TOOLS[2]);
         for (tool, event, state) in [
             (claude, "UserPromptSubmit", "thinking"),
             (claude, "PreToolUse", "needs-decision"),
@@ -2851,6 +2986,11 @@ mod tests {
             (codex, "PermissionRequest", "needs-input"),
             (codex, "PostToolUse", "thinking"),
             (codex, "Stop", "finished"),
+            (omp, "agent_start", "thinking"),
+            (omp, "tool_call", "needs-decision"),
+            (omp, "tool_approval_requested", "needs-input"),
+            (omp, "tool_result", "thinking"),
+            (omp, "agent_end", "finished"),
         ] {
             let id = format!("{}-1", tool.program);
             let cwd = format!("/work/{}", tool.program);
@@ -2867,8 +3007,10 @@ mod tests {
             let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
             assert!(!text.contains(SECRET) && !text.contains(".jsonl"), "{text}");
         }
-        // SessionEnd ends a session; an event VibeConsole doesn't install is refused.
+        // SessionEnd (Oh My Pi's session_shutdown) ends a session; an event VibeConsole
+        // doesn't install is refused.
         send(codex, &fixture("SessionEnd", "codex-1", "/work/codex")).unwrap();
+        send(omp, &fixture("session_shutdown", "omp-1", "/work/omp")).unwrap();
         assert_eq!(states(), [("claude", "/work/claude".into(), "finished")]);
         let before = std::fs::read_dir(&dir).unwrap().count();
         // (A large body is read as a stream since v7.9 ticket 50: large_hook_bodies_…)

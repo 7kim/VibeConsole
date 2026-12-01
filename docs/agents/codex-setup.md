@@ -54,7 +54,8 @@ Codex 0.172.0 uses the local `vibeconsole_statusline` MCP provider at
 
 The footer shows model and reasoning, approval mode, Git branch, and context used.
 In VibeConsole, it adds the working version, next ticket, triage and developer-test
-counts from `tickets status`. Ticket and branch data refresh every 15 seconds.
+counts from `tickets status`. Ticket and branch data run again only when a file under
+`docs/` or the checked-out branch changes (checked at most once a second).
 Once Codex reports context usage, `ctx` shows the percentage used and adds
 `start a new session?` above 50%, as in Claude Code.
 

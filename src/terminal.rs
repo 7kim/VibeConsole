@@ -9637,15 +9637,14 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
         .copied()
     {
         let hooks = tool.hooks();
-        let text = format!(
-            "{}\nInstall merges only the missing entries (replacing VibeConsole's old agent-status ones), after a backup; `vibeconsole` must be on PATH.\n\n{hooks}",
-            tool.hooks_status()
-        );
-        match question(
-            ui,
-            &text,
-            &strings(&["Install (merge, with backup)", "Copy with wl-copy", "Back"]),
-        )? {
+        let (words, install) = tool.install_words();
+        let shown = if tool.shows_hooks() {
+            format!("\n\n{hooks}")
+        } else {
+            String::new()
+        };
+        let text = format!("{}\n{words}{shown}", tool.hooks_status());
+        match question(ui, &text, &strings(&[install, "Copy with wl-copy", "Back"]))? {
             Some(0) => match tool.install_hooks().and_then(|note| {
                 if !tool.statusline {
                     return Ok(note);
@@ -21949,13 +21948,13 @@ mod tests {
         ];
         // v7.8 ticket 47: 13 is 3 Agents › Agent installer.
         let settings = [0, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14].map(|row| SETTING + row);
-        // Each agent, then Add agent, the two hooks rows and Status lights; no prompts,
+        // Each agent, then Add agent, a hooks row per agent tool and Status lights; no prompts,
         // sequences or profiles, so each of those lists is its "New …" row.
         let agents = mappings::load_config(&dir.join("mappings.tsv"))
             .unwrap()
             .agents
             .len();
-        let lists = (0..agents + 4)
+        let lists = (0..agents + 2 + crate::status::TOOLS.len())
             .map(|n| AGENT + n)
             .chain([
                 PROMPT,
@@ -22916,7 +22915,11 @@ mod tests {
         }
         // Each opens its own setup; Back writes nothing.
         let before = std::fs::read(dir.join(".claude/settings.json")).unwrap();
-        for (index, tool) in [(n + 1, "Claude Code"), (n + 2, "Codex")] {
+        for (index, tool) in [
+            (n + 1, "Claude Code"),
+            (n + 2, "Codex"),
+            (n + 3, "Oh My Pi"),
+        ] {
             let mut script = Script {
                 keys: [Down, Down, Enter].into(), // Back
                 ..Default::default()
@@ -23118,7 +23121,10 @@ mod tests {
             .tab_panes(2, 120, usize::MAX)
             .into_iter()
             .flat_map(|(_, entries)| entries)
-            .find(|(lines, _)| lines[0].contains("Oh My Pi"))
+            .find(|(lines, _)| {
+                lines[0].contains("Oh My Pi")
+                    && !lines[0].trim_start().starts_with("Oh My Pi · CLI")
+            })
             .unwrap();
         assert!(omp.0[0].contains("installed · unavailable on this PATH"));
         assert_eq!(omp.1, None);
