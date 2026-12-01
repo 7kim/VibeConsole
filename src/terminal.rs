@@ -5269,7 +5269,10 @@ impl Terminal {
         } else {
             Vec::new()
         };
-        if self.gamepad.is_some() {
+        let pad = self.gamepad.is_some();
+        #[cfg(test)]
+        let pad = pad || self.script.as_ref().is_some_and(|play| play.xbox);
+        if pad {
             all.extend(self.xbox_layout()?);
         }
         // v7 ticket 112: Shift, Ctrl, Alt or Super alone never type into VibeConsole. v7.7
@@ -7183,6 +7186,131 @@ impl Terminal {
             }
         }
     }
+    /// One Xbox change through the session's path: Detect's delay, the menus, View and Menu,
+    /// the Xbox button, layer buttons, then tap, hold and double-tap (v7.9 ticket 27).
+    fn xbox_change(&mut self, change: crate::gamepad::Change) -> Result<()> {
+        // v7.8 ticket 26: on Detect, a button's delay from the kernel's stamp to now (both
+        // the realtime clock; a jump shows as not measured).
+        if let (Some(_), crate::gamepad::Change::Event(Event::Press(control))) =
+            (&self.speed, &change)
+        {
+            if let Some(stamp) = (self.gamepad.as_mut()).and_then(|p| p.pressed_at.remove(control))
+            {
+                let us = |t: std::time::SystemTime| {
+                    t.duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_micros() as u64)
+                };
+                let delay = crate::speed::delay_ms(us(std::time::SystemTime::now()), us(stamp));
+                self.speed_press(true, control.label(), delay);
+            }
+        }
+        if let crate::gamepad::Change::Event(event) | crate::gamepad::Change::TriggerAction(event) =
+            &change
+        {
+            self.xbox_used(event);
+            // v7.9 ticket 26: with the screen in focus the D-pad, A, B, LB and RB are the
+            // menus', before program picks and layers.
+            if matches!(change, crate::gamepad::Change::Event(_)) && self.menu_pad(event) {
+                return Ok(());
+            }
+            // v7 ticket 115: View/Menu held + LB/LT/RB/RT picks an Xbox program; a tap of
+            // View or Menu alone fires its own mapping on release.
+            let program = if matches!(change, crate::gamepad::Change::Event(_)) {
+                self.program_keys.event(event, Instant::now())
+            } else {
+                crate::gamepad::ProgramStep::Pass
+            };
+            match program {
+                crate::gamepad::ProgramStep::Pass => {}
+                crate::gamepad::ProgramStep::Swallow => return Ok(()),
+                crate::gamepad::ProgramStep::Select(program) => {
+                    self.set_xbox_program(program)?;
+                    return Ok(());
+                }
+                crate::gamepad::ProgramStep::TogglePause => {
+                    self.combo_toggle()?;
+                    return Ok(());
+                }
+                crate::gamepad::ProgramStep::Tap(control) => {
+                    self.handle_events(vec![
+                        Event::Press(control),
+                        Event::Release(control, crate::ReleaseType::ButtonUp),
+                    ])?;
+                    return Ok(());
+                }
+            }
+            // v7.9 ticket 19: an Xbox-button assignment (this program, layer and
+            // profile) replaces its press and lock hold; Xbox + D-pad still cycles
+            // (ticket 63). Detect and Learn pages only show: no gesture at all.
+            let builtin = match event {
+                Event::Press(c) if crate::gamepad::is_guide(*c) => self.fired(*c)?.is_none(),
+                _ => true,
+            };
+            let (action, gesture) = if self.detecting || self.speed.is_some() {
+                (None, false)
+            } else {
+                self.guide.event(event, Instant::now(), builtin)
+            };
+            if let Some(action) = action {
+                if let Err(error) = self.guide_action(action) {
+                    self.error = format!("Profile switch failed: {error}");
+                }
+            }
+            if gesture {
+                return Ok(());
+            }
+        }
+        match change {
+            crate::gamepad::Change::Event(Event::Press(control) | Event::Release(control, _))
+                if self
+                    .gamepad
+                    .as_ref()
+                    .is_some_and(|p| p.is_layer_key(control)) =>
+            {
+                self.layer_key_event(control)?;
+            }
+            crate::gamepad::Change::Event(
+                Event::DuplicatePress(control) | Event::UnmatchedRelease(control),
+            ) if self
+                .gamepad
+                .as_ref()
+                .is_some_and(|p| p.is_layer_key(control)) => {}
+            // v7.9 ticket 27: a button with a hold or double-tap decides after the press;
+            // Detect and Learn see every press as it is.
+            crate::gamepad::Change::Event(event) if !(self.detecting || self.speed.is_some()) => {
+                let mapped = match &event {
+                    Event::Press(c) if crate::gamepad::takes_presses(*c) => {
+                        let press = |p| crate::gamepad::with_press(*c, p);
+                        (
+                            self.fired(press(crate::gamepad::Press::Hold))?.is_some(),
+                            self.fired(press(crate::gamepad::Press::Double))?.is_some(),
+                        )
+                    }
+                    _ => (false, false),
+                };
+                let events = self.taps.event(&event, Instant::now(), |_| mapped);
+                self.handle_events(events)?
+            }
+            crate::gamepad::Change::Event(event) | crate::gamepad::Change::TriggerAction(event) => {
+                self.handle_events(vec![event])?
+            }
+            crate::gamepad::Change::Connected(name) => {
+                self.xbox_link =
+                    (self.gamepad.as_ref()).map_or_else(String::new, |p| link_text(&p.details()));
+                self.gamepad_transition(format!(
+                    "Xbox controller connected: {name}; buttons fire on their next press"
+                ))?;
+                self.open_button_light();
+            }
+            crate::gamepad::Change::Disconnected(name) => {
+                self.gamepad_transition(format!(
+                    "Xbox controller disconnected: {name}; held keys released"
+                ))?;
+                self.open_button_light();
+            }
+        }
+        Ok(())
+    }
     fn tick(&mut self) -> Result<()> {
         if self.stop.load(Ordering::Relaxed) {
             let signal = match self.stopped_by.load(Ordering::Relaxed) as i32 {
@@ -7443,131 +7571,7 @@ impl Terminal {
             .as_mut()
             .and_then(|pad| pad.poll(self.program_keys.held()))
         {
-            // v7.8 ticket 26: on Detect, a button's delay from the kernel's stamp to now (both
-            // the realtime clock; a jump shows as not measured).
-            if let (Some(_), crate::gamepad::Change::Event(Event::Press(control))) =
-                (&self.speed, &change)
-            {
-                if let Some(stamp) =
-                    (self.gamepad.as_mut()).and_then(|p| p.pressed_at.remove(control))
-                {
-                    let us = |t: std::time::SystemTime| {
-                        t.duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_micros() as u64)
-                    };
-                    let delay = crate::speed::delay_ms(us(std::time::SystemTime::now()), us(stamp));
-                    self.speed_press(true, control.label(), delay);
-                }
-            }
-            if let crate::gamepad::Change::Event(event)
-            | crate::gamepad::Change::TriggerAction(event) = &change
-            {
-                self.xbox_used(event);
-                // v7.9 ticket 26: with the screen in focus the D-pad, A, B, LB and RB are the
-                // menus', before program picks and layers.
-                if matches!(change, crate::gamepad::Change::Event(_)) && self.menu_pad(event) {
-                    continue;
-                }
-                // v7 ticket 115: View/Menu held + LB/LT/RB/RT picks an Xbox program; a tap of
-                // View or Menu alone fires its own mapping on release.
-                let program = if matches!(change, crate::gamepad::Change::Event(_)) {
-                    self.program_keys.event(event, Instant::now())
-                } else {
-                    crate::gamepad::ProgramStep::Pass
-                };
-                match program {
-                    crate::gamepad::ProgramStep::Pass => {}
-                    crate::gamepad::ProgramStep::Swallow => continue,
-                    crate::gamepad::ProgramStep::Select(program) => {
-                        self.set_xbox_program(program)?;
-                        continue;
-                    }
-                    crate::gamepad::ProgramStep::TogglePause => {
-                        self.combo_toggle()?;
-                        continue;
-                    }
-                    crate::gamepad::ProgramStep::Tap(control) => {
-                        self.handle_events(vec![
-                            Event::Press(control),
-                            Event::Release(control, crate::ReleaseType::ButtonUp),
-                        ])?;
-                        continue;
-                    }
-                }
-                // v7.9 ticket 19: an Xbox-button assignment (this program, layer and
-                // profile) replaces its press and lock hold; Xbox + D-pad still cycles
-                // (ticket 63). Detect and Learn pages only show: no gesture at all.
-                let builtin = match event {
-                    Event::Press(c) if crate::gamepad::is_guide(*c) => self.fired(*c)?.is_none(),
-                    _ => true,
-                };
-                let (action, gesture) = if self.detecting || self.speed.is_some() {
-                    (None, false)
-                } else {
-                    self.guide.event(event, Instant::now(), builtin)
-                };
-                if let Some(action) = action {
-                    if let Err(error) = self.guide_action(action) {
-                        self.error = format!("Profile switch failed: {error}");
-                    }
-                }
-                if gesture {
-                    continue;
-                }
-            }
-            match change {
-                crate::gamepad::Change::Event(
-                    Event::Press(control) | Event::Release(control, _),
-                ) if self
-                    .gamepad
-                    .as_ref()
-                    .is_some_and(|p| p.is_layer_key(control)) =>
-                {
-                    self.layer_key_event(control)?;
-                }
-                crate::gamepad::Change::Event(
-                    Event::DuplicatePress(control) | Event::UnmatchedRelease(control),
-                ) if self
-                    .gamepad
-                    .as_ref()
-                    .is_some_and(|p| p.is_layer_key(control)) => {}
-                // v7.9 ticket 27: a button with a hold or double-tap decides after the press;
-                // Detect and Learn see every press as it is.
-                crate::gamepad::Change::Event(event)
-                    if !(self.detecting || self.speed.is_some()) =>
-                {
-                    let mapped = match &event {
-                        Event::Press(c) if crate::gamepad::takes_presses(*c) => {
-                            let press = |p| crate::gamepad::with_press(*c, p);
-                            (
-                                self.fired(press(crate::gamepad::Press::Hold))?.is_some(),
-                                self.fired(press(crate::gamepad::Press::Double))?.is_some(),
-                            )
-                        }
-                        _ => (false, false),
-                    };
-                    let events = self.taps.event(&event, Instant::now(), |_| mapped);
-                    self.handle_events(events)?
-                }
-                crate::gamepad::Change::Event(event)
-                | crate::gamepad::Change::TriggerAction(event) => {
-                    self.handle_events(vec![event])?
-                }
-                crate::gamepad::Change::Connected(name) => {
-                    self.xbox_link = (self.gamepad.as_ref())
-                        .map_or_else(String::new, |p| link_text(&p.details()));
-                    self.gamepad_transition(format!(
-                        "Xbox controller connected: {name}; buttons fire on their next press"
-                    ))?;
-                    self.open_button_light();
-                }
-                crate::gamepad::Change::Disconnected(name) => {
-                    self.gamepad_transition(format!(
-                        "Xbox controller disconnected: {name}; held keys released"
-                    ))?;
-                    self.open_button_light();
-                }
-            }
+            self.xbox_change(change)?;
         }
         let connected = self
             .gamepad
@@ -25193,6 +25197,94 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 88: a running session with X's tap, hold and double-tap fires the
+    /// double-tap on a second press within the double-tap time, every time, and never the
+    /// tap; the same right after the double-tap is saved in Configure, without a restart.
+    /// Each press goes through the session's Xbox path (`xbox_change`) and `tick`.
+    #[test]
+    fn an_xbox_double_tap_fires_in_a_running_session_and_after_a_save() {
+        use crate::gamepad::{Change, Press, with_press};
+        const KEY_F5: evdev::KeyCode = evdev::KeyCode::KEY_F5;
+        const KEY_F6: evdev::KeyCode = evdev::KeyCode::KEY_F6;
+        const KEY_F7: evdev::KeyCode = evdev::KeyCode::KEY_F7;
+        let (dir, mut ui, _ran, _) = configure_session("double-tap");
+        let path = dir.join("mappings.tsv");
+        let x = Control::button(2);
+        let save = |presses: &[(Press, &str)]| {
+            let mut config = mappings::load_config(&path).unwrap();
+            for (press, key) in presses {
+                let mut m = Mapping::new(with_press(x, *press), key, "tap").unwrap();
+                m.context = mappings::xbox_context(1, 1);
+                config.mappings.push(m);
+            }
+            mappings::save_config(&path, &config).unwrap();
+        };
+        let press = |ui: &mut Terminal, down: bool| {
+            let event = if down {
+                Event::Press(x)
+            } else {
+                Event::Release(x, crate::ReleaseType::ButtonUp)
+            };
+            ui.xbox_change(Change::Event(event)).unwrap();
+            ui.tick().unwrap();
+        };
+        // What X sent (keys down) once the double-tap time is over.
+        let gesture = |ui: &mut Terminal, steps: &[(bool, u64)]| {
+            let before = ui.output.as_ref().unwrap().recorded.len();
+            for &(down, wait) in steps {
+                press(ui, down);
+                std::thread::sleep(Duration::from_millis(wait));
+                ui.tick().unwrap(); // the session ticks while a button is held
+            }
+            std::thread::sleep(Duration::from_millis(350));
+            ui.tick().unwrap();
+            let recorded = &ui.output.as_ref().unwrap().recorded[before..];
+            recorded
+                .iter()
+                .filter(|(_, down)| *down)
+                .map(|(key, _)| *key)
+                .collect::<Vec<_>>()
+        };
+        let double = [(true, 50), (false, 100), (true, 50), (false, 0)];
+        save(&[(Press::Tap, "F5"), (Press::Hold, "F6")]);
+        ui.script = Some(Play {
+            xbox: true,
+            ..Play::default()
+        });
+        ui.reload_keyboard().unwrap(); // the session's keyboard, with the Xbox layout
+        assert!(ui.output.as_ref().unwrap().keyboard.running());
+        // No double-tap saved yet: two quick presses are two taps.
+        assert_eq!(gesture(&mut ui, &double), [KEY_F5, KEY_F5]);
+        // Saved in Configure while the session runs: Configure suspends output, saves,
+        // then resumes it with the saved mappings.
+        ui.configuring = true;
+        ui.suspend().unwrap();
+        save(&[(Press::Double, "F7")]);
+        ui.resume_configure().unwrap();
+        ui.tick().unwrap(); // the session's next tick runs the keyboard again
+        assert!(!ui.suspended && ui.output.as_ref().unwrap().keyboard.running());
+        for _ in 0..3 {
+            assert_eq!(
+                gesture(&mut ui, &double),
+                [KEY_F7],
+                "the double-tap, not the tap"
+            );
+        }
+        ui.configuring = false;
+        ui.reload_keyboard().unwrap(); // a later transition changes nothing
+        for _ in 0..3 {
+            assert_eq!(
+                gesture(&mut ui, &double),
+                [KEY_F7],
+                "the double-tap, not the tap"
+            );
+        }
+        // A tap and a hold still work.
+        assert_eq!(gesture(&mut ui, &[(true, 50), (false, 0)]), [KEY_F5]);
+        assert_eq!(gesture(&mut ui, &[(true, 500), (false, 0)]), [KEY_F6]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 26: on Detect every press is captured; B let go before a second stays,
     /// B held one second leaves.
     #[test]
@@ -36270,6 +36362,9 @@ mod tests {
         pub(super) focus: Option<String>,
         /// v7.7 ticket 257: tmux has no server: every tmux command fails.
         pub(super) tmux_down: bool,
+        /// v7.9 ticket 88: an Xbox controller is connected (none is opened): the keyboard
+        /// takes the Xbox layout, as `with_gamepad` does with one.
+        pub(super) xbox: bool,
     }
     impl Terminal {
         pub(super) fn scripted_key(&mut self) -> Result<Option<Key>> {
