@@ -38,11 +38,22 @@ enum Key {
     CtrlE,
     Backspace,
     InvalidInput,
+    /// v7.9 ticket 26: Page Up and Page Down (`ESC [ 5 ~`, `ESC [ 6 ~`), and LB and RB while
+    /// VibeConsole's screen has focus: a page of a list, or the previous or next tab.
+    PageUp,
+    PageDown,
+    /// v7.9 ticket 26: the terminal's focus report (`ESC [ I` in, `ESC [ O` out); `key` takes
+    /// it, never a menu.
+    Focus(bool),
 }
 
 fn csi_key(sequence: &[u8]) -> Key {
     let (code, modifier) = match sequence {
         [b'Z'] => return Key::BackTab,
+        [b'I'] => return Key::Focus(true),
+        [b'O'] => return Key::Focus(false),
+        [b'5', b'~'] => return Key::PageUp,
+        [b'6', b'~'] => return Key::PageDown,
         // v7.7 ticket 159: `ESC [ < button ; column ; row M` (press) or `m` (release).
         [b'<', rest @ ..] => {
             let Some((&end, params)) = rest.split_last() else {
@@ -146,6 +157,25 @@ fn xbox_hint_name(control: Control) -> String {
         Some(name) => name.into(),
         None => crate::gamepad::button_name(control.id),
     }
+}
+/// v7.9 ticket 26: the menu key an Xbox button is while VibeConsole's screen has focus: the
+/// D-pad moves, A confirms, B goes back, LB and RB page. Its plain press only (no gesture).
+fn menu_pad_key(control: Control) -> Option<Key> {
+    if control.message != crate::Message::Button || control.direction != 0 {
+        return None;
+    }
+    let (_, name) = crate::gamepad::BUTTONS.get(usize::from(control.id))?;
+    Some(match *name {
+        "D-pad up" => Key::Up,
+        "D-pad down" => Key::Down,
+        "D-pad left" => Key::Left,
+        "D-pad right" => Key::Right,
+        "A" => Key::Enter,
+        "B" => Key::Escape,
+        "LB" => Key::PageUp,
+        "RB" => Key::PageDown,
+        _ => return None,
+    })
 }
 
 /// v7.9 ticket 06: one hint per screen key, from what `mapped` saves as it (named by `name`,
@@ -505,11 +535,18 @@ struct Terminal {
     akai_last: bool,
     /// v7.8 ticket 19: the Xbox hint lines (tab menu, other screens), built with `hint_line`.
     xbox_hints: [String; 2],
-    /// v7.9 ticket 07: the prompt-writing page is open, the page keys its controller presses
-    /// gave (not read yet), and its hint lines for the Akai and the Xbox (`PAGE_KEYS`).
+    /// v7.9 ticket 07: the prompt-writing page is open, and its hint lines for the Akai and
+    /// the Xbox (`PAGE_KEYS`).
     prompt_page: bool,
-    page_keys: std::collections::VecDeque<Key>,
     page_hints: [String; 2],
+    /// The keys controller presses gave (ticket 07's page keys, ticket 26's menu keys), not
+    /// read yet, and whether the last key read was one of them.
+    pad_keys: std::collections::VecDeque<Key>,
+    pad_key: bool,
+    /// v7.9 ticket 26: the terminal's last focus report (None: none yet, as from a terminal
+    /// that doesn't report focus), and since when B is down on Learn or Detect.
+    terminal_focus: Option<bool>,
+    leave_hold: Option<Instant>,
     /// v7 ticket 113: the keyboard's lock-key LEDs, opened when first needed; a failure to
     /// open is said once, not retried every tick.
     lock_lights: Option<crate::keyboard::LockLights>,
@@ -1054,6 +1091,8 @@ impl Terminal {
                 (false, true) => &self.page_hints[0],
                 (false, false) => PROMPT_KEYS,
             }
+        } else if self.last_xbox && self.menu_pad_on() {
+            PAD_MENU_HINTS // v7.9 ticket 26: the controller drives the menus
         } else if self.last_xbox && !xbox.is_empty() {
             xbox
         } else if (self.at_menu || self.akai_last) && !akai.is_empty() {
@@ -1407,7 +1446,7 @@ impl Terminal {
 
     fn detect(&mut self) -> Result<()> {
         self.suspend()?;
-        if self.input.is_none() {
+        if self.input.is_none() && !self.scripted() {
             match self.open_input() {
                 Ok(input) => {
                     self.input = Some(input);
@@ -1438,7 +1477,7 @@ impl Terminal {
             let live = self.input.is_some() || self.gamepad.is_some();
             let view = self.detection_view(self.size(), live);
             self.draw(&view)?;
-            if self.input.is_none() && self.gamepad.is_none() {
+            if self.input.is_none() && self.gamepad.is_none() && !self.scripted() {
                 return Err(self.error.clone().into());
             }
             match self.key()? {
@@ -1866,8 +1905,11 @@ impl Terminal {
             akai_last: false,
             xbox_hints: [String::new(), String::new()],
             prompt_page: false,
-            page_keys: Default::default(),
             page_hints: Default::default(),
+            pad_keys: Default::default(),
+            pad_key: false,
+            terminal_focus: None,
+            leave_hold: None,
             lock_lights: None,
             lock_failed: false,
             lock_choice: [false; 4],
@@ -2084,7 +2126,7 @@ impl Terminal {
         // tell its window from every other; the old title is pushed and comes back on quit.
         write!(
             io::stdout(),
-            "\x1b[?1049h\x1b[?25l{MOUSE_ON}\x1b[22;0t\x1b]2;{}\x07",
+            "\x1b[?1049h\x1b[?25l{REPORTS_ON}\x1b[22;0t\x1b]2;{}\x07",
             terminal.own_title
         )?;
         io::stdout().flush()?;
@@ -5442,6 +5484,75 @@ impl Terminal {
             .find(|((_, keys), _)| !mappings::controls_saved_as(mapping, keys, mouse).is_empty())
             .map(|(_, key)| key))
     }
+    /// v7.9 ticket 26: the D-pad, A, B, LB and RB drive VibeConsole's menus: its screen has
+    /// focus (the terminal said so) and no Learn, Detect or prompt page captures presses.
+    fn menu_pad_on(&self) -> bool {
+        self.terminal_focus == Some(true) && !self.detecting && self.speed.is_none()
+    }
+    /// v7.9 ticket 26: an Xbox event for the menus. With the screen in focus, a press of the
+    /// D-pad, A, B, LB or RB queues its menu key, and the event (press or release) goes no
+    /// further: its mapping never fires. On Learn and Detect every press is captured as
+    /// before, and B down starts the one-second hold that leaves (`key`). Focus never
+    /// reported: a press while nothing fires says why the menus don't follow it. Returns
+    /// whether the event was taken.
+    fn menu_pad(&mut self, event: &Event) -> bool {
+        let (Event::Press(control)
+        | Event::Release(control, _)
+        | Event::DuplicatePress(control)
+        | Event::UnmatchedRelease(control)) = event
+        else {
+            return false;
+        };
+        let Some(key) = menu_pad_key(*control) else {
+            return false;
+        };
+        let pressed = matches!(event, Event::Press(_));
+        if (self.detecting && !self.prompt_page) || self.speed.is_some() {
+            match event {
+                Event::Press(_) if key == Key::Escape => self.leave_hold = Some(Instant::now()),
+                Event::Release(..) | Event::UnmatchedRelease(_) if key == Key::Escape => {
+                    self.leave_hold = None
+                }
+                _ => {}
+            }
+            return false;
+        }
+        if self.menu_pad_on() {
+            if pressed {
+                self.pad_keys.push_back(key);
+            }
+            return true;
+        }
+        let firing = self.output.is_some() && self.wanted_run && !self.suspended;
+        if pressed
+            && self.terminal_focus.is_none()
+            && !firing
+            && !self.prompt_page
+            && (self.original.is_some() || self.scripted())
+        {
+            self.notice = FOCUS_UNAVAILABLE.into();
+        }
+        false
+    }
+    /// v7.9 ticket 26: a focus report. Whether the D-pad, A, B, LB and RB drive the menus or
+    /// fire their mappings changes only here: a transition (held keys released, held buttons
+    /// wait for a fresh press, the layer back to 1).
+    fn focus_report(&mut self, focused: bool) -> Result<()> {
+        let before = self.menu_pad_on();
+        self.terminal_focus = Some(focused);
+        if self.notice == FOCUS_UNAVAILABLE {
+            self.notice.clear();
+        }
+        if self.menu_pad_on() == before {
+            return Ok(());
+        }
+        self.release_all()?;
+        if self.layer != 1 {
+            self.layer_key = None;
+            self.set_layer(1)?;
+        }
+        Ok(())
+    }
     /// v7.8 ticket 19: an Xbox event: the hints follow the Xbox, and a press remembers the
     /// key (ticket 38: or combination) its mapping sends, which then arrives back in the
     /// terminal.
@@ -6191,6 +6302,10 @@ impl Terminal {
     /// Pad, key and button events into the keyboard and actions (MIDI and Xbox alike).
     fn handle_events(&mut self, events: Vec<Event>) -> Result<()> {
         for event in events {
+            // v7.9 ticket 26: the menus' buttons while the screen has focus.
+            if self.menu_pad(&event) {
+                continue;
+            }
             self.observe_light(Some(&event), Instant::now());
             self.last_event = crate::describe_event(&event, |control| self.name(control));
             // v7.9 ticket 32: Detect shows how hard a pad or key was hit.
@@ -6213,7 +6328,7 @@ impl Terminal {
                 if let Event::Press(control) = &event
                     && let Some(key) = self.page_key(*control)?
                 {
-                    self.page_keys.push_back(key);
+                    self.pad_keys.push_back(key);
                 }
                 continue;
             }
@@ -7348,6 +7463,11 @@ impl Terminal {
             | crate::gamepad::Change::TriggerAction(event) = &change
             {
                 self.xbox_used(event);
+                // v7.9 ticket 26: with the screen in focus the D-pad, A, B, LB and RB are the
+                // menus', before program picks and layers.
+                if matches!(change, crate::gamepad::Change::Event(_)) && self.menu_pad(event) {
+                    continue;
+                }
                 // v7 ticket 115: View/Menu held + LB/LT/RB/RT picks an Xbox program; a tap of
                 // View or Menu alone fires its own mapping on release.
                 let program = if matches!(change, crate::gamepad::Change::Event(_)) {
@@ -8118,7 +8238,7 @@ impl Drop for Terminal {
         if self.original.is_some() {
             let _ = write!(
                 io::stdout(),
-                "{MOUSE_OFF}\x1b[0m\x1b[?25h\x1b[?1049l\x1b[23;0t"
+                "{REPORTS_OFF}\x1b[0m\x1b[?25h\x1b[?1049l\x1b[23;0t"
             );
         }
         let _ = io::stdout().flush();
@@ -8208,12 +8328,12 @@ impl Ui for Terminal {
             );
         }
         self.prompt_page = false;
-        self.page_keys.clear();
+        self.pad_keys.clear();
         if on {
             self.suspend()?; // a transition: held keys released; presses fire nothing
             self.detecting = true;
             self.tick()?; // presses queued before the page are read and dropped: no replay
-            self.page_keys.clear();
+            self.pad_keys.clear();
             self.prompt_page = true;
         } else {
             self.detecting = false; // the next menu key read resumes output
@@ -8333,7 +8453,7 @@ impl Ui for Terminal {
         if unsafe { libc::tcsetattr(0, libc::TCSANOW, &original) } != 0 {
             return Err(io::Error::last_os_error().into());
         }
-        write!(io::stdout(), "{MOUSE_OFF}\x1b[0m\x1b[?25h\x1b[?1049l")?;
+        write!(io::stdout(), "{REPORTS_OFF}\x1b[0m\x1b[?25h\x1b[?1049l")?;
         io::stdout().flush()?;
         let editor = std::env::var_os("VISUAL")
             .filter(|v| !v.is_empty())
@@ -8357,7 +8477,7 @@ impl Ui for Terminal {
         }
         write!(
             io::stdout(),
-            "\x1b[?1049h\x1b[?25l\x1b[2J{MOUSE_ON}\x1b]2;{}\x07",
+            "\x1b[?1049h\x1b[?25l\x1b[2J{REPORTS_ON}\x1b]2;{}\x07",
             self.own_title
         )?;
         io::stdout().flush()?;
@@ -8426,13 +8546,26 @@ impl Ui for Terminal {
     fn key(&mut self) -> Result<Option<Key>> {
         self.resume_configure()?;
         self.tick()?;
-        // v7.9 ticket 07: a controller press on the prompt-writing page, as the page's key.
-        if let Some(key) = self.page_keys.pop_front() {
+        // v7.9 ticket 26: B held one second leaves Learn and Detect.
+        if self.leave_hold.is_some_and(|at| at.elapsed() >= LEAVE_HOLD) {
+            self.leave_hold = None;
+            if (self.detecting && !self.prompt_page) || self.speed.is_some() {
+                return Ok(Some(Key::Escape));
+            }
+        }
+        // v7.9 tickets 07 and 26: a controller press for the prompt page or a menu, as its key.
+        self.pad_key = false;
+        if let Some(key) = self.pad_keys.pop_front() {
+            self.pad_key = true;
             return Ok(self.displayable(Some(key)));
         }
         #[cfg(test)]
         if self.script.is_some() {
             let key = self.scripted_key()?;
+            if let Some(Key::Focus(focused)) = key {
+                self.focus_report(focused)?;
+                return Ok(None);
+            }
             if let Some(key) = &key {
                 self.keyboard_used(key);
             }
@@ -8482,6 +8615,10 @@ impl Ui for Terminal {
             Some(_) => Some(Key::InvalidInput),
             None => None,
         };
+        if let Some(Key::Focus(focused)) = key {
+            self.focus_report(focused)?;
+            return Ok(None);
+        }
         // A held starting Enter repeats every 30-ish ms; a gap or another key ends it.
         if key.is_some() {
             let repeat = key == Some(Key::Enter)
@@ -9393,10 +9530,17 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
 }
-/// v7.7 ticket 159: SGR mouse reporting, on while VibeConsole draws and off whenever the
-/// terminal is handed back (quit, error, signal, `$EDITOR`).
-const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1006h";
-const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1000l";
+/// v7.7 ticket 159: SGR mouse reporting, and v7.9 ticket 26: focus reporting, on while
+/// VibeConsole draws and off whenever the terminal is handed back (quit, error, signal,
+/// `$EDITOR`).
+const REPORTS_ON: &str = "\x1b[?1000h\x1b[?1006h\x1b[?1004h";
+const REPORTS_OFF: &str = "\x1b[?1004l\x1b[?1006l\x1b[?1000l";
+/// v7.9 ticket 26: B held this long leaves Learn and Detect.
+const LEAVE_HOLD: Duration = Duration::from_secs(1);
+const FOCUS_UNAVAILABLE: &str =
+    "Menus from the controller: unavailable: this terminal doesn't report focus";
+/// v7.9 ticket 26: the Xbox hint line while the controller drives the menus.
+const PAD_MENU_HINTS: &str = "D-pad Move · Ⓐ Enter · Ⓑ Back · LB/RB Page";
 /// A frame without its colour codes, as rows of what is on screen.
 fn plain_rows(frame: &str) -> Vec<String> {
     let mut out = String::new();
@@ -14561,6 +14705,8 @@ fn pick_inner<U: Ui>(
         match key {
             Some(Key::Up) => cursor = (cursor + options.len() - 1) % options.len(),
             Some(Key::Down) => cursor = (cursor + 1) % options.len(),
+            Some(Key::PageUp) => cursor = cursor.saturating_sub(visible),
+            Some(Key::PageDown) => cursor = (cursor + visible).min(options.len() - 1),
             Some(Key::Enter) => {
                 if let Some(rows) = ui
                     .rows_left()
@@ -18993,8 +19139,8 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
             ui.live_start = false;
         }
         let tab = match key {
-            Some(Key::Tab | Key::Right) => (ui.tab + 1) % TABS.len(),
-            Some(Key::BackTab | Key::Left) => (ui.tab + TABS.len() - 1) % TABS.len(),
+            Some(Key::Tab | Key::Right | Key::PageDown) => (ui.tab + 1) % TABS.len(),
+            Some(Key::BackTab | Key::Left | Key::PageUp) => (ui.tab + TABS.len() - 1) % TABS.len(),
             Some(Key::Character(digit @ b'0'..=b'9')) => (usize::from(digit - b'0') + 9) % 10,
             Some(Key::Up) => {
                 ui.menu = next_row(&opens, ui.menu, opens.len() - 1).unwrap_or(ui.menu);
@@ -19075,6 +19221,12 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
             Some(Key::Character(b'z')) => {
                 ui.focus = !ui.focus;
                 ui.menu = 0;
+                continue;
+            }
+            // v7.9 ticket 26: Ⓑ goes back; the tab menu has nothing to go back to, so it
+            // never quits from the controller.
+            Some(Key::Escape) if ui.pad_key => {
+                ui.notice = "Ⓑ doesn't quit: pick Quit, or press Esc on the keyboard".into();
                 continue;
             }
             Some(Key::Escape) => return Ok(None),
@@ -24764,6 +24916,100 @@ mod tests {
         assert!(!ui.suspended && !ui.detecting && !ui.prompt_page);
         assert!(ui.output.as_ref().unwrap().keyboard.running());
         assert_eq!(std::fs::read_dir(&prompts).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 26: after the terminal reports focus, the D-pad moves, RB and LB page, A
+    /// confirms and B goes back, and no mapping fires; on the tab menu B never quits. Before
+    /// any report, a press while paused says the menus can't follow it; after focus is lost
+    /// the same buttons fire their mappings (their keys reach the terminal as before).
+    #[test]
+    fn menus_follow_the_controller_while_the_screen_has_focus() {
+        let (dir, mut ui, _ran, _) = configure_session("pad-menus");
+        // The built-in Xbox layout (A Enter, B Escape, the D-pad's arrows) on the keyboard.
+        let mut all = ui.run_mappings.clone();
+        all.extend(ui.xbox_layout().unwrap());
+        let mut output = crate::keyboard::Output::recording(&all).unwrap();
+        output.keyboard.resume();
+        ui.output = Some(output);
+        let [a, b, down, lb, rb] = [0, 1, 14, 4, 5].map(Control::button);
+        let xtap = |button| {
+            Step::Events(vec![
+                Event::Press(button),
+                Event::Release(button, crate::ReleaseType::ButtonUp),
+            ])
+        };
+        let sent = |ui: &Terminal| {
+            let recorded = &ui.output.as_ref().unwrap().recorded;
+            recorded.iter().filter(|(_, down)| *down).count()
+        };
+        ui.script = Some(Play::default()); // a terminal session, driven by the script
+        ui.pause("test").unwrap(); // paused: nothing fires, and focus was never reported
+        ui.handle_events(vec![Event::Press(a)]).unwrap();
+        assert_eq!(ui.notice, FOCUS_UNAVAILABLE);
+        ui.handle_events(vec![Event::Release(a, crate::ReleaseType::ButtonUp)])
+            .unwrap();
+        resume(&mut ui);
+        let options = strings(&["one", "two", "three"]);
+        ui.script = Some(Play {
+            steps: [Step::Key(Key::Focus(true))]
+                .into_iter()
+                .chain([down, rb, lb, down, a].map(xtap))
+                .collect(),
+            ..Play::default()
+        });
+        assert_eq!(choose(&mut ui, "Pick", &options).unwrap(), Some(1));
+        assert!(ui.notice.is_empty(), "{}", ui.notice);
+        ui.last_xbox = true;
+        assert_eq!(ui.screen("").hints, PAD_MENU_HINTS);
+        ui.script.as_mut().unwrap().steps = [xtap(b)].into();
+        assert_eq!(choose(&mut ui, "Pick", &options).unwrap(), None);
+        ui.script.as_mut().unwrap().steps = [xtap(b), Step::Key(Key::Escape)].into();
+        assert_eq!(
+            command_menu(&mut ui).unwrap(),
+            None,
+            "the keyboard's Esc quits"
+        );
+        assert!(ui.notice.starts_with("Ⓑ doesn't quit"), "{}", ui.notice);
+        assert_eq!(sent(&ui), 0, "no mapping fired while the screen had focus");
+        // Focus lost: the buttons are ordinary controls again.
+        ui.script.as_mut().unwrap().steps =
+            [Step::Key(Key::Focus(false)), xtap(down), xtap(a)].into();
+        assert_eq!(choose(&mut ui, "Pick", &options).unwrap(), Some(2));
+        let recorded = &ui.output.as_ref().unwrap().recorded;
+        for key in [evdev::KeyCode::KEY_DOWN, evdev::KeyCode::KEY_ENTER] {
+            assert!(recorded.contains(&(key, true)), "{recorded:?}");
+        }
+        assert_ne!(ui.screen("").hints, PAD_MENU_HINTS);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 26: on Detect every press is captured; B let go before a second stays,
+    /// B held one second leaves.
+    #[test]
+    fn b_held_one_second_leaves_detect() {
+        let (dir, mut ui, _ran, _) = configure_session("leave-detect");
+        let b = Control::button(1);
+        let held = Duration::from_millis(1100);
+        ui.script = Some(Play {
+            steps: [
+                Step::Events(vec![
+                    Event::Press(b),
+                    Event::Release(b, crate::ReleaseType::ButtonUp),
+                ]),
+                Step::Sleep(held),
+                Step::Events(vec![Event::Press(b)]),
+                Step::Sleep(held),
+            ]
+            .into(),
+            ..Play::default()
+        });
+        ui.detect().unwrap();
+        assert!(
+            ui.script.as_ref().unwrap().steps.is_empty(),
+            "left on the hold"
+        );
+        assert!(ui.speed.is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -35796,6 +36042,8 @@ mod tests {
     pub(super) enum Step {
         Key(Key),
         Events(Vec<Event>),
+        /// v7.9 ticket 26: real time passes (a button held).
+        Sleep(Duration),
     }
     #[derive(Default)]
     pub(super) struct Play {
@@ -35840,6 +36088,10 @@ mod tests {
             match step {
                 Step::Key(key) => Ok(Some(key)),
                 Step::Events(events) => self.handle_events(events).map(|()| None),
+                Step::Sleep(time) => {
+                    std::thread::sleep(time);
+                    Ok(None)
+                }
             }
         }
     }
