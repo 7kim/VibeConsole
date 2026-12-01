@@ -8184,6 +8184,14 @@ impl Ui for Terminal {
         Ok(())
     }
     fn prompt_page(&mut self, on: bool) -> Result<()> {
+        // v7.9 ticket 92: only a menu (`/configure`, `menu_fires`) resumes output after the
+        // page, so running output with none around it is refused before anything changes.
+        if on && self.wanted_run && !self.suspended && !self.configuring {
+            return Err(
+                "prompt page: open it from a menu; output is running and nothing would resume it; nothing changed"
+                    .into(),
+            );
+        }
         self.prompt_page = false;
         self.page_keys.clear();
         if on {
@@ -24652,6 +24660,7 @@ mod tests {
     #[test]
     fn prompt_page_takes_its_keys_from_any_device() {
         let (dir, mut ui, ran, [mute, down, enter, shift]) = configure_session("prompt-page");
+        ui.configuring = true; // a menu that fires mapped controls, as `menu_fires` opens it
         let path = dir.join("mappings.tsv");
         let mut config = mappings::load_config(&path).unwrap();
         let save = Control::button(3);
@@ -24718,6 +24727,28 @@ mod tests {
             "hi\ny\no"
         );
         assert_eq!(std::fs::read_dir(&prompts).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 92: a running session with no menu around the page (nothing would resume
+    /// output after it) refuses to open it, naming the stage; output keeps running, nothing is
+    /// suspended and nothing is saved.
+    #[test]
+    fn prompt_page_refuses_where_no_menu_resumes_output() {
+        let (dir, mut ui, _ran, _) = configure_session("prompt-page-refused");
+        ui.script = Some(Play::default()); // no key is read
+        let prompts = dir.join("prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        let error = edit_prompt_from(&mut ui, &prompts, "review", None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("prompt page: open it from a menu"),
+            "{error}"
+        );
+        assert!(!ui.suspended && !ui.detecting && !ui.prompt_page);
+        assert!(ui.output.as_ref().unwrap().keyboard.running());
+        assert_eq!(std::fs::read_dir(&prompts).unwrap().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
