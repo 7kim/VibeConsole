@@ -10363,8 +10363,9 @@ fn hard_level_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
 
 /// v7.8 ticket 25: 8 System › Sound combos: use or delete a saved combo, or make one: a
 /// card's mode first (set now, so the devices it brings are listed), then a speaker and a
-/// microphone from what PipeWire lists, then a name. A deleted combo a control uses is
-/// refused by the save, naming the control.
+/// microphone from what PipeWire lists, then a name. v7.9 ticket 09: Rename rewrites the
+/// name in every control and sequence step that switches to it, in one atomic save; Delete
+/// lists those uses, asks, and clears them with the combo in one atomic save.
 fn sound_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     use vibeconsole_core::sound::{self, CardMode, Combo};
     loop {
@@ -10390,18 +10391,20 @@ fn sound_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         }
         if pick < count {
             let combo = config.sound_combos[pick].clone();
-            let what = strings(&["Use now", "Delete", "Back"]);
-            match choose(ui, &format!("Sound combo {}", combo.name), &what)? {
+            let what = strings(&["Use now", "Rename", "Delete", "Back"]);
+            let result = match choose(ui, &format!("Sound combo {}", combo.name), &what)? {
                 Some(0) => {
                     let line = sound::apply(&combo, &mut |argv| ui.sound_tool(argv))
                         .unwrap_or_else(|error| error.to_string());
                     choose(ui, &line, &strings(&["Back"]))?;
+                    Ok(())
                 }
-                Some(1) => {
-                    config.sound_combos.remove(pick);
-                    mappings::save_config(path, &config)?;
-                }
-                _ => {}
+                Some(1) => rename_combo(ui, path, config, &combo.name),
+                Some(2) => delete_combo(ui, path, config, &combo.name),
+                _ => Ok(()),
+            };
+            if let Err(error) = result {
+                not_saved(ui, &error)?;
             }
             continue;
         }
@@ -10480,6 +10483,87 @@ fn sound_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
             }
         }
     }
+}
+
+/// v7.9 ticket 09: rename sound combo `old`: the new name is validated like any combo name
+/// and refused when taken; every control (default, programs, app profiles) and sequence
+/// step that switches to it follows, in one atomic save. A refusal changes nothing.
+fn rename_combo(
+    ui: &mut impl Ui,
+    path: &Path,
+    mut config: mappings::Config,
+    old: &str,
+) -> Result<()> {
+    use crate::actions::Action;
+    let Some(new) = text_entry(ui, "New name (letters, digits, ., - and _)", old)? else {
+        return Ok(());
+    };
+    if new == old {
+        return Ok(());
+    }
+    let Some(at) = config.sound_combos.iter().position(|c| c.name == old) else {
+        return Err(format!("file I/O: sound combo {old} is gone; nothing changed").into());
+    };
+    if config.sound_combos.iter().any(|c| c.name == new) {
+        return Err(format!("validation: sound combo {new} is taken; nothing changed").into());
+    }
+    config.sound_combos[at].name = new.clone();
+    config.sound_combos[at]
+        .validate()
+        .map_err(stage("validation"))?;
+    let (from, to) = (Action::SoundCombo(old.into()), Action::SoundCombo(new));
+    let profiles = config
+        .profiles
+        .iter_mut()
+        .flat_map(|p| p.mappings.iter_mut());
+    let mut renamed = false;
+    for action in (config.mappings.iter_mut().chain(profiles))
+        .map(|m| &mut m.action)
+        .chain(
+            config
+                .sequences
+                .iter_mut()
+                .flat_map(|(_, steps)| steps.iter_mut()),
+        )
+        .filter(|action| **action == from)
+    {
+        *action = to.clone();
+        renamed = true;
+    }
+    mappings::save_config(path, &config).map_err(stage("config save"))?;
+    if renamed {
+        ui.applied().map_err(stage("controller I/O"))?; // the session uses the new name
+    }
+    Ok(())
+}
+
+/// v7.9 ticket 09: delete sound combo `name`: list every use (ticket 08's `uses_of`), ask,
+/// then clear those assignments and remove the combo in one atomic save. The controls stay,
+/// unassigned. Cancel changes nothing.
+fn delete_combo(
+    ui: &mut impl Ui,
+    path: &Path,
+    mut config: mappings::Config,
+    name: &str,
+) -> Result<()> {
+    let gone = crate::actions::Action::SoundCombo(name.into());
+    let names = |a: &crate::actions::Action| *a == gone;
+    let users = mappings::uses_of(&config, &names);
+    if question(
+        ui,
+        &format!("Delete sound combo {name}?\n{}", uses_warning(&users)),
+        &strings(&["Cancel", "Delete"]),
+    )? != Some(1)
+    {
+        return Ok(());
+    }
+    mappings::clear_uses(&mut config, &names).map_err(stage("validation"))?;
+    config.sound_combos.retain(|c| c.name != name);
+    mappings::save_config(path, &config).map_err(stage("config save"))?;
+    if !users.is_empty() {
+        ui.applied().map_err(stage("controller I/O"))?;
+    }
+    Ok(())
 }
 
 /// One row of 6 Apps & profiles (v7.7 ticket 152; v7.8 ticket 74: the only profiles list):
@@ -21217,6 +21301,131 @@ mod tests {
         assert_eq!(
             action,
             Some(crate::actions::Action::SoundCombo("headset".into()))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 09: a sound combo renamed (a bad or taken name refused, nothing changed)
+    /// is followed by every control that switches to it: an Akai pad, an Xbox button and an
+    /// app profile's override; the config loads. Deleting it lists those controls; Cancel
+    /// changes nothing; Delete clears them (the Xbox button stays, unassigned) with the
+    /// combo in one save.
+    #[test]
+    fn sound_combo_renamed_everywhere_and_deleted_in_use() {
+        use crate::actions::Action;
+        use Key::*;
+        use vibeconsole_core::sound::{Combo, Named};
+        let dir = std::env::temp_dir().join(format!("vibeconsole-combo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let named = |name: &str| Named {
+            name: name.into(),
+            label: name.into(),
+        };
+        let combo = |name: &str| Combo {
+            name: name.into(),
+            speaker: named("alsa_output.x"),
+            mic: named("alsa_input.x"),
+            mode: None,
+        };
+        let uses = |name: &str| {
+            let pad = Control::from_note(10, 36).unwrap();
+            let pad =
+                Mapping::new_action(pad, mappings::Input::Pad, Action::SoundCombo(name.into()));
+            let mut button = Mapping::new_action(
+                Control::button(0),
+                mappings::Input::Pad,
+                Action::SoundCombo(name.into()),
+            )
+            .unwrap();
+            button.context = mappings::xbox_context(1, 1);
+            (pad.unwrap(), button)
+        };
+        let mut config = mappings::load_config(&path).unwrap();
+        config.sound_combos = vec![combo("headset"), combo("tv")];
+        let (pad, button) = uses("headset");
+        config.mappings = vec![pad.clone(), button];
+        config.profiles.push(mappings::Profile {
+            name: "Firefox".into(),
+            apps: vec!["firefox.desktop".into()],
+            mappings: vec![pad],
+        });
+        mappings::save_config(&path, &config).unwrap();
+        let combos_in = |action: &Action| {
+            let config = mappings::load_config(&path).unwrap();
+            let profiles = config.profiles.iter().flat_map(|p| p.mappings.clone());
+            (config.mappings.iter().cloned().chain(profiles))
+                .filter(|m| m.action == *action)
+                .count()
+        };
+        // Rename headset: "../x" refused, "tv" taken, then "hx"; Back.
+        let rename = |name: &str| {
+            let mut keys = vec![Enter, Down, Enter];
+            keys.extend([Backspace; 7]);
+            keys.extend(typed(name));
+            keys.push(Enter);
+            keys
+        };
+        let mut keys = rename("../x");
+        keys.push(Enter); // Not saved › Back
+        keys.extend(rename("tv"));
+        keys.push(Enter);
+        keys.extend(rename("hx"));
+        keys.extend([Down, Down, Down, Enter]);
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        sound_menu(&mut ui, &path).unwrap();
+        let screens = ui.screens.join("\n----\n");
+        assert!(ui.keys.is_empty(), "{screens}");
+        assert!(
+            screens.contains("a sound combo's name is letters"),
+            "{screens}"
+        );
+        assert!(
+            screens.contains("sound combo tv is taken; nothing changed"),
+            "{screens}"
+        );
+        let config = mappings::load_config(&path).unwrap();
+        let names = config
+            .sound_combos
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["hx", "tv"]);
+        assert_eq!(combos_in(&Action::SoundCombo("hx".into())), 3);
+        assert_eq!(combos_in(&Action::SoundCombo("headset".into())), 0);
+        // Delete hx: its three uses listed; Cancel keeps everything; Delete clears them.
+        let file = dir.join("mappings.json");
+        let before = std::fs::read_to_string(&file).unwrap();
+        ui.keys = [Enter, Down, Down, Enter, Enter, Down, Down, Down, Enter].into();
+        sound_menu(&mut ui, &path).unwrap();
+        let screens = ui.screens.join("\n----\n");
+        assert!(ui.keys.is_empty(), "{screens}");
+        assert!(
+            screens.contains("Delete sound combo hx?\nUsed by: "),
+            "{screens}"
+        );
+        assert!(screens.contains("profile Firefox: "), "{screens}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "Cancel");
+        ui.keys = [Enter, Down, Down, Enter, Down, Enter, Down, Down, Enter].into();
+        sound_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty());
+        let config = mappings::load_config(&path).unwrap();
+        assert_eq!(config.sound_combos, [combo("tv")]);
+        assert_eq!(combos_in(&Action::SoundCombo("hx".into())), 0);
+        assert!(config.profiles[0].mappings.is_empty());
+        let a = config
+            .mappings
+            .iter()
+            .find(|m| m.control == Control::button(0));
+        assert_eq!(
+            a.map(|m| &m.action),
+            Some(&Action::Nothing),
+            "the button stays"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
