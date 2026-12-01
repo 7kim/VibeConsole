@@ -896,6 +896,19 @@ impl Terminal {
             None => mappings::control_name(control, None, self.context, program.as_ref()),
         }
     }
+    /// v7.9 ticket 93: an Akai control's name in the hints: its place in the verified
+    /// program, else the label saved with its assignment ("Bank A Pad 2"), never the raw note
+    /// with why it is unverified. Display only.
+    fn hint_name(&self, control: Control) -> String {
+        let program = self.program();
+        match self.run_mappings.iter().find(|m| m.control == control) {
+            Some(m) if !matches!(m.input, mappings::Input::Joystick { .. }) => {
+                mappings::physical_name(control, Some(m.input), self.context, program.as_ref())
+                    .unwrap_or_else(|_| m.label.clone())
+            }
+            _ => self.name(control),
+        }
+    }
 
     /// Tiled layout for `text` in the details pane (SPEC-UI layout).
     fn screen(&self, text: &str) -> crate::screen::Screen {
@@ -5368,7 +5381,7 @@ impl Terminal {
         }
         let keys: &[(&str, &[&str])] = if menu { &MENU_KEYS } else { &SCREEN_KEYS };
         let mouse = mappings::MouseStick::Off; // the Akai has no mouse stick
-        let parts = saved_hints(&self.run_mappings, mouse, keys, |c| self.name(c));
+        let parts = saved_hints(&self.run_mappings, mouse, keys, |c| self.hint_name(c));
         format!("Akai (used last): {}", parts.join(" · "))
     }
     /// v7.8 ticket 19: the hint line while the Xbox is the device used last: the buttons
@@ -5395,7 +5408,7 @@ impl Terminal {
         xbox.retain(|m| !m.risky);
         let mouse = mappings::MouseStick::Off; // the Akai has no mouse stick
         self.page_hints = [
-            saved_hints(&akai, mouse, &PAGE_KEYS, |c| self.name(c)).join(" · "),
+            saved_hints(&akai, mouse, &PAGE_KEYS, |c| self.hint_name(c)).join(" · "),
             saved_hints(
                 &xbox,
                 self.xbox_mouse_in(config),
@@ -24553,8 +24566,8 @@ mod tests {
         let akai = ui.hints_for(true);
         assert!(akai.starts_with("Akai (used last): "), "{akai}");
         for part in [
-            format!("{} Move", ui.name(down)),
-            format!("{} Enter", ui.name(enter)),
+            format!("{} Move", ui.hint_name(down)),
+            format!("{} Enter", ui.hint_name(enter)),
             "no button for Back".into(),
             "no button for Quit".into(),
         ] {
@@ -24621,8 +24634,8 @@ mod tests {
         let akai = ui.screen("").hints;
         assert!(akai.starts_with("Akai (used last): "), "{akai}");
         for part in [
-            format!("{} Move", ui.name(down)),
-            format!("{} Enter", ui.name(enter)),
+            format!("{} Move", ui.hint_name(down)),
+            format!("{} Enter", ui.hint_name(enter)),
             "no button for Back".into(),
         ] {
             assert!(akai.contains(&part), "{part} in {akai}");
@@ -24676,7 +24689,7 @@ mod tests {
             [
                 format!(
                     "Akai: {} New line · no button for Save · no button for Cancel · no button for Editor",
-                    ui.name(enter)
+                    ui.hint_name(enter)
                 ),
                 "Xbox: Ⓐ New line · Ⓨ Save · Ⓑ Cancel · no button for Editor".into(),
             ]
@@ -24749,6 +24762,44 @@ mod tests {
         assert!(!ui.suspended && !ui.detecting && !ui.prompt_page);
         assert!(ui.output.as_ref().unwrap().keyboard.running());
         assert_eq!(std::fs::read_dir(&prompts).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 93: while the Akai program is unverified its hints (the hint bar and the
+    /// prompt page) name a pad by the label saved with it, never "Note ch… (… unverified)";
+    /// verified, by its place in the program, whatever the label says.
+    #[test]
+    fn akai_hints_name_pads_short_while_unverified() {
+        let (dir, mut ui, _ran, [_, _, enter, _]) = configure_session("short-hints");
+        let config = mappings::load_config(&dir.join("mappings.tsv")).unwrap();
+        for m in ui.run_mappings.iter_mut().filter(|m| m.control == enter) {
+            m.label = "Bank A Pad 3".into();
+        }
+        ui.midi_used = true;
+        ui.refresh_hints(&config);
+        let (akai, page) = (ui.hints_for(false), ui.page_hints());
+        assert!(
+            akai.contains("Bank A Pad 3 Enter") && !akai.contains("unverified"),
+            "{akai}"
+        );
+        assert!(
+            page[0].starts_with("Akai: Bank A Pad 3 New line ·"),
+            "{page:?}"
+        );
+        let (context, payload) = recorded_program();
+        let pad = mappings::pad_controls(&payload)[0].unwrap();
+        let mut m = Mapping::new(pad, "Escape", "tap").unwrap();
+        m.label = "Old label".into();
+        ui.run_mappings.push(m);
+        ui.context = context;
+        ui.program_snapshot = Some(payload);
+        ui.context_verified = true;
+        ui.refresh_hints(&config);
+        let akai = ui.hints_for(false);
+        assert!(
+            akai.contains("Bank A Pad 1 Back") && !akai.contains("Old label"),
+            "{akai}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -24870,7 +24921,7 @@ mod tests {
         let akai = ui.screen("").hints;
         assert!(akai.starts_with("Akai (used last): "), "{akai}");
         assert!(
-            akai.contains(&format!("{} Enter", ui.name(enter))),
+            akai.contains(&format!("{} Enter", ui.hint_name(enter))),
             "{akai}"
         );
         assert!(akai.contains("no button for Back"), "{akai}");
