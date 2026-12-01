@@ -8739,8 +8739,8 @@ fn text_entry(ui: &mut impl Ui, title: &str, initial: &str) -> Result<Option<Str
 /// v7.9 ticket 07: a controller press saved as one of those keys does the same; other
 /// presses do nothing on the page.
 fn prompt_box(ui: &mut impl Ui, title: &str, scratch: &Path) -> Result<bool> {
-    ui.prompt_page(true)?;
-    let saved = prompt_box_keys(ui, title, scratch);
+    // An open that fails (its tick can) still closes the page, so capture never outlives it.
+    let saved = (ui.prompt_page(true)).and_then(|()| prompt_box_keys(ui, title, scratch));
     let left = ui.prompt_page(false);
     let saved = saved?;
     left?;
@@ -19542,6 +19542,9 @@ mod tests {
         edit_fails: bool,
         /// v7.8 ticket 49: what each external-editor call found in its file (the draft).
         editor_saw: Vec<String>,
+        /// v7.9 ticket 07: each prompt page open (true) and close, and whether opening fails.
+        pages: Vec<bool>,
+        page_fails: bool,
         /// v7.8 ticket 52: the Akai's names, as the watcher's first scan gives them after
         /// the first key.
         late_names: Option<Vec<String>>,
@@ -19829,6 +19832,13 @@ mod tests {
                 return Err("editor exited unsuccessfully".into());
             }
             Ok(std::fs::write(path, "Review this change.\n")?)
+        }
+        fn prompt_page(&mut self, on: bool) -> Result<()> {
+            self.pages.push(on);
+            match on && self.page_fails {
+                true => Err("MIDI program follow failed".into()),
+                false => Ok(()),
+            }
         }
     }
     #[test]
@@ -35283,6 +35293,36 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(prompts.join("kept")).unwrap(),
             "rough idea"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 07: the prompt page closes on every way out: saved, after Ctrl+E's editor
+    /// (opened again, so presses made there are dropped), and when opening it fails.
+    #[test]
+    fn prompt_page_closes_even_when_opening_fails() {
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-page-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ui = Script {
+            keys: [Key::CtrlE, Key::CtrlS].into(),
+            ..Script::default()
+        };
+        edit_prompt_from(&mut ui, &dir, "review", None).unwrap();
+        assert_eq!(ui.pages, [true, true, false]);
+        ui.pages.clear();
+        ui.page_fails = true;
+        let error = edit_prompt_from(&mut ui, &dir, "review", None).unwrap_err();
+        assert!(
+            error.to_string().contains("MIDI program follow failed"),
+            "{error}"
+        );
+        assert_eq!(ui.pages, [true, false], "closed after the failed open");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("review")).unwrap(),
+            "Review this change.\n",
+            "the saved prompt stays"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
