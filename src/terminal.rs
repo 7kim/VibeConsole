@@ -14022,20 +14022,25 @@ fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
     Ok(())
 }
 
-/// v7.9 ticket 08: Delete lists every use of prompt `name`, asks, then clears those uses in
-/// one config save and removes the file only after it succeeded. Whether it was deleted.
-fn delete_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Result<bool> {
-    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
-    let names = |a: &crate::actions::Action| a.prompt_files().contains(&name);
-    let users = mappings::uses_of(&config, &names);
-    let warning = if users.is_empty() {
+/// v7.9 ticket 08 (ticket 54 reuses it): what a delete confirm says about `users`.
+fn uses_warning(users: &[String]) -> String {
+    if users.is_empty() {
         "No mapping uses it.".to_string()
     } else {
         format!(
             "Used by: {}. Deleting clears those assignments; the controls stay, unassigned.",
             users.join(", ")
         )
-    };
+    }
+}
+
+/// v7.9 ticket 08: Delete lists every use of prompt `name`, asks, then clears those uses in
+/// one config save and removes the file only after it succeeded. Whether it was deleted.
+fn delete_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Result<bool> {
+    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let names = |a: &crate::actions::Action| a.prompt_files().contains(&name);
+    let users = mappings::uses_of(&config, &names);
+    let warning = uses_warning(&users);
     if question(
         ui,
         &format!("Delete prompt {name}?\n{warning}"),
@@ -16425,15 +16430,6 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
     use crate::actions::Action;
     let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
 
-    let users = |config: &mappings::Config, name: &str| {
-        config
-            .mappings
-            .iter()
-            .chain(config.profiles.iter().flat_map(|p| p.mappings.iter()))
-            .filter(|m| m.action == Action::SavedSequence(name.into()))
-            .map(|m| format!("{} {}", mappings::program_label(m.context), m.name(None)))
-            .collect::<Vec<_>>()
-    };
     let result: Result<()> = (|| {
         if index == config.sequences.len() {
             let Some(name) = text_entry(ui, "New sequence name (letters, digits, - and _)", "")?
@@ -16500,18 +16496,24 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 mappings::save_config(path, &config)
             }
             Some(2) => {
-                let used = users(&config, &name);
-                if !used.is_empty() {
-                    return Err(format!("validation: sequence {name} is used by {}; map those to something else first", used.join(", ")).into());
-                }
+                // v7.9 ticket 54: list every use, ask, then clear them and remove the
+                // sequence in one atomic save.
+                let gone = Action::SavedSequence(name.clone());
+                let names = |a: &Action| *a == gone;
+                let users = mappings::uses_of(&config, &names);
                 if question(
                     ui,
-                    &format!("Delete sequence {name}? No pad uses it."),
+                    &format!("Delete sequence {name}?\n{}", uses_warning(&users)),
                     &strings(&["Cancel", "Delete"]),
-                )? == Some(1)
+                )? != Some(1)
                 {
-                    config.sequences.remove(index);
-                    mappings::save_config(path, &config)?;
+                    return Ok(());
+                }
+                mappings::clear_uses(&mut config, &names).map_err(stage("validation"))?;
+                config.sequences.retain(|(n, _)| *n != name);
+                mappings::save_config(path, &config).map_err(stage("config save"))?;
+                if !users.is_empty() {
+                    ui.applied().map_err(stage("controller I/O"))?;
                 }
                 Ok(())
             }
@@ -30712,10 +30714,9 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// v7 ticket 116: a saved sequence a pad uses can't be deleted (the pads are named); a
-    /// rename follows every pad using it.
+    /// v7 ticket 116: a rename follows every pad using the saved sequence.
     #[test]
-    fn a_used_saved_sequence_cannot_be_deleted_and_a_rename_follows_its_pads() {
+    fn a_saved_sequence_rename_follows_its_pads() {
         use crate::actions::{Action, Target};
         use Key::*;
         let dir = std::env::temp_dir().join(format!("vibeconsole-seq-menu-{}", std::process::id()));
@@ -30740,8 +30741,7 @@ mod tests {
         ];
         mappings::save_config(&path, &config).unwrap();
         let before = config_bytes(&path);
-        let mut keys = vec![Enter, Down, Down, Enter, Enter]; // notes -> Delete -> (refused) Back
-        keys.extend([Enter, Down, Enter]); // notes -> Rename
+        let mut keys = vec![Enter, Down, Enter]; // notes -> Rename
         keys.extend(vec![Backspace; 5]);
         keys.extend("daily".bytes().map(Character));
         keys.extend([Enter, Escape]);
@@ -30750,17 +30750,124 @@ mod tests {
             ..Default::default()
         };
         saved_sequences_menu(&mut ui, &path).unwrap();
-        let screens = ui.screens.join("\n----\n");
-        assert!(
-            screens.contains("Not saved: validation: sequence notes is used by"),
-            "{screens}"
-        );
         assert_ne!(config_bytes(&path), before, "the rename saved");
         let saved = mappings::load_config(&path).unwrap();
         assert_eq!(saved.sequences[0].0, "daily");
         assert_eq!(
             saved.mappings[0].action,
             Action::SavedSequence("daily".into())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 54: deleting a saved sequence in use lists its uses in the Default set, an
+    /// Xbox program and an app profile; Cancel and a failed save change nothing; yes clears
+    /// them (the Xbox button stays silent, not its built-in Enter) and removes the sequence in
+    /// one save.
+    #[test]
+    fn deleting_a_saved_sequence_in_use_lists_asks_and_clears_every_use() {
+        use crate::actions::{Action, Target};
+        use Key::*;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-seq-uses-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let send = |file: &str| Action::Prompt {
+            file: file.into(),
+            target: Target::Agent("claude".into()),
+            enter: true,
+        };
+        let run = || Action::SavedSequence("notes".into());
+        let map = |control, context, action| {
+            let mut m = Mapping::new_action(control, mappings::Input::Pad, action).unwrap();
+            m.context = context;
+            m
+        };
+        let pad = |note| Control::from_note(10, note).unwrap();
+        let south = Control::button(0); // built-in default: Enter
+        let xbox2 = mappings::xbox_context(2, 1);
+        let mut config = mappings::Config::default();
+        config.sequences = vec![
+            ("notes".into(), vec![send("plan")]),
+            ("keep".into(), vec![send("review")]),
+        ];
+        config.mappings = vec![
+            map(pad(36), 0, run()),
+            map(pad(37), 0, Action::SavedSequence("keep".into())), // untouched
+            map(south, xbox2, run()),
+        ];
+        config.profiles.push(mappings::Profile {
+            name: "browser".into(),
+            apps: vec!["firefox.desktop".into()],
+            mappings: vec![map(pad(38), 0, run())],
+        });
+        mappings::save_config(&path, &config).unwrap();
+        let before = config_bytes(&path);
+        // notes -> Delete -> Cancel; notes -> Delete -> Delete (fails, read-only folder) -> Back.
+        let delete = [Enter, Down, Down, Enter, Down, Enter];
+        let mut keys = vec![Enter, Down, Down, Enter, Enter];
+        keys.extend(delete);
+        keys.extend([Enter, Escape]);
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let ran = saved_sequences_menu(&mut ui, &path);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ran.unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        let shown = |ui: &Script, text: &str| ui.screens.iter().any(|s| s.contains(text));
+        assert!(
+            shown(
+                &ui,
+                "Used by: Program 1 Note ch10 #36 (Program 1 unverified), Xbox Program 2 Xbox A, profile browser: Program 1 Note ch10 #38 (Program 1 unverified)."
+            ),
+            "{:?}",
+            ui.screens.iter().find(|s| s.contains("Used by"))
+        );
+        assert!(
+            shown(&ui, "Not saved: config save:"),
+            "the failed save names its stage"
+        );
+        assert_eq!(
+            config_bytes(&path),
+            before,
+            "Cancel and the failed save change nothing"
+        );
+        assert_eq!(ui.applied, 0);
+        // Yes clears every use and removes the sequence in one save.
+        ui.keys = [delete.as_slice(), &[Escape]].concat().into();
+        saved_sequences_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert_eq!(
+            ui.applied, 1,
+            "the session uses the cleared set from the next press"
+        );
+        let saved = mappings::load_config(&path).unwrap();
+        let does = |c, context| {
+            saved
+                .mappings
+                .iter()
+                .find(|m| m.control == c && m.context == context)
+                .map(|m| m.action.clone())
+        };
+        assert_eq!(does(pad(36), 0), None, "unassigned");
+        assert_eq!(
+            does(pad(37), 0),
+            Some(Action::SavedSequence("keep".into())),
+            "others untouched"
+        );
+        assert_eq!(
+            does(south, xbox2),
+            Some(Action::Nothing),
+            "silenced, not Enter again"
+        );
+        assert!(saved.profiles[0].mappings.is_empty());
+        assert_eq!(
+            saved.sequences,
+            vec![("keep".to_string(), vec![send("review")])]
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
