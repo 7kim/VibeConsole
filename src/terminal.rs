@@ -5489,8 +5489,11 @@ impl Terminal {
     }
     /// v7.9 ticket 26: the D-pad, A, B, LB and RB drive VibeConsole's menus: its screen has
     /// focus (the terminal said so) and no Learn, Detect or prompt page captures presses.
+    /// Ticket 95: until the terminal's first focus report, the window extension's answer.
     fn menu_pad_on(&self) -> bool {
-        self.terminal_focus == Some(true) && !self.detecting && self.speed.is_none()
+        self.terminal_focus.or(self.own_focus) == Some(true)
+            && !self.detecting
+            && self.speed.is_none()
     }
     /// v7.9 ticket 26: an Xbox event for the menus. With the screen in focus, a press of the
     /// D-pad, A, B, LB or RB queues its menu key, and the event (press or release) goes no
@@ -5528,7 +5531,7 @@ impl Terminal {
         }
         let firing = self.output.is_some() && self.wanted_run && !self.suspended;
         if pressed
-            && self.terminal_focus.is_none()
+            && self.terminal_focus.or(self.own_focus).is_none()
             && !firing
             && !self.prompt_page
             && (self.original.is_some() || self.scripted())
@@ -5543,7 +5546,11 @@ impl Terminal {
     fn focus_report(&mut self, focused: bool) -> Result<()> {
         let before = self.menu_pad_on();
         self.terminal_focus = Some(focused);
-        if self.notice == FOCUS_UNAVAILABLE {
+        self.menu_pad_follows(before)
+    }
+    /// The menus' buttons changed hands (ticket 95: also by the window extension's answer).
+    fn menu_pad_follows(&mut self, before: bool) -> Result<()> {
+        if self.terminal_focus.or(self.own_focus).is_some() && self.notice == FOCUS_UNAVAILABLE {
             self.notice.clear();
         }
         if self.menu_pad_on() == before {
@@ -5706,7 +5713,9 @@ impl Terminal {
         // window" to "can't tell" (a title the extension can't report) changes nothing, and
         // released keys and paused output on every such flip.
         let before = self.own_focus.unwrap_or(self.configuring);
+        let pad = self.menu_pad_on();
         self.own_focus = own;
+        self.menu_pad_follows(pad)?;
         if own.unwrap_or(self.configuring) == before {
             return Ok(());
         }
@@ -25282,6 +25291,71 @@ mod tests {
         // A tap and a hold still work.
         assert_eq!(gesture(&mut ui, &[(true, 50), (false, 0)]), [KEY_F5]);
         assert_eq!(gesture(&mut ui, &[(true, 500), (false, 0)]), [KEY_F6]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 95: before any focus report from the terminal, the window extension's
+    /// answer decides: VibeConsole's own window in front, the D-pad and A drive a menu and fire
+    /// no mapping; another window, they fire their mappings. A report (out) then overrides the
+    /// extension from then on.
+    #[test]
+    fn menus_follow_the_extension_until_the_terminal_reports_focus() {
+        let (dir, mut ui, _ran, _) = configure_session("pad-menus-extension");
+        let mut all = ui.run_mappings.clone();
+        all.extend(ui.xbox_layout().unwrap());
+        let mut output = crate::keyboard::Output::recording(&all).unwrap();
+        output.keyboard.resume();
+        ui.output = Some(output);
+        let [a, down] = [0, 14].map(Control::button);
+        let xtap = |button| {
+            Step::Events(vec![
+                Event::Press(button),
+                Event::Release(button, crate::ReleaseType::ButtonUp),
+            ])
+        };
+        let sent = |ui: &Terminal| {
+            let recorded = &ui.output.as_ref().unwrap().recorded;
+            recorded.iter().filter(|(_, down)| *down).count()
+        };
+        let options = strings(&["one", "two", "three"]);
+        let own = ui.own_title.clone();
+        let sent_keys = |ui: &Terminal| ui.output.as_ref().unwrap().recorded.len();
+        // Each part its own menu: a menu reopens on the row last picked in it.
+        let play = |ui: &mut Terminal, title: &str, focus: &str, steps: Vec<Step>| {
+            ui.script = Some(Play {
+                steps: steps.into(),
+                focus: Some(focus.into()),
+                xbox: true, // a focus change reloads the keyboard with the Xbox layout
+                seen: sent_keys(ui), // keys fired earlier never reach this menu
+                ..Play::default()
+            });
+            choose(ui, title, &options).unwrap()
+        };
+        // VibeConsole's own window in front, no report yet: the controller drives the menu.
+        assert_eq!(
+            play(&mut ui, "One", &own, vec![xtap(down), xtap(a)]),
+            Some(1)
+        );
+        assert_eq!(sent(&ui), 0, "no mapping fired");
+        assert!(ui.notice.is_empty(), "{}", ui.notice);
+        // Another window in front: the buttons fire their mappings (their keys reach the
+        // terminal, as a typed Down and Enter would).
+        let picked = play(&mut ui, "Two", "Mozilla Firefox", vec![xtap(down), xtap(a)]);
+        assert_eq!(picked, Some(1));
+        let recorded = &ui.output.as_ref().unwrap().recorded;
+        for key in [evdev::KeyCode::KEY_DOWN, evdev::KeyCode::KEY_ENTER] {
+            assert!(recorded.contains(&(key, true)), "{recorded:?}");
+        }
+        // The terminal reports focus out: that wins over the extension from then on.
+        let before = sent(&ui);
+        let picked = play(
+            &mut ui,
+            "Three",
+            &own,
+            vec![Step::Key(Key::Focus(false)), xtap(down), xtap(a)],
+        );
+        assert_eq!(picked, Some(1));
+        assert_eq!(sent(&ui), before + 2, "the mappings fired");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
