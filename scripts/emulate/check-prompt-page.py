@@ -7,7 +7,8 @@ page (4 Prompts › New prompt › Write your own). Run after cargo build --lock
 uv run scripts/emulate/check-prompt-page.py
 
 Checks: the page names each device's New line, Save, Cancel and Editor controls; the control
-saved as Ctrl+S saves the prompt (Akai pad, Xbox Ⓨ), Enter's adds a new line (Ⓐ, a pad),
+saved as Ctrl+S saves the prompt (Akai pad, Xbox Ⓨ; v7.9 ticket 94: Menu, hinted "on release", only
+once let go), Enter's adds a new line (Ⓐ, a pad),
 Escape's cancels (Ⓑ, a pad) and saves nothing; other presses (a pad saved as F1, Ⓧ Backspace,
 the D-pad) change nothing; output.log records no key the whole time on the page. Both emulators
 are isolated (drive.py: --emulated, bwrap, recorded keys).
@@ -21,14 +22,15 @@ from akai import load_programs  # noqa: E402
 from drive import Drive  # noqa: E402
 from run import mapping  # noqa: E402
 
-GAMEPAD, Y = 239, 3  # mappings::GAMEPAD_CONTEXT, gamepad::BUTTONS' Y
+GAMEPAD, Y, MENU = 239, 3, 9  # mappings::GAMEPAD_CONTEXT, gamepad::BUTTONS' Y and Menu
 
 
 def main():
     ram = load_programs()[1]  # the program the Akai emulator selects
     pad = lambda n, keys: mapping(0, f"Bank A Pad {n}", "note", ram[0x10] + 1, ram[0x24 + 3 * (n - 1)], keys, "tap")
     mappings = [pad(1, "Ctrl+S"), pad(2, "Enter"), pad(3, "Escape"), pad(4, "F1"),
-                mapping(GAMEPAD, "Xbox Y", "button", 1, Y, "Ctrl+S", "tap")]
+                mapping(GAMEPAD, "Xbox Y", "button", 1, Y, "Ctrl+S", "tap"),
+                mapping(GAMEPAD, "Xbox Menu", "button", 1, MENU, "Ctrl+S", "tap")]
     with Drive(akai=True, xbox=True, mappings=mappings) as d:
         d.wait("Pads fire on their next press", 15)
         d.run.xbox_ready(d.xbox)
@@ -57,8 +59,8 @@ def main():
 
         sent = page("akai")
         screen = "\n".join(d.screen())
-        for hint in ["Xbox: Ⓐ New line · Ⓨ Save · Ⓑ Cancel · no button for Editor", "Akai: ",
-                     " New line · ", " Save · ", " Cancel · no button for Editor"]:
+        for hint in ["Xbox: Ⓐ New line · Ⓨ / Menu (on release) Save · Ⓑ Cancel · ", "Akai: Bank A Pad 2 New line · ",
+                     "Bank A Pad 1 Save · Bank A Pad 3 Cancel · "]:
             assert hint in screen, f"{hint!r} not on the page:\n{screen}"
         print("ok: the page names each device's New line, Save, Cancel and Editor controls")
         d.type("h", "i")
@@ -83,6 +85,17 @@ def main():
         saved("xbox", "ok")
         assert keys_since(sent) == [], keys_since(sent)
         print("ok: Xbox Ⓨ saved as Ctrl+S saved 'ok'; no key recorded")
+
+        # v7.9 ticket 94: Menu fires on release, as its hint says.
+        sent = page("menu")
+        d.type("m")
+        d.xbox.press("Menu")
+        time.sleep(0.5)
+        assert not (prompts / "menu").exists(), "Menu saved while still held"
+        d.xbox.release("Menu")
+        saved("menu", "m")
+        assert keys_since(sent) == [], keys_since(sent)
+        print("ok: Menu (on release) saved 'm' only when let go; no key recorded")
 
         for name, cancel in [("padgone", lambda: d.akai.pad(3)), ("xboxgone", lambda: d.xbox.tap("B"))]:
             sent = page(name)

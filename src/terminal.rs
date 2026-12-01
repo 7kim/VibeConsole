@@ -125,6 +125,7 @@ enum Learned {
 
 /// v7.8 ticket 19: an Xbox control's name in the hints: Ⓐ Ⓑ Ⓧ Ⓨ, LB, RB, LT, RT, View,
 /// Menu, D-pad (any direction), LS and RS; others (stick directions) by their label.
+/// v7.9 ticket 94: a View or Menu tap fires on release (`gamepad::ProgramKeys`): said so.
 fn xbox_hint_name(control: Control) -> String {
     if crate::gamepad::is_hard_trigger(control) {
         return format!("{} hard press", crate::gamepad::button_name(control.id));
@@ -140,6 +141,7 @@ fn xbox_hint_name(control: Control) -> String {
         Some("Y") => "Ⓨ".into(),
         Some("Left stick press") => "LS".into(),
         Some("Right stick press") => "RS".into(),
+        Some(name @ ("View" | "Menu")) if control.direction == 0 => format!("{name} (on release)"),
         Some(name) if name.starts_with("D-pad") => "D-pad".into(),
         Some(name) => name.into(),
         None => crate::gamepad::button_name(control.id),
@@ -24800,6 +24802,34 @@ mod tests {
             akai.contains("Bank A Pad 1 Back") && !akai.contains("Old label"),
             "{akai}"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 94: View and Menu fire on release, and every Xbox hint says so (the
+    /// prompt page and the hint bar); Ⓐ, Ⓑ and the other buttons read as before.
+    #[test]
+    fn view_and_menu_hints_say_they_fire_on_release() {
+        let (dir, mut ui, _ran, _) = configure_session("release-hints");
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::load_config(&path).unwrap();
+        for (button, key) in [(8, "Enter"), (9, "Ctrl+S")] {
+            let mut m = Mapping::new(Control::button(button), key, "tap").unwrap();
+            m.context = mappings::xbox_context(1, 1);
+            config.mappings.push(m);
+        }
+        mappings::save_config(&path, &config).unwrap();
+        let config = mappings::load_config(&path).unwrap();
+        ui.last_xbox = true;
+        ui.refresh_hints(&config);
+        assert_eq!(
+            ui.page_hints(),
+            [
+                "Xbox: Ⓐ / View (on release) New line · Menu (on release) Save · Ⓑ Cancel · no button for Editor"
+            ]
+        );
+        let bar = ui.xbox_hints_for(&config, false);
+        assert!(bar.contains("Ⓐ / View (on release) Enter"), "{bar}");
+        assert!(bar.contains("Ⓑ Back"), "{bar}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
