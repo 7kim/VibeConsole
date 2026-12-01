@@ -43,19 +43,23 @@ runs its `` !`cmd` `` step explicitly, passing supplied arguments to `tickets`.
 
 ## Status line
 
-Claude Code runs `vibeconsole statusline` (settings `statusLine`), which writes the agent's
-context file and then runs the saved command `~/.config/vibeconsole/statusline-command` =
-`~/.local/share/claude-scripts/statusline` = Orca's status hook + `tickets status`.
+Claude Code runs `vibeconsole statusline` (settings `statusLine`, `refreshInterval: 15`),
+which writes the agent's context file and then runs the saved command
+`~/.config/vibeconsole/statusline-command` = `~/.local/share/claude-scripts/statusline` =
+Orca's status hook + `tickets status`. Besides its own events, it re-runs every 15 seconds,
+so an idle session picks up ticket changes made elsewhere.
 
-Codex 0.172.0 uses the local `vibeconsole_statusline` MCP provider at
-`~/.codex/statusline/vibeconsole.py`. The user config enables
+Codex 0.172.0 uses the `tickets_statusline` MCP provider from claude-scripts
+(`~/.local/share/claude-scripts/codex-statusline.py`). The user config enables
 `features.tui_extensions_statusline` and selects the provider with
 `tui.status_line_provider`. Start a fresh CLI after changing the provider config.
+claude-scripts' `install.py` sets both up on another machine; it keeps
+`vibeconsole statusline` when it finds it and saves the tickets line as its command.
 
 The footer shows model and reasoning, approval mode, Git branch, and context used.
-In VibeConsole, it adds the working version, next ticket, triage and developer-test
-counts from `tickets status`. Ticket and branch data run again only when a file under
-`docs/` or the checked-out branch changes (checked at most once a second).
+In a project with a tracker, it adds the working version, next ticket, triage and
+developer-test counts from `tickets status`. Ticket and branch data run again only when a
+file under `docs/` or the checked-out branch changes (checked at most once a second).
 Once Codex reports context usage, `ctx` shows the percentage used and adds
 `start a new session?` above 50%, as in Claude Code.
 
