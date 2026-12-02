@@ -10613,21 +10613,47 @@ fn pick_app(ui: &mut impl Ui) -> Result<Option<String>> {
 /// mappings and loads back into the selected program only; an all-programs preset is the
 /// whole setup (mappings, app profiles and their MIDI devices) and replaces it, keeping
 /// settings. A bad or wrong-kind file is refused whole; a load says it succeeded.
+const PROGRAM: &str = ".program-preset";
+/// The preset files in `dir` (`.preset`, v7 ticket 47: `.program-preset`), sorted; files
+/// only, so a preset never reaches outside its folder.
+fn preset_files(dir: &Path) -> Vec<String> {
+    let mut files = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".preset") || name.ends_with(PROGRAM))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    files.sort();
+    files
+}
+/// v7.9 ticket 56: each saved preset whose mappings `names`, with its uses, and each preset
+/// that can't be read, as unreadable. Presets are only read, never changed.
+fn preset_uses(path: &Path, names: &dyn Fn(&crate::actions::Action) -> bool) -> Vec<String> {
+    let dir = beside(path, "presets");
+    let mut found = Vec::new();
+    for file in preset_files(&dir) {
+        let name = file.trim_end_matches(PROGRAM).trim_end_matches(".preset");
+        match mappings::load_config(&dir.join(&file)) {
+            Ok(preset) => {
+                let uses = mappings::uses_of(&preset, names);
+                if !uses.is_empty() {
+                    found.push(format!("preset {name}: {}", uses.join(", ")));
+                }
+            }
+            Err(_) => found.push(format!("preset {name}: unreadable")),
+        }
+    }
+    found
+}
+
 fn presets_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
-    const PROGRAM: &str = ".program-preset";
     loop {
         let dir = beside(path, "presets");
-        let mut files = std::fs::read_dir(&dir)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .filter(|name| name.ends_with(".preset") || name.ends_with(PROGRAM))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        files.sort();
+        let files = preset_files(&dir);
         let context = ui.context();
         let program = mappings::program_label(context);
         let mut items = files
@@ -14442,7 +14468,14 @@ fn delete_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Resul
     let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
     let names = |a: &crate::actions::Action| a.prompt_files().contains(&name);
     let users = mappings::uses_of(&config, &names);
-    let warning = uses_warning(&users);
+    let mut warning = uses_warning(&users);
+    let presets = preset_uses(path, &names);
+    if !presets.is_empty() {
+        warning.push_str(&format!(
+            "\nPresets aren't changed: their controls report a missing prompt once loaded. {}.",
+            presets.join("; ")
+        ));
+    }
     if question(
         ui,
         &format!("Delete prompt {name}?\n{warning}"),
@@ -36367,6 +36400,83 @@ mod tests {
             saved.sequences,
             vec![("notes".to_string(), vec![send("plan")])]
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 56: Delete also lists each saved preset that names the prompt, and a
+    /// preset it can't read, as unreadable; presets are only read: every preset file is the
+    /// same after the delete, which still goes through.
+    #[test]
+    fn deleting_a_prompt_lists_presets_that_name_it_and_changes_none() {
+        use crate::actions::{Action, Target};
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-prompt-presets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prompts = dir.join("prompts");
+        let presets = dir.join("presets");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::create_dir_all(&presets).unwrap();
+        std::fs::write(prompts.join("review"), "Review it.\n").unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save_config(&path, &mappings::Config::default()).unwrap();
+        let send = |file: &str| Action::Prompt {
+            file: file.into(),
+            target: Target::Agent("claude".into()),
+            enter: false,
+        };
+        let preset = |file: &str, prompt: &str| {
+            let mut config = mappings::Config::default();
+            let pad = Control::from_note(10, 36).unwrap();
+            config.mappings =
+                vec![Mapping::new_action(pad, mappings::Input::Pad, send(prompt)).unwrap()];
+            mappings::save_config(&presets.join(file), &config).unwrap();
+        };
+        preset("Stream.preset", "review");
+        preset("Other.program-preset", "plan");
+        std::fs::write(presets.join("Broken.preset"), "not a preset\n").unwrap();
+        let files = |dir: &Path| {
+            let mut files = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    (e.file_name(), std::fs::read(e.path()).unwrap())
+                })
+                .collect::<Vec<_>>();
+            files.sort();
+            files
+        };
+        let before = files(&presets);
+        // review -> Delete -> Delete -> (back at the list) Esc.
+        let mut ui = Script {
+            keys: [Enter, Down, Down, Enter, Down, Enter, Escape].into(),
+            ..Default::default()
+        };
+        prompts_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        let asked = ui
+            .screens
+            .iter()
+            .find(|s| s.contains("Delete prompt review?"))
+            .unwrap();
+        assert!(asked.contains("No mapping uses it."), "{asked}");
+        assert!(
+            asked.contains(
+                "Presets aren't changed: their controls report a missing prompt once loaded."
+            ),
+            "{asked}"
+        );
+        assert!(
+            asked.contains("preset Stream: Program 1 Note ch10 #36"),
+            "{asked}"
+        );
+        assert!(asked.contains("preset Broken: unreadable"), "{asked}");
+        assert!(
+            !asked.contains("Other"),
+            "a preset that doesn't name it: {asked}"
+        );
+        assert!(!prompts.join("review").exists(), "deleted all the same");
+        assert_eq!(files(&presets), before, "no preset changed");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
