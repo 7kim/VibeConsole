@@ -4454,6 +4454,74 @@ pub fn save(path: &Path, mappings: &[Mapping]) -> Result<()> {
     save_config(path, &config)
 }
 
+/// v7.9 ticket 59: the assignments on Xbox `layer` in every program and app profile, as
+/// "Xbox controller, layer 3 A: F10". With `clash`, only those whose control is also assigned
+/// on layer `clash` of the same program, in the same list (Default or one profile).
+pub fn layer_uses(config: &Config, layer: u8, clash: Option<u8>) -> Vec<String> {
+    let at =
+        |m: &Mapping, l: u8| (xbox_program(m.context)).and_then(|(p, ml)| (ml == l).then_some(p));
+    let lists = std::iter::once((String::new(), &config.mappings))
+        .chain((config.profiles.iter()).map(|p| (format!("profile {}: ", p.name), &p.mappings)));
+    let mut uses = Vec::new();
+    for (prefix, list) in lists {
+        uses.extend(
+            (list.iter())
+                .filter(|m| match (at(m, layer), clash) {
+                    (Some(p), Some(c)) => list
+                        .iter()
+                        .any(|o| o.control == m.control && at(o, c) == Some(p)),
+                    (found, None) => found.is_some(),
+                    (None, _) => false,
+                })
+                .map(|m| format!("{prefix}{} {}", program_label(m.context), m.name(None))),
+        );
+    }
+    uses
+}
+/// v7.9 ticket 59: removes Xbox layer `layer` (2–8) and its button. Its assignments, in every
+/// program and app profile, move to layer `to` (numbered as before the removal), replacing
+/// what that layer has on the same control, or are cleared (`None`). The layers above move
+/// down one, keeping their buttons and assignments. The caller saves (and validates) once.
+pub fn remove_layer(config: &mut Config, layer: u8, to: Option<u8>) -> Result<()> {
+    let n = config.tuning.layers.len() + 1;
+    if !(2..=n).contains(&usize::from(layer))
+        || to.is_some_and(|t| t == layer || !(1..=n).contains(&usize::from(t)))
+    {
+        return Err(format!("layer {layer}: no such layer to remove (or to move to)").into());
+    }
+    config.tuning.layers.remove(usize::from(layer) - 2);
+    let down = |l: u8| if l > layer { l - 1 } else { l };
+    let fix = |list: &mut Vec<Mapping>| {
+        if let Some(to) = to {
+            let moving = (list.iter())
+                .filter_map(|m| {
+                    let (p, l) = xbox_program(m.context)?;
+                    (l == layer).then_some((p, m.control))
+                })
+                .collect::<Vec<_>>();
+            list.retain(|m| {
+                !xbox_program(m.context)
+                    .is_some_and(|(p, l)| l == to && moving.contains(&(p, m.control)))
+            });
+        }
+        list.retain_mut(|m| match xbox_program(m.context) {
+            Some((p, l)) if l == layer => {
+                to.map(|t| m.context = xbox_context(p, down(t))).is_some()
+            }
+            Some((p, l)) => {
+                m.context = xbox_context(p, down(l));
+                true
+            }
+            None => true,
+        });
+    };
+    fix(&mut config.mappings);
+    for profile in &mut config.profiles {
+        fix(&mut profile.mappings);
+    }
+    Ok(())
+}
+
 /// v7.8 ticket 23: nothing is assigned to a layer button in any Xbox program or profile
 /// (it switches layers; the old one is mappable). Names where it is, so they can be moved.
 /// v7.9 ticket 11: and no layer without a layer button holds assignments.
@@ -6217,6 +6285,62 @@ mod tests {
         let mut bad = config.clone();
         bad.xbox_names[0] = "a\tb".into();
         assert!(serialize_config(&bad).is_err());
+    }
+
+    /// v7.9 ticket 59: removing layer 3 of 4, its assignments moved to layer 2, saves a config
+    /// that loads as is: layer 4 is layer 3 with its button and assignments (Default and app
+    /// profile), and no assignment sits on a layer without a button.
+    #[test]
+    fn a_removed_layer_round_trips_with_no_assignment_on_a_layer_without_a_button() {
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-remove-layer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let on = |button, key: &str, program, layer| {
+            let mut m = Mapping::new(Control::button(button), key, "tap").unwrap();
+            m.context = xbox_context(program, layer);
+            m
+        };
+        let mut config = Config::default();
+        config.tuning.layers = vec![4, 5, 6]; // LB, RB, LT
+        config.mappings = vec![on(0, "F10", 1, 3), on(1, "F11", 1, 4), on(0, "F12", 2, 3)];
+        config.profiles.push(Profile {
+            name: "web".into(),
+            apps: vec!["firefox.desktop".into()],
+            mappings: vec![on(2, "F9", 1, 4)],
+        });
+        save_config(&path, &config).unwrap();
+        remove_layer(&mut config, 3, Some(2)).unwrap();
+        save_config(&path, &config).unwrap();
+        let loaded = load_config(&path).unwrap();
+        assert_eq!(loaded.tuning.layers, [4, 6], "LT is the layer 3 button");
+        let placed = |ms: &[Mapping]| {
+            let mut v = (ms.iter())
+                .map(|m| (xbox_program(m.context).unwrap(), m.keys.join("+")))
+                .collect::<Vec<_>>();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            placed(&loaded.mappings),
+            [
+                ((1, 2), "F10".to_string()),
+                ((1, 3), "F11".into()),
+                ((2, 2), "F12".into())
+            ]
+        );
+        assert_eq!(
+            placed(&loaded.profiles[0].mappings),
+            [((1, 3), "F9".into())]
+        );
+        assert!(
+            (loaded.mappings.iter())
+                .chain(&loaded.profiles[0].mappings)
+                .all(|m| usize::from(xbox_program(m.context).unwrap().1)
+                    <= 1 + loaded.tuning.layers.len())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// v7 ticket 111: a silenced default (`nothing`) round-trips in v23; an older file can't
