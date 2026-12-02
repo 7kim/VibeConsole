@@ -25092,6 +25092,7 @@ mod tests {
         m.context = mappings::xbox_context(1, 1);
         config.mappings.push(m);
         mappings::save_config(&path, &config).unwrap();
+        stand_in(&mut ui); // ticket 57: its presses go through the session's tick
         ui.midi_used = true;
         ui.last_xbox = true;
         ui.refresh_hints(&mappings::load_config(&path).unwrap());
@@ -25108,12 +25109,7 @@ mod tests {
         let prompts = dir.join("prompts");
         std::fs::create_dir_all(&prompts).unwrap();
         let [a, b, x, dpad_down] = [0, 1, 2, 14].map(Control::button);
-        let xtap = |button| {
-            Step::Events(vec![
-                Event::Press(button),
-                Event::Release(button, crate::ReleaseType::ButtonUp),
-            ])
-        };
+        let xtap = Step::XboxTap;
         let typed = |c: u8| Step::Key(Key::Character(c));
         let before = ui.output.as_ref().unwrap().recorded.len();
         ui.script = Some(Play {
