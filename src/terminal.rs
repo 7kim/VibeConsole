@@ -5269,10 +5269,7 @@ impl Terminal {
         } else {
             Vec::new()
         };
-        let pad = self.gamepad.is_some();
-        #[cfg(test)]
-        let pad = pad || self.script.as_ref().is_some_and(|play| play.xbox);
-        if pad {
+        if self.gamepad.is_some() {
             all.extend(self.xbox_layout()?);
         }
         // v7 ticket 112: Shift, Ctrl, Alt or Super alone never type into VibeConsole. v7.7
@@ -5808,18 +5805,8 @@ impl Terminal {
     }
     fn open_gamepad(&mut self) {
         match crate::gamepad::Pad::open() {
-            Ok(mut pad) => {
-                if let Ok(config) = mappings::load_config(&self.path) {
-                    pad.tuning = config.tuning.clone();
-                    pad.set_gestures(&config.mappings);
-                    pad.set_hard_triggers(&self.xbox_layout_in(&config));
-                }
-                if let Some(name) = pad.connected().first() {
-                    self.notice = format!("Xbox controller ready: {name}");
-                    self.xbox_notice = self.notice.clone();
-                }
-                self.xbox_link = link_text(&pad.details());
-                self.gamepad = Some(pad);
+            Ok(pad) => {
+                self.use_gamepad(pad);
                 self.open_button_light();
             }
             Err(error) => {
@@ -5827,6 +5814,21 @@ impl Terminal {
                 self.xbox_notice = self.notice.clone();
             }
         }
+    }
+    /// A controller opened (v7.9 ticket 57: or a test's stand-in): this program's tuning
+    /// (ticket 10: its own mouse stick), the saved gestures and hard triggers.
+    fn use_gamepad(&mut self, mut pad: crate::gamepad::Pad) {
+        if let Ok(config) = mappings::load_config(&self.path) {
+            pad.tuning = config.tuning_in(self.xbox_program);
+            pad.set_gestures(&config.mappings);
+            pad.set_hard_triggers(&self.xbox_layout_in(&config));
+        }
+        if let Some(name) = pad.connected().first() {
+            self.notice = format!("Xbox controller ready: {name}");
+            self.xbox_notice = self.notice.clone();
+        }
+        self.xbox_link = link_text(&pad.details());
+        self.gamepad = Some(pad);
     }
     /// v7.8 ticket 72: a status notice (detecting the program, waiting to detect it) keeps the
     /// Xbox controller's notice in front while that notice is still showing; a notice set in
@@ -25181,19 +25183,11 @@ mod tests {
     #[test]
     fn menus_follow_the_controller_while_the_screen_has_focus() {
         let (dir, mut ui, _ran, _) = configure_session("pad-menus");
-        // The built-in Xbox layout (A Enter, B Escape, the D-pad's arrows) on the keyboard.
-        let mut all = ui.run_mappings.clone();
-        all.extend(ui.xbox_layout().unwrap());
-        let mut output = crate::keyboard::Output::recording(&all).unwrap();
-        output.keyboard.resume();
-        ui.output = Some(output);
+        // A stand-in controller (ticket 57) with the built-in layout (A Enter, B Escape, the
+        // D-pad's arrows) on the session's keyboard.
+        stand_in(&mut ui);
         let [a, b, down, lb, rb] = [0, 1, 14, 4, 5].map(Control::button);
-        let xtap = |button| {
-            Step::Events(vec![
-                Event::Press(button),
-                Event::Release(button, crate::ReleaseType::ButtonUp),
-            ])
-        };
+        let xtap = Step::XboxTap; // through the stand-in and the session's tick
         let sent = |ui: &Terminal| {
             let recorded = &ui.output.as_ref().unwrap().recorded;
             recorded.iter().filter(|(_, down)| *down).count()
@@ -25242,10 +25236,10 @@ mod tests {
     /// v7.9 ticket 88: a running session with X's tap, hold and double-tap fires the
     /// double-tap on a second press within the double-tap time, every time, and never the
     /// tap; the same right after the double-tap is saved in Configure, without a restart.
-    /// Each press goes through the session's Xbox path (`xbox_change`) and `tick`.
+    /// Ticket 57: each press comes from a stand-in controller, read by the session's `tick`.
     #[test]
     fn an_xbox_double_tap_fires_in_a_running_session_and_after_a_save() {
-        use crate::gamepad::{Change, Press, with_press};
+        use crate::gamepad::{Press, with_press};
         const KEY_F5: evdev::KeyCode = evdev::KeyCode::KEY_F5;
         const KEY_F6: evdev::KeyCode = evdev::KeyCode::KEY_F6;
         const KEY_F7: evdev::KeyCode = evdev::KeyCode::KEY_F7;
@@ -25261,15 +25255,7 @@ mod tests {
             }
             mappings::save_config(&path, &config).unwrap();
         };
-        let press = |ui: &mut Terminal, down: bool| {
-            let event = if down {
-                Event::Press(x)
-            } else {
-                Event::Release(x, crate::ReleaseType::ButtonUp)
-            };
-            ui.xbox_change(Change::Event(event)).unwrap();
-            ui.tick().unwrap();
-        };
+        let press = |ui: &mut Terminal, down: bool| xbox(ui, x, down);
         // What X sent (keys down) once the double-tap time is over.
         let gesture = |ui: &mut Terminal, steps: &[(bool, u64)]| {
             let before = ui.output.as_ref().unwrap().recorded.len();
@@ -25289,11 +25275,7 @@ mod tests {
         };
         let double = [(true, 50), (false, 100), (true, 50), (false, 0)];
         save(&[(Press::Tap, "F5"), (Press::Hold, "F6")]);
-        ui.script = Some(Play {
-            xbox: true,
-            ..Play::default()
-        });
-        ui.reload_keyboard().unwrap(); // the session's keyboard, with the Xbox layout
+        stand_in(&mut ui);
         assert!(ui.output.as_ref().unwrap().keyboard.running());
         // No double-tap saved yet: two quick presses are two taps.
         assert_eq!(gesture(&mut ui, &double), [KEY_F5, KEY_F5]);
@@ -25334,18 +25316,9 @@ mod tests {
     #[test]
     fn menus_follow_the_extension_until_the_terminal_reports_focus() {
         let (dir, mut ui, _ran, _) = configure_session("pad-menus-extension");
-        let mut all = ui.run_mappings.clone();
-        all.extend(ui.xbox_layout().unwrap());
-        let mut output = crate::keyboard::Output::recording(&all).unwrap();
-        output.keyboard.resume();
-        ui.output = Some(output);
+        stand_in(&mut ui); // ticket 57
         let [a, down] = [0, 14].map(Control::button);
-        let xtap = |button| {
-            Step::Events(vec![
-                Event::Press(button),
-                Event::Release(button, crate::ReleaseType::ButtonUp),
-            ])
-        };
+        let xtap = Step::XboxTap; // through the stand-in and the session's tick
         let sent = |ui: &Terminal| {
             let recorded = &ui.output.as_ref().unwrap().recorded;
             recorded.iter().filter(|(_, down)| *down).count()
@@ -25358,7 +25331,6 @@ mod tests {
             ui.script = Some(Play {
                 steps: steps.into(),
                 focus: Some(focus.into()),
-                xbox: true, // a focus change reloads the keyboard with the Xbox layout
                 seen: sent_keys(ui), // keys fired earlier never reach this menu
                 ..Play::default()
             });
@@ -25389,6 +25361,97 @@ mod tests {
         );
         assert_eq!(picked, Some(1));
         assert_eq!(sent(&ui), before + 2, "the mappings fired");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 57: a stand-in controller drives a running session through its own tick.
+    /// Program 1 moves the pointer with the right stick and Program 3 has no mouse stick;
+    /// both save right stick left as F8. The program switch (View + RB, then View + LB) hands
+    /// the controller each program's stick: the push fires F8 in Program 3 only. A press
+    /// while paused (View + Menu) fires nothing and doesn't replay on resume; a button held
+    /// across a layer change (LB) is let go, and its release fires nothing.
+    #[test]
+    fn a_stand_in_controller_switches_programs_and_follows_the_press_rules() {
+        use evdev::KeyCode;
+        let (dir, mut ui, _ran, _) = configure_session("stand-in");
+        let path = dir.join("mappings.tsv");
+        let right_stick_left = Control::button(crate::gamepad::STICK_BASE + 6);
+        let [x, lb, rb, view, menu] = [2, 4, 5, 8, 9].map(Control::button);
+        let mut config = mappings::load_config(&path).unwrap();
+        for (control, key, context) in [
+            (right_stick_left, "F8", mappings::xbox_context(1, 1)),
+            (right_stick_left, "F8", mappings::xbox_context(3, 1)),
+            (x, "F5", mappings::xbox_context(1, 1)),
+            (x, "F6", mappings::xbox_context(1, 2)),
+        ] {
+            let mut m = Mapping::new(control, key, "tap").unwrap();
+            m.context = context;
+            config.mappings.push(m);
+        }
+        config.xbox_mouse[0] = mappings::MouseStick::Right;
+        config.xbox_mouse[2] = mappings::MouseStick::Off;
+        mappings::save_config(&path, &config).unwrap();
+        assert!(config.tuning.layers.contains(&lb.id), "LB holds layer 2");
+        stand_in(&mut ui);
+        let sent = |ui: &Terminal| {
+            let recorded = &ui.output.as_ref().unwrap().recorded;
+            (recorded.iter())
+                .filter(|(_, down)| *down)
+                .map(|(key, _)| *key)
+                .collect::<Vec<_>>()
+        };
+        let push = |ui: &mut Terminal| {
+            let before = sent(ui).len();
+            let pad = ui.gamepad.as_mut().unwrap();
+            pad.stand_in_stick(1, -1.0, 0.0);
+            pad.stand_in_stick(1, 0.0, 0.0);
+            ui.tick().unwrap();
+            sent(ui)[before..].to_vec()
+        };
+        let pick = |ui: &mut Terminal, with: Control| {
+            for (button, down) in [(view, true), (with, true), (with, false), (view, false)] {
+                xbox(ui, button, down);
+            }
+        };
+        // Program 1 from the start: the right stick is the mouse, so the push sends no key.
+        assert_eq!(push(&mut ui), []);
+        pick(&mut ui, rb);
+        assert_eq!(ui.xbox_program, 3);
+        assert_eq!(
+            push(&mut ui),
+            [KeyCode::KEY_F8],
+            "Program 3: the stick's mapping"
+        );
+        pick(&mut ui, lb);
+        assert_eq!(ui.xbox_program, 1);
+        assert_eq!(push(&mut ui), [], "Program 1: the mouse again");
+        // Paused by View + Menu: X fires nothing, and nothing replays on resume.
+        let before = sent(&ui).len();
+        for (button, down) in [(view, true), (menu, true), (menu, false), (view, false)] {
+            xbox(&mut ui, button, down);
+        }
+        assert!(!ui.output.as_ref().unwrap().keyboard.running(), "paused");
+        xbox(&mut ui, x, true);
+        resume(&mut ui);
+        ui.tick().unwrap();
+        xbox(&mut ui, x, false);
+        assert_eq!(sent(&ui)[before..], [], "nothing while paused or after");
+        xbox(&mut ui, x, true);
+        xbox(&mut ui, x, false);
+        assert_eq!(
+            sent(&ui)[before..],
+            [KeyCode::KEY_F5],
+            "the next press fires"
+        );
+        // X held across LB (layer 2): its release fires nothing; the next press is layer 2's.
+        let before = sent(&ui).len();
+        xbox(&mut ui, x, true);
+        xbox(&mut ui, lb, true);
+        xbox(&mut ui, x, false);
+        xbox(&mut ui, x, true);
+        xbox(&mut ui, x, false);
+        xbox(&mut ui, lb, false);
+        assert_eq!(sent(&ui)[before..], [KeyCode::KEY_F5, KeyCode::KEY_F6]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -36564,6 +36627,9 @@ mod tests {
         Events(Vec<Event>),
         /// v7.9 ticket 26: real time passes (a button held).
         Sleep(Duration),
+        /// v7.9 ticket 57: the stand-in controller's button pressed and let go; the session's
+        /// next tick reads both.
+        XboxTap(Control),
     }
     #[derive(Default)]
     pub(super) struct Play {
@@ -36581,9 +36647,6 @@ mod tests {
         pub(super) focus: Option<String>,
         /// v7.7 ticket 257: tmux has no server: every tmux command fails.
         pub(super) tmux_down: bool,
-        /// v7.9 ticket 88: an Xbox controller is connected (none is opened): the keyboard
-        /// takes the Xbox layout, as `with_gamepad` does with one.
-        pub(super) xbox: bool,
     }
     impl Terminal {
         pub(super) fn scripted_key(&mut self) -> Result<Option<Key>> {
@@ -36613,6 +36676,12 @@ mod tests {
                 Step::Events(events) => self.handle_events(events).map(|()| None),
                 Step::Sleep(time) => {
                     std::thread::sleep(time);
+                    Ok(None)
+                }
+                Step::XboxTap(button) => {
+                    let pad = self.gamepad.as_mut().expect("a stand-in controller");
+                    pad.stand_in_button(button, true);
+                    pad.stand_in_button(button, false);
                     Ok(None)
                 }
             }
@@ -36661,6 +36730,18 @@ mod tests {
         ui.wanted_run = true;
         ui.suspended = false;
         (dir, ui, ran, pads)
+    }
+    /// v7.9 ticket 57: a stand-in Xbox controller, taken as `open_gamepad` takes a real one
+    /// (never its light), then the session's keyboard with its layout.
+    fn stand_in(ui: &mut Terminal) {
+        ui.use_gamepad(crate::gamepad::Pad::stand_in());
+        ui.reload_keyboard().unwrap();
+        assert!(ui.output.as_ref().unwrap().keyboard.running());
+    }
+    /// The stand-in's `button` goes down or up; the session's next tick reads it.
+    fn xbox(ui: &mut Terminal, button: Control, down: bool) {
+        ui.gamepad.as_mut().unwrap().stand_in_button(button, down);
+        ui.tick().unwrap();
     }
     /// ▶ Resume as `configure_session` starts the run: `run_mode` would open the real MIDI.
     fn resume(ui: &mut Terminal) {
