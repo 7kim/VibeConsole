@@ -12757,8 +12757,8 @@ fn profile_menu(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
 /// through pkexec (`vibeconsole xbox-driver <xpad|xone>`), which asks for the password.
 /// Afterwards it says which driver holds the controller now.
 /// v7.9 ticket 16: by link. USB offers xpad and xone; Bluetooth shows the driver in use
-/// (xpadneo) with nothing to switch. The link and driver are read again just before the
-/// switch and after it, never assumed.
+/// (xpadneo) with nothing to switch; v7.9 ticket 70: so does the USB dongle (xone only).
+/// The link and driver are read again just before the switch and after it, never assumed.
 fn driver_menu(ui: &mut impl Ui) -> Result<()> {
     let driver = loop {
         let (link, now) = ui.xbox_link();
@@ -12774,6 +12774,19 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
                 &format!(
                     "Xbox driver on Bluetooth: {driver} in use{only}. Nothing to switch on \
                      Bluetooth; plug in the USB cable to choose xpad or xone."
+                ),
+                &strings(&["Back"]),
+            )?;
+            return Ok(());
+        }
+        // v7.9 ticket 70: the dongle works only with xone (xpad has no dongle driver).
+        if link == Some("USB dongle") {
+            choose(
+                ui,
+                &format!(
+                    "Xbox driver on the USB dongle: {} in use. The dongle works only with xone, \
+                     so there is nothing to switch; plug in the USB cable to choose xpad or xone.",
+                    now.as_deref().unwrap_or("an unknown driver")
                 ),
                 &strings(&["Back"]),
             )?;
@@ -13103,6 +13116,10 @@ fn tuning_items(ui: &impl Ui, config: &mappings::Config) -> Vec<String> {
         match ui.xbox_link() {
             (Some("Bluetooth"), driver) => format!(
                 "Xbox driver: {} (Bluetooth)",
+                driver.as_deref().unwrap_or("unknown")
+            ),
+            (Some("USB dongle"), driver) => format!(
+                "Xbox driver: {} (USB dongle; the dongle needs xone)",
                 driver.as_deref().unwrap_or("unknown")
             ),
             (link, Some(driver)) => format!(
@@ -29081,6 +29098,42 @@ mod tests {
             "{page}"
         );
         assert!(ui.ran.is_empty(), "nothing runs on Bluetooth: {:?}", ui.ran);
+
+        // v7.9 ticket 70: the USB dongle: xone in use, the dongle works only with xone.
+        let dongle = sys("dongle", "usb1/1-2:1.0", "0006", "xone-dongle");
+        let mut ui = Script {
+            keys: tuning(&[Enter]).into(),
+            sys: Some(dongle),
+            ..Default::default()
+        };
+        settings_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.contains("Xbox driver: xone (USB dongle; the dongle needs xone)")),
+            "{:?}",
+            ui.screens
+        );
+        let page = ui
+            .screens
+            .iter()
+            .find(|s| s.starts_with("Xbox driver on the USB dongle"))
+            .expect("the dongle driver page");
+        assert!(page.contains("xone in use"), "{page}");
+        assert!(page.contains("works only with xone"), "{page}");
+        assert!(page.contains("nothing to switch"), "{page}");
+        assert!(
+            !page
+                .lines()
+                .any(|l| l.trim() == "xpad" || l.trim() == "xone"),
+            "{page}"
+        );
+        assert!(
+            ui.ran.is_empty(),
+            "nothing runs on the dongle: {:?}",
+            ui.ran
+        );
 
         // USB: xpad in use, xpad and xone offered.
         let usb = sys("usb", "usb2/2-1:1.0", "0003", "xpad");

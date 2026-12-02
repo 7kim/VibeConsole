@@ -1676,7 +1676,8 @@ const XONE_OFF: &str = "xone-blacklist.conf.vibeconsole-off";
 /// both. Unloading the old modules is best effort: one still in use stays loaded, bound to
 /// nothing. A failed load binds the controller back to the old driver. `etc` is
 /// /etc/modprobe.d, `usb` /sys/bus/usb/drivers, `loaded` the text of /proc/modules. Never
-/// installs, builds or signs a driver. Errors name their stage.
+/// installs, builds or signs a driver. Errors name their stage. v7.9 ticket 70: xpad is
+/// refused while the xone dongle holds an interface (the dongle works only with xone).
 pub fn switch_driver(
     driver: &str,
     etc: &std::path::Path,
@@ -1691,21 +1692,29 @@ pub fn switch_driver(
     if driver == "xone" && !xone_installed {
         return Err("xbox-driver: unavailable: xone isn't installed (github.com/dlundqvist/xone; install it yourself)".into());
     }
+    let bound = |dir: &str| {
+        let mut interfaces = std::fs::read_dir(usb.join(dir))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.contains(':'))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        interfaces.sort();
+        interfaces
+    };
+    // v7.9 ticket 70: the xone dongle has no xpad driver; refuse before anything changes.
+    if driver == "xpad" && !bound("xone-dongle").is_empty() {
+        return Err("xbox-driver: link: unavailable while the USB dongle is in use: it works only with xone, and xpad would turn it off; nothing changed".into());
+    }
     let (old, from, to, module) = if driver == "xpad" {
         ("xone", "xone-wired", "xpad", "xpad")
     } else {
         ("xpad", "xpad", "xone-wired", "xone_wired")
     };
-    let mut interfaces = std::fs::read_dir(usb.join(from))
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|name| name.contains(':'))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    interfaces.sort();
+    let interfaces = bound(from);
     let attach = |dir: &str, file: &str| {
         for interface in &interfaces {
             std::fs::write(usb.join(dir).join(file), interface)?;
@@ -4119,6 +4128,36 @@ mod tests {
                 .contains("xone isn't installed")
         );
         assert!(switch_driver("rm -rf", &etc, &usb, "", true, &mut never).is_err());
+
+        // v7.9 ticket 70: on the USB dongle xpad is refused before anything is unbound, run
+        // or written; the dongle works only with xone.
+        std::fs::create_dir_all(usb.join("xone-dongle")).unwrap();
+        std::fs::write(usb.join("xone-dongle").join("1-2:1.0"), "").unwrap();
+        std::fs::write(usb.join("xone-wired").join("1-1:1.0"), "").unwrap();
+        for dir in ["xone-wired", "xpad", "xone-dongle"] {
+            std::fs::remove_file(usb.join(dir).join("unbind")).ok();
+        }
+        let snapshot = || {
+            std::fs::read_dir(&etc)
+                .unwrap()
+                .flatten()
+                .map(|e| (e.file_name(), std::fs::read(e.path()).unwrap()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let etc_before = snapshot();
+        let error = switch_driver("xpad", &etc, &usb, loaded, true, &mut never)
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("xbox-driver: link:"), "{error}");
+        assert!(
+            error.contains("USB dongle") && error.contains("only with xone"),
+            "{error}"
+        );
+        assert!(error.contains("nothing changed"), "{error}");
+        assert_eq!(etc_before, snapshot());
+        for dir in ["xone-wired", "xpad", "xone-dongle"] {
+            assert!(!usb.join(dir).join("unbind").exists(), "{dir} unbound");
+        }
         assert_eq!(
             headset_card_id(
                 " 0 [Chroma         ]: USB-Audio - Razer Nommo Chroma\n 3 [Headset        ]: xone-gip-headse - Microsoft Xbox Headset\n"
