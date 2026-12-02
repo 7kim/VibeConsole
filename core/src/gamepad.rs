@@ -1835,7 +1835,12 @@ pub fn run_program() -> Runner {
             .output()
             .map_err(|e| format!("{program}: {e}"))?;
         if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
+            // A refusal some programs print on stdout (Orca's JSON) is kept when stderr is empty.
+            let err = String::from_utf8_lossy(if output.stderr.is_empty() {
+                &output.stdout
+            } else {
+                &output.stderr
+            });
             return Err(format!("{program}: {}", err.trim()).into());
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
