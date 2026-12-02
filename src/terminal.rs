@@ -25506,6 +25506,41 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 53: hints leave out the active program's mouse stick only: Program 1
+    /// moves the pointer with the right stick, Program 2 has no mouse stick, and the right
+    /// stick's Escape direction shows in Program 2's hints alone.
+    #[test]
+    fn hints_follow_the_active_programs_mouse_stick() {
+        let (dir, mut ui, _ran, _) = configure_session("program-mouse-hints");
+        let path = dir.join("mappings.tsv");
+        let right_stick_left = Control::button(crate::gamepad::STICK_BASE + 6);
+        let mut config = mappings::load_config(&path).unwrap();
+        for program in [1, 2] {
+            let mut m = Mapping::new(right_stick_left, "Escape", "tap").unwrap();
+            m.context = mappings::xbox_context(program, 1);
+            config.mappings.push(m);
+        }
+        config.xbox_mouse[0] = mappings::MouseStick::Right;
+        config.xbox_mouse[1] = mappings::MouseStick::Off;
+        mappings::save_config(&path, &config).unwrap();
+        let hints = |ui: &mut Terminal| {
+            // The next status refresh, as the running session does every 500 ms.
+            ui.status_at = Instant::now() - Duration::from_secs(1);
+            ui.tick().unwrap();
+            ui.xbox_used(&Event::Press(Control::button(0)));
+            ui.screen("").hints
+        };
+        let one = hints(&mut ui);
+        assert!(!one.contains("Right stick"), "Program 1: {one}");
+        ui.set_xbox_program(2).unwrap(); // as View + RB picks it
+        let two = hints(&mut ui);
+        assert!(two.contains("Right stick left Back"), "Program 2: {two}");
+        ui.set_xbox_program(1).unwrap();
+        let one = hints(&mut ui);
+        assert!(!one.contains("Right stick"), "Program 1 again: {one}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 06: every hint is looked up from what the user saved, per device: Y saved
     /// as Escape shows Ⓨ Back and A as Enter Ⓐ Enter; the mouse stick is never named; a key
     /// nothing is saved as says "no button for …"; a save changes the hints on the next
