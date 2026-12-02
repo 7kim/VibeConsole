@@ -10841,10 +10841,18 @@ fn starter_packs(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let programs = (1..=mappings::XBOX_PROGRAMS)
         .map(|p| mappings::xbox_program_name(&config, p))
         .collect::<Vec<_>>();
+    // v7.9 ticket 66: the program in use is marked.
+    let rows = (1..)
+        .zip(&programs)
+        .map(|(p, name)| match p == ui.xbox_program() {
+            true => format!("{name} (in use)"),
+            false => name.clone(),
+        })
+        .collect::<Vec<_>>();
     let Some(at) = choose(
         ui,
         &format!("Install {name} into which Xbox program?"),
-        &programs,
+        &rows,
     )?
     else {
         return Ok(());
@@ -10858,6 +10866,21 @@ fn starter_packs(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let (next, added, replaced) = mappings::install_pack(&config, &pack_mappings)
         .map_err(|e| format!("validation: {name} pack refused: {e}; nothing saved"))?;
     let mut text = format!("Install {name} into {} (layer 1)?", programs[at]);
+    // v7.9 ticket 66: a key the menus need that no Xbox button in this program's layer 1
+    // would send after the install (one did before), looked up as the hints are. First, so
+    // a long page cuts the lists, never the warning.
+    let saved_as = |config: &mappings::Config, key: &str| {
+        let layout = crate::gamepad::layout_in(&config.mappings, program);
+        !mappings::controls_saved_as(&layout, &[key], config.xbox_mouse[at]).is_empty()
+    };
+    for (key, need) in [("Enter", "confirm"), ("Escape", "go back")] {
+        if saved_as(&config, key) && !saved_as(&next, key) {
+            text += &format!(
+                "\n⚠ After this, no Xbox button is {key} in {}: you'll need the keyboard to {need} in VibeConsole's menus.",
+                programs[at]
+            );
+        }
+    }
     for (heading, rows) in [
         ("Adds", &added),
         ("Replaces", &replaced),
@@ -20673,6 +20696,7 @@ mod tests {
         let mut ui = Script {
             keys: [&to_install[..], &[Enter, Escape]].concat().into(), // Cancel
             gsettings: Some(gnome_50),
+            rows: Some(40), // ticket 66's warnings come first; the whole page fits
             ..Default::default()
         };
         presets_menu(&mut ui, &path).unwrap();
@@ -20755,6 +20779,68 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("mappings.json")).unwrap(),
             kept
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 66: before Install, a pack warns when no Xbox button in that program's
+    /// layer 1 would be Enter, or none Escape, after it: Desktop both, Text editing and
+    /// Browser for Firefox Escape, Browser for Chrome neither. The program list marks the
+    /// program in use. Cancel saves nothing.
+    #[test]
+    fn a_starter_pack_warns_before_it_takes_away_enter_or_escape() {
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-packs-66-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let before = std::fs::read_to_string(dir.join("mappings.json")).unwrap();
+        let escape = "⚠ After this, no Xbox button is Escape in Program 1: you'll need the keyboard to go back in VibeConsole's menus.";
+        let enter = "⚠ After this, no Xbox button is Enter in Program 1: you'll need the keyboard to confirm in VibeConsole's menus.";
+        let mut ui = Script {
+            gsettings: Some(gnome_50),
+            xbox_program: 2,
+            ..Default::default()
+        };
+        // Presets (no files) › Starter packs › the pack (› Firefox) › Program 1 › Cancel.
+        let confirm = |ui: &mut Script, pack: &[Key]| {
+            ui.screens.clear();
+            ui.keys = [&[Down, Down, Enter][..], pack, &[Enter, Enter, Escape]]
+                .concat()
+                .into();
+            presets_menu(ui, &path).unwrap();
+            assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n----\n"));
+            (ui.screens.iter())
+                .find(|s| s.starts_with("Install ") && s.contains("(layer 1)?"))
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")) // unwrapped
+                .expect("the Install page")
+        };
+        let desktop = confirm(&mut ui, &[Down, Enter]);
+        assert!(
+            desktop.contains(enter) && desktop.contains(escape),
+            "{desktop}"
+        );
+        let text = confirm(&mut ui, &[Enter]);
+        assert!(text.contains(escape) && !text.contains(enter), "{text}");
+        // Browser for Chrome leaves B alone; for Firefox, B becomes Search tabs, which sends
+        // nothing outside Firefox, so no button is Escape in VibeConsole's menus.
+        let chrome = confirm(&mut ui, &[Down, Down, Enter, Down, Enter]);
+        assert!(!chrome.contains('⚠'), "{chrome}");
+        let firefox = confirm(&mut ui, &[Down, Down, Enter, Enter]);
+        assert!(
+            firefox.contains(escape) && !firefox.contains(enter),
+            "{firefox}"
+        );
+        let list = (ui.screens.iter())
+            .find(|s| s.starts_with("Install Browser into which Xbox program?"))
+            .unwrap();
+        assert!(list.contains("Program 2 (in use)"), "{list}");
+        assert_eq!(list.matches("(in use)").count(), 1, "{list}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("mappings.json")).unwrap(),
+            before,
+            "Cancel: nothing saved"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
