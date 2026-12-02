@@ -5321,7 +5321,8 @@ impl Terminal {
         let mapping = control.and_then(|c| mapped.iter().find(|m| m.control == c));
         let now = Instant::now();
         let mark = match (control, mapping) {
-            // v7.9 ticket 60: the layer button held now (a layer button is never mapped).
+            // v7.9 ticket 60: the layer button held now (its press only switches layers; the map may still
+            // label it with an action, ticket 114).
             (Some(c), _) if self.layer_key == Some(c) => '◆',
             (_, None) => '·',
             (Some(c), Some(_))
