@@ -789,11 +789,26 @@ pub fn light_check(
 }
 /// v7.8 ticket 63: the Xbox button light's probe; with no Xbox controller connected there is
 /// no light to report (an error controller list still probes, so a light problem shows).
-pub fn xbox_light_found(connected: bool, leds: &Path) -> std::result::Result<String, String> {
+/// `sys` is `/sys`: its `class/leds`, and the controller's link when there is no light.
+pub fn xbox_light_found(connected: bool, sys: &Path) -> std::result::Result<String, String> {
     if !connected {
         return Ok("Xbox button light: no Xbox controller connected".into());
     }
-    crate::gamepad::ButtonLight::open(leds).map(|light| light.describe())
+    crate::gamepad::ButtonLight::open(&sys.join("class/leds"))
+        .map(|light| light.describe())
+        .map_err(|error| {
+            // v7.9 ticket 69: on Bluetooth the reason is the link, not xpad.
+            match crate::gamepad::xbox_link(sys) {
+                (Some("Bluetooth"), driver) if error.contains("no xone controller light") => {
+                    format!(
+                        "Xbox button light: unavailable: the controller is on Bluetooth with {}; \
+                         its Xbox button light works only with xone over USB (cable or xone dongle)",
+                        driver.as_deref().unwrap_or("an unknown driver")
+                    )
+                }
+                _ => error,
+            }
+        })
 }
 /// v7.7 ticket 192: a light switched on in Status light patterns that isn't available.
 pub fn light_problem(label: &'static str, message: String) -> Problem {
@@ -1311,7 +1326,7 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
             let mut found: Vec<std::result::Result<String, String>> = Vec::new();
             found.push(xbox_light_found(
                 !matches!(controllers.as_deref(), Ok([])),
-                Path::new(crate::gamepad::LEDS),
+                Path::new("/sys"),
             ));
             // v7 ticket 113: the keyboard's lock-key LED (opened only, nothing sent) and RGB.
             found.push(match crate::keyboard::LockLights::open() {
@@ -2062,7 +2077,7 @@ mod tests {
     fn doctor_reports_the_xbox_light_only_with_a_controller_and_names_it_once() {
         let leds =
             std::env::temp_dir().join(format!("vibeconsole-doctor-leds-{}", std::process::id()));
-        fs::create_dir_all(&leds).unwrap();
+        fs::create_dir_all(leds.join("class/leds")).unwrap();
         let (line, problem) = light_check(
             "Xbox button light",
             Some(true),
@@ -2086,6 +2101,48 @@ mod tests {
             "{shown}"
         );
         fs::remove_dir_all(leds).unwrap();
+    }
+    /// v7.9 ticket 69: with no xone light, a controller on Bluetooth (stand-in /sys: xpadneo
+    /// on the HID side, bus 0005) is named as such, not blamed on xpad; on USB with xpad the
+    /// line reads as before.
+    #[test]
+    fn doctor_names_bluetooth_and_xpadneo_when_the_xbox_light_is_missing() {
+        let sys = |name: &str, bus: &str, device: &str, driver: &str| {
+            let root = std::env::temp_dir().join(format!(
+                "vibeconsole-doctor-link-{name}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let input = root.join("devices").join(device).join("input/input3");
+            fs::create_dir_all(input.join("id")).unwrap();
+            fs::write(input.join("name"), "Xbox Wireless Controller\n").unwrap();
+            fs::write(input.join("id/bustype"), bus).unwrap();
+            fs::write(input.join("id/vendor"), "045e").unwrap();
+            fs::write(input.join("id/product"), "0b13").unwrap();
+            let target = root.join("bus/drivers").join(driver);
+            fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(target, root.join("devices").join(device).join("driver"))
+                .unwrap();
+            fs::create_dir_all(root.join("class/input")).unwrap();
+            fs::create_dir_all(root.join("class/leds")).unwrap();
+            std::os::unix::fs::symlink(&input, root.join("class/input/input3")).unwrap();
+            root
+        };
+        let bluetooth = sys("bt", "0005", "hci0/0005:045E:0B13.0001", "xpadneo");
+        let error = xbox_light_found(true, &bluetooth).unwrap_err();
+        assert_eq!(
+            error,
+            "Xbox button light: unavailable: the controller is on Bluetooth with xpadneo; its \
+             Xbox button light works only with xone over USB (cable or xone dongle)"
+        );
+        let usb = sys("usb", "0003", "usb2/2-1:1.0", "xpad");
+        let error = xbox_light_found(true, &usb).unwrap_err();
+        assert!(
+            error.contains("xpad has none") && error.contains("switch to xone"),
+            "{error}"
+        );
+        fs::remove_dir_all(bluetooth).unwrap();
+        fs::remove_dir_all(usb).unwrap();
     }
     /// v7.7 ticket 224: startup-status shows the run state the service wrote, and says why
     /// when it can't be read; it only reads.
