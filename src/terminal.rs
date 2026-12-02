@@ -10868,17 +10868,20 @@ fn starter_packs(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let mut text = format!("Install {name} into {} (layer 1)?", programs[at]);
     // v7.9 ticket 66: a key the menus need that no Xbox button in this program's layer 1
     // would send after the install (one did before), looked up as the hints are. First, so
-    // a long page cuts the lists, never the warning.
+    // a long page cuts the lists before it; a short one can cut it too (ticket 121 then
+    // lists it).
     let saved_as = |config: &mappings::Config, key: &str| {
         let layout = crate::gamepad::layout_in(&config.mappings, program);
         !mappings::controls_saved_as(&layout, &[key], config.xbox_mouse[at]).is_empty()
     };
+    let mut notes = Vec::new();
     for (key, need) in [("Enter", "confirm"), ("Escape", "go back")] {
         if saved_as(&config, key) && !saved_as(&next, key) {
-            text += &format!(
-                "\n⚠ After this, no Xbox button is {key} in {}: you'll need the keyboard to {need} in VibeConsole's menus.",
+            notes.push(format!(
+                "⚠ After this, no Xbox button is {key} in {}: you'll need the keyboard to {need} in VibeConsole's menus.",
                 programs[at]
-            );
+            ));
+            text += &format!("\n{}", notes[notes.len() - 1]);
         }
     }
     for (heading, rows) in [
@@ -10890,11 +10893,54 @@ fn starter_packs(ui: &mut impl Ui, path: &Path) -> Result<()> {
             text += &format!("\n{heading}:\n  {}", rows.join("\n  "));
         }
     }
+    let warned = notes.len();
     if pack == 0 && config.xbox_mouse[at] != mappings::MouseStick::Off {
-        text += "\nThis program's mouse stick moves the pointer, so that stick's caret keys don't fire (7 Xbox › Mouse).";
+        notes.push("This program's mouse stick moves the pointer, so that stick's caret keys don't fire (7 Xbox › Mouse).".into());
+        text += &format!("\n{}", notes[warned]);
     }
-    if question(ui, &text, &strings(&["Cancel", "Install"]))? != Some(1) {
-        return Ok(());
+    // v7.9 ticket 121: a page cut to fit offers every line as rows: the warnings, each change
+    // under its heading (N counts these), then the mouse note; Back returns to the page on
+    // that row. Only Install saves.
+    let changes = [
+        ("Adds", &added),
+        ("Replaces", &replaced),
+        ("Left out", &left_out),
+    ]
+    .iter()
+    .flat_map(|(heading, rows)| rows.iter().map(move |r| format!("{heading} · {r}")))
+    .collect::<Vec<_>>();
+    let n = changes.len();
+    // A row is cut at the pane's edge, so a long one goes on over indented rows.
+    let every = [&notes[..warned], &changes[..], &notes[warned..]]
+        .concat()
+        .iter()
+        .flat_map(|line| {
+            let mut parts = crate::screen::wrap(line, ui.width().saturating_sub(9));
+            for part in parts.iter_mut().skip(1) {
+                part.insert_str(0, "    ");
+            }
+            parts
+        })
+        .collect::<Vec<_>>();
+    let cut = fitted_title(ui, &text, 2) != text;
+    let mut rows = strings(&["Cancel", "Install"]);
+    if cut {
+        rows.insert(1, format!("See every change ({n})"));
+    }
+    let mut cursor = 0;
+    loop {
+        match pick(ui, &text, &rows, cursor, false)? {
+            Some(1) if cut => {
+                let title = format!(
+                    "Every change: Install {name} into {} (layer 1)",
+                    programs[at]
+                );
+                choose(ui, &title, &[every.clone(), strings(&["Back"])].concat())?;
+                cursor = 1;
+            }
+            Some(row) if row + 1 == rows.len() => break,
+            _ => return Ok(()),
+        }
     }
     mappings::save_config(path, &next).map_err(stage("file I/O"))?;
     choose(
@@ -14918,6 +14964,20 @@ fn pick(
 ) -> Result<Option<usize>> {
     Ok(pick_inner(ui, title, options, initial, remembers, false, None)?.map(|(row, _)| row))
 }
+/// The options come first: a long title is cut (ending in "…") so at least five options, or
+/// all of them, stay on screen. Before, a long title left room for one row only.
+/// v7.9 ticket 121: the title as a menu with `options` rows shows it.
+fn fitted_title(ui: &impl Ui, title: &str, options: usize) -> String {
+    let lines = crate::screen::wrap(title, ui.width().saturating_sub(5));
+    let room = ui.height().saturating_sub(10 + options.min(5)).max(1);
+    if lines.len() > room {
+        let mut kept = lines[..room.saturating_sub(1).max(1)].join("\n");
+        kept.push_str(" …");
+        kept
+    } else {
+        title.to_owned()
+    }
+}
 fn back_label(label: &str) -> bool {
     label == "Back" || label.starts_with("Back (")
 }
@@ -14961,18 +15021,8 @@ fn pick_inner<U: Ui>(
         None => initial,
     };
     let mut cursor = initial.min(options.len() - 1);
-    // The options come first: a long title is cut (ending in "…") so at least five options,
-    // or all of them, stay on screen. Before, a long title left room for one row only.
-    let lines = crate::screen::wrap(title, ui.width().saturating_sub(5));
     let want = options.len().min(5);
-    let room = ui.height().saturating_sub(10 + want).max(1);
-    let title = if lines.len() > room {
-        let mut kept = lines[..room.saturating_sub(1).max(1)].join("\n");
-        kept.push_str(" …");
-        kept
-    } else {
-        title.to_owned()
-    };
+    let title = fitted_title(ui, title, options.len());
     let title = title.as_str();
     loop {
         if let Some(fresh) = refresh.map(|r| r(ui)).filter(|f| f.len() == options.len()) {
@@ -20841,6 +20891,76 @@ mod tests {
             std::fs::read_to_string(dir.join("mappings.json")).unwrap(),
             before,
             "Cancel: nothing saved"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 121: on a 24-line screen the Desktop pack's Install page is cut, so it
+    /// offers "See every change (N)": every Replaces and Left out line, Back returns to the
+    /// page on that row, Cancel saves nothing. Where the page fits, only Cancel and Install.
+    #[test]
+    fn a_cut_pack_page_offers_every_change() {
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-packs-121-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let before = std::fs::read_to_string(dir.join("mappings.json")).unwrap();
+        // Presets (no files) › Starter packs › Desktop › Program 1 › See every change › Back
+        // › Cancel; leave.
+        let to_page = [Down, Down, Enter, Down, Enter, Enter];
+        let mut ui = Script {
+            keys: [&to_page[..], &[Down, Enter, Escape, Up, Enter, Escape]]
+                .concat()
+                .into(),
+            gsettings: Some(gnome_50),
+            ..Default::default()
+        };
+        presets_menu(&mut ui, &path).unwrap();
+        let screens = ui.screens.join("\n----\n");
+        assert!(ui.keys.is_empty(), "{screens}");
+        let page = |s: &&String| s.starts_with("Install Desktop into Program 1 (layer 1)?");
+        let pages = ui.screens.iter().filter(page).collect::<Vec<_>>();
+        assert!(pages[0].contains(" …"), "cut on 24 lines: {}", pages[0]);
+        let row = pages[0]
+            .lines()
+            .find(|l| l.contains("See every change ("))
+            .unwrap_or_else(|| panic!("{}", pages[0]));
+        let list = (ui.screens.iter())
+            .find(|s| s.starts_with("Every change: Install Desktop"))
+            .unwrap_or_else(|| panic!("{screens}"));
+        for line in [
+            "⚠ After this, no Xbox button is Enter in Program 1",
+            "Replaces · Xbox A: Enter (default) → Meta",
+            "Replaces · Xbox Y: Tab (default) → Alt+F10",
+            "Left out · Fullscreen: GNOME has no shortcut for it here",
+            "Left out · Tile left",
+        ] {
+            assert!(list.contains(line), "{line} in:\n{list}");
+        }
+        let n = list.matches("Replaces · ").count() + list.matches("Left out · ").count();
+        assert!(row.contains(&format!("See every change ({n})")), "{row}");
+        assert!(
+            pages[1].contains("> See every change"),
+            "Back returns on that row: {}",
+            pages[1]
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("mappings.json")).unwrap(),
+            before,
+            "Cancel: nothing saved"
+        );
+        // 40 lines: the page fits; Cancel and Install only.
+        ui.screens.clear();
+        ui.rows = Some(40);
+        ui.keys = [&to_page[..], &[Enter, Escape]].concat().into();
+        presets_menu(&mut ui, &path).unwrap();
+        let page = ui.screens.iter().find(page).unwrap();
+        assert!(
+            !page.contains(" …") && !page.contains("See every change"),
+            "{page}"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
