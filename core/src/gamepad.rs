@@ -2020,7 +2020,9 @@ pub struct Pointer(Option<evdev::uinput::VirtualDevice>);
 impl Pointer {
     pub fn new() -> crate::Result<Self> {
         use evdev::{AttributeSet, KeyCode, RelativeAxisCode};
-        if crate::emulated().is_some() {
+        // v7.9 ticket 57: a test build never moves the real pointer (a stand-in controller's
+        // mouse stick, for one).
+        if crate::emulated().is_some() || cfg!(any(test, feature = "fakes")) {
             return Ok(Self(None));
         }
         let axes = AttributeSet::from_iter([RelativeAxisCode::REL_X, RelativeAxisCode::REL_Y]);
@@ -2055,8 +2057,23 @@ impl Pointer {
 
 /// ponytail: one held-button set for every controller; two pads pressing the same button
 /// count as one. Key events by gamepad id if two-controller setups matter.
+/// One input `poll` reads: a motion or a button, with its kernel stamp and the controller's
+/// name.
+struct Input {
+    raw: Raw,
+    time: std::time::SystemTime,
+    name: String,
+}
+enum Raw {
+    Motion(Motion),
+    Kind(Kind),
+}
 pub struct Pad {
-    gilrs: gilrs::Gilrs,
+    /// None only for a stand-in ([`Pad::stand_in`]): no controller is opened.
+    gilrs: Option<gilrs::Gilrs>,
+    /// v7.9 ticket 57: a stand-in's queued input, read instead of gilrs (test builds only).
+    #[cfg(any(test, feature = "fakes"))]
+    queued: Option<std::collections::VecDeque<Input>>,
     /// The rumble playing now; dropping it stops it.
     effect: Option<gilrs::ff::Effect>,
     /// Buttons whose press was seen since the last transition.
@@ -2087,8 +2104,13 @@ impl Pad {
             .set_update_state(false)
             .build()
             .map_err(|e| format!("Xbox controllers unavailable: {e}"))?;
-        Ok(Self {
+        Ok(Self::with(Some(gilrs)))
+    }
+    fn with(gilrs: Option<gilrs::Gilrs>) -> Self {
+        Self {
             gilrs,
+            #[cfg(any(test, feature = "fakes"))]
+            queued: None,
             effect: None,
             down: HashSet::new(),
             analog: Analog::default(),
@@ -2102,7 +2124,53 @@ impl Pad {
             clock: std::time::Instant::now(),
             pressed_at: std::collections::HashMap::new(),
             reports: None,
-        })
+        }
+    }
+    /// v7.9 ticket 57: a stand-in controller for session tests. It opens nothing; its buttons
+    /// and sticks are what [`Pad::stand_in_button`] and [`Pad::stand_in_axis`] queue, read by
+    /// `poll` and `drain` exactly as a real controller's.
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn stand_in() -> Self {
+        let mut pad = Self::with(None);
+        pad.queued = Some(Default::default());
+        pad
+    }
+    /// The stand-in's `button` (an Xbox button control; not LT or RT, which are pulls) goes
+    /// down or up.
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn stand_in_button(&mut self, button: Control, down: bool) {
+        let (button, _) = BUTTONS[usize::from(button.id)];
+        assert!(
+            !matches!(
+                button,
+                gilrs::Button::LeftTrigger2 | gilrs::Button::RightTrigger2
+            ),
+            "a trigger is a pull"
+        );
+        let kind = if down {
+            Kind::Pressed(button)
+        } else {
+            Kind::Released(button)
+        };
+        self.stand_in_push(Raw::Kind(kind));
+    }
+    /// The stand-in's stick (`side` 0 left, 1 right) moves to `x`, `y` (-1.0 to 1.0, up is
+    /// +y).
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn stand_in_stick(&mut self, side: usize, x: f32, y: f32) {
+        use gilrs::Axis::*;
+        let [ax, ay] = [[LeftStickX, LeftStickY], [RightStickX, RightStickY]][side];
+        self.stand_in_push(Raw::Motion(Motion::Axis(ax, x)));
+        self.stand_in_push(Raw::Motion(Motion::Axis(ay, y)));
+    }
+    #[cfg(any(test, feature = "fakes"))]
+    fn stand_in_push(&mut self, raw: Raw) {
+        let input = Input {
+            raw,
+            time: std::time::SystemTime::now(),
+            name: "Stand-in controller".into(),
+        };
+        self.queued.as_mut().expect("a stand-in").push_back(input);
     }
     /// v7.8 ticket 23: whether `control` is a layer button Xbox tuning names.
     pub fn is_layer_key(&self, control: Control) -> bool {
@@ -2134,17 +2202,23 @@ impl Pad {
     fn next_event(&mut self) -> Option<gilrs::Event> {
         use gilrs::EventType::*;
         use gilrs::ev::filter::{Filter, Jitter, axis_dpad_to_button, deadzone};
+        let Self {
+            gilrs: Some(gilrs),
+            buffered_event,
+            reports,
+            ..
+        } = self
+        else {
+            return None;
+        };
         loop {
-            let mut raw = self
-                .buffered_event
-                .take()
-                .or_else(|| self.gilrs.next_event())?;
+            let mut raw = buffered_event.take().or_else(|| gilrs.next_event())?;
             if let ButtonPressed(_, code) | ButtonReleased(_, code) = raw.event
                 && let Some(Motion::Trigger(button, endpoint)) = trigger_motion(raw.event)
             {
                 // gilrs queues the analog value after a digital edge from the same report.
-                self.gilrs.update(&raw);
-                let next = std::iter::from_fn(|| self.gilrs.next_event())
+                gilrs.update(&raw);
+                let next = std::iter::from_fn(|| gilrs.next_event())
                     .find(|event| !matches!(event.event, ForceFeedbackEffectCompleted));
                 if let Some(sample) = next.filter(|sample| {
                     sample.id == raw.id
@@ -2153,7 +2227,7 @@ impl Pad {
                 }) {
                     raw = sample;
                 } else {
-                    self.buffered_event = next;
+                    *buffered_event = next;
                     raw.event = ButtonChanged(button, endpoint, code);
                 }
             }
@@ -2163,10 +2237,9 @@ impl Pad {
                     gilrs::Axis::RightStickX | gilrs::Axis::RightStickY,
                     ..,
                 ),
-            ) = (&mut self.reports, raw.event)
+            ) = (reports.as_mut(), raw.event)
             {
-                if crate::ours(self.gilrs.gamepad(raw.id).os_name())
-                    && reports.last() != Some(&raw.time)
+                if crate::ours(gilrs.gamepad(raw.id).os_name()) && reports.last() != Some(&raw.time)
                 {
                     reports.push(raw.time);
                 }
@@ -2179,14 +2252,14 @@ impl Pad {
                 raw
             } else {
                 Some(raw)
-                    .filter_ev(&axis_dpad_to_button, &mut self.gilrs)
-                    .filter_ev(&Jitter::new(), &mut self.gilrs)
-                    .filter_ev(&deadzone, &mut self.gilrs)?
+                    .filter_ev(&axis_dpad_to_button, gilrs)
+                    .filter_ev(&Jitter::new(), gilrs)
+                    .filter_ev(&deadzone, gilrs)?
             };
             if event.is_dropped() {
                 continue;
             }
-            self.gilrs.update(&event);
+            gilrs.update(&event);
             return Some(event);
         }
     }
@@ -2198,85 +2271,108 @@ impl Pad {
         })
     }
 
-    fn poll_changes(&mut self, selecting_program: bool) -> Vec<Change> {
-        let mut changes = Vec::new();
-        while changes.is_empty()
-            && let Some(event) = self.next_event()
-        {
+    /// The next input from one of our controllers: gilrs's, or a stand-in's queue.
+    fn next_input(&mut self) -> Option<Input> {
+        #[cfg(any(test, feature = "fakes"))]
+        if let Some(queued) = &mut self.queued {
+            return queued.pop_front();
+        }
+        loop {
+            let event = self.next_event()?;
+            let pad = self.gilrs.as_ref()?.gamepad(event.id);
             // v7.8 ticket 01: an emulated run reads only emulators; others never read them.
             // Ticket 02: the kernel's name (`os_name`); `name` is the SDL mapping's when the ids
             // match a known controller, as the emulator's do.
-            if !crate::ours(self.gilrs.gamepad(event.id).os_name()) {
+            if !crate::ours(pad.os_name()) {
                 continue;
             }
-            let motion = trigger_motion(event.event).or(match event.event {
-                gilrs::EventType::AxisChanged(axis, value, _) => Some(Motion::Axis(axis, value)),
-                _ => None,
-            });
-            if let Some(motion) = motion {
-                let physical = analog(&mut self.down, &mut self.analog, motion, &self.tuning);
-                if let Motion::Trigger(button, value) = motion {
-                    let control = control(button).expect("known trigger");
-                    let side = trigger_side(control).expect("known trigger");
-                    if self.is_layer_key(control) {
-                        changes.extend(physical);
-                    } else if event.time > self.trigger_transition {
-                        // Use report time so a full pull buffered in one poll keeps its timing.
-                        let received = std::time::Instant::now();
-                        let age = std::time::SystemTime::now()
-                            .duration_since(event.time)
-                            .unwrap_or_default();
-                        let now = received - age.min(self.clock.elapsed());
-                        let hard = self.hard_triggers[side] && !selecting_program;
-                        let pull = &mut self.pulls[side];
-                        changes.extend(match physical.first() {
-                            Some(Change::Event(Event::Press(_))) => pull.start(
-                                control,
-                                value,
-                                now,
-                                self.tuning.hard_point.filter(|_| hard),
-                            ),
-                            Some(Change::Event(Event::Release(..))) => pull.release(control),
-                            _ => pull.update(control, value, now),
-                        });
-                    }
-                    // Older reports still update travel and the release latch above.
-                    continue;
+            let raw = match (trigger_motion(event.event), event.event) {
+                (Some(motion), _) => Raw::Motion(motion),
+                (None, gilrs::EventType::AxisChanged(axis, value, _)) => {
+                    Raw::Motion(Motion::Axis(axis, value))
                 }
-                changes.extend(physical);
-                let side = match motion {
-                    Motion::Axis(gilrs::Axis::LeftStickX | gilrs::Axis::LeftStickY, _) => 0,
-                    Motion::Axis(gilrs::Axis::RightStickX | gilrs::Axis::RightStickY, _) => 1,
-                    _ => continue,
-                };
-                if !self.analog.gestures[side] {
-                    continue;
+                (None, gilrs::EventType::ButtonPressed(button, _)) => {
+                    Raw::Kind(Kind::Pressed(button))
                 }
-                if self.analog.wait[side] {
-                    self.gestures.forget(side);
-                    continue;
+                (None, gilrs::EventType::ButtonReleased(button, _)) => {
+                    Raw::Kind(Kind::Released(button))
                 }
-                let stick = [self.analog.left, self.analog.right][side];
-                let now = self.clock.elapsed().as_millis() as u64;
-                changes.extend(self.gestures.motion(
-                    side,
-                    stick,
-                    &self.tuning,
-                    &mut self.down,
-                    now,
-                ));
-                continue;
-            }
-            let kind = match event.event {
-                gilrs::EventType::ButtonPressed(button, _) => Kind::Pressed(button),
-                gilrs::EventType::ButtonReleased(button, _) => Kind::Released(button),
-                gilrs::EventType::Connected => Kind::Connected,
-                gilrs::EventType::Disconnected => Kind::Disconnected,
+                (None, gilrs::EventType::Connected) => Raw::Kind(Kind::Connected),
+                (None, gilrs::EventType::Disconnected) => Raw::Kind(Kind::Disconnected),
                 _ => continue,
             };
-            let name = self.gilrs.gamepad(event.id).name().to_owned();
+            return Some(Input {
+                raw,
+                time: event.time,
+                name: pad.name().to_owned(),
+            });
+        }
+    }
+
+    fn poll_changes(&mut self, selecting_program: bool) -> Vec<Change> {
+        let mut changes = Vec::new();
+        while changes.is_empty()
+            && let Some(event) = self.next_input()
+        {
+            let kind = match event.raw {
+                Raw::Kind(kind) => kind,
+                Raw::Motion(motion) => {
+                    let physical = analog(&mut self.down, &mut self.analog, motion, &self.tuning);
+                    if let Motion::Trigger(button, value) = motion {
+                        let control = control(button).expect("known trigger");
+                        let side = trigger_side(control).expect("known trigger");
+                        if self.is_layer_key(control) {
+                            changes.extend(physical);
+                        } else if event.time > self.trigger_transition {
+                            // Use report time so a full pull buffered in one poll keeps its timing.
+                            let received = std::time::Instant::now();
+                            let age = std::time::SystemTime::now()
+                                .duration_since(event.time)
+                                .unwrap_or_default();
+                            let now = received - age.min(self.clock.elapsed());
+                            let hard = self.hard_triggers[side] && !selecting_program;
+                            let pull = &mut self.pulls[side];
+                            changes.extend(match physical.first() {
+                                Some(Change::Event(Event::Press(_))) => pull.start(
+                                    control,
+                                    value,
+                                    now,
+                                    self.tuning.hard_point.filter(|_| hard),
+                                ),
+                                Some(Change::Event(Event::Release(..))) => pull.release(control),
+                                _ => pull.update(control, value, now),
+                            });
+                        }
+                        // Older reports still update travel and the release latch above.
+                        continue;
+                    }
+                    changes.extend(physical);
+                    let side = match motion {
+                        Motion::Axis(gilrs::Axis::LeftStickX | gilrs::Axis::LeftStickY, _) => 0,
+                        Motion::Axis(gilrs::Axis::RightStickX | gilrs::Axis::RightStickY, _) => 1,
+                        _ => continue,
+                    };
+                    if !self.analog.gestures[side] {
+                        continue;
+                    }
+                    if self.analog.wait[side] {
+                        self.gestures.forget(side);
+                        continue;
+                    }
+                    let stick = [self.analog.left, self.analog.right][side];
+                    let now = self.clock.elapsed().as_millis() as u64;
+                    changes.extend(self.gestures.motion(
+                        side,
+                        stick,
+                        &self.tuning,
+                        &mut self.down,
+                        now,
+                    ));
+                    continue;
+                }
+            };
             let before = changes.len();
-            changes.extend(change(&mut self.down, kind, &name));
+            changes.extend(change(&mut self.down, kind, &event.name));
             if matches!(kind, Kind::Disconnected) {
                 self.analog.lt = 0.0;
                 self.analog.rt = 0.0;
@@ -2310,10 +2406,8 @@ impl Pad {
     /// fresh press fires and nothing replays.
     pub fn drain(&mut self) {
         self.cancel_trigger_pulls();
-        while let Some(event) = self.next_event() {
-            if let Some(motion) = trigger_motion(event.event)
-                && crate::ours(self.gilrs.gamepad(event.id).os_name())
-            {
+        while let Some(input) = self.next_input() {
+            if let Raw::Motion(motion @ Motion::Trigger(..)) = input.raw {
                 analog(&mut self.down, &mut self.analog, motion, &self.tuning);
             }
         }
@@ -2344,8 +2438,10 @@ impl Pad {
     }
     fn play(&mut self, magnitude: u16, ms: u64) -> crate::Result<()> {
         use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Repeat, Replay, Ticks};
-        let ids = self
-            .gilrs
+        let Some(gilrs) = self.gilrs.as_mut() else {
+            return Ok(()); // a stand-in has no rumble
+        };
+        let ids = gilrs
             .gamepads()
             .filter(|(_, pad)| pad.is_ff_supported() && crate::ours(pad.os_name()))
             .map(|(id, _)| id)
@@ -2369,7 +2465,7 @@ impl Pad {
             })
             .repeat(Repeat::For(length))
             .gamepads(&ids)
-            .finish(&mut self.gilrs)
+            .finish(gilrs)
             .map_err(|e| format!("Rumble failed: {e}"))?;
         effect.play().map_err(|e| format!("Rumble failed: {e}"))?;
         self.stop_rumble();
@@ -2385,7 +2481,8 @@ impl Pad {
     /// has one, named (read from gilrs only: no sysfs, no write).
     pub fn mapping_warnings(&self) -> Vec<String> {
         self.gilrs
-            .gamepads()
+            .iter()
+            .flat_map(gilrs::Gilrs::gamepads)
             .filter(|(_, pad)| crate::ours(pad.os_name()))
             .filter_map(|(_, pad)| {
                 let connection = ControllerConnection {
@@ -2403,7 +2500,8 @@ impl Pad {
     }
     pub fn connected(&self) -> Vec<String> {
         self.gilrs
-            .gamepads()
+            .iter()
+            .flat_map(gilrs::Gilrs::gamepads)
             .filter(|(_, pad)| crate::ours(pad.os_name()))
             .map(|(_, pad)| pad.name().to_owned())
             .collect()
@@ -2411,9 +2509,8 @@ impl Pad {
     /// v7.8 ticket 26: the first controller's USB vendor and product ids, as sysfs writes
     /// them (lowercase hex), when the driver reports them.
     pub fn usb_ids(&self) -> Option<(String, String)> {
-        let (_, pad) = self
-            .gilrs
-            .gamepads()
+        let (_, pad) = (self.gilrs.iter())
+            .flat_map(gilrs::Gilrs::gamepads)
             .find(|(_, pad)| crate::ours(pad.os_name()))?;
         Some((
             format!("{:04x}", pad.vendor_id()?),
@@ -2423,7 +2520,8 @@ impl Pad {
     /// v7.8 tickets 06, 09: the first controller's connection, driver, battery and profile.
     pub fn details(&self) -> Vec<String> {
         self.gilrs
-            .gamepads()
+            .iter()
+            .flat_map(gilrs::Gilrs::gamepads)
             .find(|(_, pad)| crate::ours(pad.os_name()))
             .map_or_else(Vec::new, |(_, pad)| details(pad, false).0)
     }
@@ -2437,7 +2535,8 @@ impl Pad {
     /// Each controller's connection and mapping source, for `doctor`.
     pub fn connection_info(&self) -> Vec<ControllerConnection> {
         self.gilrs
-            .gamepads()
+            .iter()
+            .flat_map(gilrs::Gilrs::gamepads)
             .filter(|(_, pad)| crate::ours(pad.os_name()))
             .map(|(_, pad)| {
                 // v7.8 tickets 08, 09: link, driver, battery, profile; else the bus as before.
