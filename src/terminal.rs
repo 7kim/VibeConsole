@@ -9242,6 +9242,12 @@ fn sequence_menu(
         rows.extend(strings(&["Add step", "Done", "Cancel"]));
         // v7.9 ticket 13: keep these steps by name, to use them as a step elsewhere.
         rows.push("Save these steps by name (then any sequence can run them as one step)".into());
+        // v7.9 ticket 68: list, edit, rename and delete them.
+        // A failed read only drops the count; the steps being built stay.
+        rows.push(match mappings::load_config(path) {
+            Ok(config) => format!("Saved step sequences ({})", config.step_sequences.len()),
+            Err(_) => "Saved step sequences".into(),
+        });
         let Some(index) = choose(
             ui,
             "Sequence steps (run in order; a failing step stops the rest)",
@@ -9254,6 +9260,34 @@ fn sequence_menu(
             Some(3) => {
                 if let Err(error) = save_step_sequence(ui, path, &steps) {
                     not_saved(ui, &error)?;
+                }
+            }
+            Some(4) => {
+                // A rename or delete there reaches these unsaved steps: renamed in order,
+                // then steps that run a sequence no longer saved are removed and named.
+                for (old, new) in saved_step_sequences(ui, path)? {
+                    for step in &mut steps {
+                        if matches!(step, Step::Run(n) if *n == old) {
+                            *step = Step::Run(new.clone());
+                        }
+                    }
+                }
+                let library = mappings::load_config(path)
+                    .map_err(stage("file I/O"))?
+                    .step_sequences;
+                let before = steps.len();
+                steps
+                    .retain(|s| !matches!(s, Step::Run(n) if !library.iter().any(|(l, _)| l == n)));
+                let removed = before - steps.len();
+                if removed > 0 {
+                    let s = if removed == 1 { "" } else { "s" };
+                    choose(
+                        ui,
+                        &format!(
+                            "Removed {removed} step{s} that ran a saved step sequence renamed or deleted elsewhere."
+                        ),
+                        &strings(&["Back"]),
+                    )?;
                 }
             }
             Some(0) if steps.len() < MAX_SEQUENCE_STEPS => {
@@ -9384,7 +9418,9 @@ fn sequence_menu(
             Some(0) => {
                 return Err(format!("a sequence holds at most {MAX_SEQUENCE_STEPS} steps").into());
             }
-            Some(1) if steps.is_empty() => return Err("add at least one step".into()),
+            Some(1) if steps.is_empty() => {
+                return Err("validation: add at least one step".into());
+            }
             Some(1) => return Ok(Some(steps)),
             Some(_) => return Ok(None),
             None => match choose(
@@ -9417,22 +9453,43 @@ fn save_step_sequence(ui: &mut impl Ui, path: &Path, steps: &[crate::actions::St
     if !mappings::simple_name(&name) {
         return Err("validation: a saved step sequence's name is letters, digits, - and _".into());
     }
+    store_step_sequence(ui, path, &name, steps, true)
+}
+
+/// Keep `steps` as saved step sequence `name`; `ask` before replacing one (v7.9 ticket 68:
+/// Edit steps doesn't ask).
+fn store_step_sequence(
+    ui: &mut impl Ui,
+    path: &Path,
+    name: &str,
+    steps: &[crate::actions::Step],
+    ask: bool,
+) -> Result<()> {
     let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
     match config.step_sequences.iter().position(|(n, _)| *n == name) {
+        None if !ask => {
+            return Err(format!(
+                "file I/O: saved step sequence {name} was renamed or deleted meanwhile; nothing saved"
+            )
+            .into());
+        }
         Some(at) => {
-            if question(
-                ui,
-                &format!(
-                    "Replace saved step sequence {name}? Every sequence that runs it changes too."
-                ),
-                &strings(&["Cancel", "Replace"]),
-            )? != Some(1)
+            if ask
+                && question(
+                    ui,
+                    &format!(
+                        "Replace saved step sequence {name}? Every sequence that runs it changes too."
+                    ),
+                    &strings(&["Cancel", "Replace"]),
+                )? != Some(1)
             {
                 return Ok(());
             }
             config.step_sequences[at].1 = steps.to_vec();
         }
-        None => config.step_sequences.push((name.clone(), steps.to_vec())),
+        None => config
+            .step_sequences
+            .push((name.to_owned(), steps.to_vec())),
     }
     // v7.9 ticket 81: controls that run it unheld while it now holds a step that must be
     // held: list them and ask to hold them all, in the same save.
@@ -9473,12 +9530,104 @@ fn save_step_sequence(ui: &mut impl Ui, path: &Path, steps: &[crate::actions::St
     mappings::serialize_config(&config).map_err(stage("validation"))?;
     mappings::save_config(path, &config).map_err(stage("file I/O"))?;
     ui.applied().map_err(stage("controller I/O"))?;
-    choose(
-        ui,
-        &format!("Saved as {name}: Add step › Saved step sequence runs it."),
-        &strings(&["Back"]),
-    )?;
+    if ask {
+        choose(
+            ui,
+            &format!("Saved as {name}: Add step › Saved step sequence runs it."),
+            &strings(&["Back"]),
+        )?;
+    }
     Ok(())
+}
+
+/// v7.9 ticket 68: the saved step sequences, each with its step count and where it runs;
+/// open one to edit its steps, rename or delete it. A rename or delete is one atomic save.
+/// Returns the renames made, in order (old, new).
+fn saved_step_sequences(ui: &mut impl Ui, path: &Path) -> Result<Vec<(String, String)>> {
+    use crate::actions::Step;
+    let mut renamed = Vec::new();
+    loop {
+        let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+        if config.step_sequences.is_empty() {
+            choose(
+                ui,
+                "No saved step sequences yet: build one, then \"Save these steps by name\".",
+                &strings(&["Back"]),
+            )?;
+            return Ok(renamed);
+        }
+        let rows = (config.step_sequences.iter())
+            .map(|(name, steps)| {
+                let users = mappings::step_sequence_users(&config, name);
+                let used = match users.is_empty() {
+                    true => "not used".to_owned(),
+                    false => format!("used by: {}", users.join(", ")),
+                };
+                format!("{name} ({} steps) · {used}", steps.len())
+            })
+            .collect::<Vec<_>>();
+        // A row is cut to the screen's width; the opened one shows every use.
+        let Some(index) = choose(ui, "Saved step sequences", &rows)? else {
+            return Ok(renamed);
+        };
+        let (name, steps) = config.step_sequences[index].clone();
+        let result = match choose(
+            ui,
+            &format!("Saved step sequence {}", rows[index]),
+            &strings(&["Edit steps", "Rename", "Delete", "Back"]),
+        )? {
+            Some(0) => match sequence_menu(ui, path, steps) {
+                Ok(Some(steps)) => store_step_sequence(ui, path, &name, &steps, false),
+                other => other.map(|_| ()),
+            },
+            Some(1) => (|| {
+                let Some(new) = text_entry(ui, "New name (letters, digits, - and _)", &name)?
+                else {
+                    return Ok(());
+                };
+                if new.trim() == name {
+                    return Ok(());
+                }
+                mappings::rename_step_sequence(&mut config, &name, new.trim())?;
+                mappings::serialize_config(&config).map_err(stage("validation"))?;
+                mappings::save_config(path, &config).map_err(stage("config save"))?;
+                renamed.push((name.clone(), new.trim().to_owned()));
+                ui.applied().map_err(stage("controller I/O"))
+            })(),
+            Some(2) => (|| {
+                let runs = |s: &Step| matches!(s, Step::Run(n) if *n == name);
+                let users =
+                    mappings::drop_steps(&mut config, &runs).map_err(stage("validation"))?;
+                let warning = match users.is_empty() {
+                    true => "Nothing runs it.".to_owned(),
+                    false => format!(
+                        "Used by: {}. Deleting removes those steps; a sequence left with no \
+                         steps goes too and a control left with no steps is cleared.",
+                        users.join(", ")
+                    ),
+                };
+                if question(
+                    ui,
+                    &format!("Delete saved step sequence {name}?\n{warning}"),
+                    &strings(&["Cancel", "Delete"]),
+                )? != Some(1)
+                {
+                    return Ok(());
+                }
+                config.step_sequences.retain(|(n, _)| *n != name);
+                mappings::serialize_config(&config).map_err(stage("validation"))?;
+                mappings::save_config(path, &config).map_err(stage("config save"))?;
+                if !users.is_empty() {
+                    ui.applied().map_err(stage("controller I/O"))?;
+                }
+                Ok(())
+            })(),
+            _ => Ok(()),
+        };
+        if let Err(error) = result {
+            not_saved(ui, &error)?;
+        }
+    }
 }
 
 /// A tmux window name made from a mapping's display name, e.g. "Bank A Pad 1" → "Bank-A-Pad-1".
@@ -37434,6 +37583,289 @@ mod tests {
         assert_eq!(
             saved.sequences,
             vec![("notes".to_string(), vec![send("plan")])]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 68: a config with saved step sequences run from the library, a Default
+    /// pad (with another step), a pad left with no other step, and an app profile.
+    fn step_sequence_config() -> mappings::Config {
+        use crate::actions::{Action, Step};
+        let pad = |note, steps| {
+            Mapping::new_action(
+                Control::from_note(10, note).unwrap(),
+                mappings::Input::Pad,
+                Action::Sequence(steps),
+            )
+            .unwrap()
+        };
+        let mut config = mappings::Config::default();
+        config.step_sequences = vec![
+            ("greet".into(), vec![Step::Wait(100)]),
+            ("only".into(), vec![Step::Run("greet".into())]),
+            (
+                "morning".into(),
+                vec![Step::Run("greet".into()), Step::Wait(200)],
+            ),
+        ];
+        config.mappings = vec![
+            pad(36, vec![Step::Run("greet".into()), Step::Wait(300)]),
+            pad(37, vec![Step::Run("only".into())]),
+        ];
+        config.profiles.push(mappings::Profile {
+            name: "browser".into(),
+            apps: vec!["firefox.desktop".into()],
+            mappings: vec![pad(38, vec![Step::Run("greet".into())])],
+        });
+        config
+    }
+
+    /// v7.9 ticket 68: Sequence of steps › Saved step sequences lists each with its step
+    /// count and where it is used; Rename rewrites every run: step in one save.
+    #[test]
+    fn saved_step_sequences_list_their_uses_and_rename_everywhere() {
+        use crate::actions::{Action, Step};
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-steps-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save_config(&path, &step_sequence_config()).unwrap();
+        let mut keys = vec![Down; 4]; // Saved step sequences (3)
+        keys.extend([Enter, Enter, Down, Enter]); // greet › Rename
+        keys.extend(vec![Backspace; 5]);
+        keys.extend(typed("hello"));
+        keys.extend([Enter, Escape, Escape]);
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        assert_eq!(sequence_menu(&mut ui, &path, Vec::new()).unwrap(), None);
+        let screens = ui.screens.join("\n----\n");
+        assert!(ui.keys.is_empty(), "{screens}");
+        assert!(screens.contains("Saved step sequences (3)"), "{screens}");
+        assert!(
+            screens.contains(
+                "Saved step sequence greet (1 steps) · used by: step sequence only, step sequence morning, Program 1 Note ch10 #36 (Program 1 unverified), profile browser: Program 1 Note ch10 #38 (Program 1 unverified)"
+            ),
+            "{screens}"
+        );
+        assert!(
+            screens.contains("morning (2 steps) · not used"),
+            "{screens}"
+        );
+        assert_eq!(ui.applied, 1, "the session uses the new name");
+        let saved = mappings::load_config(&path).unwrap();
+        let run = |n: &str| Step::Run(n.into());
+        assert_eq!(
+            saved.step_sequences,
+            vec![
+                ("hello".to_string(), vec![Step::Wait(100)]),
+                ("only".to_string(), vec![run("hello")]),
+                ("morning".to_string(), vec![run("hello"), Step::Wait(200)]),
+            ]
+        );
+        assert_eq!(
+            saved.mappings[0].action,
+            Action::Sequence(vec![run("hello"), Step::Wait(300)])
+        );
+        assert_eq!(
+            saved.profiles[0].mappings[0].action,
+            Action::Sequence(vec![run("hello")])
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 68 (review): a rename or delete from inside an open step editor reaches
+    /// its unsaved steps (renamed, or removed and named); Edit steps refuses to save a
+    /// sequence that was renamed or deleted meanwhile, instead of saving it back.
+    #[test]
+    fn library_changes_reach_the_open_step_editor() {
+        use crate::actions::Step;
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-steps-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save_config(&path, &step_sequence_config()).unwrap();
+        let run = |n: &str| Step::Run(n.into());
+        let rename = |keys: &mut Vec<Key>, to: &str| {
+            keys.extend([Down, Enter]); // Rename
+            keys.extend(vec![Backspace; 5]);
+            keys.extend(typed(to));
+            keys.push(Enter);
+        };
+        // Rename greet to hello while an editor runs it: Done gives run:hello.
+        let mut keys = vec![Down; 5];
+        keys.extend([Enter, Enter]); // Saved step sequences › greet
+        rename(&mut keys, "hello");
+        keys.extend([Escape, Down, Down, Enter]); // back, Done
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        let steps = sequence_menu(&mut ui, &path, vec![run("greet")]).unwrap();
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n----\n"));
+        assert_eq!(steps, Some(vec![run("hello")]));
+        // Delete only while an editor runs it: the step goes, and the editor says so.
+        let mut keys = vec![Down; 6];
+        keys.extend([Enter, Down, Enter, Down, Down, Enter, Down, Enter]); // only › Delete
+        keys.extend([Escape, Enter, Down, Down, Enter]); // back, notice, Done
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        let steps = sequence_menu(&mut ui, &path, vec![run("only"), Step::Wait(100)]).unwrap();
+        let screens = ui.screens.join("\n----\n");
+        assert!(ui.keys.is_empty(), "{screens}");
+        assert!(
+            screens.contains(
+                "Removed 1 step that ran a saved step sequence renamed or deleted elsewhere"
+            ),
+            "{screens}"
+        );
+        assert_eq!(steps, Some(vec![Step::Wait(100)]));
+        // Edit hello's steps, rename hello inside that editor, Done: refused, not saved back.
+        let mut keys = vec![Down; 4];
+        keys.extend([Enter, Enter, Enter]); // Saved step sequences › hello › Edit steps
+        keys.extend(vec![Down; 5]);
+        keys.extend([Enter, Enter]); // nested Saved step sequences › hello
+        rename(&mut keys, "hi");
+        keys.extend([Escape, Down, Down, Enter, Enter, Escape, Escape]); // Done, refused, out
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        sequence_menu(&mut ui, &path, Vec::new()).unwrap();
+        let screens = ui.screens.join("\n----\n");
+        assert!(ui.keys.is_empty(), "{screens}");
+        assert!(
+            screens.contains("Not saved: file I/O: saved step sequence hello was renamed or deleted meanwhile; nothing saved"),
+            "{screens}"
+        );
+        let names = (mappings::load_config(&path)
+            .unwrap()
+            .step_sequences
+            .into_iter())
+        .map(|(n, _)| n)
+        .collect::<Vec<_>>();
+        assert_eq!(names, ["hi", "morning"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 68: Delete lists every use, including a saved step sequence and a pad left
+    /// with no steps; Cancel changes nothing; Delete removes those run: steps, the emptied
+    /// ones and the sequence in one save.
+    #[test]
+    fn deleting_a_saved_step_sequence_lists_asks_and_removes_its_steps() {
+        use crate::actions::{Action, Step};
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-steps-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save_config(&path, &step_sequence_config()).unwrap();
+        let before = config_bytes(&path);
+        let delete = [Enter, Down, Down, Enter]; // greet › Delete
+        let mut keys = vec![Down; 4];
+        keys.push(Enter);
+        keys.extend(delete);
+        keys.push(Enter); // Cancel
+        keys.extend(delete);
+        keys.extend([Down, Enter, Escape, Escape]); // Delete
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        sequence_menu(&mut ui, &path, Vec::new()).unwrap();
+        let screens = ui.screens.join("\n----\n");
+        assert!(ui.keys.is_empty(), "{screens}");
+        let warning = (ui
+            .screens
+            .iter()
+            .find(|s| s.contains("Delete saved step sequence greet?")))
+        .expect("asked")
+        .clone();
+        for used in [
+            "step sequence only (left with no steps, deleted)",
+            "step sequence morning step 1",
+            "Program 1 Note ch10 #36 (Program 1 unverified) step 1",
+            "Program 1 Note ch10 #37 (Program 1 unverified) step 1 (left with no steps, cleared)",
+            "profile browser: Program 1 Note ch10 #38 (Program 1 unverified) step 1 (left with no steps, cleared)",
+        ] {
+            assert!(warning.contains(used), "{used}: {warning}");
+        }
+        assert_eq!(ui.applied, 1, "Cancel changed nothing; Delete applied once");
+        let saved = mappings::load_config(&path).unwrap();
+        assert_ne!(config_bytes(&path), before);
+        assert_eq!(
+            saved.step_sequences,
+            vec![("morning".to_string(), vec![Step::Wait(200)])]
+        );
+        assert_eq!(saved.mappings.len(), 1, "{:?}", saved.mappings);
+        assert_eq!(
+            saved.mappings[0].action,
+            Action::Sequence(vec![Step::Wait(300)])
+        );
+        assert!(saved.profiles[0].mappings.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 68: deleting a prompt that empties a prompt sequence clears the
+    /// next-prompt: steps that use it (naming them) instead of the save being refused.
+    #[test]
+    fn deleting_a_prompt_clears_next_prompt_steps_of_an_emptied_sequence() {
+        use crate::actions::{Action, Step, Target};
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-next-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prompts = dir.join("prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::write(prompts.join("review"), "Review it.\n").unwrap();
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::Config::default();
+        config.sequences = vec![(
+            "notes".into(),
+            vec![Action::Prompt {
+                file: "review".into(),
+                target: Target::Agent("claude".into()),
+                enter: false,
+            }],
+        )];
+        let next = || Step::NextPrompt("notes".into());
+        config.step_sequences = vec![("daily".into(), vec![next()])];
+        config.mappings = vec![
+            Mapping::new_action(
+                Control::from_note(10, 36).unwrap(),
+                mappings::Input::Pad,
+                Action::Sequence(vec![next(), Step::Wait(100)]),
+            )
+            .unwrap(),
+        ];
+        mappings::save_config(&path, &config).unwrap();
+        let mut ui = Script {
+            keys: [Enter, Down, Down, Enter, Down, Enter, Escape].into(),
+            ..Default::default()
+        };
+        prompts_menu(&mut ui, &path).unwrap();
+        let screens = ui.screens.join("\n----\n");
+        assert!(ui.keys.is_empty(), "{screens}");
+        for used in [
+            "step sequence daily (left with no steps, deleted)",
+            "Program 1 Note ch10 #36 (Program 1 unverified) step 1",
+        ] {
+            assert!(screens.contains(used), "{used}: {screens}");
+        }
+        assert!(!prompts.join("review").exists(), "{screens}");
+        let saved = mappings::load_config(&path).unwrap();
+        assert!(saved.sequences.is_empty() && saved.step_sequences.is_empty());
+        assert_eq!(
+            saved.mappings[0].action,
+            Action::Sequence(vec![Step::Wait(100)])
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
