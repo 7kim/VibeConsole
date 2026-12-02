@@ -89,7 +89,7 @@ Sections in this order, skipping empty ones:
 - **How we will do it**: ≤3 bullets.
 - **Next ticket**: the box `tickets next` prints. When I ask what's left, show **Still open** instead: the boxes `tickets left` prints. Show their output as is.
 - **What needs to be done**: ≤3 bullets.
-- **What we can do to make this better**: ≤3 numbered items.
+- **What we can do to make this better**: ≤5 numbered items, each ending with its priority (very high, high, medium, low or very low: how much it's worth, weighing value against effort), e.g. `… Priority: high.`
 
 Rules:
 
