@@ -29,7 +29,7 @@ Rules:
 ## Start here
 
 - Ticket: `tickets begin NN`. No ticket: `tickets spec <heading>`. Queue: `tickets next`, `agent`, `blocked`, `triage`; don't read other tickets. "Known limitations" in [docs/README.md](docs/README.md) stay closed.
-- Trace callers first: load the LSP (`ToolSearch select:LSP`) before reading code, trace Rust with `findReferences`/`incomingCalls`, then `grep` (also when it finds nothing). Spec status lines are history; verify against the tree.
+- Trace callers first: load the LSP (`ToolSearch select:LSP`) before reading code, then follow [docs/agents/tracing.md](docs/agents/tracing.md): ready check, callers, `grep` every time. Spec status lines are history; verify against the tree.
 
 ## Project rules
 
