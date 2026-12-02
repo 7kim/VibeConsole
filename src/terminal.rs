@@ -18518,10 +18518,19 @@ fn review_assignment(
                     at -= 1;
                     continue;
                 }
+                // v7.9 ticket 64: what an Xbox-button assignment replaces (ticket 19), and
+                // what it keeps (ticket 63).
+                let replaces = if mappings::gamepad_context(mapping.context)
+                    && crate::gamepad::is_guide(mapping.control)
+                {
+                    "\nReplaces the 1 s lock hold; Xbox + D-pad still cycles profiles; Restore Xbox button defaults brings it back."
+                } else {
+                    ""
+                };
                 match question(
                     ui,
                     &format!(
-                        "Review: {}",
+                        "Review: {}{replaces}",
                         mapping_label(&mapping, ui.program().as_ref(), Some(&config.agents))
                     ),
                     &strings(&["Save and configure another", "Save and finish", "Back"]),
@@ -21305,6 +21314,55 @@ mod tests {
         let mut m = Mapping::new(Control::button(10), "F6", "tap").unwrap();
         m.context = mappings::xbox_context(1, layer);
         m
+    }
+
+    /// v7.9 ticket 64: saving an Xbox-button assignment says what it replaces on the Review
+    /// page; saving another button doesn't.
+    #[test]
+    fn saving_the_xbox_button_says_what_it_replaces() {
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-guide-64-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let mut current = vec![guide_on(1)];
+        mappings::save(&path, &current).unwrap();
+        let line = "Replaces the 1 s lock hold; Xbox + D-pad still cycles profiles; Restore Xbox button defaults brings it back.";
+        // Edit -> (row) -> Change action -> Music & Sound -> Output mute; save, finish.
+        let save = |ui: &mut Script, current: &mut Vec<Mapping>, row: &[Key]| {
+            ui.screens.clear();
+            ui.keys = [
+                &[Tab, Enter][..],
+                row,
+                &[Enter, Enter, Down, Down, Enter, Down, Down, Enter],
+                &[Enter, Enter, Down, Enter, Escape],
+            ]
+            .concat()
+            .into();
+            configure(ui, &path, current).unwrap();
+            assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n----\n"));
+            (ui.screens.iter())
+                .find(|s| s.starts_with("Review: "))
+                .cloned()
+                .expect("the Review page")
+        };
+        let mut ui = Script {
+            xbox: true,
+            ..Default::default()
+        };
+        let review = save(&mut ui, &mut current, &[]); // the Xbox button, listed first
+        assert!(review.contains("Xbox Xbox"), "{review}");
+        assert!(review.contains(line), "{review}");
+        let saved = mappings::load(&path).unwrap();
+        assert_eq!(
+            saved[0].action,
+            crate::actions::Action::OutputMute,
+            "saved as before"
+        );
+        let review = save(&mut ui, &mut current, &[Down, Down]); // a default below it: Xbox B
+        assert!(review.contains("Xbox B"), "{review}");
+        assert!(!review.contains("lock hold"), "{review}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// v7.9 ticket 61: Edit on the mapped Xbox button offers to restore its built-in default;
