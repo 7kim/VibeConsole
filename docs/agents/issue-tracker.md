@@ -61,7 +61,7 @@ How: by the builder, <in `cargo test` (name the test) / with the installed build
 
 When the user replies `x` to "make this better", file every item as a ticket; `x 2` files only item 2. Build nothing.
 
-- Each item is one `tickets file ideas <slug> "<title>" --section "<spec heading>" --body <file> --from NN` call (NN: the ticket whose "make this better" it came from; its spec is used): the next free number in the working version, plus its agent-test and developer-test files, all `Status: needs-triage`.
+- Each item is one `tickets file ideas <slug> "<title>" --section "<spec heading>" --body <file> --from NN` call (NN: the ticket whose "make this better" it came from; its spec is used. No parent: `--spec <file>`. With neither, a version with two specs refuses and writes nothing): the next free number in the working version, plus its agent-test and developer-test files, all `Status: needs-triage`.
 - The body file has `## Asked`, `Where`, `What`, `Today`, `Rules`, `Boxes`, `How to do` (`tickets help` lists them; a missing or extra section writes nothing).
 - When the user asks to make them ready: one `tickets set NN … ready`.
 
