@@ -1441,22 +1441,25 @@ impl Terminal {
             .zip(connected.as_deref())
             .map(|(pad, names)| (names, &pad.down, pad.analog));
         let warnings = (self.gamepad.as_ref()).map_or_else(Vec::new, |pad| pad.mapping_warnings());
-        let guide = self.guide_mapped();
-        xbox_group(
-            xbox,
-            &warnings,
-            guide,
-            |c| live && self.note_light(c, now),
-            width,
-        )
+        let (guide, lock) = self.detect_xbox_state();
+        let lit = |c| live && self.note_light(c, now);
+        xbox_group(xbox, &warnings, guide, lock, lit, width)
     }
-    /// v7.9 ticket 62: whether a press of the Xbox button (outside Detect) fires its
-    /// assignment in the program, layer and profile in use, looked up as a press is
-    /// (`fired`); None when the config can't be read (Detect then says neither).
-    fn guide_mapped(&self) -> Option<bool> {
-        let guide = Control::button(10);
-        debug_assert!(crate::gamepad::is_guide(guide));
-        self.fired(guide).ok().map(|m| m.is_some())
+    /// From one config read: v7.9 ticket 62, whether a press of the Xbox button (outside
+    /// Detect) fires its assignment in the program, layer and profile in use, looked up as
+    /// a press is (`fired`); ticket 65, the profile the saved lock pins ("Default" or its
+    /// name). Both None when the config can't be read (Detect then says neither).
+    fn detect_xbox_state(&self) -> (Option<bool>, Option<String>) {
+        let Ok(config) = mappings::load_config(&self.path) else {
+            return (None, None);
+        };
+        let guide =
+            (self.xbox_layout_in(&config).iter()).any(|m| crate::gamepad::is_guide(m.control));
+        let lock = config.lock.map(|lock| match lock {
+            mappings::Lock::Default => "Default".to_owned(),
+            mappings::Lock::Profile(name) => name,
+        });
+        (Some(guide), lock)
     }
 
     fn detect(&mut self) -> Result<()> {
@@ -8763,6 +8766,7 @@ fn xbox_group(
     )>,
     warnings: &[String],
     guide: Option<bool>,
+    lock: Option<String>,
     lit: impl Fn(Control) -> bool,
     width: usize,
 ) -> Vec<String> {
@@ -8808,6 +8812,8 @@ fn xbox_group(
                 None => "",
             }
     }));
+    // v7.9 ticket 65: the saved profile lock, while there is one.
+    lines.extend(lock.map(|profile| format!("🔒 locked on {profile}")));
     for warning in warnings {
         lines.extend(crate::screen::wrap(
             &format!("⚠ {warning}"),
@@ -20487,6 +20493,7 @@ mod tests {
             Some((&["Xbox Series X Controller".to_string()], &held, analog)),
             &[],
             None,
+            None,
             |c| ui.note_light(c, now),
             120,
         )
@@ -20501,7 +20508,7 @@ mod tests {
         assert!(rows.contains("LT 50%") && rows.contains("RT 0%"), "{rows}");
         assert!(rows.contains("Left stick x +0.00 y -1.00"), "{rows}");
         assert!(rows.contains("Right stick x +0.25 y +0.00"), "{rows}");
-        let none = xbox_group(None, &[], None, |_| false, 120).join("\n");
+        let none = xbox_group(None, &[], None, None, |_| false, 120).join("\n");
         assert!(none.contains("No Xbox controller"), "{none}");
         // v7.8 ticket 60: doctor's fallback warning, with that controller's IDs; an SDL
         // mapping has none; an unknown source says it is unknown.
@@ -20521,6 +20528,7 @@ mod tests {
             xbox_group(
                 Some((&["Xbox, rev B".to_string()], &held, analog)),
                 &warnings,
+                None,
                 None,
                 |_| false,
                 120,
@@ -21274,7 +21282,8 @@ mod tests {
             xbox_group(
                 Some((&names, &down, analog)),
                 &[],
-                ui.guide_mapped(),
+                ui.detect_xbox_state().0,
+                None,
                 |_| false,
                 160,
             )
@@ -21305,9 +21314,56 @@ mod tests {
         ui.set_layer(2).unwrap();
         assert!(shown(&ui).contains("mapped: built-in off"));
         assert_eq!(
-            xbox_group(None, &[], Some(true), |_| false, 120).join(""),
-            xbox_group(None, &[], None, |_| false, 120).join("")
+            xbox_group(None, &[], Some(true), None, |_| false, 120).join(""),
+            xbox_group(None, &[], None, None, |_| false, 120).join("")
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// v7.9 ticket 65: while a profile lock is saved, Detect's Xbox section says which
+    /// profile it is locked on; with none, no lock text.
+    #[test]
+    fn detect_shows_the_profile_lock() {
+        let (dir, ui, _ran, _) = configure_session("detect-lock");
+        let path = dir.join("mappings.tsv");
+        let shown = |ui: &Terminal| {
+            let down = std::collections::HashSet::new();
+            let names = ["Xbox Series X Controller".to_string()];
+            let analog = crate::gamepad::Analog::default();
+            let (guide, lock) = ui.detect_xbox_state();
+            xbox_group(
+                Some((&names, &down, analog)),
+                &[],
+                guide,
+                lock,
+                |_| false,
+                160,
+            )
+            .join("\n")
+        };
+        assert!(!shown(&ui).contains('🔒'), "{}", shown(&ui));
+        let mut config = mappings::load_config(&path).unwrap();
+        config.profiles.push(mappings::Profile {
+            name: "Orca IDE".into(),
+            apps: vec!["orca.desktop".into()],
+            mappings: Vec::new(),
+        });
+        config.lock = Some(mappings::Lock::Profile("Orca IDE".into()));
+        mappings::save_config(&path, &config).unwrap();
+        assert!(
+            shown(&ui).contains("🔒 locked on Orca IDE"),
+            "{}",
+            shown(&ui)
+        );
+        config.lock = Some(mappings::Lock::Default);
+        mappings::save_config(&path, &config).unwrap();
+        assert!(
+            shown(&ui).contains("🔒 locked on Default"),
+            "{}",
+            shown(&ui)
+        );
+        config.lock = None;
+        mappings::save_config(&path, &config).unwrap();
+        assert!(!shown(&ui).contains('🔒'), "{}", shown(&ui));
         std::fs::remove_dir_all(dir).unwrap();
     }
     fn guide_on(layer: u8) -> Mapping {
