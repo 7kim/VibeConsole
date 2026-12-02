@@ -10155,6 +10155,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
     else {
         return Ok(());
     };
+    let mut unchecked = None;
     let saved = (|| -> Result<()> {
         let mut agent = mappings::Agent::new(&name, &launch, &window)?;
         agent.octave = crate::status::valid_octave(octave.try_into()?)?;
@@ -10163,11 +10164,27 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
             existing_directory(&dir, &config)?;
             agent.dir = Some(dir.clone());
         }
-        if host == mappings::Host::Orca && config.agent_directory(&agent)?.is_none() {
-            return Err(format!(
-                "validation: Orca agent {name} needs a folder (its Orca workspace)"
-            )
-            .into());
+        if host == mappings::Host::Orca {
+            let Some(folder) = config.agent_directory(&agent)? else {
+                return Err(format!(
+                    "validation: Orca agent {name} needs a folder (its Orca workspace)"
+                )
+                .into());
+            };
+            // v7.9 ticket 67: Orca refuses a folder it hasn't got as a workspace at press
+            // time, so ask it now; when it can't be asked, save and say so.
+            match orca_workspace(ui, &folder) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(format!(
+                        "validation: Orca agent {name}: {folder} isn't an Orca workspace; pick a project folder Orca has open"
+                    )
+                    .into());
+                }
+                Err(e) => {
+                    unchecked = Some(format!("Saved {name}; folder not checked ({folder}): {e}"))
+                }
+            }
         }
         if let Some(old) = &existing {
             // v7.8 ticket 28: a rename keeps the devices that follow it, in the same save.
@@ -10182,10 +10199,41 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
         }
         mappings::save_config(path, &config)
     })();
-    if let Err(error) = saved {
-        not_saved(ui, &error)?;
+    match (saved, unchecked) {
+        (Err(error), _) => not_saved(ui, &error)?,
+        (Ok(()), Some(notice)) => {
+            choose(ui, &notice, &strings(&["Back"]))?;
+        }
+        (Ok(()), None) => {}
     }
     Ok(())
+}
+
+/// v7.9 ticket 67: whether Orca has `folder` as a workspace (`orca worktree show`, 3 s at
+/// most, through the injected runner; the folder is one argument). Ok(false): Orca refused
+/// it; Err: Orca couldn't be asked.
+fn orca_workspace(ui: &mut impl Ui, folder: &str) -> Result<bool> {
+    #[cfg(test)]
+    let program = String::from("orca"); // scripted runners never start it
+    #[cfg(not(test))]
+    let program = crate::actions::orca_program()?;
+    let worktree = format!("path:{folder}");
+    match ui.run(&[
+        "timeout",
+        "--kill-after=1",
+        "3",
+        &program,
+        "worktree",
+        "show",
+        "--worktree",
+        &worktree,
+        "--json",
+    ]) {
+        Ok(_) => Ok(true),
+        // Orca's refusal exits 1 with its JSON on stdout (read 2 Dec 2026).
+        Err(e) if e.to_string().contains("\"selector_not_found\"") => Ok(false),
+        Err(_) => Err("Orca didn't answer (is it running?)".into()),
+    }
 }
 
 /// A rejected Settings/Agents/Prompts entry: nothing changed, so a note, not a failure that pauses.
@@ -34071,6 +34119,84 @@ mod tests {
         assert!(
             screens.contains("orca-claude | Orca claude in "),
             "{screens}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 67: saving an Orca agent asks Orca whether its folder (here the default
+    /// agent folder it falls back to) is a workspace. Orca's real refusal for ~/Documents
+    /// (exit 1, its JSON on stdout, read 2 Dec 2026) refuses the save, naming agent and
+    /// folder; a folder Orca has saves; Orca not answering saves and says so.
+    #[test]
+    fn saving_an_orca_agent_checks_its_folder_with_orca() {
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-orca-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Documents")).unwrap();
+        let path = dir.join("mappings.tsv");
+        let documents = dir.join("Documents").to_str().unwrap().to_owned();
+        let mut config = mappings::Config::default();
+        config.agents.clear();
+        config.agent_dir = Some(documents.clone());
+        mappings::save_config(&path, &config).unwrap();
+        let before = config_bytes(&path);
+        let save = |run_error: Option<&str>, notice: bool| {
+            let mut keys = vec![Enter]; // Add agent
+            keys.extend(typed("orca-claude"));
+            keys.extend([Enter, Down, Enter]); // name, Orca
+            keys.extend(typed("claude"));
+            keys.extend([Enter, Enter, Enter]); // kind, empty folder (the default), octave
+            if notice {
+                keys.push(Enter); // Back
+            }
+            keys.push(Escape);
+            let mut ui = Script {
+                keys: keys.into(),
+                run_error: run_error.map(Into::into),
+                ..Default::default()
+            };
+            agents_menu(&mut ui, &path).unwrap();
+            assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n----\n"));
+            assert_eq!(
+                ui.ran,
+                [format!(
+                    "timeout --kill-after=1 3 orca worktree show --worktree path:{documents} --json"
+                )]
+            );
+            ui.screens.join("\n----\n")
+        };
+        let refusal = r#"timeout: {
+  "ok": false,
+  "error": {
+    "code": "selector_not_found",
+    "message": "selector_not_found"
+  }
+}"#;
+        let screens = save(Some(refusal), true);
+        assert!(
+            screens.contains(&format!(
+                "Not saved: validation: Orca agent orca-claude: {documents} isn't an Orca workspace; pick a project folder Orca has open"
+            )),
+            "{screens}"
+        );
+        assert_eq!(config_bytes(&path), before, "nothing saved");
+        // Orca not answering (killed after 3 s): saved, and the folder named as not checked.
+        let screens = save(Some("timeout: "), true);
+        assert!(
+            screens.contains(&format!(
+                "Saved orca-claude; folder not checked ({documents}): Orca didn't answer (is it running?)"
+            )),
+            "{screens}"
+        );
+        assert_eq!(mappings::load_config(&path).unwrap().agents.len(), 1);
+        // A folder Orca has: saved, no notice.
+        mappings::save_config(&path, &config).unwrap();
+        let screens = save(None, false);
+        assert!(!screens.contains("not checked"), "{screens}");
+        let agents = mappings::load_config(&path).unwrap().agents;
+        assert_eq!(
+            (agents.len(), agents[0].host, agents[0].dir.as_deref()),
+            (1, mappings::Host::Orca, None)
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
