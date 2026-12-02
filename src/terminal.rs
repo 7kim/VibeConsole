@@ -12872,6 +12872,78 @@ fn layer_label(layer: u8) -> &'static str {
         .get(usize::from(layer))
         .map_or("LB", |(_, name)| *name)
 }
+/// v7.9 ticket 59: Layer buttons › Remove a layer: which layer (2–8) and where its
+/// assignments go (`Some` layer, numbered as now, or `None` to clear them). A control already
+/// assigned on that layer is named, and moved onto only if the user picks to replace it.
+/// `None` when cancelled: nothing changes.
+fn remove_layer_target(
+    ui: &mut impl Ui,
+    config: &mappings::Config,
+) -> Result<Option<(u8, Option<u8>)>> {
+    let layers = &config.tuning.layers;
+    let names = (2..)
+        .zip(layers)
+        .map(|(n, b)| format!("Layer {n} ({})", layer_label(*b)))
+        .collect::<Vec<_>>();
+    let Some(at) = choose(
+        ui,
+        "Remove which layer? The layers above it move down one, keeping their buttons and assignments.",
+        &names,
+    )?
+    else {
+        return Ok(None);
+    };
+    let gone = u8::try_from(at + 2)?;
+    let uses = mappings::layer_uses(config, gone, None);
+    if uses.is_empty() {
+        return Ok(Some((gone, None)));
+    }
+    let targets = (1..=u8::try_from(layers.len() + 1)?)
+        .filter(|l| *l != gone)
+        .collect::<Vec<_>>();
+    let mut options = (targets.iter())
+        .map(|&l| match l {
+            1 => "Move them to layer 1 (no layer button held)".to_string(),
+            l => {
+                let button = layer_label(layers[usize::from(l) - 2]);
+                match l > gone {
+                    true => format!("Move them to layer {l} ({button}; layer {} after)", l - 1),
+                    false => format!("Move them to layer {l} ({button})"),
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+    options.extend(strings(&["Clear them", "Cancel"]));
+    let Some(pick) = question(
+        ui,
+        &format!(
+            "Layer {gone} has {} assignment(s): {}. Move them to which layer, or clear them?",
+            uses.len(),
+            uses.join(", ")
+        ),
+        &options,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(&to) = targets.get(pick) else {
+        return Ok((pick == targets.len()).then_some((gone, None))); // Clear them, or Cancel
+    };
+    let clashes = mappings::layer_uses(config, to, Some(gone));
+    if !clashes.is_empty()
+        && question(
+            ui,
+            &format!(
+                "Not moved: layer {to} already has {}. Replace them with layer {gone}'s?",
+                clashes.join(", ")
+            ),
+            &strings(&["Cancel", "Replace them"]),
+        )? != Some(1)
+    {
+        return Ok(None);
+    }
+    Ok(Some((gone, Some(to))))
+}
 /// Xbox tuning row `choice` ([`tuning_items`] order); a change is saved atomically.
 fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
     let mut config = mappings::load_config(path)?;
@@ -12916,7 +12988,7 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
         // v7.8 ticket 23: any button but the Xbox button, View and Menu; the old one becomes
         // mappable; a button with assignments is refused (by name) until they're moved.
         // v7.9 ticket 11: one button per layer 2–8. Change one, add the next layer, or remove
-        // the last; a button already a layer button, one with assignments, the Xbox button,
+        // any (v7.9 ticket 59); a button already a layer button, one with assignments, the Xbox button,
         // View and Menu are refused by the save, naming why.
         Some(12) => {
             let layers = &tuning.layers;
@@ -12929,9 +13001,9 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
                 rows.push(format!("Add a button for layer {next}"));
                 rows.len() - 1
             });
+            // v7.9 ticket 59: any layer, its assignments moved or cleared.
             let remove = (layers.len() > 1).then(|| {
-                let last = layers[layers.len() - 1];
-                rows.push(format!("Remove layer {} ({})", next - 1, layer_label(last)));
+                rows.push("Remove a layer…".into());
                 rows.len() - 1
             });
             let Some(row) = choose(
@@ -12943,7 +13015,10 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
                 return Ok(());
             };
             if Some(row) == remove {
-                config.tuning.layers.pop();
+                let Some(to) = remove_layer_target(ui, &config)? else {
+                    return Ok(());
+                };
+                mappings::remove_layer(&mut config, to.0, to.1).map_err(stage("validation"))?;
             } else {
                 let layer = if Some(row) == add { next } else { row + 2 };
                 // The Xbox button, View and Menu have their own jobs: never offered.
@@ -21531,8 +21606,8 @@ mod tests {
     /// v7.8 ticket 23: Xbox tuning → Layer buttons offers every button but the Xbox button,
     /// View and Menu, opens on the one in use (LB) and saves the pick. v7.9 ticket 11: a
     /// button already a layer button, or one with assignments, is refused naming why and
-    /// nothing is saved; layer 3 is added; the last layer is removed only when it holds
-    /// nothing.
+    /// nothing is saved; layer 3 is added; an empty layer is removed (ticket 59 moves a
+    /// held one's assignments).
     #[test]
     fn layer_buttons_are_picked_in_xbox_tuning() {
         use Key::*;
@@ -21603,24 +21678,152 @@ mod tests {
                 &"Layer buttons (hold for a layer): RB (layer 2), LT (layer 3)".to_string()
             )
         );
-        // Removing layer 3 while it holds an assignment is refused; empty, it goes.
-        let mut held = config.clone();
-        let mut a = Mapping::new(Control::button(0), "F10", "tap").unwrap();
-        a.context = mappings::xbox_context(1, 3);
-        held.mappings.push(a);
-        mappings::save_config(&path, &held).unwrap();
-        let remove = |ui: &mut Script| {
-            ui.keys = [Down, Down, Down, Enter].into(); // Layer 2, Layer 3, Add, Remove
-            tuning_choice(ui, &path, row)
-        };
-        let error = remove(&mut ui).unwrap_err().to_string();
-        assert!(
-            error.contains("layer 3 Xbox A has an assignment, but that layer has no layer button"),
-            "{error}"
-        );
-        mappings::save_config(&path, &config).unwrap();
-        remove(&mut ui).unwrap();
+        // Empty layer 3 is removed (v7.9 ticket 59 moves a held one's assignments).
+        ui.keys = [Down, Down, Down, Enter, Down, Enter].into(); // Remove a layer… -> Layer 3
+        tuning_choice(&mut ui, &path, row).unwrap();
         assert_eq!(mappings::load_config(&path).unwrap().tuning.layers, [5]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 59: layers 2–4 on LB, RB, LT, with A on layer 3, B on layer 4 and an app
+    /// profile's X on layer 4. The config path and the Layer buttons row.
+    fn three_layers(name: &str) -> (std::path::PathBuf, std::path::PathBuf, usize) {
+        let dir = std::env::temp_dir().join(format!("vibeconsole-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::Config::default();
+        config.tuning.layers = vec![4, 5, 6];
+        config.mappings = vec![on_layer(0, "F10", 3), on_layer(1, "F11", 4)];
+        config.profiles.push(mappings::Profile {
+            name: "web".into(),
+            apps: vec!["firefox.desktop".into()],
+            mappings: vec![on_layer(2, "F9", 4)],
+        });
+        mappings::save_config(&path, &config).unwrap();
+        let row = tuning_items(&Script::default(), &config)
+            .iter()
+            .position(|r| r.starts_with("Layer buttons"))
+            .unwrap();
+        (dir, path, row)
+    }
+    fn on_layer(button: u8, key: &str, layer: u8) -> Mapping {
+        let mut m = Mapping::new(Control::button(button), key, "tap").unwrap();
+        m.context = mappings::xbox_context(1, layer);
+        m
+    }
+    /// Each saved Xbox assignment as (layer, key), sorted: Default's, then the profile's.
+    fn placed(path: &Path) -> (Vec<(u8, String)>, Vec<(u8, String)>) {
+        let config = mappings::load_config(path).unwrap();
+        let place = |ms: &[Mapping]| {
+            let mut v = (ms.iter())
+                .map(|m| {
+                    (
+                        mappings::xbox_program(m.context).unwrap().1,
+                        m.keys.join("+"),
+                    )
+                })
+                .collect::<Vec<_>>();
+            v.sort();
+            v
+        };
+        (place(&config.mappings), place(&config.profiles[0].mappings))
+    }
+    // Layer 2, Layer 3, Layer 4, Add, Remove a layer… -> Layer 3 -> (row `to`).
+    fn remove_layer_3(to: usize) -> std::collections::VecDeque<Key> {
+        use Key::*;
+        [
+            vec![Down; 4],
+            vec![Enter, Down, Enter],
+            vec![Down; to],
+            vec![Enter],
+        ]
+        .concat()
+        .into()
+    }
+
+    /// v7.9 ticket 59: Remove a layer… › Layer 3 › Move them to layer 2: A moves to layer 2,
+    /// and layer 4 becomes layer 3 with LT and its assignments (the profile's too), in one save.
+    #[test]
+    fn removing_layer_3_of_4_moves_its_assignments_and_layer_4_moves_down() {
+        let (dir, path, row) = three_layers("remove-layer");
+        let mut ui = Script {
+            keys: remove_layer_3(1), // Move them to layer 2 (LB)
+            ..Default::default()
+        };
+        tuning_choice(&mut ui, &path, row).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        let asked = (ui.screens.iter())
+            .find(|s| s.contains("Layer 3 has 1 assignment(s)"))
+            .expect("the list of what moves");
+        assert!(asked.contains("Xbox controller, layer 3 Xbox A"), "{asked}");
+        assert!(
+            asked.contains("Move them to layer 4 (LT; layer 3 after)"),
+            "{asked}"
+        );
+        let config = mappings::load_config(&path).unwrap();
+        assert_eq!(config.tuning.layers, [4, 6], "LT is the layer 3 button");
+        assert_eq!(
+            placed(&path),
+            (
+                vec![(2, "F10".into()), (3, "F11".into())],
+                vec![(3, "F9".into())]
+            )
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 59: Cancel (and Escape) at the list, Cancel at a clash on the target layer
+    /// (named), and a failed save each change nothing; Replace moves onto the clash.
+    #[test]
+    fn removing_a_layer_changes_nothing_on_cancel_clash_or_failed_save() {
+        use Key::*;
+        let (dir, path, row) = three_layers("remove-layer-cancel");
+        let run = |keys: std::collections::VecDeque<Key>| {
+            let mut ui = Script {
+                keys,
+                ..Default::default()
+            };
+            let result = tuning_choice(&mut ui, &path, row);
+            assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+            (ui, result)
+        };
+        let before = config_bytes(&path);
+        run(remove_layer_3(4)).1.unwrap(); // Cancel
+        assert_eq!(config_bytes(&path), before);
+        let mut escape = remove_layer_3(0);
+        *escape.back_mut().unwrap() = Escape;
+        run(escape).1.unwrap();
+        assert_eq!(config_bytes(&path), before);
+        // A is already assigned on layer 2: named; Cancel (the default row) changes nothing.
+        let mut config = mappings::load_config(&path).unwrap();
+        config.mappings.push(on_layer(0, "F8", 2));
+        mappings::save_config(&path, &config).unwrap();
+        let before = config_bytes(&path);
+        let mut clash = remove_layer_3(1);
+        clash.push_back(Enter);
+        let (ui, result) = run(clash);
+        result.unwrap();
+        assert!(
+            (ui.screens.iter())
+                .any(|s| s
+                    .contains("Not moved: layer 2 already has Xbox controller, layer 2 Xbox A")),
+            "{:?}",
+            ui.screens.last()
+        );
+        assert_eq!(config_bytes(&path), before);
+        // A failed save keeps the last valid file.
+        block_saves(&path);
+        let mut replace = remove_layer_3(1);
+        replace.extend([Down, Enter]);
+        assert!(run(replace.clone()).1.is_err());
+        assert_eq!(config_bytes(&path), before);
+        for file in vibeconsole_core::config::FILES {
+            std::fs::remove_dir_all(path.with_file_name(format!("{file}.tmp"))).unwrap();
+        }
+        // Replace: layer 3's A takes layer 2's place.
+        run(replace).1.unwrap();
+        assert_eq!(placed(&path).0, [(2, "F10".to_string()), (3, "F11".into())]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
