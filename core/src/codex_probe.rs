@@ -6,6 +6,11 @@
 //! agent's own output is never kept or printed.
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
+
+/// Ticket 72: how long Codex may send nothing before the probe gives up.
+pub const LIMIT: Duration = Duration::from_secs(120);
 
 /// What one turn came back with.
 #[derive(Debug, PartialEq)]
@@ -17,14 +22,15 @@ pub struct Turn {
     pub tokens: Option<i64>,
 }
 
-/// Runs one turn over `from` (the app-server's stdout) and `to` (its stdin). Errors name the
-/// stage. The thread is read-only and never asks for approval, so the prototype answers no
+/// Runs one turn over `from` (the app-server's stdout lines, see [`lines`]) and `to` (its
+/// stdin). Errors name the stage; `limit` with no line from Codex is an error too. The thread is read-only and never asks for approval, so the prototype answers no
 /// server request; one arriving is an error naming its method.
 pub fn one_turn(
     prompt: &str,
     cwd: &str,
-    from: &mut impl BufRead,
+    from: &Receiver<std::io::Result<String>>,
     to: &mut impl Write,
+    limit: Duration,
 ) -> crate::Result<Turn> {
     let mut tokens = None;
     call(
@@ -34,6 +40,7 @@ pub fn one_turn(
         "initialize",
         json!({"clientInfo": {"name": "vibeconsole", "version": env!("CARGO_PKG_VERSION")}}),
         &mut tokens,
+        limit,
     )?;
     send(to, &json!({"method": "initialized"}), "initialized")?;
     let thread = call(
@@ -43,6 +50,7 @@ pub fn one_turn(
         "thread/start",
         json!({"cwd": cwd, "sandbox": "read-only", "approvalPolicy": "never", "ephemeral": true}),
         &mut tokens,
+        limit,
     )?;
     let thread_id = thread["thread"]["id"]
         .as_str()
@@ -55,9 +63,10 @@ pub fn one_turn(
         "turn/start",
         json!({"threadId": thread_id, "input": [{"type": "text", "text": prompt}]}),
         &mut tokens,
+        limit,
     )?;
     loop {
-        let message = read(from, "turn/completed")?;
+        let message = read(from, "turn/completed", limit)?;
         if message["method"] == "turn/completed" && message["params"]["threadId"] == thread_id {
             let turn = &message["params"]["turn"];
             return Ok(Turn {
@@ -72,12 +81,13 @@ pub fn one_turn(
 
 /// A request, then its reply; notifications before it are noted.
 fn call(
-    from: &mut impl BufRead,
+    from: &Receiver<std::io::Result<String>>,
     to: &mut impl Write,
     id: i64,
     method: &str,
     params: Value,
     tokens: &mut Option<i64>,
+    limit: Duration,
 ) -> crate::Result<Value> {
     send(
         to,
@@ -85,7 +95,7 @@ fn call(
         method,
     )?;
     loop {
-        let message = read(from, method)?;
+        let message = read(from, method, limit)?;
         if message.get("id") == Some(&json!(id)) {
             if let Some(error) = message.get("error") {
                 return Err(format!("{method}: {}", error["message"]).into());
@@ -102,16 +112,35 @@ fn send(to: &mut impl Write, message: &Value, stage: &str) -> crate::Result<()> 
         .map_err(|e| format!("{stage}: write: {e}").into())
 }
 
-fn read(from: &mut impl BufRead, stage: &str) -> crate::Result<Value> {
-    let mut line = String::new();
-    if from
-        .read_line(&mut line)
-        .map_err(|e| format!("{stage}: read: {e}"))?
-        == 0
-    {
-        return Err(format!("{stage}: codex app-server exited first").into());
-    }
+fn read(
+    from: &Receiver<std::io::Result<String>>,
+    stage: &str,
+    limit: Duration,
+) -> crate::Result<Value> {
+    let line = match from.recv_timeout(limit) {
+        Ok(line) => line.map_err(|e| format!("{stage}: read: {e}"))?,
+        Err(RecvTimeoutError::Timeout) => {
+            return Err(format!("{stage}: no reply in {} s", limit.as_secs_f64()).into());
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            return Err(format!("{stage}: codex app-server exited first").into());
+        }
+    };
     serde_json::from_str(&line).map_err(|e| format!("{stage}: not JSON: {e}").into())
+}
+
+/// Reads `from` on its own thread, one line per message, so [`read`] can stop waiting. The
+/// thread ends when `from` ends (the app-server exited or was killed).
+pub fn lines(from: impl BufRead + Send + 'static) -> Receiver<std::io::Result<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in from.lines() {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
 }
 
 /// A notification: keep the token total. A server request: the prototype answers none.
@@ -144,8 +173,11 @@ pub fn run(prompt: &str, cwd: &str) -> crate::Result<String> {
         .stdin
         .take()
         .ok_or("start codex app-server: no stdin")?;
-    let mut from = std::io::BufReader::new(child.stdout.take().ok_or("start: no stdout")?);
-    let turn = one_turn(prompt, cwd, &mut from, &mut to);
+    let from = lines(std::io::BufReader::new(
+        child.stdout.take().ok_or("start: no stdout")?,
+    ));
+    // A timeout returns here too: the kill below leaves nothing running.
+    let turn = one_turn(prompt, cwd, &from, &mut to, LIMIT);
     drop(to);
     let _ = child.kill();
     let _ = child.wait();
@@ -163,6 +195,38 @@ pub fn run(prompt: &str, cwd: &str) -> crate::Result<String> {
 mod tests {
     use super::*;
 
+    /// Recorded replies, read the way `run` reads the app-server's stdout.
+    fn recorded(text: &str) -> Receiver<std::io::Result<String>> {
+        lines(std::io::Cursor::new(text.to_owned().into_bytes()))
+    }
+
+    /// Ticket 72: a Codex that never answers ends with the stage and the wait, not a hang.
+    #[test]
+    fn silent_codex_gives_up_naming_the_stage_and_the_wait() {
+        let (_still_open, silent) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        let limit = Duration::from_millis(50);
+        let failed = one_turn("x", "/w", &silent, &mut Vec::new(), limit).unwrap_err();
+        assert_eq!(failed.to_string(), "initialize: no reply in 0.05 s");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+
+        // Silent after the turn started: the stage is the turn's end.
+        let (talk, silent) = std::sync::mpsc::channel();
+        for line in [
+            r#"{"id":1,"result":{}}"#,
+            r#"{"id":2,"result":{"thread":{"id":"t1"}}}"#,
+            r#"{"id":3,"result":{}}"#,
+        ] {
+            talk.send(Ok(line.to_owned())).unwrap();
+        }
+        let failed = one_turn("x", "/w", &silent, &mut Vec::new(), limit).unwrap_err();
+        assert_eq!(failed.to_string(), "turn/completed: no reply in 0.05 s");
+    }
+
     /// Recorded app-server replies (shaped as codex-cli 0.172.0 sends them) give one
     /// finished turn; the requests go out in order with the prompt, read-only and no approvals.
     #[test]
@@ -178,7 +242,7 @@ mod tests {
         ]
         .join("\n");
         let mut sent = Vec::new();
-        let turn = one_turn("Reply ok.", "/w", &mut replies.as_bytes(), &mut sent).unwrap();
+        let turn = one_turn("Reply ok.", "/w", &recorded(&replies), &mut sent, LIMIT).unwrap();
         assert_eq!(
             turn,
             Turn {
@@ -205,7 +269,7 @@ mod tests {
         // Errors name their stage: an error reply, a server request, an early exit.
         let error = r#"{"id":1,"result":{}}
 {"id":2,"error":{"code":-32600,"message":"not logged in"}}"#;
-        let failed = one_turn("x", "/w", &mut error.as_bytes(), &mut Vec::new()).unwrap_err();
+        let failed = one_turn("x", "/w", &recorded(error), &mut Vec::new(), LIMIT).unwrap_err();
         assert!(failed.to_string().starts_with("thread/start: "), "{failed}");
         let asks = format!(
             "{}\n{}\n{}\n{}",
@@ -214,14 +278,14 @@ mod tests {
             r#"{"id":3,"result":{}}"#,
             r#"{"id":0,"method":"item/commandExecution/requestApproval","params":{}}"#
         );
-        let failed = one_turn("x", "/w", &mut asks.as_bytes(), &mut Vec::new()).unwrap_err();
+        let failed = one_turn("x", "/w", &recorded(&asks), &mut Vec::new(), LIMIT).unwrap_err();
         assert!(
             failed
                 .to_string()
                 .contains("turn/completed: codex asked for \"item/commandExecution"),
             "{failed}"
         );
-        let early = one_turn("x", "/w", &mut "".as_bytes(), &mut Vec::new()).unwrap_err();
+        let early = one_turn("x", "/w", &recorded(""), &mut Vec::new(), LIMIT).unwrap_err();
         assert_eq!(
             early.to_string(),
             "initialize: codex app-server exited first"
