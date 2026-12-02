@@ -1441,7 +1441,22 @@ impl Terminal {
             .zip(connected.as_deref())
             .map(|(pad, names)| (names, &pad.down, pad.analog));
         let warnings = (self.gamepad.as_ref()).map_or_else(Vec::new, |pad| pad.mapping_warnings());
-        xbox_group(xbox, &warnings, |c| live && self.note_light(c, now), width)
+        let guide = self.guide_mapped();
+        xbox_group(
+            xbox,
+            &warnings,
+            guide,
+            |c| live && self.note_light(c, now),
+            width,
+        )
+    }
+    /// v7.9 ticket 62: whether a press of the Xbox button (outside Detect) fires its
+    /// assignment in the program, layer and profile in use, looked up as a press is
+    /// (`fired`); None when the config can't be read (Detect then says neither).
+    fn guide_mapped(&self) -> Option<bool> {
+        let guide = Control::button(10);
+        debug_assert!(crate::gamepad::is_guide(guide));
+        self.fired(guide).ok().map(|m| m.is_some())
     }
 
     fn detect(&mut self) -> Result<()> {
@@ -8747,6 +8762,7 @@ fn xbox_group(
         crate::gamepad::Analog,
     )>,
     warnings: &[String],
+    guide: Option<bool>,
     lit: impl Fn(Control) -> bool,
     width: usize,
 ) -> Vec<String> {
@@ -8754,12 +8770,18 @@ fn xbox_group(
     let Some((names, down, analog)) = xbox.filter(|(names, _, _)| !names.is_empty()) else {
         return group("Xbox", &["No Xbox controller".to_string()], width);
     };
-    let mut items = (0..crate::gamepad::BUTTONS.len())
-        .map(|id| {
-            let control = Control::button(id as u8);
-            let on = down.contains(&control) || lit(control);
-            format!("{} {}", bulb(on), crate::gamepad::button_name(id as u8))
-        })
+    let light = |id: u8| {
+        let control = Control::button(id);
+        let on = down.contains(&control) || lit(control);
+        format!("{} {}", bulb(on), crate::gamepad::button_name(id))
+    };
+    // v7.9 ticket 62: the Xbox button gets its own line, saying what a press does outside
+    // Detect (too long for a grid cell).
+    let guide_id = (0..crate::gamepad::BUTTONS.len() as u8)
+        .find(|id| crate::gamepad::is_guide(Control::button(*id)));
+    let mut items = (0..crate::gamepad::BUTTONS.len() as u8)
+        .filter(|id| Some(*id) != guide_id)
+        .map(light)
         .collect::<Vec<_>>();
     let trigger = |v: f32| (v.clamp(0.0, 1.0) * 100.0).round() as u8;
     for ((name, value), peak) in [("LT", analog.lt), ("RT", analog.rt)]
@@ -8778,6 +8800,14 @@ fn xbox_group(
     }
     // v7.8 ticket 60: doctor's warning when LT and RT may not register (red rows).
     let mut lines = grid(&items, width.saturating_sub(4));
+    lines.extend(guide_id.map(|id| {
+        light(id)
+            + match guide {
+                Some(true) => " (mapped: built-in off)",
+                Some(false) => " (built-in: profiles and lock)",
+                None => "",
+            }
+    }));
     for warning in warnings {
         lines.extend(crate::screen::wrap(
             &format!("⚠ {warning}"),
@@ -20447,6 +20477,7 @@ mod tests {
         let rows = xbox_group(
             Some((&["Xbox Series X Controller".to_string()], &held, analog)),
             &[],
+            None,
             |c| ui.note_light(c, now),
             120,
         )
@@ -20461,7 +20492,7 @@ mod tests {
         assert!(rows.contains("LT 50%") && rows.contains("RT 0%"), "{rows}");
         assert!(rows.contains("Left stick x +0.00 y -1.00"), "{rows}");
         assert!(rows.contains("Right stick x +0.25 y +0.00"), "{rows}");
-        let none = xbox_group(None, &[], |_| false, 120).join("\n");
+        let none = xbox_group(None, &[], None, |_| false, 120).join("\n");
         assert!(none.contains("No Xbox controller"), "{none}");
         // v7.8 ticket 60: doctor's fallback warning, with that controller's IDs; an SDL
         // mapping has none; an unknown source says it is unknown.
@@ -20481,6 +20512,7 @@ mod tests {
             xbox_group(
                 Some((&["Xbox, rev B".to_string()], &held, analog)),
                 &warnings,
+                None,
                 |_| false,
                 120,
             )
@@ -21216,6 +21248,63 @@ mod tests {
             ["Enter"]
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 62: Detect's Xbox bulb says whether a press outside Detect fires the
+    /// Xbox button's assignment (program, layer and profile in use) or its built-in behaviour.
+    #[test]
+    fn detect_says_whether_the_xbox_button_is_mapped() {
+        let (dir, mut ui, _ran, _) = configure_session("detect-guide");
+        let path = dir.join("mappings.tsv");
+        stand_in(&mut ui);
+        // The stand-in has no name, so Detect's section is drawn as a named controller's.
+        let shown = |ui: &Terminal| {
+            let down = std::collections::HashSet::new();
+            let names = ["Xbox Series X Controller".to_string()];
+            let analog = crate::gamepad::Analog::default();
+            xbox_group(
+                Some((&names, &down, analog)),
+                &[],
+                ui.guide_mapped(),
+                |_| false,
+                160,
+            )
+            .join("\n")
+        };
+        assert!(
+            shown(&ui).contains("Xbox (built-in: profiles and lock)"),
+            "{}",
+            shown(&ui)
+        );
+        let mut config = mappings::load_config(&path).unwrap();
+        config.mappings.push(guide_on(1));
+        mappings::save_config(&path, &config).unwrap();
+        assert!(
+            shown(&ui).contains("Xbox (mapped: built-in off)"),
+            "{}",
+            shown(&ui)
+        );
+        assert!(!shown(&ui).contains("A (mapped"), "only the Xbox button");
+        // 7 Xbox › Restore Xbox button defaults clears it.
+        config.mappings.retain(|m| !is_xbox_button(m));
+        mappings::save_config(&path, &config).unwrap();
+        assert!(shown(&ui).contains("Xbox (built-in: profiles and lock)"));
+        // Layer 2's assignment fires only while layer 2 is in use.
+        config.mappings.push(guide_on(2));
+        mappings::save_config(&path, &config).unwrap();
+        assert!(shown(&ui).contains("built-in: profiles and lock"));
+        ui.set_layer(2).unwrap();
+        assert!(shown(&ui).contains("mapped: built-in off"));
+        assert_eq!(
+            xbox_group(None, &[], Some(true), |_| false, 120).join(""),
+            xbox_group(None, &[], None, |_| false, 120).join("")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    fn guide_on(layer: u8) -> Mapping {
+        let mut m = Mapping::new(Control::button(10), "F6", "tap").unwrap();
+        m.context = mappings::xbox_context(1, layer);
+        m
     }
 
     /// v7.9 ticket 61: Edit on the mapped Xbox button offers to restore its built-in default;
