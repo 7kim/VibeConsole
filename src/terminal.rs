@@ -3971,7 +3971,12 @@ impl Terminal {
                     }
                 })
                 .collect::<Vec<_>>();
-            let layer = format!("View: {}", layer.join("  "));
+            // v7.9 ticket 60: the layer in use, from the session's own held layer button.
+            let in_use = match self.layer_key {
+                Some(key) => format!("Layer {} ({} held)", self.layer, layer_label(key.id)),
+                None => "Layer 1".into(),
+            };
+            let layer = format!("View: {} · in use: {in_use}", layer.join("  "));
             let mut map = vec![
                 one(bank.into(), Some(Open::MapBank)),
                 one(layer.into(), Some(Open::MapLayer)),
@@ -3990,7 +3995,9 @@ impl Terminal {
                 ""
             };
             panes.push((
-                format!("Controller map · ◆ pressed ▶ running ● on · nothing mapped{focus}"),
+                format!(
+                    "Controller map · ◆ pressed or held ▶ running ● on · nothing mapped{focus}"
+                ),
                 map,
             ));
         }
@@ -5300,7 +5307,8 @@ impl Terminal {
         let context = mappings::xbox_context(self.xbox_program, layer_n);
         mappings::overlay(&layer, profile, context)
     }
-    /// v7.7 ticket 160: one map cell `width` wide: a mark (◆ pressed in the last second,
+    /// v7.7 ticket 160: one map cell `width` wide: a mark (◆ pressed in the last second or
+    /// the layer button held now (v7.9 ticket 60),
     /// ▶ running, ● toggle on, · nothing mapped), the control's short name and its action's
     /// short label (shortcuts as ⌃⇧⌥⌘).
     fn map_cell(
@@ -5313,6 +5321,8 @@ impl Terminal {
         let mapping = control.and_then(|c| mapped.iter().find(|m| m.control == c));
         let now = Instant::now();
         let mark = match (control, mapping) {
+            // v7.9 ticket 60: the layer button held now (a layer button is never mapped).
+            (Some(c), _) if self.layer_key == Some(c) => '◆',
             (_, None) => '·',
             (Some(c), Some(_))
                 if self.pressed.is_some_and(|(p, at)| {
@@ -25031,6 +25041,51 @@ mod tests {
         assert!(ui.screen("").header.contains("Orca profile · focused"));
         ui.profile = None;
         assert!(ui.screen("").header.contains("| Default |"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 60: the map's View row names the layer in use beside the one viewed, and
+    /// the held layer button's cell is marked ◆; with none held, layer 1 and no mark.
+    #[test]
+    fn controller_map_shows_the_held_layer() {
+        let (dir, mut ui, _ran, _) = configure_session("map-held");
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::load_config(&path).unwrap();
+        config.tuning.layers = vec![4, 5]; // LB layer 2, RB layer 3
+        mappings::save_config(&path, &config).unwrap();
+        ui.read_view(Some(config.clone()));
+        stand_in(&mut ui);
+        let map = |ui: &Terminal| {
+            let panes = ui.live_panes(120, usize::MAX);
+            let (_, rows) = (panes.into_iter())
+                .find(|(title, _)| title.starts_with("Controller map"))
+                .expect("the map pane");
+            rows.into_iter()
+                .map(|(l, _)| l[0].clone())
+                .collect::<Vec<_>>()
+        };
+        let rb = |rows: &[String]| {
+            let grid = rows.iter().skip_while(|r| !r.starts_with("── Xbox"));
+            let row = grid.skip(1).find(|r| r.contains("RB")).unwrap();
+            row.split("RB").next().unwrap().chars().last()
+        };
+        let rows = map(&ui);
+        assert!(rows[1].ends_with("· in use: Layer 1"), "{}", rows[1]);
+        assert!(!rows.iter().any(|r| r.contains('◆')), "{rows:?}");
+        xbox(&mut ui, Control::button(5), true); // RB held
+        let rows = map(&ui);
+        assert!(
+            rows[1].ends_with(
+                "View: [Layer 1]  Layer 2 (LB)  Layer 3 (RB) · in use: Layer 3 (RB held)"
+            ),
+            "{}",
+            rows[1]
+        );
+        assert_eq!(rb(&rows), Some('◆'), "{rows:?}");
+        xbox(&mut ui, Control::button(5), false);
+        let rows = map(&ui);
+        assert!(rows[1].ends_with("· in use: Layer 1"), "{}", rows[1]);
+        assert_ne!(rb(&rows), Some('◆'), "{rows:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
