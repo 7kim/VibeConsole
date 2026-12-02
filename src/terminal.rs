@@ -13106,11 +13106,27 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
             else {
                 return Ok(());
             };
-            config.xbox_mouse[at] = [
+            let stick = [
                 mappings::MouseStick::Off,
                 mappings::MouseStick::Left,
                 mappings::MouseStick::Right,
             ][stick];
+            // v7.9 ticket 58: or every program, in the one save below (each still validated).
+            let Some(scope) = choose(
+                ui,
+                &format!("Mouse {}: for which programs?", stick.text()),
+                &[
+                    format!("This program ({name})"),
+                    "Every Xbox program".into(),
+                ],
+            )?
+            else {
+                return Ok(());
+            };
+            match scope {
+                0 => config.xbox_mouse[at] = stick,
+                _ => config.xbox_mouse = [stick; mappings::XBOX_PROGRAMS as usize],
+            }
         }
         Some(4) => {
             let Some(value) = number(
@@ -27752,7 +27768,7 @@ mod tests {
         // v7 ticket 22: the left stick moves the pointer at speed 12 (v7.9 ticket 10: in
         // Program 1, the program picked first; the others keep none).
         let mut keys = to_tuning.clone();
-        keys.extend([Enter, Down, Down, Down, Enter, Enter, Down, Enter]);
+        keys.extend([Enter, Down, Down, Down, Enter, Enter, Down, Enter, Enter]); // ticket 58: This program
         keys.extend(to_tuning.clone());
         keys.extend([Enter, Down, Down, Down, Down, Enter, Up, Up, Enter, Escape]);
         let mut ui = Script {
@@ -27781,6 +27797,73 @@ mod tests {
             ..Default::default()
         };
         settings_menu(&mut ui, &path).unwrap();
+        assert!(ui.screens.iter().any(|s| s.contains("Not saved")));
+        assert_eq!(config_bytes(&path), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 58: Xbox tuning › Mouse, Program 2, Right stick, "Every Xbox program":
+    /// all eight programs get the right stick in one save. A stick in angle mode is refused
+    /// naming the program, and a failed save keeps the last file: nothing changes.
+    #[test]
+    fn a_mouse_stick_copies_to_every_xbox_program_or_changes_nothing() {
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-mouse-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        // Settings -> Xbox tuning -> Mouse -> Program 2 -> Right stick -> Every Xbox program.
+        let mut every = vec![Down; 8];
+        every.extend([
+            Enter, Down, Down, Down, Enter, Down, Enter, Down, Down, Enter,
+        ]);
+        every.extend([Down, Enter]);
+        let run = |extra: &[Key]| {
+            let mut keys = every.clone();
+            keys.extend(extra);
+            keys.push(Escape);
+            let mut ui = Script {
+                keys: keys.into(),
+                ..Default::default()
+            };
+            settings_menu(&mut ui, &path).unwrap();
+            assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+            ui
+        };
+        let mut look = vec![Down; 8];
+        look.extend([Enter, Escape]); // back into Xbox tuning to see the row
+        let ui = run(&look);
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.contains("This program (Program 2)"))
+        );
+        let saved = mappings::load_config(&path).unwrap();
+        assert_eq!(saved.xbox_mouse, [mappings::MouseStick::Right; 8]);
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.contains("Mouse: right stick moves the pointer (every Xbox program)"))
+        );
+        // The right stick in angle mode: refused, naming the program; nothing saved.
+        let mut config = saved;
+        config.xbox_mouse = [mappings::MouseStick::Off; 8];
+        config.tuning.sticks[1] = mappings::StickMode::sectors();
+        mappings::save_config(&path, &config).unwrap();
+        let before = config_bytes(&path);
+        let ui = run(&[Enter]); // Not saved -> Back
+        assert!(ui.screens.iter().any(|s| s.contains(
+            "Not saved: validation: Program 1: tuning: the right stick moves the pointer"
+        )));
+        assert_eq!(config_bytes(&path), before);
+        // A failed save keeps the last valid file.
+        config.tuning.sticks[1] = mappings::StickMode::Linear;
+        mappings::save_config(&path, &config).unwrap();
+        let before = config_bytes(&path);
+        block_saves(&path);
+        let ui = run(&[Enter]);
         assert!(ui.screens.iter().any(|s| s.contains("Not saved")));
         assert_eq!(config_bytes(&path), before);
         std::fs::remove_dir_all(dir).unwrap();
