@@ -1324,6 +1324,12 @@ pub fn uses_of(config: &Config, names: &dyn Fn(&crate::actions::Action) -> bool)
         .filter(|m| gone(&m.action))
         .map(label)
         .collect::<Vec<_>>();
+    // v7.9 ticket 68: next-prompt: steps of an emptied prompt sequence go too (dry run).
+    let mut rest = config.clone();
+    rest.mappings.retain(|m| !gone(&m.action));
+    (rest.profiles.iter_mut()).for_each(|p| p.mappings.retain(|m| !gone(&m.action)));
+    // A dry run fails only where clear_uses' own save would; that names the stage.
+    let next_gone = drop_steps(&mut rest, &|s| next_prompt_of(s, &emptied)).unwrap_or_default();
     for profile in &config.profiles {
         uses.extend(
             (profile.mappings.iter())
@@ -1338,6 +1344,7 @@ pub fn uses_of(config: &Config, names: &dyn Fn(&crate::actions::Action) -> bool)
                 .map(|(i, _)| format!("sequence {name} step {}", i + 1)),
         );
     }
+    uses.extend(next_gone);
     uses
 }
 /// v7.9 ticket 08: clears every use `uses_of` lists; the controls stay, unassigned. A built-in
@@ -1350,13 +1357,31 @@ pub fn clear_uses(
     let emptied = emptied_by(config, names);
     let gone =
         |a: &Action| names(a) || matches!(a, Action::SavedSequence(n) if emptied.contains(n));
+    clear_controls(config, &gone)?;
+    for (_, steps) in &mut config.sequences {
+        steps.retain(|step| !names(step));
+    }
+    config.sequences.retain(|(_, steps)| !steps.is_empty());
+    // v7.9 ticket 68: and the next-prompt: steps of an emptied prompt sequence.
+    drop_steps(config, &|s| next_prompt_of(s, &emptied))?;
+    Ok(())
+}
+fn next_prompt_of(step: &crate::actions::Step, sequences: &[String]) -> bool {
+    matches!(step, crate::actions::Step::NextPrompt(n) if sequences.contains(n))
+}
+/// The controls whose action `gone` matches are cleared: removed, except a built-in Xbox
+/// default, which is silenced (saved as no action) so it doesn't come back in their place.
+fn clear_controls(
+    config: &mut Config,
+    gone: &dyn Fn(&crate::actions::Action) -> bool,
+) -> Result<()> {
     let defaults = crate::gamepad::default_layout();
     for m in config.mappings.iter_mut().filter(|m| gone(&m.action)) {
         if xbox_program(m.context).is_some_and(|(_, layer)| layer == 1)
             && defaults.iter().any(|d| d.control == m.control)
         {
             let context = m.context;
-            *m = Mapping::new_action(m.control, Input::Pad, Action::Nothing)?;
+            *m = Mapping::new_action(m.control, Input::Pad, crate::actions::Action::Nothing)?;
             m.context = context;
         }
     }
@@ -1364,10 +1389,102 @@ pub fn clear_uses(
     for profile in &mut config.profiles {
         profile.mappings.retain(|m| !gone(&m.action));
     }
-    for (_, steps) in &mut config.sequences {
-        steps.retain(|step| !names(step));
+    Ok(())
+}
+/// v7.9 ticket 68: every step list by owner: saved step sequences, then Default and app
+/// profile controls whose action is a sequence of steps.
+fn step_lists(config: &mut Config) -> Vec<(String, &mut Vec<crate::actions::Step>)> {
+    use crate::actions::Action;
+    let label = |m: &Mapping| format!("{} {}", program_label(m.context), m.name(None));
+    let mut lists = Vec::new();
+    for (name, steps) in &mut config.step_sequences {
+        lists.push((format!("step sequence {name}"), steps));
     }
-    config.sequences.retain(|(_, steps)| !steps.is_empty());
+    for m in &mut config.mappings {
+        let owner = label(m);
+        if let Action::Sequence(steps) | Action::PressSequence(steps) = &mut m.action {
+            lists.push((owner, steps));
+        }
+    }
+    for profile in &mut config.profiles {
+        for m in &mut profile.mappings {
+            let owner = format!("profile {}: {}", profile.name, label(m));
+            if let Action::Sequence(steps) | Action::PressSequence(steps) = &mut m.action {
+                lists.push((owner, steps));
+            }
+        }
+    }
+    lists
+}
+/// v7.9 ticket 68: where saved step sequence `name` is run (one entry per owner).
+pub fn step_sequence_users(config: &Config, name: &str) -> Vec<String> {
+    let runs = |s: &crate::actions::Step| matches!(s, crate::actions::Step::Run(n) if n == name);
+    (step_lists(&mut config.clone()).into_iter())
+        .filter(|(_, steps)| steps.iter().any(runs))
+        .map(|(owner, _)| owner)
+        .collect()
+}
+/// v7.9 ticket 68: removes every step `drop` matches, wherever steps are kept. A saved step
+/// sequence left with no steps goes too, with the run: steps that run it (and so on); a
+/// control left with no steps is cleared (`clear_controls`). Returns what changed, by owner.
+pub fn drop_steps(
+    config: &mut Config,
+    drop: &dyn Fn(&crate::actions::Step) -> bool,
+) -> Result<Vec<String>> {
+    use crate::actions::{Action, Step};
+    let mut emptied: Vec<String> = Vec::new();
+    loop {
+        let hit = |s: &Step| drop(s) || matches!(s, Step::Run(n) if emptied.contains(n));
+        let more = (config.step_sequences.iter())
+            .filter(|(n, steps)| !emptied.contains(n) && steps.iter().all(hit))
+            .map(|(n, _)| n.clone())
+            .collect::<Vec<_>>();
+        if more.is_empty() {
+            break;
+        }
+        emptied.extend(more);
+    }
+    let hit = |s: &Step| drop(s) || matches!(s, Step::Run(n) if emptied.contains(n));
+    let mut changed = (emptied.iter())
+        .map(|n| format!("step sequence {n} (left with no steps, deleted)"))
+        .collect::<Vec<_>>();
+    config.step_sequences.retain(|(n, _)| !emptied.contains(n));
+    for (owner, steps) in step_lists(config) {
+        let at = (steps.iter().enumerate())
+            .filter(|(_, s)| hit(s))
+            .map(|(i, _)| (i + 1).to_string())
+            .collect::<Vec<_>>();
+        if at.is_empty() {
+            continue;
+        }
+        steps.retain(|s| !hit(s));
+        let cleared = if steps.is_empty() {
+            " (left with no steps, cleared)"
+        } else {
+            ""
+        };
+        changed.push(format!("{owner} step {}{cleared}", at.join(", ")));
+    }
+    let empty =
+        |a: &Action| matches!(a, Action::Sequence(s) | Action::PressSequence(s) if s.is_empty());
+    clear_controls(config, &empty)?;
+    Ok(changed)
+}
+/// v7.9 ticket 68: saved step sequence `old` is called `new`, and every run: step follows.
+pub fn rename_step_sequence(config: &mut Config, old: &str, new: &str) -> Result<()> {
+    if !simple_name(new) || config.step_sequences.iter().any(|(n, _)| n == new) {
+        return Err(format!("validation: {new:?} is taken or not letters, digits, - and _").into());
+    }
+    let at = (config.step_sequences.iter().position(|(n, _)| n == old))
+        .ok_or_else(|| format!("file I/O: saved step sequence {old} is gone; nothing changed"))?;
+    config.step_sequences[at].0 = new.to_owned();
+    for (_, steps) in step_lists(config) {
+        for step in steps.iter_mut() {
+            if matches!(step, crate::actions::Step::Run(n) if n == old) {
+                *step = crate::actions::Step::Run(new.to_owned());
+            }
+        }
+    }
     Ok(())
 }
 /// v7 ticket 115: an Xbox program name is one printable line of at most 32 characters, with
