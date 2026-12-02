@@ -21,6 +21,7 @@ assets/devices/split/mpk-mini-blend-split.glb
 docs/claude-scripts/
 docs/claude-agents/
 docs/benchmarks/
+docs/windows-port/
 docs/.working-version
 
 # Personal mise tasks (v7.7 ticket 263)
