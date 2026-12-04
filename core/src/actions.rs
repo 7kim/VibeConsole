@@ -1637,6 +1637,26 @@ pub fn flow_installed() -> Result<bool> {
 fn command(program: &str, args: &[String], cancelled: &impl Fn() -> bool) -> Result<String> {
     dispatch(crate::program(program), args, cancelled)
 }
+
+struct DispatchFailure {
+    message: String,
+    stdout: Vec<u8>,
+}
+
+impl std::fmt::Display for DispatchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::fmt::Debug for DispatchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for DispatchFailure {}
+
 fn dispatch(
     mut command: Command,
     args: &[String],
@@ -1699,10 +1719,13 @@ fn dispatch(
                 drain(&mut out, &mut data)?;
                 drain(&mut err, &mut errors)?;
                 if !status.success() {
-                    return Err(format!(
-                        "{program}: {status}: {}",
-                        String::from_utf8_lossy(&errors).trim()
-                    )
+                    return Err(DispatchFailure {
+                        message: format!(
+                            "{program}: {status}: {}",
+                            String::from_utf8_lossy(&errors).trim()
+                        ),
+                        stdout: data,
+                    }
                     .into());
                 }
                 return Ok(String::from_utf8_lossy(&data).trim().to_string());
@@ -2297,7 +2320,7 @@ fn orca_jump(
     mut orca: impl FnMut(&[String]) -> Result<String>,
 ) -> Result<String> {
     let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-    let reply = orca_reply(orca(&args(&["terminal", "list", "--json"]))?)?;
+    let reply = orca_reply(orca(&args(&["terminal", "list", "--json"])))?;
     let terminals = orca_terminals_for_pane(&reply, pane)?;
     let mut matches = terminals
         .iter()
@@ -2312,16 +2335,25 @@ fn orca_jump(
     Ok(format!("Orca: switched to {agent} in {folder}"))
 }
 
-/// Orca's `--json` reply, or its own refusal (`ok: false`) as the error.
-fn orca_reply(reply: String) -> Result<String> {
-    let value: serde_json::Value = serde_json::from_str(&reply).unwrap_or_default();
+/// Orca writes its JSON refusal to stdout even when it exits unsuccessfully.
+fn orca_reply(reply: Result<String>) -> Result<String> {
+    let stdout = match &reply {
+        Ok(stdout) => stdout.as_bytes(),
+        Err(error) => {
+            let Some(failure) = error.downcast_ref::<DispatchFailure>() else {
+                return reply;
+            };
+            &failure.stdout
+        }
+    };
+    let value: serde_json::Value = serde_json::from_slice(stdout).unwrap_or_default();
     if value["ok"] == serde_json::Value::Bool(false) {
         let message = value["error"]["message"]
             .as_str()
             .unwrap_or("request refused");
         return Err(format!("Orca: {message}").into());
     }
-    Ok(reply)
+    reply
 }
 /// v7 ticket 49: the terminal of the Orca agent `kind` (e.g. `claude`) in `folder`; when
 /// there is none, start it as a terminal (`orca agent launch`), let it `settle`, and look
@@ -2334,8 +2366,7 @@ fn orca_reach(
 ) -> Result<String> {
     // v7.9 ticket 05: each stage names itself when it fails, and nothing runs after it.
     let find = |orca: &mut dyn FnMut(&[String]) -> Result<String>| -> Result<Option<String>> {
-        let list = orca(&strings(&["terminal", "list", "--json"]))
-            .and_then(orca_reply)
+        let list = orca_reply(orca(&strings(&["terminal", "list", "--json"])))
             .map_err(|e| format!("Orca terminal list (is Orca running?): {e}"))?;
         Ok(orca_terminals(&list)?
             .into_iter()
@@ -2346,7 +2377,7 @@ fn orca_reach(
         return Ok(handle);
     }
     let worktree = format!("path:{folder}");
-    orca(&strings(&[
+    orca_reply(orca(&strings(&[
         "agent",
         "launch",
         "--agent",
@@ -2356,8 +2387,7 @@ fn orca_reach(
         "--surface",
         "terminal",
         "--json",
-    ]))
-    .and_then(orca_reply)
+    ])))
     .map_err(|e| match e.to_string().as_str() {
         // v7.9 ticket 05: Orca starts agents only in a folder it has as a workspace
         // (`orca worktree list`); a parent folder such as ~/Documents isn't one.
@@ -2385,8 +2415,7 @@ fn orca_send(
         args.push("--enter".into());
     }
     args.push("--json".into());
-    orca(&args)
-        .and_then(orca_reply)
+    orca_reply(orca(&args))
         .map(drop)
         .map_err(|e| format!("Orca terminal send (paste): {e}").into())
 }
@@ -4551,9 +4580,8 @@ mod tests {
         // Started but not listed yet: say so, never guess a terminal.
         let late = orca_reach("claude", "/work/app", |_| Ok(none.into()), || Ok(())).unwrap_err();
         assert!(late.to_string().contains("press again"), "{late}");
-        // v7.9 ticket 05: the user's failure. Orca's real reply (30 Nov 2026) when the folder
-        // isn't one of its workspaces (~/Documents): named, with what to do; no wait, no
-        // second look, nothing sent.
+        // v7.9 ticket 124: Orca writes this refusal to stdout and exits 1 with empty stderr.
+        // The launch stage names the folder, with no wait, second lookup or send.
         let not_found =
             r#"{"ok":false,"error":{"code":"selector_not_found","message":"selector_not_found"}}"#;
         let mut calls: Vec<Vec<String>> = Vec::new();
@@ -4563,7 +4591,18 @@ mod tests {
             "/home/u/Documents",
             |args| {
                 calls.push(args.to_vec());
-                Ok(if args[0] == "agent" { not_found } else { none }.into())
+                if args[0] == "agent" {
+                    let mut stub = Command::new("sh");
+                    stub.args([
+                        "-c",
+                        "printf '%s\\n' \"$1\"; exit 1",
+                        "orca-stub",
+                        not_found,
+                    ]);
+                    dispatch(stub, &[], &|| false)
+                } else {
+                    Ok(none.into())
+                }
             },
             || {
                 settled += 1;
