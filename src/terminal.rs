@@ -2774,23 +2774,16 @@ impl Terminal {
                 .actions
                 .submit(Action::HerdrFocus(row.name.clone()), None)?,
             Some(mappings::Host::Tmux) => {
-                let target = format!("vibe:{}", row.window);
-                if let Err(error) = Ui::run(self, &["tmux", "select-window", "-t", &target]) {
+                // v7.9 ticket 154: by its id, looked up by exact name (`2` isn't index 2).
+                use crate::actions::{WINDOW_IDS, window_id};
+                let list = ["tmux", "list-windows", "-t", "=vibe", "-F", WINDOW_IDS];
+                let listed = Ui::run(self, &list).unwrap_or_default();
+                let Some(id) = window_id(&listed, &row.window) else {
                     // v7.7 ticket 257: no tmux server, no `vibe` session or no window of its
-                    // own: say so and offer its start (Ensure agent); any other error as is.
-                    let list = [
-                        "tmux",
-                        "list-windows",
-                        "-t",
-                        "=vibe",
-                        "-F",
-                        "#{window_name}",
-                    ];
-                    if Ui::run(self, &list).is_ok_and(|out| out.lines().any(|w| w == row.window)) {
-                        return Err(error);
-                    }
+                    // own: say so and offer its start (Ensure agent).
                     return self.offer_agent_start(&row.name);
-                }
+                };
+                Ui::run(self, &["tmux", "select-window", "-t", id])?;
             }
             // v7.9 ticket 143: Ensure agent first (it starts the server when none runs); its
             // result opens Codex's terminal (`take_results`).
@@ -8786,6 +8779,9 @@ impl Ui for Terminal {
                 return Err(
                     "error connecting to /tmp/tmux-1000/default (No such file or directory)".into(),
                 );
+            }
+            if let ["tmux", "list-windows", ..] = args {
+                return Ok(play.tmux_windows.into());
             }
             if let (Some(refuses), [.., "show", "--worktree", worktree, "--json"]) =
                 (&play.orca_refuses, args)
@@ -28592,11 +28588,18 @@ mod tests {
         steps.push(Step::Key(Key::Escape));
         ui.script = Some(Play {
             steps: steps.into(),
+            tmux_windows: "@2\tw1\n@5\tw5\n",
             ..Play::default()
         });
         assert_eq!(command_menu(&mut ui).unwrap(), None);
         let play = ui.script.take().unwrap();
-        assert_eq!(play.ran, ["tmux select-window -t vibe:w5"]);
+        assert_eq!(
+            play.ran,
+            [
+                "tmux list-windows -t =vibe -F #{window_id}\t#{window_name}",
+                "tmux select-window -t @5"
+            ]
+        );
         let got = [
             ran.recv_timeout(Duration::from_secs(2)).unwrap(),
             ran.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -36877,6 +36880,7 @@ mod tests {
             steps.extend(more.iter().map(|k| Step::Key(*k)));
             ui.script = Some(Play {
                 steps: steps.into(),
+                tmux_windows: "@5\tw5\n",
                 ..Play::default()
             });
             let id = command_menu(ui).unwrap();
@@ -36909,7 +36913,13 @@ mod tests {
         ui.at_menu = true;
         let (id, play) = enter_then(&mut ui, &[Key::Escape]);
         assert_eq!(id, None);
-        assert_eq!(play.ran, ["tmux select-window -t vibe:w5"]);
+        assert_eq!(
+            play.ran,
+            [
+                "tmux list-windows -t =vibe -F #{window_id}\t#{window_name}",
+                "tmux select-window -t @5"
+            ]
+        );
         assert!(ui.wanted_run, "output keeps running");
         // Up: View, Quit until next login, Quit, Release all, Pause.
         ui.script = Some(Play {
@@ -36921,6 +36931,34 @@ mod tests {
         assert_eq!(command_menu(&mut ui).unwrap(), Some(1), "❚❚ Pause");
         ui.pause("test").unwrap(); // what the session does with it while running
         assert!(!ui.wanted_run);
+        drop(ui);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 154: Go to on a tmux agent named `2` selects the window named `2` by its
+    /// id, not window index 2 (tmux reads a target `2` as an index, even after `=`).
+    #[test]
+    fn going_to_a_tmux_agent_selects_its_window_by_exact_name() {
+        let (dir, mut ui, _ran, _) = configure_session("exact-tmux-go-to");
+        ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
+        ui.agent_states = vec![("2".into(), "2".into(), "needs-input")];
+        let folder = dir.to_string_lossy().into_owned();
+        ui.agent_places = vec![(mappings::Host::Tmux, Some(folder))];
+        ui.at_menu = true;
+        ui.script = Some(Play {
+            steps: [Key::Enter, Key::Escape].map(Step::Key).into(),
+            tmux_windows: "@0\tfirst\n@7\t2\n@3\tx\n",
+            ..Play::default()
+        });
+        assert_eq!(command_menu(&mut ui).unwrap(), None);
+        let play = ui.script.take().unwrap();
+        assert_eq!(
+            play.ran,
+            [
+                "tmux list-windows -t =vibe -F #{window_id}\t#{window_name}",
+                "tmux select-window -t @7"
+            ]
+        );
         drop(ui);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -36979,10 +37017,7 @@ mod tests {
         assert!(!question.contains("error connecting"), "no raw tmux error");
         assert_eq!(
             play.ran,
-            [
-                "tmux select-window -t vibe:w5",
-                "tmux list-windows -t =vibe -F #{window_name}"
-            ]
+            ["tmux list-windows -t =vibe -F #{window_id}\t#{window_name}"]
         );
         assert!(ui.notice.contains("nothing started"), "{}", ui.notice);
         assert!(
@@ -40635,6 +40670,8 @@ mod tests {
         pub(super) focus: Option<String>,
         /// v7.7 ticket 257: tmux has no server: every tmux command fails.
         pub(super) tmux_down: bool,
+        /// v7.9 ticket 154: tmux's `list-windows` reply (id, tab, name per line).
+        pub(super) tmux_windows: &'static str,
         /// v7.9 ticket 126: Orca answers `worktree show`, refusing these folders with its
         /// real reply; None: Orca doesn't answer.
         pub(super) orca_refuses: Option<Vec<String>>,

@@ -1953,6 +1953,19 @@ pub fn pane_alive(ok: bool, output: &str) -> bool {
     ok && output.lines().any(|line| line.trim() == "0")
 }
 
+/// v7.9 ticket 154: `list-windows -F` format for [`window_id`].
+pub const WINDOW_IDS: &str = "#{window_id}\t#{window_name}";
+
+/// v7.9 ticket 154: the `@N` id of the window named exactly `name` in `list-windows -F
+/// WINDOW_IDS` output. tmux reads a target `2` as an index and `a.b` as window.pane, even
+/// after `=`; an id is never misread.
+pub fn window_id<'a>(listed: &'a str, name: &str) -> Option<&'a str> {
+    listed
+        .lines()
+        .find_map(|line| line.split_once('\t').filter(|(_, n)| *n == name))
+        .map(|(id, _)| id)
+}
+
 /// Whether `vibe` window `name` has a live pane; None when tmux cannot be asked.
 pub fn window_alive(name: &str) -> Option<bool> {
     let output = tmux(&[
