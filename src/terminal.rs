@@ -22101,35 +22101,20 @@ mod tests {
         let (dir, mut ui, _ran, _) = configure_session("detect-guide");
         let path = dir.join("mappings.tsv");
         stand_in(&mut ui);
-        // The stand-in has no name, so Detect's section is drawn as a named controller's.
-        let shown = |ui: &Terminal| {
-            let down = std::collections::HashSet::new();
-            let names = ["Xbox Series X Controller".to_string()];
-            let analog = crate::gamepad::Analog::default();
-            xbox_group(
-                Some((&names, &down, analog)),
-                &[],
-                ui.detect_xbox_state().0,
-                None,
-                |_| false,
-                160,
-            )
-            .join("\n")
-        };
+        let shown = |ui: &Terminal| ui.detection_view((120, 40), true);
+        let view = shown(&ui);
+        assert!(view.contains("Xbox · Stand-in controller"), "{view}");
         assert!(
-            shown(&ui).contains("Xbox (built-in: profiles and lock)"),
-            "{}",
-            shown(&ui)
+            view.contains("Xbox (built-in: profiles and lock)"),
+            "{view}"
         );
+        assert_eq!(ui.notice, "Xbox controller ready: Stand-in controller");
         let mut config = mappings::load_config(&path).unwrap();
         config.mappings.push(guide_on(1));
         mappings::save_config(&path, &config).unwrap();
-        assert!(
-            shown(&ui).contains("Xbox (mapped: built-in off)"),
-            "{}",
-            shown(&ui)
-        );
-        assert!(!shown(&ui).contains("A (mapped"), "only the Xbox button");
+        let view = shown(&ui);
+        assert!(view.contains("Xbox (mapped: built-in off)"), "{view}");
+        assert!(!view.contains("A (mapped"), "only the Xbox button");
         // 7 Xbox › Restore Xbox button defaults clears it.
         config.mappings.retain(|m| !is_xbox_button(m));
         mappings::save_config(&path, &config).unwrap();
@@ -22140,10 +22125,10 @@ mod tests {
         assert!(shown(&ui).contains("built-in: profiles and lock"));
         ui.set_layer(2).unwrap();
         assert!(shown(&ui).contains("mapped: built-in off"));
-        assert_eq!(
-            xbox_group(None, &[], Some(true), None, |_| false, 120).join(""),
-            xbox_group(None, &[], None, None, |_| false, 120).join("")
-        );
+        ui.gamepad = None;
+        let view = shown(&ui);
+        assert!(view.contains("No Xbox controller"), "{view}");
+        assert!(!view.contains("mapped: built-in off"), "{view}");
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// v7.9 ticket 65: while a profile lock is saved, Detect's Xbox section says which
@@ -27080,7 +27065,7 @@ mod tests {
             Some(1)
         );
         assert_eq!(sent(&ui), 0, "no mapping fired");
-        assert!(ui.notice.is_empty(), "{}", ui.notice);
+        assert_eq!(ui.notice, "Xbox controller ready: Stand-in controller");
         // Another window in front: the buttons fire their mappings (their keys reach the
         // terminal, as a typed Down and Enter would).
         let picked = play(&mut ui, "Two", "Mozilla Firefox", vec![xtap(down), xtap(a)]);
@@ -36779,11 +36764,7 @@ mod tests {
         combo(&mut ui);
         assert!(!ui.wanted_run, "paused: {}", ui.notice);
         combo(&mut ui);
-        assert!(ui.error.is_empty(), "{}", ui.error);
-        assert_eq!(ui.notice, "Running again (View + Menu)");
         assert!(ui.wanted_run, "resumed");
-        // A real controller is connected in the tick; the stand-in isn't a gilrs gamepad.
-        ui.gamepad_only(true).unwrap();
         assert!(!ui.suspended && ui.error.is_empty(), "{}", ui.error);
         assert!(
             ui.notice
