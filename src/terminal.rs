@@ -1987,6 +1987,10 @@ impl Terminal {
     }
 
     fn size(&self) -> (usize, usize) {
+        #[cfg(test)]
+        if let Some(size) = self.script.as_ref().and_then(|play| play.size) {
+            return size;
+        }
         // SAFETY: ioctl writes the borrowed winsize structure.
         let mut size: libc::winsize = unsafe { std::mem::zeroed() };
         unsafe { libc::ioctl(0, libc::TIOCGWINSZ, &mut size) };
@@ -8841,7 +8845,7 @@ impl Ui for Terminal {
     // 5 columns of frame and 8 rows of chrome around their text.
     fn height(&self) -> usize {
         let size = self.size();
-        self.screen("").details_size(size.0, size.1).1 + 8
+        self.screen("").details_size(size.0, size.1).1 + DETAILS_CHROME_ROWS
     }
     fn width(&self) -> usize {
         let size = self.size();
@@ -15593,15 +15597,23 @@ fn pick(
 ) -> Result<Option<usize>> {
     Ok(pick_inner(ui, title, options, initial, remembers, false, None)?.map(|(row, _)| row))
 }
-/// The options come first: a long title is cut (ending in "…") so at least five options, or
-/// all of them, stay on screen. Before, a long title left room for one row only.
-/// v7.9 ticket 121: the title as a menu with `options` rows shows it.
+const DETAILS_CHROME_ROWS: usize = 8;
+
+/// Cut the title to leave room for up to five options. A one-row pane shows the option alone.
 fn fitted_title(ui: &impl Ui, title: &str, options: usize) -> String {
-    let lines = crate::screen::wrap(title, ui.width().saturating_sub(5));
-    let room = ui.height().saturating_sub(10 + options.min(5)).max(1);
+    let pane_rows = ui.height().saturating_sub(DETAILS_CHROME_ROWS);
+    if pane_rows <= 1 {
+        return String::new();
+    }
+    let width = ui.width().saturating_sub(5);
+    let lines = crate::screen::wrap(title, width);
+    let room = pane_rows.saturating_sub(2 + options.min(5)).max(1);
     if lines.len() > room {
         let mut kept = lines[..room.saturating_sub(1).max(1)].join("\n");
         kept.push_str(" …");
+        if room == 1 {
+            return crate::screen::fit(&kept, width).trim_end().to_owned();
+        }
         kept
     } else {
         title.to_owned()
@@ -15651,15 +15663,23 @@ fn pick_inner<U: Ui>(
     };
     let mut cursor = initial.min(options.len() - 1);
     let want = options.len().min(5);
-    let title = fitted_title(ui, title, options.len());
-    let title = title.as_str();
     loop {
         if let Some(fresh) = refresh.map(|r| r(ui)).filter(|f| f.len() == options.len()) {
             options = fresh;
         }
-        let title_lines = crate::screen::wrap(title, ui.width().saturating_sub(5)).len();
-        let visible = ui.height().saturating_sub(title_lines + 10).max(want);
-        let first = cursor.saturating_sub(visible - 1);
+        let title = fitted_title(ui, title, options.len());
+        let width = ui.width().saturating_sub(5);
+        let title_lines = crate::screen::wrap(&title, width).len();
+        let pane_rows = ui.height().saturating_sub(DETAILS_CHROME_ROWS);
+        let gap = match (title.is_empty(), pane_rows) {
+            (true, _) => "",
+            (false, 2) => "\n",
+            (false, _) => "\n\n",
+        };
+        let option_start = title_lines + gap.len().saturating_sub(1);
+        let page = pane_rows.saturating_sub(title_lines + 2).max(want);
+        let visible = page.min(pane_rows.saturating_sub(option_start));
+        let first = cursor.saturating_sub(visible.saturating_sub(1));
         let rows = options
             .iter()
             .enumerate()
@@ -15669,17 +15689,17 @@ fn pick_inner<U: Ui>(
                 format!(
                     "{} {}",
                     if i == cursor { ">" } else { " " },
-                    crate::screen::fit(text, ui.width().saturating_sub(7)).trim_end()
+                    crate::screen::fit(text, width.saturating_sub(2)).trim_end()
                 )
             })
             .collect::<Vec<_>>()
             .join("\n");
-        ui.draw(&format!("{title}\n\n{rows}"))?;
+        ui.draw(&format!("{title}{gap}{rows}"))?;
         let key = match ui.key()? {
             Some(Key::Click(column, row)) => {
                 let Some(option) = ui
                     .details_row_at(column, row)
-                    .and_then(|row| row.checked_sub(title_lines + 1))
+                    .and_then(|row| row.checked_sub(option_start))
                     .filter(|row| *row < visible)
                     .map(|row| first + row)
                     .filter(|&row| options.get(row).is_some_and(|label| back_label(label)))
@@ -15694,8 +15714,8 @@ fn pick_inner<U: Ui>(
         match key {
             Some(Key::Up) => cursor = (cursor + options.len() - 1) % options.len(),
             Some(Key::Down) => cursor = (cursor + 1) % options.len(),
-            Some(Key::PageUp) => cursor = cursor.saturating_sub(visible),
-            Some(Key::PageDown) => cursor = (cursor + visible).min(options.len() - 1),
+            Some(Key::PageUp) => cursor = cursor.saturating_sub(page),
+            Some(Key::PageDown) => cursor = (cursor + page).min(options.len() - 1),
             Some(Key::Enter) => {
                 if let Some(rows) = ui
                     .rows_left()
@@ -37217,6 +37237,70 @@ mod tests {
     }
 
     #[test]
+    fn a_small_details_pane_keeps_the_selected_menu_row_on_screen() {
+        use Key::*;
+        let (dir, mut ui, _ran, _) = configure_session("small-menu");
+        ui.at_menu = false;
+        let title = "Review every change before installing this pack into the selected Xbox program.\nChoose Back to return to the preview.";
+        let options = (1..=11)
+            .map(|i| format!("Change {i}"))
+            .chain(["Back".into()])
+            .collect::<Vec<_>>();
+        for visible in [4, 1] {
+            ui.script = Some(Play {
+                size: Some((110, 20)),
+                steps: std::iter::repeat_n(Down, 11)
+                    .chain([Enter])
+                    .map(Step::Key)
+                    .collect(),
+                ..Play::default()
+            });
+            ui.notice.clear();
+            let (width, height) = ui.screen("").details_size(110, 20);
+            ui.notice = "n".repeat(width * (height - visible - 1));
+            assert_eq!(ui.screen("").details_size(110, 20).1, visible);
+            assert_eq!(choose(&mut ui, title, &options).unwrap(), Some(11));
+            let screens = ui.script.take().unwrap().screens;
+            assert_eq!(screens.len(), options.len());
+            for (frame, option) in screens.iter().zip(&options) {
+                let frame = plain_rows(frame).join("\n");
+                assert!(frame.contains(&format!("> {option} ")), "{frame}");
+                if visible > 1 {
+                    assert!(
+                        frame
+                            .lines()
+                            .any(|row| row.contains("Review every change") && row.contains('…')),
+                        "{frame}"
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn presets_keep_their_existing_frame_on_24_and_40_line_terminals() {
+        let (dir, mut ui, _ran, _) = configure_session("presets-menu-frame");
+        ui.at_menu = false;
+        let body = format!(
+            "Presets ({})\n\n> Save Program Preset (Program 1)\n  Save All Programs Preset\n  Starter packs (Text editing, Desktop, Browser, Media)",
+            dir.join("presets").display()
+        );
+        for height in [24, 40] {
+            ui.script = Some(Play {
+                size: Some((110, height)),
+                steps: [Step::Key(Key::Escape)].into(),
+                ..Play::default()
+            });
+            presets_menu(&mut ui, &dir.join("mappings.tsv")).unwrap();
+            let actual = ui.script.as_ref().unwrap().screens.first().unwrap();
+            let expected = ui.screen(&body).render(110, height, false);
+            assert_eq!(plain_rows(actual), plain_rows(&expected));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_mouse_click_on_back_dismisses_the_details_dialog() {
         let (dir, mut ui, _ran, _) = configure_session("mouse-back");
         ui.at_menu = false;
@@ -39761,6 +39845,7 @@ mod tests {
     #[derive(Default)]
     pub(super) struct Play {
         steps: VecDeque<Step>,
+        pub(super) size: Option<(usize, usize)>,
         typed: VecDeque<Key>,
         seen: usize,
         screens: Vec<String>,
