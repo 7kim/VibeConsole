@@ -2975,9 +2975,9 @@ impl Tuning {
         }
         // v7.8 ticket 23: the Xbox button cycles profiles and locks; View and Menu, held, pick
         // Xbox programs (so they never reach the layer switch).
-        // v7.9 ticket 11: one button per layer 2–8, each once.
-        if self.layers.is_empty() || self.layers.len() > usize::from(XBOX_LAYERS - 1) {
-            return Err("tuning: layers 2 to 8 need 1 to 7 layer buttons".into());
+        // v7.9 ticket 11: one button per layer 2–8, each once. v7.9 ticket 112: or none.
+        if self.layers.len() > usize::from(XBOX_LAYERS - 1) {
+            return Err("tuning: layers 2 to 8 need 0 to 7 layer buttons".into());
         }
         for (i, button) in self.layers.iter().enumerate() {
             let layer = i + 2;

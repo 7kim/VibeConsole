@@ -48,7 +48,9 @@ pub const MAPPINGS_VERSION: u64 = 11;
 /// v8 (v7.9 ticket 27) adds `hold_ms` and `double_ms`; older files load 400 and 300 ms.
 /// v9 (v7.9 ticket 32) adds `hard_press`, each MIDI device's hard-press level; older files
 /// have none (every device at 100).
-pub const DEVICES_VERSION: u64 = 9;
+/// v10 (v7.9 ticket 112) allows an empty `layer_buttons` (no layers); older files never
+/// held one, and an empty list in them is refused.
+pub const DEVICES_VERSION: u64 = 10;
 /// agents.json: v2 (v7.8 ticket 47) adds `agent_installer`; v1 files load Auto. v3 (v7.9
 /// ticket 141) adds host `app-server`; v2 files load unchanged.
 pub const AGENTS_VERSION: u64 = 3;
@@ -852,6 +854,9 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
             2..=6 => vec![layer_button(&t, "layer_button", t.get("layer_button")?)?],
             _ => {
                 let list = t.list("layer_buttons")?;
+                if version < 10 && list.is_empty() {
+                    return Err(t.err("layer_buttons", "needs 1 to 7 layer buttons"));
+                }
                 (list.iter().enumerate())
                     .map(|(i, v)| layer_button(&t, &format!("layer_buttons[{i}]"), v))
                     .collect::<Result<_>>()?
@@ -2402,6 +2407,47 @@ mod tests {
             "LB is the only layer button"
         );
         assert!(loaded.mappings.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 112: no layer buttons saves as devices.json v10 with an empty list and
+    /// loads as none (never LB again); LB's assignment loads as an ordinary button's. A v9
+    /// file loads with its layer buttons unchanged (an empty list there is refused, as
+    /// before) and saves as v10.
+    #[test]
+    fn no_layer_buttons_round_trip_and_a_v9_file_keeps_its_layers() {
+        use crate::Control;
+        let dir = folder("no-layers");
+        let path = dir.join("mappings.tsv");
+        let mut config = Config::default();
+        config.tuning.layers = Vec::new();
+        let mut lb = mappings::Mapping::new(Control::button(4), "F3", "tap").unwrap();
+        lb.context = mappings::GAMEPAD_CONTEXT;
+        config.mappings.push(lb);
+        mappings::save_config(&path, &config).unwrap();
+        let file = dir.join("devices.json");
+        let read =
+            || -> Value { serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap() };
+        let saved = read();
+        assert_eq!(saved["version"], json!(10));
+        assert_eq!(saved["tuning"]["layer_buttons"], json!([]));
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+        // A v9 file: its layer buttons load unchanged; saved again, it is v10.
+        config.tuning.layers = vec![5, 6];
+        config.mappings.clear();
+        mappings::save_config(&path, &config).unwrap();
+        let mut v9 = read();
+        v9["version"] = json!(9);
+        fs::write(&file, v9.to_string()).unwrap();
+        let loaded = mappings::load_config(&path).unwrap();
+        assert_eq!(loaded.tuning.layers, [5, 6]);
+        mappings::save_config(&path, &loaded).unwrap();
+        assert_eq!(read()["version"], json!(10));
+        // A v9 file never held an empty list: refused, naming the field.
+        v9["tuning"]["layer_buttons"] = json!([]);
+        fs::write(&file, v9.to_string()).unwrap();
+        let error = mappings::load_config(&path).unwrap_err().to_string();
+        assert!(error.contains("layer_buttons"), "{error}");
         fs::remove_dir_all(dir).unwrap();
     }
 

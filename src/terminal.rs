@@ -13477,8 +13477,11 @@ fn xbox_button_assignments(config: &mappings::Config) -> usize {
         .count()
 }
 
-/// v7.9 ticket 11: the layer buttons as "LB (layer 2), RB (layer 3)".
+/// v7.9 ticket 11: the layer buttons as "LB (layer 2), RB (layer 3)"; ticket 112: "none".
 fn layer_names(layers: &[u8]) -> String {
+    if layers.is_empty() {
+        return "none".into();
+    }
     (2..)
         .zip(layers)
         .map(|(n, b)| format!("{} (layer {n})", layer_label(*b)))
@@ -13621,7 +13624,8 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
                 rows.len() - 1
             });
             // v7.9 ticket 59: any layer, its assignments moved or cleared.
-            let remove = (layers.len() > 1).then(|| {
+            // v7.9 ticket 112: layer 2 too, when it's the only one.
+            let remove = (!layers.is_empty()).then(|| {
                 rows.push("Remove a layer…".into());
                 rows.len() - 1
             });
@@ -22753,6 +22757,88 @@ mod tests {
         ui.keys = [Down, Down, Down, Enter, Down, Enter].into(); // Remove a layer… -> Layer 3
         tuning_choice(&mut ui, &path, row).unwrap();
         assert_eq!(mappings::load_config(&path).unwrap().tuning.layers, [5]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 112: with only layer 2 (LB), Remove a layer… moves its assignments (the
+    /// profile's too) to layer 1, or clears them, in one save; the row then reads none and
+    /// Add a button for layer 2 brings a layer back.
+    #[test]
+    fn removing_the_only_layer_leaves_no_layer_buttons() {
+        use Key::*;
+        let setup = |name: &str| {
+            let dir =
+                std::env::temp_dir().join(format!("vibeconsole-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("mappings.tsv");
+            let mut config = mappings::Config::default();
+            assert_eq!(config.tuning.layers, [crate::gamepad::LAYER_DEFAULT]);
+            config.mappings = vec![on_layer(0, "F10", 2)];
+            config.profiles.push(mappings::Profile {
+                name: "web".into(),
+                apps: vec!["firefox.desktop".into()],
+                mappings: vec![on_layer(1, "F9", 2)],
+            });
+            mappings::save_config(&path, &config).unwrap();
+            let row = tuning_items(&Script::default(), &config)
+                .iter()
+                .position(|r| r.starts_with("Layer buttons"))
+                .unwrap();
+            (dir, path, row)
+        };
+        let run = |path: &Path, row: usize, keys: &[Key]| {
+            let mut ui = Script {
+                keys: keys.to_vec().into(),
+                ..Default::default()
+            };
+            tuning_choice(&mut ui, path, row).unwrap();
+            assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+            ui
+        };
+        // Layer 2: LB (change), Add a button for layer 3, Remove a layer… -> Layer 2 -> Move.
+        let remove = [Down, Down, Enter, Enter];
+        let (dir, path, row) = setup("remove-only-layer");
+        let ui = run(&path, row, &[&remove[..], &[Enter]].concat());
+        assert!(
+            (ui.screens.iter()).any(|s| s.contains("Move them to layer 1 (no layer button held)")),
+            "{:?}",
+            ui.screens.last()
+        );
+        let config = mappings::load_config(&path).unwrap();
+        assert!(config.tuning.layers.is_empty());
+        assert_eq!(
+            placed(&path),
+            (vec![(1, "F10".into())], vec![(1, "F9".into())])
+        );
+        assert!(
+            tuning_items(&ui, &config)
+                .contains(&"Layer buttons (hold for a layer): none".to_string())
+        );
+        // No layer: the only row adds layer 2; LB (A and B are assigned) is the pick.
+        let ui = run(&path, row, &[Enter, Down, Down, Down, Down, Enter]);
+        assert!(
+            (ui.screens.iter()).any(|s| s.starts_with("Layer buttons") && !s.contains("Remove")),
+            "no Remove with no layer"
+        );
+        let config = mappings::load_config(&path).unwrap();
+        assert_eq!(config.tuning.layers, [crate::gamepad::LAYER_DEFAULT]);
+        assert!(
+            tuning_items(&ui, &config)
+                .contains(&"Layer buttons (hold for a layer): LB (layer 2)".to_string())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+        // Clear them: the assignments go, the layer too.
+        let (dir, path, row) = setup("clear-only-layer");
+        run(&path, row, &[&remove[..], &[Down, Enter]].concat());
+        assert!(
+            mappings::load_config(&path)
+                .unwrap()
+                .tuning
+                .layers
+                .is_empty()
+        );
+        assert_eq!(placed(&path), (vec![], vec![]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

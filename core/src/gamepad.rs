@@ -3505,6 +3505,37 @@ mod tests {
         assert_eq!(*sent.borrow(), [(KeyCode::KEY_F7, true)]);
     }
 
+    /// v7.9 ticket 112: with no layer buttons, LB is an ordinary button: it fires its own
+    /// layer 1 assignment and never enters a layer.
+    #[test]
+    fn with_no_layer_buttons_lb_fires_its_own_assignment() {
+        use evdev::KeyCode;
+        use std::cell::RefCell;
+        let lb = control(gilrs::Button::LeftTrigger).unwrap();
+        let none: &[u8] = &[];
+        assert_eq!(layer_of(lb, none), None);
+        assert!(!is_reserved(lb, none));
+        assert_eq!(layer_holder(None, lb, true, none), None, "no layer entered");
+        let mut m = Mapping::new(lb, "F3", "hold").unwrap();
+        m.context = crate::mappings::GAMEPAD_CONTEXT;
+        let saved = [m];
+        let sent = RefCell::new(Vec::new());
+        let mut emit = |key, down| {
+            sent.borrow_mut().push((key, down));
+            Ok(())
+        };
+        let mut keyboard = crate::keyboard::Keyboard::new(&layer(&saved, 1)).unwrap();
+        keyboard.resume();
+        keyboard.observe(Event::Press(lb), &mut emit).unwrap();
+        keyboard
+            .observe(Event::Release(lb, ReleaseType::ButtonUp), &mut emit)
+            .unwrap();
+        assert_eq!(
+            *sent.borrow(),
+            [(KeyCode::KEY_F3, true), (KeyCode::KEY_F3, false)]
+        );
+    }
+
     /// v7.9 ticket 11: layers 2 to 8 each select their own mappings; with two layer buttons
     /// held the first wins (the second does nothing, even after the first is let go, until
     /// it is pressed again); every layer change releases held keys.
