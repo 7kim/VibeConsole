@@ -4669,6 +4669,44 @@ impl Terminal {
                     self.error = format!("Choice not sent: {error}");
                 }
             }
+            // v7.9 ticket 107: typed only while the agent waits at its prompt (a finished
+            // turn, or idle); never into a question or permission, never while it works, never
+            // queued for later.
+            crate::motion::Dialed::Slash {
+                agent,
+                line,
+                zone,
+                count,
+            } => {
+                let what = if line.starts_with("/effort") {
+                    "Effort"
+                } else {
+                    "Model"
+                };
+                let state = (self.agent_states.iter())
+                    .find(|(name, _, _)| *name == agent)
+                    .map(|(_, _, state)| *state);
+                let why = match state {
+                    Some("finished" | "idle") => None,
+                    Some("thinking") => Some("is working"),
+                    Some("needs-input" | "needs-decision") => Some("is asking you something"),
+                    _ => Some("has no known state"),
+                };
+                if let Some(why) = why {
+                    self.notice = format!("{what} not sent: {agent} {why}");
+                    return;
+                }
+                self.notice = format!("{what} {}/{count}: {line} → {agent}", zone + 1);
+                let action = crate::actions::Action::PromptOwn {
+                    file: what.to_lowercase(),
+                    target: crate::actions::Target::Agent(agent),
+                    enter: true,
+                    text: line,
+                };
+                if let Err(error) = self.actions.submit(action, None) {
+                    self.error = format!("{what} not sent: {error}");
+                }
+            }
             crate::motion::Dialed::Write(path, text) => {
                 // v7.9 ticket 80: an older config's knob may point outside the home folder.
                 let allowed = match self.lookup_env().1 {
@@ -9299,6 +9337,82 @@ fn choice_menu(
                 _ => {}
             },
         }
+    }
+}
+
+/// v7.9 ticket 107: an Effort knob (Claude Code's five levels) or a Model knob (the names
+/// the user lists), for one agent. A refused model list says why and asks again.
+fn agent_knob_menu(
+    ui: &mut impl Ui,
+    path: &Path,
+    saved: Option<&crate::actions::Action>,
+) -> Result<Option<crate::actions::Action>> {
+    use crate::actions::{Action, EFFORTS};
+    let (slash, agent, models) = match saved {
+        Some(Action::AgentKnob {
+            agent,
+            slash,
+            choices,
+        }) => (
+            Some(usize::from(slash == "model")),
+            Some(agent.as_str()),
+            (slash == "model").then(|| choices.join(", ")),
+        ),
+        _ => (None, None, None),
+    };
+    let Some(kind) = choose_saved(
+        ui,
+        "Agent knob: each zone types its line and Enter, only while the agent waits for input",
+        vec![
+            format!("Effort knob (/effort {})", EFFORTS.join(", ")),
+            "Model knob (/model, the names you list)".to_string(),
+        ],
+        slash,
+    )?
+    else {
+        return Ok(None);
+    };
+    let agents = (mappings::load_config(path)
+        .map_err(stage("file I/O"))?
+        .agents)
+        .into_iter()
+        .map(|a| a.name)
+        .collect::<Vec<_>>();
+    if agents.is_empty() {
+        return Err("validation: no agents in 3 Agents; add one first".into());
+    }
+    let at = agent.and_then(|a| agents.iter().position(|n| n == a));
+    let Some(pick) = choose_saved(ui, "Which agent?", agents.clone(), at)? else {
+        return Ok(None);
+    };
+    let agent = agents[pick].clone();
+    if kind == 0 {
+        return Ok(Some(Action::AgentKnob {
+            agent,
+            slash: "effort".into(),
+            choices: EFFORTS.iter().map(|e| e.to_string()).collect(),
+        }));
+    }
+    let mut typed = models.unwrap_or_default();
+    loop {
+        let Some(entered) = text_entry(
+            ui,
+            "Model names, low end first, separated by commas (e.g. haiku, sonnet, opus)",
+            &typed,
+        )?
+        else {
+            return Ok(None);
+        };
+        let action = Action::AgentKnob {
+            agent: agent.clone(),
+            slash: "model".into(),
+            choices: entered.split(',').map(|m| m.trim().to_string()).collect(),
+        };
+        match action.validate() {
+            Ok(()) => return Ok(Some(action)),
+            Err(error) => not_saved(ui, &stage("validation")(error))?,
+        }
+        typed = entered;
     }
 }
 
@@ -15593,7 +15707,7 @@ fn family_rows(
 }
 
 /// v7.8 ticket 18: the word a family's star is saved under (`family:<word>`).
-const FAMILY_WORDS: [&str; 19] = [
+const FAMILY_WORDS: [&str; 20] = [
     "shortcut",
     "app",
     "music",
@@ -15613,6 +15727,7 @@ const FAMILY_WORDS: [&str; 19] = [
     "mouse",
     "fedora",
     "browser",
+    "agent-knob",
 ];
 fn family_star(family: usize) -> String {
     format!("family:{}", FAMILY_WORDS[family])
@@ -17157,7 +17272,7 @@ fn families(input: mappings::Input) -> Vec<usize> {
     let mut offered = match input {
         // v7.9 ticket 83: no 4; every command is held, so Terminal command (12) is the one.
         mappings::Input::Pad | mappings::Input::Piano => vec![0, 1, 2, 3, 5, 8, 9, 10, 11, 12],
-        mappings::Input::Knob { .. } => vec![0, 2, 6, 7],
+        mappings::Input::Knob { .. } => vec![0, 2, 6, 7, 19], // v7.9 ticket 107: 19
         mappings::Input::RelativeKnob { .. } => vec![0, 2],
         mappings::Input::Joystick { .. } => vec![0],
     };
@@ -17189,6 +17304,7 @@ fn action_family(mapping: &Mapping) -> usize {
         Action::Sequence(_) | Action::PressSequence(_) => 5,
         Action::Choice(_) => 6,
         Action::Value { .. } => 7,
+        Action::AgentKnob { .. } => 19,
         Action::OrcaJump { .. } => 8,
         Action::T3(_) => 9,
         Action::HerdrFocus(_) => 10,
@@ -17202,7 +17318,7 @@ fn action_family(mapping: &Mapping) -> usize {
     }
 }
 
-const FAMILIES: [&str; 19] = [
+const FAMILIES: [&str; 20] = [
     "Keyboard shortcut",
     "Launch application",
     "Music & Sound", // v7.8 ticket 10: was "Fedora system action" (volume and mute only)
@@ -17222,6 +17338,7 @@ const FAMILIES: [&str; 19] = [
     "Mouse Actions (click, hold to drag, scroll)", // v7.8 ticket 11
     "Fedora System (updates, lock, suspend, Wi-Fi, Bluetooth, …)", // v7.8 ticket 12
     "Browser (Firefox, Google Chrome: tabs, open a URL)", // v7.8 ticket 14
+    "Agent knob (/effort or /model per zone, typed while the agent waits)", // v7.9 ticket 107
 ];
 
 /// v7.9 ticket 21: a Mermaid mind map of the tabs, devices and action families, built from
@@ -18816,6 +18933,14 @@ fn assignment_action(
             PressSequence(steps)
         } else {
             Sequence(steps)
+        };
+        Mapping::new_action(pad, input, action).map_err(stage("validation"))?
+    } else if family == 19 {
+        if !matches!(input, mappings::Input::Knob { .. }) {
+            return Err("validation: an agent knob needs an absolute knob".into());
+        }
+        let Some(action) = agent_knob_menu(ui, path, saved.map(|m| &m.action))? else {
+            return Ok(None);
         };
         Mapping::new_action(pad, input, action).map_err(stage("validation"))?
     } else if family >= 6 {
@@ -28185,6 +28310,7 @@ mod tests {
                 // asked), then its status feedback.
                 17 => vec![Enter, Enter],
                 18 => vec![Enter; 3], // v7.8 ticket 14: Firefox, New tab, fire when
+                19 => vec![Enter, Enter], // v7.9 ticket 107: Effort knob, the agent
                 // v7.8 ticket 11: Left click, then what a shortcut asks after its behaviour.
                 16 => match kind {
                     "pad" => vec![Enter; 3],  // click, hardware feedback, fire when
@@ -28237,7 +28363,7 @@ mod tests {
                 2,
                 knob,
                 Some(Input::Knob { step: 4 }),
-                vec![0, 2, 6, 7, 16],
+                vec![0, 2, 6, 7, 19, 16],
             ),
             ("joystick", 3, joystick, Some(stick), vec![0, 16]),
             ("Xbox button", 4, Control::button(0), None, pressed),
@@ -28272,6 +28398,11 @@ mod tests {
                 let path = dir.join("mappings.tsv");
                 let mut config = mappings::Config::default();
                 config.mappings = vec![starred.clone()]; // an existing assignment, unstarred
+                if family == 19 {
+                    // v7.9 ticket 107: an agent knob types into a configured agent.
+                    config.agents =
+                        vec![mappings::Agent::new("claude", "claude", "claude").unwrap()];
+                }
                 mappings::save_config(&path, &config).unwrap();
                 let mut keys = vec![Down; page];
                 keys.push(Enter);
@@ -32284,6 +32415,85 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 107: /configure maps an Effort knob and a Model knob to a knob for the
+    /// chosen agent and saves them; an invalid model name is refused with its stage and
+    /// asked again.
+    #[test]
+    fn agent_knobs_map_to_a_knob_and_refuse_a_bad_model_name() {
+        use crate::actions::{Action, EFFORTS};
+        use Key::*;
+        use mappings::Input;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-agent-knob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::Config::default();
+        config.agents = vec![
+            mappings::Agent::new("codex", "codex", "codex").unwrap(),
+            mappings::Agent::new("claude", "claude", "claude").unwrap(),
+        ];
+        mappings::save_config(&path, &config).unwrap();
+        let knob = |id| Control {
+            message: crate::Message::Cc,
+            channel: 1,
+            id,
+            direction: 1,
+        };
+        // Learn a knob › Agent knob › Effort › claude › save; the same for a Model knob, with
+        // "opus, x;y" refused before "haiku, opus[1m]".
+        let mut keys = vec![Down, Down, Enter, Down, Down, Down, Down, Enter];
+        keys.extend([Enter, Down, Enter, Enter]);
+        keys.extend([Down, Down, Enter, Down, Down, Down, Down, Enter]);
+        keys.extend([Down, Enter, Down, Enter]);
+        keys.extend(typed("opus, x;y"));
+        keys.extend([Enter, Enter]); // refused › Back
+        keys.extend([Backspace; 9]);
+        keys.extend(typed("haiku, opus[1m]"));
+        keys.extend([Enter, Enter, Escape]);
+        let mut ui = Script {
+            keys: keys.into(),
+            motions: [
+                (knob(70), Input::Knob { step: 4 }, "Knob 1 increase".into()),
+                (knob(71), Input::Knob { step: 4 }, "Knob 2 increase".into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let mut current = Vec::new();
+        configure(&mut ui, &path, &mut current).unwrap();
+        let screens = ui.screens.join("\n----\n");
+        assert!(ui.keys.is_empty(), "keys left {:?}:\n{screens}", ui.keys);
+        assert!(
+            screens.contains("Not saved: validation: model name \"x;y\""),
+            "{screens}"
+        );
+        let saved = mappings::load(&path).unwrap();
+        let action = |id| {
+            saved
+                .iter()
+                .find(|m| m.control == knob(id))
+                .map(|m| &m.action)
+        };
+        assert_eq!(
+            action(70),
+            Some(&Action::AgentKnob {
+                agent: "claude".into(),
+                slash: "effort".into(),
+                choices: EFFORTS.iter().map(|e| e.to_string()).collect(),
+            })
+        );
+        assert_eq!(
+            action(71),
+            Some(&Action::AgentKnob {
+                agent: "claude".into(),
+                slash: "model".into(),
+                choices: vec!["haiku".into(), "opus[1m]".into()],
+            })
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Ticket 01: each family the menu offers must save for that control, and every failure names its stage.
     #[test]
     fn knob_piano_and_joystick_configuration_save_and_failures_name_their_stage() {
@@ -32615,6 +32825,88 @@ mod tests {
         ui.transition(pad, true).unwrap(); // the Akai pad's own light still works
         let stranger = Control::from_note(10, 37).unwrap();
         assert!(ui.transition(stranger, true).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 107: an Effort knob that settles on "high" while Claude waits for input
+    /// types `/effort high` and Enter into it, once; sweeping sends nothing. While Claude
+    /// works, or asks a question, nothing is typed (no queue, no replay) and the notice
+    /// names the agent.
+    #[test]
+    fn effort_knob_types_into_a_waiting_agent_only() {
+        use crate::actions::{Action, EFFORTS, Target};
+        let dir = std::env::temp_dir().join(format!("vibeconsole-effort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let knob = Control {
+            message: crate::Message::Cc,
+            channel: 1,
+            id: 70,
+            direction: 1,
+        };
+        let effort = Action::AgentKnob {
+            agent: "claude".into(),
+            slash: "effort".into(),
+            choices: EFFORTS.iter().map(|e| e.to_string()).collect(),
+        };
+        let mapping = Mapping::new_action(knob, mappings::Input::Knob { step: 4 }, effort).unwrap();
+        mappings::save(&path, &[mapping]).unwrap();
+        let mut ui = Terminal::open_mode(&path, true).unwrap();
+        let (sent, ran) = std::sync::mpsc::channel();
+        ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
+            sent.send(action.clone()).unwrap();
+            Ok("done".into())
+        });
+        let saved = mappings::load_config(&path).unwrap().mappings;
+        ui.run_mappings = ui.context_mappings(&saved);
+        ui.motion = crate::motion::Motion::new(&ui.run_mappings).unwrap();
+        let t = Instant::now();
+        // The knob through the session, as the MIDI loop and each tick pass it on.
+        let turn = |ui: &mut Terminal, value: u8, at: u64| {
+            let at = t + Duration::from_millis(at);
+            for dialed in ui.motion.dial([0xb0, 70, value], at) {
+                ui.dialed(dialed);
+            }
+            for dialed in ui.motion.settle(at) {
+                ui.dialed(dialed);
+            }
+        };
+        let nothing = || ran.recv_timeout(Duration::from_millis(200)).is_err();
+        for (state, says) in [
+            ("thinking", "Effort not sent: claude is working"),
+            (
+                "needs-input",
+                "Effort not sent: claude is asking you something",
+            ),
+        ] {
+            ui.agent_states = vec![("claude".into(), "w".into(), state)];
+            turn(&mut ui, 0, 0);
+            turn(&mut ui, 70, 100);
+            turn(&mut ui, 70, 500); // settled on high
+            assert_eq!(ui.notice, says);
+            assert!(nothing(), "{state}: nothing typed");
+            ui.motion = crate::motion::Motion::new(&ui.run_mappings).unwrap();
+        }
+        // Claude waits at its prompt: sweeping sends nothing, settling on high sends once.
+        ui.agent_states = vec![("claude".into(), "w".into(), "finished")];
+        for (i, value) in [0, 40, 127, 70].into_iter().enumerate() {
+            turn(&mut ui, value, i as u64 * 100);
+        }
+        assert!(nothing(), "sweeping sends nothing");
+        turn(&mut ui, 70, 700);
+        assert_eq!(
+            ran.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Action::PromptOwn {
+                file: "effort".into(),
+                target: Target::Agent("claude".into()),
+                enter: true,
+                text: "/effort high".into(),
+            }
+        );
+        assert_eq!(ui.notice, "Effort 3/5: /effort high → claude");
+        turn(&mut ui, 70, 5000);
+        assert!(nothing(), "once per settle");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

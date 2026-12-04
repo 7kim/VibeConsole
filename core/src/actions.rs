@@ -114,7 +114,8 @@ impl Step {
                 | Action::PromptSequence(_)
                 | Action::SavedSequence(_)
                 | Action::Choice(_)
-                | Action::Value { .. },
+                | Action::Value { .. }
+                | Action::AgentKnob { .. },
             ) => Err(
                 "a step cannot be a knob action or another sequence (a shortcut is a Keys step)"
                     .into(),
@@ -156,6 +157,14 @@ pub enum Action {
     OrcaKeys(Vec<Step>),
     /// Knob zones, one prompt each, sent once the knob settles in a new zone.
     Choice(Vec<Action>),
+    /// v7.9 ticket 107 (mappings v11): knob zones that type `/<slash> <choice>` and Enter
+    /// into `agent` once the knob settles: `effort` over [`EFFORTS`], or `model` over the
+    /// names the user listed. The session sends it only while the agent waits for input.
+    AgentKnob {
+        agent: String,
+        slash: String,
+        choices: Vec<String>,
+    },
     /// Knob position written to `path` as min..max with `decimals`, stored scaled by 10^decimals.
     Value {
         path: String,
@@ -847,6 +856,7 @@ impl Action {
                 .collect(),
             Self::PromptSequence(steps) => steps.iter().flat_map(Action::agents).collect(),
             Self::Choice(choices) => choices.iter().flat_map(Self::agents).collect(),
+            Self::AgentKnob { agent, .. } => vec![agent],
             _ => Vec::new(),
         }
     }
@@ -900,7 +910,10 @@ impl Action {
     }
     /// Knob actions driven by absolute position rather than pulses.
     pub fn dial(&self) -> bool {
-        matches!(self, Self::Choice(_) | Self::Value { .. })
+        matches!(
+            self,
+            Self::Choice(_) | Self::Value { .. } | Self::AgentKnob { .. }
+        )
     }
     pub fn audio(&self) -> bool {
         matches!(
@@ -933,6 +946,28 @@ impl Action {
                 Err("a choice knob needs 2–16 prompts".into())
             }
             Self::Choice(choices) => choices.iter().try_for_each(Self::validate),
+            Self::AgentKnob { agent, .. } if !crate::mappings::simple_name(agent) => {
+                Err("an agent knob's agent must be a simple name".into())
+            }
+            Self::AgentKnob { slash, choices, .. } if slash == "effort" => {
+                if choices.iter().map(String::as_str).ne(EFFORTS) {
+                    return Err(format!("an Effort knob's zones are {}", EFFORTS.join(", ")).into());
+                }
+                Ok(())
+            }
+            Self::AgentKnob { slash, choices, .. } if slash == "model" => {
+                if !(2..=16).contains(&choices.len()) {
+                    return Err("a Model knob needs 2–16 model names".into());
+                }
+                match choices.iter().find(|c| !model_name(c)) {
+                    Some(bad) => Err(format!(
+                        "model name {bad:?}: use 1–64 letters, digits, -, ., [ and ]"
+                    )
+                    .into()),
+                    None => Ok(()),
+                }
+            }
+            Self::AgentKnob { .. } => Err("an agent knob sends /effort or /model".into()),
             Self::Value {
                 path,
                 min,
@@ -1035,6 +1070,11 @@ impl Action {
     pub fn encode(&self) -> String {
         match self {
             Self::Shortcut => "shortcut".into(),
+            Self::AgentKnob {
+                agent,
+                slash,
+                choices,
+            } => format!("agent-knob:{slash}:{agent}:{}", choices.join(",")),
             Self::Choice(choices) => format!(
                 "choice:{}",
                 choices
@@ -1170,6 +1210,19 @@ impl Action {
                         _ => return Err("invalid prompt submit mode".into()),
                     },
                     text: String::from_utf8(bytes)?,
+                }
+            }
+            _ if value.starts_with("agent-knob:") => {
+                let mut fields = value.splitn(4, ':').skip(1);
+                let (Some(slash), Some(agent), Some(choices)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    return Err("invalid agent knob".into());
+                };
+                Self::AgentKnob {
+                    agent: agent.into(),
+                    slash: slash.into(),
+                    choices: choices.split(',').map(String::from).collect(),
                 }
             }
             _ if value.starts_with("choice:") => Self::Choice(
@@ -1362,6 +1415,15 @@ impl Action {
             Self::Command { window, dir, line } => {
                 format!("Run `{line}` in {dir} (tmux window {window})")
             }
+            Self::AgentKnob {
+                agent,
+                slash,
+                choices,
+            } => format!(
+                "{} knob → {agent}: {}",
+                if slash == "effort" { "Effort" } else { "Model" },
+                choices.join(" | ")
+            ),
             Self::Choice(choices) => format!(
                 "Choice knob: {}",
                 choices
@@ -1882,6 +1944,16 @@ pub fn window_alive(name: &str) -> Option<bool> {
         output.status.success(),
         &String::from_utf8_lossy(&output.stdout),
     ))
+}
+
+/// v7.9 ticket 107: Claude Code's `/effort` levels, an Effort knob's zones from the low end.
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// A model name a Model knob types after `/model`: never a shell string.
+fn model_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-.[]".contains(&b))
 }
 
 /// Whether the action's observable process runs now (tickets 09–10); None when unknowable.
@@ -3533,7 +3605,9 @@ fn perform(
             |program, args| command(program, args, &cancelled),
             tap,
         ),
-        Action::Choice(_) | Action::Value { .. } => Err("knob actions run in the session".into()),
+        Action::Choice(_) | Action::Value { .. } | Action::AgentKnob { .. } => {
+            Err("knob actions run in the session".into())
+        }
         _ => audio(action, |args| command("wpctl", args, &cancelled)),
     }
 }
@@ -3858,6 +3932,7 @@ impl Action {
             Self::Nothing => "nothing",
             Self::OrcaKeys(_) => "orca-keys",
             Self::Choice(_) => "choice",
+            Self::AgentKnob { .. } => "agent-knob",
             Self::Value { .. } => "value",
             Self::Prompt { .. } => "prompt",
             Self::Command { .. } => "command",

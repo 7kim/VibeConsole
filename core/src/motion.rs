@@ -27,6 +27,13 @@ pub enum Dialed {
     Send(Action, usize, usize),
     /// Atomically write `text` to `path`.
     Write(String, String),
+    /// v7.9 ticket 107: type `line` and Enter into `agent`; zone of count for the notice.
+    Slash {
+        agent: String,
+        line: String,
+        zone: usize,
+        count: usize,
+    },
 }
 
 /// Zone 0..count for a 0..=127 position, equal-width.
@@ -103,9 +110,15 @@ impl Motion {
             } else {
                 raw
             };
+            // Zone knobs: a choice's prompts, or an agent knob's lines (v7.9 ticket 107).
+            let zones = match &dial.action {
+                Action::Choice(choices) => choices.len(),
+                Action::AgentKnob { choices, .. } => choices.len(),
+                _ => 0,
+            };
             match &dial.action {
-                Action::Choice(choices) => {
-                    let zone = zone(position, choices.len());
+                _ if zones > 0 => {
+                    let zone = zone(position, zones);
                     if dial.sent == Some(zone) {
                         dial.pending = None;
                     } else if dial.pending.map(|(z, _)| z) != Some(zone) {
@@ -137,14 +150,29 @@ impl Motion {
     pub fn settle(&mut self, now: Instant) -> Vec<Dialed> {
         let mut out = Vec::new();
         for dial in &mut self.dials {
-            let (Some((zone, since)), Action::Choice(choices)) = (dial.pending, &dial.action)
-            else {
+            let Some((zone, since)) = dial.pending else {
                 continue;
             };
-            if now.saturating_duration_since(since) >= SETTLE {
-                dial.pending = None;
-                dial.sent = Some(zone);
-                out.push(Dialed::Send(choices[zone].clone(), zone, choices.len()));
+            if now.saturating_duration_since(since) < SETTLE {
+                continue;
+            }
+            dial.pending = None;
+            dial.sent = Some(zone);
+            match &dial.action {
+                Action::Choice(choices) => {
+                    out.push(Dialed::Send(choices[zone].clone(), zone, choices.len()))
+                }
+                Action::AgentKnob {
+                    agent,
+                    slash,
+                    choices,
+                } => out.push(Dialed::Slash {
+                    agent: agent.clone(),
+                    line: format!("/{slash} {}", choices[zone]),
+                    zone,
+                    count: choices.len(),
+                }),
+                _ => {}
             }
         }
         out
@@ -600,5 +628,71 @@ mod tests {
         // Only absolute knobs take dial actions.
         let pad = Control::from_note(10, 36).unwrap();
         assert!(Mapping::new_action(pad, Input::Pad, value).is_err());
+    }
+
+    /// v7.9 ticket 107: an Effort knob's five zones and a Model knob's listed names settle
+    /// like choice zones: one `/effort <level>` or `/model <name>` line for the agent per
+    /// settle, nothing while sweeping. Bad model names, a changed effort list and a relative
+    /// knob are refused; the action round-trips through its config word.
+    #[test]
+    fn effort_and_model_knobs_settle_one_slash_line_per_zone() {
+        use crate::actions::EFFORTS;
+        let cc = |id| Control {
+            message: Message::Cc,
+            channel: 1,
+            id,
+            direction: 1,
+        };
+        let knob = |slash: &str, choices: &[&str]| Action::AgentKnob {
+            agent: "claude".into(),
+            slash: slash.into(),
+            choices: choices.iter().map(|c| c.to_string()).collect(),
+        };
+        let effort = knob("effort", &EFFORTS);
+        let model = knob("model", &["opus", "sonnet", "opus[1m]"]);
+        let dial = |id, action| Mapping::new_action(cc(id), Input::Knob { step: 4 }, action);
+        let mut motion = Motion::new(&[
+            dial(71, effort.clone()).unwrap(),
+            dial(72, model.clone()).unwrap(),
+        ])
+        .unwrap();
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        // Sweep low → max → high without resting: nothing.
+        for (i, v) in [0, 30, 60, 127, 70].into_iter().enumerate() {
+            assert!(motion.dial([0xb0, 71, v], ms(i as u64 * 100)).is_empty());
+            assert!(motion.settle(ms(i as u64 * 100 + 50)).is_empty());
+        }
+        let slash = |line: &str, zone, count| Dialed::Slash {
+            agent: "claude".into(),
+            line: line.into(),
+            zone,
+            count,
+        };
+        // Resting on 70 (zone 2 of 5): once.
+        assert_eq!(motion.settle(ms(700)), [slash("/effort high", 2, 5)]);
+        assert!(motion.settle(ms(5000)).is_empty());
+        motion.dial([0xb0, 72, 127], ms(6000));
+        assert_eq!(motion.settle(ms(6300)), [slash("/model opus[1m]", 2, 3)]);
+        // Config words and validation.
+        for action in [&effort, &model] {
+            assert_eq!(&Action::parse(&action.encode()).unwrap(), action);
+        }
+        for bad in [
+            knob("effort", &["low", "high"]),
+            knob("model", &["opus"]),
+            knob("model", &["opus", "rm -rf"]),
+            knob("model", &["opus", "x;y"]),
+            knob("model", &["opus", ""]),
+            knob("compact", &["a", "b"]),
+            Action::AgentKnob {
+                agent: "../x".into(),
+                slash: "effort".into(),
+                choices: EFFORTS.iter().map(|c| c.to_string()).collect(),
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        assert!(Mapping::new_action(cc(73), Input::RelativeKnob { step: 1 }, effort).is_err());
     }
 }
