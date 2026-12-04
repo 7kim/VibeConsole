@@ -13806,13 +13806,30 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
                 mappings::MouseStick::Right,
             ][stick];
             // v7.9 ticket 58: or every program, in the one save below (each still validated).
+            // v7.9 ticket 110: the row names the programs it would change.
+            let changes = (1..=mappings::XBOX_PROGRAMS)
+                .zip(config.xbox_mouse)
+                .filter(|&(_, m)| m != stick)
+                .map(|(p, m)| {
+                    format!(
+                        "{} (now {})",
+                        mappings::xbox_program_name(&config, p),
+                        m.text()
+                    )
+                })
+                .collect::<Vec<_>>();
+            let every = if changes.is_empty() {
+                format!(
+                    "Every Xbox program (all already {}: nothing changes)",
+                    stick.text()
+                )
+            } else {
+                format!("Every Xbox program: changes {}", changes.join(", "))
+            };
             let Some(scope) = choose(
                 ui,
                 &format!("Mouse {}: for which programs?", stick.text()),
-                &[
-                    format!("This program ({name})"),
-                    "Every Xbox program".into(),
-                ],
+                &[format!("This program ({name})"), every],
             )?
             else {
                 return Ok(());
@@ -29206,6 +29223,57 @@ mod tests {
         let ui = run(&[Enter]);
         assert!(ui.screens.iter().any(|s| s.contains("Not saved")));
         assert_eq!(config_bytes(&path), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 110: the "Every Xbox program" row names the programs it would change with
+    /// their stick now (by the user's names), and picking it sets all eight in one save;
+    /// when every program already has the stick, the row says nothing would change.
+    #[test]
+    fn every_xbox_program_names_the_programs_it_changes() {
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-mouse-every-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let mut config = mappings::load_config(&path).unwrap();
+        config.xbox_mouse = [mappings::MouseStick::Right; 8];
+        config.xbox_mouse[1] = mappings::MouseStick::Left;
+        config.xbox_mouse[4] = mappings::MouseStick::Off;
+        config.xbox_names[4] = "Games".into();
+        mappings::save_config(&path, &config).unwrap();
+        // Settings -> Xbox tuning -> Mouse -> Program 1 -> Right stick -> (scope).
+        let run = |last: &[Key]| {
+            let mut keys = vec![Down; 8];
+            keys.extend([Enter, Down, Down, Down, Enter, Enter, Down, Down, Enter]);
+            keys.extend(last);
+            keys.push(Escape);
+            let mut ui = Script {
+                keys: keys.into(),
+                ..Default::default()
+            };
+            settings_menu(&mut ui, &path).unwrap();
+            assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+            ui
+        };
+        let row = "Every Xbox program: changes Program 2 (now left), Games (now off)";
+        let ui = run(&[Down, Enter]);
+        assert!(
+            ui.screens.iter().any(|s| s.contains(row)),
+            "{:?}",
+            ui.screens.last()
+        );
+        let saved = mappings::load_config(&path).unwrap();
+        assert_eq!(saved.xbox_mouse, [mappings::MouseStick::Right; 8]);
+        // Every program already on the right stick: nothing would change.
+        let ui = run(&[Escape]);
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.contains("Every Xbox program (all already right: nothing changes)"))
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
