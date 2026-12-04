@@ -4828,6 +4828,12 @@ impl Terminal {
                 "Piano mappings: select Run to confirm",
             )));
         }
+        // v7.9 ticket 89: no verified program: resume as startup does (v7 ticket 40). The
+        // Xbox runs alone (`gamepad_only`, later in this tick); pads wait for their program.
+        if !self.context_verified {
+            self.wanted_run = true;
+            return Ok(Ok(()));
+        }
         if !self.service() {
             return Ok(self
                 .run_mode(&self.run_mappings.clone(), false)
@@ -35882,6 +35888,77 @@ mod tests {
         ui.detecting = false;
         ui.tick().unwrap();
         assert!(!ui.wanted_run);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 89: with the Akai's program unverified, View + Menu pauses and resumes the
+    /// Xbox (as startup runs it alone); an Xbox mapping fires after the resume, a pad doesn't.
+    #[test]
+    fn view_and_menu_resume_the_xbox_while_the_akai_program_is_unverified() {
+        for terminal_run in [false, true] {
+            combo_resumes_xbox_only(terminal_run);
+        }
+    }
+    fn combo_resumes_xbox_only(terminal_run: bool) {
+        use evdev::KeyCode;
+        let (dir, mut ui, _ran, [_, down, ..]) =
+            configure_session(&format!("combo-xbox-only-{terminal_run}"));
+        ui.terminal_run = terminal_run; // the login service, then a terminal session
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::load_config(&path).unwrap();
+        let y = Control::button(3);
+        let mut left = Mapping::new(y, "Left", "tap").unwrap();
+        left.context = mappings::xbox_context(1, 1);
+        config.mappings.push(left);
+        mappings::save_config(&path, &config).unwrap();
+        ui.context_verified = false; // the Akai answers, but no program is verified
+        ui.feedback_allowed = false;
+        ui.at_menu = true;
+        stand_in(&mut ui);
+        let [view, menu] = [8, 9].map(Control::button);
+        let combo = |ui: &mut Terminal| {
+            for (button, pressed) in [(view, true), (menu, true), (view, false), (menu, false)] {
+                xbox(ui, button, pressed);
+            }
+        };
+        combo(&mut ui);
+        assert!(!ui.wanted_run, "paused: {}", ui.notice);
+        combo(&mut ui);
+        assert!(ui.error.is_empty(), "{}", ui.error);
+        assert_eq!(ui.notice, "Running again (View + Menu)");
+        assert!(ui.wanted_run, "resumed");
+        // A real controller is connected in the tick; the stand-in isn't a gilrs gamepad.
+        ui.gamepad_only(true).unwrap();
+        assert!(!ui.suspended && ui.error.is_empty(), "{}", ui.error);
+        assert!(
+            ui.notice
+                .starts_with("Running again (View + Menu) No verified MIDI program"),
+            "{}",
+            ui.notice
+        );
+        let downs = |ui: &Terminal, key| {
+            (ui.output.as_ref().unwrap().recorded.iter())
+                .filter(|&&(k, d)| k == key && d)
+                .count()
+        };
+        let (lefts, pad_downs) = (downs(&ui, KeyCode::KEY_LEFT), downs(&ui, KeyCode::KEY_DOWN));
+        xbox(&mut ui, y, true);
+        xbox(&mut ui, y, false);
+        assert_eq!(
+            downs(&ui, KeyCode::KEY_LEFT),
+            lefts + 1,
+            "Y fires after the resume"
+        );
+        ui.handle_events(vec![
+            Event::Press(down),
+            Event::Release(down, crate::ReleaseType::NoteOff),
+        ])
+        .unwrap();
+        assert_eq!(
+            downs(&ui, KeyCode::KEY_DOWN),
+            pad_downs,
+            "a pad fires nothing on an unverified program"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
