@@ -21413,10 +21413,9 @@ mod tests {
             .find(|(k, _)| *k == format!("{schema} {key}"))
             .map(|(_, v)| v.to_owned())
     }
-    /// v7.9 ticket 42: Presets › Starter packs › Desktop into Program 1 shows what it adds,
-    /// replaces and leaves out (GNOME's shortcuts from this machine's fixture, through the
-    /// runner); Cancel saves nothing; Install saves it (Close window a one-second hold). A pack
-    /// the setup refuses names why and changes nothing.
+    /// v7.9 tickets 42 and 122: at 24 rows, See every change lists the Desktop pack's changes.
+    /// Cancel saves nothing; Install saves it (Close window a one-second hold). A pack the
+    /// setup refuses names why and changes nothing.
     #[test]
     fn a_starter_pack_shows_its_changes_and_installs_only_on_install() {
         use Key::*;
@@ -21429,9 +21428,11 @@ mod tests {
         // Presets (no files): Save Program, Save All, Starter packs; Desktop; Program 1.
         let to_install = [Down, Down, Enter, Down, Enter, Enter];
         let mut ui = Script {
-            keys: [&to_install[..], &[Enter, Escape]].concat().into(), // Cancel
+            // See every change › back to the preview › Cancel › leave Presets.
+            keys: [&to_install[..], &[Down, Enter, Escape, Up, Enter, Escape]]
+                .concat()
+                .into(),
             gsettings: Some(gnome_50),
-            rows: Some(40), // ticket 66's warnings come first; the whole page fits
             ..Default::default()
         };
         presets_menu(&mut ui, &path).unwrap();
@@ -21445,27 +21446,36 @@ mod tests {
             screens.contains("Install Desktop into Program 1 (layer 1)?"),
             "{screens}"
         );
-        assert!(
-            screens.contains("Replaces:\n  Xbox A: Enter (default) → Meta"),
-            "{screens}"
+        let list = ui
+            .screens
+            .iter()
+            .find(|screen| {
+                screen.starts_with("Every change: Install Desktop into Program 1 (layer 1)")
+            })
+            .unwrap_or_else(|| panic!("See every change did not open:\n{screens}"));
+        let changes = list
+            .lines()
+            .map(str::trim)
+            .filter(|row| row.starts_with("Replaces · ") || row.starts_with("Left out · "))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            changes,
+            [
+                "Replaces · Xbox A: Enter (default) → Meta",
+                "Replaces · Xbox X: Backspace (default) → Meta+Tab",
+                "Replaces · Xbox D-pad left: Left (default) → Meta+PageUp",
+                "Replaces · Xbox D-pad right: Right (default) → Meta+PageDown",
+                "Replaces · Xbox B: Escape (default) → Alt+F4",
+                "Replaces · Xbox Y: Tab (default) → Alt+F10",
+                "Left out · Fullscreen: GNOME has no shortcut for it here",
+                "Left out · Tile left: GNOME has no shortcut for it here",
+                "Left out · Tile right: GNOME has no shortcut for it here",
+            ],
+            "{list}"
         );
         assert!(
-            screens.contains("Xbox B: Escape (default) → Alt+F4"),
-            "{screens}"
-        );
-        assert!(
-            screens.contains("Xbox Y: Tab (default) → Alt+F10"),
-            "{screens}"
-        );
-        assert!(
-            !screens.contains("Adds:"),
-            "every Desktop button has a default: {screens}"
-        );
-        assert!(
-            screens.contains(
-                "Left out:\n  Fullscreen: GNOME has no shortcut for it here\n  Tile left"
-            ),
-            "{screens}"
+            !list.contains("Adds · "),
+            "every Desktop button has a default: {list}"
         );
         assert!(
             ui.ran
@@ -21477,7 +21487,7 @@ mod tests {
             "Cancel: nothing saved"
         );
         // Install.
-        ui.keys = [&to_install[..], &[Down, Enter, Enter, Escape]]
+        ui.keys = [&to_install[..], &[Down, Down, Enter, Enter, Escape]]
             .concat()
             .into();
         presets_menu(&mut ui, &path).unwrap();
