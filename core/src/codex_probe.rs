@@ -9,8 +9,25 @@ use std::io::{BufRead, Write};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
-/// Ticket 72: how long Codex may send nothing before the probe gives up.
+/// Ticket 72: how long Codex may send nothing before the probe gives up (ticket 135:
+/// `--limit` changes it).
 pub const LIMIT: Duration = Duration::from_secs(120);
+
+/// Ticket 135: `codex-probe`'s words after the command, `[--limit <seconds>] <prompt>`: the
+/// limit (whole seconds, 1 to 3600; else 120 s) and the prompt. Checked before anything starts.
+pub fn options(words: &[String]) -> crate::Result<(Duration, &str)> {
+    match words {
+        [prompt] if prompt != "--limit" => Ok((LIMIT, prompt)),
+        [flag, seconds, prompt] if flag == "--limit" => match seconds.parse::<u64>() {
+            Ok(n @ 1..=3600) => Ok((Duration::from_secs(n), prompt)),
+            _ => Err(format!(
+                "codex-probe: --limit: whole seconds from 1 to 3600, not \"{seconds}\"; nothing started"
+            )
+            .into()),
+        },
+        _ => Err("codex-probe: usage: vibeconsole codex-probe [--limit <seconds>] \"<prompt>\"".into()),
+    }
+}
 
 /// What one turn came back with.
 #[derive(Debug, PartialEq)]
@@ -139,6 +156,22 @@ pub(crate) fn send(to: &mut impl Write, message: &Value, stage: &str) -> crate::
         .map_err(|e| format!("{stage}: write: {e}").into())
 }
 
+/// A timeout, told apart by its type (never by text Codex could also send) so only it is
+/// journalled (ticket 136).
+struct Silent(String);
+impl std::fmt::Display for Silent {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+/// As the plain text error it replaces: `main` prints `Error: "…"`.
+impl std::fmt::Debug for Silent {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+impl std::error::Error for Silent {}
+
 fn read(
     from: &Receiver<std::io::Result<String>>,
     stage: &str,
@@ -147,7 +180,8 @@ fn read(
     let line = match from.recv_timeout(limit) {
         Ok(line) => line.map_err(|e| format!("{stage}: read: {e}"))?,
         Err(RecvTimeoutError::Timeout) => {
-            return Err(format!("{stage}: no reply in {} s", limit.as_secs_f64()).into());
+            let wait = limit.as_secs_f64();
+            return Err(Silent(format!("{stage}: no reply in {wait} s")).into());
         }
         Err(RecvTimeoutError::Disconnected) => {
             return Err(format!("{stage}: codex app-server exited first").into());
@@ -192,9 +226,34 @@ fn note(message: &Value, tokens: &mut Tokens, stage: &str) -> crate::Result<()> 
     Ok(())
 }
 
-/// `vibeconsole codex-probe "<prompt>"`: starts the real `codex app-server` in `cwd` and runs
-/// [`one_turn`]. Never used by tests.
-pub fn run(prompt: &str, cwd: &str) -> crate::Result<String> {
+/// Ticket 136: [`one_turn`]; when Codex stays silent past `limit`, the same line (stage and
+/// wait, never the prompt or Codex's output) also goes to `journal`. A failed journal write is
+/// dropped: the timeout error stays.
+pub fn logged_turn(
+    prompt: &str,
+    cwd: &str,
+    from: &Receiver<std::io::Result<String>>,
+    to: &mut impl Write,
+    limit: Duration,
+    journal: &mut dyn FnMut(&str) -> crate::Result<()>,
+) -> crate::Result<Turn> {
+    let turn = one_turn(prompt, cwd, from, to, limit);
+    if let Err(error) = &turn
+        && error.downcast_ref::<Silent>().is_some()
+    {
+        let _ = journal(&format!("codex-probe: {error}"));
+    }
+    turn
+}
+
+/// `vibeconsole codex-probe [--limit <seconds>] "<prompt>"`: starts the real `codex
+/// app-server` in `cwd` and runs [`logged_turn`]. Never used by tests.
+pub fn run(
+    prompt: &str,
+    cwd: &str,
+    limit: Duration,
+    journal: &mut dyn FnMut(&str) -> crate::Result<()>,
+) -> crate::Result<String> {
     let started = std::time::Instant::now();
     let mut child = crate::program("codex")
         .arg("app-server")
@@ -211,7 +270,7 @@ pub fn run(prompt: &str, cwd: &str) -> crate::Result<String> {
         child.stdout.take().ok_or("start: no stdout")?,
     ));
     // A timeout returns here too: the kill below leaves nothing running.
-    let turn = one_turn(prompt, cwd, &from, &mut to, LIMIT);
+    let turn = logged_turn(prompt, cwd, &from, &mut to, limit, journal);
     drop(to);
     let _ = child.kill();
     let _ = child.wait();
@@ -363,5 +422,91 @@ mod tests {
             turn.tokens.to_string(),
             "? tokens (input ?, cached input ?, output ?, reasoning output ?)"
         );
+    }
+
+    /// Ticket 135: `--limit` takes whole seconds from 1 to 3600; anything else is refused,
+    /// naming `--limit`, before anything starts. Without it the limit is 120 s.
+    #[test]
+    fn limit_option_is_validated_before_anything_starts() {
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            options(&words(&["Reply ok."])).unwrap(),
+            (LIMIT, "Reply ok.")
+        );
+        assert_eq!(
+            options(&words(&["--limit", "300", "Reply ok."])).unwrap(),
+            (Duration::from_secs(300), "Reply ok.")
+        );
+        for bad in ["0", "abc", "99999", "1.5", "-3", ""] {
+            let error = options(&words(&["--limit", bad, "x"]))
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with("codex-probe: --limit:"), "{bad}: {error}");
+            assert!(error.contains("1 to 3600"), "{bad}: {error}");
+        }
+        for wrong in [&[][..], &["--limit", "5"][..], &["a", "b"][..]] {
+            let error = options(&words(wrong)).unwrap_err().to_string();
+            assert!(
+                error.starts_with("codex-probe: usage:"),
+                "{wrong:?}: {error}"
+            );
+        }
+    }
+
+    /// Tickets 135, 136: the limit given reaches the turn; a silent Codex ends naming it, and
+    /// the same line (stage and wait, never the prompt) goes to the journal once. A failed
+    /// journal write still gives the timeout.
+    #[test]
+    fn a_silent_turn_names_its_limit_and_journals_one_line() {
+        let (_still_open, silent) = std::sync::mpsc::channel();
+        let limit = Duration::from_millis(70);
+        let mut logged = Vec::new();
+        let mut journal = |line: &str| -> crate::Result<()> {
+            logged.push(line.to_owned());
+            Ok(())
+        };
+        let failed = logged_turn(
+            "secret prompt",
+            "/w",
+            &silent,
+            &mut Vec::new(),
+            limit,
+            &mut journal,
+        )
+        .unwrap_err();
+        assert_eq!(failed.to_string(), "initialize: no reply in 0.07 s");
+        assert_eq!(logged, ["codex-probe: initialize: no reply in 0.07 s"]);
+
+        let mut broken = |_: &str| -> crate::Result<()> { Err("journal: no socket".into()) };
+        let failed =
+            logged_turn("x", "/w", &silent, &mut Vec::new(), limit, &mut broken).unwrap_err();
+        assert_eq!(failed.to_string(), "initialize: no reply in 0.07 s");
+
+        // Not a timeout: Codex exited, or its own error says "no reply in": nothing is journalled.
+        logged.clear();
+        let mut journal = |line: &str| -> crate::Result<()> {
+            logged.push(line.to_owned());
+            Ok(())
+        };
+        logged_turn(
+            "x",
+            "/w",
+            &recorded(""),
+            &mut Vec::new(),
+            limit,
+            &mut journal,
+        )
+        .unwrap_err();
+        let lookalike = r#"{"id":1,"error":{"message":"no reply in 5 s"}}"#;
+        logged_turn(
+            "x",
+            "/w",
+            &recorded(lookalike),
+            &mut Vec::new(),
+            limit,
+            &mut journal,
+        )
+        .unwrap_err();
+        assert!(logged.is_empty(), "{logged:?}");
     }
 }

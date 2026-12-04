@@ -145,7 +145,7 @@ fn help(color: bool) -> String {
                 ),
                 (
                     "codex-probe",
-                    "<prompt>  Prototype: one Codex turn through codex app-server, here, read-only".into(),
+                    "[--limit <seconds>] <prompt>  Prototype: one Codex turn through codex app-server, here, read-only".into(),
                 ),
                 ("", format!("state: {states}")),
             ],
@@ -335,13 +335,20 @@ fn main() -> Result<()> {
         return runtime::statusline();
     }
     // v7.9 ticket 20: throwaway prototype, one Codex turn through `codex app-server`.
-    if let [command, prompt] = &args[..]
-        && command == "codex-probe"
-    {
+    // v7.9 tickets 135, 136: `--limit` is checked first; a timeout also goes to the journal.
+    if args.first().is_some_and(|s| s == "codex-probe") {
+        let (limit, prompt) = vibeconsole_core::codex_probe::options(&args[1..])?;
         plain_output();
         let cwd = std::env::current_dir()?;
         let cwd = cwd.to_str().ok_or("this folder's path isn't text")?;
-        println!("{}", vibeconsole_core::codex_probe::run(prompt, cwd)?);
+        let mut journal = |line: &str| {
+            runtime::journal(line);
+            Ok(())
+        };
+        println!(
+            "{}",
+            vibeconsole_core::codex_probe::run(prompt, cwd, limit, &mut journal)?
+        );
         return Ok(());
     }
     // v7 ticket 129: run as root by Settings -> Xbox tuning through pkexec.
