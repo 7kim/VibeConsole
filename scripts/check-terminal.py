@@ -352,6 +352,11 @@ for ending in (*STARTUP, "quit", "sigint", "ctrl_c_key", "sigterm", "configurati
                 # 50 columns: the Toggles pane stays, its rows cut to fit.
                 narrow = read_until(master, "Toggles · 0 of 2 on".encode())
                 assert "[○] Toggle 1:".encode() in narrow
+                # v7.9 ticket 84: Live's Akai header names the hard-press level and still fits.
+                frame = narrow.rsplit(b"\x1b[H", 1)[-1]
+                plain = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", frame).decode()
+                assert re.search(r"hard\s+press\s+from\s+\d+", plain), plain
+                assert all(len(line) < 50 for line in plain.splitlines()), plain
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
                 read_until(master, b"Release all")
                 go(master, "Run", "/quit")
