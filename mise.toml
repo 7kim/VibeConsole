@@ -49,6 +49,11 @@ description = "AppImage of the committed HEAD into target/appimage/, then an Arc
 # v7.8 tickets 61–62. `mise run appimage preview.2` names the build; publishing is separate.
 run = "scripts/appimage.sh"
 
+[tasks.packages]
+description = ".deb and .rpm of the committed HEAD into target/packages/, then Ubuntu 24.04 and Fedora 44 install checks (args: [revision] [--no-check])"
+# As the v0.6.0 release was built: Debian 12 container, vendored crates. Publishing is separate.
+run = "scripts/packages.sh"
+
 [tasks.config-isolation]
 description = "The test suite against a sentinel config: reports reads and any write (--each: each test alone)"
 # mise ticket 05. `mise run config-isolation --each` passes --each to the script.
