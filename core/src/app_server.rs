@@ -272,6 +272,13 @@ struct Session {
     /// The state folder it was started in: its socket, thread and state files.
     dir: PathBuf,
 }
+impl Session {
+    /// Its child still runs and its connection is open (ticket 150: a server that sent a close
+    /// frame while its process lives on is not open; Ensure agent restarts it).
+    fn open(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None)) && !self.shared.closed.load(Ordering::SeqCst)
+    }
+}
 /// What the session and its reader thread share.
 #[derive(Default)]
 struct Shared {
@@ -294,9 +301,7 @@ pub fn running(agent: &str) -> Option<bool> {
         Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
-    Some(sessions.get_mut(agent).is_some_and(|s| {
-        matches!(s.child.try_wait(), Ok(None)) && !s.shared.closed.load(Ordering::SeqCst)
-    }))
+    Some(sessions.get_mut(agent).is_some_and(Session::open))
 }
 
 /// Ensure agent for an app-server agent: its running session, else a new server and thread in
@@ -304,8 +309,7 @@ pub fn running(agent: &str) -> Option<bool> {
 pub fn ensure(agent: &str, folder: &str, cancelled: &dyn Fn() -> bool) -> Result<(String, bool)> {
     let mut sessions = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(session) = sessions.get_mut(agent)
-        && matches!(session.child.try_wait(), Ok(None))
-        && !session.shared.closed.load(Ordering::SeqCst)
+        && session.open()
     {
         return Ok((session.thread.clone(), false));
     }
@@ -1151,6 +1155,61 @@ mod tests {
         assert!(!dir.join("agent-cx").exists(), "not-running");
         assert!(!shared.running.load(Ordering::SeqCst));
         assert_eq!(*shared.turn.lock().unwrap(), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 150: a server whose process lives on but sent a close frame (its socket
+    /// still open) counts as not running, so Ensure agent restarts it.
+    #[test]
+    fn a_close_frame_leaves_a_live_server_not_running() {
+        let dir = folder("app-server-close-frame");
+        let socket = socket_path(&dir, "cx150");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let (go, close) = std::sync::mpsc::channel::<()>();
+        let (done, hold) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                .unwrap();
+            close.recv().unwrap();
+            stream.write_all(&frame(0x8, &[], false)).unwrap();
+            let _ = hold.recv(); // the socket stays open until the test ends
+        });
+        let shared = Arc::new(Shared::default());
+        let events = turn_events(dir.clone(), "cx150".into(), shared.clone());
+        let (to, from) = connect(&socket, LIMIT, events).unwrap();
+        // Not in SESSIONS: any owner lock dropped by a parallel test empties it.
+        let mut session = Session {
+            child: Command::new("sleep").arg("60").spawn().unwrap(),
+            thread: "t-9".into(),
+            to: Box::new(to),
+            from,
+            next_id: 2,
+            shared,
+            dir: dir.clone(),
+        };
+        assert!(session.open(), "open before the close frame");
+        go.send(()).unwrap();
+        let since = Instant::now();
+        while session.open() && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!session.open(), "a closed connection is not open");
+        assert!(
+            matches!(session.child.try_wait(), Ok(None)),
+            "its process still runs"
+        );
+        let stopped = stop(BTreeMap::from([("cx150".into(), session)]), Duration::ZERO);
+        assert_eq!(stopped, []);
+        drop(done);
+        server.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
