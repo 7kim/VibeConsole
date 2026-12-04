@@ -9969,24 +9969,27 @@ fn saved_step_sequences(
             )?;
             return Ok(());
         }
-        let rows = (config.step_sequences.iter())
-            .map(|(name, steps)| {
-                let users = mappings::step_sequence_users(&config, name);
-                let used = match users.is_empty() {
-                    true => "not used".to_owned(),
-                    false => format!("used by: {}", users.join(", ")),
-                };
-                format!("{name} ({} steps) · {used}", steps.len())
-            })
+        // v7.9 ticket 131: a row counts its uses, so it fits 80 columns; the opened one names them.
+        let line = |index: usize, full: bool| {
+            let (name, steps) = &config.step_sequences[index];
+            let users = mappings::step_sequence_users(&config, name);
+            let used = match (users.len(), full) {
+                (0, _) => "not used".to_owned(),
+                (_, true) => format!("used by: {}", users.join(", ")),
+                (n, false) => format!("used by {n}"),
+            };
+            format!("{name} ({} steps) · {used}", steps.len())
+        };
+        let rows = (0..config.step_sequences.len())
+            .map(|i| line(i, false))
             .collect::<Vec<_>>();
-        // A row is cut to the screen's width; the opened one shows every use.
         let Some(index) = choose(ui, "Saved step sequences", &rows)? else {
             return Ok(());
         };
         let (name, steps) = config.step_sequences[index].clone();
         let result = match choose(
             ui,
-            &format!("Saved step sequence {}", rows[index]),
+            &format!("Saved step sequence {}", line(index, true)),
             &strings(&["Edit steps", "Rename", "Delete", "Back"]),
         )? {
             Some(0) => match step_editor(ui, path, steps, renamed) {
@@ -39816,6 +39819,11 @@ mod tests {
         let screens = ui.screens.join("\n----\n");
         assert!(ui.keys.is_empty(), "{screens}");
         assert!(screens.contains("Saved step sequences (3)"), "{screens}");
+        // v7.9 ticket 131: the row counts its uses; the opened screen names every one.
+        assert!(
+            screens.contains("> greet (1 steps) · used by 4"),
+            "{screens}"
+        );
         assert!(
             screens.contains(
                 "Saved step sequence greet (1 steps) · used by: step sequence only, step sequence morning, Program 1 Note ch10 #36 (Program 1 unverified), profile browser: Program 1 Note ch10 #38 (Program 1 unverified)"
