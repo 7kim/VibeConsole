@@ -9647,7 +9647,18 @@ const STEP_KINDS: [&str; 16] = [
 fn sequence_menu(
     ui: &mut impl Ui,
     path: &Path,
+    steps: Vec<crate::actions::Step>,
+) -> Result<Option<Vec<crate::actions::Step>>> {
+    step_editor(ui, path, steps, &mut Vec::new())
+}
+
+/// The step editor; `renamed` logs every saved step sequence rename (old, new) made in it
+/// or in an editor opened from it, so each open editor follows them (v7.9 ticket 130).
+fn step_editor(
+    ui: &mut impl Ui,
+    path: &Path,
     mut steps: Vec<crate::actions::Step>,
+    renamed: &mut Vec<(String, String)>,
 ) -> Result<Option<Vec<crate::actions::Step>>> {
     use crate::actions::{Action, MAX_SEQUENCE_STEPS, Step};
     loop {
@@ -9682,13 +9693,17 @@ fn sequence_menu(
             Some(4) => {
                 // A rename or delete there reaches these unsaved steps: renamed in order,
                 // then steps that run a sequence no longer saved are removed and named.
-                for (old, new) in saved_step_sequences(ui, path)? {
+                // Logged before an error can stop the list, so no rename is lost.
+                let from = renamed.len();
+                let listed = saved_step_sequences(ui, path, renamed);
+                for (old, new) in &renamed[from..] {
                     for step in &mut steps {
-                        if matches!(step, Step::Run(n) if *n == old) {
+                        if matches!(step, Step::Run(n) if *n == *old) {
                             *step = Step::Run(new.clone());
                         }
                     }
                 }
+                listed?;
                 let library = mappings::load_config(path)
                     .map_err(stage("file I/O"))?
                     .step_sequences;
@@ -9937,10 +9952,13 @@ fn store_step_sequence(
 
 /// v7.9 ticket 68: the saved step sequences, each with its step count and where it runs;
 /// open one to edit its steps, rename or delete it. A rename or delete is one atomic save.
-/// Returns the renames made, in order (old, new).
-fn saved_step_sequences(ui: &mut impl Ui, path: &Path) -> Result<Vec<(String, String)>> {
+/// Logs the renames made here or in an editor opened from here, in order (old, new).
+fn saved_step_sequences(
+    ui: &mut impl Ui,
+    path: &Path,
+    renamed: &mut Vec<(String, String)>,
+) -> Result<()> {
     use crate::actions::Step;
-    let mut renamed = Vec::new();
     loop {
         let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
         if config.step_sequences.is_empty() {
@@ -9949,7 +9967,7 @@ fn saved_step_sequences(ui: &mut impl Ui, path: &Path) -> Result<Vec<(String, St
                 "No saved step sequences yet: build one, then \"Save these steps by name\".",
                 &strings(&["Back"]),
             )?;
-            return Ok(renamed);
+            return Ok(());
         }
         let rows = (config.step_sequences.iter())
             .map(|(name, steps)| {
@@ -9963,7 +9981,7 @@ fn saved_step_sequences(ui: &mut impl Ui, path: &Path) -> Result<Vec<(String, St
             .collect::<Vec<_>>();
         // A row is cut to the screen's width; the opened one shows every use.
         let Some(index) = choose(ui, "Saved step sequences", &rows)? else {
-            return Ok(renamed);
+            return Ok(());
         };
         let (name, steps) = config.step_sequences[index].clone();
         let result = match choose(
@@ -9971,7 +9989,7 @@ fn saved_step_sequences(ui: &mut impl Ui, path: &Path) -> Result<Vec<(String, St
             &format!("Saved step sequence {}", rows[index]),
             &strings(&["Edit steps", "Rename", "Delete", "Back"]),
         )? {
-            Some(0) => match sequence_menu(ui, path, steps) {
+            Some(0) => match step_editor(ui, path, steps, renamed) {
                 Ok(Some(steps)) => store_step_sequence(ui, path, &name, &steps, false),
                 other => other.map(|_| ()),
             },
@@ -39905,6 +39923,44 @@ mod tests {
         .map(|(n, _)| n)
         .collect::<Vec<_>>();
         assert_eq!(names, ["hi", "morning"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 130: a rename made two editors deep (list › morning › Edit steps › list ›
+    /// greet › Rename) renames the outer editor's run: step too, with no removal notice.
+    #[test]
+    fn a_nested_rename_reaches_the_outer_step_editor() {
+        use crate::actions::Step;
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-steps-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save_config(&path, &step_sequence_config()).unwrap();
+        let run = |n: &str| Step::Run(n.into());
+        let mut keys = vec![Down; 5];
+        keys.extend([Enter, Down, Down, Enter, Enter]); // Saved › morning › Edit steps
+        keys.extend(vec![Down; 6]);
+        keys.extend([Enter, Enter, Down, Enter]); // nested Saved › greet › Rename
+        keys.extend(vec![Backspace; 5]);
+        keys.extend(typed("hello"));
+        keys.extend([Enter, Escape, Down, Down, Down, Enter]); // back, morning's Done
+        keys.extend([Escape, Down, Down, Enter]); // back, outer Done
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        let steps = sequence_menu(&mut ui, &path, vec![run("greet")]).unwrap();
+        let screens = ui.screens.join("\n----\n");
+        assert!(ui.keys.is_empty(), "{screens}");
+        assert!(!screens.contains("Removed"), "{screens}");
+        assert_eq!(steps, Some(vec![run("hello")]));
+        let saved = mappings::load_config(&path).unwrap().step_sequences;
+        assert_eq!(
+            saved[2],
+            ("morning".into(), vec![run("hello"), Step::Wait(200)])
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
