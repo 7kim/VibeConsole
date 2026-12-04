@@ -3,7 +3,8 @@
 # dependencies = []
 # ///
 """Check real terminal navigation/restoration with isolated files and no desktop output.
-Run after cargo build --locked: uv run scripts/check-terminal.py (or mise run pty)
+uv run scripts/check-terminal.py (or mise run pty). It builds the binary first, so it never
+tests stale code (v7.9 ticket 137).
 """
 import fcntl
 import os
@@ -20,6 +21,8 @@ import termios
 import time
 
 binary = Path(__file__).resolve().parents[1] / "target/debug/vibeconsole"
+if subprocess.run(["cargo", "build", "--locked"], cwd=binary.parents[2]).returncode:
+    raise SystemExit("build: cargo build --locked failed (its error is above); nothing started")
 # v7.7 ticket 150: each tab's rows that open something, by the tab's number key (headings
 # are skipped). v7.7 ticket 205: the session starts on 1 Live with the top agent selected
 # (claude, from the old config's default agents, once its row appears), else Release all;

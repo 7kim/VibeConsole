@@ -3,7 +3,7 @@
 # dependencies = ["pyte"]
 # ///
 """v7.8 ticket 02: the real binary, run with --emulated, against the emulated Xbox controller.
-Run after cargo build --locked: uv run scripts/emulate/check-xbox.py
+Run: uv run scripts/emulate/check-xbox.py
 
 Checks: A (built-in default Enter) records Enter in output.log; RT mapped to F2 and pulled
 straight to full fires once and lets go on release; a normal run beside the

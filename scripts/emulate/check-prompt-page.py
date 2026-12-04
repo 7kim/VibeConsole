@@ -3,7 +3,7 @@
 # dependencies = ["pyte"]
 # ///
 """v7.9 ticket 07: the real binary with the Akai and Xbox emulators together on the prompt-writing
-page (4 Prompts › New prompt › Write your own). Run after cargo build --locked:
+page (4 Prompts › New prompt › Write your own). Run:
 uv run scripts/emulate/check-prompt-page.py
 
 Checks: the page names each device's New line, Save, Cancel and Editor controls; the control
