@@ -2,12 +2,16 @@
 """Keep Whiteboard's action families board on docs/mind-map.md (v7.9 ticket 157).
 
     python3 scripts/whiteboard-families.py check|sync [--map FILE] [--session ID]
+        [--rename "OLD › PATH" "NEW LABEL"]...
 
 The board's generated part is the tree of solid edges from its "root" node: families, then
 their options, as deep as the map goes. `check` compares it with the map's Action families
 branch; `sync` inserts what the map has and removes what it lost. Nodes on dashed edges
 (counts, details, gaps, cross-links) are hand-written and never touched; a generated node
-with dashed edges on it is reported and kept, never removed. Talks to Whiteboard only
+with dashed edges on it is reported and kept, never removed. A rename named with --rename
+(the old node's path as reported, then its new label; ticket 162) relabels that node in
+place, so it keeps its key, its hand-written nodes and its dashed edges; renames are never
+guessed, and a named one whose old node isn't on the board is reported. Talks to Whiteboard only
 through `whiteboard api` (set DEV_REVIEW_SERVER_DIR for a headless server). Exit 1 when
 the board and the map still differ."""
 import argparse
@@ -75,9 +79,19 @@ def differences(want, board, key="root", path=()):
     return out
 
 
-def sync(want, board, edit, key="root", path=()):
+def sync(want, board, edit, renames, key="root", path=()):
+    """`renames`: old path → new label; each one applied is taken out of it."""
     have = board.siblings(key)
     for label, children in want:
+        old = next((o for o, new in renames.items()
+                    if new == label and o[:-1] == path and have.get(o[-1])), None)
+        if not have.get(label) and old:
+            moved = have[old[-1]].pop(0)
+            edit({"type": "update", "targetId": board.nodes[moved]["id"],
+                  "changes": {"label": label}})
+            board.nodes[moved]["label"] = label
+            have[label] = [moved]
+            del renames[old]
         if not have.get(label):
             new = next(f"m{i}" for i in range(1, 10**6) if f"m{i}" not in board.nodes)
             board.nodes[new] = {"label": label}  # reserve the key for this run
@@ -85,10 +99,35 @@ def sync(want, board, edit, key="root", path=()):
                 "type": "flow_node", "key": new, "label": label, "link": {"from": key}}})
             have[label] = [new]
             board.solid.append({"from": key, "to": new})
-        sync(children, board, edit, have[label].pop(0), path + (label,))
+        sync(children, board, edit, renames, have[label].pop(0), path + (label,))
     for label, keys in have.items():
         for gone in keys:
             remove(board, edit, gone, path + (label,))
+
+
+def find(board, path):
+    """The key of the generated node at `path` (labels from the root), or None."""
+    key = "root"
+    for label in path:
+        key = next(iter(board.siblings(key).get(label, [])), None)
+        if key is None:
+            return None
+    return key
+
+
+def unapplied(board, renames):
+    """(notes, problems) for the named renames this run didn't apply. Old node gone and new
+    label there (an earlier run did it): a note. Otherwise a problem (exit 1)."""
+    notes, problems = [], []
+    for old, new in renames.items():
+        line = f"rename {' › '.join(old)} → {new}"
+        if find(board, old) is not None:
+            problems.append(f"{line}: the map has no {new} there; nothing changed")
+        elif find(board, old[:-1] + (new,)) is not None:
+            notes.append(f"{line}: {old[-1]} isn't on the board and {new} already is; nothing changed")
+        else:
+            problems.append(f"{line}: not on the board; nothing changed")
+    return notes, problems
 
 
 def remove(board, edit, key, path):
@@ -107,7 +146,10 @@ def main():
     args.add_argument("mode", choices=["check", "sync"])
     args.add_argument("--map", default=ROOT / "docs/mind-map.md", type=Path)
     args.add_argument("--session", default=BOARD)
+    args.add_argument("--rename", nargs=2, action="append", default=[],
+                      metavar=("OLD", "NEW"), help="old node path (A › B), its new label")
     args = args.parse_args()
+    renames = {tuple(old.split(" › ")): new for old, new in args.rename}
     want = page.branch(page.tree(args.map.read_text()), "Action families")[1]
     board = Board(diagram(args.session))
     if args.mode == "sync" and differences(want, board):
@@ -115,11 +157,15 @@ def main():
             "description": f"Families and options from {args.map.name}"}})["activityId"]
         try:
             sync(want, board, lambda e: api("session_edit", {
-                "sessionId": args.session, "activityId": act, "edit": e}))
+                "sessionId": args.session, "activityId": act, "edit": e}), renames)
         finally:
             api("session_activity_end", {"sessionId": args.session, "activityId": act})
         board = Board(diagram(args.session))
     left = differences(want, board)
+    if args.mode == "sync":
+        notes, problems = unapplied(board, renames)
+        print("\n".join(notes), end="\n" if notes else "")
+        left += problems
     print("\n".join(left) or "the board's families and options equal the map")
     sys.exit(1 if left else 0)
 
