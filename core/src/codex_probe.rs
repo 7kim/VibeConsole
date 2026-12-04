@@ -19,7 +19,34 @@ pub struct Turn {
     pub status: String,
     pub duration_ms: Option<i64>,
     /// The last `thread/tokenUsage/updated` total for this thread.
-    pub tokens: Option<i64>,
+    pub tokens: Tokens,
+}
+
+/// Ticket 73: a `tokenUsage` total, its numbers only; a missing one stays `None`.
+#[derive(Debug, PartialEq, Default)]
+pub struct Tokens {
+    pub total: Option<i64>,
+    pub input: Option<i64>,
+    pub cached: Option<i64>,
+    pub output: Option<i64>,
+    pub reasoning: Option<i64>,
+}
+
+impl std::fmt::Display for Tokens {
+    /// `9025 tokens (input 9000, cached input 8000, output 25, reasoning output 20)`, "?" for
+    /// a missing part.
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let n = |v: Option<i64>| v.map_or("?".into(), |v| v.to_string());
+        write!(
+            f,
+            "{} tokens (input {}, cached input {}, output {}, reasoning output {})",
+            n(self.total),
+            n(self.input),
+            n(self.cached),
+            n(self.output),
+            n(self.reasoning)
+        )
+    }
 }
 
 /// Runs one turn over `from` (the app-server's stdout lines, see [`lines`]) and `to` (its
@@ -32,7 +59,7 @@ pub fn one_turn(
     to: &mut impl Write,
     limit: Duration,
 ) -> crate::Result<Turn> {
-    let mut tokens = None;
+    let mut tokens = Tokens::default();
     call(
         from,
         to,
@@ -86,7 +113,7 @@ fn call(
     id: i64,
     method: &str,
     params: Value,
-    tokens: &mut Option<i64>,
+    tokens: &mut Tokens,
     limit: Duration,
 ) -> crate::Result<Value> {
     send(
@@ -144,7 +171,7 @@ pub fn lines(from: impl BufRead + Send + 'static) -> Receiver<std::io::Result<St
 }
 
 /// A notification: keep the token total. A server request: the prototype answers none.
-fn note(message: &Value, tokens: &mut Option<i64>, stage: &str) -> crate::Result<()> {
+fn note(message: &Value, tokens: &mut Tokens, stage: &str) -> crate::Result<()> {
     if message.get("id").is_some() {
         return Err(format!(
             "{stage}: codex asked for {} (the prototype answers no requests)",
@@ -153,7 +180,14 @@ fn note(message: &Value, tokens: &mut Option<i64>, stage: &str) -> crate::Result
         .into());
     }
     if message["method"] == "thread/tokenUsage/updated" {
-        *tokens = message["params"]["tokenUsage"]["total"]["totalTokens"].as_i64();
+        let total = &message["params"]["tokenUsage"]["total"];
+        *tokens = Tokens {
+            total: total["totalTokens"].as_i64(),
+            input: total["inputTokens"].as_i64(),
+            cached: total["cachedInputTokens"].as_i64(),
+            output: total["outputTokens"].as_i64(),
+            reasoning: total["reasoningOutputTokens"].as_i64(),
+        };
     }
     Ok(())
 }
@@ -183,11 +217,11 @@ pub fn run(prompt: &str, cwd: &str) -> crate::Result<String> {
     let _ = child.wait();
     let turn = turn?;
     Ok(format!(
-        "turn {} · {} ms in the turn, {} ms in all · {} tokens",
+        "turn {} · {} ms in the turn, {} ms in all · {}",
         turn.status,
         turn.duration_ms.map_or("?".into(), |ms| ms.to_string()),
         started.elapsed().as_millis(),
-        turn.tokens.map_or("?".into(), |t| t.to_string()),
+        turn.tokens,
     ))
 }
 
@@ -237,7 +271,7 @@ mod tests {
             r#"{"id":2,"result":{"thread":{"id":"t1"},"model":"m","modelProvider":"openai","cwd":"/w","approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"readOnly"}}}"#,
             r#"{"id":3,"result":{"turn":{"id":"u1","items":[],"status":"inProgress"}}}"#,
             r#"{"method":"turn/started","params":{"threadId":"t1","turn":{"id":"u1","items":[],"status":"inProgress"}}}"#,
-            r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"t1","turnId":"u1","tokenUsage":{"last":{"cachedInputTokens":0,"inputTokens":9000,"outputTokens":5,"reasoningOutputTokens":0,"totalTokens":9005},"total":{"cachedInputTokens":0,"inputTokens":9000,"outputTokens":5,"reasoningOutputTokens":0,"totalTokens":9005}}}}"#,
+            r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"t1","turnId":"u1","tokenUsage":{"last":{"cachedInputTokens":0,"inputTokens":9000,"outputTokens":5,"reasoningOutputTokens":0,"totalTokens":9005},"total":{"cachedInputTokens":8000,"inputTokens":9000,"outputTokens":25,"reasoningOutputTokens":20,"totalTokens":9025}}}}"#,
             r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u1","items":[],"status":"completed","durationMs":2100}}}"#,
         ]
         .join("\n");
@@ -248,8 +282,19 @@ mod tests {
             Turn {
                 status: "completed".into(),
                 duration_ms: Some(2100),
-                tokens: Some(9005)
+                tokens: Tokens {
+                    total: Some(9025),
+                    input: Some(9000),
+                    cached: Some(8000),
+                    output: Some(25),
+                    reasoning: Some(20),
+                }
             }
+        );
+        // Ticket 73: what `codex-probe` prints after the timings.
+        assert_eq!(
+            turn.tokens.to_string(),
+            "9025 tokens (input 9000, cached input 8000, output 25, reasoning output 20)"
         );
         let sent: Vec<Value> = String::from_utf8(sent)
             .unwrap()
@@ -289,6 +334,34 @@ mod tests {
         assert_eq!(
             early.to_string(),
             "initialize: codex app-server exited first"
+        );
+    }
+
+    /// Ticket 73: a total without the split, or no token notification at all, shows "?"
+    /// for each missing part, never a guess.
+    #[test]
+    fn a_reply_without_the_split_shows_a_question_mark_for_each_part() {
+        let start = [
+            r#"{"id":1,"result":{}}"#,
+            r#"{"id":2,"result":{"thread":{"id":"t1"}}}"#,
+            r#"{"id":3,"result":{}}"#,
+        ]
+        .join("\n");
+        let done = r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"status":"completed"}}}"#;
+        let only_total = format!(
+            "{start}\n{}\n{done}",
+            r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"t1","tokenUsage":{"total":{"totalTokens":9005}}}}"#
+        );
+        let turn = one_turn("x", "/w", &recorded(&only_total), &mut Vec::new(), LIMIT).unwrap();
+        assert_eq!(
+            turn.tokens.to_string(),
+            "9005 tokens (input ?, cached input ?, output ?, reasoning output ?)"
+        );
+        let none = format!("{start}\n{done}");
+        let turn = one_turn("x", "/w", &recorded(&none), &mut Vec::new(), LIMIT).unwrap();
+        assert_eq!(
+            turn.tokens.to_string(),
+            "? tokens (input ?, cached input ?, output ?, reasoning output ?)"
         );
     }
 }
