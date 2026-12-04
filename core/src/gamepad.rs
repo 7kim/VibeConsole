@@ -1323,20 +1323,42 @@ impl ControllerConnection {
     }
 }
 
+/// How an Xbox controller is connected, read from /sys, never guessed (v7.9 ticket 133).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Link {
+    Usb,
+    UsbDongle,
+    Bluetooth,
+}
+impl Link {
+    /// The text shown for it, word for word as before the enum.
+    pub fn text(self) -> &'static str {
+        match self {
+            Link::Usb => "USB",
+            Link::UsbDongle => "USB dongle",
+            Link::Bluetooth => "Bluetooth",
+        }
+    }
+}
+impl std::fmt::Display for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text())
+    }
+}
 /// v7.8 ticket 06: how a controller is connected and which driver reads it, from its input
 /// bus and the drivers bound above its input device (nearest first). Unknown parts are None,
 /// never guessed: xone's own bus (0x06) is told apart by its wired or dongle driver.
-pub fn link(bus: u16, drivers: &[String]) -> (Option<&'static str>, Option<String>) {
+pub fn link(bus: u16, drivers: &[String]) -> (Option<Link>, Option<String>) {
     let has = |name: &str| drivers.iter().any(|d| d == name);
     if has("xone-dongle") {
-        return (Some("USB dongle"), Some("xone".into()));
+        return (Some(Link::UsbDongle), Some("xone".into()));
     }
     if has("xone-wired") {
-        return (Some("USB"), Some("xone".into()));
+        return (Some(Link::Usb), Some("xone".into()));
     }
     let connection = match bus {
-        0x03 => Some("USB"),
-        0x05 => Some("Bluetooth"),
+        0x03 => Some(Link::Usb),
+        0x05 => Some(Link::Bluetooth),
         _ => None,
     };
     (connection, drivers.first().cloned())
@@ -1380,7 +1402,7 @@ pub fn link_at(
     name: &str,
     vendor: u16,
     product: u16,
-) -> (Option<&'static str>, Option<String>) {
+) -> (Option<Link>, Option<String>) {
     match input_dir(sys, name, vendor, product) {
         Some((dir, bus)) => {
             let drivers = dir
@@ -1397,7 +1419,7 @@ pub fn link_at(
 /// v7.9 ticket 16: [`link_at`] for the first Xbox controller in `sys` (`/sys`), for the
 /// driver page: on Bluetooth the driver comes from the HID side (xpadneo, microsoft,
 /// hid-generic), on USB from the USB side. Its input devices share one parent, so any will do.
-pub fn xbox_link(sys: &std::path::Path) -> (Option<&'static str>, Option<String>) {
+pub fn xbox_link(sys: &std::path::Path) -> (Option<Link>, Option<String>) {
     let mut inputs = std::fs::read_dir(sys.join("class/input"))
         .map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>())
         .unwrap_or_default();
@@ -1581,7 +1603,7 @@ fn read_now(mut run: Runner) -> impl FnMut(&[String]) -> Option<u8> {
 }
 /// v7.8 ticket 82: where the battery shown (`shown`, after the BlueZ fallback) comes from, or
 /// why there is none, for `doctor --all`. `driver` is what gilrs read; never guessed.
-pub fn battery_source(driver: PowerInfo, shown: PowerInfo, link: Option<&str>) -> String {
+pub fn battery_source(driver: PowerInfo, shown: PowerInfo, link: Option<Link>) -> String {
     let level = |power| power_parts(power, None).pop();
     match (level(driver), level(shown), link) {
         (Some(level), _, _) => format!("the driver reports {level}"),
@@ -1589,11 +1611,11 @@ pub fn battery_source(driver: PowerInfo, shown: PowerInfo, link: Option<&str>) -
             "the driver publishes none; BlueZ reports {}",
             level.trim_start_matches("battery ")
         ),
-        (None, None, Some("USB")) => "wired (no battery reported)".into(),
-        (None, None, Some("Bluetooth")) if crate::emulated().is_some() => {
+        (None, None, Some(Link::Usb)) => "wired (no battery reported)".into(),
+        (None, None, Some(Link::Bluetooth)) if crate::emulated().is_some() => {
             "unavailable: the driver publishes no battery; an emulated run doesn't ask BlueZ".into()
         }
-        (None, None, Some("Bluetooth")) => {
+        (None, None, Some(Link::Bluetooth)) => {
             "unavailable: the driver publishes no battery and BlueZ reports none".into()
         }
         (None, None, _) => "unavailable: the driver publishes no battery".into(),
@@ -1618,7 +1640,7 @@ fn details(pad: gilrs::Gamepad<'_>, wait: bool) -> (Vec<String>, String) {
     };
     let power = bluez_power(pad.power_info(), sys, ids.0, ids.1, ids.2, &mut level);
     let source = battery_source(pad.power_info(), power, link);
-    let parts = [link.map(str::to_owned), driver]
+    let parts = [link.map(|l| l.text().to_owned()), driver]
         .into_iter()
         .flatten()
         .chain(power_parts(power, profile))
@@ -2853,7 +2875,7 @@ mod tests {
         };
         let header = |power| power_parts(power, Some(0)).join(" · ");
         // v7.8 ticket 82: what doctor --all says the battery came from, for each case below.
-        let bt = Some("Bluetooth");
+        let bt = Some(Link::Bluetooth);
         let source = |driver, shown, link| battery_source(driver, shown, link);
         let read = |run: Runner| {
             bluez_power(
@@ -2919,11 +2941,11 @@ mod tests {
         let usb = read(fake(Ok("(<byte 0x43>,)".into())));
         assert_eq!(header(usb), "profile 0");
         assert_eq!(
-            source(PowerInfo::Wired, usb, Some("USB")),
+            source(PowerInfo::Wired, usb, Some(Link::Usb)),
             "wired (no battery reported)"
         );
         assert_eq!(
-            source(PowerInfo::Unknown, usb, Some("USB dongle")),
+            source(PowerInfo::Unknown, usb, Some(Link::UsbDongle)),
             "unavailable: the driver publishes no battery"
         );
         input("78:86:2e:b2:7d:d1; reboot", "0005");
@@ -2995,16 +3017,16 @@ mod tests {
         );
         device("Odd", "virtual/input/input5", "0006", "0001", &[]);
         let at = |name, product| link_at(&root, name, 0x045e, product);
-        assert_eq!(at("Wired", 0x0b12), (Some("USB"), Some("xone".into())));
+        assert_eq!(at("Wired", 0x0b12), (Some(Link::Usb), Some("xone".into())));
         assert_eq!(
             at("Dongle", 0x0b12),
-            (Some("USB dongle"), Some("xone".into()))
+            (Some(Link::UsbDongle), Some("xone".into()))
         );
         assert_eq!(
             at("Wireless", 0x028e),
-            (Some("Bluetooth"), Some("xpadneo".into()))
+            (Some(Link::Bluetooth), Some("xpadneo".into()))
         );
-        assert_eq!(at("Cable", 0x02ea), (Some("USB"), Some("xpad".into())));
+        assert_eq!(at("Cable", 0x02ea), (Some(Link::Usb), Some("xpad".into())));
         assert_eq!(at("Odd", 0x0001), (None, None));
         assert_eq!(at("Missing", 0x0b12), (None, None));
         std::fs::remove_dir_all(root).unwrap();

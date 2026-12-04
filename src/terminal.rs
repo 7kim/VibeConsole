@@ -382,7 +382,7 @@ trait Ui {
         None
     }
     /// v7.9 ticket 16: the Xbox controller's link and the driver holding it, read now.
-    fn xbox_link(&self) -> (Option<&'static str>, Option<String>) {
+    fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
         (None, None)
     }
     /// v7 ticket 129: runs a program with fixed arguments (pkexec, speaker-test, arecord,
@@ -1705,7 +1705,7 @@ impl Terminal {
             let measured = "its report timing can't be read, so it's measured below";
             let link = if emulated {
                 "an emulator: no link to read".into()
-            } else if connection == "Bluetooth" {
+            } else if connection == crate::gamepad::Link::Bluetooth.text() {
                 format!("Bluetooth · {measured}")
             } else {
                 pad.usb_ids()
@@ -8688,7 +8688,7 @@ impl Ui for Terminal {
     fn program_names(&self) -> Vec<String> {
         self.program_names.clone()
     }
-    fn xbox_link(&self) -> (Option<&'static str>, Option<String>) {
+    fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
         crate::gamepad::xbox_link(std::path::Path::new("/sys"))
     }
     fn meter_mode(&mut self, on: bool) -> Result<()> {
@@ -13333,43 +13333,38 @@ fn profile_menu(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
 /// (xpadneo) with nothing to switch; v7.9 ticket 70: so does the USB dongle (xone only).
 /// The link and driver are read again just before the switch and after it, never assumed.
 fn driver_menu(ui: &mut impl Ui) -> Result<()> {
+    use crate::gamepad::Link;
     let driver = loop {
         let (link, now) = ui.xbox_link();
-        if link == Some("Bluetooth") {
+        // v7.9 tickets 70, 134: Bluetooth and the dongle (xone only) have nothing to switch.
+        if let Some(fixed @ (Link::Bluetooth | Link::UsbDongle)) = link {
             let driver = now.as_deref().unwrap_or("an unknown driver");
-            let only = if driver == "xpadneo" {
-                ", the only Bluetooth driver installed"
-            } else {
-                ""
+            let text = match fixed {
+                Link::Bluetooth => {
+                    let only = if driver == "xpadneo" {
+                        ", the only Bluetooth driver installed"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "Xbox driver on Bluetooth: {driver} in use{only}. Nothing to switch on \
+                         Bluetooth; plug in the USB cable to choose xpad or xone."
+                    )
+                }
+                _ => format!(
+                    "Xbox driver on the USB dongle: {driver} in use. The dongle works only with \
+                     xone, so there is nothing to switch; plug in the USB cable to choose xpad or \
+                     xone."
+                ),
             };
-            choose(
-                ui,
-                &format!(
-                    "Xbox driver on Bluetooth: {driver} in use{only}. Nothing to switch on \
-                     Bluetooth; plug in the USB cable to choose xpad or xone."
-                ),
-                &strings(&["Back"]),
-            )?;
-            return Ok(());
-        }
-        // v7.9 ticket 70: the dongle works only with xone (xpad has no dongle driver).
-        if link == Some("USB dongle") {
-            choose(
-                ui,
-                &format!(
-                    "Xbox driver on the USB dongle: {} in use. The dongle works only with xone, \
-                     so there is nothing to switch; plug in the USB cable to choose xpad or xone.",
-                    now.as_deref().unwrap_or("an unknown driver")
-                ),
-                &strings(&["Back"]),
-            )?;
+            choose(ui, &text, &strings(&["Back"]))?;
             return Ok(());
         }
         let Some(choice) = choose_at(
             ui,
             &format!(
                 "Xbox driver on {} (now: {}). xpad: no headset, no button light. xone: headset and light.",
-                link.unwrap_or("USB"),
+                link.unwrap_or(Link::Usb),
                 now.as_deref().unwrap_or("no controller connected")
             ),
             &strings(&["xpad", "xone", "Back"]),
@@ -13424,7 +13419,7 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
                 &format!(
                     "Not switched: the controller changed since this page opened (now: {} on {}). Nothing changed.",
                     held.as_deref().unwrap_or("no driver"),
-                    link_now.unwrap_or("no link")
+                    link_now.map_or("no link", Link::text)
                 ),
                 &strings(&["Back"]),
             )?;
@@ -13687,17 +13682,17 @@ fn tuning_items(ui: &impl Ui, config: &mappings::Config) -> Vec<String> {
         ),
         // v7 ticket 129: what the system uses, not a saved copy.
         match ui.xbox_link() {
-            (Some("Bluetooth"), driver) => format!(
+            (Some(crate::gamepad::Link::Bluetooth), driver) => format!(
                 "Xbox driver: {} (Bluetooth)",
                 driver.as_deref().unwrap_or("unknown")
             ),
-            (Some("USB dongle"), driver) => format!(
+            (Some(crate::gamepad::Link::UsbDongle), driver) => format!(
                 "Xbox driver: {} (USB dongle; the dongle needs xone)",
                 driver.as_deref().unwrap_or("unknown")
             ),
             (link, Some(driver)) => format!(
                 "Xbox driver: {driver} ({}; xpad is the default)",
-                link.unwrap_or("USB")
+                link.unwrap_or(crate::gamepad::Link::Usb)
             ),
             (_, None) => "Xbox driver: no controller connected".into(),
         },
@@ -21104,10 +21099,13 @@ mod tests {
         fn next_hit(&mut self) -> Result<Option<u8>> {
             Ok(self.hits.pop_front())
         }
-        fn xbox_link(&self) -> (Option<&'static str>, Option<String>) {
+        fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
             match &self.sys {
                 Some(sys) => crate::gamepad::xbox_link(sys),
-                None => (self.driver.map(|_| "USB"), self.driver.map(Into::into)),
+                None => (
+                    self.driver.map(|_| crate::gamepad::Link::Usb),
+                    self.driver.map(Into::into),
+                ),
             }
         }
         fn run(&mut self, args: &[&str]) -> Result<String> {
