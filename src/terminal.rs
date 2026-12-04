@@ -2113,7 +2113,11 @@ impl Terminal {
             live_start: true,
             rows_left: BTreeMap::new(),
             own_focus: None,
-            own_focus_at: Instant::now(),
+            // v7.9 ticket 103: due on the first tick, so the menus follow the controller
+            // from launch, not half a second later.
+            own_focus_at: Instant::now()
+                .checked_sub(STATUS_EVERY)
+                .unwrap_or_else(Instant::now),
             own_title: format!("VibeConsole-{}", std::process::id()),
             rendered: String::new(),
             rendered_size: (0, 0),
@@ -26473,7 +26477,7 @@ mod tests {
     }
 
     /// v7.9 ticket 95: before any focus report from the terminal, the window extension's
-    /// answer decides: VibeConsole's own window in front, the D-pad and A drive a menu and fire
+    /// answer decides (from a new session's first tick, ticket 103): VibeConsole's own window in front, the D-pad and A drive a menu and fire
     /// no mapping; another window, they fire their mappings. A report (out) then overrides the
     /// extension from then on.
     #[test]
