@@ -9034,7 +9034,7 @@ fn xbox_group(
     lit: impl Fn(Control) -> bool,
     width: usize,
 ) -> Vec<String> {
-    use crate::screen::{bulb, grid, group};
+    use crate::screen::{bulb, grid, group, wrap};
     let Some((names, down, analog)) = xbox.filter(|(names, _, _)| !names.is_empty()) else {
         return group("Xbox", &["No Xbox controller".to_string()], width);
     };
@@ -9066,8 +9066,18 @@ fn xbox_group(
     for (name, (x, y)) in [("Left", analog.left), ("Right", analog.right)] {
         items.push(format!("{name} stick x {x:+.2} y {y:+.2}"));
     }
-    // v7.8 ticket 60: doctor's warning when LT and RT may not register (red rows).
-    let mut lines = grid(&items, width.saturating_sub(4));
+    let inner = width.saturating_sub(4);
+    // Keep the lock hint above the button grid so short terminals show it.
+    let mut lines = Vec::new();
+    if let Some((profile, mapped)) = lock.zip(guide) {
+        let unlock = if mapped {
+            "the Xbox button is mapped here: restore its default (7 Xbox or its Edit page) to unlock"
+        } else {
+            "hold Xbox 1 s to unlock"
+        };
+        lines.extend(wrap(&format!("🔒 locked on {profile} · {unlock}"), inner));
+    }
+    lines.extend(grid(&items, inner));
     lines.extend(guide_id.map(|id| {
         light(id)
             + match guide {
@@ -9076,13 +9086,9 @@ fn xbox_group(
                 None => "",
             }
     }));
-    // v7.9 ticket 65: the saved profile lock, while there is one.
-    lines.extend(lock.map(|profile| format!("🔒 locked on {profile}")));
+    // v7.8 ticket 60: doctor's warning when LT and RT may not register (red rows).
     for warning in warnings {
-        lines.extend(crate::screen::wrap(
-            &format!("⚠ {warning}"),
-            width.saturating_sub(4),
-        ));
+        lines.extend(wrap(&format!("⚠ {warning}"), inner));
     }
     group(&format!("Xbox · {}", names.join(", ")), &lines, width)
 }
@@ -22237,32 +22243,65 @@ mod tests {
         assert!(!view.contains("mapped: built-in off"), "{view}");
         std::fs::remove_dir_all(dir).unwrap();
     }
-    /// v7.9 ticket 65: while a profile lock is saved, Detect's Xbox section says which
-    /// profile it is locked on; with none, no lock text.
+    /// v7.9 tickets 65 and 119: Detect names the saved lock and how to unlock it.
     #[test]
-    fn detect_shows_the_profile_lock() {
+    fn detect_says_how_to_unlock_the_profile() {
         let (dir, mut ui, _ran, _) = configure_session("detect-lock");
         let path = dir.join("mappings.tsv");
         stand_in(&mut ui);
         let shown = |ui: &mut Terminal| {
-            ui.refresh_detect_xbox();
-            ui.detection_view((120, 40), true)
+            ui.script = Some(Play {
+                steps: [Step::Key(Key::Escape)].into(),
+                ..Play::default()
+            });
+            ui.detect_loop().unwrap();
+            let view = ui.detection_view((80, 24), true);
+            ui.screen(&view)
+                .render(80, 24, false)
+                .replace('│', " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
         };
         assert!(!shown(&mut ui).contains('🔒'));
         let mut config = mappings::load_config(&path).unwrap();
         config.profiles.push(mappings::Profile {
             name: "Orca IDE".into(),
             apps: vec!["orca.desktop".into()],
-            mappings: Vec::new(),
+            mappings: vec![guide_on(2)],
         });
         config.lock = Some(mappings::Lock::Profile("Orca IDE".into()));
         mappings::save_config(&path, &config).unwrap();
+        ui.set_profile(Some("Orca IDE".into())).unwrap();
         let view = shown(&mut ui);
-        assert!(view.contains("🔒 locked on Orca IDE"), "{view}");
+        assert!(
+            view.contains("🔒 locked on Orca IDE · hold Xbox 1 s to unlock"),
+            "{view}"
+        );
+
+        ui.set_layer(2).unwrap();
+        let view = shown(&mut ui);
+        assert!(view.contains("🔒 locked on Orca IDE · the Xbox button is mapped here: restore its default (7 Xbox or its Edit page) to unlock"), "{view}");
+        assert!(!view.contains("hold Xbox"), "{view}");
+
+        ui.set_xbox_program(2).unwrap();
+        let view = shown(&mut ui);
+        assert!(
+            view.contains("🔒 locked on Orca IDE · hold Xbox 1 s to unlock"),
+            "{view}"
+        );
+
         config.lock = Some(mappings::Lock::Default);
         mappings::save_config(&path, &config).unwrap();
+        ui.set_profile(None).unwrap();
         let view = shown(&mut ui);
-        assert!(view.contains("🔒 locked on Default"), "{view}");
+        assert!(
+            view.contains("🔒 locked on Default · hold Xbox 1 s to unlock"),
+            "{view}"
+        );
+
+        std::fs::write(dir.join("mappings.json"), b"invalid JSON").unwrap();
+        assert!(!shown(&mut ui).contains('🔒'));
         config.lock = None;
         mappings::save_config(&path, &config).unwrap();
         assert!(!shown(&mut ui).contains('🔒'));
