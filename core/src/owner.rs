@@ -21,6 +21,8 @@ impl Drop for Owner {
     /// Clear the name while the lock is still held, so the next refusal never names a
     /// holder that is gone.
     fn drop(&mut self) {
+        // v7.9 ticket 144: quit or the lock's release stops the app-servers this copy started.
+        crate::app_server::stop_all();
         let _ = self.file.set_len(0);
     }
 }
