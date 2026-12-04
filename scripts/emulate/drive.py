@@ -14,6 +14,7 @@ a menu row by its label, so a test's steps become a short list.
         d.wait("Pads fire on their next press")
         d.type("/configure", "enter"); d.pick("/configure"); d.pick("Learn a pad")
         d.akai.pad(1); d.recorded()          # output.log: the keys it would have sent
+        d.keys_during(lambda: d.akai.pad(1)) # the key lines sent from before the press
 
 It never starts or stops the login service, and checks afterwards that no `--emulated` process
 is left.
@@ -160,6 +161,15 @@ class Drive:
     def wait_recorded(self, line, seconds=5):
         self.run.wait_recorded(line, seconds)
 
+    def keys_during(self, action, settle=0.5):
+        """Run `action`, wait `settle` seconds, and return the `key …` lines (down and up)
+        output.log recorded from before it started, so a key sent during the action itself (a
+        double-tap's, on the second press) is never missed (ticket 101)."""
+        before = len(self.recorded())
+        action()
+        time.sleep(settle)
+        return [line for line in self.recorded()[before:] if line.startswith("key ")]
+
 
 def test_17():
     """Developer test 17: a 3-step One per press sequence built in /configure; three presses
@@ -190,13 +200,11 @@ def test_17():
         for key in ("F5", "F6", "F7"):
             d.akai.pad(1)
             d.wait_recorded(f"key KEY_{key} up")
-        mark, sent = d.mark(), len(d.recorded())
-        d.akai.pad(1, hold=1.4)
-        d.wait("sequence starts over at step 1", 5, since=mark)
-        assert len(d.recorded()) == sent, d.recorded()[sent:]  # the hold sends nothing
-        d.akai.pad(1)
-        d.wait_recorded("key KEY_F5 up")
-        assert d.recorded()[sent:] == ["key KEY_F5 down", "key KEY_F5 up"], d.recorded()
+        mark = d.mark()
+        held = d.keys_during(lambda: (d.akai.pad(1, hold=1.4), d.wait("sequence starts over at step 1", 5, since=mark)))
+        assert held == [], f"the hold sent {held}, not nothing"
+        sent = d.keys_during(lambda: d.akai.pad(1), 1)  # F5 up is already logged from step 1: settle, don't wait_recorded
+        assert sent == ["key KEY_F5 down", "key KEY_F5 up"], f"the next press sent {sent or 'nothing'}"
     print("ok: test 17: presses 1, 2, 3 sent F5, F6, F7; the 1 s hold started over; the next press sent F5")
 
 

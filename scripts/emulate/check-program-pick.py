@@ -11,7 +11,6 @@ one F1. Both emulators are isolated (drive.py: --emulated, bwrap, recorded keys)
 """
 from pathlib import Path
 import sys
-import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from akai import load_programs  # noqa: E402
@@ -36,11 +35,8 @@ def main():
         header = "\n".join(d.screen()[:4])
         assert "MIDI 💡 ON connected VibeConsole emulator · MPK mini 3" in header, header
         print("ok: picking the Xbox's Editor shows it; the Akai stays connected")
-        sent = len(d.recorded())
-        d.akai.pad(1)
-        d.wait_recorded("key KEY_F1 up")
-        time.sleep(0.5)
-        assert d.recorded()[sent:] == ["key KEY_F1 down", "key KEY_F1 up"], d.recorded()[sent:]
+        sent = d.keys_during(lambda: (d.akai.pad(1), d.wait_recorded("key KEY_F1 up")))
+        assert sent == ["key KEY_F1 down", "key KEY_F1 up"], f"the pad sent {sent or 'nothing'}"
         print("ok: the first Akai pad press after the pick records exactly one F1")
 
 

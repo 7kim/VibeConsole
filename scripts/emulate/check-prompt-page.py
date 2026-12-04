@@ -37,7 +37,7 @@ def main():
         prompts = d.run.dir / ".config/vibeconsole/prompts"
 
         def page(name):
-            """Open 4 Prompts › New prompt › Write your own for `name`; output.log's length."""
+            """Open 4 Prompts › New prompt › Write your own for `name`."""
             d.type("4")
             d.pick("New prompt")
             d.wait("New prompt name")
@@ -45,10 +45,6 @@ def main():
             d.pick("Write your own")
             d.wait(f"Prompt {name}")
             time.sleep(0.3)  # the page's open drops queued presses; press after it
-            return len(d.recorded())
-
-        def keys_since(sent):
-            return [line for line in d.recorded()[sent:] if line.startswith("key ")]
 
         def saved(name, text, seconds=5):
             deadline = time.monotonic() + seconds
@@ -57,55 +53,56 @@ def main():
                 time.sleep(0.05)
             assert (prompts / name).read_text() == text, (prompts / name).read_text()
 
-        sent = page("akai")
+        page("akai")
         screen = "\n".join(d.screen())
         for hint in ["Xbox: Ⓐ New line · Ⓨ / Menu (on release) Save · Ⓑ Cancel · ", "Akai: Bank A Pad 2 New line · ",
                      "Bank A Pad 1 Save · Bank A Pad 3 Cancel · "]:
             assert hint in screen, f"{hint!r} not on the page:\n{screen}"
         print("ok: the page names each device's New line, Save, Cancel and Editor controls")
-        d.type("h", "i")
-        d.akai.pad(2)          # Enter: a new line
-        d.type("x")
-        d.xbox.tap("A")        # Enter (built-in default): a new line
-        d.type("y")
-        d.akai.pad(4)          # F1: nothing on the page
-        d.xbox.tap("X")        # Backspace (built-in default): nothing
-        d.xbox.dpad("down")
-        d.xbox.dpad(None)      # Down (built-in default): nothing
-        time.sleep(0.5)
-        d.akai.pad(1)          # Ctrl+S: saved
-        saved("akai", "hi\nx\ny")
-        assert keys_since(sent) == [], keys_since(sent)
+
+        def akai_page():
+            d.type("h", "i")
+            d.akai.pad(2)          # Enter: a new line
+            d.type("x")
+            d.xbox.tap("A")        # Enter (built-in default): a new line
+            d.type("y")
+            d.akai.pad(4)          # F1: nothing on the page
+            d.xbox.tap("X")        # Backspace (built-in default): nothing
+            d.xbox.dpad("down")
+            d.xbox.dpad(None)      # Down (built-in default): nothing
+            time.sleep(0.5)
+            d.akai.pad(1)          # Ctrl+S: saved
+            saved("akai", "hi\nx\ny")
+        keys = d.keys_during(akai_page)
+        assert not keys, f"output.log recorded {keys}, not nothing"
         print("ok: Akai pad saved as Ctrl+S saved 'hi\\nx\\ny'; Enter's pad and Ⓐ added new lines; "
               "F1's pad, Ⓧ and the D-pad changed nothing; no key recorded")
 
-        sent = page("xbox")
-        d.type("o", "k")
-        d.xbox.tap("Y")        # Ctrl+S: saved
-        saved("xbox", "ok")
-        assert keys_since(sent) == [], keys_since(sent)
+        page("xbox")
+        keys = d.keys_during(lambda: (d.type("o", "k"), d.xbox.tap("Y"), saved("xbox", "ok")))  # Ⓨ: Ctrl+S, saved
+        assert not keys, f"output.log recorded {keys}, not nothing"
         print("ok: Xbox Ⓨ saved as Ctrl+S saved 'ok'; no key recorded")
 
         # v7.9 ticket 94: Menu fires on release, as its hint says.
-        sent = page("menu")
-        d.type("m")
-        d.xbox.press("Menu")
-        time.sleep(0.5)
-        assert not (prompts / "menu").exists(), "Menu saved while still held"
-        d.xbox.release("Menu")
-        saved("menu", "m")
-        assert keys_since(sent) == [], keys_since(sent)
+        page("menu")
+
+        def menu_page():
+            d.type("m")
+            d.xbox.press("Menu")
+            time.sleep(0.5)
+            assert not (prompts / "menu").exists(), "Menu saved while still held"
+            d.xbox.release("Menu")
+            saved("menu", "m")
+        keys = d.keys_during(menu_page)
+        assert not keys, f"output.log recorded {keys}, not nothing"
         print("ok: Menu (on release) saved 'm' only when let go; no key recorded")
 
         for name, cancel in [("padgone", lambda: d.akai.pad(3)), ("xboxgone", lambda: d.xbox.tap("B"))]:
-            sent = page(name)
-            d.type("z")
+            page(name)
             mark = d.mark()
-            cancel()
-            d.wait("New prompt", since=mark)
-            time.sleep(0.5)
+            keys = d.keys_during(lambda: (d.type("z"), cancel(), d.wait("New prompt", since=mark)))
             assert not (prompts / name).exists(), f"{name} saved on cancel"
-            assert keys_since(sent) == [], keys_since(sent)
+            assert not keys, f"output.log recorded {keys}, not nothing"
         print("ok: the Akai pad saved as Escape and Xbox Ⓑ cancelled; nothing saved, no key recorded")
 
 
