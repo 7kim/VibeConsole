@@ -1709,6 +1709,10 @@ pub fn switch_driver(
     if driver == "xpad" && !bound("xone-dongle").is_empty() {
         return Err("xbox-driver: link: unavailable while the USB dongle is in use: it works only with xone, and xpad would turn it off; nothing changed".into());
     }
+    // v7.9 ticket 132: nor xone, when only the dongle is in use: it already runs on xone.
+    if driver == "xone" && !bound("xone-dongle").is_empty() && bound("xpad").is_empty() {
+        return Err("xbox-driver: link: the USB dongle already runs on xone and no controller is on xpad: nothing to switch; nothing changed".into());
+    }
     let (old, from, to, module) = if driver == "xpad" {
         ("xone", "xone-wired", "xpad", "xpad")
     } else {
@@ -4209,6 +4213,59 @@ mod tests {
         assert_eq!(driver_in_use(&["xone-wired"]), Some("xone"));
         assert_eq!(driver_in_use(&["xpad"]), Some("xpad"));
         assert_eq!(driver_in_use(&[]), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// v7.9 ticket 132: on the USB dongle with nothing on xpad, xone is refused before any
+    /// unbind, modprobe or file write; a cabled controller on xpad beside it still switches.
+    #[test]
+    fn xone_on_the_dongle_alone_is_refused_but_a_cabled_xpad_still_switches() {
+        let root =
+            std::env::temp_dir().join(format!("vibeconsole-dongle-xone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (etc, usb) = (root.join("etc"), root.join("usb"));
+        std::fs::create_dir_all(&etc).unwrap();
+        for dir in ["xone-dongle", "xone-wired", "xpad"] {
+            std::fs::create_dir_all(usb.join(dir)).unwrap();
+        }
+        std::fs::write(usb.join("xone-dongle/1-2:1.0"), "").unwrap();
+        std::fs::write(etc.join(DRIVER_FILE), "kept\n").unwrap();
+        std::fs::write(etc.join(XONE_OFF), "blacklist xpad\n").unwrap();
+        let snapshot = || {
+            std::fs::read_dir(&etc)
+                .unwrap()
+                .flatten()
+                .map(|e| (e.file_name(), std::fs::read(e.path()).unwrap()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = snapshot();
+        let mut never = |_: &[&str]| -> crate::Result<String> { panic!("nothing may run") };
+        let error = switch_driver("xone", &etc, &usb, "xpad 1 0 - Live\n", true, &mut never)
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("xbox-driver: link:"), "{error}");
+        assert!(
+            error.contains("already runs on xone") && error.contains("nothing changed"),
+            "{error}"
+        );
+        assert_eq!(before, snapshot());
+        for dir in ["xone-dongle", "xone-wired", "xpad"] {
+            assert!(!usb.join(dir).join("unbind").exists(), "{dir} unbound");
+        }
+
+        // A cabled controller on xpad beside the dongle: xone switches it.
+        std::fs::write(usb.join("xpad/1-1:1.0"), "").unwrap();
+        let mut ran = Vec::new();
+        let mut run = |args: &[&str]| -> crate::Result<String> {
+            ran.push(args.join(" "));
+            Ok(String::new())
+        };
+        let done = switch_driver("xone", &etc, &usb, "xpad 1 0 - Live\n", true, &mut run).unwrap();
+        assert_eq!(done, "Xbox driver switched to xone");
+        assert_eq!(ran, ["modprobe xone_wired", "modprobe -r -a xpad"]);
+        let unbound = std::fs::read_to_string(usb.join("xpad/unbind")).unwrap();
+        assert_eq!(unbound, "1-1:1.0");
+        assert!(!etc.join(DRIVER_FILE).exists() && etc.join(XONE_FILE).exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
