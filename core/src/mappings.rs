@@ -5072,12 +5072,18 @@ pub(crate) fn history_in(dir: &Path) -> Vec<(PathBuf, u64)> {
 /// is undone first, the result validated in full like a load, then saved atomically (so
 /// the restore lands in history and can itself be undone).
 pub fn restore(path: &Path, from: &Path) -> Result<()> {
-    let mut config = load_config(path)?;
+    let config = load_config(path)?;
+    save_config(path, &config_before_history(path, from, &config)?)
+}
+
+/// Resolve a history restore so callers can check the resulting setup before saving it.
+pub fn config_before_history(path: &Path, from: &Path, current: &Config) -> Result<Config> {
+    let mut config = current.clone();
     for (entry, _) in history(path) {
         config =
             crate::config::before(&entry, &config).map_err(|e| format!("{e}; nothing restored"))?;
         if entry == from {
-            return save_config(path, &config);
+            return Ok(config);
         }
     }
     Err("history: that save is no longer in history; nothing restored".into())

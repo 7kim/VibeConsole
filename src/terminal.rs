@@ -10030,11 +10030,12 @@ fn last_change(path: &Path, current: &mappings::Config) -> Option<String> {
 }
 /// v7.7 ticket 163: Undo: put back the file the last save replaced (atomically; the undo
 /// itself lands in history, so Undo again redoes it).
-fn undo_last(path: &Path) -> Result<String> {
+fn undo_last(ui: &mut impl Ui, path: &Path) -> Result<String> {
     let current = mappings::load_config(path)?;
     let change = last_change(path, &current).ok_or("history: nothing to undo yet")?;
     let (file, _) = mappings::history(path).remove(0);
-    mappings::restore(path, &file)?;
+    let next = mappings::config_before_history(path, &file, &current)?;
+    save_changed_agent_folders(ui, path, &current, &next)?;
     Ok(format!("Undone: {change}. Undo again to redo it."))
 }
 /// v7.7 ticket 163: History: the last ten saves, each `HH:MM · what that save changed`;
@@ -10045,7 +10046,8 @@ fn history_menu(ui: &mut impl Ui, path: &Path) -> Result<Option<String>> {
         choose(ui, "History: no saves yet.", &strings(&["Back"]))?;
         return Ok(None);
     }
-    let mut newer = mappings::load_config(path)?;
+    let current = mappings::load_config(path)?;
+    let mut newer = current.clone();
     let mut rows = Vec::new();
     for (file, secs) in &entries {
         // An unreadable entry ends the list: every older row would be compared against it.
@@ -10071,7 +10073,8 @@ fn history_menu(ui: &mut impl Ui, path: &Path) -> Result<Option<String>> {
     else {
         return Ok(None);
     };
-    mappings::restore(path, &entries[index].0)?;
+    let next = mappings::config_before_history(path, &entries[index].0, &current)?;
+    save_changed_agent_folders(ui, path, &current, &next)?;
     Ok(Some(format!(
         "Put back: before {}. Undo to go forward again.",
         rows[index]
@@ -10675,26 +10678,8 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
             agent.dir = Some(dir.clone());
         }
         if host == mappings::Host::Orca {
-            let Some(folder) = config.agent_directory(&agent)? else {
-                return Err(format!(
-                    "validation: Orca agent {name} needs a folder (its Orca workspace)"
-                )
-                .into());
-            };
-            // v7.9 ticket 67: Orca refuses a folder it hasn't got as a workspace at press
-            // time, so ask it now; when it can't be asked, save and say so.
-            match orca_workspace(ui, &folder) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(format!(
-                        "validation: Orca agent {name}: {folder} isn't an Orca workspace; pick a project folder Orca has open"
-                    )
-                    .into());
-                }
-                Err(e) => {
-                    unchecked = Some(format!("Saved {name}; folder not checked ({folder}): {e}"))
-                }
-            }
+            unchecked =
+                check_orca_agent_folder(ui, &name, config.agent_directory(&agent)?.as_deref())?;
         }
         if let Some(old) = &existing {
             // v7.8 ticket 28: a rename keeps the devices that follow it, in the same save.
@@ -10719,6 +10704,53 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
     Ok(())
 }
 
+fn check_orca_agent_folder(
+    ui: &mut impl Ui,
+    name: &str,
+    folder: Option<&str>,
+) -> Result<Option<String>> {
+    let folder = folder.ok_or_else(|| {
+        format!("validation: Orca agent {name} needs a folder (its Orca workspace)")
+    })?;
+    match orca_workspace(ui, folder) {
+        Ok(true) => Ok(None),
+        Ok(false) => Err(format!(
+            "validation: Orca agent {name}: {folder} isn't an Orca workspace; pick a project folder Orca has open"
+        ).into()),
+        Err(e) => Ok(Some(format!("Saved {name}; folder not checked ({folder}): {e}"))),
+    }
+}
+
+fn save_changed_agent_folders(
+    ui: &mut impl Ui,
+    path: &Path,
+    current: &mappings::Config,
+    next: &mappings::Config,
+) -> Result<()> {
+    let mut unchecked = Vec::new();
+    for agent in next
+        .agents
+        .iter()
+        .filter(|a| a.host == mappings::Host::Orca)
+    {
+        let folder = next.agent_directory(agent)?;
+        let previous = current
+            .agents
+            .iter()
+            .find(|a| a.name == agent.name && a.host == mappings::Host::Orca)
+            .map(|a| current.agent_directory(a))
+            .transpose()?;
+        if previous.as_ref() != Some(&folder) {
+            unchecked.extend(check_orca_agent_folder(ui, &agent.name, folder.as_deref())?);
+        }
+    }
+    mappings::save_config(path, next)?;
+    if !unchecked.is_empty() {
+        choose(ui, &unchecked.join("\n"), &strings(&["Back"]))?;
+    }
+    Ok(())
+}
+
 /// v7.9 ticket 67: whether Orca has `folder` as a workspace (`orca worktree show`, 3 s at
 /// most, through the injected runner; the folder is one argument). Ok(false): Orca refused
 /// it; Err: Orca couldn't be asked.
@@ -10728,7 +10760,7 @@ fn orca_workspace(ui: &mut impl Ui, folder: &str) -> Result<bool> {
     #[cfg(not(test))]
     let program = crate::actions::orca_program()?;
     let worktree = format!("path:{folder}");
-    match ui.run(&[
+    let (output, succeeded) = match ui.run(&[
         "timeout",
         "--kill-after=1",
         "3",
@@ -10739,10 +10771,18 @@ fn orca_workspace(ui: &mut impl Ui, folder: &str) -> Result<bool> {
         &worktree,
         "--json",
     ]) {
-        Ok(_) => Ok(true),
-        // Orca's refusal exits 1 with its JSON on stdout (read 2 Dec 2026).
-        Err(e) if e.to_string().contains("\"selector_not_found\"") => Ok(false),
-        Err(_) => Err("Orca didn't answer (is it running?)".into()),
+        Ok(output) => (output, true),
+        Err(error) => (error.to_string(), false),
+    };
+    // The runner prefixes Orca's refusal JSON with the command name on exit 1.
+    let json = output.strip_prefix("timeout: ").unwrap_or(&output);
+    let reply: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    if reply["ok"] == false && reply["error"]["code"] == "selector_not_found" {
+        Ok(false)
+    } else if succeeded && reply["ok"] == true {
+        Ok(true)
+    } else {
+        Err("Orca didn't answer (is it running?)".into())
     }
 }
 
@@ -10880,13 +10920,14 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
                 return Ok(());
             };
             (|| {
-                config.agent_dir = if dir.trim().is_empty() {
+                let mut next = config.clone();
+                next.agent_dir = if dir.trim().is_empty() {
                     None
                 } else {
                     existing_directory(&dir, &config)?;
                     Some(dir)
                 };
-                mappings::save_config(path, &config)
+                save_changed_agent_folders(ui, path, &config, &next)
             })()
         }
         1 => {
@@ -12490,7 +12531,7 @@ fn ask_setup_agents(ui: &mut impl Ui, path: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    mappings::save_config(path, &new)
+    save_changed_agent_folders(ui, path, &config, &new)
 }
 /// v7.7 ticket 169: Ask for a prompt: what it's for, up to three questions from the agent
 /// (each answered in a text entry), then the prompt it writes; Name it opens it in the prompt box
@@ -15117,7 +15158,8 @@ fn light_sources_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
 /// values and every `${NAME}` the configuration uses.
 fn variables_menu(ui: &mut impl Ui, path: &Path, user: bool) -> Result<()> {
     loop {
-        let mut config = mappings::load_config(path)?;
+        let previous = mappings::load_config(path)?;
+        let mut config = previous.clone();
         let list = if user { &config.vars } else { &config.env };
         let mut rows = list
             .iter()
@@ -15144,7 +15186,7 @@ fn variables_menu(ui: &mut impl Ui, path: &Path, user: bool) -> Result<()> {
                         &mut config.env
                     };
                     list.remove(index);
-                    if let Err(error) = mappings::save_config(path, &config) {
+                    if let Err(error) = save_changed_agent_folders(ui, path, &previous, &config) {
                         not_saved(ui, &error)?;
                     }
                     continue;
@@ -15169,7 +15211,7 @@ fn variables_menu(ui: &mut impl Ui, path: &Path, user: bool) -> Result<()> {
         } else {
             list.push((name, value));
         }
-        if let Err(error) = mappings::save_config(path, &config) {
+        if let Err(error) = save_changed_agent_folders(ui, path, &previous, &config) {
             not_saved(ui, &error)?;
         }
     }
@@ -20516,7 +20558,7 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
             // keys released by that transition.
             23 | 24 => (|| {
                 let note = ui.menu_fires(false, |ui| match command {
-                    23 => undo_last(path).map(Some),
+                    23 => undo_last(ui, path).map(Some),
                     _ => history_menu(ui, path),
                 });
                 let config = mappings::load_config(path)?;
@@ -20918,6 +20960,21 @@ mod tests {
             }
             match &self.run_error {
                 Some(error) => Err(error.clone().into()),
+                None if matches!(
+                    args,
+                    [
+                        "timeout",
+                        "--kill-after=1",
+                        "3",
+                        "orca",
+                        "worktree",
+                        "show",
+                        ..
+                    ]
+                ) =>
+                {
+                    Ok(r#"{"ok":true}"#.into())
+                }
                 None => Ok(String::new()),
             }
         }
@@ -25739,23 +25796,29 @@ mod tests {
                 .unwrap();
         }
         let path = dir.join("mappings.tsv");
-        mappings::save(&path, &[]).unwrap();
-        let before = config_bytes(&path);
         let proj = home.join("proj").display().to_string();
-        let run = |claude: String, then: Vec<Key>| {
+        let mut config = mappings::Config::default();
+        config.agent_dir = Some(home.join("a/b/c").display().to_string());
+        let mut orca = mappings::Agent::new("orca-claude", "claude", "orca-claude").unwrap();
+        orca.host = mappings::Host::Orca;
+        config.agents.push(orca);
+        mappings::save_config(&path, &config).unwrap();
+        let before = config_bytes(&path);
+        let run = |claude: String, then: Vec<Key>, run_error: Option<&str>| {
             let mut keys = vec![Enter];
             keys.extend(then);
             let mut ui = Script {
                 keys: keys.into(),
                 claude,
                 lookup: (bin.display().to_string(), Some(home.clone()), None),
+                run_error: run_error.map(Into::into),
                 ..Default::default()
             };
             let result = ask_for(&mut ui, &path, AskKind::SetupAgents);
             (result, ui.screens, ui.asked)
         };
         let good = format!("agent\tapi\tclaude\t{proj}\t2\nagent-dir\t{proj}\n");
-        let (result, screens, asked) = run(good.clone(), vec![Enter]); // Cancel
+        let (result, screens, asked) = run(good.clone(), vec![Enter], None); // Cancel
         result.unwrap();
         let request = &asked[0];
         assert!(
@@ -25772,7 +25835,26 @@ mod tests {
         assert!(screens.iter().any(|s| s.contains("Agent api runs claude in tmux")
             && s.contains("Sent: the names of the agent CLIs found on PATH (claude) and the paths of 2 project folders")));
         assert_eq!(config_bytes(&path), before);
-        run(good, vec![Down, Enter]).0.unwrap(); // Save
+        let refused = run(
+            good.clone(),
+            vec![Down, Enter],
+            Some(ORCA_WORKSPACE_REFUSAL),
+        )
+        .0
+        .unwrap_err()
+        .to_string();
+        assert!(
+            refused.contains(&format!(
+                "Orca agent orca-claude: {proj} isn't an Orca workspace"
+            )),
+            "{refused}"
+        );
+        assert_eq!(
+            config_bytes(&path),
+            before,
+            "the proposed tmux agent wasn't added either"
+        );
+        run(good, vec![Down, Enter], None).0.unwrap(); // Save
         let config = mappings::load_config(&path).unwrap();
         let api = config.agents.iter().find(|a| a.name == "api").unwrap();
         assert_eq!(
@@ -25787,7 +25869,7 @@ mod tests {
             format!("agent\tx\tcodex\t{proj}\t3\n"),
             "agent\tx\tclaude\t/etc\t3\n".to_string(),
         ] {
-            assert!(run(bad, vec![]).0.is_err());
+            assert!(run(bad, vec![], None).0.is_err());
             assert_eq!(config_bytes(&path), saved);
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -29416,7 +29498,7 @@ mod tests {
         };
         change_input(&mut ui, &path, &mut current, None, a, 0).unwrap();
         assert_ne!(mappings::load(&path).unwrap(), original, "swapped");
-        let note = undo_last(&path).unwrap();
+        let note = undo_last(&mut ui, &path).unwrap();
         assert!(note.starts_with("Undone: "), "{note}");
         assert_eq!(mappings::load(&path).unwrap(), original);
 
@@ -29438,7 +29520,7 @@ mod tests {
             2,
             "A saved as an override"
         );
-        undo_last(&path).unwrap();
+        undo_last(&mut ui, &path).unwrap();
         let restored = mappings::load(&path).unwrap();
         assert_eq!(restored, [pad]);
         assert!(
@@ -32657,7 +32739,9 @@ mod tests {
         );
         assert_eq!(mappings::load_config(&path).unwrap(), base);
         assert!(
-            undo_last(&path).unwrap().starts_with("Undone:"),
+            undo_last(&mut Script::default(), &path)
+                .unwrap()
+                .starts_with("Undone:"),
             "undo the undo"
         );
         assert_eq!(mappings::load_config(&path).unwrap(), both);
@@ -35728,6 +35812,8 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    const ORCA_WORKSPACE_REFUSAL: &str = r#"timeout: {"ok":false,"error":{"code":"selector_not_found","message":"selector_not_found"}}"#;
+
     /// v7.9 ticket 67: saving an Orca agent asks Orca whether its folder (here the default
     /// agent folder it falls back to) is a workspace. Orca's real refusal for ~/Documents
     /// (exit 1, its JSON on stdout, read 2 Dec 2026) refuses the save, naming agent and
@@ -35770,14 +35856,7 @@ mod tests {
             );
             ui.screens.join("\n----\n")
         };
-        let refusal = r#"timeout: {
-  "ok": false,
-  "error": {
-    "code": "selector_not_found",
-    "message": "selector_not_found"
-  }
-}"#;
-        let screens = save(Some(refusal), true);
+        let screens = save(Some(ORCA_WORKSPACE_REFUSAL), true);
         assert!(
             screens.contains(&format!(
                 "Not saved: validation: Orca agent orca-claude: {documents} isn't an Orca workspace; pick a project folder Orca has open"
@@ -35803,6 +35882,51 @@ mod tests {
             (agents.len(), agents[0].host, agents[0].dir.as_deref()),
             (1, mappings::Host::Orca, None)
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn history_checks_an_orca_folder_before_restoring_a_setup() {
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-orca-history-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Documents")).unwrap();
+        let path = dir.join("mappings.tsv");
+        let documents = dir.join("Documents").display().to_string();
+        let current = mappings::Config::default();
+        let mut old = current.clone();
+        let mut agent = mappings::Agent::new("orca-claude", "claude", "orca-claude").unwrap();
+        agent.host = mappings::Host::Orca;
+        agent.dir = Some(documents.clone());
+        old.agents.push(agent);
+        mappings::save_config(&path, &old).unwrap();
+        mappings::save_config(&path, &current).unwrap();
+        let before = config_bytes(&path);
+        let history = mappings::history(&path);
+        let mut ui = Script {
+            keys: [Enter].into(),
+            run_error: Some(ORCA_WORKSPACE_REFUSAL.into()),
+            ..Default::default()
+        };
+        let error = history_menu(&mut ui, &path).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!(
+                "Orca agent orca-claude: {documents} isn't an Orca workspace"
+            )),
+            "{error}"
+        );
+        assert_eq!(ui.argv[0][7], format!("path:{documents}"));
+        assert_eq!(config_bytes(&path), before);
+        assert_eq!(mappings::history(&path), history);
+
+        ui.keys = [Enter, Enter].into(); // Restore, then dismiss the unchecked-folder notice.
+        ui.run_error = Some("timeout:".into());
+        assert!(history_menu(&mut ui, &path).unwrap().is_some());
+        assert!(ui.keys.is_empty());
+        assert!(ui.screens.iter().any(|screen| screen.contains(&format!(
+            "Saved orca-claude; folder not checked ({documents})"
+        ))));
+        assert_eq!(mappings::load_config(&path).unwrap().agents, old.agents);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
