@@ -649,6 +649,8 @@ struct Terminal {
     combo_resume: bool,
     /// (agent, tmux window, state), refreshed every `STATUS_EVERY`.
     agent_states: Vec<(String, String, &'static str)>,
+    /// v7.9 ticket 151: app-server agents whose last turn failed, refreshed with the states.
+    failed_turns: Vec<String>,
     /// v7.7 ticket 211: Test the lights: the state every light shows instead of the agents'.
     light_test: Option<&'static str>,
     /// A transition stopped the test; its screen ends at its next step.
@@ -2108,6 +2110,7 @@ impl Terminal {
             xbox_status: Vec::new(),
             probe: None,
             agent_states: Vec::new(),
+            failed_turns: Vec::new(),
             light_test: None,
             light_test_stopped: false,
             rgb_step: (None, Instant::now()),
@@ -4190,6 +4193,13 @@ impl Terminal {
                 ));
             }
         }
+        // v7.9 ticket 151: a failed app-server turn, naming its stage.
+        for name in &self.failed_turns {
+            agents.push(one(
+                format!("  {name}: {}", crate::app_server::TURN_FAILED),
+                None,
+            ));
+        }
         let mut panes = vec![
             ("Live".to_owned(), buttons),
             (
@@ -4448,6 +4458,14 @@ impl Terminal {
                 self.projects.insert(folder, project);
             }
         }
+        let state_dir = crate::status::state_dir().ok();
+        self.failed_turns = (config.agents.iter())
+            .filter(|a| a.host == mappings::Host::AppServer)
+            .filter(|a| {
+                (state_dir.as_deref()).is_some_and(|d| crate::app_server::turn_failed(d, &a.name))
+            })
+            .map(|a| a.name.clone())
+            .collect();
         self.agent_states = config
             .agents
             .into_iter()
@@ -35997,6 +36015,33 @@ mod tests {
             screens.contains(&format!("cx | app-server codex in {work}")),
             "{screens}"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 151: an app-server agent whose last turn failed is idle (its light needs no
+    /// new pattern) and Live names the stage under the agents, in both views, until it clears.
+    #[test]
+    fn a_failed_app_server_turn_shows_on_live_naming_its_stage() {
+        let (dir, mut ui, _ran, _) = configure_session("failed-turn");
+        ui.agent_states = vec![("cx".into(), "cx".into(), "idle")];
+        ui.agent_places = vec![(mappings::Host::AppServer, None)];
+        ui.failed_turns = vec!["cx".into()];
+        let shown = |ui: &Terminal| {
+            ui.live_panes(140, usize::MAX)[1]
+                .1
+                .iter()
+                .any(|(lines, _)| {
+                    lines
+                        .join("\n")
+                        .contains("cx: turn/completed: the turn failed")
+                })
+        };
+        assert_eq!(state_word(ui.agent_rows()[0].state), "IDLE");
+        assert!(shown(&ui), "table view");
+        ui.agent_cards = true;
+        assert!(shown(&ui), "gallery view");
+        ui.failed_turns.clear(); // the next turn/started
+        assert!(!shown(&ui));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

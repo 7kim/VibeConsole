@@ -32,6 +32,17 @@ pub fn socket_path(dir: &Path, agent: &str) -> PathBuf {
 pub fn thread_path(dir: &Path, agent: &str) -> PathBuf {
     dir.join(format!("thread-{agent}"))
 }
+/// v7.9 ticket 151: what Live shows for an agent whose last turn failed, after its name.
+pub const TURN_FAILED: &str = "turn/completed: the turn failed";
+/// Marks the agent's last turn failed (only that: no agent text); its next turn/started, or
+/// the connection closing (not-running), removes it.
+fn failed_path(dir: &Path, agent: &str) -> PathBuf {
+    dir.join(format!("failed-{agent}"))
+}
+/// v7.9 ticket 151: whether the agent's last turn failed.
+pub fn turn_failed(dir: &Path, agent: &str) -> bool {
+    crate::mappings::simple_name(agent) && failed_path(dir, agent).exists()
+}
 /// v7.9 ticket 143: the agent's saved thread id, when it is a valid one.
 pub fn saved_thread(dir: &Path, agent: &str) -> Option<String> {
     let text = std::fs::read_to_string(thread_path(dir, agent)).ok()?;
@@ -159,7 +170,8 @@ impl FilterNull for Value {
 }
 
 /// What a notification does to the agent's state: `turn/started` thinking; `turn/completed`
-/// finished (completed), idle (interrupted, or failed, which is also noted naming its stage).
+/// finished (completed), idle (interrupted, failed, or another status, noted naming its stage).
+/// A failed turn is marked for Live ([`turn_failed`]) until the next `turn/started`.
 /// Every turn's end clears `running`; `turn/started` keeps the turn's id (ticket 144: quit
 /// interrupts it). The connection closing (the server exited, or its messages broke) leaves
 /// the agent not-running and marks the session closed; nothing is written after that.
@@ -174,12 +186,14 @@ fn turn_events(
             Some("turn/started") => {
                 let id = message["params"]["turn"]["id"].as_str();
                 *turn = id.filter(|id| valid_thread(id)).map(str::to_owned);
+                let _ = std::fs::remove_file(failed_path(&dir, &agent));
                 "thinking"
             }
             Some(CLOSED) => {
                 shared.running.store(false, Ordering::SeqCst);
                 *turn = None;
                 crate::status::forget_in(&dir, &agent);
+                let _ = std::fs::remove_file(failed_path(&dir, &agent));
                 shared.closed.store(true, Ordering::SeqCst);
                 return;
             }
@@ -189,6 +203,16 @@ fn turn_events(
                 match message["params"]["turn"]["status"].as_str() {
                     Some("completed") => "finished",
                     Some("interrupted") => "idle",
+                    Some("failed") => {
+                        let marked =
+                            crate::actions::write_atomic(&failed_path(&dir, &agent), "failed\n");
+                        if let Err(e) = marked {
+                            crate::note(format_args!(
+                                "app-server agent {agent}: {TURN_FAILED}; not shown on Live: {e}"
+                            ));
+                        }
+                        "idle"
+                    }
                     status => {
                         crate::note(format_args!(
                             "app-server agent {agent}: turn/completed: the turn ended {}",
@@ -916,9 +940,16 @@ mod tests {
         assert!(!running.load(Ordering::SeqCst), "the next prompt may go");
         events(notice("turn/completed", "interrupted"));
         assert_eq!(state(&dir), "idle");
+        assert!(!turn_failed(&dir, "cx"));
         events(notice("turn/started", "inProgress"));
         events(notice("turn/completed", "failed"));
         assert_eq!(state(&dir), "idle");
+        // Ticket 151: Live names the failed turn's stage until the next turn starts.
+        assert!(turn_failed(&dir, "cx"));
+        events(notice("turn/completed", "interrupted"));
+        assert!(turn_failed(&dir, "cx"), "only a turn/started clears it");
+        events(notice("turn/started", "inProgress"));
+        assert!(!turn_failed(&dir, "cx"));
 
         // The filter keeps an error's code, never its text; a stale reply is skipped.
         let error = kept(r#"{"id":5,"error":{"code":-32600,"message":"quoting the thread"}}"#);
@@ -1124,6 +1155,7 @@ mod tests {
     fn a_closed_server_leaves_the_agent_not_running() {
         let dir = folder("app-server-closed");
         crate::status::write_in(&dir, "cx", "thinking").unwrap();
+        std::fs::write(failed_path(&dir, "cx"), "failed\n").unwrap();
         let socket = socket_path(&dir, "cx");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let server = std::thread::spawn(move || {
@@ -1153,6 +1185,10 @@ mod tests {
             "Ensure agent starts it again"
         );
         assert!(!dir.join("agent-cx").exists(), "not-running");
+        assert!(
+            !turn_failed(&dir, "cx"),
+            "ticket 151: an old turn's failure goes with it"
+        );
         assert!(!shared.running.load(Ordering::SeqCst));
         assert_eq!(*shared.turn.lock().unwrap(), None);
         std::fs::remove_dir_all(dir).unwrap();
