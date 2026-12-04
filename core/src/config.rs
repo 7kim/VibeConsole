@@ -34,7 +34,9 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// v9 (v7.9 ticket 79): every command, Empty trash and an app that closes on its second
 /// press must be held; an older file loads them held instead of being refused.
 /// v10 (v7.9 ticket 32) may hold a pad or key's hard press (a note with direction 1).
-pub const MAPPINGS_VERSION: u64 = 10;
+/// v11 (v7.9 ticket 107) may hold `agent-knob:` (an Effort or Model knob); older files have
+/// none.
+pub const MAPPINGS_VERSION: u64 = 11;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
