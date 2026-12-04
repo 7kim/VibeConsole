@@ -8,7 +8,8 @@ uv run scripts/emulate/check-controller-menus.py
 
 Checks: RB and LB page the tabs; Ⓑ on the tab menu never quits; on /configure the D-pad moves
 the cursor and A opens Learn an Xbox button; B held one second leaves Learn and Detect, a B tap
-on Detect stays; B goes back from /configure; output.log records no key the whole time (no
+on Detect stays; B goes back from /configure; before any focus report a paused A shows the notice
+naming both the terminal and the window extension (ticket 102); output.log records no key the whole time (no
 mapping fired). Isolated: drive.py's --emulated, bwrap and recorded keys.
 """
 from pathlib import Path
@@ -39,6 +40,12 @@ def main():
 
         def cursor():
             return next((r for r in d.screen() if "> " in r), "")
+
+        def unavailable():
+            """Ticket 102: no focus report and no window extension in the sandbox: a paused A says why."""
+            d.xbox.tap("A")
+            on_screen("neither this terminal nor the window")
+            print("ok: a paused A before any focus report names the terminal and the window extension")
 
         def focused():
             """Every controller step while the screen has focus; keys_during counts from before the focus report."""
@@ -96,6 +103,8 @@ def main():
             gone("Right stick x")
             print("ok: on Detect a B tap stays; B held one second left")
 
+        keys = d.keys_during(unavailable)
+        assert keys == [], f"output.log recorded {keys} while paused"
         keys = d.keys_during(focused)
         assert keys == [], f"output.log recorded {keys}, not nothing"
         print("ok: output.log recorded no key: no mapping fired while the screen had focus")
