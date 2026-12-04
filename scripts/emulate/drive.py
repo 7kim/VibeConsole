@@ -9,7 +9,8 @@ a menu row by its label, so a test's steps become a short list.
 
     uv run scripts/emulate/drive.py          # replays developer test 17 (one-per-press sequence)
 
-    with Drive(akai=True) as d:              # or xbox=True, or both
+    with Drive(akai=True) as d:              # or xbox=True, or both; real_config=True starts
+                                             # from a copy of ~/.config/vibeconsole
         d.wait("Pads fire on their next press")
         d.type("/configure", "enter"); d.pick("/configure"); d.pick("Learn a pad")
         d.akai.pad(1); d.recorded()          # output.log: the keys it would have sent
@@ -17,6 +18,7 @@ a menu row by its label, so a test's steps become a short list.
 It never starts or stops the login service, and checks afterwards that no `--emulated` process
 is left.
 """
+import json
 import os
 from pathlib import Path
 import re
@@ -29,7 +31,7 @@ import time
 import pyte
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run import Run, hide  # noqa: E402
+from run import Run, hide, real_config as real_folder  # noqa: E402
 
 COLUMNS, ROWS = 110, 30  # run.Run's PTY size
 KEYS = {"up": "\x1b[A", "down": "\x1b[B", "right": "\x1b[C", "left": "\x1b[D", "enter": "\r", "esc": "\x1b",
@@ -51,9 +53,11 @@ def emulated_left():
 
 
 class Drive:
-    def __init__(self, akai=False, xbox=False, mappings=(), command=(), devices=None, tuning=None, files=None):
+    def __init__(self, akai=False, xbox=False, mappings=(), command=(), devices=None, tuning=None, files=None,
+                 real_config=False):
         assert shutil.which("bwrap"), "bwrap not found: install it (sudo dnf install bubblewrap)"
         assert not emulated_left(), f"an emulated run is already running: {emulated_left()}"
+        self.real = real_folder() if real_config else None  # ticket 91: before anything starts
         self.akai_on, self.xbox_on, self.mappings, self.command = akai, xbox, list(mappings), command
         self.devices, self.tuning, self.files = devices, tuning, files
 
@@ -90,7 +94,7 @@ class Drive:
         os.environ["PATH"] = path  # run.Run passes the environment on
         try:
             self.run = Run(str(run_dir), self.mappings, sandbox, self.command, self.tuning,
-                           self.devices, self.files).__enter__()
+                           self.devices, self.files, self.real).__enter__()
         finally:
             os.environ["PATH"] = old
         return self
@@ -211,6 +215,54 @@ def check_rows():
     print("ok: pick finds rows, not titles")
 
 
+def check_real_config():
+    """Ticket 91: `real_config=True` starts from a copy of the real config folder (here a
+    fixture named by VIBECONSOLE_REAL_CONFIG): its Favourites show, history isn't copied, and
+    the fixture is byte-for-byte unchanged afterwards."""
+    import hashlib
+
+    def snapshot(folder):
+        return {p.relative_to(folder): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in sorted(folder.rglob("*")) if p.is_file()}
+
+    with tempfile.TemporaryDirectory() as directory:
+        real = Path(directory)
+        (real / "mappings.json").write_text(json.dumps({
+            "version": 10, "vars": [], "mappings": [], "profiles": [], "lock": None,
+            "favourites": ["family:browser", "family:mouse"], "sequences": [], "step_sequences": []}))
+        (real / "prompts").mkdir()
+        (real / "prompts/review.md").write_text("Review this.\n")
+        (real / "history").mkdir()
+        (real / "history/old.json").write_text("{}")
+        before = snapshot(real)
+        os.environ["VIBECONSOLE_REAL_CONFIG"] = str(real)
+        try:
+            # Xbox only: a closed Akai emulator keeps its ALSA client until this process ends,
+            # and test_17's Akai would find the old one.
+            with Drive(xbox=True, real_config=True) as d:
+                d.wait("No verified MIDI program", 15)
+                d.type("2")
+                d.wait("Favourites (2)")
+                copied = d.run.dir / ".config/vibeconsole"
+                assert (copied / "prompts/review.md").read_text() == "Review this.\n"
+                assert not (copied / "history").exists(), "history is not copied"
+        finally:
+            del os.environ["VIBECONSOLE_REAL_CONFIG"]
+        assert snapshot(real) == before, "the real folder changed"
+        missing = real / "gone"
+        os.environ["VIBECONSOLE_REAL_CONFIG"] = str(missing)
+        try:
+            with Drive(real_config=True):
+                raise AssertionError("a missing real config started a run")
+        except SystemExit as stop:
+            assert "no real config" in str(stop), stop
+        finally:
+            del os.environ["VIBECONSOLE_REAL_CONFIG"]
+        assert not missing.exists(), "nothing is created for a missing folder"
+    print("ok: real_config copied Favourites (2) and prompts, not history; the real folder is unchanged")
+
+
 if __name__ == "__main__":
     check_rows()
+    check_real_config()
     test_17()
