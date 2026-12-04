@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import pty
 import re
+import shutil
 import signal
 import struct
 import subprocess
@@ -47,14 +48,35 @@ def without_bus(**extra):
     return env | extra
 
 
+# What VibeConsole reads from its config folder; never history, logs or other apps' folders.
+REAL_FILES = ("mappings.json", "devices.json", "agents.json", "lights.json", "settings.json", "prompts", "presets")
+
+
+def real_config():
+    """The real config folder: VIBECONSOLE_REAL_CONFIG, else ~/.config/vibeconsole (ticket 91)."""
+    real = Path(os.environ.get("VIBECONSOLE_REAL_CONFIG") or Path.home() / ".config/vibeconsole")
+    if not real.is_dir():
+        raise SystemExit(f"no real config at {real}: nothing was started")
+    return real
+
+
 class Run:
-    def __init__(self, directory, mappings, sandbox, command=(), tuning=None, devices=None, files=None):
+    def __init__(self, directory, mappings, sandbox, command=(), tuning=None, devices=None, files=None,
+                 real=None):
+        if real and mappings:  # the copied mappings.json would silently drop them
+            raise ValueError("mappings and a real config together: put them in the real config instead")
         self.dir = Path(directory)
         config = self.dir / ".config/vibeconsole"
         config.mkdir(parents=True)
         (config / "mappings.json").write_text(json.dumps({
             "version": 1, "vars": [], "profiles": [], "lock": None, "favourites": [], "sequences": [],
             "mappings": mappings}))
+        for name in REAL_FILES if real else ():  # a copy of the real config (only read); tuning,
+            source = real / name                 # devices and files still override it
+            if source.is_dir():
+                shutil.copytree(source, config / name)
+            elif source.is_file():
+                shutil.copyfile(source, config / name)
         if tuning or devices:  # the shipped devices.json with these values (v7.8 tickets 23, 51, 53)
             shipped = json.loads((ROOT / "core/defaults/devices.json").read_text())
             shipped["tuning"] |= tuning or {}
