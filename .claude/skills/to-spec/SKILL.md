@@ -46,7 +46,7 @@ The solution to the problem, from the user's perspective.
 
 ## User Stories
 
-A LONG, numbered list of user stories, each: 1. As an <actor>, I want a <feature>, so that <benefit>. Cover all aspects of the feature.
+A numbered list of user stories covering every aspect of the feature, each: 1. As an <actor>, I want a <feature>, so that <benefit>.
 
 ## Implementation Decisions
 

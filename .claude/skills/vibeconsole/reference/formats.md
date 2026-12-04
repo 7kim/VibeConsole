@@ -34,4 +34,9 @@ profile<TAB>NAME<TAB>APP,APP<TAB>COUNT
 
 ## Names
 
-Prompt, variable, sequence and profile names are letters, digits, `-` and `_`. They can't leave their folder.
+- Prompt names: letters, digits, `-`, `_` and `.`, not starting with `.`.
+- Sequence names: letters, digits, `-` and `_`.
+- Variable names: a letter or `_`, then letters, digits and `_`.
+- Profile names: see above.
+
+No name can leave its folder.
