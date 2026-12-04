@@ -19120,7 +19120,7 @@ fn review_assignment(
     saved: Option<&Mapping>,
     motion_label: Option<&str>,
     family: usize,
-    in_profile: bool,
+    profile: Option<&str>,
 ) -> Result<Option<(Mapping, bool)>> {
     enum Step {
         Movement,
@@ -19148,7 +19148,7 @@ fn review_assignment(
     if mapping.action != crate::actions::Action::Shortcut
         || mapping.input != mappings::Input::Pad
         || mapping.context > 7
-        || in_profile
+        || profile.is_some()
     {
         mapping.feedback = Default::default();
     } else if !copied {
@@ -19258,14 +19258,12 @@ fn review_assignment(
                     at -= 1;
                     continue;
                 }
-                // v7.9 ticket 64: what an Xbox-button assignment replaces (ticket 19), and
-                // what it keeps (ticket 63).
-                let replaces = if mappings::gamepad_context(mapping.context)
-                    && crate::gamepad::is_guide(mapping.control)
+                let replaces = match guide_restore(path, profile, mapping.context, mapping.control)
+                    .as_deref()
                 {
-                    "\nReplaces the 1 s lock hold; Xbox + D-pad still cycles profiles; Restore Xbox button defaults brings it back."
-                } else {
-                    ""
+                    Some(GUIDE_RESTORE) => "\nReplaces the 1 s lock hold; Xbox + D-pad still cycles profiles. Remove it to bring it back (7 Xbox › Restore Xbox button defaults clears them all).".into(),
+                    Some(row) => format!("\nXbox + D-pad still cycles profiles. Remove it and choose “{row}”."),
+                    None => String::new(),
                 };
                 match question(
                     ui,
@@ -19639,7 +19637,7 @@ fn configure_steps(
                 saved.as_ref(),
                 motion.as_ref().map(|(_, _, label)| label.as_str()),
                 family,
-                profile.is_some(),
+                profile,
             )?
             else {
                 continue;
@@ -22276,10 +22274,9 @@ mod tests {
         m
     }
 
-    /// v7.9 ticket 64: saving an Xbox-button assignment says what it replaces on the Review
-    /// page; saving another button doesn't.
+    /// v7.9 tickets 64 and 118: Review says what Remove brings back for the Xbox button.
     #[test]
-    fn saving_the_xbox_button_says_what_it_replaces() {
+    fn saving_the_xbox_button_says_what_remove_brings_back() {
         use Key::*;
         let dir = std::env::temp_dir().join(format!("vibeconsole-guide-64-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -22287,9 +22284,10 @@ mod tests {
         let path = dir.join("mappings.tsv");
         let mut current = vec![guide_on(1)];
         mappings::save(&path, &current).unwrap();
-        let line = "Replaces the 1 s lock hold; Xbox + D-pad still cycles profiles; Restore Xbox button defaults brings it back.";
+        let line =
+            "Remove it to bring it back (7 Xbox › Restore Xbox button defaults clears them all).";
         // Edit -> (row) -> Change action -> Music & Sound -> Output mute; save, finish.
-        let save = |ui: &mut Script, current: &mut Vec<Mapping>, row: &[Key]| {
+        let save = |ui: &mut Script, current: &mut Vec<Mapping>, row: &[Key], profile| {
             ui.screens.clear();
             ui.keys = [
                 &[Tab, Enter][..],
@@ -22299,7 +22297,7 @@ mod tests {
             ]
             .concat()
             .into();
-            configure(ui, &path, current).unwrap();
+            configure_for(ui, &path, current, profile).unwrap();
             assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n----\n"));
             (ui.screens.iter())
                 .find(|s| s.starts_with("Review: "))
@@ -22310,8 +22308,13 @@ mod tests {
             xbox: true,
             ..Default::default()
         };
-        let review = save(&mut ui, &mut current, &[]); // the Xbox button, listed first
+        let review = save(&mut ui, &mut current, &[], None); // the Xbox button, listed first
         assert!(review.contains("Xbox Xbox"), "{review}");
+        assert!(review.contains("Replaces the 1 s lock hold"), "{review}");
+        assert!(
+            review.contains("Xbox + D-pad still cycles profiles"),
+            "{review}"
+        );
         assert!(review.contains(line), "{review}");
         let saved = mappings::load(&path).unwrap();
         assert_eq!(
@@ -22319,9 +22322,28 @@ mod tests {
             crate::actions::Action::OutputMute,
             "saved as before"
         );
-        let review = save(&mut ui, &mut current, &[Down, Down]); // a default below it: Xbox B
+        let review = save(&mut ui, &mut current, &[Down, Down], None); // Xbox B
         assert!(review.contains("Xbox B"), "{review}");
         assert!(!review.contains("lock hold"), "{review}");
+        assert!(!review.contains("Remove it"), "{review}");
+
+        let mut config = mappings::load_config(&path).unwrap();
+        config.mappings = vec![guide_on(1)];
+        let mut overrides = vec![guide_on(1)];
+        config.profiles.push(mappings::Profile {
+            name: "Orca".into(),
+            apps: vec!["orca.desktop".into()],
+            mappings: overrides.clone(),
+        });
+        mappings::save_config(&path, &config).unwrap();
+        let review = save(&mut ui, &mut overrides, &[], Some("Orca"));
+        assert!(review.contains("Remove it"), "{review}");
+        assert!(
+            review.contains("Use the Default's Xbox button (F6)"),
+            "{review}"
+        );
+        assert!(!review.contains("lock hold"), "{review}");
+        assert!(!review.contains(line), "{review}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
