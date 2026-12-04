@@ -17,7 +17,11 @@ import time
 # v7.7 ticket 265: the whole check runs under bwrap, like scripts/check-terminal.py: /dev/input
 # hidden (its daemon must not meet a connected controller), no journal, and its own network
 # namespace, so its copies don't meet the running login service's per-user lock.
+# v7.9 ticket 140: build first, once, before the re-exec (bwrap has no network), so the check
+# never runs a stale binary.
 if os.environ.get("VIBECONSOLE_CHECK_IN_BWRAP") != "1":
+    if subprocess.run(["cargo", "build", "--locked"], cwd=Path(__file__).resolve().parents[1]).returncode:
+        raise SystemExit("build: cargo build --locked failed (its error is above); nothing started")
     if shutil.which("bwrap"):
         os.environ["VIBECONSOLE_CHECK_IN_BWRAP"] = "1"
         os.execvp("bwrap", ["bwrap", "--dev-bind", "/", "/", "--unshare-net", "--tmpfs", "/dev/input",
