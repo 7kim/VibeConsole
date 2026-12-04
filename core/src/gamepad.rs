@@ -2082,6 +2082,9 @@ enum Raw {
     Motion(Motion),
     Kind(Kind),
 }
+#[cfg(any(test, feature = "fakes"))]
+const STAND_IN_NAME: &str = "Stand-in controller";
+
 pub struct Pad {
     /// None only for a stand-in ([`Pad::stand_in`]): no controller is opened.
     gilrs: Option<gilrs::Gilrs>,
@@ -2182,7 +2185,7 @@ impl Pad {
         let input = Input {
             raw,
             time: std::time::SystemTime::now(),
-            name: "Stand-in controller".into(),
+            name: STAND_IN_NAME.into(),
         };
         self.queued.as_mut().expect("a stand-in").push_back(input);
     }
@@ -2513,6 +2516,10 @@ impl Pad {
             .collect()
     }
     pub fn connected(&self) -> Vec<String> {
+        #[cfg(any(test, feature = "fakes"))]
+        if self.queued.is_some() {
+            return vec![STAND_IN_NAME.into()];
+        }
         self.gilrs
             .iter()
             .flat_map(gilrs::Gilrs::gamepads)
