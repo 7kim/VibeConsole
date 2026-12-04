@@ -1324,12 +1324,13 @@ pub fn uses_of(config: &Config, names: &dyn Fn(&crate::actions::Action) -> bool)
         .filter(|m| gone(&m.action))
         .map(label)
         .collect::<Vec<_>>();
-    // v7.9 ticket 68: next-prompt: steps of an emptied prompt sequence go too (dry run).
+    // v7.9 ticket 68: next-prompt: steps of an emptied prompt sequence go too (dry run);
+    // ticket 129: and steps that do what goes, in saved step sequences.
     let mut rest = config.clone();
     rest.mappings.retain(|m| !gone(&m.action));
     (rest.profiles.iter_mut()).for_each(|p| p.mappings.retain(|m| !gone(&m.action)));
     // A dry run fails only where clear_uses' own save would; that names the stage.
-    let next_gone = drop_steps(&mut rest, &|s| next_prompt_of(s, &emptied)).unwrap_or_default();
+    let next_gone = drop_steps(&mut rest, &|s| step_goes(s, &gone, &emptied)).unwrap_or_default();
     for profile in &config.profiles {
         uses.extend(
             (profile.mappings.iter())
@@ -1362,12 +1363,20 @@ pub fn clear_uses(
         steps.retain(|step| !names(step));
     }
     config.sequences.retain(|(_, steps)| !steps.is_empty());
-    // v7.9 ticket 68: and the next-prompt: steps of an emptied prompt sequence.
-    drop_steps(config, &|s| next_prompt_of(s, &emptied))?;
+    // v7.9 ticket 68: and the next-prompt: steps of an emptied prompt sequence; ticket 129:
+    // and steps that do what goes.
+    drop_steps(config, &|s| step_goes(s, &gone, &emptied))?;
     Ok(())
 }
-fn next_prompt_of(step: &crate::actions::Step, sequences: &[String]) -> bool {
-    matches!(step, crate::actions::Step::NextPrompt(n) if sequences.contains(n))
+/// A step that sends the next prompt of an emptied prompt sequence, or does what goes.
+fn step_goes(
+    step: &crate::actions::Step,
+    gone: &dyn Fn(&crate::actions::Action) -> bool,
+    emptied: &[String],
+) -> bool {
+    use crate::actions::Step;
+    matches!(step, Step::NextPrompt(n) if emptied.contains(n))
+        || matches!(step, Step::Do(action) if gone(action))
 }
 /// The controls whose action `gone` matches are cleared: removed, except a built-in Xbox
 /// default, which is silenced (saved as no action) so it doesn't come back in their place.

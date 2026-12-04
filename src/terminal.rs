@@ -40102,6 +40102,72 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 129: deleting a prompt lists and removes the steps that send it in saved
+    /// step sequences; one left empty goes, with the run: steps that run it, in one save; the
+    /// file goes after.
+    #[test]
+    fn deleting_a_prompt_clears_its_steps_in_saved_step_sequences() {
+        use crate::actions::{Action, Step, Target};
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-prompt-steps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prompts = dir.join("prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::write(prompts.join("review"), "Review it.\n").unwrap();
+        let path = dir.join("mappings.tsv");
+        let send = || {
+            Step::Do(Action::Prompt {
+                file: "review".into(),
+                target: Target::Agent("claude".into()),
+                enter: false,
+            })
+        };
+        let mut config = mappings::Config::default();
+        config.step_sequences = vec![
+            ("daily".into(), vec![send()]),
+            ("weekly".into(), vec![send(), Step::Wait(100)]),
+        ];
+        config.mappings = vec![
+            Mapping::new_action(
+                Control::from_note(10, 36).unwrap(),
+                mappings::Input::Pad,
+                Action::Sequence(vec![Step::Run("daily".into()), Step::Wait(100)]),
+            )
+            .unwrap(),
+        ];
+        mappings::save_config(&path, &config).unwrap();
+        let mut ui = Script {
+            keys: [Enter, Down, Down, Enter, Down, Enter, Escape].into(),
+            ..Default::default()
+        };
+        prompts_menu(&mut ui, &path).unwrap();
+        let screens = ui.screens.join("\n----\n");
+        assert!(ui.keys.is_empty(), "{screens}");
+        let asked = screens
+            .split("\n----\n")
+            .find(|s| s.contains("Delete prompt review?"))
+            .unwrap();
+        for used in [
+            "step sequence daily (left with no steps, deleted)",
+            "step sequence weekly step 1",
+            "Program 1 Note ch10 #36 (Program 1 unverified) step 1",
+        ] {
+            assert!(asked.contains(used), "{used}: {asked}");
+        }
+        assert!(!prompts.join("review").exists(), "{screens}");
+        let saved = mappings::load_config(&path).unwrap();
+        assert_eq!(
+            saved.step_sequences,
+            [("weekly".into(), vec![Step::Wait(100)])]
+        );
+        assert_eq!(
+            saved.mappings[0].action,
+            Action::Sequence(vec![Step::Wait(100)])
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 56: Delete also lists each saved preset that names the prompt, and a
     /// preset it can't read, as unreadable; presets are only read: every preset file is the
     /// same after the delete, which still goes through.
