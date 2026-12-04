@@ -285,6 +285,20 @@ struct Shared {
 /// The sessions this process started (the one holding the owner lock runs Ensure agent).
 static SESSIONS: Mutex<BTreeMap<String, Session>> = Mutex::new(BTreeMap::new());
 
+/// v7.9 ticket 149: whether this process holds a live server for `agent` (its child still
+/// runs, its connection is open). None while a start, stop or prompt holds the sessions:
+/// a screen drawing never waits on them.
+pub fn running(agent: &str) -> Option<bool> {
+    let mut sessions = match SESSIONS.try_lock() {
+        Ok(sessions) => sessions,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(sessions.get_mut(agent).is_some_and(|s| {
+        matches!(s.child.try_wait(), Ok(None)) && !s.shared.closed.load(Ordering::SeqCst)
+    }))
+}
+
 /// Ensure agent for an app-server agent: its running session, else a new server and thread in
 /// `folder`. Returns the thread id and whether it started now.
 pub fn ensure(agent: &str, folder: &str, cancelled: &dyn Fn() -> bool) -> Result<(String, bool)> {
@@ -1085,6 +1099,19 @@ mod tests {
             assert!(!thread_path(&dir, "cx").exists(), "nothing saved");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 149: no session is not running; a start or prompt holding the sessions
+    /// gives "unknown" at once, never a wait.
+    #[test]
+    fn running_never_waits_on_a_start() {
+        // Another test may hold the sessions for an instant: then None, never Some(true).
+        assert_ne!(running("nobody-149"), Some(true));
+        let held = SESSIONS.lock().unwrap();
+        let since = Instant::now();
+        assert_eq!(running("nobody-149"), None);
+        assert!(since.elapsed() < Duration::from_millis(100));
+        drop(held);
     }
 
     /// v7.9 ticket 144: the server closing the connection (it crashed or was stopped) ends the

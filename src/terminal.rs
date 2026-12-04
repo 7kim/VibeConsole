@@ -10354,6 +10354,15 @@ impl AgentRow {
 /// v7.9 ticket 02: an agent's own state file. Only a tmux agent's hooks write it, so only
 /// there does no file mean not running; Orca and herdr places decide the rest.
 fn agent_state(agent: &mappings::Agent) -> &'static str {
+    // v7.9 ticket 149: an app-server agent runs only while this process holds its server;
+    // while a start or prompt is under way, what its turns last reported (no file: not-running).
+    if agent.host == mappings::Host::AppServer {
+        match crate::app_server::running(&agent.name) {
+            Some(false) => return "not-running",
+            None => return crate::status::read(&agent.name),
+            Some(true) => {}
+        }
+    }
     match crate::status::read(&agent.name) {
         "not-running" if agent.host != mappings::Host::Tmux => "idle",
         state => state,
@@ -35986,6 +35995,40 @@ mod tests {
         );
         assert!(
             screens.contains(&format!("cx | app-server codex in {work}")),
+            "{screens}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 149: an app-server agent this process holds no live server for shows
+    /// not-running in Agents, never idle; never a guess from an old state file.
+    #[test]
+    fn an_app_server_agent_with_no_server_shows_not_running() {
+        let dir = std::env::temp_dir().join(format!("vibeconsole-as-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let work = std::env::temp_dir().to_str().unwrap().to_owned(); // short: the row fits
+        let mut config = mappings::Config::default();
+        config.agents = vec![mappings::Agent {
+            name: "cx-149".into(),
+            launch: "codex".into(),
+            window: "cx-149".into(),
+            dir: Some(work.clone()),
+            octave: 1,
+            host: mappings::Host::AppServer,
+        }];
+        mappings::save_config(&path, &config).unwrap();
+        let mut ui = Script {
+            keys: vec![Key::Escape].into(),
+            ..Default::default()
+        };
+        agents_menu(&mut ui, &path).unwrap();
+        let screens = ui.screens.join("\n----\n");
+        assert!(
+            screens.contains(&format!(
+                "cx-149 | app-server codex in {work} | not-running"
+            )),
             "{screens}"
         );
         std::fs::remove_dir_all(dir).unwrap();
