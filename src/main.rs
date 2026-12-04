@@ -3,8 +3,8 @@ mod runtime;
 mod terminal;
 use mappings::{config_path, load};
 use vibeconsole_core::{
-    Control, Detector, Event, Message, ReleaseType, actions, feedback, gamepad, input_port,
-    keyboard, mappings, midi, motion, recording, screen, speed, status, usage, wake,
+    Control, Detector, Event, Message, ReleaseType, actions, app_server, feedback, gamepad,
+    input_port, keyboard, mappings, midi, motion, recording, screen, speed, status, usage, wake,
 };
 
 pub use vibeconsole_core::{Result, note};

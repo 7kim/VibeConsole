@@ -30,6 +30,11 @@ pub fn socket_path(dir: &Path, agent: &str) -> PathBuf {
 pub fn thread_path(dir: &Path, agent: &str) -> PathBuf {
     dir.join(format!("thread-{agent}"))
 }
+/// v7.9 ticket 143: the agent's saved thread id, when it is a valid one.
+pub fn saved_thread(dir: &Path, agent: &str) -> Option<String> {
+    let text = std::fs::read_to_string(thread_path(dir, agent)).ok()?;
+    Some(text.trim().to_owned()).filter(|id| valid_thread(id))
+}
 
 /// `initialize`, `initialized`, then `thread/start` in `cwd` (workspace-write, never asks,
 /// kept on disk). The thread id is checked, then saved atomically in `dir`; nothing is saved
