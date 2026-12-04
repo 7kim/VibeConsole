@@ -107,7 +107,7 @@ pub fn one_turn(
 }
 
 /// A request, then its reply; notifications before it are noted.
-fn call(
+pub(crate) fn call(
     from: &Receiver<std::io::Result<String>>,
     to: &mut impl Write,
     id: i64,
@@ -133,7 +133,7 @@ fn call(
     }
 }
 
-fn send(to: &mut impl Write, message: &Value, stage: &str) -> crate::Result<()> {
+pub(crate) fn send(to: &mut impl Write, message: &Value, stage: &str) -> crate::Result<()> {
     writeln!(to, "{message}")
         .and_then(|()| to.flush())
         .map_err(|e| format!("{stage}: write: {e}").into())

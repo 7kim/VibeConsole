@@ -47,8 +47,9 @@ pub const MAPPINGS_VERSION: u64 = 10;
 /// v9 (v7.9 ticket 32) adds `hard_press`, each MIDI device's hard-press level; older files
 /// have none (every device at 100).
 pub const DEVICES_VERSION: u64 = 9;
-/// agents.json: v2 (v7.8 ticket 47) adds `agent_installer`; v1 files load Auto.
-pub const AGENTS_VERSION: u64 = 2;
+/// agents.json: v2 (v7.8 ticket 47) adds `agent_installer`; v1 files load Auto. v3 (v7.9
+/// ticket 141) adds host `app-server`; v2 files load unchanged.
+pub const AGENTS_VERSION: u64 = 3;
 /// The files, in the order they are applied: each one's references (variables, MIDI
 /// devices, idle settings) are in place before it is checked.
 pub const FILES: [&str; 5] = [
@@ -2436,7 +2437,7 @@ mod tests {
         assert_eq!(mappings::load_config(&path).unwrap(), config);
         let file = dir.join("agents.json");
         let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(saved["version"], 2);
+        assert_eq!(saved["version"], AGENTS_VERSION);
         assert_eq!(saved["agent_installer"], "npm");
         let mut v1 = saved.clone();
         v1["version"] = 1.into();
@@ -2450,6 +2451,64 @@ mod tests {
         fs::write(&file, serde_json::to_string_pretty(&bad).unwrap()).unwrap();
         let error = mappings::load_config(&path).unwrap_err().to_string();
         assert!(error.contains("agent_installer"), "{error}");
+    }
+
+    /// v7.9 ticket 141: agents.json v3 saves host app-server; a v2 file loads unchanged.
+    /// app-server with a non-Codex launch, or with no folder, is refused naming the agent,
+    /// and the last valid file stays.
+    #[test]
+    fn agents_json_v3_has_app_server_and_v2_loads_unchanged() {
+        let dir = folder("app-server-host");
+        let path = dir.join("mappings.tsv");
+        let config = changed();
+        mappings::save_config(&path, &config).unwrap();
+        let file = dir.join("agents.json");
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["version"], 3);
+        let mut v2 = saved.clone();
+        v2["version"] = 2.into();
+        fs::write(&file, serde_json::to_string_pretty(&v2).unwrap()).unwrap();
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+
+        let mut cx = mappings::Agent::new("cx", "codex", "cx").unwrap();
+        cx.host = mappings::Host::AppServer;
+        cx.dir = Some("/work".into());
+        let mut with = config.clone();
+        with.agents.push(cx.clone());
+        mappings::save_config(&path, &with).unwrap();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            saved["agents"].as_array().unwrap().last().unwrap()["host"],
+            "app-server"
+        );
+        assert_eq!(mappings::load_config(&path).unwrap(), with);
+
+        // Each refused at load (the file edited by hand) and at save, naming the agent.
+        let good = fs::read_to_string(&file).unwrap();
+        let mut not_codex = with.clone();
+        not_codex.agents.last_mut().unwrap().launch = "claude".into();
+        let mut no_folder = with.clone();
+        no_folder.agents.last_mut().unwrap().dir = None;
+        for (bad, says) in [
+            (not_codex, "app-server agent cx: only a Codex launch"),
+            (no_folder, "app-server agent cx needs a folder"),
+        ] {
+            let save = mappings::save_config(&path, &bad).unwrap_err().to_string();
+            assert!(save.contains(says), "{save}");
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                good,
+                "the last valid file stays"
+            );
+            let mut text: Value = serde_json::from_str(&good).unwrap();
+            let last = text["agents"].as_array_mut().unwrap().last_mut().unwrap();
+            last["launch"] = bad.agents.last().unwrap().launch.clone().into();
+            last["dir"] = json!(bad.agents.last().unwrap().dir);
+            fs::write(&file, text.to_string()).unwrap();
+            let load = mappings::load_config(&path).unwrap_err().to_string();
+            assert!(load.contains(says), "{load}");
+            fs::write(&file, &good).unwrap();
+        }
     }
 
     /// Ticket 194: a v34 and an older `mappings.tsv` move into settings.json once, equal to

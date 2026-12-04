@@ -1876,6 +1876,8 @@ pub fn map_agents_request(
             Host::Herdr => crate::actions::Action::HerdrFocus(agent.name.clone()),
             // v7.7 ticket 182
             Host::Tmux => crate::actions::Action::TmuxJump(agent.window.clone()),
+            // v7.9 ticket 141: no jump yet; ticket 143 opens its thread in Codex's terminal.
+            Host::AppServer => continue,
         };
         actions += &format!("- jump to {}: {}\n", agent.name, action.encode());
     }
@@ -3197,6 +3199,8 @@ pub enum Host {
     Tmux,
     Orca,
     Herdr,
+    /// v7.9 ticket 141: a Codex session VibeConsole runs through `codex app-server`.
+    AppServer,
 }
 impl Host {
     pub fn text(self) -> &'static str {
@@ -3204,14 +3208,16 @@ impl Host {
             Self::Tmux => "tmux",
             Self::Orca => "orca",
             Self::Herdr => "herdr",
+            Self::AppServer => "app-server",
         }
     }
     pub(crate) fn parse(text: &str) -> Result<Self> {
-        [Self::Tmux, Self::Orca, Self::Herdr]
+        [Self::Tmux, Self::Orca, Self::Herdr, Self::AppServer]
             .into_iter()
             .find(|h| h.text() == text)
             .ok_or_else(|| {
-                format!("unknown agent host {text:?}; expected tmux, orca or herdr").into()
+                format!("unknown agent host {text:?}; expected tmux, orca, herdr or app-server")
+                    .into()
             })
     }
 }
@@ -3351,6 +3357,14 @@ pub(crate) fn validate_agents(agents: &[Agent]) -> Result<()> {
             Host::Herdr if !herdr_name(&agent.name) => {
                 return Err(format!(
                     "herdr agent {}: herdr names are lowercase letters, digits, _ and -",
+                    agent.name
+                )
+                .into());
+            }
+            // The server runs `codex app-server`; launch flags would be dropped, so none.
+            Host::AppServer if agent.launch != "codex" => {
+                return Err(format!(
+                    "app-server agent {}: only a Codex launch (codex, no flags) can run on app-server",
                     agent.name
                 )
                 .into());
@@ -4825,6 +4839,16 @@ pub fn serialize_config(config: &Config) -> Result<String> {
         return Err("tuning: lower the trigger fire point before assigning a hard press".into());
     }
     validate_agents(&config.agents)?;
+    // v7.9 ticket 141: the app-server runs its thread in the agent's folder.
+    for agent in config.agents.iter().filter(|a| a.host == Host::AppServer) {
+        if config.agent_directory(agent)?.is_none() {
+            return Err(format!(
+                "app-server agent {} needs a folder; set one in Settings or Agents",
+                agent.name
+            )
+            .into());
+        }
+    }
     validate_variables(&config.env, "startup")?;
     validate_variables(&config.vars, "user")?;
     config.validate_references()?;
