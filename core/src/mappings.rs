@@ -1487,6 +1487,16 @@ pub fn rename_step_sequence(config: &mut Config, old: &str, new: &str) -> Result
     }
     Ok(())
 }
+/// v7.9 ticket 128: every next-prompt: step naming saved prompt sequence `old` names `new`.
+pub fn rename_next_prompt_steps(config: &mut Config, old: &str, new: &str) {
+    for (_, steps) in step_lists(config) {
+        for step in steps.iter_mut() {
+            if matches!(step, crate::actions::Step::NextPrompt(n) if n == old) {
+                *step = crate::actions::Step::NextPrompt(new.to_owned());
+            }
+        }
+    }
+}
 /// v7 ticket 115: an Xbox program name is one printable line of at most 32 characters, with
 /// no tab, and not a lone `-` (which means "no name").
 pub(crate) fn validate_xbox_names(names: &[String]) -> Result<()> {

@@ -18019,6 +18019,8 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                     .iter_mut()
                     .flat_map(|p| p.mappings.iter_mut())
                     .for_each(rename);
+                // v7.9 ticket 128: and the next-prompt: steps that name it.
+                mappings::rename_next_prompt_steps(&mut config, &name, &new);
                 mappings::save_config(path, &config)
             }
             Some(2) => {
@@ -18026,7 +18028,12 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 // sequence in one atomic save.
                 let gone = Action::SavedSequence(name.clone());
                 let names = |a: &Action| *a == gone;
-                let users = mappings::uses_of(&config, &names);
+                let mut users = mappings::uses_of(&config, &names);
+                // v7.9 ticket 128: its next-prompt: steps go too, listed with the rest.
+                let mut next = config.clone();
+                mappings::clear_uses(&mut next, &names).map_err(stage("validation"))?;
+                let sends = |s: &crate::actions::Step| matches!(s, crate::actions::Step::NextPrompt(n) if *n == name);
+                users.extend(mappings::drop_steps(&mut next, &sends).map_err(stage("validation"))?);
                 if question(
                     ui,
                     &format!(
@@ -18039,9 +18046,8 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 {
                     return Ok(());
                 }
-                mappings::clear_uses(&mut config, &names).map_err(stage("validation"))?;
-                config.sequences.retain(|(n, _)| *n != name);
-                mappings::save_config(path, &config).map_err(stage("config save"))?;
+                next.sequences.retain(|(n, _)| *n != name);
+                mappings::save_config(path, &next).map_err(stage("config save"))?;
                 if !users.is_empty() {
                     ui.applied().map_err(stage("controller I/O"))?;
                 }
@@ -40008,6 +40014,85 @@ mod tests {
             assert!(screens.contains(used), "{used}: {screens}");
         }
         assert!(!prompts.join("review").exists(), "{screens}");
+        let saved = mappings::load_config(&path).unwrap();
+        assert!(saved.sequences.is_empty() && saved.step_sequences.is_empty());
+        assert_eq!(
+            saved.mappings[0].action,
+            Action::Sequence(vec![Step::Wait(100)])
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 128: renaming a saved prompt sequence renames the next-prompt: steps that
+    /// name it; deleting it lists them, Cancel changes nothing, Delete removes them (a step
+    /// sequence left empty goes, a control keeps its other steps) with the sequence.
+    #[test]
+    fn renaming_or_deleting_a_prompt_sequence_follows_its_next_prompt_steps() {
+        use crate::actions::{Action, Step, Target};
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-next-follows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::Config::default();
+        config.sequences = vec![(
+            "notes".into(),
+            vec![Action::Prompt {
+                file: "review".into(),
+                target: Target::Agent("claude".into()),
+                enter: false,
+            }],
+        )];
+        let next = |name: &str| Step::NextPrompt(name.into());
+        config.step_sequences = vec![("daily".into(), vec![next("notes")])];
+        config.mappings = vec![
+            Mapping::new_action(
+                Control::from_note(10, 36).unwrap(),
+                mappings::Input::Pad,
+                Action::Sequence(vec![next("notes"), Step::Wait(100)]),
+            )
+            .unwrap(),
+        ];
+        mappings::save_config(&path, &config).unwrap();
+        let run = |keys: Vec<Key>| {
+            let mut ui = Script {
+                keys: keys.into(),
+                ..Default::default()
+            };
+            sequence_choice(&mut ui, &path, 0).unwrap();
+            let screens = ui.screens.join("\n----\n");
+            assert!(ui.keys.is_empty(), "{screens}");
+            assert!(!screens.contains("Not saved"), "{screens}");
+            screens
+        };
+        // Rename notes → standup.
+        let mut keys = vec![Down, Enter]; // Rename
+        keys.extend(std::iter::repeat_n(Backspace, 5));
+        keys.extend(typed("standup"));
+        keys.push(Enter);
+        run(keys);
+        let saved = mappings::load_config(&path).unwrap();
+        assert_eq!(saved.sequences[0].0, "standup");
+        assert_eq!(
+            saved.step_sequences,
+            [("daily".into(), vec![next("standup")])]
+        );
+        assert_eq!(
+            saved.mappings[0].action,
+            Action::Sequence(vec![next("standup"), Step::Wait(100)])
+        );
+        // Delete lists both steps; Cancel changes nothing.
+        let before = config_bytes(&path);
+        let screens = run(vec![Down, Down, Enter, Enter]); // Delete, Cancel
+        for used in [
+            "step sequence daily (left with no steps, deleted)",
+            "Program 1 Note ch10 #36 (Program 1 unverified) step 1",
+        ] {
+            assert!(screens.contains(used), "{used}: {screens}");
+        }
+        assert_eq!(config_bytes(&path), before, "Cancel changes nothing");
+        run(vec![Down, Down, Enter, Down, Enter]); // Delete, Delete
         let saved = mappings::load_config(&path).unwrap();
         assert!(saved.sequences.is_empty() && saved.step_sequences.is_empty());
         assert_eq!(
