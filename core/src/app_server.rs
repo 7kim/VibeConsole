@@ -33,15 +33,44 @@ pub fn thread_path(dir: &Path, agent: &str) -> PathBuf {
     dir.join(format!("thread-{agent}"))
 }
 /// v7.9 ticket 151: what Live shows for an agent whose last turn failed, after its name.
-pub const TURN_FAILED: &str = "turn/completed: the turn failed";
+const TURN_FAILED: &str = "turn/completed: the turn failed";
 /// Marks the agent's last turn failed (only that: no agent text); its next turn/started, or
 /// the connection closing (not-running), removes it.
 fn failed_path(dir: &Path, agent: &str) -> PathBuf {
     dir.join(format!("failed-{agent}"))
 }
-/// v7.9 ticket 151: whether the agent's last turn failed.
-pub fn turn_failed(dir: &Path, agent: &str) -> bool {
-    crate::mappings::simple_name(agent) && failed_path(dir, agent).exists()
+/// v7.9 ticket 153: the agent's last turn, numbers only: the thread's token total at its end
+/// (Codex's `tokenUsage.total` counts the whole thread, 5 Dec) and its duration in ms, each
+/// "?" when the turn didn't report it. Gone with the connection, like the state.
+fn last_turn_path(dir: &Path, agent: &str) -> PathBuf {
+    dir.join(format!("turn-{agent}"))
+}
+/// What Live shows after the agent's name: its last turn ("last turn 2.1 s · thread 9025
+/// tokens", ticket 153) and whether it failed (ticket 151). A file that isn't two numbers shows nothing.
+pub fn turn_notes(dir: &Path, agent: &str) -> Vec<String> {
+    if !crate::mappings::simple_name(agent) {
+        return Vec::new();
+    }
+    let mut notes = Vec::new();
+    let text = std::fs::read_to_string(last_turn_path(dir, agent)).unwrap_or_default();
+    // Some(None) for "?", None for anything but a number.
+    let number = |w: &str| match w {
+        "?" => Some(None),
+        w => w.parse::<u64>().ok().map(Some),
+    };
+    if let [tokens, ms] = text.split_whitespace().collect::<Vec<_>>()[..]
+        && let (Some(tokens), Some(ms)) = (number(tokens), number(ms))
+    {
+        notes.push(format!(
+            "last turn {} s · thread {} tokens",
+            ms.map_or("?".into(), |ms| format!("{:.1}", ms as f64 / 1000.0)),
+            tokens.map_or("?".into(), |t| t.to_string())
+        ));
+    }
+    if failed_path(dir, agent).exists() {
+        notes.push(TURN_FAILED.into());
+    }
+    notes
 }
 /// v7.9 ticket 143: the agent's saved thread id, when it is a valid one.
 pub fn saved_thread(dir: &Path, agent: &str) -> Option<String> {
@@ -171,7 +200,8 @@ impl FilterNull for Value {
 
 /// What a notification does to the agent's state: `turn/started` thinking; `turn/completed`
 /// finished (completed), idle (interrupted, failed, or another status, noted naming its stage).
-/// A failed turn is marked for Live ([`turn_failed`]) until the next `turn/started`.
+/// A failed turn is marked for Live ([`turn_notes`]) until the next `turn/started`; every
+/// turn's token total (`thread/tokenUsage/updated`) and duration are kept as its last turn.
 /// Every turn's end clears `running`; `turn/started` keeps the turn's id (ticket 144: quit
 /// interrupts it). The connection closing (the server exited, or its messages broke) leaves
 /// the agent not-running and marks the session closed; nothing is written after that.
@@ -180,10 +210,17 @@ fn turn_events(
     agent: String,
     shared: Arc<Shared>,
 ) -> impl FnMut(Value) + Send + 'static {
+    // The thread's token total since this turn started; None until a tokenUsage reports it.
+    let mut tokens = None;
     move |message| {
         let mut turn = shared.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let state = match message["method"].as_str() {
+            Some("thread/tokenUsage/updated") => {
+                tokens = message["params"]["tokenUsage"]["total"]["totalTokens"].as_u64();
+                return;
+            }
             Some("turn/started") => {
+                tokens = None;
                 let id = message["params"]["turn"]["id"].as_str();
                 *turn = id.filter(|id| valid_thread(id)).map(str::to_owned);
                 let _ = std::fs::remove_file(failed_path(&dir, &agent));
@@ -194,12 +231,23 @@ fn turn_events(
                 *turn = None;
                 crate::status::forget_in(&dir, &agent);
                 let _ = std::fs::remove_file(failed_path(&dir, &agent));
+                let _ = std::fs::remove_file(last_turn_path(&dir, &agent));
                 shared.closed.store(true, Ordering::SeqCst);
                 return;
             }
             Some("turn/completed") => {
                 shared.running.store(false, Ordering::SeqCst);
                 *turn = None;
+                let word = |n: Option<u64>| n.map_or("?".into(), |n| n.to_string());
+                let ms = message["params"]["turn"]["durationMs"].as_u64();
+                let numbers = format!("{} {}\n", word(tokens), word(ms));
+                if let Err(e) =
+                    crate::actions::write_atomic(&last_turn_path(&dir, &agent), &numbers)
+                {
+                    crate::note(format_args!(
+                        "app-server agent {agent}: turn/completed: its tokens and duration: {e}"
+                    ));
+                }
                 match message["params"]["turn"]["status"].as_str() {
                     Some("completed") => "finished",
                     Some("interrupted") => "idle",
@@ -939,6 +987,51 @@ mod tests {
             .to_owned()
     }
 
+    /// v7.9 ticket 153: each turn's duration and the thread's token total are kept (the
+    /// numbers only) and shown; a number the turn didn't report is "?", never the last one's.
+    /// Ticket 151's failed turn shows beside it; the connection closing clears both.
+    #[test]
+    fn a_turns_tokens_and_duration_are_kept_and_shown() {
+        let dir = folder("app-server-tokens");
+        let mut events = turn_events(dir.clone(), "cx".into(), Arc::new(Shared::default()));
+        let turn = |method: &str, rest: &str| {
+            kept(&format!(r#"{{"method":"{method}","params":{{"threadId":"t-9","turn":{{"id":"u1"{rest}}}}}}}"#)).unwrap()
+        };
+        let tokens = |total: i64| {
+            kept(&format!(r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"t-9","turnId":"u1","tokenUsage":{{"last":{{"totalTokens":5}},"total":{{"cachedInputTokens":8000,"inputTokens":9000,"outputTokens":25,"totalTokens":{total}}}}}}}}}"#)).unwrap()
+        };
+        assert!(turn_notes(&dir, "cx").is_empty());
+        events(turn("turn/started", r#","status":"inProgress""#));
+        events(tokens(9025));
+        events(turn(
+            "turn/completed",
+            r#","status":"completed","durationMs":2100"#,
+        ));
+        assert_eq!(
+            turn_notes(&dir, "cx"),
+            ["last turn 2.1 s · thread 9025 tokens"]
+        );
+        events(turn("turn/started", r#","status":"inProgress""#));
+        events(turn("turn/completed", r#","status":"interrupted""#));
+        assert_eq!(turn_notes(&dir, "cx"), ["last turn ? s · thread ? tokens"]);
+        events(turn("turn/started", r#","status":"inProgress""#));
+        events(tokens(9100));
+        events(turn(
+            "turn/completed",
+            r#","status":"failed","durationMs":400"#,
+        ));
+        assert_eq!(
+            turn_notes(&dir, "cx"),
+            [
+                "last turn 0.4 s · thread 9100 tokens",
+                "turn/completed: the turn failed"
+            ]
+        );
+        events(json!({"method": CLOSED}));
+        assert!(turn_notes(&dir, "cx").is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 142: a prompt is a turn/start on the thread; turn/started gives thinking,
     /// turn/completed finished (completed) or idle (interrupted, failed); a second prompt
     /// while the turn runs is refused and sends nothing; an error reply names turn/start.
@@ -975,16 +1068,19 @@ mod tests {
         assert!(!running.load(Ordering::SeqCst), "the next prompt may go");
         events(notice("turn/completed", "interrupted"));
         assert_eq!(state(&dir), "idle");
-        assert!(!turn_failed(&dir, "cx"));
+        assert!(!failed_path(&dir, "cx").exists());
         events(notice("turn/started", "inProgress"));
         events(notice("turn/completed", "failed"));
         assert_eq!(state(&dir), "idle");
         // Ticket 151: Live names the failed turn's stage until the next turn starts.
-        assert!(turn_failed(&dir, "cx"));
+        assert!(failed_path(&dir, "cx").exists());
         events(notice("turn/completed", "interrupted"));
-        assert!(turn_failed(&dir, "cx"), "only a turn/started clears it");
+        assert!(
+            failed_path(&dir, "cx").exists(),
+            "only a turn/started clears it"
+        );
         events(notice("turn/started", "inProgress"));
-        assert!(!turn_failed(&dir, "cx"));
+        assert!(!failed_path(&dir, "cx").exists());
 
         // The filter keeps an error's code, never its text; a stale reply is skipped.
         let error = kept(r#"{"id":5,"error":{"code":-32600,"message":"quoting the thread"}}"#);
@@ -1221,7 +1317,7 @@ mod tests {
         );
         assert!(!dir.join("agent-cx").exists(), "not-running");
         assert!(
-            !turn_failed(&dir, "cx"),
+            !failed_path(&dir, "cx").exists(),
             "ticket 151: an old turn's failure goes with it"
         );
         assert!(!shared.running.load(Ordering::SeqCst));
