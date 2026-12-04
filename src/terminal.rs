@@ -2803,8 +2803,9 @@ impl Terminal {
     }
     /// v7.9 ticket 143: Codex's terminal on the app-server agent's thread, in tmux window
     /// vibe:<agent>: `codex resume --remote unix://<socket> <thread>`, each argument one
-    /// argument (tmux runs them without a shell). A window already open is selected. A plain
-    /// `codex resume` (a second process) is never run; nothing is typed into Codex.
+    /// argument (tmux runs them without a shell). A window already open is selected; one
+    /// started on another thread is reopened on the saved one only once asked (ticket 155).
+    /// A plain `codex resume` (a second process) is never run; nothing is typed into Codex.
     fn open_codex_terminal(&mut self, name: &str) -> Result<()> {
         #[cfg(test)]
         let dir = match &self.lookup_home {
@@ -2822,25 +2823,58 @@ impl Terminal {
                 .to_str()
                 .ok_or("codex resume: socket path is not UTF-8")?
         );
-        let list = [
-            "tmux",
-            "list-windows",
-            "-t",
-            "=vibe",
-            "-F",
-            "#{window_name}",
-        ];
+        // v7.9 ticket 155: each window's id, name and the command tmux started it with (what
+        // VibeConsole ran, never Codex's output): an open window is found by exact name.
+        let format = "#{window_id}\t#{window_name}\t#{pane_start_command}";
+        let list = ["tmux", "list-windows", "-t", "=vibe", "-F", format];
         let resume = ["codex", "resume", "--remote", &socket, &thread];
-        // `=` matches the names exactly: a dotted or all-digit name isn't a pane or an index.
-        let shown = match Ui::run(self, &list) {
-            // ponytail: an open window is shown as is; which thread it shows isn't checked
-            // (Codex's own screen says), so the notice doesn't name one.
-            Ok(out) if out.lines().any(|w| w == name) => {
-                let target = format!("=vibe:={name}");
-                Ui::run(self, &["tmux", "select-window", "-t", &target])?;
-                format!("Went to {name} (its open Codex window).")
+        let listed = Ui::run(self, &list);
+        let open = listed.as_deref().ok().and_then(|out| {
+            out.lines()
+                .filter_map(|line| line.split_once('\t'))
+                .find_map(|(id, rest)| {
+                    let (window, started) = rest.split_once('\t').unwrap_or((rest, ""));
+                    (window == name).then(|| (id.to_owned(), started.to_owned()))
+                })
+        });
+        let shown = match (listed, open) {
+            (_, Some((id, started))) => {
+                let shows = started
+                    .strip_prefix("codex resume --remote ")
+                    .and_then(|rest| rest.rsplit_once(' '))
+                    .map(|(_, shows)| shows);
+                let shown = match shows {
+                    Some(shows) if shows == thread => {
+                        format!("Went to {name} (its open Codex window on thread {thread}).")
+                    }
+                    Some(older) => {
+                        let asked = format!(
+                            "{name}'s Codex window shows an older thread ({older}): reopen it \
+                             on thread {thread}?"
+                        );
+                        let reopen = format!("Reopen on {thread}");
+                        // A dialog over the command list shows only with the list closed.
+                        let at_menu = std::mem::replace(&mut self.at_menu, false);
+                        let picked = question(self, &asked, &["Cancel".into(), reopen]);
+                        self.at_menu = at_menu;
+                        if picked? == Some(1) {
+                            let respawn = ["tmux", "respawn-window", "-k", "-t", &id];
+                            Ui::run(self, &[&respawn[..], &resume].concat())?;
+                            format!("Reopened {name}'s Codex window on thread {thread}.")
+                        } else {
+                            format!(
+                                "Went to {name} (its Codex window, still on the older thread {older})."
+                            )
+                        }
+                    }
+                    None => format!(
+                        "Went to {name} (its open window; which Codex thread it shows can't be told)."
+                    ),
+                };
+                Ui::run(self, &["tmux", "select-window", "-t", &id])?;
+                shown
             }
-            Ok(_) => Ui::run(
+            (Ok(_), None) => Ui::run(
                 self,
                 &[
                     &["tmux", "new-window", "-t", "=vibe:", "-n", name][..],
@@ -2850,7 +2884,7 @@ impl Terminal {
             )
             .map(|_| format!("Went to {name} (Codex's terminal on thread {thread})."))?,
             // No `vibe` session (or no tmux server): a new, detached session holds the window.
-            Err(_) => Ui::run(
+            (Err(_), None) => Ui::run(
                 self,
                 &[
                     &["tmux", "new-session", "-d", "-s", "vibe", "-n", name][..],
@@ -37059,11 +37093,15 @@ mod tests {
         std::fs::create_dir_all(dir.join("run")).unwrap();
         std::fs::write(dir.join("run/thread-cx"), "t-9\n").unwrap();
         ui.at_menu = true;
-        // `started`: how the step ends; None: a pause cancels it first.
-        let go = |ui: &mut Terminal, started: Option<bool>| {
+        // `started`: how the step ends; None: a pause cancels it first. `windows`: tmux's
+        // `list-windows` reply; `more`: keys after Live closes (a question's answer).
+        let go = |ui: &mut Terminal, started: Option<bool>, windows: &'static str, more: &[Key]| {
             ui.live_start = true;
+            let mut steps = vec![Step::Key(Key::Enter), Step::Key(Key::Escape)];
+            steps.extend(more.iter().map(|k| Step::Key(*k)));
             ui.script = Some(Play {
-                steps: [Key::Enter, Key::Escape].map(Step::Key).into(),
+                steps: steps.into(),
+                tmux_windows: windows,
                 ..Play::default()
             });
             assert_eq!(command_menu(ui).unwrap(), None);
@@ -37088,15 +37126,15 @@ mod tests {
             {
                 ui.take_results();
             }
-            ui.script.take().unwrap().ran
+            ui.script.take().unwrap()
         };
-        let cancelled = go(&mut ui, None);
+        let cancelled = go(&mut ui, None, "", &[]).ran;
         assert!(
             cancelled.is_empty(),
             "a cancelled start opens nothing: {cancelled:?}"
         );
         assert!(ui.codex_go_to.is_empty(), "and nothing opens later");
-        let failed = go(&mut ui, Some(false));
+        let failed = go(&mut ui, Some(false), "", &[]).ran;
         assert!(
             failed.is_empty(),
             "a failed start opens nothing: {failed:?}"
@@ -37107,17 +37145,59 @@ mod tests {
             ui.error
         );
         let socket = dir.join("run/app-server-cx.sock");
+        let list =
+            "tmux list-windows -t =vibe -F #{window_id}\t#{window_name}\t#{pane_start_command}";
+        let resume = format!("codex resume --remote unix://{} t-9", socket.display());
         assert_eq!(
-            go(&mut ui, Some(true)),
+            go(&mut ui, Some(true), "", &[]).ran,
             [
-                "tmux list-windows -t =vibe -F #{window_name}".to_owned(),
-                format!(
-                    "tmux new-window -t =vibe: -n cx codex resume --remote unix://{} t-9",
-                    socket.display()
-                ),
+                list.to_owned(),
+                format!("tmux new-window -t =vibe: -n cx {resume}")
             ]
         );
         assert_eq!(ui.notice, "Went to cx (Codex's terminal on thread t-9).");
+
+        // v7.9 ticket 155: its window is open. On the saved thread: selected by its id.
+        let open = |cmd: &str| -> &'static str { format!("@1\tw1\tbash\n@4\tcx\t{cmd}\n").leak() };
+        let current = open(&resume);
+        let ran = go(&mut ui, Some(true), current, &[]).ran;
+        assert_eq!(ran, [list, "tmux select-window -t @4"]);
+        assert_eq!(
+            ui.notice,
+            "Went to cx (its open Codex window on thread t-9)."
+        );
+        // On an older thread: asked first, opening on Cancel; Cancel leaves it as is.
+        let asked = "cx's Codex window shows an older thread (t-8): reopen it on thread t-9?";
+        let older = open(&resume.replace("t-9", "t-8"));
+        let play = go(&mut ui, Some(true), older, &[Key::Enter]);
+        let question = (play.screens.iter())
+            .map(|s| plain_rows(s).join("\n"))
+            .find(|s| s.contains(asked))
+            .expect("the question shows");
+        assert!(question.contains("> Cancel"), "opens on Cancel");
+        assert_eq!(play.ran, [list, "tmux select-window -t @4"]);
+        assert_eq!(
+            ui.notice,
+            "Went to cx (its Codex window, still on the older thread t-8)."
+        );
+        // Reopen: the window's command is replaced in place (same id and name), then shown.
+        let ran = go(&mut ui, Some(true), older, &[Key::Down, Key::Enter]).ran;
+        assert_eq!(
+            ran,
+            [
+                list.to_owned(),
+                format!("tmux respawn-window -k -t @4 {resume}"),
+                "tmux select-window -t @4".to_owned(),
+            ]
+        );
+        assert_eq!(ui.notice, "Reopened cx's Codex window on thread t-9.");
+        // A window VibeConsole didn't open this way: its thread can't be told, no guess.
+        let ran = go(&mut ui, Some(true), open("bash"), &[]).ran;
+        assert_eq!(ran, [list, "tmux select-window -t @4"]);
+        assert_eq!(
+            ui.notice,
+            "Went to cx (its open window; which Codex thread it shows can't be told)."
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
