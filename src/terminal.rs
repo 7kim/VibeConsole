@@ -5480,20 +5480,25 @@ impl Terminal {
     /// v7.7 ticket 160: one map cell `width` wide: a mark (◆ pressed in the last second or
     /// the layer button held now (v7.9 ticket 60),
     /// ▶ running, ● toggle on, · nothing mapped), the control's short name and its action's
-    /// short label (shortcuts as ⌃⇧⌥⌘).
+    /// short label (shortcuts as ⌃⇧⌥⌘). v7.9 ticket 114: a layer button (from the saved
+    /// `layers`) shows the layer it holds instead: its press only switches layers.
     fn map_cell(
         &self,
         name: &str,
         control: Option<Control>,
         mapped: &[Mapping],
+        layers: &[u8],
         width: usize,
     ) -> String {
-        let mapping = control.and_then(|c| mapped.iter().find(|m| m.control == c));
+        let layer = control.and_then(|c| crate::gamepad::layer_of(c, layers));
+        let mapping = control
+            .filter(|_| layer.is_none())
+            .and_then(|c| mapped.iter().find(|m| m.control == c));
         let now = Instant::now();
         let mark = match (control, mapping) {
-            // v7.9 ticket 60: the layer button held now (its press only switches layers; the map may still
-            // label it with an action, ticket 114).
+            // v7.9 ticket 60: the layer button held now (its press only switches layers).
             (Some(c), _) if self.layer_key == Some(c) => '◆',
+            _ if layer.is_some() => ' ',
             (_, None) => '·',
             (Some(c), Some(_))
                 if self.pressed.is_some_and(|(p, at)| {
@@ -5511,13 +5516,16 @@ impl Terminal {
             }
             _ => ' ',
         };
-        let label = mapping.map_or(String::new(), |m| {
-            m.action_label()
-                .replace("Ctrl+", "⌃")
-                .replace("Shift+", "⇧")
-                .replace("Alt+", "⌥")
-                .replace("Super+", "⌘")
-        });
+        let label = match layer {
+            Some(n) => format!("layer {n}"),
+            None => mapping.map_or(String::new(), |m| {
+                m.action_label()
+                    .replace("Ctrl+", "⌃")
+                    .replace("Shift+", "⇧")
+                    .replace("Alt+", "⌥")
+                    .replace("Super+", "⌘")
+            }),
+        };
         crate::screen::fit(&format!("{mark}{name} {label}"), width.saturating_sub(1)) + " "
     }
     /// v7.7 ticket 160: the controller map's rows: the Akai's shown bank (Pads 5–8 over 1–4,
@@ -5548,7 +5556,13 @@ impl Terminal {
                 rows.push(
                     line.iter()
                         .map(|&n| {
-                            self.map_cell(&format!("Pad {n}"), pad(n), &self.run_mappings, cell)
+                            self.map_cell(
+                                &format!("Pad {n}"),
+                                pad(n),
+                                &self.run_mappings,
+                                &[],
+                                cell,
+                            )
                         })
                         .collect(),
                 );
@@ -5561,7 +5575,13 @@ impl Terminal {
             rows.push(
                 (1..=8)
                     .map(|n| {
-                        self.map_cell(&format!("K{n}"), knob(n), &self.run_mappings, width / 8)
+                        self.map_cell(
+                            &format!("K{n}"),
+                            knob(n),
+                            &self.run_mappings,
+                            &[],
+                            width / 8,
+                        )
                     })
                     .collect(),
             );
@@ -5583,7 +5603,14 @@ impl Terminal {
                     line.iter()
                         .map(|spot| match spot {
                             Some((button, name)) => {
-                                self.map_cell(name, Some(Control::button(*button)), &layout, cell)
+                                let layers = &config.tuning.layers;
+                                self.map_cell(
+                                    name,
+                                    Some(Control::button(*button)),
+                                    &layout,
+                                    layers,
+                                    cell,
+                                )
                             }
                             None => " ".repeat(cell),
                         })
@@ -26210,6 +26237,47 @@ mod tests {
         assert!(ui.screen("").header.contains("Orca profile · focused"));
         ui.profile = None;
         assert!(ui.screen("").header.contains("| Default |"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 114: a layer button's map cell names its layer ("RB layer 3"), never the
+    /// built-in or saved action, on every viewed layer; other buttons keep their action label.
+    #[test]
+    fn controller_map_names_a_layer_buttons_layer() {
+        let (dir, mut ui, _ran, _) = configure_session("map-layer-label");
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::load_config(&path).unwrap();
+        config.tuning.layers = vec![4, 5]; // LB layer 2, RB layer 3
+        mappings::save_config(&path, &config).unwrap();
+        ui.read_view(Some(config.clone()));
+        for layer in 1..=3 {
+            ui.map_layer = layer;
+            let rows = ui.map_rows(&config, 120);
+            let grid = &rows[rows.iter().position(|r| r.starts_with("── Xbox")).unwrap()..];
+            let cell = |name: &str| {
+                let row = grid
+                    .iter()
+                    .find(|r| r.contains(&format!("{name} ")))
+                    .unwrap();
+                let at = row.find(&format!("{name} ")).unwrap();
+                row[at..].chars().take(15).collect::<String>()
+            };
+            assert!(
+                cell("RB").starts_with("RB layer 3 "),
+                "layer {layer}: {grid:?}"
+            );
+            assert!(
+                cell("LB").starts_with("LB layer 2 "),
+                "layer {layer}: {grid:?}"
+            );
+            assert!(
+                !grid.iter().any(|r| r.contains("⌃Tab")),
+                "layer {layer}: {grid:?}"
+            );
+            if layer == 1 {
+                assert!(cell("A").starts_with("A Enter"), "{grid:?}");
+            }
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
