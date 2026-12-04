@@ -3,7 +3,7 @@
 # dependencies = ["pyte"]
 # ///
 """v7.8 ticket 51: the real binary with the Akai and Xbox emulators together drives the shared
-program picker. Run after cargo build --locked: uv run scripts/emulate/check-program-pick.py
+program picker. Run: uv run scripts/emulate/check-program-pick.py
 
 Checks: /prog-select lists both devices' programs; picking the Xbox's "Editor" shows it in the
 header with the Akai still connected; the first Akai pad press after the pick records exactly

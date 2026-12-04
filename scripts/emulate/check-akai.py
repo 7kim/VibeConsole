@@ -3,7 +3,7 @@
 # dependencies = []
 # ///
 """v7.8 ticket 01: the real binary, run with --emulated, against the emulated Akai.
-Run after cargo build --locked: uv run scripts/emulate/check-akai.py
+Run: uv run scripts/emulate/check-akai.py
 
 Checks: a pad mapped to F1 shows on Live and output.log records F1 down and up; the program
 query verifies against the emulator's stored program; the login service is left as it was;

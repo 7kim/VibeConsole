@@ -1,5 +1,6 @@
 """The emulated run, for the emulator checks (v7.8 tickets 01, 02): start the real binary in a
-PTY with `--emulated <dir>`, read its screen, read what it recorded, stop it."""
+PTY with `--emulated <dir>`, read its screen, read what it recorded, stop it. Importing it
+builds the binary first (once per script run), so a run never tests stale code (v7.9 ticket 137)."""
 import fcntl
 import json
 import os
@@ -13,7 +14,10 @@ import termios
 import threading
 import time
 
-BINARY = Path(__file__).resolve().parents[2] / "target/debug/vibeconsole"
+ROOT = Path(__file__).resolve().parents[2]
+BINARY = ROOT / "target/debug/vibeconsole"
+if subprocess.run(["cargo", "build", "--locked"], cwd=ROOT).returncode:
+    raise SystemExit("build: cargo build --locked failed (its error is above); nothing started")
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][A-Z0-9]")
 
 
@@ -45,7 +49,6 @@ def without_bus(**extra):
 
 class Run:
     def __init__(self, directory, mappings, sandbox, command=(), tuning=None, devices=None, files=None):
-        assert BINARY.exists(), "build first: cargo build --locked"
         self.dir = Path(directory)
         config = self.dir / ".config/vibeconsole"
         config.mkdir(parents=True)
@@ -53,7 +56,7 @@ class Run:
             "version": 1, "vars": [], "profiles": [], "lock": None, "favourites": [], "sequences": [],
             "mappings": mappings}))
         if tuning or devices:  # the shipped devices.json with these values (v7.8 tickets 23, 51, 53)
-            shipped = json.loads((Path(__file__).resolve().parents[2] / "core/defaults/devices.json").read_text())
+            shipped = json.loads((ROOT / "core/defaults/devices.json").read_text())
             shipped["tuning"] |= tuning or {}
             devices = shipped | (devices or {})
             (config / "devices.json").write_text(json.dumps(devices))

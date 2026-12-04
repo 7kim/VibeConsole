@@ -3,8 +3,8 @@
 # dependencies = ["pyte"]
 # ///
 """v7.9 ticket 26: the real binary with the Xbox emulator, its screen in focus (the PTY sends the
-terminal's focus report, ESC [ I), driven from the controller while paused. Run after
-cargo build --locked: uv run scripts/emulate/check-controller-menus.py
+terminal's focus report, ESC [ I), driven from the controller while paused. Run:
+uv run scripts/emulate/check-controller-menus.py
 
 Checks: RB and LB page the tabs; Ⓑ on the tab menu never quits; on /configure the D-pad moves
 the cursor and A opens Learn an Xbox button; B held one second leaves Learn and Detect, a B tap
