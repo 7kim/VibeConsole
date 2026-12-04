@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+if [ "$1" = remove ] && [ -S /run/udev/control ] && command -v udevadm >/dev/null; then
+    if ! udevadm control --reload-rules ||
+        { [ -e /sys/class/misc/uinput ] && ! udevadm trigger --action=add --settle /sys/class/misc/uinput; }; then
+        echo 'vibeconsole (uinput): could not refresh udev rules. Restart Linux to apply the change.' >&2
+    fi
+fi

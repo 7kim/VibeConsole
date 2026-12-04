@@ -1,0 +1,2 @@
+# Apply the active user's ACL through systemd's 73-seat-late.rules.
+SUBSYSTEM=="misc", KERNEL=="uinput", TAG+="uaccess"
