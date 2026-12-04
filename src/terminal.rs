@@ -17155,13 +17155,17 @@ fn mapping_label(
     program: Option<&(u8, crate::feedback::Payload)>,
     agents: Option<&[mappings::Agent]>,
 ) -> String {
+    // v7.9 ticket 193: the marks lead, so a narrow pane cuts the label, never the mark.
+    let marks = action_marks(mapping, agents);
+    let marks = marks.trim_start_matches(' ').trim_start_matches("| ");
     format!(
-        "{} | {} | {} | {}{}{} | {} | Feedback: {}",
+        "{}{}{} | {} | {} | {}{} | {} | Feedback: {}",
+        marks,
+        if marks.is_empty() { "" } else { " | " },
         mappings::program_label(mapping.context),
         mapping.name(program),
         mapping.input_description(),
         mapping.action_label(),
-        action_marks(mapping, agents),
         if mapping.status {
             " | Status feedback"
         } else {
@@ -22379,6 +22383,62 @@ mod tests {
         assert!(saved.profile("Orca").unwrap().mappings.is_empty());
         assert_eq!(saved.mappings, [guide("F5")], "the Default's is untouched");
         assert_eq!(ui.applied, 1, "held keys released (a transition)");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 193: at 80 columns the saved-assignment list still shows a long row's
+    /// INVALID and RISKY marks: the label is cut, never the mark.
+    #[test]
+    fn saved_list_marks_stay_visible_at_80_columns() {
+        use crate::actions::{Action, Target};
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-marks-193-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("prompts")).unwrap();
+        let path = dir.join("mappings.tsv");
+        let prompt = |pad: u8, file: &str, target: Target| {
+            std::fs::write(dir.join("prompts").join(file), "Review this change.\n").unwrap();
+            let action = Action::Prompt {
+                file: file.into(),
+                target,
+                enter: false,
+            };
+            Mapping::new_action(
+                Control::from_note(vibeconsole_core::PAD_CHANNEL, 35 + pad).unwrap(),
+                mappings::Input::Pad,
+                action,
+            )
+            .unwrap()
+        };
+        let removed = prompt(1, "review-the-whole-change", Target::Agent("gone".into()));
+        let mut risky = prompt(
+            2,
+            "review-the-whole-change-again",
+            Target::Focused { shift: true },
+        );
+        risky.risky = true;
+        let mut current = vec![removed, risky];
+        mappings::save(&path, &current).unwrap();
+        let before = config_bytes(&path);
+        let mut ui = Script {
+            keys: [Tab, Enter, Escape, Escape].into(), // Edit saved assignment's list; leave
+            ..Default::default()
+        };
+        configure(&mut ui, &path, &mut current).unwrap();
+        let screens = ui.screens.join("\n----\n");
+        assert!(ui.keys.is_empty(), "keys left: {:?}\n{screens}", ui.keys);
+        let list = (ui.screens.iter())
+            .find(|s| s.contains("Note ch10 #37"))
+            .unwrap_or_else(|| panic!("no saved list:\n{screens}"));
+        let row = |pad: &str| {
+            (list.lines())
+                .find(|l| l.contains(pad))
+                .unwrap_or_else(|| panic!("no row for {pad}:\n{list}"))
+        };
+        assert!(row("#36").contains("[INVALID: agent removed]"), "{list}");
+        assert!(row("#37").contains("RISKY: hold 1 s"), "{list}");
+        assert_eq!(config_bytes(&path), before, "only drawing changes");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
