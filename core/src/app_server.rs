@@ -268,9 +268,17 @@ fn turn(
 
 /// A prompt for a running app-server agent (Ensure agent ran first).
 pub fn send_turn(agent: &str, text: &str) -> Result<()> {
-    let mut sessions = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
-    let session =
-        (sessions.get_mut(agent)).ok_or_else(|| format!("turn/start: {agent} isn't running"))?;
+    send_turn_in(&SESSIONS, agent, text)
+}
+/// Ticket 152: only `agent`'s session is held while its turn/start waits.
+fn send_turn_in(sessions: &Sessions, agent: &str, text: &str) -> Result<()> {
+    let not_running = || format!("turn/start: {agent} isn't running");
+    let slot = (sessions.lock().unwrap_or_else(PoisonError::into_inner))
+        .get(agent)
+        .cloned()
+        .ok_or_else(not_running)?;
+    let mut held = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    let session = held.as_mut().ok_or_else(not_running)?;
     session.next_id += 1;
     let s = session;
     turn(
@@ -313,33 +321,49 @@ struct Shared {
     /// The reader ended (the server exited or the connection broke); nothing more is written.
     closed: AtomicBool,
 }
+/// One agent's session, held alone while it starts, stops or sends (ticket 152: a slow agent
+/// never holds up another); empty before its first start and after a stop.
+type Slot = Arc<Mutex<Option<Session>>>;
+/// Locked only to look up or add a slot, never across a wait.
+type Sessions = Mutex<BTreeMap<String, Slot>>;
 /// The sessions this process started (the one holding the owner lock runs Ensure agent).
-static SESSIONS: Mutex<BTreeMap<String, Session>> = Mutex::new(BTreeMap::new());
+static SESSIONS: Sessions = Mutex::new(BTreeMap::new());
 
 /// v7.9 ticket 149: whether this process holds a live server for `agent` (its child still
 /// runs, its connection is open). None while a start, stop or prompt holds the sessions:
 /// a screen drawing never waits on them.
 pub fn running(agent: &str) -> Option<bool> {
-    let mut sessions = match SESSIONS.try_lock() {
-        Ok(sessions) => sessions,
-        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return None,
+    fn held<T>(lock: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+        match lock.try_lock() {
+            Ok(held) => Some(held),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+    let Some(slot) = held(&SESSIONS)?.get(agent).cloned() else {
+        return Some(false);
     };
-    Some(sessions.get_mut(agent).is_some_and(Session::open))
+    Some(held(&slot)?.as_mut().is_some_and(Session::open))
 }
 
 /// Ensure agent for an app-server agent: its running session, else a new server and thread in
 /// `folder`. Returns the thread id and whether it started now.
 pub fn ensure(agent: &str, folder: &str, cancelled: &dyn Fn() -> bool) -> Result<(String, bool)> {
-    let mut sessions = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(session) = sessions.get_mut(agent)
+    // Ticket 152: the agent's own slot, held through the start, so two Ensure agent calls
+    // for it never start two servers and other agents never wait on it.
+    let slot = (SESSIONS.lock().unwrap_or_else(PoisonError::into_inner))
+        .entry(agent.to_owned())
+        .or_default()
+        .clone();
+    let mut held = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(session) = held.as_mut()
         && session.open()
     {
         return Ok((session.thread.clone(), false));
     }
     // Ticket 144: an exited or unreachable server is stopped as at quit (its reader done, so
     // nothing it writes late reaches the new one), and a new one resumes the saved thread.
-    if let Some(old) = sessions.remove(agent) {
+    if let Some(old) = held.take() {
         let old = BTreeMap::from([(agent.to_owned(), old)]);
         for (agent, e) in stop(old, Duration::ZERO) {
             crate::note(format_args!("app-server agent {agent}: {e}"));
@@ -353,7 +377,7 @@ pub fn ensure(agent: &str, folder: &str, cancelled: &dyn Fn() -> bool) -> Result
         cancelled,
     )?;
     let thread = session.thread.clone();
-    sessions.insert(agent.to_owned(), session);
+    *held = Some(session);
     Ok((thread, true))
 }
 
@@ -455,7 +479,18 @@ const INTERRUPT_WAIT: Duration = Duration::from_secs(5);
 /// Ticket 144: quit, or the owner lock's release: every server this process started gets its
 /// running turn interrupted and is stopped; the saved threads stay for the next start.
 pub fn stop_all() {
-    let sessions = std::mem::take(&mut *SESSIONS.lock().unwrap_or_else(PoisonError::into_inner));
+    // Ticket 152: each slot emptied, waiting for a start under way; the map lock isn't held
+    // meanwhile, and a start that ends now still has its session taken and stopped.
+    let slots = (SESSIONS.lock().unwrap_or_else(PoisonError::into_inner))
+        .iter()
+        .map(|(agent, slot)| (agent.clone(), slot.clone()))
+        .collect::<Vec<_>>();
+    let sessions = (slots.into_iter())
+        .filter_map(|(agent, slot)| {
+            let session = slot.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+            Some((agent, session))
+        })
+        .collect::<BTreeMap<_, _>>();
     if sessions.is_empty() {
         return;
     }
@@ -1334,6 +1369,55 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 152: while agent A's turn/start waits on a silent stand-in, a prompt for
+    /// agent B goes at once; A's still completes when its reply comes.
+    #[test]
+    fn a_slow_agent_never_holds_up_another() {
+        let dir = folder("app-server-per-agent");
+        // Its own sessions: any owner lock dropped by a parallel test empties the global ones.
+        let sessions = Sessions::default();
+        let sleep = || Command::new("sleep").arg("60").spawn().unwrap();
+        let (reply_a, from_a) = std::sync::mpsc::channel();
+        let a = stand_in(&dir, sleep(), from_a, None, &Sink::default());
+        let (reply_b, from_b) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50)); // the reply, after the send
+            let _ = reply_b.send(Ok(r#"{"id":5,"result":{}}"#.to_owned()));
+            std::thread::sleep(Duration::from_secs(2)); // still connected meanwhile
+        });
+        let b = stand_in(&dir, sleep(), from_b, None, &Sink::default());
+        let slot_a: Slot = Arc::new(Mutex::new(Some(a)));
+        sessions.lock().unwrap().insert("ca".into(), slot_a.clone());
+        sessions
+            .lock()
+            .unwrap()
+            .insert("cb".into(), Arc::new(Mutex::new(Some(b))));
+        std::thread::scope(|scope| {
+            let slow =
+                scope.spawn(|| send_turn_in(&sessions, "ca", "x").map_err(|e| e.to_string()));
+            while slot_a.try_lock().is_ok() && !slow.is_finished() {
+                std::thread::sleep(Duration::from_millis(5)); // A holds its session
+            }
+            let since = Instant::now();
+            send_turn_in(&sessions, "cb", "y").unwrap();
+            assert!(
+                since.elapsed() < Duration::from_secs(1),
+                "{:?}",
+                since.elapsed()
+            );
+            assert!(!slow.is_finished(), "A still waits for its reply");
+            reply_a
+                .send(Ok(r#"{"id":5,"result":{}}"#.to_owned()))
+                .unwrap();
+            slow.join().unwrap().unwrap();
+        });
+        let all = (sessions.into_inner().unwrap().into_iter())
+            .filter_map(|(agent, slot)| Some((agent, slot.lock().unwrap().take()?)))
+            .collect();
+        stop(all, Duration::ZERO); // cleanup: neither turn reported started, so none interrupted
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 144, as a user quits: the owner lock's release stops the app-servers this
     /// copy started (here a stand-in child) and leaves the thread for the next start.
     #[test]
@@ -1348,9 +1432,10 @@ mod tests {
         let lock = dir.join("owner.lock");
         let name = format!("vibeconsole-test-owner-app-server-{}", std::process::id());
         let owner = crate::owner::Owner::at_named(&lock, &name, "terminal session").unwrap();
-        SESSIONS.lock().unwrap().insert("cz".into(), session);
+        let slot: Slot = Arc::new(Mutex::new(Some(session)));
+        SESSIONS.lock().unwrap().insert("cz".into(), slot.clone());
         drop(owner);
-        assert!(!SESSIONS.lock().unwrap().contains_key("cz"));
+        assert!(slot.lock().unwrap().is_none());
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
         assert!(stat.is_empty(), "the stand-in child was reaped: {stat}");
         assert!(!socket_path(&dir, "cz").exists());
