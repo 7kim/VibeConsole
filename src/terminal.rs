@@ -9326,6 +9326,26 @@ fn value_menu(
 }
 
 /// Edit an ordered step list: add, move, remove. Returns None when cancelled.
+/// "Add step"'s kinds, in menu order (v7.9 ticket 77: `mind_map()` reads them too).
+const STEP_KINDS: [&str; 16] = [
+    "Ensure agent running",
+    "Prompt",
+    "Command",
+    "Launch application",
+    "Shortcut",
+    "Wait",
+    "Music & Sound",
+    "Mouse action",
+    "Fedora System",
+    "Browser or Playwright",
+    "Orca",
+    "T3 Code",
+    "herdr agent",
+    "tmux agent",
+    "Saved step sequence (runs its steps here)",
+    "Prompt sequence (sends its next prompt, as a tap on it does)",
+];
+
 fn sequence_menu(
     ui: &mut impl Ui,
     path: &Path,
@@ -9391,29 +9411,7 @@ fn sequence_menu(
             }
             Some(0) if steps.len() < MAX_SEQUENCE_STEPS => {
                 // v7.8 ticket 16: every family but knobs and sequences.
-                let Some(kind) = choose(
-                    ui,
-                    "Step",
-                    &strings(&[
-                        "Ensure agent running",
-                        "Prompt",
-                        "Command",
-                        "Launch application",
-                        "Shortcut",
-                        "Wait",
-                        "Music & Sound",
-                        "Mouse action",
-                        "Fedora System",
-                        "Browser or Playwright",
-                        "Orca",
-                        "T3 Code",
-                        "herdr agent",
-                        "tmux agent",
-                        "Saved step sequence (runs its steps here)",
-                        "Prompt sequence (sends its next prompt, as a tap on it does)",
-                    ]),
-                )?
-                else {
+                let Some(kind) = choose(ui, "Step", &strings(&STEP_KINDS))? else {
                     continue;
                 };
                 if kind == 4 {
@@ -16456,6 +16454,13 @@ fn music_rows() -> Vec<String> {
 /// v7.8 ticket 25: Music & Sound's "Use sound combo" row: after volume, mutes and media keys.
 const COMBO_ROW: usize = 4 + crate::actions::Media::ALL.len();
 
+/// A launcher pad's second press, in menu order (v7.9 ticket 77: `mind_map()` reads it too).
+const SECOND_PRESS: [&str; 3] = [
+    "Minimize; hold 1 second to quit (when a window is open, not minimized)",
+    "Minimize",
+    "Close",
+];
+
 /// `second_press`: a launcher pad also chooses minimize or close.
 fn action_menu(
     ui: &mut impl Ui,
@@ -16537,12 +16542,7 @@ fn action_menu(
             let Some(choice @ 0..=2) = choose_saved(
                 ui,
                 "Second press while the app is focused (needs the VibeConsole window extension; see README)",
-                strings(&[
-                    "Minimize; hold 1 second to quit (when a window is open, not minimized)",
-                    "Minimize",
-                    "Close",
-                    "Back",
-                ]),
+                strings(&[&SECOND_PRESS[..], &["Back"]].concat()),
                 saved_choice,
             )?
             else {
@@ -17169,7 +17169,7 @@ const FAMILIES: [&str; 19] = [
 /// the lists above so it stays true (`docs/mind-map.md`; its test checks the file).
 #[cfg(test)]
 fn mind_map() -> String {
-    use crate::actions::{Browser, Media, System};
+    use crate::actions::{Browser, System};
     let mut lines = vec![
         "# VibeConsole mind map".to_owned(),
         String::new(),
@@ -17251,8 +17251,17 @@ fn mind_map() -> String {
     // v7.9 ticket 83: family 4 is merged into 12 and kept only so indexes stay.
     for (f, family) in FAMILIES.iter().enumerate().filter(|(f, _)| *f != 4) {
         node(2, family);
+        if f == 1 {
+            node(3, "An installed application; a pad's second press:");
+            for choice in SECOND_PRESS {
+                node(4, choice);
+            }
+        }
         let options: Vec<String> = match f {
-            2 => Media::ALL.iter().map(|m| m.label().to_owned()).collect(),
+            1 => strings(&[FLOW_ROW, OPEN_ROW]),
+            2 => music_rows(),
+            5 => strings(&STEP_KINDS),
+            8 => orca_rows(),
             16 => mappings::MOUSE_KEYS
                 .iter()
                 .map(|(_, l)| (*l).to_owned())
@@ -30338,6 +30347,97 @@ mod tests {
                 edit.screens
             );
         }
+    }
+
+    /// v7.9 ticket 77: the menus whose rows moved into named lists (for the mind map) show the
+    /// same rows as before, in the same order.
+    #[test]
+    fn menus_read_from_named_lists_show_the_same_rows() {
+        use Key::*;
+        let rows = |screens: &[String], title: &str| -> Vec<String> {
+            let screen = screens.iter().find(|s| s.starts_with(title));
+            let screen = screen.unwrap_or_else(|| panic!("no {title} screen: {screens:?}"));
+            let (_, list) = screen.split_once("\n\n").unwrap_or(("", screen));
+            (list.lines())
+                .filter_map(|l| l.get(2..))
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let mut steps = Script {
+            keys: [Enter, Escape, Escape].into(), // Add step, leave the kinds, leave
+            rows: Some(40),
+            ..Default::default()
+        };
+        let none = Path::new("/nonexistent/vibeconsole.json");
+        assert_eq!(sequence_menu(&mut steps, none, Vec::new()).unwrap(), None);
+        assert_eq!(
+            rows(&steps.screens, "Step"),
+            [
+                "Ensure agent running",
+                "Prompt",
+                "Command",
+                "Launch application",
+                "Shortcut",
+                "Wait",
+                "Music & Sound",
+                "Mouse action",
+                "Fedora System",
+                "Browser or Playwright",
+                "Orca",
+                "T3 Code",
+                "herdr agent",
+                "tmux agent",
+                "Saved step sequence (runs its steps here)",
+                "Prompt sequence (sends its next prompt, as a tap on it does)",
+            ]
+        );
+        let mut music = Script {
+            keys: [Escape].into(),
+            ..Default::default()
+        };
+        let made = action_menu(&mut music, 2, mappings::Input::Pad, None, false, None).unwrap();
+        assert_eq!(made, None);
+        assert_eq!(
+            rows(&music.screens, "Music & Sound"),
+            [
+                "Output volume up",
+                "Output volume down",
+                "Output mute",
+                "Microphone mute",
+                "Play/pause",
+                "Next track",
+                "Previous track",
+                "Stop",
+                "Use sound combo",
+            ],
+            "{:?}",
+            music.screens
+        );
+        let mut orca = Script {
+            keys: [Escape].into(),
+            ..Default::default()
+        };
+        let pad = Control::from_note(vibeconsole_core::PAD_CHANNEL, 36).unwrap();
+        assert!(
+            orca_mapping(&mut orca, pad, mappings::Input::Pad, None)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            rows(&orca.screens, "Orca"),
+            [
+                "Needs me: the agent waiting on you (Ctrl+J, then Ctrl+1)",
+                "Jump to an agent…",
+                "Jump palette (Ctrl+J)",
+                "Next tab (Ctrl+Shift+RightBracket)",
+                "Previous tab (Ctrl+Shift+LeftBracket)",
+                "Last tab (Ctrl+Tab)",
+                "New terminal tab (Ctrl+T)",
+            ],
+            "{:?}",
+            orca.screens
+        );
     }
 
     #[test]
