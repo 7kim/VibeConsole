@@ -13499,13 +13499,16 @@ fn guide_restore(
     if profile.is_none() {
         return Some(GUIDE_RESTORE.into());
     }
-    let all = mappings::load(path).ok()?;
+    let config = mappings::load_config(path).ok()?;
     Some(
-        match all
-            .iter()
-            .find(|m| m.context == context && m.control == control)
-        {
-            Some(m) => format!("Use the Default's Xbox button ({})", m.action_label()),
+        match (config.mappings.iter()).find(|m| m.context == context && m.control == control) {
+            // v7.9 ticket 189: with the saved list's marks, ahead of the action so a
+            // narrow pane cuts the action, never the mark.
+            Some(m) => format!(
+                "Use the Default's Xbox button{} ({})",
+                action_marks(m, Some(&config.agents)),
+                m.action_label()
+            ),
             None => GUIDE_RESTORE.into(),
         },
     )
@@ -17121,13 +17124,8 @@ fn fedora_system(
         .map(|i| Action::System(System::Settings(SETTINGS_PANELS[i].into()))))
 }
 
-/// v7.7 ticket 243: `agents` are the saved agents the caller already has (None: unknown,
-/// so nothing is marked); a label never reads a file itself.
-fn mapping_label(
-    mapping: &Mapping,
-    program: Option<&(u8, crate::feedback::Payload)>,
-    agents: Option<&[mappings::Agent]>,
-) -> String {
+/// v7.9 ticket 189: the INVALID and RISKY marks the saved list shows after an action.
+fn action_marks(mapping: &Mapping, agents: Option<&[mappings::Agent]>) -> String {
     let invalid = match &mapping.action {
         crate::actions::Action::Prompt {
             target: crate::actions::Target::Agent(agent),
@@ -17136,11 +17134,7 @@ fn mapping_label(
         _ => false,
     };
     format!(
-        "{} | {} | {} | {}{}{}{} | {} | Feedback: {}",
-        mappings::program_label(mapping.context),
-        mapping.name(program),
-        mapping.input_description(),
-        mapping.action_label(),
+        "{}{}",
         if invalid {
             " [INVALID: agent removed]"
         } else {
@@ -17151,6 +17145,23 @@ fn mapping_label(
         } else {
             ""
         },
+    )
+}
+
+/// v7.7 ticket 243: `agents` are the saved agents the caller already has (None: unknown,
+/// so nothing is marked); a label never reads a file itself.
+fn mapping_label(
+    mapping: &Mapping,
+    program: Option<&(u8, crate::feedback::Payload)>,
+    agents: Option<&[mappings::Agent]>,
+) -> String {
+    format!(
+        "{} | {} | {} | {}{}{} | {} | Feedback: {}",
+        mappings::program_label(mapping.context),
+        mapping.name(program),
+        mapping.input_description(),
+        mapping.action_label(),
+        action_marks(mapping, agents),
         if mapping.status {
             " | Status feedback"
         } else {
@@ -22368,6 +22379,74 @@ mod tests {
         assert!(saved.profile("Orca").unwrap().mappings.is_empty());
         assert_eq!(saved.mappings, [guide("F5")], "the Default's is untouched");
         assert_eq!(ui.applied, 1, "held keys released (a transition)");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 189: the Default's Xbox button named coming back carries the same RISKY
+    /// and INVALID marks as the saved-assignment list, in Edit's row and Remove's confirm row.
+    #[test]
+    fn profile_xbox_button_row_marks_risky_and_invalid() {
+        use crate::actions::{Action, Target};
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-guide-189-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("prompts")).unwrap();
+        std::fs::write(dir.join("prompts/review"), "Review this change.\n").unwrap();
+        let path = dir.join("mappings.tsv");
+        let guide = |key: &str| {
+            let mut m = Mapping::new(Control::button(10), key, "tap").unwrap();
+            m.context = mappings::xbox_context(1, 1);
+            m
+        };
+        let rows = |default: Mapping| {
+            let mut config = mappings::Config::default();
+            config.mappings = vec![default];
+            config.profiles.push(mappings::Profile {
+                name: "Orca".into(),
+                apps: vec!["orca.desktop".into()],
+                mappings: vec![guide("F6")],
+            });
+            mappings::save_config(&path, &config).unwrap();
+            let before = config_bytes(&path);
+            // Edit -> Xbox button -> the row -> Cancel; Remove -> Xbox button -> Cancel.
+            let edit = [Enter, Tab, Enter, Enter, Down, Down, Enter, Enter, Escape];
+            let remove = [Enter, Tab, Down, Enter, Enter, Enter, Escape];
+            [&edit[..], &remove[..]].map(|keys| {
+                let mut ui = Script {
+                    keys: keys.to_vec().into(),
+                    xbox: true,
+                    ..Default::default()
+                };
+                profile_menu(&mut ui, &path, "Orca").unwrap();
+                let screens = ui.screens.join("\n----\n");
+                assert!(ui.keys.is_empty(), "keys left: {:?}\n{screens}", ui.keys);
+                assert_eq!(config_bytes(&path), before, "Cancel saves nothing");
+                screens
+            })
+        };
+        let mut risky = guide("F5");
+        risky.risky = true;
+        for screens in rows(risky) {
+            assert!(
+                screens.contains("Use the Default's Xbox button | RISKY: hold 1 s (F5)"),
+                "{screens}"
+            );
+        }
+        let action = Action::Prompt {
+            file: "review".into(),
+            target: Target::Agent("gone".into()),
+            enter: false,
+        };
+        let mut prompt =
+            Mapping::new_action(Control::button(10), mappings::Input::Pad, action).unwrap();
+        prompt.context = mappings::xbox_context(1, 1);
+        for screens in rows(prompt) {
+            assert!(
+                screens.contains("Use the Default's Xbox button [INVALID: agent removed] (Prompt"),
+                "{screens}"
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
