@@ -814,7 +814,7 @@ pub fn xbox_light_found(connected: bool, sys: &Path) -> std::result::Result<Stri
         .map_err(|error| {
             // v7.9 ticket 69: on Bluetooth the reason is the link, not xpad.
             match crate::gamepad::xbox_link(sys) {
-                (Some("Bluetooth"), driver) if error.contains("no xone controller light") => {
+                (Some(crate::gamepad::Link::Bluetooth), driver) if error.contains("no xone controller light") => {
                     format!(
                         "Xbox button light: unavailable: the controller is on Bluetooth with {}; \
                          its Xbox button light works only with xone over USB (cable or xone dongle)",
