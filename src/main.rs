@@ -812,4 +812,20 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
         }
     }
+    #[test]
+    fn agents_md_embeds_claude_md_verbatim() {
+        // Codex reads only AGENTS.md, so its copy of CLAUDE.md must never drift.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
+        let agents = read("AGENTS.md");
+        let marker = "<!-- Embedded CLAUDE.md starts below. Update CLAUDE.md first, then refresh this copy verbatim. -->\n\n";
+        let (_, embedded) = agents
+            .split_once(marker)
+            .expect("AGENTS.md has lost its embed marker");
+        assert_eq!(
+            embedded,
+            read("CLAUDE.md"),
+            "AGENTS.md's embedded CLAUDE.md is stale: copy CLAUDE.md below its marker"
+        );
+    }
 }
