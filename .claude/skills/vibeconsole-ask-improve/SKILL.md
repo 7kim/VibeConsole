@@ -20,4 +20,4 @@ You were opened in a clone of https://github.com/7kim/vibeconsole (in `~/.local/
 3. Write a test first where behaviour changes: the terminal module's scripted menu tests, the keyboard state machine with simulated events, or the injected runner for outside programs. Tests never start real programs or send real keys.
 4. Run `cargo-gate` (where it isn't installed: `cargo fmt --check`, `cargo check --locked` and `cargo test --locked`); all pass.
 5. A new action family or form also needs `ACTION_FORMS` and `UPDATE_SKILLS=1 cargo test vibeconsole_skills`.
-6. Show the user the diff and what they can try. New action kinds are v7.9 plugins: write those up as an idea instead of building them.
+6. Show the user the diff and what they can try. Write a new action kind up as an idea instead of building it.

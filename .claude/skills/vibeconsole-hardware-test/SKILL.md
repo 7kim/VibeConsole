@@ -16,7 +16,7 @@ Two kinds of test, never mixed:
 - **How:** the build to install, the devices to connect, the app to focus;
 - **Checks:** the one sentence that must be true;
 - **How to do:** Prepare (back up the config folder's `*.json` files), numbered steps each with a `- [ ]` box that says what to see, then Restore;
-- **Result:** date and notes, filled by the user.
+- **Result:** date and notes: the run that closed it (`tickets done NN --run`), or the user's own.
 
 ## Rules
 
