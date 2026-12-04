@@ -9876,8 +9876,9 @@ const REPORTS_ON: &str = "\x1b[?1000h\x1b[?1006h\x1b[?1004h";
 const REPORTS_OFF: &str = "\x1b[?1004l\x1b[?1006l\x1b[?1000l";
 /// v7.9 ticket 26: B held this long leaves Learn and Detect.
 const LEAVE_HOLD: Duration = Duration::from_secs(1);
-const FOCUS_UNAVAILABLE: &str =
-    "Menus from the controller: unavailable: this terminal doesn't report focus";
+/// Shown only when neither source can say which window is in front (ticket 95; worded by 102).
+const FOCUS_UNAVAILABLE: &str = "Menus from the controller: unavailable: neither this terminal nor \
+     the window extension reports focus";
 /// v7.9 ticket 26: the Xbox hint line while the controller drives the menus.
 const PAD_MENU_HINTS: &str = "D-pad Move · Ⓐ Enter · Ⓑ Back · LB/RB Page";
 /// A frame without its colour codes, as rows of what is on screen.
@@ -26352,7 +26353,12 @@ mod tests {
         ui.script = Some(Play::default()); // a terminal session, driven by the script
         ui.pause("test").unwrap(); // paused: nothing fires, and focus was never reported
         ui.handle_events(vec![Event::Press(a)]).unwrap();
-        assert_eq!(ui.notice, FOCUS_UNAVAILABLE);
+        // Ticket 102: the notice names both sources that can't say which window is in front.
+        assert_eq!(
+            ui.notice,
+            "Menus from the controller: unavailable: neither this terminal nor the window \
+             extension reports focus"
+        );
         ui.handle_events(vec![Event::Release(a, crate::ReleaseType::ButtonUp)])
             .unwrap();
         resume(&mut ui);
