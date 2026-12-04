@@ -1,17 +1,19 @@
 //! v7.9 ticket 141: app-server agents. Ensure agent starts one `codex app-server --listen
 //! unix://<socket>` per agent and starts its thread. The socket carries JSON-RPC as WebSocket
 //! text frames (RFC 6455); [`connect`] does the client side, and the calls reuse
-//! `codex_probe`'s stage-named requests. Agent output is never kept: messages go to a
-//! channel no one reads until turns arrive (ticket 142).
+//! `codex_probe`'s stage-named requests. v7.9 ticket 142: a prompt is a `turn/start`; the
+//! reader thread turns `turn/started` and `turn/completed` into the agent's state. Every
+//! message passes [`kept`] first: agent output is dropped on arrival.
 use crate::Result;
 use crate::codex_probe::{self, LIMIT, Tokens};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -56,12 +58,166 @@ pub fn start_thread(
     Ok(id.to_owned())
 }
 
-/// One running app-server agent. The connection is kept for its turns (ticket 142).
+/// The privacy filter: of a message, only `id`, `method`, the thread and turn ids, the
+/// turn's status and duration, token numbers and an error's message. None: not JSON.
+pub fn kept(text: &str) -> Option<Value> {
+    let m: Value = serde_json::from_str(text).ok()?;
+    let mut out = serde_json::Map::new();
+    let mut put = |key: &str, value: Value| {
+        if !value.is_null() {
+            out.insert(key.into(), value);
+        }
+    };
+    let (params, result) = (&m["params"], &m["result"]);
+    put("id", m["id"].clone());
+    put("method", m["method"].clone());
+    put(
+        "error",
+        // An error's text could quote the thread: only its code is kept.
+        (m["error"].is_object())
+            .then(|| json!({"message": format!("codex error {}", m["error"]["code"])}))
+            .unwrap_or(Value::Null),
+    );
+    let turn = |t: &Value| {
+        json!({"id": t["id"], "status": t["status"], "durationMs": t["durationMs"]}).filter_null()
+    };
+    put(
+        "params",
+        json!({
+            "threadId": params["threadId"],
+            "turn": turn(&params["turn"]),
+            "tokenUsage": {"total": numbers(&params["tokenUsage"]["total"])},
+        })
+        .filter_null(),
+    );
+    put(
+        "result",
+        json!({"thread": {"id": result["thread"]["id"]}, "turn": turn(&result["turn"])})
+            .filter_null(),
+    );
+    Some(Value::Object(out))
+}
+fn numbers(v: &Value) -> Value {
+    let only = v
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, n)| n.is_number());
+    Value::Object(only.map(|(k, n)| (k.clone(), n.clone())).collect())
+}
+trait FilterNull {
+    fn filter_null(self) -> Value;
+}
+impl FilterNull for Value {
+    /// Nulls and empty objects removed, deep; an object left empty is null.
+    fn filter_null(self) -> Value {
+        match self {
+            Value::Object(map) => {
+                let map: serde_json::Map<_, _> = (map.into_iter())
+                    .map(|(k, v)| (k, v.filter_null()))
+                    .filter(|(_, v)| !v.is_null())
+                    .collect();
+                if map.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Object(map)
+                }
+            }
+            other => other,
+        }
+    }
+}
+
+/// What a notification does to the agent's state: `turn/started` thinking; `turn/completed`
+/// finished (completed), idle (interrupted, or failed, which is also noted naming its stage).
+/// Every turn's end clears `running`.
+fn turn_events(
+    dir: PathBuf,
+    agent: String,
+    running: Arc<AtomicBool>,
+) -> impl FnMut(Value) + Send + 'static {
+    move |message| {
+        let state = match message["method"].as_str() {
+            Some("turn/started") => "thinking",
+            Some("turn/completed") => {
+                running.store(false, Ordering::SeqCst);
+                match message["params"]["turn"]["status"].as_str() {
+                    Some("completed") => "finished",
+                    Some("interrupted") => "idle",
+                    status => {
+                        crate::note(format_args!(
+                            "app-server agent {agent}: turn/completed: the turn ended {}",
+                            status.unwrap_or("without a status")
+                        ));
+                        "idle"
+                    }
+                }
+            }
+            _ => return,
+        };
+        if let Err(e) = crate::status::write_in(&dir, &agent, state) {
+            crate::note(format_args!("app-server agent {agent}: state {state}: {e}"));
+        }
+    }
+}
+
+/// Sends `text` as a `turn/start` on `thread` and waits for its reply; refused while a turn
+/// runs (nothing sent).
+fn turn(
+    from: &Receiver<io::Result<String>>,
+    to: &mut impl Write,
+    id: i64,
+    thread: &str,
+    running: &AtomicBool,
+    text: &str,
+    limit: Duration,
+) -> Result<()> {
+    if running.swap(true, Ordering::SeqCst) {
+        return Err("turn/start: a turn is running; nothing was sent".into());
+    }
+    // A reply that came after its call gave up, or a request no one answered (ticket 145).
+    while from.try_recv().is_ok() {}
+    let params = json!({"threadId": thread, "input": [{"type": "text", "text": text}]});
+    let sent = codex_probe::call(
+        from,
+        to,
+        id,
+        "turn/start",
+        params,
+        &mut Tokens::default(),
+        limit,
+    );
+    // No reply in time: the turn may run anyway, so its turn/completed clears `running`.
+    if sent
+        .as_ref()
+        .is_err_and(|e| !e.to_string().contains(": no reply in "))
+    {
+        running.store(false, Ordering::SeqCst);
+    }
+    sent.map(drop)
+}
+
+/// A prompt for a running app-server agent (Ensure agent ran first).
+pub fn send_turn(agent: &str, text: &str) -> Result<()> {
+    let mut sessions = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    let session =
+        (sessions.get_mut(agent)).ok_or_else(|| format!("turn/start: {agent} isn't running"))?;
+    session.next_id += 1;
+    let s = session;
+    turn(
+        &s.from, &mut s.to, s.next_id, &s.thread, &s.running, text, LIMIT,
+    )
+}
+
+/// One running app-server agent and its connection.
 struct Session {
     child: Child,
     thread: String,
-    _to: Frames,
-    _from: Receiver<io::Result<String>>,
+    to: Frames,
+    from: Receiver<io::Result<String>>,
+    /// The last request id (initialize 1, thread/start 2).
+    next_id: i64,
+    running: Arc<AtomicBool>,
 }
 /// The sessions this process started (the one holding the owner lock runs Ensure agent).
 static SESSIONS: Mutex<BTreeMap<String, Session>> = Mutex::new(BTreeMap::new());
@@ -137,6 +293,7 @@ fn start(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| stage(&e))?;
+    let running = Arc::new(AtomicBool::new(false));
     let started = (|| -> Result<(String, Frames, Receiver<io::Result<String>>)> {
         let since = Instant::now();
         let (mut to, from) = loop {
@@ -148,7 +305,8 @@ fn start(
             if cancelled() {
                 return Err(stage(&"cancelled").into());
             }
-            match connect(&socket, LIMIT) {
+            let events = turn_events(dir.to_owned(), agent.to_owned(), running.clone());
+            match connect(&socket, LIMIT, events) {
                 Ok(connection) => break connection,
                 Err(e) if since.elapsed() >= LIMIT => {
                     return Err(stage(&format!("no socket in {} s: {e}", LIMIT.as_secs())).into());
@@ -165,8 +323,10 @@ fn start(
         Ok((thread, to, from)) => Ok(Session {
             child,
             thread,
-            _to: to,
-            _from: from,
+            to,
+            from,
+            next_id: 2,
+            running,
         }),
         Err(error) => {
             let _ = child.kill();
@@ -196,10 +356,13 @@ impl Write for Frames {
     }
 }
 
-/// Connect to `socket` and upgrade to WebSocket; the messages arrive on their own thread.
+/// Connect to `socket` and upgrade to WebSocket. A thread reads the messages, each through
+/// [`kept`]: replies and requests (with an `id`) arrive on the receiver, notifications go to
+/// `notify`.
 pub fn connect(
     socket: &Path,
     limit: Duration,
+    mut notify: impl FnMut(Value) + Send + 'static,
 ) -> io::Result<(Frames, Receiver<io::Result<String>>)> {
     let mut stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(limit))?;
@@ -231,9 +394,19 @@ pub fn connect(
     let pong = out.clone();
     std::thread::spawn(move || {
         loop {
-            let message = read_message(&mut stream, &pong).transpose();
-            let last = !matches!(message, Some(Ok(_)));
-            if message.is_none_or(|m| tx.send(m).is_err()) || last {
+            let text = match read_message(&mut stream, &pong) {
+                Ok(Some(text)) => text,
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
+            };
+            let Some(message) = kept(&text) else { continue };
+            drop(text);
+            if message.get("id").is_none() {
+                notify(message);
+            } else if tx.send(Ok(message.to_string())).is_err() {
                 break;
             }
         }
@@ -445,7 +618,7 @@ mod tests {
                 .unwrap();
             (pong, got)
         });
-        let (mut to, from) = connect(&socket, LIMIT).unwrap();
+        let (mut to, from) = connect(&socket, LIMIT, |_| {}).unwrap();
         let id = start_thread("cx", "/w", &dir, &from, &mut to, LIMIT).unwrap();
         assert_eq!(id, "t-9");
         let (pong, got) = server.join().unwrap();
@@ -500,6 +673,149 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("is over 107 bytes"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn state(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("agent-cx"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    }
+
+    /// v7.9 ticket 142: a prompt is a turn/start on the thread; turn/started gives thinking,
+    /// turn/completed finished (completed) or idle (interrupted, failed); a second prompt
+    /// while the turn runs is refused and sends nothing; an error reply names turn/start.
+    #[test]
+    fn a_prompt_is_a_turn_and_its_events_set_the_state() {
+        let dir = folder("app-server-turn");
+        let running = Arc::new(AtomicBool::new(false));
+        let mut events = turn_events(dir.clone(), "cx".into(), running.clone());
+        let mut sent = Vec::new();
+        let reply = recorded(&[r#"{"id":3,"result":{"turn":{"id":"u1","status":"inProgress"}}}"#]);
+        turn(&reply, &mut sent, 3, "t-9", &running, "Fix the bug.", LIMIT).unwrap();
+        let sent: Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(
+            sent,
+            json!({"id": 3, "method": "turn/start", "params": {"threadId": "t-9", "input": [{"type": "text", "text": "Fix the bug."}]}})
+        );
+        let mut second = Vec::new();
+        let refused =
+            turn(&recorded(&[]), &mut second, 4, "t-9", &running, "x", LIMIT).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "turn/start: a turn is running; nothing was sent"
+        );
+        assert!(second.is_empty());
+
+        let notice = |method: &str, status: &str| {
+            kept(&format!(r#"{{"method":"{method}","params":{{"threadId":"t-9","turn":{{"id":"u1","status":"{status}"}}}}}}"#)).unwrap()
+        };
+        events(notice("turn/started", "inProgress"));
+        assert_eq!(state(&dir), "thinking");
+        assert!(running.load(Ordering::SeqCst));
+        events(notice("turn/completed", "completed"));
+        assert_eq!(state(&dir), "finished");
+        assert!(!running.load(Ordering::SeqCst), "the next prompt may go");
+        events(notice("turn/completed", "interrupted"));
+        assert_eq!(state(&dir), "idle");
+        events(notice("turn/started", "inProgress"));
+        events(notice("turn/completed", "failed"));
+        assert_eq!(state(&dir), "idle");
+
+        // The filter keeps an error's code, never its text; a stale reply is skipped.
+        let error = kept(r#"{"id":5,"error":{"code":-32600,"message":"quoting the thread"}}"#);
+        let (tx, error_reply) = std::sync::mpsc::channel();
+        tx.send(Ok(r#"{"id":4,"result":{}}"#.to_owned())).unwrap(); // stale, before the send
+        let late = error.unwrap().to_string();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            tx.send(Ok(late)).unwrap();
+        });
+        let error = error_reply;
+        let failed = turn(&error, &mut Vec::new(), 5, "t-9", &running, "x", LIMIT).unwrap_err();
+        assert_eq!(failed.to_string(), r#"turn/start: "codex error -32600""#);
+        assert!(
+            !running.load(Ordering::SeqCst),
+            "a failed send doesn't block the next"
+        );
+        // No reply in time: the turn may be running, so the next prompt is still refused.
+        let (_open, silent) = std::sync::mpsc::channel();
+        let quick = Duration::from_millis(30);
+        let failed = turn(&silent, &mut Vec::new(), 6, "t-9", &running, "x", quick).unwrap_err();
+        assert_eq!(failed.to_string(), "turn/start: no reply in 0.03 s");
+        assert!(running.load(Ordering::SeqCst));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 142: agent output (messages, deltas, commands) never passes the filter:
+    /// not to a call's reply, not to the state file. Over the real socket path, with a
+    /// stand-in server that sends a turn with agent text in it.
+    #[test]
+    fn agent_text_never_reaches_a_reply_or_a_state_file() {
+        let secret = "SECRET-agent-said-this";
+        let delta = format!(
+            r#"{{"method":"item/agentMessage/delta","params":{{"threadId":"t-9","delta":"{secret}"}}}}"#
+        );
+        assert_eq!(
+            kept(&delta).unwrap(),
+            json!({"method": "item/agentMessage/delta", "params": {"threadId": "t-9"}})
+        );
+        assert_eq!(kept("not json"), None);
+
+        let dir = folder("app-server-privacy");
+        let socket = socket_path(&dir, "cx");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let lines = [
+            format!(r#"{{"id":7,"result":{{"turn":{{"id":"u1","status":"inProgress","items":[{{"text":"{secret}"}}]}}}}}}"#),
+            r#"{"method":"turn/started","params":{"threadId":"t-9","turn":{"id":"u1","status":"inProgress"}}}"#.into(),
+            delta,
+            format!(r#"{{"method":"item/completed","params":{{"threadId":"t-9","item":{{"type":"commandExecution","command":"{secret}","aggregatedOutput":"{secret}"}}}}}}"#),
+            format!(r#"{{"method":"turn/completed","params":{{"threadId":"t-9","turn":{{"id":"u1","status":"completed","durationMs":2100,"items":[{{"text":"{secret}"}}]}}}}}}"#),
+        ];
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                .unwrap();
+            let out = Mutex::new(stream.try_clone().unwrap());
+            read_message(&mut stream, &out).unwrap().unwrap(); // the turn/start
+            for line in lines {
+                stream
+                    .write_all(&frame(0x1, line.as_bytes(), false))
+                    .unwrap();
+            }
+            stream
+        });
+        let running = Arc::new(AtomicBool::new(false));
+        let events = turn_events(dir.clone(), "cx".into(), running.clone());
+        let (mut to, from) = connect(&socket, LIMIT, events).unwrap();
+        turn(&from, &mut to, 7, "t-9", &running, "go", LIMIT).unwrap();
+        let _stream = server.join().unwrap();
+        let since = Instant::now();
+        while state(&dir) != "finished" && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state(&dir), "finished");
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                assert!(
+                    !std::fs::read_to_string(&path).unwrap().contains(secret),
+                    "{path:?}"
+                );
+            }
+        }
+        assert!(
+            from.try_recv().is_err(),
+            "notifications never reach the reply channel"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

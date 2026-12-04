@@ -3083,15 +3083,6 @@ fn send_prompt_at(
     if cancelled() {
         return Err("prompt cancelled".into());
     }
-    // v7.9 ticket 141: refused before Ensure agent would start its server.
-    let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
-    if (config.agents.iter())
-        .any(|a| a.name == agent_name && a.host == crate::mappings::Host::AppServer)
-    {
-        return Err(
-            format!("send prompt: app-server agent {agent_name} can't take a prompt yet").into(),
-        );
-    }
     let window = match reach_agent(agent_name, cancelled)? {
         Reached::Tmux(window, _) => window,
         Reached::Orca(handle) => {
@@ -3112,7 +3103,22 @@ fn send_prompt_at(
             herdr_prompt(&name, &text, |args| command("herdr", args, &cancelled))?;
             return Ok(format!("Prompt {file} sent to {agent_name} in herdr"));
         }
-        Reached::AppServer(..) => unreachable!("refused above"),
+        // v7.9 ticket 142: the prompt is a turn on the agent's thread.
+        Reached::AppServer(..) => {
+            if !enter {
+                return Err(
+                    "send prompt: app-server always submits a prompt; turn Enter on for this prompt".into(),
+                );
+            }
+            let text = hosted_text(&fs::read_to_string(&path)?, true)?;
+            if cancelled() {
+                return Err("prompt cancelled".into());
+            }
+            crate::app_server::send_turn(agent_name, &text)?;
+            return Ok(format!(
+                "Prompt {file} sent to {agent_name} as a turn (app-server)"
+            ));
+        }
     };
     let target = format!("=vibe:={window}");
     if cancelled() {
