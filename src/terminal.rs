@@ -1034,10 +1034,22 @@ impl Terminal {
                 self.xbox_program,
                 &format!("{layer}{}", self.xbox_link),
             )
-        } else if self.context_verified {
-            format!("{program} (hardware/RAM verified)")
         } else {
-            format!("{program} (select hardware to verify)")
+            let verified = if self.context_verified {
+                "hardware/RAM verified"
+            } else {
+                "select hardware to verify"
+            };
+            // v7.9 ticket 84: on 1 Live, the hard-press level, and the last hit's strength once
+            // there is one. Other tabs keep their rows.
+            let strength = match self.detector.velocity {
+                _ if self.tab != 0 => String::new(),
+                Some((_, hit)) => {
+                    format!(" · hard press from {} · last hit {hit}", self.hard_level)
+                }
+                None => format!(" · hard press from {}", self.hard_level),
+            };
+            format!("{program} ({verified}){strength}")
         };
         // v7.7 ticket 160: the app profile in use, as a chip.
         let chip = match (
@@ -30763,6 +30775,28 @@ mod tests {
             ui.last_event.contains("hit 64/127 (hard press from 90)"),
             "{}",
             ui.last_event
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 84: 1 Live's Akai header shows the hard-press level, and the last hit's
+    /// strength once a pad or key was hit.
+    #[test]
+    fn the_akai_header_shows_the_level_and_the_last_hit() {
+        let (dir, mut ui, _, _) = configure_session("header-hit");
+        ui.hard_level = 90;
+        ui.tab = 1;
+        assert!(!ui.screen("").header.contains("hard press"));
+        ui.tab = 0;
+        let header = ui.screen("").header;
+        assert!(header.contains("hard press from 90"), "{header}");
+        assert!(!header.contains("last hit"), "{header}");
+        let events = ui.note_event([0x99, 37, 64]).into_iter().collect();
+        ui.handle_events(events).unwrap();
+        let header = ui.screen("").header;
+        assert!(
+            header.contains("hard press from 90 · last hit 64"),
+            "{header}"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
