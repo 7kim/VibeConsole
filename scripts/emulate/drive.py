@@ -36,6 +36,14 @@ KEYS = {"up": "\x1b[A", "down": "\x1b[B", "right": "\x1b[C", "left": "\x1b[D", "
         "tab": "\t", "space": " ", "backspace": "\x7f"}
 
 
+def row_of(rows, label):
+    """The first menu row with `label` as a whole word: after a border (or the line start)
+    comes `> `, two spaces or `• `, maybe a `[ ]`/`[x]` box, then text in that pane. Titles and
+    notices (one space after the border) never match (ticket 90)."""
+    row = re.compile(r"(?:^|│ )(?:> |  |• )(?:\[[ x]\] )?[^│]*?(?<!\w)" + re.escape(label) + r"(?!\w)")
+    return next((i for i, r in enumerate(rows) if row.search(r)), None)
+
+
 def emulated_left():
     """Pids of `vibeconsole --emulated` processes still running."""
     pids = subprocess.run(["pgrep", "-x", "vibeconsole"], capture_output=True, text=True).stdout.split()
@@ -124,14 +132,14 @@ class Drive:
         return self.run.mark()
 
     def pick(self, label, key="enter", seconds=5):
-        """Move the `> ` cursor to the first row with `label` as a whole word (scrolling down to
-        it when it's off screen), then press `key` (`space` toggles a checkbox row)."""
-        word = re.compile(r"(?<!\w)" + re.escape(label) + r"(?!\w)")
+        """Move the `> ` cursor to the first menu row with `label` as a whole word (`row_of`;
+        scrolling down to it when it's off screen), then press `key` (`space` toggles a
+        checkbox row)."""
         deadline = time.monotonic() + seconds
         while True:
             rows = self.screen()
             at = next((i for i, r in enumerate(rows) if re.search(r"(^|[│ ])> ", r)), None)
-            want = next((i for i, r in enumerate(rows) if word.search(r)), None)
+            want = row_of(rows, label)
             if at is not None and want is not None and at == want:
                 return self.type(key)
             if time.monotonic() > deadline:
@@ -159,6 +167,7 @@ def test_17():
         d.pick("Learn a pad")
         d.akai.pad(1)
         d.pick("Use observed control")
+        d.pick("Normal / soft press")  # v7.9: a pad asks which press (soft or hard)
         d.pick("Sequence of steps")
         for key in ("F5", "F6", "F7"):
             d.pick("Add step")
@@ -187,5 +196,21 @@ def test_17():
     print("ok: test 17: presses 1, 2, 3 sent F5, F6, F7; the 1 s hold started over; the next press sent F5")
 
 
+def check_rows():
+    """Ticket 90: `pick` finds the menu row, never a title or notice with the same word."""
+    screen = ["┌─ Prompts ─────────┐", "│ Delete prompt X?  │", "│ It can't be undone│",
+              "│   Cancel          │", "│ > Delete          │", "└───────────────────┘"]
+    assert row_of(screen, "Delete") == 4, row_of(screen, "Delete")
+    assert row_of(screen, "Cancel") == 3
+    screen = ["│ Already assigned: F5", "│ Replace it? Nothing changes until you save.",
+              "│ > Keep it", "│   Replace"]
+    assert row_of(screen, "Replace") == 3
+    rows = ["│   ❚❚ Pause", "│ > [x] Pressed (fires at once)", "• Done selecting", "│   Pressedly"]
+    assert [row_of(rows, w) for w in ("Pause", "Pressed", "Done selecting")] == [0, 1, 2]
+    assert row_of(["│   Cancel   │ │ Delete prompt X? │"], "Delete") is None, "a title in another pane"
+    print("ok: pick finds rows, not titles")
+
+
 if __name__ == "__main__":
+    check_rows()
     test_17()
