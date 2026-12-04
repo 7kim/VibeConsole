@@ -22818,6 +22818,18 @@ mod tests {
     #[test]
     fn removing_layer_3_of_4_moves_its_assignments_and_layer_4_moves_down() {
         let (dir, path, row) = three_layers("remove-layer");
+        // v7.9 ticket 111: a silenced default in the profile, also on layer 3.
+        let mut config = mappings::load_config(&path).unwrap();
+        let mut silent = Mapping::new_action(
+            Control::button(3),
+            mappings::Input::Pad,
+            crate::actions::Action::Nothing,
+        )
+        .unwrap();
+        silent.context = mappings::xbox_context(1, 3);
+        let silent_name = silent.name(None);
+        config.profiles[0].mappings.push(silent);
+        mappings::save_config(&path, &config).unwrap();
         let mut ui = Script {
             keys: remove_layer_3(1), // Move them to layer 2 (LB)
             ..Default::default()
@@ -22825,9 +22837,20 @@ mod tests {
         tuning_choice(&mut ui, &path, row).unwrap();
         assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
         let asked = (ui.screens.iter())
-            .find(|s| s.contains("Layer 3 has 1 assignment(s)"))
+            .find(|s| s.contains("Layer 3 has 2 assignment(s)"))
             .expect("the list of what moves");
-        assert!(asked.contains("Xbox controller, layer 3 Xbox A"), "{asked}");
+        // v7.9 ticket 111: each with its action: a shortcut's keys, an action's description.
+        let asked = asked.replace('\n', " ");
+        assert!(
+            asked.contains("Xbox controller, layer 3 Xbox A: F10"),
+            "{asked}"
+        );
+        assert!(
+            asked.contains(&format!(
+                "profile web: Xbox controller, layer 3 {silent_name}: No action (built-in default silenced)"
+            )),
+            "{asked}"
+        );
         assert!(
             asked.contains("Move them to layer 4 (LT; layer 3 after)"),
             "{asked}"
@@ -22838,7 +22861,7 @@ mod tests {
             placed(&path),
             (
                 vec![(2, "F10".into()), (3, "F11".into())],
-                vec![(3, "F9".into())]
+                vec![(2, String::new()), (3, "F9".into())]
             )
         );
         std::fs::remove_dir_all(dir).unwrap();
@@ -22876,9 +22899,8 @@ mod tests {
         let (ui, result) = run(clash);
         result.unwrap();
         assert!(
-            (ui.screens.iter())
-                .any(|s| s
-                    .contains("Not moved: layer 2 already has Xbox controller, layer 2 Xbox A")),
+            (ui.screens.iter()).any(|s| s
+                .contains("Not moved: layer 2 already has Xbox controller, layer 2 Xbox A: F8")),
             "{:?}",
             ui.screens.last()
         );

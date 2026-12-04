@@ -4586,7 +4586,7 @@ pub fn save(path: &Path, mappings: &[Mapping]) -> Result<()> {
 }
 
 /// v7.9 ticket 59: the assignments on Xbox `layer` in every program and app profile, as
-/// "Xbox controller, layer 3 A: F10". With `clash`, only those whose control is also assigned
+/// "Xbox controller, layer 3 Xbox A: F10" (v7.9 ticket 111: with its action). With `clash`, only those whose control is also assigned
 /// on layer `clash` of the same program, in the same list (Default or one profile).
 pub fn layer_uses(config: &Config, layer: u8, clash: Option<u8>) -> Vec<String> {
     let at =
@@ -4604,7 +4604,14 @@ pub fn layer_uses(config: &Config, layer: u8, clash: Option<u8>) -> Vec<String> 
                     (found, None) => found.is_some(),
                     (None, _) => false,
                 })
-                .map(|m| format!("{prefix}{} {}", program_label(m.context), m.name(None))),
+                .map(|m| {
+                    format!(
+                        "{prefix}{} {}: {}",
+                        program_label(m.context),
+                        m.name(None),
+                        m.action_label()
+                    )
+                }),
         );
     }
     uses
