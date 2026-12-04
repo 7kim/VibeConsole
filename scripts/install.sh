@@ -10,9 +10,8 @@ unit=vibeconsole.service
 active() { systemctl --user is-active --quiet "$unit"; }
 
 # `vibeconsole --version` names the spec version, last ticket and commit of this build.
-ticket=$(git log --format=%s | scripts/build-ticket.sh)
-commit=$(git rev-parse --short HEAD)$(git diff --quiet HEAD -- src core Cargo.toml Cargo.lock || echo "+changes")
-export VIBECONSOLE_BUILD="${ticket:-no ticket}, commit $commit"
+VIBECONSOLE_BUILD=$(scripts/build-stamp.sh)
+export VIBECONSOLE_BUILD
 cargo build --release --locked
 
 restart=0

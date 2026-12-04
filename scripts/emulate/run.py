@@ -17,8 +17,9 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = ROOT / "target/debug/vibeconsole"
-if subprocess.run(["cargo", "build", "--locked"], cwd=ROOT).returncode:
-    raise SystemExit("build: cargo build --locked failed (its error is above); nothing started")
+# v7.9 ticket 139: stamped like install.sh's build; its --version line prints first.
+if subprocess.run([ROOT / "scripts/build-debug.sh"]).returncode:
+    raise SystemExit("build: scripts/build-debug.sh failed (its error is above); nothing started")
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][A-Z0-9]")
 
 
