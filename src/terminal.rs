@@ -5842,6 +5842,11 @@ impl Terminal {
                 output.keyboard.resume();
             }
         }
+        // v7.9 ticket 104: the new set's hints on the next screen. A config that fails to
+        // load keeps the old hints; any error the transition itself hit is returned above.
+        if let Ok(config) = mappings::load_config(&self.path) {
+            self.refresh_hints(&config);
+        }
         Ok(())
     }
     /// v7.7 ticket 208: whether this run's own terminal is focused, from the focused window's
@@ -26771,36 +26776,63 @@ mod tests {
 
     /// v7.9 ticket 53: hints leave out the active program's mouse stick only: Program 1
     /// moves the pointer with the right stick, Program 2 has no mouse stick, and the right
-    /// stick's Escape direction shows in Program 2's hints alone.
+    /// stick's Escape direction shows in Program 2's hints alone. Ticket 104: a program,
+    /// layer or profile change shows its hints on the very next screen, with no status
+    /// refresh in between.
     #[test]
     fn hints_follow_the_active_programs_mouse_stick() {
         let (dir, mut ui, _ran, _) = configure_session("program-mouse-hints");
         let path = dir.join("mappings.tsv");
         let right_stick_left = Control::button(crate::gamepad::STICK_BASE + 6);
+        let x = Control::button(2);
         let mut config = mappings::load_config(&path).unwrap();
         for program in [1, 2] {
             let mut m = Mapping::new(right_stick_left, "Escape", "tap").unwrap();
             m.context = mappings::xbox_context(program, 1);
             config.mappings.push(m);
         }
+        // Ⓧ is Back on Program 1's layer 2, and in the Firefox profile.
+        let mut layer_two = Mapping::new(x, "Escape", "tap").unwrap();
+        layer_two.context = mappings::xbox_context(1, 2);
+        config.mappings.push(layer_two);
+        let mut firefox = Mapping::new(x, "Escape", "tap").unwrap();
+        firefox.context = mappings::xbox_context(1, 1);
+        config.profiles.push(mappings::Profile {
+            name: "Firefox".into(),
+            apps: vec!["firefox.desktop".into()],
+            mappings: vec![firefox],
+        });
         config.xbox_mouse[0] = mappings::MouseStick::Right;
         config.xbox_mouse[1] = mappings::MouseStick::Off;
         mappings::save_config(&path, &config).unwrap();
+        // The session's first status refresh; after it, only the transitions rebuild.
+        ui.status_at = Instant::now() - Duration::from_secs(1);
+        ui.tick().unwrap();
         let hints = |ui: &mut Terminal| {
-            // The next status refresh, as the running session does every 500 ms.
-            ui.status_at = Instant::now() - Duration::from_secs(1);
-            ui.tick().unwrap();
             ui.xbox_used(&Event::Press(Control::button(0)));
             ui.screen("").hints
         };
         let one = hints(&mut ui);
         assert!(!one.contains("Right stick"), "Program 1: {one}");
+        assert!(!one.contains('Ⓧ'), "Program 1: {one}");
         ui.set_xbox_program(2).unwrap(); // as View + RB picks it
         let two = hints(&mut ui);
         assert!(two.contains("Right stick left Back"), "Program 2: {two}");
         ui.set_xbox_program(1).unwrap();
         let one = hints(&mut ui);
         assert!(!one.contains("Right stick"), "Program 1 again: {one}");
+        ui.set_layer(2).unwrap(); // as LB held
+        let layer = hints(&mut ui);
+        assert!(layer.contains('Ⓧ'), "layer 2: {layer}");
+        ui.set_layer(1).unwrap();
+        let one = hints(&mut ui);
+        assert!(!one.contains('Ⓧ'), "layer 1 again: {one}");
+        ui.set_profile(Some("Firefox".into())).unwrap(); // as Firefox takes focus
+        let profile = hints(&mut ui);
+        assert!(profile.contains('Ⓧ'), "Firefox: {profile}");
+        ui.set_profile(None).unwrap();
+        let one = hints(&mut ui);
+        assert!(!one.contains('Ⓧ'), "Default again: {one}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
