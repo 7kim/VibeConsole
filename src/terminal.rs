@@ -2657,6 +2657,12 @@ impl Terminal {
                     return self.offer_agent_start(&row.name);
                 }
             }
+            // v7.9 ticket 141: ticket 143 opens its thread in Codex's terminal.
+            Some(mappings::Host::AppServer) => {
+                return Err(
+                    format!("Go to: not available yet for app-server agent {}", row.name).into(),
+                );
+            }
             None => return Err("a session VibeConsole didn't start; open it where it runs".into()),
         }
         self.clear_finished(std::slice::from_ref(&row.name));
@@ -3221,6 +3227,7 @@ impl Terminal {
                         mappings::Host::Tmux => format!("tmux {}", agent.launch),
                         mappings::Host::Orca => format!("Orca {}", agent.launch),
                         mappings::Host::Herdr => "herdr".into(),
+                        mappings::Host::AppServer => format!("app-server {}", agent.launch),
                     };
                     let state = (self.agent_states.iter())
                         .find(|(name, _, _)| *name == agent.name)
@@ -10114,6 +10121,11 @@ fn agents_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
                         a.dir.as_deref().unwrap_or("the default folder")
                     ),
                     mappings::Host::Herdr => "herdr".into(),
+                    mappings::Host::AppServer => format!(
+                        "app-server {} in {}",
+                        a.launch,
+                        a.dir.as_deref().unwrap_or("the default folder")
+                    ),
                 };
                 format!("{} | {host} | {}", a.name, agent_state(a))
             })
@@ -10221,6 +10233,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
         mappings::Host::Tmux,
         mappings::Host::Orca,
         mappings::Host::Herdr,
+        mappings::Host::AppServer,
     ];
     let Some(host) = choose_saved(
         ui,
@@ -10229,6 +10242,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
             "tmux (VibeConsole starts it in its own tmux window)",
             "Orca (a terminal in an Orca workspace; started with orca agent launch)",
             "herdr (an agent herdr runs, by its herdr name; start it in herdr)",
+            "app-server (Codex only: VibeConsole runs it with codex app-server in its folder)",
             "T3 Code",
         ]),
         existing
@@ -10249,10 +10263,13 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
         mappings::Host::Herdr => (name.clone(), name.clone(), String::new()),
         _ => {
             let orca = host == mappings::Host::Orca;
+            let app_server = host == mappings::Host::AppServer;
             let Some(launch) = text_entry(
                 ui,
                 if orca {
                     "Orca agent kind (e.g. claude, codex)"
+                } else if app_server {
+                    "Launch command (codex)"
                 } else {
                     "Launch command"
                 },
@@ -10261,7 +10278,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
             else {
                 return Ok(());
             };
-            let window = if orca {
+            let window = if orca || app_server {
                 name.clone()
             } else {
                 let Some(window) = text_entry(
@@ -10278,6 +10295,8 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 ui,
                 if orca {
                     "Orca workspace folder (absolute path or ${NAME}; empty uses the Settings default)"
+                } else if app_server {
+                    "Codex's folder (absolute path or ${NAME}; empty uses the Settings default)"
                 } else {
                     "Working directory (absolute path or ${NAME}; empty uses the Settings default)"
                 },
@@ -34283,7 +34302,7 @@ mod tests {
         keys.extend([Enter, Enter]); // octave
         keys.extend(add(1, "api", 2)); // herdr: no more fields but the octave
         keys.push(Enter);
-        keys.extend(add(2, "t3", 3)); // T3 Code: refused by name
+        keys.extend(add(2, "t3", 4)); // T3 Code: refused by name
         keys.push(Enter); // Back
         keys.extend(add(2, "o2", 1)); // Orca without a folder
         keys.extend(typed("claude"));
@@ -34320,6 +34339,77 @@ mod tests {
         );
         assert!(
             screens.contains("orca-claude | Orca claude in "),
+            "{screens}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 141: Agents offers host app-server. A Codex launch saves with its folder
+    /// (its window is its name); a non-Codex launch, or no folder, is refused naming the
+    /// agent, and nothing is saved.
+    #[test]
+    fn agents_offer_app_server_for_a_codex_launch() {
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-app-server-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::Config::default();
+        config.agents.clear();
+        mappings::save_config(&path, &config).unwrap();
+        let work = dir.join("work").to_str().unwrap().to_owned();
+        let add = |agents: usize, name: &str, launch: &str, folder: &str| {
+            let mut keys = vec![Down; agents]; // "Add agent" follows the agents
+            keys.push(Enter);
+            keys.extend(typed(name));
+            keys.extend([Enter, Down, Down, Down, Enter]); // name, app-server
+            keys.extend(typed(launch));
+            keys.push(Enter);
+            keys.extend(typed(folder));
+            keys.extend([Enter, Enter]); // folder, octave
+            keys
+        };
+        let mut keys = add(0, "cx", "codex", &work);
+        keys.extend(add(1, "cy", "claude", &work));
+        keys.push(Enter); // refused -> Back
+        keys.extend(add(1, "cz", "codex", ""));
+        keys.push(Enter); // refused -> Back
+        keys.push(Escape);
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        agents_menu(&mut ui, &path).unwrap();
+        let screens = ui.screens.join("\n----\n");
+        assert!(ui.keys.is_empty(), "{screens}");
+        assert!(screens.contains("app-server (Codex only"), "{screens}");
+        assert!(
+            screens.contains("Not saved: validation: app-server agent cy: only a Codex launch"),
+            "{screens}"
+        );
+        assert!(
+            screens.contains("Not saved: validation: app-server agent cz needs a folder"),
+            "{screens}"
+        );
+        let agents = mappings::load_config(&path).unwrap().agents;
+        assert_eq!(agents.len(), 1, "{agents:?}");
+        assert_eq!(
+            (
+                agents[0].host,
+                agents[0].launch.as_str(),
+                agents[0].window.as_str(),
+                agents[0].dir.as_deref()
+            ),
+            (
+                mappings::Host::AppServer,
+                "codex",
+                "cx",
+                Some(work.as_str())
+            )
+        );
+        assert!(
+            screens.contains(&format!("cx | app-server codex in {work}")),
             "{screens}"
         );
         std::fs::remove_dir_all(dir).unwrap();

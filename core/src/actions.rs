@@ -2877,6 +2877,8 @@ enum Reached {
     Orca(String),
     /// Its herdr name; herdr checks it is running when prompted.
     Herdr(String),
+    /// v7.9 ticket 141: its app-server thread id, and whether this call started it.
+    AppServer(String, bool),
 }
 /// Make sure the agent runs in its host and say where to send to.
 fn reach_agent(agent_name: &str, cancelled: &dyn Fn() -> bool) -> Result<Reached> {
@@ -2908,6 +2910,15 @@ fn reach_agent(agent_name: &str, cancelled: &dyn Fn() -> bool) -> Result<Reached
         crate::mappings::Host::Herdr => {
             herdr_running(&agent.name, &mut |args| command("herdr", args, &cancelled))?;
             Ok(Reached::Herdr(agent.name.clone()))
+        }
+        crate::mappings::Host::AppServer => {
+            let folder = config.agent_directory(agent)?.ok_or_else(|| {
+                format!(
+                    "app-server agent {agent_name} needs a folder; set one in Settings or Agents"
+                )
+            })?;
+            crate::app_server::ensure(&agent.name, &folder, cancelled)
+                .map(|(thread, started)| Reached::AppServer(thread, started))
         }
     }
 }
@@ -2989,6 +3000,10 @@ fn ensure_report(name: &str, reached: &Reached) -> String {
         }
         Reached::Orca(handle) => format!("{name} ready in Orca (terminal {handle})"),
         Reached::Herdr(_) => format!("{name} running in herdr"),
+        Reached::AppServer(thread, true) => format!("started {name} (app-server, thread {thread})"),
+        Reached::AppServer(thread, false) => {
+            format!("{name} already running (app-server, thread {thread})")
+        }
     }
 }
 
@@ -3068,6 +3083,15 @@ fn send_prompt_at(
     if cancelled() {
         return Err("prompt cancelled".into());
     }
+    // v7.9 ticket 141: refused before Ensure agent would start its server.
+    let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
+    if (config.agents.iter())
+        .any(|a| a.name == agent_name && a.host == crate::mappings::Host::AppServer)
+    {
+        return Err(
+            format!("send prompt: app-server agent {agent_name} can't take a prompt yet").into(),
+        );
+    }
     let window = match reach_agent(agent_name, cancelled)? {
         Reached::Tmux(window, _) => window,
         Reached::Orca(handle) => {
@@ -3088,6 +3112,7 @@ fn send_prompt_at(
             herdr_prompt(&name, &text, |args| command("herdr", args, &cancelled))?;
             return Ok(format!("Prompt {file} sent to {agent_name} in herdr"));
         }
+        Reached::AppServer(..) => unreachable!("refused above"),
     };
     let target = format!("=vibe:={window}");
     if cancelled() {
@@ -6045,6 +6070,15 @@ mod ensure_tests {
         assert_eq!(
             ensure_report("orca-claude", &Reached::Orca("t1".into())),
             "orca-claude ready in Orca (terminal t1)"
+        );
+        // v7.9 ticket 141
+        assert_eq!(
+            ensure_report("cx", &Reached::AppServer("t-9".into(), true)),
+            "started cx (app-server, thread t-9)"
+        );
+        assert_eq!(
+            ensure_report("cx", &Reached::AppServer("t-9".into(), false)),
+            "cx already running (app-server, thread t-9)"
         );
     }
 }
