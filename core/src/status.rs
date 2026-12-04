@@ -31,6 +31,13 @@ pub fn write_in(dir: &Path, agent: &str, state: &str) -> Result<()> {
     crate::actions::write_atomic(&dir.join(format!("agent-{agent}")), &format!("{state}\n"))
 }
 
+/// v7.9 ticket 144: back to not-running (no state file), as after a reboot.
+pub fn forget_in(dir: &Path, agent: &str) {
+    if crate::mappings::simple_name(agent) {
+        let _ = std::fs::remove_file(dir.join(format!("agent-{agent}")));
+    }
+}
+
 pub fn named_agent<'a>(
     agents: &'a [crate::mappings::Agent],
     name: &str,

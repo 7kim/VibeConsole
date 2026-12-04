@@ -3,7 +3,9 @@
 //! text frames (RFC 6455); [`connect`] does the client side, and the calls reuse
 //! `codex_probe`'s stage-named requests. v7.9 ticket 142: a prompt is a `turn/start`; the
 //! reader thread turns `turn/started` and `turn/completed` into the agent's state. Every
-//! message passes [`kept`] first: agent output is dropped on arrival.
+//! message passes [`kept`] first: agent output is dropped on arrival. v7.9 ticket 144: quit
+//! (the owner lock's release) interrupts a running turn and stops each server; a server that
+//! exits leaves its agent not-running, and the next start resumes the saved thread.
 use crate::Result;
 use crate::codex_probe::{self, LIMIT, Tokens};
 use serde_json::{Value, json};
@@ -38,7 +40,8 @@ pub fn saved_thread(dir: &Path, agent: &str) -> Option<String> {
 
 /// `initialize`, `initialized`, then `thread/start` in `cwd` (workspace-write, never asks,
 /// kept on disk). The thread id is checked, then saved atomically in `dir`; nothing is saved
-/// when a stage fails.
+/// when a stage fails. Ticket 144: with a saved thread, `thread/resume` it instead; a failed
+/// resume is an error, never a new thread.
 pub fn start_thread(
     agent: &str,
     cwd: &str,
@@ -52,6 +55,22 @@ pub fn start_thread(
         json!({"clientInfo": {"name": "vibeconsole", "version": env!("CARGO_PKG_VERSION")}});
     codex_probe::call(from, to, 1, "initialize", client, &mut tokens, limit)?;
     codex_probe::send(to, &json!({"method": "initialized"}), "initialized")?;
+    if let Some(saved) = saved_thread(dir, agent) {
+        let params = json!({"threadId": saved, "cwd": cwd, "sandbox": "workspace-write", "approvalPolicy": "never", "excludeTurns": true});
+        let resumed = codex_probe::call(from, to, 2, "thread/resume", params, &mut tokens, limit)
+            .and_then(|reply| match reply["thread"]["id"].as_str() {
+                Some(id) if id == saved => Ok(()),
+                _ => Err("thread/resume: the reply names another thread".into()),
+            });
+        resumed.map_err(|e| {
+            let file = thread_path(dir, agent);
+            format!(
+                "{e}; no new thread was started (to start one, delete {})",
+                file.display()
+            )
+        })?;
+        return Ok(saved);
+    }
     let params = json!({"cwd": cwd, "sandbox": "workspace-write", "approvalPolicy": "never", "ephemeral": false});
     let reply = codex_probe::call(from, to, 2, "thread/start", params, &mut tokens, limit)?;
     let id = (reply["thread"]["id"].as_str())
@@ -135,17 +154,32 @@ impl FilterNull for Value {
 
 /// What a notification does to the agent's state: `turn/started` thinking; `turn/completed`
 /// finished (completed), idle (interrupted, or failed, which is also noted naming its stage).
-/// Every turn's end clears `running`.
+/// Every turn's end clears `running`; `turn/started` keeps the turn's id (ticket 144: quit
+/// interrupts it). The connection closing (the server exited, or its messages broke) leaves
+/// the agent not-running and marks the session closed; nothing is written after that.
 fn turn_events(
     dir: PathBuf,
     agent: String,
-    running: Arc<AtomicBool>,
+    shared: Arc<Shared>,
 ) -> impl FnMut(Value) + Send + 'static {
     move |message| {
+        let mut turn = shared.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let state = match message["method"].as_str() {
-            Some("turn/started") => "thinking",
+            Some("turn/started") => {
+                let id = message["params"]["turn"]["id"].as_str();
+                *turn = id.filter(|id| valid_thread(id)).map(str::to_owned);
+                "thinking"
+            }
+            Some(CLOSED) => {
+                shared.running.store(false, Ordering::SeqCst);
+                *turn = None;
+                crate::status::forget_in(&dir, &agent);
+                shared.closed.store(true, Ordering::SeqCst);
+                return;
+            }
             Some("turn/completed") => {
-                running.store(false, Ordering::SeqCst);
+                shared.running.store(false, Ordering::SeqCst);
+                *turn = None;
                 match message["params"]["turn"]["status"].as_str() {
                     Some("completed") => "finished",
                     Some("interrupted") => "idle",
@@ -210,7 +244,13 @@ pub fn send_turn(agent: &str, text: &str) -> Result<()> {
     session.next_id += 1;
     let s = session;
     turn(
-        &s.from, &mut s.to, s.next_id, &s.thread, &s.running, text, LIMIT,
+        &s.from,
+        &mut s.to,
+        s.next_id,
+        &s.thread,
+        &s.shared.running,
+        text,
+        LIMIT,
     )
 }
 
@@ -218,11 +258,23 @@ pub fn send_turn(agent: &str, text: &str) -> Result<()> {
 struct Session {
     child: Child,
     thread: String,
-    to: Frames,
+    to: Box<dyn Write + Send>,
     from: Receiver<io::Result<String>>,
     /// The last request id (initialize 1, thread/start 2).
     next_id: i64,
-    running: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+    /// The state folder it was started in: its socket, thread and state files.
+    dir: PathBuf,
+}
+/// What the session and its reader thread share.
+#[derive(Default)]
+struct Shared {
+    /// A turn was sent and hasn't ended.
+    running: AtomicBool,
+    /// The running turn's id, from `turn/started`.
+    turn: Mutex<Option<String>>,
+    /// The reader ended (the server exited or the connection broke); nothing more is written.
+    closed: AtomicBool,
 }
 /// The sessions this process started (the one holding the owner lock runs Ensure agent).
 static SESSIONS: Mutex<BTreeMap<String, Session>> = Mutex::new(BTreeMap::new());
@@ -231,15 +283,19 @@ static SESSIONS: Mutex<BTreeMap<String, Session>> = Mutex::new(BTreeMap::new());
 /// `folder`. Returns the thread id and whether it started now.
 pub fn ensure(agent: &str, folder: &str, cancelled: &dyn Fn() -> bool) -> Result<(String, bool)> {
     let mut sessions = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(session) = sessions.get_mut(agent) {
-        if matches!(session.child.try_wait(), Ok(None)) {
-            return Ok((session.thread.clone(), false));
-        }
+    if let Some(session) = sessions.get_mut(agent)
+        && matches!(session.child.try_wait(), Ok(None))
+        && !session.shared.closed.load(Ordering::SeqCst)
+    {
+        return Ok((session.thread.clone(), false));
     }
-    // ponytail: an exited server starts a new thread; ticket 144 resumes the saved one.
-    if let Some(mut old) = sessions.remove(agent) {
-        let _ = old.child.kill();
-        let _ = old.child.wait();
+    // Ticket 144: an exited or unreachable server is stopped as at quit (its reader done, so
+    // nothing it writes late reaches the new one), and a new one resumes the saved thread.
+    if let Some(old) = sessions.remove(agent) {
+        let old = BTreeMap::from([(agent.to_owned(), old)]);
+        for (agent, e) in stop(old, Duration::ZERO) {
+            crate::note(format_args!("app-server agent {agent}: {e}"));
+        }
     }
     let session = start(
         crate::program("codex"),
@@ -298,7 +354,7 @@ fn start(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| stage(&e))?;
-    let running = Arc::new(AtomicBool::new(false));
+    let shared = Arc::new(Shared::default());
     let started = (|| -> Result<(String, Frames, Receiver<io::Result<String>>)> {
         let since = Instant::now();
         let (mut to, from) = loop {
@@ -310,7 +366,7 @@ fn start(
             if cancelled() {
                 return Err(stage(&"cancelled").into());
             }
-            let events = turn_events(dir.to_owned(), agent.to_owned(), running.clone());
+            let events = turn_events(dir.to_owned(), agent.to_owned(), shared.clone());
             match connect(&socket, LIMIT, events) {
                 Ok(connection) => break connection,
                 Err(e) if since.elapsed() >= LIMIT => {
@@ -328,10 +384,11 @@ fn start(
         Ok((thread, to, from)) => Ok(Session {
             child,
             thread,
-            to,
+            to: Box::new(to),
             from,
             next_id: 2,
-            running,
+            shared,
+            dir: dir.to_owned(),
         }),
         Err(error) => {
             let _ = child.kill();
@@ -340,6 +397,105 @@ fn start(
             Err(error)
         }
     }
+}
+
+/// Ticket 144: how long a stopped server gets after SIGTERM before SIGKILL (once seen
+/// ignoring SIGTERM for 10 s), and how long quit waits for `turn/interrupt`'s answer.
+const KILL_AFTER: Duration = Duration::from_secs(30);
+const INTERRUPT_WAIT: Duration = Duration::from_secs(5);
+
+/// Ticket 144: quit, or the owner lock's release: every server this process started gets its
+/// running turn interrupted and is stopped; the saved threads stay for the next start.
+pub fn stop_all() {
+    let sessions = std::mem::take(&mut *SESSIONS.lock().unwrap_or_else(PoisonError::into_inner));
+    if sessions.is_empty() {
+        return;
+    }
+    crate::note(format_args!(
+        "Stopping {} app-server agent(s) (up to {} s)…",
+        sessions.len(),
+        (INTERRUPT_WAIT + KILL_AFTER).as_secs()
+    ));
+    for (agent, e) in stop(sessions, KILL_AFTER) {
+        crate::note(format_args!("app-server agent {agent}: {e}"));
+    }
+}
+
+/// All at once, so the waits don't add up: `turn/interrupt` for each running turn (answers
+/// awaited up to [`INTERRUPT_WAIT`] in all), SIGTERM to each child, SIGKILL to any still
+/// running `kill_after` later. Then each reader's last word, and the socket and state file
+/// (not-running) go; the thread file stays. Returns the errors, each naming its stage.
+fn stop(sessions: BTreeMap<String, Session>, kill_after: Duration) -> Vec<(String, String)> {
+    let mut errors = Vec::new();
+    let mut sessions: Vec<_> = sessions.into_iter().collect();
+    let since = Instant::now();
+    for (agent, s) in &mut sessions {
+        let turn = s
+            .shared
+            .turn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(turn) = turn else {
+            if s.shared.running.load(Ordering::SeqCst) {
+                let e = "turn/interrupt: the turn hasn't reported its id yet; not interrupted";
+                errors.push((agent.clone(), e.into()));
+            }
+            continue;
+        };
+        // An exited server has no turn left to interrupt (and would only make Ensure wait).
+        if !matches!(s.child.try_wait(), Ok(None)) {
+            continue;
+        }
+        // A late reply or an unanswered request would read as the interrupt's answer.
+        while s.from.try_recv().is_ok() {}
+        s.next_id += 1;
+        let params = json!({"threadId": s.thread, "turnId": turn});
+        let wait = INTERRUPT_WAIT.saturating_sub(since.elapsed());
+        let mut tokens = Tokens::default();
+        let sent = codex_probe::call(
+            &s.from,
+            &mut s.to,
+            s.next_id,
+            "turn/interrupt",
+            params,
+            &mut tokens,
+            wait,
+        );
+        if let Err(e) = sent {
+            errors.push((agent.clone(), e.to_string()));
+        }
+    }
+    for (_, s) in &mut sessions {
+        if matches!(s.child.try_wait(), Ok(None)) {
+            // SAFETY: the pid is our own child's, not yet waited for, so not reused.
+            unsafe { libc::kill(s.child.id() as libc::pid_t, libc::SIGTERM) };
+        }
+    }
+    let deadline = Instant::now() + kill_after;
+    for (agent, s) in &mut sessions {
+        let stopped = loop {
+            match s.child.try_wait() {
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50))
+                }
+                Ok(None) => break s.child.kill().and_then(|()| s.child.wait()).map(drop),
+                done => break done.map(drop),
+            }
+        };
+        if let Err(e) = stopped {
+            errors.push((agent.clone(), format!("stop codex app-server: {e}")));
+        }
+        // ponytail: a reader lagging over 2 s could still write once more; a session
+        // generation number would stop that if it is ever seen.
+        let read = Instant::now();
+        while !s.shared.closed.load(Ordering::SeqCst) && read.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_file(socket_path(&s.dir, agent));
+        crate::status::forget_in(&s.dir, agent);
+    }
+    errors
 }
 
 /// The client half of a WebSocket: each flush sends what was written as one masked text
@@ -363,7 +519,7 @@ impl Write for Frames {
 
 /// Connect to `socket` and upgrade to WebSocket. A thread reads the messages, each through
 /// [`kept`]: replies and requests (with an `id`) arrive on the receiver, notifications go to
-/// `notify`.
+/// `notify`, and last [`CLOSED`] when the connection ends.
 pub fn connect(
     socket: &Path,
     limit: Duration,
@@ -415,6 +571,7 @@ pub fn connect(
                 break;
             }
         }
+        notify(json!({"method": CLOSED}));
     });
     Ok((
         Frames {
@@ -424,6 +581,9 @@ pub fn connect(
         rx,
     ))
 }
+
+/// What the reader hands `notify` last: the connection ended (ticket 144). Not a Codex method.
+const CLOSED: &str = "vibeconsole/closed";
 
 /// One frame: FIN set, the payload length, and (from a client) a mask.
 fn frame(opcode: u8, payload: &[u8], masked: bool) -> Vec<u8> {
@@ -694,19 +854,19 @@ mod tests {
     #[test]
     fn a_prompt_is_a_turn_and_its_events_set_the_state() {
         let dir = folder("app-server-turn");
-        let running = Arc::new(AtomicBool::new(false));
-        let mut events = turn_events(dir.clone(), "cx".into(), running.clone());
+        let shared = Arc::new(Shared::default());
+        let running = &shared.running;
+        let mut events = turn_events(dir.clone(), "cx".into(), shared.clone());
         let mut sent = Vec::new();
         let reply = recorded(&[r#"{"id":3,"result":{"turn":{"id":"u1","status":"inProgress"}}}"#]);
-        turn(&reply, &mut sent, 3, "t-9", &running, "Fix the bug.", LIMIT).unwrap();
+        turn(&reply, &mut sent, 3, "t-9", running, "Fix the bug.", LIMIT).unwrap();
         let sent: Value = serde_json::from_slice(&sent).unwrap();
         assert_eq!(
             sent,
             json!({"id": 3, "method": "turn/start", "params": {"threadId": "t-9", "input": [{"type": "text", "text": "Fix the bug."}]}})
         );
         let mut second = Vec::new();
-        let refused =
-            turn(&recorded(&[]), &mut second, 4, "t-9", &running, "x", LIMIT).unwrap_err();
+        let refused = turn(&recorded(&[]), &mut second, 4, "t-9", running, "x", LIMIT).unwrap_err();
         assert_eq!(
             refused.to_string(),
             "turn/start: a turn is running; nothing was sent"
@@ -738,7 +898,7 @@ mod tests {
             tx.send(Ok(late)).unwrap();
         });
         let error = error_reply;
-        let failed = turn(&error, &mut Vec::new(), 5, "t-9", &running, "x", LIMIT).unwrap_err();
+        let failed = turn(&error, &mut Vec::new(), 5, "t-9", running, "x", LIMIT).unwrap_err();
         assert_eq!(failed.to_string(), r#"turn/start: "codex error -32600""#);
         assert!(
             !running.load(Ordering::SeqCst),
@@ -747,7 +907,7 @@ mod tests {
         // No reply in time: the turn may be running, so the next prompt is still refused.
         let (_open, silent) = std::sync::mpsc::channel();
         let quick = Duration::from_millis(30);
-        let failed = turn(&silent, &mut Vec::new(), 6, "t-9", &running, "x", quick).unwrap_err();
+        let failed = turn(&silent, &mut Vec::new(), 6, "t-9", running, "x", quick).unwrap_err();
         assert_eq!(failed.to_string(), "turn/start: no reply in 0.03 s");
         assert!(running.load(Ordering::SeqCst));
         std::fs::remove_dir_all(dir).unwrap();
@@ -798,10 +958,11 @@ mod tests {
             }
             stream
         });
-        let running = Arc::new(AtomicBool::new(false));
-        let events = turn_events(dir.clone(), "cx".into(), running.clone());
+        let shared = Arc::new(Shared::default());
+        let running = &shared.running;
+        let events = turn_events(dir.clone(), "cx".into(), shared.clone());
         let (mut to, from) = connect(&socket, LIMIT, events).unwrap();
-        turn(&from, &mut to, 7, "t-9", &running, "go", LIMIT).unwrap();
+        turn(&from, &mut to, 7, "t-9", running, "go", LIMIT).unwrap();
         let _stream = server.join().unwrap();
         let since = Instant::now();
         while state(&dir) != "finished" && since.elapsed() < Duration::from_secs(5) {
@@ -821,6 +982,199 @@ mod tests {
             from.try_recv().is_err(),
             "notifications never reach the reply channel"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 144: with a saved thread, the start resumes it (thread/resume with the saved
+    /// id, nothing else); a failed resume names thread/resume and starts no new thread.
+    #[test]
+    fn a_saved_thread_is_resumed_never_replaced() {
+        let dir = folder("app-server-resume");
+        std::fs::write(thread_path(&dir, "cx"), "t-9\n").unwrap();
+        let mut sent = Vec::new();
+        let replies = recorded(&[
+            r#"{"id":1,"result":{}}"#,
+            r#"{"id":2,"result":{"thread":{"id":"t-9"}}}"#,
+        ]);
+        let id = start_thread("cx", "/w", &dir, &replies, &mut sent, LIMIT).unwrap();
+        assert_eq!(id, "t-9");
+        let sent: Vec<Value> = String::from_utf8(sent)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let methods: Vec<_> = sent.iter().map(|m| m["method"].as_str().unwrap()).collect();
+        assert_eq!(methods, ["initialize", "initialized", "thread/resume"]);
+        assert_eq!(
+            sent[2]["params"],
+            json!({"threadId": "t-9", "cwd": "/w", "sandbox": "workspace-write", "approvalPolicy": "never", "excludeTurns": true})
+        );
+
+        let mut sent = Vec::new();
+        let refused = recorded(&[
+            r#"{"id":1,"result":{}}"#,
+            r#"{"id":2,"error":{"code":-32600,"message":"no rollout"}}"#,
+        ]);
+        let error = start_thread("cx", "/w", &dir, &refused, &mut sent, LIMIT).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                r#"thread/resume: "no rollout"; no new thread was started (to start one, delete {})"#,
+                thread_path(&dir, "cx").display()
+            )
+        );
+        assert!(!String::from_utf8(sent).unwrap().contains("thread/start"));
+        assert_eq!(saved_thread(&dir, "cx").as_deref(), Some("t-9"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 144: the server closing the connection (it crashed or was stopped) ends the
+    /// turn and leaves the agent not-running (no state file).
+    #[test]
+    fn a_closed_server_leaves_the_agent_not_running() {
+        let dir = folder("app-server-closed");
+        crate::status::write_in(&dir, "cx", "thinking").unwrap();
+        let socket = socket_path(&dir, "cx");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                .unwrap();
+        }); // the stream drops: the server is gone
+        let shared = Arc::new(Shared::default());
+        shared.running.store(true, Ordering::SeqCst);
+        *shared.turn.lock().unwrap() = Some("u1".to_owned());
+        let events = turn_events(dir.clone(), "cx".into(), shared.clone());
+        let _connection = connect(&socket, LIMIT, events).unwrap();
+        server.join().unwrap();
+        let since = Instant::now();
+        while !shared.closed.load(Ordering::SeqCst) && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            shared.closed.load(Ordering::SeqCst),
+            "Ensure agent starts it again"
+        );
+        assert!(!dir.join("agent-cx").exists(), "not-running");
+        assert!(!shared.running.load(Ordering::SeqCst));
+        assert_eq!(*shared.turn.lock().unwrap(), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What a stand-in session wrote, readable after the session is gone.
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    /// A session on a stand-in child (never real Codex), its reader already done.
+    fn stand_in(
+        dir: &Path,
+        child: Child,
+        from: Receiver<io::Result<String>>,
+        turn: Option<&str>,
+        to: &Sink,
+    ) -> Session {
+        let shared = Arc::new(Shared::default());
+        shared.closed.store(true, Ordering::SeqCst);
+        shared.running.store(turn.is_some(), Ordering::SeqCst);
+        *shared.turn.lock().unwrap() = turn.map(str::to_owned);
+        Session {
+            child,
+            thread: "t-9".into(),
+            to: Box::new(to.clone()),
+            from,
+            next_id: 4,
+            shared,
+            dir: dir.to_owned(),
+        }
+    }
+
+    /// v7.9 ticket 144: quit during a turn sends turn/interrupt for it, then stops the child;
+    /// the socket and state file go, the thread file stays. A child that ignores SIGTERM is
+    /// killed after the limit; the waits are shared, not added up.
+    #[test]
+    fn stop_interrupts_the_turn_then_stops_the_child() {
+        let dir = folder("app-server-stop");
+        for agent in ["cx", "cy"] {
+            std::fs::write(thread_path(&dir, agent), "t-9\n").unwrap();
+            std::fs::write(socket_path(&dir, agent), "").unwrap();
+            crate::status::write_in(&dir, agent, "thinking").unwrap();
+        }
+        let sink = Sink::default();
+        let quiet = Command::new("sleep").arg("60").spawn().unwrap();
+        // Ignores SIGTERM (as once seen for 10 s).
+        let stubborn = Command::new("sh")
+            .args(["-c", "trap '' TERM; exec sleep 60"])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200)); // the trap is set
+        let (tx, from) = std::sync::mpsc::channel();
+        tx.send(Ok(r#"{"id":3,"result":{}}"#.to_owned())).unwrap(); // late turn/start reply
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50)); // the answer, after the send
+            let _ = tx.send(Ok(r#"{"id":5,"result":{}}"#.to_owned()));
+        });
+        let cx = stand_in(&dir, quiet, from, Some("u1"), &sink);
+        let cy = stand_in(&dir, stubborn, recorded(&[]), None, &Sink::default());
+        let sessions = BTreeMap::from([("cx".to_owned(), cx), ("cy".to_owned(), cy)]);
+        let since = Instant::now();
+        let short = Duration::from_millis(300);
+        let errors = stop(sessions, short);
+        assert_eq!(errors, []);
+        let took = since.elapsed();
+        assert!(took >= short && took < Duration::from_secs(3), "{took:?}");
+        let sent: Value = serde_json::from_slice(&sink.0.lock().unwrap()).unwrap();
+        assert_eq!(
+            sent,
+            json!({"id": 5, "method": "turn/interrupt", "params": {"threadId": "t-9", "turnId": "u1"}})
+        );
+        for agent in ["cx", "cy"] {
+            assert!(!socket_path(&dir, agent).exists(), "{agent}");
+            assert!(
+                !dir.join(format!("agent-{agent}")).exists(),
+                "{agent} not-running"
+            );
+            assert_eq!(saved_thread(&dir, agent).as_deref(), Some("t-9"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 144, as a user quits: the owner lock's release stops the app-servers this
+    /// copy started (here a stand-in child) and leaves the thread for the next start.
+    #[test]
+    fn releasing_the_owner_lock_stops_the_app_servers() {
+        let dir = folder("app-server-owner");
+        std::fs::write(thread_path(&dir, "cz"), "t-9\n").unwrap();
+        std::fs::write(socket_path(&dir, "cz"), "").unwrap();
+        crate::status::write_in(&dir, "cz", "idle").unwrap();
+        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = child.id();
+        let session = stand_in(&dir, child, recorded(&[]), None, &Sink::default());
+        let lock = dir.join("owner.lock");
+        let name = format!("vibeconsole-test-owner-app-server-{}", std::process::id());
+        let owner = crate::owner::Owner::at_named(&lock, &name, "terminal session").unwrap();
+        SESSIONS.lock().unwrap().insert("cz".into(), session);
+        drop(owner);
+        assert!(!SESSIONS.lock().unwrap().contains_key("cz"));
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        assert!(stat.is_empty(), "the stand-in child was reaped: {stat}");
+        assert!(!socket_path(&dir, "cz").exists());
+        assert!(!dir.join("agent-cz").exists(), "not-running");
+        assert_eq!(saved_thread(&dir, "cz").as_deref(), Some("t-9"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
