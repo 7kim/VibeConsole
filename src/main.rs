@@ -107,7 +107,7 @@ fn help(color: bool) -> String {
                 ),
                 (
                     "install-skills",
-                    "Copy VibeConsole's Claude Code skills to ~/.claude/skills (changed ones backed up)".into(),
+                    "Copy VibeConsole's skills to ~/.claude/skills and ~/.agents/skills (changed ones backed up)".into(),
                 ),
                 (
                     "uninstall",

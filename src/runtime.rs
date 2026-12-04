@@ -569,47 +569,62 @@ pub const SKILLS: [(&str, &str); 30] = [
 /// v7.7 ticket 158: Install /skills into `home`'s `.claude/skills`: missing files are
 /// written, a file that differs is backed up first (`<file>.bak-vibeconsole-<time>`) and
 /// replaced, an equal one is left; nothing is ever deleted. Each write is atomic. Returns
-/// what was done.
+/// what was done. v7.9 ticket 85: and into `.agents/skills` (Codex, Oh My Pi). A link there
+/// to the `.claude/skills` copy already reads equal, so it is neither backed up nor written
+/// twice; a linked file is written through its link, which stays a link.
 pub fn install_skills(home: &Path) -> Result<String> {
-    let root = home.join(".claude/skills");
+    let roots = skill_roots(home);
     let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("install skills: clock: {e}"))?
         .as_secs();
     let (mut written, mut backups) = (0, Vec::new());
-    for (path, text) in SKILLS {
-        let target = root.join(path);
-        match fs::read(&target) {
+    for (path, text) in roots
+        .iter()
+        .flat_map(|root| SKILLS.map(|(p, t)| (root.join(p), t)))
+    {
+        let stage = |e: &dyn std::fmt::Display| format!("install skills: {}: {e}", path.display());
+        let target = match fs::read(&path) {
             Ok(old) if old == text.as_bytes() => continue,
             Ok(_) => {
+                let target = fs::canonicalize(&path).map_err(|e| stage(&e))?;
                 let backup = PathBuf::from(format!("{}.bak-vibeconsole-{stamp}", target.display()));
-                fs::copy(&target, &backup)?;
+                fs::copy(&target, &backup).map_err(|e| stage(&e))?;
                 backups.push(backup.display().to_string());
+                target
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("install skills: {}: {e}", target.display()).into()),
-        }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.clone(),
+            Err(e) => return Err(stage(&e).into()),
+        };
         let folder = target.parent().ok_or("install skills: no folder")?;
-        fs::create_dir_all(folder)?;
-        crate::actions::write_atomic(&target, text)?;
+        fs::create_dir_all(folder).map_err(|e| stage(&e))?;
+        crate::actions::write_atomic(&target, text).map_err(|e| stage(&e))?;
         written += 1;
     }
+    let into = roots
+        .iter()
+        .map(|r| r.display().to_string())
+        .collect::<Vec<_>>()
+        .join(" and ");
     Ok(match (written, backups.is_empty()) {
         (0, _) => "Install /skills: already installed; nothing changed.".into(),
-        (n, true) => format!(
-            "Install /skills: {n} files written into {}.",
-            root.display()
-        ),
+        (n, true) => format!("Install /skills: {n} files written into {into}."),
         (n, false) => format!(
-            "Install /skills: {n} files written into {}; backed up first: {}",
-            root.display(),
+            "Install /skills: {n} files written into {into}; backed up first: {}",
             backups.join(", ")
         ),
     })
 }
-/// v7.7 ticket 158: installed means every skill file is there and equal.
+/// v7.9 ticket 85: Claude Code's skills folder, then the one Codex and Oh My Pi read.
+fn skill_roots(home: &Path) -> [PathBuf; 2] {
+    [home.join(".claude/skills"), home.join(".agents/skills")]
+}
+/// v7.7 ticket 158: installed means every skill file is there and equal, in both folders.
 pub fn skills_installed(home: &Path) -> bool {
-    SKILLS.iter().all(|(path, text)| {
-        fs::read(home.join(".claude/skills").join(path)).is_ok_and(|old| old == text.as_bytes())
+    skill_roots(home).iter().all(|root| {
+        SKILLS
+            .iter()
+            .all(|(path, text)| fs::read(root.join(path)).is_ok_and(|old| old == text.as_bytes()))
     })
 }
 
@@ -1884,7 +1899,7 @@ mod tests {
         assert!(!skills_installed(&home));
         let note = install_skills(&home).unwrap();
         assert!(
-            note.contains(&format!("{} files written", SKILLS.len()))
+            note.contains(&format!("{} files written", 2 * SKILLS.len()))
                 && note.contains("backed up first"),
             "{note}"
         );
@@ -1909,6 +1924,62 @@ mod tests {
             "nothing else touched"
         );
         assert!(install_skills(&home).unwrap().contains("already installed"));
+        fs::remove_dir_all(&home).unwrap();
+
+        // v7.9 ticket 85: ~/.agents/skills too (Codex, Oh My Pi). A folder there linked to
+        // the ~/.claude/skills copy stays a link and gets no second backup.
+        let agents = home.join(".agents/skills");
+        fs::create_dir_all(skills.join("vibeconsole")).unwrap();
+        fs::write(skills.join("vibeconsole/SKILL.md"), "my own edit").unwrap();
+        fs::create_dir_all(agents.join("vibeconsole-release")).unwrap();
+        fs::write(agents.join("vibeconsole-release/SKILL.md"), "agents edit").unwrap();
+        fs::create_dir_all(agents.join("theirs")).unwrap();
+        fs::write(agents.join("theirs/SKILL.md"), "someone else's skill").unwrap();
+        std::os::unix::fs::symlink(skills.join("vibeconsole"), agents.join("vibeconsole")).unwrap();
+        let note = install_skills(&home).unwrap();
+        for folder in [&skills, &agents] {
+            assert!(note.contains(&folder.display().to_string()), "{note}");
+            for (path, text) in SKILLS {
+                assert_eq!(
+                    fs::read_to_string(folder.join(path)).unwrap(),
+                    text,
+                    "{path}"
+                );
+            }
+        }
+        assert!(
+            fs::symlink_metadata(agents.join("vibeconsole"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let backups = |folder: &Path| {
+            fs::read_dir(folder)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .contains(".bak-vibeconsole-")
+                })
+                .map(|e| fs::read_to_string(e.path()).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(backups(&skills.join("vibeconsole")), ["my own edit"]);
+        assert_eq!(
+            backups(&agents.join("vibeconsole-release")),
+            ["agents edit"]
+        );
+        assert_eq!(
+            fs::read_to_string(agents.join("theirs/SKILL.md")).unwrap(),
+            "someone else's skill"
+        );
+        assert!(skills_installed(&home));
+        fs::remove_file(agents.join("vibeconsole-release/SKILL.md")).unwrap();
+        assert!(
+            !skills_installed(&home),
+            "both folders must hold every file"
+        );
         fs::remove_dir_all(&home).unwrap();
 
         // The embedded list is every vibeconsole* file in the repo's .claude/skills.
