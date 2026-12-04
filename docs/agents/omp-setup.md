@@ -12,7 +12,8 @@ Oh My Pi loads, by default:
   [codex-setup.md](codex-setup.md#skills-one-shared-set)).
 
 `~/.claude/skills` loads only after opting in through `enabledProviders`, so
-`vibeconsole install-skills` (which writes there) doesn't reach Oh My Pi outside this repo.
+`vibeconsole install-skills` writes `~/.agents/skills` too (v7.9 ticket 85), which reaches
+Oh My Pi and Codex outside this repo.
 Identical copies of one skill load once.
 
 From 19.4.0, Oh My Pi no longer reads Claude Code's user folder (`$CLAUDE_CONFIG_DIR`, which

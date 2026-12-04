@@ -87,6 +87,9 @@ with tempfile.TemporaryDirectory(prefix="vibeconsole-install-") as directory:
     skills = root / ".claude/skills"
     first = run("install-skills").stdout.decode()
     assert "files written into" in first and (skills / "vibeconsole/SKILL.md").is_file(), first
+    # v7.9 ticket 85: the copy Codex and Oh My Pi read.
+    agents = root / ".agents/skills/vibeconsole/SKILL.md"
+    assert agents.read_bytes() == (skills / "vibeconsole/SKILL.md").read_bytes(), first
     assert b"already installed; nothing changed" in run("install-skills").stdout
     release = skills / "vibeconsole-release/SKILL.md"
     shipped = release.read_bytes()

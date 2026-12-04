@@ -3376,7 +3376,7 @@ impl Terminal {
                 rows.extend([
                     (
                         vec![format!(
-                            "Install /skills · {} VibeConsole skills → ~/.claude/skills · {}",
+                            "Install /skills · {} VibeConsole skills → ~/.claude/skills and ~/.agents/skills · {}",
                             crate::runtime::SKILLS
                                 .iter()
                                 .filter(|(path, _)| path.ends_with("/SKILL.md"))
@@ -19905,11 +19905,8 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
                     }
                     Some(Open::InstallSkills) => {
                         ui.notice = match home_dir() {
-                            Some(home) => {
-                                crate::runtime::install_skills(&home).unwrap_or_else(|e| {
-                                    format!("install skills: {e}; nothing deleted")
-                                })
-                            }
+                            Some(home) => crate::runtime::install_skills(&home)
+                                .unwrap_or_else(|e| format!("{e}; nothing deleted")),
                             None => "install skills: HOME is not set; nothing written".into(),
                         };
                         ui.read_view(None);
@@ -24572,7 +24569,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         for text in [
-            "→ ~/.claude/skills",
+            "→ ~/.claude/skills and ~/.agents/skills · ",
             "Default AI agent · ",
             "Default agent directory · ",
             "Status lights · ",
