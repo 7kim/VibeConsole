@@ -965,6 +965,15 @@ fn here_commit() -> Option<String> {
     (out.status.success() && !commit.is_empty()).then_some(commit)
 }
 
+const CLI_NOT_FOUND: &str = "CLI not found · ";
+/// v7.9 ticket 86: a tool's hooks line (`Name status hooks: <state>`) with "CLI not found"
+/// when its program isn't on `path_var` (looked up, never run).
+fn with_cli(line: String, program: &str, path_var: &str) -> String {
+    if crate::mappings::executable_on_path(path_var, program) {
+        return line;
+    }
+    line.replacen(": ", &format!(": {CLI_NOT_FOUND}"), 1)
+}
 /// v7.8 ticket 08: `doctor`'s checklist, one line per area, built only from the lines of the
 /// checks just made (`doctor --all` prints those lines): 🟢 works, 🟡 works with limits,
 /// 🔴 missing, with the check's own reason or fix. An area with nothing to say is left out.
@@ -1140,22 +1149,30 @@ fn checklist(
     let labels = crate::status::TOOLS.map(|tool| format!("{} status hooks", tool.name));
     let hooks = group(&labels.each_ref().map(String::as_str));
     if !hooks.is_empty() {
-        let missing = hooks
+        // v7.9 ticket 86: only tools whose CLI is on PATH count (`with_cli`).
+        let name = |n: &String| n.replace(" status hooks", "");
+        let (found, absent): (Vec<_>, Vec<_>) = hooks
             .iter()
-            .filter(|(_, _, t)| !t.starts_with("installed"))
-            .map(|(n, _, t)| format!("{n}: {t}"))
-            .collect::<Vec<_>>();
-        let names = hooks
+            .partition(|(_, _, t)| !t.starts_with(CLI_NOT_FOUND));
+        let missing = found
             .iter()
-            .map(|(n, _, _)| n.replace(" status hooks", ""))
-            .collect::<Vec<_>>();
-        out.push(match missing.first() {
-            None => row(
-                "🟢",
+            .find(|(_, _, t)| !t.starts_with("installed"))
+            .map(|(n, _, t)| format!("{n}: {t}"));
+        let names = |tools: &[&(String, bool, String)]| {
+            tools
+                .iter()
+                .map(|(n, _, _)| name(n))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        out.push(match missing {
+            _ if found.is_empty() => row(
+                "🟡",
                 "Agent hooks",
-                format!("installed: {}", names.join(", ")),
+                format!("no agent CLI found: {}", names(&absent)),
             ),
-            Some(first) => row("🟡", "Agent hooks", first.clone()),
+            None => row("🟢", "Agent hooks", format!("installed: {}", names(&found))),
+            Some(first) => row("🟡", "Agent hooks", first),
         });
     }
     // Problems the checks found (config, lights) stay visible.
@@ -1487,8 +1504,9 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     ));
                 }
             }
+            let path = std::env::var("PATH").unwrap_or_default();
             for tool in crate::status::TOOLS {
-                out.push(tool.hooks_status());
+                out.push(with_cli(tool.hooks_status(), tool.program, &path));
             }
             let answering = vibeconsole_core::program("gdbus")
                 .args([
@@ -1680,6 +1698,7 @@ mod tests {
             "Run state: running (Program 1 verified)",
             "Claude Code status hooks: installed (/h/.claude/settings.json)",
             "Codex status hooks: installed (/h/.codex/hooks.json)",
+            "Oh My Pi status hooks: CLI not found · missing (no /h/.omp/agent/extensions/vibeconsole.ts)",
             "Window control extension: answering (launcher minimize/close available)",
         ]
         .map(String::from);
@@ -1732,12 +1751,57 @@ mod tests {
         ] {
             assert!(list.contains(line), "{line}\n{list}");
         }
+        // v7.9 ticket 86: a tool whose CLI isn't on PATH doesn't turn the row yellow; one that
+        // is, with its hooks missing, does; none found says so.
+        let hooks = |lines: &[&str]| {
+            let lines = lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+            checklist(&lines, &None, Ok(&pads))
+                .into_iter()
+                .find(|l| l.contains("Agent hooks"))
+                .unwrap()
+        };
+        assert_eq!(
+            hooks(&[
+                "Claude Code status hooks: installed (/h/.claude/settings.json)",
+                "Codex status hooks: installed (/h/.codex/hooks.json)",
+                "Oh My Pi status hooks: missing (no /h/.omp/agent/extensions/vibeconsole.ts)",
+            ]),
+            "🟡 Agent hooks           Oh My Pi status hooks: missing (no /h/.omp/agent/extensions/vibeconsole.ts)"
+        );
+        assert_eq!(
+            hooks(&[
+                "Claude Code status hooks: CLI not found · installed (/h/.claude/settings.json)",
+                "Codex status hooks: CLI not found · missing (no /h/.codex/hooks.json)",
+                "Oh My Pi status hooks: CLI not found · missing (no /h/.omp/agent/extensions/vibeconsole.ts)",
+            ]),
+            "🟡 Agent hooks           no agent CLI found: Claude Code, Codex, Oh My Pi"
+        );
         // Outside the repo the build line doesn't compare.
         assert!(
             !checklist(&today, &None, Ok(&pads))
                 .join("\n")
                 .contains("installed build")
         );
+    }
+
+    /// v7.9 ticket 86: `doctor --all` keeps every tool's hooks line and says when its program
+    /// isn't on PATH (looked up, never run).
+    #[test]
+    fn doctor_hooks_line_names_a_cli_not_on_path() {
+        let dir = std::env::temp_dir().join(format!("vibeconsole-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let codex = dir.join("codex");
+        fs::write(&codex, "").unwrap();
+        fs::set_permissions(&codex, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let path = dir.display().to_string();
+        let line = "Codex status hooks: installed (/h/.codex/hooks.json)".to_owned();
+        assert_eq!(with_cli(line.clone(), "codex", &path), line);
+        assert_eq!(
+            with_cli("Oh My Pi status hooks: missing (no x)".into(), "omp", &path),
+            "Oh My Pi status hooks: CLI not found · missing (no x)"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
