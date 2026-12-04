@@ -1876,7 +1876,7 @@ pub fn map_agents_request(
             Host::Herdr => crate::actions::Action::HerdrFocus(agent.name.clone()),
             // v7.7 ticket 182
             Host::Tmux => crate::actions::Action::TmuxJump(agent.window.clone()),
-            // v7.9 ticket 141: no jump yet; ticket 143 opens its thread in Codex's terminal.
+            // v7.9 ticket 141: no pad jump; Live › Go to opens Codex's terminal (ticket 143).
             Host::AppServer => continue,
         };
         actions += &format!("- jump to {}: {}\n", agent.name, action.encode());

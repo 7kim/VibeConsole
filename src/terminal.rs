@@ -711,6 +711,9 @@ struct Terminal {
     lookup_path: Option<String>,
     #[cfg(test)]
     lookup_home: Option<PathBuf>,
+    /// v7.9 ticket 143: the app-server agents Go to opens once their Ensure agent step is
+    /// done; a cancel forgets them.
+    codex_go_to: std::collections::BTreeSet<String>,
     /// v7.7 ticket 179: Start at login as the login service said when 8 System was drawn;
     /// None when it couldn't be read.
     login_on: Option<bool>,
@@ -2032,6 +2035,7 @@ impl Terminal {
             lookup_path: None,
             #[cfg(test)]
             lookup_home: None,
+            codex_go_to: Default::default(),
             login_on: None,
             map_bank_b: false,
             map_layer: 1,
@@ -2657,16 +2661,88 @@ impl Terminal {
                     return self.offer_agent_start(&row.name);
                 }
             }
-            // v7.9 ticket 141: ticket 143 opens its thread in Codex's terminal.
+            // v7.9 ticket 143: Ensure agent first (it starts the server when none runs); its
+            // result opens Codex's terminal (`take_results`).
             Some(mappings::Host::AppServer) => {
-                return Err(
-                    format!("Go to: not available yet for app-server agent {}", row.name).into(),
-                );
+                use crate::actions::Step;
+                let ensure = Action::Sequence(vec![Step::Agent(row.name.clone())]);
+                self.actions.submit(ensure, None)?;
+                self.codex_go_to.insert(row.name.clone());
+                self.notice = format!("Opening {} in Codex's terminal.", row.name);
+                return Ok(());
             }
             None => return Err("a session VibeConsole didn't start; open it where it runs".into()),
         }
         self.clear_finished(std::slice::from_ref(&row.name));
         self.notice = format!("Went to {}.", row.name);
+        Ok(())
+    }
+    /// v7.9 ticket 143: Codex's terminal on the app-server agent's thread, in tmux window
+    /// vibe:<agent>: `codex resume --remote unix://<socket> <thread>`, each argument one
+    /// argument (tmux runs them without a shell). A window already open is selected. A plain
+    /// `codex resume` (a second process) is never run; nothing is typed into Codex.
+    fn open_codex_terminal(&mut self, name: &str) -> Result<()> {
+        #[cfg(test)]
+        let dir = match &self.lookup_home {
+            Some(home) => home.join("run"),
+            None => crate::status::state_dir()?,
+        };
+        #[cfg(not(test))]
+        let dir = crate::status::state_dir()?;
+        let thread = crate::app_server::saved_thread(&dir, name)
+            .ok_or_else(|| format!("codex resume: {name} has no valid saved thread"))?;
+        let socket = crate::app_server::socket_path(&dir, name);
+        let socket = format!(
+            "unix://{}",
+            socket
+                .to_str()
+                .ok_or("codex resume: socket path is not UTF-8")?
+        );
+        let list = [
+            "tmux",
+            "list-windows",
+            "-t",
+            "=vibe",
+            "-F",
+            "#{window_name}",
+        ];
+        let resume = ["codex", "resume", "--remote", &socket, &thread];
+        // `=` matches the names exactly: a dotted or all-digit name isn't a pane or an index.
+        let shown = match Ui::run(self, &list) {
+            // ponytail: an open window is shown as is; which thread it shows isn't checked
+            // (Codex's own screen says), so the notice doesn't name one.
+            Ok(out) if out.lines().any(|w| w == name) => {
+                let target = format!("=vibe:={name}");
+                Ui::run(self, &["tmux", "select-window", "-t", &target])?;
+                format!("Went to {name} (its open Codex window).")
+            }
+            Ok(_) => Ui::run(
+                self,
+                &[
+                    &["tmux", "new-window", "-t", "=vibe:", "-n", name][..],
+                    &resume,
+                ]
+                .concat(),
+            )
+            .map(|_| format!("Went to {name} (Codex's terminal on thread {thread})."))?,
+            // No `vibe` session (or no tmux server): a new, detached session holds the window.
+            Err(_) => Ui::run(
+                self,
+                &[
+                    &["tmux", "new-session", "-d", "-s", "vibe", "-n", name][..],
+                    &resume,
+                ]
+                .concat(),
+            )
+            .map(|_| {
+                format!(
+                    "Opened {name}'s Codex terminal (thread {thread}) in a new tmux session; \
+                     run tmux attach -t vibe to see it."
+                )
+            })?,
+        };
+        self.clear_finished(&[name.to_owned()]);
+        self.notice = shown;
         Ok(())
     }
     /// v7.7 ticket 257: the agent isn't running in tmux: start it through its Ensure agent
@@ -4657,6 +4733,8 @@ impl Terminal {
     }
     fn cancel_actions(&mut self) {
         self.actions.cancel();
+        // v7.9 ticket 143: their results are dropped; nothing opens later.
+        self.codex_go_to.clear();
         // v7.7 ticket 214: the service has no Run: it resumes once the work has stopped.
         let rescue = self.flow_pending && self.flow_resume && self.service();
         if rescue {
@@ -7230,6 +7308,20 @@ impl Terminal {
                 self.notice = notice;
             } else {
                 self.error = notice;
+            }
+            // v7.9 ticket 143: Go to's Ensure agent step for an app-server agent is done; a
+            // failed one (its error shown above) opens nothing.
+            let ensured = match &action {
+                crate::actions::Action::Sequence(steps) => match steps.as_slice() {
+                    [crate::actions::Step::Agent(name)] => self.codex_go_to.take(name),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(name) = ensured {
+                if let Err(error) = ok.then(|| self.open_codex_terminal(&name)).transpose() {
+                    self.error = format!("go to agent {name}: {error}");
+                }
             }
         }
     }
@@ -35094,6 +35186,94 @@ mod tests {
             ran.recv_timeout(Duration::from_secs(2)).unwrap(),
             Action::Sequence(vec![crate::actions::Step::Agent("asker".into())])
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 143: Enter on an app-server agent runs its Ensure agent step first (it
+    /// starts the server when none runs, else returns at once); only once that step succeeded
+    /// does tmux open `codex resume --remote unix://<socket> <thread>` in window vibe:<agent>,
+    /// each argument one argument, through the runner. A failed start opens nothing.
+    #[test]
+    fn going_to_an_app_server_agent_opens_codex_on_its_thread() {
+        use crate::actions::{Action, Step as Do};
+        let (dir, mut ui, _, _) = configure_session("go-to-app-server");
+        // The fake Ensure agent step waits for the test to say how it ended.
+        let (sent, ran) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<bool>();
+        ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
+            sent.send(action.clone()).unwrap();
+            match finished.recv().unwrap() {
+                true => Ok("started cx (app-server, thread t-9)".into()),
+                false => Err("start codex app-server: it exited before its socket opened".into()),
+            }
+        });
+        ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
+        ui.agent_states = vec![("cx".into(), "cx".into(), "idle")];
+        let folder = dir.to_string_lossy().into_owned();
+        ui.agent_places = vec![(mappings::Host::AppServer, Some(folder))];
+        ui.lookup_home = Some(dir.clone()); // the state folder is <dir>/run
+        std::fs::create_dir_all(dir.join("run")).unwrap();
+        std::fs::write(dir.join("run/thread-cx"), "t-9\n").unwrap();
+        ui.at_menu = true;
+        // `started`: how the step ends; None: a pause cancels it first.
+        let go = |ui: &mut Terminal, started: Option<bool>| {
+            ui.live_start = true;
+            ui.script = Some(Play {
+                steps: [Key::Enter, Key::Escape].map(Step::Key).into(),
+                ..Play::default()
+            });
+            assert_eq!(command_menu(ui).unwrap(), None);
+            let play = ui.script.as_ref().unwrap();
+            assert!(
+                play.ran.is_empty(),
+                "opened before the start: {:?}",
+                play.ran
+            );
+            assert_eq!(
+                ran.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Action::Sequence(vec![Do::Agent("cx".into())])
+            );
+            if started.is_none() {
+                ui.cancel_actions();
+            }
+            finish.send(started.unwrap_or(true)).unwrap();
+            // The session loop takes the step's result.
+            let since = Instant::now();
+            while since.elapsed().as_millis() < 300
+                || (!ui.codex_go_to.is_empty() && since.elapsed().as_secs() < 2)
+            {
+                ui.take_results();
+            }
+            ui.script.take().unwrap().ran
+        };
+        let cancelled = go(&mut ui, None);
+        assert!(
+            cancelled.is_empty(),
+            "a cancelled start opens nothing: {cancelled:?}"
+        );
+        assert!(ui.codex_go_to.is_empty(), "and nothing opens later");
+        let failed = go(&mut ui, Some(false));
+        assert!(
+            failed.is_empty(),
+            "a failed start opens nothing: {failed:?}"
+        );
+        assert!(
+            ui.error.contains("it exited before its socket opened"),
+            "{}",
+            ui.error
+        );
+        let socket = dir.join("run/app-server-cx.sock");
+        assert_eq!(
+            go(&mut ui, Some(true)),
+            [
+                "tmux list-windows -t =vibe -F #{window_name}".to_owned(),
+                format!(
+                    "tmux new-window -t =vibe: -n cx codex resume --remote unix://{} t-9",
+                    socket.display()
+                ),
+            ]
+        );
+        assert_eq!(ui.notice, "Went to cx (Codex's terminal on thread t-9).");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
