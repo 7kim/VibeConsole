@@ -2790,7 +2790,7 @@ impl Terminal {
             Some(mappings::Host::AppServer) => {
                 use crate::actions::Step;
                 let ensure = Action::Sequence(vec![Step::Agent(row.name.clone())]);
-                self.actions.submit(ensure, None)?;
+                self.actions.submit_own(ensure)?;
                 self.codex_go_to.insert(row.name.clone());
                 self.notice = format!("Opening {} in Codex's terminal.", row.name);
                 return Ok(());
@@ -2918,7 +2918,7 @@ impl Terminal {
             return Ok(());
         }
         let ensure = Action::Sequence(vec![Step::Agent(name.into())]);
-        self.actions.submit(ensure, None)?;
+        self.actions.submit_own(ensure)?; // v7.9 ticket 156: no pad's
         self.notice = format!("Starting {name} in tmux.");
         Ok(())
     }
@@ -7554,10 +7554,11 @@ impl Terminal {
     /// Finished actions: their status phase, Flow's state, and their text (v7 ticket 103: a
     /// result is a notice and clears an old error; a failure is the error).
     fn take_results(&mut self) {
-        while let Some((action, ok, notice)) = self.actions.notice() {
+        while let Some((action, ok, notice, own)) = self.actions.notice() {
+            // v7.9 ticket 156: Go to's own job is no pad's.
             let done = self
                 .status_mappings()
-                .filter(|m| m.action == action)
+                .filter(|m| !own && m.action == action)
                 .map(|m| m.control)
                 .collect::<Vec<_>>();
             for control in done {
@@ -7593,7 +7594,7 @@ impl Terminal {
             // v7.9 ticket 143: Go to's Ensure agent step for an app-server agent is done; a
             // failed one (its error shown above) opens nothing.
             let ensured = match &action {
-                crate::actions::Action::Sequence(steps) => match steps.as_slice() {
+                crate::actions::Action::Sequence(steps) if own => match steps.as_slice() {
                     [crate::actions::Step::Agent(name)] => self.codex_go_to.take(name),
                     _ => None,
                 },
@@ -37128,6 +37129,12 @@ mod tests {
             }
             ui.script.take().unwrap()
         };
+        // v7.9 ticket 156: a pad mapped to the same Ensure agent step, its status shown.
+        let pad = Control::from_note(10, 36).unwrap();
+        let ensure = Action::Sequence(vec![Do::Agent("cx".into())]);
+        let mut shown = Mapping::new_action(pad, mappings::Input::Pad, ensure).unwrap();
+        shown.status = true;
+        ui.run_mappings = vec![shown];
         let cancelled = go(&mut ui, None, "", &[]).ran;
         assert!(
             cancelled.is_empty(),
@@ -37143,6 +37150,11 @@ mod tests {
             ui.error.contains("it exited before its socket opened"),
             "{}",
             ui.error
+        );
+        assert_eq!(
+            ui.phases.get(&pad),
+            None,
+            "Go to's failed start isn't the pad's"
         );
         let socket = dir.join("run/app-server-cx.sock");
         let list =
