@@ -201,21 +201,35 @@ pub fn save(path: &Path, config: &Config) -> Result<()> {
     write_all(&files, Some(&mappings::history_dir(path)))?;
     // v7.9 ticket 52: counted only once every file is in place (a refused save isn't).
     if let Ok(mut saves) = SAVES.lock() {
-        *saves.entry(dir.to_path_buf()).or_default() += 1;
+        let saved = saves.entry(dir.to_path_buf()).or_default();
+        saved.0 += 1;
+        saved.1 = files.into_iter().map(|(_, text)| text).collect();
     }
     Ok(())
 }
 /// v7.9 ticket 52: successful saves per config folder in this process, so a running session
-/// rebuilds what it shows from the saved config at once, every save path alike.
-static SAVES: std::sync::Mutex<std::collections::BTreeMap<PathBuf, u64>> =
+/// rebuilds what it shows from the saved config at once, every save path alike; ticket 97:
+/// with the text of the last one.
+static SAVES: std::sync::Mutex<std::collections::BTreeMap<PathBuf, (u64, Vec<String>)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 pub fn saves(path: &Path) -> u64 {
     let Ok(dir) = folder(path) else { return 0 };
     SAVES
         .lock()
         .ok()
-        .and_then(|s| s.get(dir).copied())
+        .and_then(|s| s.get(dir).map(|saved| saved.0))
         .unwrap_or(0)
+}
+/// v7.9 ticket 97: the config on disk is exactly what this process last saved there, so no
+/// other process has changed it since.
+pub fn saved_here(path: &Path) -> bool {
+    let Ok(dir) = folder(path) else { return false };
+    let on_disk = FILES.iter().map(|f| fs::read_to_string(dir.join(f)).ok());
+    let on_disk = on_disk.collect::<Option<Vec<_>>>();
+    SAVES.lock().ok().is_some_and(|s| {
+        s.get(dir)
+            .is_some_and(|saved| Some(&saved.1) == on_disk.as_ref())
+    })
 }
 
 /// Write each changed file through a staging file, then rename them all; if a rename fails

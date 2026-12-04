@@ -4944,6 +4944,13 @@ impl Terminal {
         let result = configure(self, path, current);
         self.configuring = false;
         let left = self.suspend(); // its menus ran mappings (v7 ticket 112)
+        // v7.9 ticket 97: every save Configure made (a pad, or pads held for a saved step
+        // sequence) is the session's list now; a change by another process still isn't.
+        if vibeconsole_core::config::saved_here(path) {
+            if let Ok(config) = mappings::load_config(path) {
+                *current = config.mappings;
+            }
+        }
         result?;
         left?;
         // A reassigned pad must not keep its old action's status.
@@ -7822,6 +7829,18 @@ impl Terminal {
     fn run(&mut self, mappings: &[Mapping]) -> Result<()> {
         self.run_mode(mappings, true)
     }
+    /// Resuming runs only what is saved: `mappings` (and idle) must match the file.
+    fn saved_unchanged(&self, mappings: &[Mapping]) -> Result<()> {
+        let config = mappings::load_config(&self.path)?;
+        if self.context_mappings(&config.mappings) != mappings
+            || config.idle_for(self.context) != self.idle
+        {
+            return Err(
+                "saved configuration changed outside this session; reload before running".into(),
+            );
+        }
+        Ok(())
+    }
     fn run_mode(&mut self, mappings: &[Mapping], confirm_feedback: bool) -> Result<()> {
         if self.flow_pending {
             return Err(
@@ -7833,14 +7852,7 @@ impl Terminal {
                 "unverified program transition; select /prog-select before resuming".into(),
             );
         }
-        let config = mappings::load_config(&self.path)?;
-        if self.context_mappings(&config.mappings) != mappings
-            || config.idle_for(self.context) != self.idle
-        {
-            return Err(
-                "saved configuration changed outside this session; reload before running".into(),
-            );
-        }
+        self.saved_unchanged(mappings)?;
         self.suspend()?;
         let feedback = self.idle.enabled() || mappings.iter().any(|m| m.feedback.enabled());
         if self.original.is_none()
@@ -38976,6 +38988,106 @@ mod tests {
             ran.recv_timeout(Duration::from_secs(2)).unwrap(),
             Action::OutputMute,
             "the first press on the new pad fires"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 97: after "Hold every pad that runs it" inside Configure, cancelling the
+    /// pad being edited and finishing leaves a session that runs on the saved file (no
+    /// "changed outside this session"), and pad A now needs the one-second hold.
+    #[test]
+    fn configure_follows_a_held_save_it_made() {
+        use crate::actions::{Action, Step as Do};
+        let (dir, mut ui, ran, [a, ..]) = configure_session("configure-held-save");
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::load_config(&path).unwrap();
+        config.step_sequences = vec![("ctl".into(), vec![Do::Keys(vec!["F1".into()])])];
+        let run = Action::Sequence(vec![Do::Run("ctl".into())]);
+        config.mappings[0] = Mapping::new_action(a, mappings::Input::Pad, run).unwrap();
+        mappings::save_config(&path, &config).unwrap();
+        let mut current = config.mappings.clone();
+        ui.run_mappings = ui.context_mappings(&current);
+        ui.reload_keyboard().unwrap();
+        let b = Control::from_note(10, 40).unwrap();
+        let mut steps = vec![
+            Step::Key(Key::Enter), // Learn a pad
+            Step::Events(vec![Event::Press(b)]),
+            Step::Events(vec![Event::Release(b, crate::ReleaseType::NoteOff)]),
+            Step::Key(Key::Down),
+            Step::Key(Key::Enter), // Use observed control
+        ];
+        use Key::*;
+        let mut keys = vec![Down, Down, Down, Down, Enter, Enter]; // Sequence of steps, Add step
+        keys.extend([[Down; 8].as_slice(), &[Enter, Down, Down, Down, Enter]].concat()); // Suspend
+        keys.extend([Down, Down, Down, Enter]); // Save these steps by name
+        keys.extend([Character(b'c'), Character(b't'), Character(b'l'), Enter]);
+        keys.extend([Down, Enter, Down, Enter, Enter]); // Replace, Hold every pad that runs it, Back
+        keys.extend([Up, Enter, Escape, Up, Enter]); // Cancel (pad B), back, Finish
+        steps.extend(keys.into_iter().map(Step::Key));
+        ui.script = Some(Play {
+            steps: steps.into(),
+            ..Play::default()
+        });
+        ui.configure(&path, &mut current).unwrap();
+        let play = ui.script.take().unwrap();
+        assert!(play.steps.is_empty(), "{}", play.screens.join("\n----\n"));
+        assert!(
+            (play.screens.iter()).any(|s| s.contains("Hold every pad that runs it")),
+            "asked"
+        );
+        // Resuming is refused only for a change made outside this session.
+        ui.saved_unchanged(&ui.context_mappings(&current)).unwrap();
+        resume(&mut ui);
+        ui.handle_events(vec![
+            Event::Press(a),
+            Event::Release(a, crate::ReleaseType::NoteOff),
+        ])
+        .unwrap();
+        assert!(ui.notice.contains("hold 1 s"), "{}", ui.notice);
+        assert!(
+            ran.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a tap ran nothing"
+        );
+        ui.handle_events(vec![Event::Press(a)]).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        ui.tick().unwrap();
+        ui.handle_events(vec![Event::Release(a, crate::ReleaseType::NoteOff)])
+            .unwrap();
+        assert!(
+            ran.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "a 1 s hold ran it"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 97: a config another process changed while Configure was open is still
+    /// refused with "changed outside this session"; the session's list keeps what it had.
+    #[test]
+    fn configure_still_refuses_a_change_made_outside_the_session() {
+        let (dir, mut ui, _ran, [a, ..]) = configure_session("configure-outside");
+        let path = dir.join("mappings.tsv");
+        let mut current = mappings::load_config(&path).unwrap().mappings;
+        // Another process: the same config with pad A gone, written over this one's files.
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let mut config = mappings::load_config(&path).unwrap();
+        config.mappings.retain(|m| m.control != a);
+        mappings::save_config(&other.join("mappings.tsv"), &config).unwrap();
+        for file in vibeconsole_core::config::FILES {
+            let _ = std::fs::copy(other.join(file), dir.join(file));
+        }
+        ui.script = Some(Play {
+            steps: [Step::Key(Key::Escape)].into(),
+            ..Play::default()
+        });
+        ui.configure(&path, &mut current).unwrap();
+        let error = (ui.saved_unchanged(&ui.context_mappings(&current)))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("changed outside this session"), "{error}");
+        assert!(
+            current.iter().any(|m| m.control == a),
+            "nothing reloaded silently"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
