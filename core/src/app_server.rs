@@ -49,19 +49,25 @@ pub fn start_thread(
     from: &Receiver<io::Result<String>>,
     to: &mut impl Write,
     limit: Duration,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<String> {
     let mut tokens = Tokens::default();
+    // v7.9 ticket 148: Pause or clear ends any of these waits, naming its stage.
+    let mut call = |method: &str, id, params, to: &mut _| {
+        codex_probe::call_or_cancel(from, to, id, method, params, &mut tokens, limit, cancelled)
+    };
     let client =
         json!({"clientInfo": {"name": "vibeconsole", "version": env!("CARGO_PKG_VERSION")}});
-    codex_probe::call(from, to, 1, "initialize", client, &mut tokens, limit)?;
+    call("initialize", 1, client, to)?;
     codex_probe::send(to, &json!({"method": "initialized"}), "initialized")?;
     if let Some(saved) = saved_thread(dir, agent) {
         let params = json!({"threadId": saved, "cwd": cwd, "sandbox": "workspace-write", "approvalPolicy": "never", "excludeTurns": true});
-        let resumed = codex_probe::call(from, to, 2, "thread/resume", params, &mut tokens, limit)
-            .and_then(|reply| match reply["thread"]["id"].as_str() {
+        let resumed = call("thread/resume", 2, params, to).and_then(|reply| {
+            match reply["thread"]["id"].as_str() {
                 Some(id) if id == saved => Ok(()),
                 _ => Err("thread/resume: the reply names another thread".into()),
-            });
+            }
+        });
         resumed.map_err(|e| {
             let file = thread_path(dir, agent);
             format!(
@@ -72,7 +78,7 @@ pub fn start_thread(
         return Ok(saved);
     }
     let params = json!({"cwd": cwd, "sandbox": "workspace-write", "approvalPolicy": "never", "ephemeral": false});
-    let reply = codex_probe::call(from, to, 2, "thread/start", params, &mut tokens, limit)?;
+    let reply = call("thread/start", 2, params, to)?;
     let id = (reply["thread"]["id"].as_str())
         .filter(|id| valid_thread(id))
         .ok_or("thread/start: no valid thread id in the reply (letters, digits and - only)")?;
@@ -377,7 +383,7 @@ fn start(
         };
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| stage(&e))?;
-        let thread = start_thread(agent, folder, dir, &from, &mut to, LIMIT)?;
+        let thread = start_thread(agent, folder, dir, &from, &mut to, LIMIT, cancelled)?;
         Ok((thread, to, from))
     })();
     match started {
@@ -696,7 +702,7 @@ mod tests {
             r#"{"method":"thread/started","params":{}}"#,
             start,
         ]);
-        let id = start_thread("cx", "/w", &dir, &replies, &mut sent, LIMIT).unwrap();
+        let id = start_thread("cx", "/w", &dir, &replies, &mut sent, LIMIT, &|| false).unwrap();
         assert_eq!(id, "019a-b7c2");
         assert_eq!(
             std::fs::read_to_string(thread_path(&dir, "cx")).unwrap(),
@@ -717,8 +723,16 @@ mod tests {
         let fails = |replies: &[&str]| {
             let _ = std::fs::remove_file(thread_path(&dir, "cx"));
             let limit = Duration::from_millis(50);
-            let error = start_thread("cx", "/w", &dir, &recorded(replies), &mut Vec::new(), limit)
-                .unwrap_err();
+            let error = start_thread(
+                "cx",
+                "/w",
+                &dir,
+                &recorded(replies),
+                &mut Vec::new(),
+                limit,
+                &|| false,
+            )
+            .unwrap_err();
             assert!(!thread_path(&dir, "cx").exists(), "nothing saved: {error}");
             error.to_string()
         };
@@ -784,7 +798,7 @@ mod tests {
             (pong, got)
         });
         let (mut to, from) = connect(&socket, LIMIT, |_| {}).unwrap();
-        let id = start_thread("cx", "/w", &dir, &from, &mut to, LIMIT).unwrap();
+        let id = start_thread("cx", "/w", &dir, &from, &mut to, LIMIT, &|| false).unwrap();
         assert_eq!(id, "t-9");
         let (pong, got) = server.join().unwrap();
         assert_eq!(pong[0], 0x8A, "a final pong");
@@ -996,7 +1010,7 @@ mod tests {
             r#"{"id":1,"result":{}}"#,
             r#"{"id":2,"result":{"thread":{"id":"t-9"}}}"#,
         ]);
-        let id = start_thread("cx", "/w", &dir, &replies, &mut sent, LIMIT).unwrap();
+        let id = start_thread("cx", "/w", &dir, &replies, &mut sent, LIMIT, &|| false).unwrap();
         assert_eq!(id, "t-9");
         let sent: Vec<Value> = String::from_utf8(sent)
             .unwrap()
@@ -1015,7 +1029,8 @@ mod tests {
             r#"{"id":1,"result":{}}"#,
             r#"{"id":2,"error":{"code":-32600,"message":"no rollout"}}"#,
         ]);
-        let error = start_thread("cx", "/w", &dir, &refused, &mut sent, LIMIT).unwrap_err();
+        let error =
+            start_thread("cx", "/w", &dir, &refused, &mut sent, LIMIT, &|| false).unwrap_err();
         assert_eq!(
             error.to_string(),
             format!(
@@ -1025,6 +1040,50 @@ mod tests {
         );
         assert!(!String::from_utf8(sent).unwrap().contains("thread/start"));
         assert_eq!(saved_thread(&dir, "cx").as_deref(), Some("t-9"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 148: Pause or clear cancels a start waiting on initialize or thread/start,
+    /// naming the stage, within a second; nothing is saved.
+    #[test]
+    fn a_cancel_ends_a_waiting_start_naming_its_stage() {
+        let dir = folder("app-server-cancel");
+        for (replies, stage) in [
+            (vec![], "initialize"),
+            (vec![r#"{"id":1,"result":{}}"#], "thread/start"),
+        ] {
+            let (talk, silent) = std::sync::mpsc::channel();
+            for reply in replies {
+                talk.send(Ok(reply.to_owned())).unwrap();
+            }
+            // A notification every 5 ms: the wait never times out, yet a cancel still ends it.
+            let chatty = talk.clone();
+            std::thread::spawn(move || {
+                let note = r#"{"method":"thread/tokenUsage/updated","params":{}}"#;
+                while chatty.send(Ok(note.to_owned())).is_ok() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let since = Instant::now();
+            let cancelled = || since.elapsed() > Duration::from_millis(50);
+            let error = start_thread(
+                "cx",
+                "/w",
+                &dir,
+                &silent,
+                &mut Vec::new(),
+                LIMIT,
+                &cancelled,
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), format!("{stage}: cancelled"));
+            assert!(
+                since.elapsed() < Duration::from_secs(1),
+                "{:?}",
+                since.elapsed()
+            );
+            assert!(!thread_path(&dir, "cx").exists(), "nothing saved");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

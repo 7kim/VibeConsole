@@ -110,7 +110,7 @@ pub fn one_turn(
         limit,
     )?;
     loop {
-        let message = read(from, "turn/completed", limit)?;
+        let message = read(from, "turn/completed", limit, &|| false)?;
         if message["method"] == "turn/completed" && message["params"]["threadId"] == thread_id {
             let turn = &message["params"]["turn"];
             return Ok(Turn {
@@ -133,13 +133,28 @@ pub(crate) fn call(
     tokens: &mut Tokens,
     limit: Duration,
 ) -> crate::Result<Value> {
+    call_or_cancel(from, to, id, method, params, tokens, limit, &|| false)
+}
+
+/// v7.9 ticket 148: [`call`] that also ends, as "<method>: cancelled", once `cancelled` says so.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn call_or_cancel(
+    from: &Receiver<std::io::Result<String>>,
+    to: &mut impl Write,
+    id: i64,
+    method: &str,
+    params: Value,
+    tokens: &mut Tokens,
+    limit: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> crate::Result<Value> {
     send(
         to,
         &json!({"id": id, "method": method, "params": params}),
         method,
     )?;
     loop {
-        let message = read(from, method, limit)?;
+        let message = read(from, method, limit, cancelled)?;
         if message.get("id") == Some(&json!(id)) {
             if let Some(error) = message.get("error") {
                 return Err(format!("{method}: {}", error["message"]).into());
@@ -172,19 +187,32 @@ impl std::fmt::Debug for Silent {
 }
 impl std::error::Error for Silent {}
 
+/// The next message within `limit`, checking `cancelled` every 20 ms, as `actions::wait` does (v7.9 ticket 148).
 fn read(
     from: &Receiver<std::io::Result<String>>,
     stage: &str,
     limit: Duration,
+    cancelled: &dyn Fn() -> bool,
 ) -> crate::Result<Value> {
-    let line = match from.recv_timeout(limit) {
-        Ok(line) => line.map_err(|e| format!("{stage}: read: {e}"))?,
-        Err(RecvTimeoutError::Timeout) => {
-            let wait = limit.as_secs_f64();
-            return Err(Silent(format!("{stage}: no reply in {wait} s")).into());
+    let since = std::time::Instant::now();
+    let line = loop {
+        // Before each wait too: a stream of notifications never times out.
+        if cancelled() {
+            return Err(format!("{stage}: cancelled").into());
         }
-        Err(RecvTimeoutError::Disconnected) => {
-            return Err(format!("{stage}: codex app-server exited first").into());
+        let slice = limit
+            .saturating_sub(since.elapsed())
+            .min(Duration::from_millis(20));
+        match from.recv_timeout(slice) {
+            Ok(line) => break line.map_err(|e| format!("{stage}: read: {e}"))?,
+            Err(RecvTimeoutError::Timeout) if since.elapsed() >= limit => {
+                let wait = limit.as_secs_f64();
+                return Err(Silent(format!("{stage}: no reply in {wait} s")).into());
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(format!("{stage}: codex app-server exited first").into());
+            }
         }
     };
     serde_json::from_str(&line).map_err(|e| format!("{stage}: not JSON: {e}").into())
