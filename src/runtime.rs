@@ -1023,10 +1023,15 @@ fn checklist(
         _ => None,
     };
     let state = first("Run state");
+    // v7.9 ticket 167: the Run state line is the state file's only while systemd says the
+    // service is active, so paused or unreadable means active, in the state's own words.
     let service = match (first("Login service"), state) {
-        (_, s) if s.starts_with("running") => "login service running",
-        (l, _) if l.starts_with("enabled") => "login service enabled, not running",
-        _ => "login service off (vibeconsole startup-enable)",
+        (_, s) if s.starts_with("running") => "login service running".to_owned(),
+        (_, s) if s.starts_with("paused") || s.starts_with("run state unavailable") => {
+            format!("login service active, {s}")
+        }
+        (l, _) if l.starts_with("enabled") => "login service enabled, not running".to_owned(),
+        _ => "login service off (vibeconsole startup-enable)".to_owned(),
     };
     let build_mark = match (state.starts_with("running"), matches) {
         (true, None | Some("installed build matches" | "a local build (no commit recorded)")) => {
@@ -1036,7 +1041,7 @@ fn checklist(
     };
     let mut build = vec![version.trim_start_matches("vibeconsole ").to_owned()];
     build.extend(matches.map(str::to_owned));
-    build.push(service.to_owned());
+    build.push(service);
     out.push(row(build_mark, "VibeConsole", build.join(" · ")));
     // Akai.
     match (
@@ -1733,7 +1738,7 @@ mod tests {
             "uinput permission/device failure: Permission denied; see README permission commands",
             "MIDI unavailable: AKAI MPK mini 3 (USB 09e8:1049) is not connected",
             "Login service: disabled",
-            "Run state: run state unavailable: no file",
+            "Run state: the login service isn't running",
             "Codex status hooks: not installed; Agents → Status hooks installs them",
             "Window control extension: not answering; after vibeconsole install, log out/in",
             "Problem · file I/O: lights.json unreadable",
@@ -1751,6 +1756,39 @@ mod tests {
         ] {
             assert!(list.contains(line), "{line}\n{list}");
         }
+        // v7.9 ticket 167: "not running" only when systemd says so; an active service that is
+        // paused or has no readable state yet says so in the state's own words.
+        let service = |state: &str, login: &str| {
+            let lines = [
+                "vibeconsole 0.7.9 (v7.9 167, commit abc1234)".to_owned(),
+                format!("Login service: {login}"),
+                format!("Run state: {state}"),
+            ];
+            checklist(&lines, &None, Ok(&pads))[0].clone()
+        };
+        assert!(
+            service("paused for 3 s: no Akai", "enabled (starts at login)")
+                .ends_with("🟡 VibeConsole           0.7.9 (v7.9 167, commit abc1234) · login service active, paused for 3 s: no Akai"),
+            "{}", service("paused for 3 s: no Akai", "enabled (starts at login)")
+        );
+        assert!(
+            service(
+                "run state unavailable: no file",
+                "enabled (starts at login)"
+            )
+            .ends_with("· login service active, run state unavailable: no file")
+        );
+        assert!(
+            service(
+                "the login service isn't running",
+                "enabled (starts at login)"
+            )
+            .ends_with("· login service enabled, not running")
+        );
+        assert!(
+            service("the login service isn't running", "disabled")
+                .ends_with("· login service off (vibeconsole startup-enable)")
+        );
         // v7.9 ticket 86: a tool whose CLI isn't on PATH doesn't turn the row yellow; one that
         // is, with its hooks missing, does; none found says so.
         let hooks = |lines: &[&str]| {
