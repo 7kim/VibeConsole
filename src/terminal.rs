@@ -10960,7 +10960,11 @@ fn delete_combo(
     let users = mappings::uses_of(&config, &names);
     if question(
         ui,
-        &format!("Delete sound combo {name}?\n{}", uses_warning(&users)),
+        &format!(
+            "Delete sound combo {name}?\n{}{}",
+            uses_warning(&users),
+            presets_warning(path, &names, "sound combo")
+        ),
         &strings(&["Cancel", "Delete"]),
     )? != Some(1)
     {
@@ -11027,14 +11031,18 @@ fn preset_files(dir: &Path) -> Vec<String> {
     files
 }
 /// v7.9 ticket 56: each saved preset whose mappings `names`, with its uses, and each preset
-/// that can't be read, as unreadable. Presets are only read, never changed.
+/// that can't be read, as unreadable. Presets are only read, never changed. Ticket 105: only
+/// what loading brings in (`apply_preset`: mappings and app profiles), never a preset's own
+/// saved sequences.
 fn preset_uses(path: &Path, names: &dyn Fn(&crate::actions::Action) -> bool) -> Vec<String> {
     let dir = beside(path, "presets");
     let mut found = Vec::new();
     for file in preset_files(&dir) {
         let name = file.trim_end_matches(PROGRAM).trim_end_matches(".preset");
         match mappings::load_config(&dir.join(&file)) {
-            Ok(preset) => {
+            Ok(mut preset) => {
+                preset.sequences.clear();
+                preset.step_sequences.clear();
                 let uses = mappings::uses_of(&preset, names);
                 if !uses.is_empty() {
                     found.push(format!("preset {name}: {}", uses.join(", ")));
@@ -15052,20 +15060,30 @@ fn uses_warning(users: &[String]) -> String {
     }
 }
 
+/// v7.9 tickets 56 and 105: what a delete confirm adds about saved presets that use a `what`
+/// (prompt, sequence, sound combo): nothing when none does.
+fn presets_warning(
+    path: &Path,
+    names: &dyn Fn(&crate::actions::Action) -> bool,
+    what: &str,
+) -> String {
+    let presets = preset_uses(path, names);
+    if presets.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nPresets aren't changed: their controls report a missing {what} once loaded. {}.",
+        presets.join("; ")
+    )
+}
+
 /// v7.9 ticket 08: Delete lists every use of prompt `name`, asks, then clears those uses in
 /// one config save and removes the file only after it succeeded. Whether it was deleted.
 fn delete_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Result<bool> {
     let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
     let names = |a: &crate::actions::Action| a.prompt_files().contains(&name);
     let users = mappings::uses_of(&config, &names);
-    let mut warning = uses_warning(&users);
-    let presets = preset_uses(path, &names);
-    if !presets.is_empty() {
-        warning.push_str(&format!(
-            "\nPresets aren't changed: their controls report a missing prompt once loaded. {}.",
-            presets.join("; ")
-        ));
-    }
+    let warning = uses_warning(&users) + &presets_warning(path, &names, "prompt");
     if question(
         ui,
         &format!("Delete prompt {name}?\n{warning}"),
@@ -17545,7 +17563,11 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 let users = mappings::uses_of(&config, &names);
                 if question(
                     ui,
-                    &format!("Delete sequence {name}?\n{}", uses_warning(&users)),
+                    &format!(
+                        "Delete sequence {name}?\n{}{}",
+                        uses_warning(&users),
+                        presets_warning(path, &names, "sequence")
+                    ),
                     &strings(&["Cancel", "Delete"]),
                 )? != Some(1)
                 {
@@ -38545,6 +38567,138 @@ mod tests {
             "a preset that doesn't name it: {asked}"
         );
         assert!(!prompts.join("review").exists(), "deleted all the same");
+        assert_eq!(files(&presets), before, "no preset changed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 105: deleting a saved sequence or a sound combo lists the presets whose
+    /// mappings or app profiles use it, and an unreadable preset; no preset file changes and
+    /// the delete goes on. A preset's own saved sequence never loads, so a prompt used only by
+    /// one of its steps doesn't list that preset.
+    #[test]
+    fn deleting_a_sequence_or_combo_lists_presets_that_use_it() {
+        use crate::actions::{Action, Target};
+        use Key::*;
+        use vibeconsole_core::sound::{Combo, Named};
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-delete-presets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let presets = dir.join("presets");
+        let prompts = dir.join("prompts");
+        std::fs::create_dir_all(&presets).unwrap();
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::write(prompts.join("review"), "Review it.\n").unwrap();
+        let path = dir.join("mappings.tsv");
+        let send = Action::Prompt {
+            file: "review".into(),
+            target: Target::Agent("claude".into()),
+            enter: false,
+        };
+        let named = |name: &str| Named {
+            name: name.into(),
+            label: name.into(),
+        };
+        let mut config = mappings::Config::default();
+        let plan = Action::Prompt {
+            file: "plan".into(),
+            target: Target::Agent("claude".into()),
+            enter: false,
+        };
+        config.sequences = vec![("notes".into(), vec![plan])];
+        config.sound_combos = vec![Combo {
+            name: "headset".into(),
+            speaker: named("alsa_output.x"),
+            mic: named("alsa_input.x"),
+            mode: None,
+        }];
+        mappings::save_config(&path, &config).unwrap();
+        let pad = |note| Control::from_note(10, note).unwrap();
+        let map =
+            |note, action| Mapping::new_action(pad(note), mappings::Input::Pad, action).unwrap();
+        // Stream runs notes from a pad; Calls plays headset from an app profile's override;
+        // Steps sends review only from a step of its own saved sequence.
+        let mut stream = mappings::Config::default();
+        stream.mappings = vec![map(36, Action::SavedSequence("notes".into()))];
+        stream.sequences = config.sequences.clone(); // saved with it, never loaded
+        mappings::save_config(&presets.join("Stream.preset"), &stream).unwrap();
+        let mut calls = mappings::Config::default();
+        calls.sound_combos = config.sound_combos.clone(); // saved with it, never loaded
+        calls.profiles.push(mappings::Profile {
+            name: "Meet".into(),
+            apps: vec!["meet.desktop".into()],
+            mappings: vec![map(37, Action::SoundCombo("headset".into()))],
+        });
+        mappings::save_config(&presets.join("Calls.preset"), &calls).unwrap();
+        let mut steps = mappings::Config::default();
+        steps.sequences = vec![("own".into(), vec![send.clone()])];
+        mappings::save_config(&presets.join("Steps.preset"), &steps).unwrap();
+        std::fs::write(presets.join("Broken.preset"), "not a preset\n").unwrap();
+        let files = |dir: &Path| {
+            let mut files = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    (e.file_name(), std::fs::read(e.path()).unwrap())
+                })
+                .collect::<Vec<_>>();
+            files.sort();
+            files
+        };
+        let before = files(&presets);
+        let asked = |ui: &Script, title: &str| {
+            assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+            (ui.screens.iter())
+                .find(|s| s.contains(title))
+                .unwrap_or_else(|| panic!("{title} not asked: {:?}", ui.screens))
+                .clone()
+        };
+        let sentence = |what: &str| {
+            format!("Presets aren't changed: their controls report a missing {what} once loaded.")
+        };
+        // notes -> Delete -> Delete -> Back.
+        let mut ui = Script {
+            keys: [Enter, Down, Down, Enter, Down, Enter, Escape].into(),
+            ..Default::default()
+        };
+        saved_sequences_menu(&mut ui, &path).unwrap();
+        let shown = asked(&ui, "Delete sequence notes?");
+        assert!(shown.contains(&sentence("sequence")), "{shown}");
+        assert!(
+            shown.contains("preset Stream: Program 1 Note ch10 #36"),
+            "{shown}"
+        );
+        assert!(shown.contains("preset Broken: unreadable"), "{shown}");
+        assert!(!shown.contains("preset Calls"), "{shown}");
+        assert!(mappings::load_config(&path).unwrap().sequences.is_empty());
+        // headset -> Delete -> Delete -> Back.
+        let mut ui = Script {
+            keys: [Enter, Down, Down, Enter, Down, Enter, Escape].into(),
+            ..Default::default()
+        };
+        sound_menu(&mut ui, &path).unwrap();
+        let shown = asked(&ui, "Delete sound combo headset?");
+        assert!(shown.contains(&sentence("sound combo")), "{shown}");
+        assert!(
+            shown.contains("preset Calls: profile Meet: Program 1 Note ch10 #37"),
+            "{shown}"
+        );
+        assert!(shown.contains("preset Broken: unreadable"), "{shown}");
+        assert!(!shown.contains("preset Stream"), "{shown}");
+        assert!(
+            mappings::load_config(&path)
+                .unwrap()
+                .sound_combos
+                .is_empty()
+        );
+        // review -> Delete -> Delete -> Back: Steps' own sequence never loads.
+        let mut ui = Script {
+            keys: [Enter, Down, Down, Enter, Down, Enter, Escape].into(),
+            ..Default::default()
+        };
+        prompts_menu(&mut ui, &path).unwrap();
+        let shown = asked(&ui, "Delete prompt review?");
+        assert!(!shown.contains("preset Steps"), "{shown}");
+        assert!(!prompts.join("review").exists());
         assert_eq!(files(&presets), before, "no preset changed");
         std::fs::remove_dir_all(dir).unwrap();
     }
