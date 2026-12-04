@@ -7836,7 +7836,8 @@ impl Terminal {
             || config.idle_for(self.context) != self.idle
         {
             return Err(
-                "saved configuration changed outside this session; reload before running".into(),
+                "validation: saved configuration changed outside this session; reload before running"
+                    .into(),
             );
         }
         Ok(())
@@ -17116,7 +17117,7 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
 }
 
 /// Configuration failure stages (SPEC: a failure names its stage).
-const STAGES: [&str; 3] = ["validation", "controller I/O", "file I/O"];
+const STAGES: [&str; 4] = ["validation", "controller I/O", "file I/O", "config save"];
 
 /// Prefixes an error with the stage it came from.
 fn stage<E: std::fmt::Display>(name: &'static str) -> impl Fn(E) -> Box<dyn std::error::Error> {
@@ -20252,28 +20253,44 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
             Ok(())
         });
         if let Err(error) = result {
-            if matches!(command, 8 | 9 | 10 | 14) {
-                ui.context_verified = false;
-                ui.feedback_allowed = false;
-                ui.program_snapshot = None;
-            }
-            let cleanup = ui.pause("MIDI input lost");
-            if ui.stop.load(Ordering::Relaxed) {
-                return Err(error);
-            }
-            ui.error = format!(
-                "{error}{}",
-                cleanup
-                    .err()
-                    .map(|e| format!("; cleanup failed: {e}"))
-                    .unwrap_or_default()
-            );
-            let text = format!(
-                "Operation failed: {}\nSaved configuration preserved; held keys released; paused. Fix the cause, then select Run.",
-                ui.error
-            );
-            choose(&mut ui, &text, &strings(&["Back"]))?;
+            ui.command_failed(command, error)?;
         }
+    }
+}
+
+impl Terminal {
+    /// A menu command failed: pause (held keys released), show the error, wait for Back.
+    /// Err only when the session is stopping.
+    fn command_failed(&mut self, command: usize, error: Box<dyn std::error::Error>) -> Result<()> {
+        if matches!(command, 8 | 9 | 10 | 14) {
+            self.context_verified = false;
+            self.feedback_allowed = false;
+            self.program_snapshot = None;
+        }
+        // v7.9 ticket 99: the cause is the stage the error names; MIDI's own errors are a loss.
+        let text = error.to_string();
+        let cause = match STAGES.iter().find(|s| text.starts_with(&format!("{s}: "))) {
+            Some(stage) => format!("{stage} failed"),
+            None if text.starts_with("MIDI ") => "MIDI input lost".into(),
+            None => "operation failed".into(),
+        };
+        let cleanup = self.pause(&cause);
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(error);
+        }
+        self.error = format!(
+            "{error}{}",
+            cleanup
+                .err()
+                .map(|e| format!("; cleanup failed: {e}"))
+                .unwrap_or_default()
+        );
+        let text = format!(
+            "Operation failed: {}\nSaved configuration preserved; held keys released; paused. Fix the cause, then select Run.",
+            self.error
+        );
+        choose(self, &text, &strings(&["Back"]))?;
+        Ok(())
     }
 }
 
@@ -39057,6 +39074,65 @@ mod tests {
             ran.recv_timeout(Duration::from_secs(2)).is_ok(),
             "a 1 s hold ran it"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 99: a failed menu command pauses with the stage its error names: a blocked
+    /// save in Configure reads "file I/O failed", resuming on a changed config "validation
+    /// failed"; only a real MIDI loss reads "MIDI input lost".
+    #[test]
+    fn a_failed_menu_command_pauses_with_its_stage() {
+        use Key::*;
+        let (dir, mut ui, _ran, _) = configure_session("failed-stage");
+        let path = dir.join("mappings.tsv");
+        let new = Control::from_note(10, 40).unwrap();
+        block_saves(&path);
+        // Edit saved assignment › the first › Move it to a newly learned pad: the save fails.
+        let mut steps = Vec::from([Tab, Enter, Enter, Down, Enter].map(Step::Key));
+        steps.extend([
+            Step::Events(vec![Event::Press(new)]),
+            Step::Events(vec![Event::Release(new, crate::ReleaseType::NoteOff)]),
+        ]);
+        steps.extend([Down, Enter, Enter, Down, Enter].map(Step::Key));
+        steps.push(Step::Key(Enter)); // Back on "Operation failed"
+        ui.script = Some(Play {
+            steps: steps.into(),
+            ..Play::default()
+        });
+        let mut current = mappings::load_config(&path).unwrap().mappings;
+        let error = ui.configure(&path, &mut current).unwrap_err();
+        assert!(error.to_string().starts_with("file I/O: "), "{error}");
+        ui.command_failed(0, error).unwrap();
+        let play = ui.script.take().unwrap();
+        assert!(play.steps.is_empty(), "{}", play.screens.join("\n----\n"));
+        assert!(
+            play.screens
+                .last()
+                .unwrap()
+                .contains("Operation failed: file I/O: ")
+        );
+        assert_eq!(ui.run_label(), "PAUSED (file I/O failed)");
+
+        // Resuming on a config that no longer matches the session's list.
+        let error = ui.saved_unchanged(&[]).unwrap_err();
+        ui.script = Some(Play {
+            steps: [Step::Key(Enter)].into(),
+            ..Play::default()
+        });
+        ui.command_failed(1, error).unwrap();
+        assert_eq!(ui.run_label(), "PAUSED (validation failed)");
+
+        // A real MIDI loss still says so.
+        ui.script = Some(Play {
+            steps: [Step::Key(Enter)].into(),
+            ..Play::default()
+        });
+        ui.command_failed(0, "MIDI device disconnected".into())
+            .unwrap();
+        assert_eq!(ui.run_label(), "PAUSED (MIDI input lost)");
+        for file in vibeconsole_core::config::FILES {
+            let _ = std::fs::remove_dir(path.with_file_name(format!("{file}.tmp")));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
