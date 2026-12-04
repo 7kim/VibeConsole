@@ -6,7 +6,7 @@ use crate::{
 };
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -503,6 +503,19 @@ trait Ui {
     }
 }
 
+type ConfigFileStamp = std::result::Result<(u64, u64, i64, i64), io::ErrorKind>;
+
+struct DetectXbox {
+    files: [ConfigFileStamp; vibeconsole_core::config::FILES.len()],
+    legacy: ConfigFileStamp,
+    program: u8,
+    layer: u8,
+    profile: Option<String>,
+    program_name: String,
+    guide_mapped: Option<bool>,
+    lock: Option<String>,
+}
+
 struct Terminal {
     context: u8,
     /// Another MIDI device by name (v7 ticket 06); None is the Akai. It never gets
@@ -510,6 +523,8 @@ struct Terminal {
     device: Option<String>,
     /// Xbox controllers (v7 ticket 07), opened by real sessions only.
     gamepad: Option<crate::gamepad::Pad>,
+    /// Detect's saved Xbox labels, refreshed before a frame is drawn.
+    detect_xbox: Option<DetectXbox>,
     /// The controller's Xbox button light (v7 ticket 64): steady while running, slow blink
     /// otherwise; dropping it (unplug, quit) puts back what it showed before.
     button_light: Option<crate::gamepad::ButtonLight>,
@@ -952,6 +967,48 @@ impl Terminal {
         }
     }
 
+    fn draw_frame(&mut self, text: &str) -> Result<()> {
+        // v7.7 ticket 213: what the shell left queued (the Enter that started VibeConsole, its
+        // repeats, a CRLF) is not a key for the first screen. Dropped once, as queued MIDI is.
+        if !self.drawn && self.original.is_some() {
+            for _ in 0..4096 {
+                match self.byte(0)? {
+                    Some(b'\r' | b'\n') => self.held_enter = Some(Instant::now()),
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        }
+        self.drawn = true;
+        self.journal_status();
+        let size = self.size();
+        let screen = self.screen(text).render(
+            size.0,
+            size.1,
+            std::env::var_os("NO_COLOR").is_none()
+                && std::env::var("TERM").as_deref() != Ok("dumb"),
+        );
+        if screen != self.rendered {
+            // v8 ticket 203: a closed terminal is an error that ends the run through its normal
+            // cleanup, never a panic (`print!` panics on EIO).
+            let mut out = io::stdout().lock();
+            if self.rendered_size != size {
+                write!(out, "\x1b[2J\x1b[H{screen}")?;
+            } else {
+                let mut previous = self.rendered.lines();
+                for (index, row) in screen.lines().enumerate() {
+                    if previous.next() != Some(row) {
+                        write!(out, "\x1b[{};1H{row}\x1b[K", index + 1)?;
+                    }
+                }
+            }
+            out.flush()?;
+            self.rendered = screen;
+            self.rendered_size = size;
+        }
+        Ok(())
+    }
+
     /// Tiled layout for `text` in the details pane (SPEC-UI layout).
     fn screen(&self, text: &str) -> crate::screen::Screen {
         let size = self.size();
@@ -1019,9 +1076,12 @@ impl Terminal {
         let xbox = self.last_xbox && self.gamepad.is_some();
         let program = if xbox {
             // v7 ticket 115; v7.8 ticket 06: its name (or Program N), link and driver.
-            let name = mappings::load_config(&self.path)
-                .map(|c| mappings::xbox_program_name(&c, self.xbox_program))
-                .unwrap_or_default();
+            let name = match &self.detect_xbox {
+                Some(xbox) => xbox.program_name.clone(),
+                None => mappings::load_config(&self.path)
+                    .map(|c| mappings::xbox_program_name(&c, self.xbox_program))
+                    .unwrap_or_default(),
+            };
             // v7.9 ticket 11: the layer in use, while a layer button holds one.
             let layer = match self.layer_key {
                 Some(key) if self.layer > 1 => {
@@ -1456,25 +1516,60 @@ impl Terminal {
             .zip(connected.as_deref())
             .map(|(pad, names)| (names, &pad.down, pad.analog));
         let warnings = (self.gamepad.as_ref()).map_or_else(Vec::new, |pad| pad.mapping_warnings());
-        let (guide, lock) = self.detect_xbox_state();
+        let (guide, lock) = self
+            .detect_xbox
+            .as_ref()
+            .map_or((None, None), |xbox| (xbox.guide_mapped, xbox.lock.clone()));
         let lit = |c| live && self.note_light(c, now);
         xbox_group(xbox, &warnings, guide, lock, lit, width)
     }
-    /// From one config read: v7.9 ticket 62, whether a press of the Xbox button (outside
-    /// Detect) fires its assignment in the program, layer and profile in use, looked up as
-    /// a press is (`fired`); ticket 65, the profile the saved lock pins ("Default" or its
-    /// name). Both None when the config can't be read (Detect then says neither).
-    fn detect_xbox_state(&self) -> (Option<bool>, Option<String>) {
-        let Ok(config) = mappings::load_config(&self.path) else {
-            return (None, None);
+    fn refresh_detect_xbox(&mut self) {
+        if self.gamepad.is_none() {
+            self.detect_xbox = None;
+            return;
+        }
+        // The in-process save count cannot see config edits and replacements by another process.
+        let stamp = |path: &Path| {
+            path.metadata()
+                .map(|file| (file.dev(), file.ino(), file.ctime(), file.ctime_nsec()))
+                .map_err(|error| error.kind())
         };
-        let guide =
-            (self.xbox_layout_in(&config).iter()).any(|m| crate::gamepad::is_guide(m.control));
-        let lock = config.lock.map(|lock| match lock {
-            mappings::Lock::Default => "Default".to_owned(),
-            mappings::Lock::Profile(name) => name,
-        });
-        (Some(guide), lock)
+        let dir = self.path.parent().unwrap_or(Path::new(""));
+        let files = vibeconsole_core::config::FILES.map(|name| stamp(&dir.join(name)));
+        let legacy = stamp(&self.path);
+        if self.detect_xbox.as_ref().is_some_and(|xbox| {
+            xbox.files == files
+                && xbox.legacy == legacy
+                && xbox.program == self.xbox_program
+                && xbox.layer == self.layer
+                && xbox.profile == self.profile
+        }) {
+            return;
+        }
+
+        let mut xbox = DetectXbox {
+            files,
+            legacy,
+            program: self.xbox_program,
+            layer: self.layer,
+            profile: self.profile.clone(),
+            program_name: String::new(),
+            guide_mapped: None,
+            lock: None,
+        };
+        if let Ok(config) = mappings::load_config(&self.path) {
+            xbox.program_name = mappings::xbox_program_name(&config, self.xbox_program);
+            xbox.guide_mapped = Some(
+                self.xbox_layout_in(&config)
+                    .iter()
+                    .any(|m| crate::gamepad::is_guide(m.control)),
+            );
+            xbox.lock = config.lock.map(|lock| match lock {
+                mappings::Lock::Default => "Default".into(),
+                mappings::Lock::Profile(name) => name,
+            });
+        }
+        self.detect_xbox = Some(xbox);
     }
 
     fn detect(&mut self) -> Result<()> {
@@ -1497,6 +1592,7 @@ impl Terminal {
             pad.pressed_at.clear();
         }
         let result = self.detect_loop();
+        self.detect_xbox = None;
         self.speed = None;
         if let Some(pad) = &mut self.gamepad {
             pad.reports = None;
@@ -1507,9 +1603,10 @@ impl Terminal {
         loop {
             self.tick()?;
             self.speed_tick();
+            self.refresh_detect_xbox();
             let live = self.input.is_some() || self.gamepad.is_some();
             let view = self.detection_view(self.size(), live);
-            self.draw(&view)?;
+            self.draw_frame(&view)?;
             if self.input.is_none() && self.gamepad.is_none() && !self.scripted() {
                 return Err(self.error.clone().into());
             }
@@ -1926,6 +2023,7 @@ impl Terminal {
             context: 0,
             device: None,
             gamepad: None,
+            detect_xbox: None,
             button_light: None,
             headset_audio: None,
             layer: 1,
@@ -8737,45 +8835,7 @@ impl Ui for Terminal {
     }
     fn draw(&mut self, text: &str) -> Result<()> {
         self.tick()?;
-        // v7.7 ticket 213: what the shell left queued (the Enter that started VibeConsole, its
-        // repeats, a CRLF) is not a key for the first screen. Dropped once, as queued MIDI is.
-        if !self.drawn && self.original.is_some() {
-            for _ in 0..4096 {
-                match self.byte(0)? {
-                    Some(b'\r' | b'\n') => self.held_enter = Some(Instant::now()),
-                    Some(_) => {}
-                    None => break,
-                }
-            }
-        }
-        self.drawn = true;
-        self.journal_status();
-        let size = self.size();
-        let screen = self.screen(text).render(
-            size.0,
-            size.1,
-            std::env::var_os("NO_COLOR").is_none()
-                && std::env::var("TERM").as_deref() != Ok("dumb"),
-        );
-        if screen != self.rendered {
-            // v8 ticket 203: a closed terminal is an error that ends the run through its normal
-            // cleanup, never a panic (`print!` panics on EIO).
-            let mut out = io::stdout().lock();
-            if self.rendered_size != size {
-                write!(out, "\x1b[2J\x1b[H{screen}")?;
-            } else {
-                let mut previous = self.rendered.lines();
-                for (index, row) in screen.lines().enumerate() {
-                    if previous.next() != Some(row) {
-                        write!(out, "\x1b[{};1H{row}\x1b[K", index + 1)?;
-                    }
-                }
-            }
-            out.flush()?;
-            self.rendered = screen;
-            self.rendered_size = size;
-        }
-        Ok(())
+        self.draw_frame(text)
     }
     // Screens size themselves as if the details pane were a whole terminal:
     // 5 columns of frame and 8 rows of chrome around their text.
@@ -22102,7 +22162,15 @@ mod tests {
         let path = dir.join("mappings.tsv");
         stand_in(&mut ui);
         let shown = |ui: &Terminal| ui.detection_view((120, 40), true);
-        let view = shown(&ui);
+        let redraw = |ui: &mut Terminal| {
+            ui.script = Some(Play {
+                steps: [Step::Key(Key::Escape)].into(),
+                ..Play::default()
+            });
+            ui.detect_loop().unwrap();
+            shown(ui)
+        };
+        let view = redraw(&mut ui);
         assert!(view.contains("Xbox · Stand-in controller"), "{view}");
         assert!(
             view.contains("Xbox (built-in: profiles and lock)"),
@@ -22111,20 +22179,60 @@ mod tests {
         assert_eq!(ui.notice, "Xbox controller ready: Stand-in controller");
         let mut config = mappings::load_config(&path).unwrap();
         config.mappings.push(guide_on(1));
+        config.xbox_names[0] = "Desktop".into();
         mappings::save_config(&path, &config).unwrap();
-        let view = shown(&ui);
+        let view = redraw(&mut ui);
         assert!(view.contains("Xbox (mapped: built-in off)"), "{view}");
         assert!(!view.contains("A (mapped"), "only the Xbox button");
-        // 7 Xbox › Restore Xbox button defaults clears it.
-        config.mappings.retain(|m| !is_xbox_button(m));
-        mappings::save_config(&path, &config).unwrap();
-        assert!(shown(&ui).contains("Xbox (built-in: profiles and lock)"));
+        // Change the file between refresh and rendering. Only the next refresh sees it.
+        let saved = dir.join("mappings.json");
+        let valid = std::fs::read(&saved).unwrap();
+        std::fs::write(&saved, b"invalid JSON").unwrap();
+        ui.last_xbox = true;
+        for _ in 0..2 {
+            let view = shown(&ui);
+            assert!(view.contains("Xbox (mapped: built-in off)"), "{view}");
+            let header = ui.screen(&view).header;
+            assert!(header.contains("Xbox · Desktop"), "{header}");
+        }
+        let view = redraw(&mut ui);
+        assert!(view.contains("💡 OFF Xbox "), "{view}");
+        assert!(!view.contains("Xbox ("), "{view}");
+        std::fs::write(&saved, valid).unwrap();
+        assert!(redraw(&mut ui).contains("Xbox (mapped: built-in off)"));
+
+        let mut settings = Script {
+            keys: [Key::Up, Key::Enter].into(),
+            ..Script::default()
+        };
+        let restore = tuning_items(&settings, &config)
+            .iter()
+            .position(|row| row.starts_with("Restore Xbox button defaults"))
+            .unwrap();
+        tuning_choice(&mut settings, &path, restore).unwrap();
+        assert!(redraw(&mut ui).contains("Xbox (built-in: profiles and lock)"));
         // Layer 2's assignment fires only while layer 2 is in use.
+        let mut config = mappings::load_config(&path).unwrap();
         config.mappings.push(guide_on(2));
+        config.profiles.push(mappings::Profile {
+            name: "Editor".into(),
+            apps: vec!["org.gnome.TextEditor".into()],
+            mappings: vec![guide_on(1)],
+        });
         mappings::save_config(&path, &config).unwrap();
-        assert!(shown(&ui).contains("built-in: profiles and lock"));
+        assert!(redraw(&mut ui).contains("built-in: profiles and lock"));
         ui.set_layer(2).unwrap();
-        assert!(shown(&ui).contains("mapped: built-in off"));
+        assert!(redraw(&mut ui).contains("mapped: built-in off"));
+        ui.set_layer(1).unwrap();
+        assert!(redraw(&mut ui).contains("built-in: profiles and lock"));
+        ui.set_profile(Some("Editor".into())).unwrap();
+        assert!(redraw(&mut ui).contains("mapped: built-in off"));
+        ui.set_xbox_program(2).unwrap();
+        assert!(redraw(&mut ui).contains("built-in: profiles and lock"));
+        ui.set_xbox_program(1).unwrap();
+        assert!(redraw(&mut ui).contains("mapped: built-in off"));
+        ui.set_profile(None).unwrap();
+        assert!(redraw(&mut ui).contains("built-in: profiles and lock"));
         ui.gamepad = None;
         let view = shown(&ui);
         assert!(view.contains("No Xbox controller"), "{view}");
@@ -22135,24 +22243,14 @@ mod tests {
     /// profile it is locked on; with none, no lock text.
     #[test]
     fn detect_shows_the_profile_lock() {
-        let (dir, ui, _ran, _) = configure_session("detect-lock");
+        let (dir, mut ui, _ran, _) = configure_session("detect-lock");
         let path = dir.join("mappings.tsv");
-        let shown = |ui: &Terminal| {
-            let down = std::collections::HashSet::new();
-            let names = ["Xbox Series X Controller".to_string()];
-            let analog = crate::gamepad::Analog::default();
-            let (guide, lock) = ui.detect_xbox_state();
-            xbox_group(
-                Some((&names, &down, analog)),
-                &[],
-                guide,
-                lock,
-                |_| false,
-                160,
-            )
-            .join("\n")
+        stand_in(&mut ui);
+        let shown = |ui: &mut Terminal| {
+            ui.refresh_detect_xbox();
+            ui.detection_view((120, 40), true)
         };
-        assert!(!shown(&ui).contains('🔒'), "{}", shown(&ui));
+        assert!(!shown(&mut ui).contains('🔒'));
         let mut config = mappings::load_config(&path).unwrap();
         config.profiles.push(mappings::Profile {
             name: "Orca IDE".into(),
@@ -22161,21 +22259,15 @@ mod tests {
         });
         config.lock = Some(mappings::Lock::Profile("Orca IDE".into()));
         mappings::save_config(&path, &config).unwrap();
-        assert!(
-            shown(&ui).contains("🔒 locked on Orca IDE"),
-            "{}",
-            shown(&ui)
-        );
+        let view = shown(&mut ui);
+        assert!(view.contains("🔒 locked on Orca IDE"), "{view}");
         config.lock = Some(mappings::Lock::Default);
         mappings::save_config(&path, &config).unwrap();
-        assert!(
-            shown(&ui).contains("🔒 locked on Default"),
-            "{}",
-            shown(&ui)
-        );
+        let view = shown(&mut ui);
+        assert!(view.contains("🔒 locked on Default"), "{view}");
         config.lock = None;
         mappings::save_config(&path, &config).unwrap();
-        assert!(!shown(&ui).contains('🔒'), "{}", shown(&ui));
+        assert!(!shown(&mut ui).contains('🔒'));
         std::fs::remove_dir_all(dir).unwrap();
     }
     fn guide_on(layer: u8) -> Mapping {
