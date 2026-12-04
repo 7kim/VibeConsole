@@ -13482,17 +13482,33 @@ const GUIDE_BUILTIN: &str =
     "the D-pad cycles profiles while it's held, and held alone for 1 s it toggles the lock";
 /// v7.9 ticket 61: the Edit and Remove row that clears one Xbox-button assignment.
 const GUIDE_RESTORE: &str = "Restore Xbox button default (D-pad cycles profiles, hold locks)";
-/// v7.9 ticket 61: clearing the Xbox button's assignment at `context` brings its built-in
-/// behaviour back: true outside a profile, and in a profile unless the Default mappings have
-/// their own Xbox-button assignment there (that one shows through instead).
-fn guide_restores(path: &Path, profile: Option<&str>, context: u8, control: Control) -> bool {
-    mappings::gamepad_context(context)
-        && crate::gamepad::is_guide(control)
-        && (profile.is_none()
-            || mappings::load(path).is_ok_and(|all| {
-                !all.iter()
-                    .any(|m| m.context == context && m.control == control)
-            }))
+/// v7.9 ticket 61: the row for clearing the Xbox button's assignment at `context`: its
+/// built-in behaviour comes back ([`GUIDE_RESTORE`]), outside a profile and in a profile
+/// where the Default mappings have no Xbox-button assignment there. v7.9 ticket 115: where
+/// they have one, it shows through instead and the row names it, as saved. `None`: not the
+/// Xbox button (or the Default mappings can't be read).
+fn guide_restore(
+    path: &Path,
+    profile: Option<&str>,
+    context: u8,
+    control: Control,
+) -> Option<String> {
+    if !(mappings::gamepad_context(context) && crate::gamepad::is_guide(control)) {
+        return None;
+    }
+    if profile.is_none() {
+        return Some(GUIDE_RESTORE.into());
+    }
+    let all = mappings::load(path).ok()?;
+    Some(
+        match all
+            .iter()
+            .find(|m| m.context == context && m.control == control)
+        {
+            Some(m) => format!("Use the Default's Xbox button ({})", m.action_label()),
+            None => GUIDE_RESTORE.into(),
+        },
+    )
 }
 fn is_xbox_button(m: &Mapping) -> bool {
     mappings::gamepad_context(m.context) && crate::gamepad::is_guide(m.control)
@@ -19344,11 +19360,12 @@ fn configure_steps(
         if action == 5 {
             // v7.8 ticket 22: a changed built-in default can go back to it from here too.
             // v7.9 ticket 61: the Xbox button's built-in behaviour, likewise.
-            let guide = guide_restores(path, profile, pad_context, pad);
+            let guide = guide_restore(path, profile, pad_context, pad);
+            let builtin = guide.as_deref() == Some(GUIDE_RESTORE);
             let changed_default = builtin_default(profile, pad_context, pad)
                 .filter(|_| !chose_default)
                 .map(|d| format!("Reset to default ({})", d.action_label()))
-                .or(guide.then(|| GUIDE_RESTORE.to_owned()));
+                .or(guide.clone());
             let mut rows = strings(&["Change action", "Change mapped input"]);
             rows.extend(changed_default.clone());
             match choose(ui, &format!("Edit {existing}"), &rows)? {
@@ -19358,17 +19375,22 @@ fn configure_steps(
                     continue;
                 }
                 Some(_) => {
-                    let asked = if guide {
-                        format!(
+                    let asked = match &guide {
+                        _ if builtin => format!(
                             "Restore Xbox button default? {existing} is cleared; then {GUIDE_BUILTIN}."
-                        )
-                    } else {
-                        format!(
+                        ),
+                        // v7.9 ticket 115: the Default's own assignment shows through.
+                        Some(row) => format!("{row}? {existing} is cleared from this profile."),
+                        None => format!(
                             "{}? {existing} is replaced.",
                             changed_default.unwrap_or_default()
-                        )
+                        ),
                     };
-                    let confirm = if guide { "Restore" } else { "Reset" };
+                    let confirm = match &guide {
+                        _ if builtin => "Restore",
+                        Some(_) => "Use it",
+                        None => "Reset",
+                    };
                     if question(ui, &asked, &strings(&["Cancel", confirm]))? == Some(1) {
                         commit(path, current, pad, pad_context, None, profile)
                             .map_err(stage("file I/O"))?;
@@ -19413,8 +19435,9 @@ fn configure_steps(
             let remove = match &default {
                 Some(d) => format!("Reset to default ({})", d.action_label()),
                 // v7.9 ticket 61: removing it brings the Xbox button's built-in behaviour back.
-                None if guide_restores(path, profile, pad_context, pad) => GUIDE_RESTORE.into(),
-                None => "Remove assignment".into(),
+                // v7.9 ticket 115: in a profile, the Default's own one, named.
+                None => guide_restore(path, profile, pad_context, pad)
+                    .unwrap_or_else(|| "Remove assignment".into()),
             };
             if question(
                 ui,
@@ -22275,12 +22298,76 @@ mod tests {
         assert!(!screens.contains("Remove assignment"), "{screens}");
         // In a profile it's offered only where no Default assignment would show through.
         let [one, two] = [1, 2].map(|p| mappings::xbox_context(p, 1));
-        assert!(guide_restores(&path, Some("Orca"), one, guide));
-        assert!(!guide_restores(&path, Some("Orca"), two, guide));
-        assert!(
-            !guide_restores(&path, None, one, Control::button(0)),
+        // v7.9 ticket 115: where one would, the row names it.
+        let row = |profile, context, control| guide_restore(&path, profile, context, control);
+        assert_eq!(row(Some("Orca"), one, guide).as_deref(), Some(restore));
+        assert_eq!(
+            row(Some("Orca"), two, guide).as_deref(),
+            Some("Use the Default's Xbox button (F5)")
+        );
+        assert_eq!(
+            row(None, one, Control::button(0)),
+            None,
             "only the Xbox button"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 115: in a profile, with the Default's Xbox button saved as F5 in the same
+    /// program and layer, Edit's restore row and Remove's confirm row name the Default's F5
+    /// coming back; Cancel saves nothing; confirming clears only the profile's assignment.
+    #[test]
+    fn profile_xbox_button_names_the_defaults_assignment_coming_back() {
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-guide-115-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let guide = |key: &str| {
+            let mut m = Mapping::new(Control::button(10), key, "tap").unwrap();
+            m.context = mappings::xbox_context(1, 1);
+            m
+        };
+        let mut config = mappings::Config::default();
+        config.mappings = vec![guide("F5")];
+        config.profiles.push(mappings::Profile {
+            name: "Orca".into(),
+            apps: vec!["orca.desktop".into()],
+            mappings: vec![guide("F6")],
+        });
+        mappings::save_config(&path, &config).unwrap();
+        let row = "Use the Default's Xbox button (F5)";
+        let run = |keys: &[Key]| {
+            let mut ui = Script {
+                keys: [&[Enter][..], keys].concat().into(), // Edit its pads and buttons
+                xbox: true,
+                ..Default::default()
+            };
+            profile_menu(&mut ui, &path, "Orca").unwrap();
+            let screens = ui.screens.join("\n----\n");
+            assert!(ui.keys.is_empty(), "keys left: {:?}\n{screens}", ui.keys);
+            (ui, screens)
+        };
+        let before = config_bytes(&path);
+        // Edit -> Xbox button -> the row -> Cancel.
+        let edit = [Tab, Enter, Enter, Down, Down, Enter];
+        let (ui, screens) = run(&[&edit[..], &[Enter, Escape]].concat());
+        assert!(screens.contains(row), "{screens}");
+        assert!(
+            !screens.contains("Restore Xbox button default"),
+            "{screens}"
+        );
+        assert_eq!(config_bytes(&path), before, "Cancel saves nothing");
+        assert_eq!(ui.applied, 0);
+        // Remove -> Xbox button: the confirm row names it; confirming clears the profile's only.
+        let (ui, screens) = run(&[Tab, Down, Enter, Enter, Down, Enter, Escape]);
+        assert!(screens.contains(row), "{screens}");
+        assert!(!screens.contains("Remove assignment"), "{screens}");
+        let saved = mappings::load_config(&path).unwrap();
+        assert!(saved.profile("Orca").unwrap().mappings.is_empty());
+        assert_eq!(saved.mappings, [guide("F5")], "the Default's is untouched");
+        assert_eq!(ui.applied, 1, "held keys released (a transition)");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
