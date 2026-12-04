@@ -2582,7 +2582,7 @@ pub fn starter_pack(
                 (b(DPadLeft), browse(BrowserDo::PreviousTab)),
             ];
             if browser == crate::actions::Browser::Firefox {
-                rows.push((b(East), browse(BrowserDo::SearchTabs)));
+                rows.push((b(RightThumb), browse(BrowserDo::SearchTabs)));
             }
             rows
         }
@@ -2621,10 +2621,17 @@ pub fn starter_pack(
             }
         };
         if let Some(layer) = crate::gamepad::layer_of(control, layers) {
-            left_out.push(format!(
-                "{}: it is the layer {layer} button",
-                control.label()
-            ));
+            left_out.push(match &mapping.action {
+                Action::Browser {
+                    what: BrowserDo::SearchTabs,
+                    ..
+                } => format!(
+                    "{} needs {}, which is the layer {layer} button",
+                    mapping.action_label(),
+                    control.label()
+                ),
+                _ => format!("{}: it is the layer {layer} button", control.label()),
+            });
             continue;
         }
         mapping.context = xbox_context(program, 1);

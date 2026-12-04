@@ -21519,9 +21519,8 @@ mod tests {
     }
 
     /// v7.9 ticket 66: before Install, a pack warns when no Xbox button in that program's
-    /// layer 1 would be Enter, or none Escape, after it: Desktop both, Text editing and
-    /// Browser for Firefox Escape, Browser for Chrome neither. The program list marks the
-    /// program in use. Cancel saves nothing.
+    /// layer 1 would be Enter, or none Escape, after it: Desktop both, Text editing Escape,
+    /// Browser neither. The program list marks the program in use. Cancel saves nothing.
     #[test]
     fn a_starter_pack_warns_before_it_takes_away_enter_or_escape() {
         use Key::*;
@@ -21558,15 +21557,11 @@ mod tests {
         );
         let text = confirm(&mut ui, &[Enter]);
         assert!(text.contains(escape) && !text.contains(enter), "{text}");
-        // Browser for Chrome leaves B alone; for Firefox, B becomes Search tabs, which sends
-        // nothing outside Firefox, so no button is Escape in VibeConsole's menus.
+        // Both browsers leave Escape alone.
         let chrome = confirm(&mut ui, &[Down, Down, Enter, Down, Enter]);
         assert!(!chrome.contains('⚠'), "{chrome}");
         let firefox = confirm(&mut ui, &[Down, Down, Enter, Enter]);
-        assert!(
-            firefox.contains(escape) && !firefox.contains(enter),
-            "{firefox}"
-        );
+        assert!(!firefox.contains('⚠'), "{firefox}");
         let list = (ui.screens.iter())
             .find(|s| s.starts_with("Install Browser into which Xbox program?"))
             .unwrap();
@@ -21577,6 +21572,72 @@ mod tests {
             before,
             "Cancel: nothing saved"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn firefox_pack_keeps_escape_and_leaves_out_a_reserved_right_stick_press() {
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-packs-120-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let right_stick = Control::button(12);
+        let install = |config: &mappings::Config| {
+            mappings::save_config(&path, config).unwrap();
+            // Presets › Starter packs › Browser › Firefox › Program 1 › Install › Back.
+            let mut ui = Script {
+                keys: [
+                    Down, Down, Enter, Down, Down, Enter, Enter, Enter, Down, Enter, Enter, Escape,
+                ]
+                .into(),
+                rows: Some(40),
+                ..Default::default()
+            };
+            presets_menu(&mut ui, &path).unwrap();
+            let screens = ui.screens.join("\n----\n");
+            assert!(ui.keys.is_empty(), "{screens}");
+            let page = ui
+                .screens
+                .iter()
+                .find(|s| s.starts_with("Install Browser into Program 1 (layer 1)?"))
+                .unwrap();
+            assert!(!page.contains('⚠'), "{page}");
+            (page.clone(), mappings::load_config(&path).unwrap())
+        };
+        let mut config = mappings::Config::default();
+        let (page, installed) = install(&config);
+        assert!(
+            page.contains("Adds:\n  Xbox Right stick press: Firefox: Search tabs"),
+            "{page}"
+        );
+        let layout = crate::gamepad::layout_in(&installed.mappings, 1);
+        assert!(
+            layout
+                .iter()
+                .any(|m| m.control.label() == "Xbox B" && m.keys == ["Escape"])
+        );
+        assert!(
+            installed
+                .mappings
+                .iter()
+                .any(|m| m.control == right_stick && m.action_label() == "Firefox: Search tabs")
+        );
+
+        config.tuning.layers = vec![right_stick.id];
+        let (page, reserved) = install(&config);
+        assert!(page.contains("Left out:\n  Firefox: Search tabs"), "{page}");
+        assert!(
+            page.contains("Xbox Right stick press") && page.contains("layer 2 button"),
+            "{page}"
+        );
+        let other_mappings = installed
+            .mappings
+            .into_iter()
+            .filter(|m| m.control != right_stick)
+            .collect::<Vec<_>>();
+        assert_eq!(reserved.mappings, other_mappings);
+        assert_eq!(reserved.tuning.layers, config.tuning.layers);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
