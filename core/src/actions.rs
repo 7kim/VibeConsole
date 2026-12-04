@@ -3289,6 +3289,10 @@ struct Job {
     action: Action,
     node: Option<PathBuf>,
     epoch: u64,
+    /// The sequence's re-press key, held in `sequences` while queued or running.
+    key: Option<String>,
+    /// v7.9 ticket 156: Go to's own job, not a pad's (`submit_own`).
+    own: bool,
 }
 /// Keys the worker asks the session to tap on its virtual keyboard, with the reply channel.
 pub type TapRequest = (
@@ -3300,7 +3304,7 @@ pub const QUEUE_FULL: &str = "action queue full; request skipped";
 
 pub struct Dispatcher {
     requests: mpsc::SyncSender<Job>,
-    notices: mpsc::Receiver<(u64, Action, bool, String)>,
+    notices: mpsc::Receiver<(u64, Action, bool, String, bool)>,
     /// Each with the epoch it was asked in: one asked before a cancel is refused, not typed.
     taps: Option<mpsc::Receiver<(u64, TapRequest)>>,
     /// Sequences queued or running; a re-press of the same sequence is ignored.
@@ -3349,8 +3353,8 @@ impl Dispatcher {
                     working.store(false, Ordering::Release);
                     Some(result)
                 };
-                if matches!(job.action, Action::Sequence(_)) {
-                    running.lock().unwrap().remove(&job.action.encode());
+                if let Some(key) = &job.key {
+                    running.lock().unwrap().remove(key);
                 }
                 if let (Some(result), false) = (result, cancelled()) {
                     let ok = result.is_ok();
@@ -3359,6 +3363,7 @@ impl Dispatcher {
                         job.action,
                         ok,
                         result.unwrap_or_else(|e| format!("Action failed: {e}")),
+                        job.own,
                     ));
                 }
             }
@@ -3390,8 +3395,18 @@ impl Dispatcher {
         dispatcher
     }
     pub fn submit(&self, action: Action, node: Option<PathBuf>) -> Result<()> {
+        self.queue(action, node, false)
+    }
+    /// v7.9 ticket 156: a job that is no pad's (Go to's Ensure agent step): its re-press key
+    /// is its own, so a pad's same step queued or running doesn't swallow it, and its result
+    /// says `own`, so no pad's status takes it.
+    pub fn submit_own(&self, action: Action) -> Result<()> {
+        self.queue(action, None, true)
+    }
+    fn queue(&self, action: Action, node: Option<PathBuf>, own: bool) -> Result<()> {
         action.validate()?;
-        let sequence = matches!(action, Action::Sequence(_)).then(|| action.encode());
+        let sequence = matches!(action, Action::Sequence(_))
+            .then(|| format!("{}{}", if own { "own:" } else { "" }, action.encode()));
         if let Some(key) = &sequence {
             if !self.sequences.lock().unwrap().insert(key.clone()) {
                 return Ok(()); // already queued or running: re-press ignored
@@ -3402,6 +3417,8 @@ impl Dispatcher {
                 action,
                 node,
                 epoch: self.epoch.load(Ordering::Acquire),
+                key: sequence.clone(),
+                own,
             })
             .map_err(|error| {
                 if let Some(key) = &sequence {
@@ -3436,10 +3453,11 @@ impl Dispatcher {
     pub fn sequence_running(&self, action: &Action) -> bool {
         self.sequences.lock().unwrap().contains(&action.encode())
     }
-    pub fn notice(&self) -> Option<(Action, bool, String)> {
-        while let Ok((epoch, action, ok, notice)) = self.notices.try_recv() {
+    /// A finished action: it, whether it succeeded, its text, and whether it was `own`.
+    pub fn notice(&self) -> Option<(Action, bool, String, bool)> {
+        while let Ok((epoch, action, ok, notice, own)) = self.notices.try_recv() {
             if epoch == self.epoch.load(Ordering::Acquire) {
-                return Some((action, ok, notice));
+                return Some((action, ok, notice, own));
             }
         }
         None
@@ -5659,6 +5677,35 @@ mod tests {
                 (KeyCode::KEY_E, false),
             ]
         );
+    }
+
+    /// v7.9 ticket 156: Go to's own Ensure agent job is queued even while a pad's same step
+    /// runs, and its result says it is Go to's, not the pad's.
+    #[test]
+    fn an_own_job_is_not_swallowed_by_a_pads_same_sequence() {
+        let (started, runs) = mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        let go = release.clone();
+        let dispatch = Dispatcher::with(move |action, _, _| {
+            started.send(action.clone()).unwrap();
+            while !go.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok("done".into())
+        });
+        let ensure = Action::Sequence(vec![Step::Agent("cx".into())]);
+        dispatch.submit(ensure.clone(), None).unwrap(); // the pad
+        runs.recv_timeout(Duration::from_secs(1)).unwrap();
+        dispatch.submit_own(ensure.clone()).unwrap(); // Go to, while the pad's runs
+        release.store(true, Ordering::Release);
+        assert_eq!(runs.recv_timeout(Duration::from_secs(1)).unwrap(), ensure);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut own = Vec::new();
+        while own.len() < 2 {
+            assert!(Instant::now() < deadline);
+            own.extend(dispatch.notice().map(|(_, _, _, own)| own));
+        }
+        assert_eq!(own, [false, true]);
     }
 
     #[test]
