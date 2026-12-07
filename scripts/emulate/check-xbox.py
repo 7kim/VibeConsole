@@ -116,12 +116,7 @@ def combo_resumes_xbox_alone():
             shown = screen(run.data[mark:])
             assert "unverified program transition" not in shown, shown[-1500:]
             print("ok: View + Menu again resumes: Running again (View + Menu)")
-            enters = run.recorded().count("key KEY_ENTER up")
-            xbox.tap("A")
-            deadline = time.monotonic() + 5
-            while run.recorded().count("key KEY_ENTER up") == enters and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert run.recorded().count("key KEY_ENTER up") == enters + 1, run.recorded()
+            fires(run, "A after the resume", lambda: xbox.tap("A"), "ENTER")
             print("ok: A records Enter after the resume")
 
 
@@ -175,6 +170,20 @@ def tmux_agent_rumble():
             time.sleep(0.1)
         assert len(rumbles(d, 1)) == 1, d.recorded()
         print("ok: answered gone, it goes back to idle without another rumble")
+
+
+def fires(run, what, action, key):
+    """`action` sends exactly one `key` down and up, counted from before it (ticket 177): it
+    waits for that key's up after the action, then `keys_during`'s settle catches any extra."""
+    def act():
+        start = len(run.recorded())
+        action()
+        deadline = time.monotonic() + 5
+        while f"key KEY_{key} up" not in run.recorded()[start:] and time.monotonic() < deadline:
+            time.sleep(0.05)
+    sent = run.keys_during(act)
+    if sent != [f"key KEY_{key} down", f"key KEY_{key} up"]:
+        raise AssertionError(f"{what} sent {sent or 'nothing'}, not {key}")
 
 
 def rumbles(d, count, seconds=5):
@@ -246,9 +255,7 @@ def high_fire_point():
         with Run(directory, [rt], hide(xbox.node), tuning={"trigger": 90, "hard_point": 91}) as run:
             run.xbox_ready(xbox)
             f2 = lambda: [line for line in run.recorded() if line.startswith("key KEY_F2 ")]
-            xbox.trigger("RT", 0.8)
-            time.sleep(1)
-            assert f2() == [], f2()
+            run.no_keys_during(lambda: xbox.trigger("RT", 0.8), 1, "RT pulled to 80%")
             xbox.trigger("RT", 1.0)
             run.wait_recorded("key KEY_F2 down")
             xbox.trigger("RT", 0.0)
@@ -269,41 +276,24 @@ def layer_button():
     with tempfile.TemporaryDirectory() as directory, Xbox() as xbox:
         with Run(directory, rows, hide(xbox.node), tuning={"layer_buttons": ["RB", "Y"]}) as run:
             run.xbox_ready(xbox)
-            enters = run.recorded().count("key KEY_ENTER up")
-            xbox.tap("LB")
-            run.wait_recorded("key KEY_F3 up")
-            xbox.press("RB")
-            time.sleep(0.2)
-            xbox.tap("A")
-            run.wait_recorded("key KEY_F4 up")
-            xbox.release("RB")
-            time.sleep(0.2)
-            xbox.tap("A")
-            deadline = time.monotonic() + 5
-            while run.recorded().count("key KEY_ENTER up") == enters and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert run.recorded().count("key KEY_ENTER up") == enters + 1, run.recorded()
-            assert run.recorded().count("key KEY_F4 down") == 1, run.recorded()
-            xbox.press("Y")
-            time.sleep(0.2)
-            xbox.tap("A")
-            run.wait_recorded("key KEY_F5 up")
-            xbox.press("RB")
-            time.sleep(0.2)
-            xbox.tap("A")
-            deadline = time.monotonic() + 5
-            while run.recorded().count("key KEY_F5 up") < 2 and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert run.recorded().count("key KEY_F5 up") == 2, run.recorded()
-            xbox.release("Y")
-            time.sleep(0.2)
-            xbox.tap("A")
-            deadline = time.monotonic() + 5
-            while run.recorded().count("key KEY_ENTER up") == enters + 1 and time.monotonic() < deadline:
-                time.sleep(0.05)
-            xbox.release("RB")
-            assert run.recorded().count("key KEY_ENTER up") == enters + 2, run.recorded()
-            assert run.recorded().count("key KEY_F4 down") == 1, run.recorded()
+            def held(*buttons, release=()):
+                """Press `buttons`, let go of `release`, then tap A: one step's action."""
+                def act():
+                    for button in buttons:
+                        xbox.press(button)
+                    for button in release:
+                        xbox.release(button)
+                    time.sleep(0.2)
+                    xbox.tap("A")
+                return act
+            # ticket 177: each step's keys, counted from before it, exactly one key down and up.
+            fires(run, "LB", lambda: xbox.tap("LB"), "F3")
+            fires(run, "RB + A", held("RB"), "F4")
+            fires(run, "A after RB is let go", held(release=["RB"]), "ENTER")
+            fires(run, "Y + A", held("Y"), "F5")
+            fires(run, "Y + RB + A", held("RB"), "F5")
+            fires(run, "A after Y is let go, RB still held", held(release=["Y"]), "ENTER")
+            run.no_keys_during(lambda: xbox.release("RB"), what="letting go of RB")
     print("ok: RB layer 2 and Y layer 3; the first held layer button wins; let go, layer 1")
 
 

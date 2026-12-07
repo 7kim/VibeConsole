@@ -7,7 +7,7 @@ program picker. Run: uv run scripts/emulate/check-program-pick.py
 
 Checks: /prog-select lists both devices' programs; picking the Xbox's "Editor" shows it in the
 header with the Akai still connected; the first Akai pad press after the pick records exactly
-one F1. Both emulators are isolated (drive.py: --emulated, bwrap, recorded keys).
+one F1 and no rumble. Both emulators are isolated (drive.py: --emulated, bwrap, recorded keys).
 """
 from pathlib import Path
 import sys
@@ -35,9 +35,11 @@ def main():
         header = "\n".join(d.screen()[:4])
         assert "MIDI 💡 ON connected VibeConsole emulator · MPK mini 3" in header, header
         print("ok: picking the Xbox's Editor shows it; the Akai stays connected")
-        sent = d.keys_during(lambda: (d.akai.pad(1), d.wait_recorded("key KEY_F1 up")))
-        assert sent == ["key KEY_F1 down", "key KEY_F1 up"], f"the pad sent {sent or 'nothing'}"
-        print("ok: the first Akai pad press after the pick records exactly one F1")
+        # ticket 178: rumbles too, so a stray one during the press fails and is named.
+        sent = d.keys_during(lambda: (d.akai.pad(1), d.wait_recorded("key KEY_F1 up")), prefix=("key ", "rumble "))
+        if sent != ["key KEY_F1 down", "key KEY_F1 up"]:
+            raise AssertionError(f"the pad sent {sent or 'nothing'}, not one F1 and no rumble")
+        print("ok: the first Akai pad press after the pick records exactly one F1 and no rumble")
 
 
 if __name__ == "__main__":
