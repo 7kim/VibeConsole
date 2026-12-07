@@ -6790,10 +6790,13 @@ impl Terminal {
                 && c.message == crate::Message::Note
                 && (Control { direction: 0, ..*c }) == pressed
             {
-                self.last_event.push_str(&format!(
-                    " · hit {velocity}/127 (hard press from {})",
-                    self.hard_level
-                ));
+                // v7.9 ticket 203: hard or soft, by the session's own test (as 1 Live's header),
+                // right after the press: the line is cut to the width, so it shows at 50 columns.
+                let level = self.hard_level;
+                let kind = if velocity >= level { "hard" } else { "soft" };
+                let hit = format!(" · hit {velocity}/127 · {kind} (hard press from {level})");
+                let at = self.last_event.find(" | ").unwrap_or(self.last_event.len());
+                self.last_event.insert_str(at, &hit);
             }
             if let Event::Press(pad) = &event {
                 self.last_press = Some(*pad);
@@ -32757,14 +32760,29 @@ mod tests {
                 (evdev::KeyCode::KEY_LEFTSHIFT, false),
             ]
         );
-        // Detect's line says how hard the last hit was.
-        let events = ui.note_event([0x99, 37, 64]).into_iter().collect();
-        ui.handle_events(events).unwrap();
-        assert!(
-            ui.last_event.contains("hit 64/127 (hard press from 90)"),
-            "{}",
-            ui.last_event
-        );
+        // Detect's line says how hard the last hit was, and (ticket 203) whether it counted
+        // as hard or soft, by the session's own test: at or above the level is hard.
+        for (velocity, said) in [
+            (64, "hit 64/127 · soft (hard"),
+            (95, "hit 95/127 · hard (hard"),
+            (90, "hit 90/127 · hard (hard"),
+        ] {
+            let events = ui.note_event([0x99, 37, velocity]).into_iter().collect();
+            ui.handle_events(events).unwrap();
+            // Right after the press, so a 50-column line (cut to the width) still says it.
+            let shown = crate::screen::fit(&ui.last_event, 50);
+            assert!(
+                shown.starts_with(&format!("PRESS: Note On · {said}")),
+                "{shown}"
+            );
+            assert!(
+                ui.last_event.contains("press from 90) | "),
+                "{}",
+                ui.last_event
+            );
+            let events = ui.note_event([0x89, 37, 0]).into_iter().collect();
+            ui.handle_events(events).unwrap();
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
