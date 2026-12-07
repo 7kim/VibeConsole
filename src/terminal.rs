@@ -4896,6 +4896,14 @@ impl Terminal {
                     self.notice = format!("{what} not sent: {agent} {why}");
                     return;
                 }
+                // v7.9 ticket 184: idle is also an agent that isn't running; the send would
+                // start it.
+                if state == Some("idle") {
+                    if let Some(why) = self.not_running(&agent) {
+                        self.notice = format!("{what} not sent: {why}");
+                        return;
+                    }
+                }
                 self.notice = format!("{what} {}/{count}: {line} → {agent}", zone + 1);
                 let action = crate::actions::Action::PromptOwn {
                     file: what.to_lowercase(),
@@ -4903,7 +4911,8 @@ impl Terminal {
                     enter: true,
                     text: line,
                 };
-                if let Err(error) = self.actions.submit(action, None) {
+                // v7.9 ticket 183: its own job, so its result says what it typed (take_results).
+                if let Err(error) = self.actions.submit_own(action) {
                     self.error = format!("{what} not sent: {error}");
                 }
             }
@@ -4921,6 +4930,26 @@ impl Terminal {
                     self.notice = format!("Value {} → {path}", text.trim_end());
                 }
             }
+        }
+    }
+    /// v7.9 ticket 184: why idle `agent` can't take a knob's line without being started: its
+    /// tmux window is gone, or (Orca, app-server) whether it runs can't be told. herdr refuses
+    /// an agent that isn't running by itself. None: send.
+    fn not_running(&mut self, agent: &str) -> Option<String> {
+        let found = (mappings::load_config(&self.path).ok())
+            .and_then(|c| c.agents.into_iter().find(|a| a.name == agent));
+        match found.map(|a| (a.host, a.window)) {
+            Some((mappings::Host::Tmux, window)) => {
+                let target = format!("=vibe:={window}");
+                let panes = Ui::run(
+                    self,
+                    &["tmux", "list-panes", "-t", &target, "-F", "#{pane_dead}"],
+                );
+                let alive = panes.is_ok_and(|out| crate::actions::pane_alive(true, &out));
+                (!alive).then(|| format!("{agent} isn't running"))
+            }
+            Some((mappings::Host::Herdr, _)) => None,
+            _ => Some(format!("whether {agent} runs can't be told")),
         }
     }
     fn tap(&mut self, keys: &[evdev::KeyCode]) -> Result<()> {
@@ -7580,11 +7609,23 @@ impl Terminal {
                 let phase = if ok { Phase::Done } else { Phase::Failed };
                 self.phases.insert(control, phase);
             }
-            let notice = notice
+            let notice: String = notice
                 .chars()
                 .filter(|c| !c.is_control())
                 .take(2000)
                 .collect();
+            // v7.9 ticket 183: an agent knob's send (the session's own inline prompt) says the
+            // line it typed, not the inline prompt's wording, which a sequence step keeps.
+            let notice = match &action {
+                crate::actions::Action::PromptOwn { file, text, .. } if own && ok => notice
+                    .replacen(&format!("Prompt {file}"), text, 1)
+                    .replace("; tmux attach -t vibe", "")
+                    .replace(" (Edited in this sequence)", ""),
+                crate::actions::Action::PromptOwn { text, .. } if own => {
+                    format!("{text} not sent: {notice}")
+                }
+                _ => notice,
+            };
             if action.flow() {
                 self.flow_pending = false;
                 self.flow_failed = !ok;
@@ -8852,6 +8893,9 @@ impl Ui for Terminal {
             }
             if let ["tmux", "list-windows", ..] = args {
                 return Ok(play.tmux_windows.into());
+            }
+            if let ["tmux", "list-panes", ..] = args {
+                return Ok(play.tmux_panes.into());
             }
             if let (Some(refuses), [.., "show", "--worktree", worktree, "--json"]) =
                 (&play.orca_refuses, args)
@@ -34086,6 +34130,162 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 tickets 183 and 184: a settled Effort knob's finished notice says what it typed
+    /// ("/effort high sent to claude", "… in Orca"), never the inline prompt's wording, which a
+    /// sequence step's own text keeps. An idle tmux agent gets the line only while its window
+    /// is alive (the injected runner answers tmux): gone, nothing is sent and the notice names
+    /// it. An idle Orca agent may not be running and VibeConsole can't tell: nothing is sent.
+    #[test]
+    fn effort_knob_says_what_it_typed_and_never_starts_an_idle_agent() {
+        use crate::actions::{Action, EFFORTS, Target};
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-effort-idle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let knob = |id| Control {
+            message: crate::Message::Cc,
+            channel: 1,
+            id,
+            direction: 1,
+        };
+        let effort = |agent: &str| Action::AgentKnob {
+            agent: agent.into(),
+            slash: "effort".into(),
+            choices: EFFORTS.iter().map(|e| e.to_string()).collect(),
+        };
+        let agent = |name: &str, host| mappings::Agent {
+            name: name.into(),
+            launch: "claude".into(),
+            window: format!("w{name}"),
+            dir: None,
+            octave: 1,
+            host,
+        };
+        let mut config = mappings::Config::default();
+        config.agents = vec![
+            agent("claude", mappings::Host::Tmux),
+            agent("oc", mappings::Host::Orca),
+        ];
+        config.mappings = [(70, "claude"), (71, "oc")]
+            .map(|(id, name)| {
+                Mapping::new_action(knob(id), mappings::Input::Knob { step: 4 }, effort(name))
+                    .unwrap()
+            })
+            .into();
+        mappings::save_config(&path, &config).unwrap();
+        let mut ui = Terminal::open_mode(&path, true).unwrap();
+        // The worker's results, as perform writes them for a tmux and an Orca agent.
+        let (sent, ran) = std::sync::mpsc::channel();
+        ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
+            sent.send(action.clone()).unwrap();
+            let Action::PromptOwn {
+                file,
+                target: Target::Agent(agent),
+                ..
+            } = action
+            else {
+                return Ok("done".into());
+            };
+            Ok(match agent.as_str() {
+                "oc" => format!("Prompt {file} sent to oc in Orca (Edited in this sequence)"),
+                _ => format!(
+                    "Prompt {file} sent to {agent}; tmux attach -t vibe (Edited in this sequence)"
+                ),
+            })
+        });
+        let saved = mappings::load_config(&path).unwrap().mappings;
+        ui.run_mappings = ui.context_mappings(&saved);
+        let t = Instant::now();
+        let settle = |ui: &mut Terminal, cc: u8, at: u64| {
+            ui.motion = crate::motion::Motion::new(&ui.run_mappings).unwrap();
+            for (value, ms) in [(0, at), (70, at + 100), (70, at + 500)] {
+                let at = t + Duration::from_millis(ms);
+                for dialed in ui.motion.dial([0xb0, cc, value], at) {
+                    ui.dialed(dialed);
+                }
+                for dialed in ui.motion.settle(at) {
+                    ui.dialed(dialed);
+                }
+            }
+        };
+        let finished = |ui: &mut Terminal| {
+            let action = ran
+                .recv_timeout(Duration::from_secs(2))
+                .expect("a line was sent");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while ui.actions.busy() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            ui.take_results();
+            action
+        };
+        let nothing = || ran.recv_timeout(Duration::from_millis(200)).is_err();
+        let play = |panes: &'static str| Play {
+            tmux_panes: panes,
+            ..Play::default()
+        };
+        // Finished: the line goes, and its notice says what was typed, to whom.
+        ui.agent_states = vec![
+            ("claude".into(), "w".into(), "finished"),
+            ("oc".into(), "w".into(), "finished"),
+        ];
+        settle(&mut ui, 70, 0);
+        finished(&mut ui);
+        assert_eq!(ui.notice, "/effort high sent to claude");
+        settle(&mut ui, 71, 1000);
+        finished(&mut ui);
+        assert_eq!(ui.notice, "/effort high sent to oc in Orca");
+        // A sequence step's own text (a pad's, not the knob's) keeps its wording.
+        let own = Action::PromptOwn {
+            file: "build".into(),
+            target: Target::Agent("claude".into()),
+            enter: true,
+            text: "Build it.\n".into(),
+        };
+        ui.actions.submit(own, None).unwrap();
+        finished(&mut ui);
+        assert!(
+            ui.notice.ends_with("(Edited in this sequence)"),
+            "{}",
+            ui.notice
+        );
+        // Idle, its window gone: nothing typed (it would have been started), and said.
+        ui.agent_states = vec![
+            ("claude".into(), "w".into(), "idle"),
+            ("oc".into(), "w".into(), "idle"),
+        ];
+        ui.script = Some(play(""));
+        settle(&mut ui, 70, 2000);
+        assert_eq!(ui.notice, "Effort not sent: claude isn't running");
+        assert!(nothing(), "an idle agent whose window is gone gets nothing");
+        let asked = &ui.script.as_ref().unwrap().ran;
+        assert_eq!(
+            asked,
+            &["tmux list-panes -t =vibe:=wclaude -F #{pane_dead}"],
+            "one probe, no start"
+        );
+        // Idle, its window alive: the line once.
+        ui.script = Some(play("0\n"));
+        settle(&mut ui, 70, 3000);
+        assert_eq!(
+            finished(&mut ui),
+            Action::PromptOwn {
+                file: "effort".into(),
+                target: Target::Agent("claude".into()),
+                enter: true,
+                text: "/effort high".into(),
+            }
+        );
+        assert!(nothing(), "once");
+        // Idle in Orca: whether it runs can't be told, so nothing is typed.
+        settle(&mut ui, 71, 4000);
+        assert_eq!(ui.notice, "Effort not sent: whether oc runs can't be told");
+        assert!(nothing(), "an idle Orca agent gets nothing");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7 ticket 88: a prompt sequence sends steps 1, 2, 3 once each, then a tap sends
     /// nothing and says so; letting go early or a pause cancels the start-over hold; a
     /// one-second hold starts it over without sending, and the next tap sends step 1.
@@ -40992,6 +41192,8 @@ mod tests {
         pub(super) tmux_down: bool,
         /// v7.9 ticket 154: tmux's `list-windows` reply (id, tab, name per line).
         pub(super) tmux_windows: &'static str,
+        /// v7.9 ticket 184: tmux's `list-panes` reply (`#{pane_dead}` per line).
+        pub(super) tmux_panes: &'static str,
         /// v7.9 ticket 126: Orca answers `worktree show`, refusing these folders with its
         /// real reply; None: Orca doesn't answer.
         pub(super) orca_refuses: Option<Vec<String>>,
