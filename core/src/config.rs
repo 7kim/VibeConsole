@@ -94,6 +94,10 @@ pub fn load(path: &Path) -> Result<Config> {
 pub fn reload(path: &Path) -> Result<Config> {
     let dir = folder(path)?;
     let disk = on_disk(dir)?;
+    // Review of ticket 205: never the one-time move from the mappings.tsv backup.
+    if disk.iter().all(Option::is_none) {
+        return Err("file I/O: no saved configuration to reload; nothing changed".into());
+    }
     let config = load(path)?;
     let mut known = KNOWN.lock().map_err(|_| "file I/O: config lock poisoned")?;
     if on_disk(dir)? != disk {
@@ -2576,6 +2580,24 @@ mod tests {
         assert!(super::reload(&path).is_err());
         fs::write(dir.join("settings.json"), good[0].as_deref().unwrap()).unwrap();
         mappings::save_config(&path, &reloaded).unwrap();
+        // Every config file gone, the old mappings.tsv backup left (ticket 197): Reload
+        // refuses, never moves the backup in, and nothing changes (review of ticket 205).
+        fs::write(
+            &path,
+            mappings::serialize_config(&Config::default()).unwrap(),
+        )
+        .unwrap();
+        for file in FILES {
+            fs::remove_file(dir.join(file)).unwrap();
+        }
+        let error = super::reload(&path).unwrap_err().to_string();
+        assert!(error.starts_with("file I/O: "), "{error}");
+        assert_eq!(files(), [None, None, None, None, None], "nothing moved in");
+        let error = super::reload(&path).unwrap_err().to_string();
+        assert!(
+            error.starts_with("file I/O: "),
+            "a second Reload too: {error}"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

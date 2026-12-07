@@ -8192,6 +8192,10 @@ impl Terminal {
         self.idle = config.idle_for(self.context);
         self.start_flow_enabled = config.start_flow;
         *current = config.mappings;
+        // Review of ticket 205: a reassigned pad must not keep its old action's status.
+        self.phases.clear();
+        self.probed.clear();
+        self.run_mappings = self.context_mappings(current);
         self.notice = "Reloaded the saved configuration from disk.".into();
         Ok(())
     }
@@ -9408,7 +9412,7 @@ fn choose(ui: &mut impl Ui, title: &str, options: &[String]) -> Result<Option<us
 }
 
 fn refresh_idle_after_menu(command: usize, was_running: bool, verified: bool) -> bool {
-    !was_running && verified && matches!(command, 9 | 14)
+    !was_running && verified && matches!(command, 9 | 14 | 25)
 }
 
 fn program_name_prompt(ui: &mut impl Ui, label: &str) -> Result<Option<String>> {
@@ -21834,8 +21838,10 @@ mod tests {
 
     #[test]
     fn paused_verified_program_menus_reapply_idle_without_resuming_keys() {
-        for command in [9, 14] {
-            assert!(refresh_idle_after_menu(command, false, true));
+        // Review of v7.9 ticket 205: Reload from disk (25) too, so a paused Akai shows the
+        // reloaded idle feedback at once.
+        for command in [9, 14, 25] {
+            assert!(refresh_idle_after_menu(command, false, true), "{command}");
         }
         assert!(!refresh_idle_after_menu(9, true, true));
         assert!(!refresh_idle_after_menu(14, false, false));
@@ -43134,8 +43140,21 @@ mod tests {
         assert!(error.to_string().ends_with(named), "{error}");
         let error = (ui.saved_unchanged(&ui.context_mappings(&current))).unwrap_err();
         assert!(error.to_string().ends_with(named), "{error}");
+        // A pad's status from its old action (review of ticket 205: a reassigned pad must
+        // not keep it, as in Configure).
+        ui.phases.insert(down, Phase::Done);
+        ui.probed.insert(down, Some(true));
         // What the row runs (command 25), then the session's resume after it.
         ui.reload_config(&path, &mut current).unwrap();
+        assert!(
+            ui.phases.is_empty() && ui.probed.is_empty(),
+            "old statuses cleared"
+        );
+        assert_eq!(
+            ui.run_mappings,
+            ui.context_mappings(&current),
+            "paused list too"
+        );
         let recorded = &ui.output.as_ref().unwrap().recorded;
         assert_eq!(
             recorded.last(),
