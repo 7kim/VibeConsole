@@ -7070,7 +7070,7 @@ impl Terminal {
                 let input = self
                     .input
                     .as_mut()
-                    .ok_or("MIDI: disconnected during program selection")?;
+                    .ok_or("MIDI input: disconnected during program selection")?;
                 let snapshot = crate::feedback::select(input, context)?;
                 // Bound draining even if the controller generates continuous arpeggiator traffic.
                 for _ in 0..1024 {
@@ -7080,7 +7080,7 @@ impl Terminal {
                 }
                 if input.next()?.is_some() {
                     return Err(
-                        "MIDI: continuous input during selection; stop input and select again"
+                        "validation: continuous MIDI input during selection; stop input and select again"
                             .into(),
                     );
                 }
@@ -7146,7 +7146,7 @@ impl Terminal {
     /// (`/program-name (Xbox)`), so no device question.
     fn rename_program(&mut self) -> Result<()> {
         self.program_connection()?;
-        let names = crate::feedback::names(self.input.as_mut().ok_or("MIDI: disconnected")?)?;
+        let names = crate::feedback::names(self.input.as_mut().ok_or("MIDI input: disconnected")?)?;
         self.program_names = names.clone();
         // v7 ticket 144: the Xbox fires while the names are chosen; the write below runs
         // with output suspended.
@@ -7175,7 +7175,7 @@ impl Terminal {
         })?;
         if let Some((context, name)) = renamed {
             crate::feedback::rename(
-                self.input.as_mut().ok_or("MIDI: disconnected")?,
+                self.input.as_mut().ok_or("MIDI input: disconnected")?,
                 context as u8 + 1,
                 &name,
             )?;
@@ -7526,7 +7526,7 @@ impl Terminal {
                     }
                     if input.next()?.is_some() {
                         return Err(
-                            "MIDI: continuous input during detection; stop controls and retry"
+                            "validation: continuous MIDI input during detection; stop controls and retry"
                                 .into(),
                         );
                     }
@@ -8121,26 +8121,28 @@ impl Terminal {
     fn run_mode(&mut self, mappings: &[Mapping], confirm_feedback: bool) -> Result<()> {
         if self.flow_pending {
             return Err(
-                "Flow operation still pending; wait or /pause to cancel before resuming".into(),
+                "validation: Flow operation still pending; wait or /pause to cancel before resuming"
+                    .into(),
             );
         }
         if !self.context_verified {
             return Err(
-                "unverified program transition; select /prog-select before resuming".into(),
+                "validation: unverified program transition; select /prog-select before resuming"
+                    .into(),
             );
         }
         self.saved_unchanged(mappings)?;
         self.suspend()?;
         let feedback = self.idle.enabled() || mappings.iter().any(|m| m.feedback.enabled());
-        if self.original.is_none()
+        if self.service()
             && ((self.context != 0 && self.device.is_none())
                 || mappings.iter().any(|m| m.input != mappings::Input::Pad))
         {
-            return Err("background startup supports the confirmed original pad setup only; configure other contexts/controls interactively".into());
+            return Err("validation: background startup supports the confirmed original pad setup only; configure other contexts/controls interactively".into());
         }
         if mappings.iter().any(|m| m.input == mappings::Input::Piano) {
             if feedback {
-                return Err("piano mappings cannot run with octave/arpeggiator/tempo feedback or configured idle feedback; leave these unchanged".into());
+                return Err("validation: piano mappings cannot run with octave/arpeggiator/tempo feedback or configured idle feedback; leave these unchanged".into());
             }
             if question(
                 self,
@@ -8155,7 +8157,8 @@ Changing musical settings while running is unsupported.",
         }
         if feedback && !self.feedback_allowed && confirm_feedback {
             return Err(
-                "Select /prog-select to verify hardware before enabling saved feedback".into(),
+                "validation: Select /prog-select to verify hardware before enabling saved feedback"
+                    .into(),
             );
         }
         if !feedback || !self.feedback_allowed {
@@ -8393,7 +8396,7 @@ Changing musical settings while running is unsupported.",
         }
         self.program_connection()?;
         let next = crate::feedback::set_knob_mode(
-            self.input.as_mut().ok_or("MIDI: disconnected")?,
+            self.input.as_mut().ok_or("MIDI input: disconnected")?,
             context,
             knob,
             cc,
@@ -8409,7 +8412,7 @@ Changing musical settings while running is unsupported.",
         while self
             .input
             .as_ref()
-            .ok_or("MIDI: disconnected")?
+            .ok_or("MIDI input: disconnected")?
             .next()?
             .is_some()
         {}
@@ -8459,7 +8462,7 @@ Changing musical settings while running is unsupported.",
             let restored = (|| -> Result<_> {
                 self.program_connection()?;
                 crate::feedback::set_knob_mode(
-                    self.input.as_mut().ok_or("MIDI: disconnected")?,
+                    self.input.as_mut().ok_or("MIDI input: disconnected")?,
                     context,
                     knob,
                     cc,
@@ -17703,14 +17706,25 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
 }
 
 /// Configuration failure stages (SPEC: a failure names its stage).
-const STAGES: [&str; 4] = ["validation", "controller I/O", "file I/O", "config save"];
+/// v7.9 ticket 175 (176): "MIDI input" is MIDI's own; a failure there is a loss.
+const STAGES: [&str; 5] = [
+    "validation",
+    "controller I/O",
+    "file I/O",
+    "config save",
+    "MIDI input",
+];
 
 /// Prefixes an error with the stage it came from.
-/// An error that already names this stage keeps its one prefix (v7.9 ticket 173).
+/// An error that already names this stage keeps its one prefix (v7.9 ticket 173); a MIDI
+/// input failure keeps its own, so it still reads as a loss (ticket 175).
 fn stage<E: std::fmt::Display>(name: &'static str) -> impl Fn(E) -> Box<dyn std::error::Error> {
     move |error| {
         let text = error.to_string();
-        match text.starts_with(&format!("{name}: ")) {
+        match [name, "MIDI input"]
+            .iter()
+            .any(|s| text.starts_with(&format!("{s}: ")))
+        {
             true => text.into(),
             false => format!("{name}: {text}").into(),
         }
@@ -20883,11 +20897,12 @@ impl Terminal {
             self.feedback_allowed = false;
             self.program_snapshot = None;
         }
-        // v7.9 ticket 99: the cause is the stage the error names; MIDI's own errors are a loss.
+        // v7.9 ticket 99: the cause is the stage the error names; MIDI input's is a loss
+        // (ticket 175: found by the stage, not the text).
         let text = error.to_string();
         let cause = match STAGES.iter().find(|s| text.starts_with(&format!("{s}: "))) {
+            Some(&"MIDI input") => "MIDI input lost".into(),
             Some(stage) => format!("{stage} failed"),
-            None if text.starts_with("MIDI ") => "MIDI input lost".into(),
             None => "operation failed".into(),
         };
         let cleanup = self.pause(&cause);
@@ -21390,7 +21405,7 @@ mod tests {
             self.pads
                 .pop_front()
                 .map(|pad| Some(Learned::Press(pad)))
-                .ok_or_else(|| "MIDI input unavailable".into())
+                .ok_or_else(|| "MIDI input: unavailable".into())
         }
         fn learn_joystick(&mut self) -> Result<Option<Learned>> {
             self.learn_knob()
@@ -33666,7 +33681,8 @@ mod tests {
         let error = configure(&mut ui, &path, &mut current)
             .unwrap_err()
             .to_string();
-        assert!(error.starts_with("controller I/O: "), "{error}");
+        // v7.9 ticket 175: a MIDI read failure keeps its own stage.
+        assert!(error.starts_with("MIDI input: "), "{error}");
         let mut config = mappings::load_config(&path).unwrap();
         config.idle.arp = Some(true);
         config.mappings.retain(|m| m.input != Input::Piano);
@@ -37066,7 +37082,7 @@ mod tests {
         assert!(ui.input.is_none(), "no MIDI port opened");
         assert!(
             ui.error.starts_with(
-                "Waiting for MIDI (retry every second): MIDI: real MIDI is not opened in tests"
+                "Waiting for MIDI (retry every second): MIDI input: real MIDI is not opened in tests"
             ),
             "{}",
             ui.error
@@ -41495,12 +41511,100 @@ mod tests {
             steps: [Step::Key(Enter)].into(),
             ..Play::default()
         });
-        ui.command_failed(0, "MIDI device disconnected".into())
+        ui.command_failed(0, "MIDI input: device disconnected".into())
             .unwrap();
         assert_eq!(ui.run_label(), "PAUSED (MIDI input lost)");
         for file in vibeconsole_core::config::FILES {
             let _ = std::fs::remove_dir(path.with_file_name(format!("{file}.tmp")));
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 175: Run's refusals name the validation stage; the pause reads it,
+    /// never "operation failed".
+    #[test]
+    fn runs_refusals_pause_with_their_stage() {
+        let (dir, mut ui, _ran, _) = configure_session("run-refusals");
+        let path = dir.join("mappings.tsv");
+        ui.terminal_run = true;
+        ui.context_verified = true;
+        let refused = |ui: &mut Terminal, said: &str| {
+            let current = mappings::load_config(&path).unwrap().mappings;
+            let error = ui.run(&ui.context_mappings(&current)).unwrap_err();
+            ui.script = Some(Play {
+                steps: [Step::Key(Key::Enter)].into(),
+                ..Play::default()
+            });
+            ui.command_failed(1, error).unwrap();
+            let screen = ui.script.take().unwrap().screens.pop().unwrap();
+            assert!(
+                screen.contains(&format!("Operation failed: validation: {said}")),
+                "{screen}"
+            );
+            assert_eq!(ui.run_label(), "PAUSED (validation failed)");
+        };
+        ui.flow_pending = true;
+        refused(&mut ui, "Flow operation still pending");
+        ui.flow_pending = false;
+        ui.context_verified = false;
+        refused(&mut ui, "unverified program transition");
+        ui.context_verified = true;
+
+        let mut piano = Mapping::new(Control::note(1, 60).unwrap(), "Shift", "hold").unwrap();
+        piano.input = mappings::Input::Piano;
+        let mut config = mappings::load_config(&path).unwrap();
+        config.mappings = vec![piano];
+        mappings::save_config(&path, &config).unwrap();
+        ui.terminal_run = false; // the login service
+        refused(&mut ui, "background startup supports");
+        ui.terminal_run = true;
+        // "piano mappings cannot run with … feedback" can't be reached: saving refuses piano
+        // with musical feedback first. Saved idle feedback on an unverified program:
+        config.mappings.clear();
+        config.idle.tempo = Some(90);
+        mappings::save_config(&path, &config).unwrap();
+        ui.idle = config.idle_for(0);
+        refused(&mut ui, "Select /prog-select to verify");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 175 (176): MIDI's own errors name the "MIDI input" stage; a menu command
+    /// failing with one pauses as a loss, whatever wraps it. A text that merely starts with
+    /// "MIDI " pauses with its own stage.
+    #[test]
+    fn only_the_midi_input_stage_reads_as_a_loss() {
+        let (dir, mut ui, _ran, _) = configure_session("midi-input-stage");
+        // Learn (command 6): a test build's Akai isn't connected, so its input fails.
+        ui.input = None;
+        let error = ui.learn().unwrap_err();
+        assert!(error.to_string().starts_with("MIDI input: "), "{error}");
+        ui.script = Some(Play {
+            steps: [Step::Key(Key::Enter)].into(),
+            ..Play::default()
+        });
+        ui.command_failed(6, error).unwrap();
+        let screen = ui.script.take().unwrap().screens.pop().unwrap();
+        assert!(
+            screen.contains("Operation failed: MIDI input: "),
+            "{screen}"
+        );
+        assert_eq!(ui.run_label(), "PAUSED (MIDI input lost)");
+
+        // Configure's Learn wraps controller errors; the MIDI input stage stays.
+        let error = learn_on(&mut Script::default(), 2).unwrap_err();
+        assert!(error.to_string().starts_with("MIDI input: "), "{error}");
+
+        // A controller write that names MIDI is no loss.
+        ui.script = Some(Play {
+            steps: [Step::Key(Key::Enter)].into(),
+            ..Play::default()
+        });
+        ui.command_failed(
+            8,
+            "controller I/O: MIDI transmission failed: broken pipe".into(),
+        )
+        .unwrap();
+        assert_eq!(ui.run_label(), "PAUSED (controller I/O failed)");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
