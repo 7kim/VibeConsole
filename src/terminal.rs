@@ -11472,7 +11472,7 @@ fn delete_combo(
         &format!(
             "Delete sound combo {name}?\n{}{}",
             uses_warning(&users),
-            presets_warning(path, &names, "sound combo")
+            presets_warning(path, &config, &names, "sound combo")
         ),
         &strings(&["Cancel", "Delete"]),
     )? != Some(1)
@@ -11542,17 +11542,28 @@ fn preset_files(dir: &Path) -> Vec<String> {
 /// v7.9 ticket 56: each saved preset whose mappings `names`, with its uses, and each preset
 /// that can't be read, as unreadable. Presets are only read, never changed. Ticket 105: only
 /// what loading brings in (`apply_preset`: mappings and app profiles), never a preset's own
-/// saved sequences.
-fn preset_uses(path: &Path, names: &dyn Fn(&crate::actions::Action) -> bool) -> Vec<String> {
+/// saved sequences. Ticket 181: but with `config`'s (the main config's) sequences, which loading
+/// keeps, so a control running one the delete empties is listed; those sequences' own steps
+/// are the main config's uses, listed once under "Used by", never under a preset.
+fn preset_uses(
+    path: &Path,
+    config: &mappings::Config,
+    names: &dyn Fn(&crate::actions::Action) -> bool,
+) -> Vec<String> {
     let dir = beside(path, "presets");
+    let mut main = config.clone();
+    main.mappings.clear();
+    main.profiles.clear();
+    let own = mappings::uses_of(&main, names);
     let mut found = Vec::new();
     for file in preset_files(&dir) {
         let name = file.trim_end_matches(PROGRAM).trim_end_matches(".preset");
         match mappings::load_config(&dir.join(&file)) {
             Ok(mut preset) => {
-                preset.sequences.clear();
-                preset.step_sequences.clear();
-                let uses = mappings::uses_of(&preset, names);
+                preset.sequences = config.sequences.clone();
+                preset.step_sequences = config.step_sequences.clone();
+                let mut uses = mappings::uses_of(&preset, names);
+                uses.retain(|used| !own.contains(used));
                 if !uses.is_empty() {
                     found.push(format!("preset {name}: {}", uses.join(", ")));
                 }
@@ -15609,10 +15620,11 @@ fn uses_warning(users: &[String]) -> String {
 /// (prompt, sequence, sound combo): nothing when none does.
 fn presets_warning(
     path: &Path,
+    config: &mappings::Config,
     names: &dyn Fn(&crate::actions::Action) -> bool,
     what: &str,
 ) -> String {
-    let presets = preset_uses(path, names);
+    let presets = preset_uses(path, config, names);
     if presets.is_empty() {
         return String::new();
     }
@@ -15628,7 +15640,7 @@ fn delete_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Resul
     let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
     let names = |a: &crate::actions::Action| a.prompt_files().contains(&name);
     let users = mappings::uses_of(&config, &names);
-    let warning = uses_warning(&users) + &presets_warning(path, &names, "prompt");
+    let warning = uses_warning(&users) + &presets_warning(path, &config, &names, "prompt");
     if question(
         ui,
         &format!("Delete prompt {name}?\n{warning}"),
@@ -18167,7 +18179,7 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                     &format!(
                         "Delete sequence {name}?\n{}{}",
                         uses_warning(&users),
-                        presets_warning(path, &names, "sequence")
+                        presets_warning(path, &config, &names, "sequence")
                     ),
                     &strings(&["Cancel", "Delete"]),
                 )? != Some(1)
@@ -40799,6 +40811,75 @@ mod tests {
         assert!(!shown.contains("preset Steps"), "{shown}");
         assert!(!prompts.join("review").exists());
         assert_eq!(files(&presets), before, "no preset changed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 181: prompt review is the only step of the main config's sequence solo,
+    /// and a step of its step sequence flow. Deleting review lists preset Stream, whose pad
+    /// runs solo (loading Stream keeps the main config's sequences, so its pad would run an
+    /// emptied one); solo's and flow's own steps are listed once, under "Used by", never
+    /// under the preset. Stream's file is unchanged and the delete goes on.
+    #[test]
+    fn deleting_a_prompt_lists_presets_that_run_a_sequence_it_empties() {
+        use crate::actions::{Action, Step, Target};
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!(
+            "vibeconsole-emptied-presets-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prompts = dir.join("prompts");
+        let presets = dir.join("presets");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::create_dir_all(&presets).unwrap();
+        std::fs::write(prompts.join("review"), "Review it.\n").unwrap();
+        let path = dir.join("mappings.tsv");
+        let review = Action::Prompt {
+            file: "review".into(),
+            target: Target::Agent("claude".into()),
+            enter: false,
+        };
+        let mut config = mappings::Config::default();
+        config.sequences = vec![("solo".into(), vec![review.clone()])];
+        config.step_sequences = vec![("flow".into(), vec![Step::Do(review), Step::Wait(100)])];
+        mappings::save_config(&path, &config).unwrap();
+        let pad = Control::from_note(10, 36).unwrap();
+        let mut stream = mappings::Config::default();
+        stream.mappings = vec![
+            Mapping::new_action(
+                pad,
+                mappings::Input::Pad,
+                Action::SavedSequence("solo".into()),
+            )
+            .unwrap(),
+        ];
+        stream.sequences = config.sequences.clone(); // saved with it, never loaded
+        let file = presets.join("Stream.preset");
+        mappings::save_config(&file, &stream).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        // review -> Delete -> Delete -> (back at the list) Esc.
+        let mut ui = Script {
+            keys: [Enter, Down, Down, Enter, Down, Enter, Escape].into(),
+            ..Default::default()
+        };
+        prompts_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        let asked = (ui.screens.iter())
+            .find(|s| s.contains("Delete prompt review?"))
+            .unwrap();
+        let (used, presets_part) = asked.split_once("Presets aren't changed").expect(asked);
+        assert!(used.contains("sequence solo step 1"), "{asked}");
+        assert!(used.contains("flow"), "{asked}");
+        assert!(
+            presets_part.contains("preset Stream: Program 1 Note ch10 #36"),
+            "{asked}"
+        );
+        assert!(
+            !presets_part.contains("solo") && !presets_part.contains("flow"),
+            "the main config's steps listed again under the preset: {asked}"
+        );
+        assert!(!prompts.join("review").exists(), "deleted all the same");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "Stream unchanged");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
