@@ -35242,6 +35242,8 @@ mod tests {
         mappings::save(&path, &[]).unwrap();
         let mut ui = Terminal::open_mode(&path, true).unwrap();
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
+        // v7.9 ticket 168: the stand-in counts as connected; the session's tick runs it alone.
+        ui.use_gamepad(crate::gamepad::Pad::stand_in());
         ui.gamepad_transition(
             "Xbox controller connected: Pad; buttons fire on their next press".into(),
         )
@@ -35256,7 +35258,7 @@ mod tests {
         ui.wanted_run = true;
         ui.at_menu = true;
         ui.suspended = true;
-        ui.gamepad_only(true).unwrap();
+        ui.tick().unwrap();
         assert!(
             ui.notice.starts_with("Xbox controller connected: Pad"),
             "{}",
@@ -35308,9 +35310,11 @@ mod tests {
         ui.at_menu = true;
         ui.suspended = true;
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
-        ui.gamepad_only(false).unwrap();
+        ui.tick().unwrap();
         assert!(ui.suspended, "no controller connected: nothing runs");
-        ui.gamepad_only(true).unwrap();
+        // v7.9 ticket 168: the stand-in counts as connected; the session's tick runs it alone.
+        ui.use_gamepad(crate::gamepad::Pad::stand_in());
+        ui.tick().unwrap();
         assert!(!ui.suspended && ui.error.is_empty(), "{}", ui.error);
         let tap = |ui: &mut Terminal, control: Control| {
             ui.handle_events(vec![
@@ -35340,9 +35344,9 @@ mod tests {
         // screen and in the run state, once, however often the Xbox-only path re-arms.
         ui.suspend().unwrap();
         ui.notice = "Current RAM matches no single stored program, so output stays inactive. To fix it: select Program 1 on the Akai (Prog Select), or unplug and replug it.".into();
-        ui.gamepad_only(true).unwrap();
+        ui.tick().unwrap();
         ui.suspend().unwrap();
-        ui.gamepad_only(true).unwrap();
+        ui.tick().unwrap();
         assert!(!ui.suspended);
         assert_eq!(
             ui.notice
@@ -35363,7 +35367,7 @@ mod tests {
         // The program is verified: a transition first (observe_program suspends).
         ui.suspend().unwrap();
         ui.context_verified = true;
-        ui.gamepad_only(true).unwrap();
+        ui.tick().unwrap();
         assert!(
             ui.suspended,
             "verified: Run, not the Xbox-only path, resumes"
@@ -37461,7 +37465,9 @@ mod tests {
             "{}",
             ui.error
         );
-        ui.gamepad_only(true).unwrap();
+        // v7.9 ticket 168: a stand-in Xbox; the session's tick runs it alone.
+        ui.use_gamepad(crate::gamepad::Pad::stand_in());
+        ui.tick().unwrap();
         assert!(!ui.suspended, "the Xbox runs on its own while pads wait");
 
         // A pause the user chose stays a pause, with its own cause.
