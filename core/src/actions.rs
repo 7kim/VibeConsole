@@ -1966,20 +1966,27 @@ pub fn window_id<'a>(listed: &'a str, name: &str) -> Option<&'a str> {
         .map(|(id, _)| id)
 }
 
+/// v7.9 ticket 201: the `@N` id of `vibe` window `name`, the one lookup every caller that
+/// targets an agent's own window shares. None: no tmux server, no session `vibe` or no
+/// window of that exact name; Err: tmux couldn't be run.
+pub fn vibe_window(
+    name: &str,
+    tmux: &mut dyn FnMut(&[&str]) -> Result<(bool, String)>,
+) -> Result<Option<String>> {
+    let (ok, listed) = tmux(&["list-windows", "-t", "=vibe", "-F", WINDOW_IDS])?;
+    Ok(ok
+        .then(|| window_id(&listed, name))
+        .flatten()
+        .map(str::to_owned))
+}
+
 /// Whether `vibe` window `name` has a live pane; None when tmux cannot be asked.
 pub fn window_alive(name: &str) -> Option<bool> {
-    let output = tmux(&[
-        "list-panes",
-        "-t",
-        &format!("=vibe:={name}"),
-        "-F",
-        "#{pane_dead}",
-    ])
-    .ok()?;
-    Some(pane_alive(
-        output.status.success(),
-        &String::from_utf8_lossy(&output.stdout),
-    ))
+    let Some(id) = vibe_window(name, &mut tmux_status).ok()? else {
+        return Some(false);
+    };
+    let (ok, panes) = tmux_status(&["list-panes", "-t", &id, "-F", "#{pane_dead}"]).ok()?;
+    Some(pane_alive(ok, &panes))
 }
 
 /// v7.9 ticket 107: Claude Code's `/effort` levels, an Effort knob's zones from the low end.
@@ -2628,20 +2635,6 @@ fn tmux(args: &[&str]) -> Result<std::process::Output> {
     Ok(scoped("tmux", server && in_unit()).args(args).output()?)
 }
 
-fn tmux_ok(args: &[&str]) -> Result<()> {
-    let output = tmux(args)?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "tmux {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into())
-    }
-}
-
 fn prompt_tmux_args<'a>(path: &'a str, target: &'a str, enter: bool) -> Vec<Vec<&'a str>> {
     let mut commands = vec![
         vec!["load-buffer", "-b", "vibeconsole-prompt", path],
@@ -2818,8 +2811,11 @@ fn tmux_jump(
     if !tmux(&["has-session", "-t", "=vibe"])?.0 {
         return Err(format!("tmux: agent {window} isn't running (no session vibe)").into());
     }
-    let target = format!("=vibe:{window}");
-    if !tmux(&["select-window", "-t", &target])?.0 {
+    let selected = match vibe_window(window, tmux)? {
+        Some(id) => tmux(&["select-window", "-t", &id])?.0,
+        None => false,
+    };
+    if !selected {
         return Err(format!("tmux: agent {window} isn't running").into());
     }
     let (listed, clients) = tmux(&["list-clients", "-t", "=vibe", "-F", "#{client_name}"])?;
@@ -3234,15 +3230,30 @@ fn send_prompt_at(
             ));
         }
     };
-    let target = format!("=vibe:={window}");
     if cancelled() {
         return Err("prompt cancelled".into());
     }
     let path = path.to_str().ok_or("prompt path is not UTF-8")?;
-    paste_into_tmux(path, &target, enter, cancelled, &mut |args| tmux_ok(args))?;
+    prompt_into_window(path, &window, enter, cancelled, &mut tmux_status)?;
     Ok(format!(
         "Prompt {file} sent to {agent_name}; tmux attach -t vibe"
     ))
+}
+/// v7.9 ticket 201: paste into the agent's window by its id (`2` or `a.b` as a target would
+/// be misread); a window that isn't there gets nothing.
+fn prompt_into_window(
+    path: &str,
+    window: &str,
+    enter: bool,
+    cancelled: &dyn Fn() -> bool,
+    tmux: &mut dyn FnMut(&[&str]) -> Result<(bool, String)>,
+) -> Result<()> {
+    let id = vibe_window(window, tmux)?
+        .ok_or_else(|| format!("tmux: agent window {window} isn't in session vibe"))?;
+    paste_into_tmux(path, &id, enter, cancelled, &mut |args| match tmux(args)? {
+        (true, _) => Ok(()),
+        (false, error) => Err(format!("tmux {}: {error}", args.join(" ")).into()),
+    })
 }
 /// The tmux half of a prompt send: load the file into a buffer, paste it into `target`, then
 /// Enter as its own key once the paste has landed. v7 ticket 94: `run` stands in for tmux.
@@ -4105,7 +4116,10 @@ mod tests {
                     calls.push(args.join(" "));
                     Ok(match args[0] {
                         "has-session" => (session, String::new()),
-                        "select-window" => (window, String::new()),
+                        // v7.9 ticket 201: found by exact name, selected by its id.
+                        "list-windows" if window => (true, "@3\tapi-2\n@5\tapi\n".into()),
+                        "list-windows" => (true, "@3\tapi-2\n".into()),
+                        "select-window" => (true, String::new()),
                         _ => (true, clients.to_string()),
                     })
                 },
@@ -4117,7 +4131,7 @@ mod tests {
             (result.map_err(|e| e.to_string()), calls, opened)
         };
         let (result, calls, opened) = run(true, true, "");
-        assert_eq!(calls[1], "select-window -t =vibe:api");
+        assert_eq!(calls[2], "select-window -t @5");
         assert!(result.unwrap().contains("terminal opened") && opened == 1);
         let (result, _, opened) = run(true, true, "/dev/pts/3");
         assert_eq!((result.unwrap(), opened), ("tmux: went to api".into(), 0));
@@ -4383,6 +4397,39 @@ mod tests {
         );
         only_plan(&dir);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 201: a prompt for tmux agent `a.b` pastes into the window id `list-windows`
+    /// gives for that exact name (tmux reads `=vibe:=a.b` as window `a`, pane `b`); a window
+    /// that isn't listed gets nothing pasted.
+    #[test]
+    fn a_prompt_pastes_into_the_agents_window_by_its_id() {
+        let mut calls = Vec::new();
+        let mut tmux = |args: &[&str]| -> Result<(bool, String)> {
+            calls.push(args.join(" "));
+            Ok((true, "@1\ta\n@2\t2\n@7\ta.b\n".into()))
+        };
+        prompt_into_window("/tmp/p", "a.b", true, &|| false, &mut tmux).unwrap();
+        assert_eq!(
+            calls,
+            [
+                "list-windows -t =vibe -F #{window_id}\t#{window_name}",
+                "load-buffer -b vibeconsole-prompt /tmp/p",
+                "paste-buffer -d -p -b vibeconsole-prompt -t @7",
+                "send-keys -t @7 Enter",
+            ]
+        );
+        calls.clear();
+        let mut tmux = |args: &[&str]| -> Result<(bool, String)> {
+            calls.push(args.join(" "));
+            Ok((true, "@1\ta\n".into()))
+        };
+        let missing = prompt_into_window("/tmp/p", "a.b", true, &|| false, &mut tmux);
+        assert_eq!(
+            missing.unwrap_err().to_string(),
+            "tmux: agent window a.b isn't in session vibe"
+        );
+        assert_eq!(calls.len(), 1, "nothing pasted: {calls:?}");
     }
 
     /// v7 ticket 81: a sequence step edited "for this sequence only" carries its own text,
