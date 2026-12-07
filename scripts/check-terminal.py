@@ -74,7 +74,7 @@ def go(master, source, target):
     name = LIVE.get("Run" if target == "Pause" else target, target)
     key = next(key for key, rows in TABS.items() if name in rows)
     os.write(master, key)
-    pick(master, "Start Wispr Flow with V" if target == "Start Wispr Flow with VibeConsole" else LIVE.get(target, target))
+    pick(master, LIVE.get(target, target))
 
 
 def signal_app(child, number):
@@ -118,16 +118,30 @@ def read_until(master, token, seconds=3):
     return data
 
 
+def highlighted(data, label):
+    """v7.9 ticket 170: the row `> label` is highlighted, as a whole label: after it, past
+    spaces on the same row, comes no letter or digit (a border, "(", "·" or the row's end)."""
+    return re.search(b"> " + re.escape(label.encode()) + rb"(?! *\w)", data) is not None
+
+
+# v7.9 ticket 170: the whole label, not a prefix: "Run" isn't "> Run all" or "> Running…".
+assert not highlighted(b"\x1b[1m> Run all   \xe2\x94\x82", "Run")
+assert not highlighted("> Running…".encode(), "Run")
+assert highlighted("> Run   │".encode(), "Run") and highlighted(b"> Run (fires at once)", "Run")
+assert highlighted("\x1b[1m> Run\x1b[0m\r\nall".encode(), "Run")  # the next row's text isn't its own
+
+
 def pick(master, label, limit=20):
     """Press Down until the row named `label` is highlighted, then Enter. Finds the row by its
     label, so a menu that gains rows doesn't send the check somewhere else (v8 ticket 135)."""
-    token = b"> " + label.encode()
     for _ in range(limit):
-        try:
-            read_until(master, token, seconds=0.5)
+        data, deadline = b"", time.monotonic() + 0.5
+        while not highlighted(data, label) and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                data += os.read(master, 65536)
+        if highlighted(data, label):
             break
-        except AssertionError:
-            os.write(master, b"\x1b[B")
+        os.write(master, b"\x1b[B")
     else:
         raise AssertionError(f"no row named {label!r} within {limit} rows")
     os.write(master, b"\r")
