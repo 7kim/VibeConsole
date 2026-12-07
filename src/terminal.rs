@@ -8242,10 +8242,11 @@ impl Terminal {
         {
             return Err("validation: background startup supports the confirmed original pad setup only; configure other contexts/controls interactively".into());
         }
+        // v7.9 ticket 207: piano with musical feedback is refused at save and load only;
+        // `saved_unchanged` above means this set and its idle are the saved ones.
         if mappings.iter().any(|m| m.input == mappings::Input::Piano) {
-            if feedback {
-                return Err("validation: piano mappings cannot run with octave/arpeggiator/tempo feedback or configured idle feedback; leave these unchanged".into());
-            }
+            // Review of ticket 207: a future path past the config check fails in tests.
+            debug_assert!(!feedback, "piano with musical feedback reached Run");
             if question(
                 self,
                 "Piano mappings use emitted notes, not fixed physical positions.
@@ -43101,6 +43102,43 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 207: Run's one piano guard is the config's (saving and loading refuse
+    /// piano with musical feedback); Run still asks to confirm the arpeggiator is off, and
+    /// Cancel runs nothing.
+    #[test]
+    fn run_with_saved_piano_mappings_asks_to_confirm_the_arpeggiator() {
+        let (dir, mut ui, _ran, _) = configure_session("piano-confirm");
+        let path = dir.join("mappings.tsv");
+        (ui.terminal_run, ui.context_verified) = (true, true);
+        let mut piano = Mapping::new(Control::note(1, 60).unwrap(), "Shift", "hold").unwrap();
+        piano.input = mappings::Input::Piano;
+        let mut config = mappings::load_config(&path).unwrap();
+        config.mappings = vec![piano];
+        mappings::save_config(&path, &config).unwrap();
+        let run = |ui: &mut Terminal, keys: &[Key]| {
+            ui.script = Some(Play {
+                steps: keys.iter().copied().map(Step::Key).collect(),
+                ..Play::default()
+            });
+            let current = mappings::load_config(&path).unwrap().mappings;
+            ui.run(&ui.context_mappings(&current)).unwrap();
+            let screens = ui.script.take().unwrap().screens;
+            assert!(
+                screens
+                    .iter()
+                    .any(|s| s.contains("Arpeggiator must be OFF")),
+                "{screens:?}"
+            );
+        };
+        let is_piano =
+            |ui: &Terminal| (ui.run_mappings.iter()).any(|m| m.input == mappings::Input::Piano);
+        run(&mut ui, &[Key::Enter]); // Cancel: the piano set isn't taken in, output stays off
+        assert!(!is_piano(&ui) && ui.suspended);
+        run(&mut ui, &[Key::Down, Key::Enter]); // Confirm
+        assert!(is_piano(&ui) && ui.wanted_run, "{}", ui.run_label());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 175: Run's refusals name the validation stage; the pause reads it,
     /// never "operation failed".
     #[test]
@@ -43139,8 +43177,8 @@ mod tests {
         ui.terminal_run = false; // the login service
         refused(&mut ui, "background startup supports");
         ui.terminal_run = true;
-        // "piano mappings cannot run with … feedback" can't be reached: saving refuses piano
-        // with musical feedback first. Saved idle feedback on an unverified program:
+        // Piano with musical feedback is refused at save and load (ticket 207). Saved idle
+        // feedback on an unverified program:
         config.mappings.clear();
         config.idle.tempo = Some(90);
         mappings::save_config(&path, &config).unwrap();
