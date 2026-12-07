@@ -18391,7 +18391,7 @@ fn preview_prompt_sequence_delete(
 /// One row of Saved prompt sequences (v7.7 ticket 152: also a row of 4 Prompts): sequence
 /// `index`, then New sequence.
 fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
-    use crate::actions::Action;
+    use crate::actions::{Action, Step};
     let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
 
     let result: Result<()> = (|| {
@@ -18444,6 +18444,27 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                         "validation: {new:?} is taken or not letters, digits, - and _"
                     )
                     .into());
+                }
+                let presets = preset_uses(path, &config, &|action| match action {
+                    Action::SavedSequence(saved) => saved == &name,
+                    Action::Sequence(steps) | Action::PressSequence(steps) => steps
+                        .iter()
+                        .any(|step| matches!(step, Step::NextPrompt(saved) if saved == &name)),
+                    _ => false,
+                });
+                if !presets.is_empty()
+                    && question_listing(
+                        ui,
+                        &format!(
+                            "Rename sequence {name} to {new}?\nPresets keep their saved assignments. Loading a preset that refers to {name} will be refused after the rename.\n{}",
+                            presets.join("\n")
+                        ),
+                        "See affected presets",
+                        &presets,
+                        &strings(&["Cancel", "Rename"]),
+                    )? != Some(1)
+                {
+                    return Ok(());
                 }
                 config.sequences[index].0 = new.clone();
                 let rename = |m: &mut Mapping| {
@@ -41589,6 +41610,133 @@ mod tests {
             saved.mappings[0].action,
             Action::Sequence(vec![Step::Wait(100)])
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn renaming_a_prompt_sequence_warns_about_presets_before_saving() {
+        use crate::actions::{Action, Step, Target};
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-rename-presets-{}", std::process::id()));
+        let presets = dir.join("presets");
+        std::fs::create_dir_all(&presets).unwrap();
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::Config::default();
+        config.sequences = ["notes", "unused"]
+            .map(|name| {
+                (
+                    name.into(),
+                    vec![Action::Prompt {
+                        file: "review".into(),
+                        target: Target::Agent("claude".into()),
+                        enter: false,
+                    }],
+                )
+            })
+            .into();
+        mappings::save_config(&path, &config).unwrap();
+        let map = |action| {
+            Mapping::new_action(
+                Control::from_note(10, 36).unwrap(),
+                mappings::Input::Pad,
+                action,
+            )
+            .unwrap()
+        };
+        let mut preset = config.clone();
+        preset.mappings = vec![map(Action::SavedSequence("notes".into()))];
+        mappings::save_config(&presets.join("Stream.preset"), &preset).unwrap();
+        preset.mappings.clear();
+        preset.profiles = vec![mappings::Profile {
+            name: "Editor".into(),
+            apps: vec!["editor.desktop".into()],
+            mappings: vec![map(Action::PressSequence(vec![Step::NextPrompt(
+                "notes".into(),
+            )]))],
+        }];
+        mappings::save_config(&presets.join("Steps.preset"), &preset).unwrap();
+        mappings::save_config(&presets.join("Other.preset"), &config).unwrap();
+
+        let rename = |index, decision: &[Key]| {
+            let mut ui = Script {
+                keys: [&[Down, Enter][..], &typed("-new"), &[Enter], decision]
+                    .concat()
+                    .into(),
+                ..Default::default()
+            };
+            sequence_choice(&mut ui, &path, index).unwrap();
+            assert!(ui.keys.is_empty(), "{:?}", ui.screens);
+            ui.screens
+        };
+        let screens = rename(1, &[]);
+        assert!(
+            screens
+                .iter()
+                .all(|s| !s.contains("Rename sequence unused")),
+            "{screens:?}"
+        );
+        assert_eq!(
+            mappings::load_config(&path).unwrap().sequences[1].0,
+            "unused-new"
+        );
+
+        std::fs::write(presets.join("Broken.preset"), "not a preset\n").unwrap();
+        let files = [
+            "Broken.preset",
+            "Other.preset",
+            "Steps.preset",
+            "Stream.preset",
+        ];
+        let contents = || files.map(|name| std::fs::read(presets.join(name)).unwrap());
+        let before = contents();
+        let saved = config_bytes(&path);
+        let history = mappings::history(&path);
+        let screens = rename(0, &[Enter]); // Cancel is selected by default.
+        let warning = screens.last().unwrap();
+        for expected in [
+            "Rename sequence notes to notes-new?",
+            "preset Stream",
+            "preset Steps",
+            "preset Broken: unreadable",
+        ] {
+            assert!(warning.contains(expected), "{warning}");
+        }
+        assert!(!warning.contains("preset Other"), "{warning}");
+        assert_eq!(config_bytes(&path), saved);
+        assert_eq!(mappings::history(&path), history);
+        assert_eq!(contents(), before);
+
+        rename(0, &[Down, Enter]);
+        assert_eq!(
+            mappings::load_config(&path).unwrap().sequences[0].0,
+            "notes-new"
+        );
+        assert_eq!(mappings::history(&path).len(), history.len() + 1);
+        assert_eq!(contents(), before);
+        let renamed = config_bytes(&path);
+        for (row, expected) in [
+            (2, "sends the next prompt of notes"),
+            (3, "uses saved sequence notes"),
+        ] {
+            let mut keys = vec![Down; row];
+            keys.extend([Enter, Enter, Enter, Escape]); // Preset, Load it, dismiss refusal, Back.
+            let mut ui = Script {
+                keys: keys.into(),
+                ..Default::default()
+            };
+            presets_menu(&mut ui, &path).unwrap();
+            assert!(ui.keys.is_empty(), "{:?}", ui.screens);
+            assert!(
+                ui.screens
+                    .iter()
+                    .any(|s| s.contains(expected) && s.contains("which doesn't exist")),
+                "{:?}",
+                ui.screens
+            );
+            assert_eq!(config_bytes(&path), renamed);
+        }
+        assert_eq!(contents(), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
