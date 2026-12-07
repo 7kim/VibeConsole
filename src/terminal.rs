@@ -5182,13 +5182,10 @@ impl Terminal {
         let left = self.suspend(); // its menus ran mappings (v7 ticket 112)
         // v7.9 ticket 97: every save Configure made (a pad, or pads held for a saved step
         // sequence) is the session's list now; a change by another process still isn't.
-        if vibeconsole_core::config::saved_here(path) {
-            if let Ok(config) = mappings::load_config(path) {
-                *current = config.mappings;
-            }
-        }
+        let followed = self.follow_own_saves(path, current);
         result?;
         left?;
+        followed?;
         // A reassigned pad must not keep its old action's status.
         self.phases.clear();
         self.probed.clear();
@@ -8097,6 +8094,16 @@ impl Terminal {
     }
     fn run(&mut self, mappings: &[Mapping]) -> Result<()> {
         self.run_mode(mappings, true)
+    }
+    /// v7.9 ticket 173 (174): after a menu command, what this process saved (or loaded) is
+    /// the session's list; another process's change isn't taken in, so resuming refuses it.
+    fn follow_own_saves(&mut self, path: &Path, current: &mut Vec<Mapping>) -> Result<()> {
+        if vibeconsole_core::config::saved_here(path) {
+            let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+            *current = config.mappings;
+            self.start_flow_enabled = config.start_flow;
+        }
+        Ok(())
     }
     /// Resuming runs only what is saved: `mappings` (and idle) must match the file.
     fn saved_unchanged(&self, mappings: &[Mapping]) -> Result<()> {
@@ -17699,8 +17706,15 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
 const STAGES: [&str; 4] = ["validation", "controller I/O", "file I/O", "config save"];
 
 /// Prefixes an error with the stage it came from.
+/// An error that already names this stage keeps its one prefix (v7.9 ticket 173).
 fn stage<E: std::fmt::Display>(name: &'static str) -> impl Fn(E) -> Box<dyn std::error::Error> {
-    move |error| format!("{name}: {error}").into()
+    move |error| {
+        let text = error.to_string();
+        match text.starts_with(&format!("{name}: ")) {
+            true => text.into(),
+            false => format!("{name}: {text}").into(),
+        }
+    }
 }
 
 /// Action families (indexes into `FAMILIES`) a control can use; others are not offered.
@@ -20796,9 +20810,6 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
                     23 => undo_last(ui, path).map(Some),
                     _ => history_menu(ui, path),
                 });
-                let config = mappings::load_config(path)?;
-                current = config.mappings;
-                ui.start_flow_enabled = config.start_flow;
                 match note {
                     Ok(Some(note)) => ui.notice = note,
                     Ok(None) => {}
@@ -20831,24 +20842,25 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
             SETTING.. => (|| {
                 // v7 ticket 144: mapped controls fire in Settings, as in /configure; v7.7
                 // ticket 150: each Settings row is a tab row of its own.
-                let shown = ui.menu_fires(false, |ui| tab_row(ui, path, command));
-                // A preset (or anything else in Settings) may have replaced the mappings:
-                // pick them up, so resuming is a transition, never a stale set.
-                let config = mappings::load_config(path)?;
-                current = config.mappings;
-                ui.start_flow_enabled = config.start_flow;
-                shown
+                // A preset (or anything else in Settings) may replace the mappings: picked up
+                // below, only when this process saved them (v7.9 ticket 173).
+                ui.menu_fires(false, |ui| tab_row(ui, path, command))
             })(),
             _ => return Ok(()),
         };
-        let result = result.and_then(|()| {
-            if ui.context_verified
-                && was_running
-                && matches!(
-                    command,
-                    0 | 6 | 7 | 8 | 9 | 14 | 17 | 19 | 20 | 23 | 24 | SETTING..
-                )
-            {
+        let resumes = matches!(
+            command,
+            0 | 6 | 7 | 8 | 9 | 14 | 17 | 19 | 20 | 23 | 24 | SETTING..
+        );
+        // v7.9 ticket 173 (174): what these commands saved is the session's list now, so
+        // resuming is a transition, never a stale set; a change by another process isn't
+        // taken in (resuming refuses it: "changed outside this session").
+        let followed = match resumes {
+            true => ui.follow_own_saves(path, &mut current),
+            false => Ok(()),
+        };
+        let result = result.and(followed).and_then(|()| {
+            if ui.context_verified && was_running && resumes {
                 ui.run_mode(&ui.context_mappings(&current), false)?;
             } else if refresh_idle_after_menu(command, was_running, ui.context_verified) {
                 // Menus may restore the original hardware baseline; paused mode still owns its idle setup.
@@ -22698,8 +22710,11 @@ mod tests {
             "{view}"
         );
 
+        let good = std::fs::read(dir.join("mappings.json")).unwrap();
         std::fs::write(dir.join("mappings.json"), b"invalid JSON").unwrap();
         assert!(!shown(&mut ui).contains('🔒'));
+        // v7.9 ticket 173: a save over another process's change is refused; put it back first.
+        std::fs::write(dir.join("mappings.json"), good).unwrap();
         config.lock = None;
         mappings::save_config(&path, &config).unwrap();
         assert!(!shown(&mut ui).contains('🔒'));
@@ -41271,6 +41286,161 @@ mod tests {
         assert!(
             ran.recv_timeout(Duration::from_secs(2)).is_ok(),
             "a 1 s hold ran it"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 173: in Configure, after another process changed the config, "Hold every
+    /// pad that runs it" refuses its save with the stage named; the file keeps the outside
+    /// change and the session's list is unchanged.
+    #[test]
+    fn configure_refuses_a_save_over_an_outside_change() {
+        use crate::actions::{Action, Step as Do};
+        let (dir, mut ui, _ran, [a, ..]) = configure_session("configure-refuses-outside");
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::load_config(&path).unwrap();
+        config.step_sequences = vec![("ctl".into(), vec![Do::Keys(vec!["F1".into()])])];
+        let run = Action::Sequence(vec![Do::Run("ctl".into())]);
+        config.mappings[0] = Mapping::new_action(a, mappings::Input::Pad, run).unwrap();
+        mappings::save_config(&path, &config).unwrap();
+        let mut current = config.mappings.clone();
+        ui.run_mappings = ui.context_mappings(&current);
+        ui.reload_keyboard().unwrap();
+        // Another process saves its own theme.
+        let mut outside = config.clone();
+        outside.look.theme = "Dracula".into();
+        let settings = dir.join("settings.json");
+        let theirs = vibeconsole_core::config::text("settings.json", &outside).unwrap();
+        std::fs::write(&settings, &theirs).unwrap();
+        let before = current.clone();
+        let b = Control::from_note(10, 40).unwrap();
+        let mut steps = vec![
+            Step::Key(Key::Enter), // Learn a pad
+            Step::Events(vec![Event::Press(b)]),
+            Step::Events(vec![Event::Release(b, crate::ReleaseType::NoteOff)]),
+            Step::Key(Key::Down),
+            Step::Key(Key::Enter), // Use observed control
+        ];
+        use Key::*;
+        let mut keys = vec![Down, Down, Down, Down, Enter, Enter]; // Sequence of steps, Add step
+        keys.extend([[Down; 8].as_slice(), &[Enter, Down, Down, Down, Enter]].concat()); // Suspend
+        keys.extend([Down, Down, Down, Enter]); // Save these steps by name
+        keys.extend([Character(b'c'), Character(b't'), Character(b'l'), Enter]);
+        keys.extend([Down, Enter, Down, Enter]); // Replace, Hold every pad that runs it
+        keys.push(Enter); // Back on "Not saved"
+        keys.extend([Up, Enter, Escape, Up, Enter]); // Cancel (pad B), back, Finish
+        steps.extend(keys.into_iter().map(Step::Key));
+        ui.script = Some(Play {
+            steps: steps.into(),
+            ..Play::default()
+        });
+        let result = ui.configure(&path, &mut current);
+        let play = ui.script.take().unwrap();
+        let shown = play.screens.join("\n----\n");
+        assert!(play.steps.is_empty(), "{shown}");
+        let said = format!("{result:?} {shown}");
+        assert!(
+            said.contains("Not saved: file I/O: saved configuration changed outside this session"),
+            "{said}"
+        );
+        assert!(
+            !said.contains("file I/O: file I/O"),
+            "one stage prefix: {said}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&settings).unwrap(),
+            theirs,
+            "theirs kept"
+        );
+        assert_eq!(mappings::load_config(&path).unwrap().mappings, before);
+        assert_eq!(current, before, "the session's list is unchanged");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 173 (174): after a menu command, the session resumes on what that command
+    /// saved (a preset loaded in Settings, Undo, a renamed Xbox program), never with
+    /// "changed outside this session"; a change another process made while Settings was open
+    /// isn't taken in: the session's list stays and resuming refuses it.
+    #[test]
+    fn menu_commands_follow_their_own_saves_and_refuse_outside_ones() {
+        let (dir, mut ui, _ran, _) = configure_session("follow-saves");
+        let path = dir.join("mappings.tsv");
+        let saved = mappings::load_config(&path).unwrap();
+        let mut current = saved.mappings.clone();
+        let resumes = |ui: &mut Terminal, current: &mut Vec<Mapping>| {
+            ui.follow_own_saves(&path, current)?;
+            ui.saved_unchanged(&ui.context_mappings(current))
+        };
+        // A Settings row: Presets › Two.preset › Load it.
+        let mut two = saved.clone();
+        two.mappings.truncate(1);
+        std::fs::create_dir_all(dir.join("presets")).unwrap();
+        mappings::save_config(&dir.join("presets/Two.preset"), &two).unwrap();
+        let mut script = Script {
+            keys: [Key::Enter, Key::Enter, Key::Enter, Key::Escape].into(),
+            ..Default::default()
+        };
+        tab_row(&mut script, &path, SETTING + 11).unwrap();
+        assert!(
+            script.keys.is_empty(),
+            "{}",
+            script.screens.join("\n----\n")
+        );
+        resumes(&mut ui, &mut current).unwrap();
+        assert_eq!(current, two.mappings, "the loaded preset");
+        // Undo (23) puts the setup back: the session follows that too.
+        undo_last(&mut Script::default(), &path).unwrap();
+        resumes(&mut ui, &mut current).unwrap();
+        assert_eq!(current, saved.mappings, "undone");
+        // Rename the Xbox program (20).
+        let mut keys = vec![Key::Enter];
+        keys.extend(typed("Browser"));
+        keys.push(Key::Enter);
+        rename_xbox_program(
+            &mut Script {
+                keys: keys.into(),
+                ..Default::default()
+            },
+            &path,
+        )
+        .unwrap();
+        resumes(&mut ui, &mut current).unwrap();
+        // 3 Agents (17): rename the first agent.
+        let agent = mappings::load_config(&path).unwrap().agents[0].name.clone();
+        let mut keys = vec![Key::Enter, Key::Character(b'2')];
+        keys.extend([Key::Enter; 6]);
+        let mut script = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        agent_choice(&mut script, &path, 0).unwrap();
+        assert!(
+            script.keys.is_empty(),
+            "{}",
+            script.screens.join("\n----\n")
+        );
+        assert_eq!(
+            mappings::load_config(&path).unwrap().agents[0].name,
+            format!("{agent}2")
+        );
+        resumes(&mut ui, &mut current).unwrap();
+        // Another process saves its own mappings while Settings is open.
+        let mut theirs = saved.clone();
+        theirs.mappings.truncate(2);
+        let text = vibeconsole_core::config::text("mappings.json", &theirs).unwrap();
+        std::fs::write(dir.join("mappings.json"), &text).unwrap();
+        let mut script = Script {
+            keys: [Key::Escape].into(),
+            ..Default::default()
+        };
+        tab_row(&mut script, &path, SETTING + 11).unwrap();
+        let before = current.clone();
+        let error = resumes(&mut ui, &mut current).unwrap_err().to_string();
+        assert!(error.contains("changed outside this session"), "{error}");
+        assert_eq!(current, before, "the session's list is unchanged");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("mappings.json")).unwrap(),
+            text
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
