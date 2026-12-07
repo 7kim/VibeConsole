@@ -1958,12 +1958,13 @@ pub const WINDOW_IDS: &str = "#{window_id}\t#{window_name}";
 
 /// v7.9 ticket 154: the `@N` id of the window named exactly `name` in `list-windows -F
 /// WINDOW_IDS` output. tmux reads a target `2` as an index and `a.b` as window.pane, even
-/// after `=`; an id is never misread.
+/// after `=`; an id is never misread. Two windows of that name: None, as tmux refuses an
+/// ambiguous target (seen 7 Dec 2026), so nothing goes to the wrong one.
 pub fn window_id<'a>(listed: &'a str, name: &str) -> Option<&'a str> {
-    listed
-        .lines()
-        .find_map(|line| line.split_once('\t').filter(|(_, n)| *n == name))
-        .map(|(id, _)| id)
+    let mut ids = (listed.lines())
+        .filter_map(|line| line.split_once('\t').filter(|(_, n)| *n == name))
+        .map(|(id, _)| id);
+    ids.next().filter(|_| ids.next().is_none())
 }
 
 /// v7.9 ticket 201: the `@N` id of `vibe` window `name`, the one lookup every caller that
@@ -4430,6 +4431,14 @@ mod tests {
             "tmux: agent window a.b isn't in session vibe"
         );
         assert_eq!(calls.len(), 1, "nothing pasted: {calls:?}");
+        // Two windows of that exact name: neither is picked (tmux refuses `=vibe:=a.b` too).
+        calls.clear();
+        let mut tmux = |args: &[&str]| -> Result<(bool, String)> {
+            calls.push(args.join(" "));
+            Ok((true, "@2\ta.b\n@7\ta.b\n".into()))
+        };
+        assert!(prompt_into_window("/tmp/p", "a.b", true, &|| false, &mut tmux).is_err());
+        assert_eq!(calls.len(), 1, "nothing pasted into either: {calls:?}");
     }
 
     /// v7 ticket 81: a sequence step edited "for this sequence only" carries its own text,
