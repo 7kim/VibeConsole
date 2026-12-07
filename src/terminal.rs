@@ -4959,12 +4959,17 @@ impl Terminal {
             .and_then(|c| c.agents.into_iter().find(|a| a.name == agent));
         match found.map(|a| (a.host, a.window)) {
             Some((mappings::Host::Tmux, window)) => {
-                let target = format!("=vibe:={window}");
-                let panes = Ui::run(
-                    self,
-                    &["tmux", "list-panes", "-t", &target, "-F", "#{pane_dead}"],
-                );
-                let alive = panes.is_ok_and(|out| crate::actions::pane_alive(true, &out));
+                // v7.9 ticket 201: its panes asked by the window's id (`2` isn't index 2).
+                let mut tmux = |args: &[&str]| {
+                    Ui::run(self, &[&["tmux"][..], args].concat()).map(|out| (true, out))
+                };
+                let id = crate::actions::vibe_window(&window, &mut tmux)
+                    .ok()
+                    .flatten();
+                let alive = id.is_some_and(|id| {
+                    let panes = ["tmux", "list-panes", "-t", &id, "-F", "#{pane_dead}"];
+                    Ui::run(self, &panes).is_ok_and(|out| crate::actions::pane_alive(true, &out))
+                });
                 (!alive).then(|| format!("{agent} isn't running"))
             }
             Some((mappings::Host::Herdr, _)) => None,
@@ -34787,7 +34792,9 @@ mod tests {
             action
         };
         let nothing = || ran.recv_timeout(Duration::from_millis(200)).is_err();
-        let play = |panes: &'static str| Play {
+        // v7.9 ticket 201: tmux's window list (the agent's window found by its id) and panes.
+        let play = |windows: &'static str, panes: &'static str| Play {
+            tmux_windows: windows,
             tmux_panes: panes,
             ..Play::default()
         };
@@ -34821,18 +34828,18 @@ mod tests {
             ("claude".into(), "w".into(), "idle"),
             ("oc".into(), "w".into(), "idle"),
         ];
-        ui.script = Some(play(""));
+        ui.script = Some(play("@1\twclaude-2\n", ""));
         settle(&mut ui, 70, 2000);
         assert_eq!(ui.notice, "Effort not sent: claude isn't running");
         assert!(nothing(), "an idle agent whose window is gone gets nothing");
         let asked = &ui.script.as_ref().unwrap().ran;
         assert_eq!(
             asked,
-            &["tmux list-panes -t =vibe:=wclaude -F #{pane_dead}"],
+            &["tmux list-windows -t =vibe -F #{window_id}\t#{window_name}"],
             "one probe, no start"
         );
         // Idle, its window alive: the line once.
-        ui.script = Some(play("0\n"));
+        ui.script = Some(play("@1\twclaude-2\n@3\twclaude\n", "0\n"));
         settle(&mut ui, 70, 3000);
         assert_eq!(
             finished(&mut ui),
@@ -34844,6 +34851,14 @@ mod tests {
             }
         );
         assert!(nothing(), "once");
+        assert_eq!(
+            ui.script.as_ref().unwrap().ran,
+            [
+                "tmux list-windows -t =vibe -F #{window_id}\t#{window_name}",
+                "tmux list-panes -t @3 -F #{pane_dead}"
+            ],
+            "its panes asked by the window's id"
+        );
         // Idle in Orca: whether it runs can't be told, so nothing is typed.
         settle(&mut ui, 71, 4000);
         assert_eq!(ui.notice, "Effort not sent: whether oc runs can't be told");
@@ -38127,6 +38142,45 @@ mod tests {
                 "tmux list-windows -t =vibe -F #{window_id}\t#{window_name}",
                 "tmux select-window -t @7"
             ]
+        );
+        drop(ui);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 201: Go to on an app-server agent named `2` with its Codex window open
+    /// selects that window by the id `list-windows` gives, not window index 2.
+    #[test]
+    fn going_to_an_app_server_agent_selects_its_window_by_id() {
+        let (dir, mut ui, _, _) = configure_session("exact-app-server-go-to");
+        ui.actions = crate::actions::Dispatcher::with(|_, _, _| Ok("started 2".into()));
+        ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
+        ui.agent_states = vec![("2".into(), "2".into(), "idle")];
+        let folder = dir.to_string_lossy().into_owned();
+        ui.agent_places = vec![(mappings::Host::AppServer, Some(folder))];
+        ui.lookup_home = Some(dir.clone()); // the state folder is <dir>/run
+        std::fs::create_dir_all(dir.join("run")).unwrap();
+        std::fs::write(dir.join("run/thread-2"), "t-9\n").unwrap();
+        let socket = dir.join("run/app-server-2.sock");
+        let resume = format!("codex resume --remote unix://{} t-9", socket.display());
+        let windows = format!("@0\tfirst\n@1\tx\n@2\ty\n@7\t2\t{resume}\n").leak();
+        ui.at_menu = true;
+        ui.live_start = true;
+        ui.script = Some(Play {
+            steps: [Key::Enter, Key::Escape].map(Step::Key).into(),
+            tmux_windows: windows,
+            ..Play::default()
+        });
+        assert_eq!(command_menu(&mut ui).unwrap(), None);
+        let since = Instant::now();
+        while !ui.codex_go_to.is_empty() && since.elapsed().as_secs() < 2 {
+            ui.take_results();
+        }
+        let play = ui.script.take().unwrap();
+        assert_eq!(play.ran[1], "tmux select-window -t @7", "{:?}", play.ran);
+        assert_eq!(play.ran.len(), 2, "{:?}", play.ran);
+        assert_eq!(
+            ui.notice,
+            "Went to 2 (its open Codex window on thread t-9)."
         );
         drop(ui);
         std::fs::remove_dir_all(dir).unwrap();
