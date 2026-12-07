@@ -3528,4 +3528,53 @@ mod tests {
         );
         assert!(!dir.join("history").exists(), "a preset isn't the config");
     }
+
+    /// Refactor groundwork (8 Dec 2026): every devices.json and mappings.json version that
+    /// VibeConsole shipped (its defaults, taken from git) and a full setup saved as mappings
+    /// v10 and devices v9 keep loading, and save back at today's versions unchanged. A version
+    /// bump without its fixture fails here.
+    #[test]
+    fn every_older_devices_and_mappings_file_loads_and_saves_as_current() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/config");
+        let mut sets = Vec::new();
+        for (file, newest) in [("devices", DEVICES_VERSION), ("mappings", MAPPINGS_VERSION)] {
+            for version in 1..=newest {
+                sets.push(vec![(
+                    format!("{file}.json"),
+                    format!("{file}-v{version}.json"),
+                )]);
+            }
+        }
+        sets.push(vec![
+            ("devices.json".into(), "devices-v9-full.json".into()),
+            ("mappings.json".into(), "mappings-v10-full.json".into()),
+        ]);
+        for (i, set) in sets.iter().enumerate() {
+            let dir = folder(&format!("fixture-{i}"));
+            let path = dir.join("mappings.tsv");
+            for (name, fixture) in set {
+                fs::copy(fixtures.join(fixture), dir.join(name))
+                    .unwrap_or_else(|e| panic!("{fixture}: {e}"));
+            }
+            let loaded = mappings::load_config(&path).unwrap_or_else(|e| panic!("{set:?}: {e}"));
+            mappings::save_config(&path, &loaded).unwrap_or_else(|e| panic!("{set:?}: {e}"));
+            for (file, version) in [
+                ("devices.json", DEVICES_VERSION),
+                ("mappings.json", MAPPINGS_VERSION),
+            ] {
+                let text = fs::read_to_string(dir.join(file)).unwrap();
+                let saved: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(saved["version"], json!(version), "{set:?}: {file}");
+            }
+            assert_eq!(mappings::load_config(&path).unwrap(), loaded, "{set:?}");
+            if i == sets.len() - 1 {
+                let contexts = (loaded.mappings.iter())
+                    .map(|m| m.context)
+                    .collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(contexts, [0, 1, 7, 223, 237, 239, 240].into());
+                assert_eq!((loaded.mappings.len(), loaded.profiles.len()), (15, 2));
+                assert_eq!(loaded.midi_devices, ["Launchkey"]);
+            }
+        }
+    }
 }
