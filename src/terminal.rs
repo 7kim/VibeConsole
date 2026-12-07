@@ -10946,7 +10946,13 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 };
                 if folders.is_empty() {
                     not_saved(ui, &error)?;
-                } else if let Some(picked) = choose_orca_workspace(ui, &error, folders)? {
+                } else if let Some(picked) = choose_orca_workspace(
+                    ui,
+                    &error,
+                    folders,
+                    &config,
+                    existing.as_ref().map(|agent| agent.name.as_str()),
+                )? {
                     dir = picked;
                     continue;
                 }
@@ -10996,12 +11002,40 @@ fn orca_workspace_folders(ui: &mut impl Ui) -> Vec<String> {
 fn choose_orca_workspace(
     ui: &mut impl Ui,
     error: &dyn std::fmt::Display,
-    mut folders: Vec<String>,
+    folders: Vec<String>,
+    saved: &mappings::Config,
+    editing: Option<&str>,
 ) -> Result<Option<String>> {
-    folders.push("Back".into());
+    let mut users = BTreeMap::<_, Vec<_>>::new();
+    for agent in &saved.agents {
+        if agent.host == mappings::Host::Orca
+            && Some(agent.name.as_str()) != editing
+            && let Ok(Some(folder)) = saved.agent_directory(agent)
+        {
+            users.entry(folder).or_default().push(agent.name.as_str());
+        }
+    }
+    let width = ui.width().saturating_sub(7); // menu padding and cursor
+    let mut labels = folders
+        .iter()
+        .map(|folder| {
+            let Some(agents) = users.get(folder) else {
+                return folder.clone();
+            };
+            let note = format!(" · used by {}", agents.join(", "));
+            let path_width = width.saturating_sub(note.chars().count()).max(width / 3);
+            let path = crate::screen::fit(folder, path_width);
+            if path.trim_end() == folder {
+                format!("{folder}{note}")
+            } else {
+                let tail = crate::screen::fit(&format!("…/{}", folder_name(folder)), path_width);
+                format!("{}{note}", tail.trim_end())
+            }
+        })
+        .collect::<Vec<_>>();
+    labels.push("Back".into());
     let title = format!("Not saved: {error}\nOrca has these folders open:");
-    let choice = choose(ui, &title, &folders)?;
-    folders.pop();
+    let choice = choose(ui, &title, &labels)?;
     Ok(choice.and_then(|index| folders.into_iter().nth(index)))
 }
 
@@ -11057,7 +11091,9 @@ fn save_changed_agent_folders(
                     if folders.is_empty() {
                         return Err(error);
                     }
-                    let Some(dir) = choose_orca_workspace(ui, &error, folders)? else {
+                    let Some(dir) =
+                        choose_orca_workspace(ui, &error, folders, current, Some(&agent.name))?
+                    else {
                         return Ok(false);
                     };
                     existing_directory(&dir, &next).map_err(stage("validation"))?;
@@ -26598,10 +26634,11 @@ mod tests {
             .find(|s| s.contains("Orca has these folders open:"))
             .unwrap();
         assert!(
-            offer.contains(&first.display().to_string())
+            offer.contains("first workspace · used by orca-second")
                 && offer.contains(&second.display().to_string()),
             "{offer}"
         );
+        assert!(!offer.contains("used by orca-first"), "{offer}");
         assert!(
             !offer.contains(".git/review") && !offer.contains("missing"),
             "{offer}"
@@ -37293,7 +37330,13 @@ mod tests {
         let review = folder("proj/.git/dev-fast/reviews/f87e5e1e/head/676a4c34");
         let path = dir.join("mappings.tsv");
         let mut config = mappings::Config::default();
-        config.agents.clear();
+        config.agent_dir = Some(other.clone());
+        config.vars.push(("ORCA_WORKSPACE".into(), other.clone()));
+        let mut codex = mappings::Agent::new("orca-codex", "codex", "orca-codex").unwrap();
+        codex.host = mappings::Host::Orca;
+        codex.dir = Some("${ORCA_WORKSPACE}".into());
+        let local = mappings::Agent::new("local-codex", "codex", "local-codex").unwrap();
+        config.agents = vec![codex, local];
         mappings::save_config(&path, &config).unwrap();
         let before = config_bytes(&path);
         // Orca's real `worktree list --json` shape (read 4 Dec 2026), trimmed to a few fields.
@@ -37309,12 +37352,13 @@ mod tests {
             row(&other, true),
             row("/home/nobody/gone", true)
         );
-        let save = |then: &[Key], list: Option<&str>| {
-            let mut keys = vec![Enter]; // Add agent
-            keys.extend(typed("orca-claude"));
-            keys.extend([Enter, Down, Enter]); // name, Orca
-            keys.extend(typed("claude"));
-            keys.push(Enter);
+        let mut add = vec![Down, Down, Enter]; // Add agent after the two saved agents.
+        add.extend(typed("orca-claude"));
+        add.extend([Enter, Down, Enter]); // name, Orca
+        add.extend(typed("claude"));
+        add.push(Enter);
+        let save = |start: &[Key], then: &[Key], list: Option<&str>| {
+            let mut keys = start.to_vec();
             keys.extend(typed(&documents));
             keys.extend([Enter, Enter]); // folder, octave
             keys.extend(then);
@@ -37334,36 +37378,67 @@ mod tests {
         };
         let listed = "timeout --kill-after=1 3 orca worktree list --json".to_owned();
         // Back after the refusal: nothing saved.
-        let (screens, _) = save(&[Down, Down, Enter], Some(&list));
+        let (screens, _) = save(&add, &[Down, Down, Enter], Some(&list));
         let offer = screens
             .split("\n----\n")
             .find(|s| s.contains("isn't an Orca workspace"))
             .unwrap();
         assert!(offer.contains(&proj) && offer.contains(&other), "{offer}");
         assert!(
+            offer
+                .lines()
+                .any(|line| line.trim() == format!("{other} · used by orca-codex")),
+            "{offer}"
+        );
+        assert!(
+            offer
+                .lines()
+                .any(|line| line.trim_start_matches([' ', '>']) == proj),
+            "{offer}"
+        );
+        assert!(!offer.contains("used by local-codex"), "{offer}");
+        assert!(
             !offer.contains(".git") && !offer.contains("/home/nobody"),
             "{offer}"
         );
         assert_eq!(config_bytes(&path), before, "Back saves nothing");
         // Picking the second folder saves the agent with it, after Orca was asked again.
-        let (_, ran) = save(&[Down, Enter], Some(&list));
+        let (_, ran) = save(&add, &[Down, Enter], Some(&list));
         assert_eq!(
             ran,
             [
+                show(&other).replace("--kill-after=1", "--signal=KILL"),
                 show(&documents),
                 listed.clone(),
-                show(&other),
-                show(&other).replace("--kill-after=1", "--signal=KILL")
+                show(&other)
             ]
         );
         let agents = mappings::load_config(&path).unwrap().agents;
+        assert_eq!(&agents[..2], &config.agents);
         assert_eq!(
-            (agents.len(), agents[0].host, agents[0].dir.as_deref()),
-            (1, mappings::Host::Orca, Some(other.as_str()))
+            (agents.len(), agents[2].host, agents[2].dir.as_deref()),
+            (3, mappings::Host::Orca, Some(other.as_str()))
         );
-        // Orca not listing its folders: the refusal as before, with only Back.
         mappings::save_config(&path, &config).unwrap();
-        let (screens, _) = save(&[Enter], None);
+        // The saved name of an agent being renamed is left off its own folder.
+        let mut edit = vec![Enter, Enter];
+        edit.extend(std::iter::repeat_n(Backspace, "orca-codex".len()));
+        edit.extend(typed("renamed-codex"));
+        edit.extend([Enter, Enter, Enter]); // name, current host, current launch
+        edit.extend(std::iter::repeat_n(Backspace, "${ORCA_WORKSPACE}".len()));
+        let (screens, _) = save(&edit, &[Escape], Some(&list));
+        let offer = screens
+            .split("\n----\n")
+            .find(|s| s.contains("Orca has these folders open:"))
+            .unwrap();
+        assert!(
+            offer.contains(&other) && !offer.contains("used by"),
+            "{offer}"
+        );
+        assert_eq!(config_bytes(&path), before);
+
+        // Orca not listing its folders: the refusal as before, with only Back.
+        let (screens, _) = save(&add, &[Enter], None);
         assert!(
             screens.contains(&format!(
                 "Not saved: validation: Orca agent orca-claude: {documents} isn't an Orca workspace"
