@@ -6,7 +6,9 @@ generate (v7.9 ticket 21; tickets 76 and this page's redesign, 30 Nov 2026).
 
 Reads docs/mind-map.md only and never changes it. The page has three parts: the tabs and
 their rows, a grid of which controls can use which action families, and every family with
-the actions it lists. Publish the output to the same artifact link."""
+the actions it lists. Publish the output as index.html to the same artifact, never a new one:
+"VibeConsole Mind Map", https://claude.ai/artifact/52wdc2tLCaxth9cTWCJ9cL
+(slug 20a9f74d-55a2-4dd0-8fc1-bdec050a4e99; v7.9 ticket 186)."""
 import html
 import re
 import subprocess
