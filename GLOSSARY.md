@@ -88,6 +88,10 @@ _Avoid_: Status (alone), agent mode
 The state an agent's hook writes each time the agent changes state; cleared at every boot.
 _Avoid_: Ping, heartbeat
 
+**Project**:
+A name and a folder for one piece of work, grouping its agents, prompts, light colour and Xbox program.
+_Avoid_: Workspace (that is Orca's), repo, folder (alone)
+
 ## Running
 
 **Session**:
