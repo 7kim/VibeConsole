@@ -25,6 +25,7 @@ clients, and VibeConsole sends SysEx back to the port id it reads from (as the r
 So libasound's virtual raw MIDI is used through ctypes on one duplex port.
 """
 import ctypes
+import errno
 import os
 from pathlib import Path
 import threading
@@ -36,7 +37,7 @@ KEYS_CHANNEL = 0  # channel 1, the factory default
 
 _CAP_READ, _CAP_WRITE, _CAP_DUPLEX, _CAP_SUBS_READ, _CAP_SUBS_WRITE = 1, 2, 16, 32, 64
 _TYPE_MIDI_GENERIC, _TYPE_APPLICATION = 1 << 1, 1 << 20
-_SEQ_OPEN_DUPLEX, _RAWMIDI_NONBLOCK = 3, 2
+_SEQ_OPEN_DUPLEX, _SEQ_NONBLOCK, _RAWMIDI_NONBLOCK = 3, 1, 2
 
 
 def load_programs(path=PROGRAMS):
@@ -68,7 +69,10 @@ class Akai:
             ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ]
         seq = ctypes.c_void_p()
-        self._check(lib.snd_seq_open(ctypes.byref(seq), b"default", _SEQ_OPEN_DUPLEX, 0), "snd_seq_open")
+        # v7.9 ticket 172: non-blocking, or the reader thread stays blocked in the virtual raw
+        # MIDI's read, holding the client open after close until the process ends.
+        self._check(lib.snd_seq_open(ctypes.byref(seq), b"default", _SEQ_OPEN_DUPLEX, _SEQ_NONBLOCK),
+                    "snd_seq_open")
         name = NAME.encode()
         self._check(lib.snd_seq_set_client_name(seq, name), "snd_seq_set_client_name")
         caps = _CAP_READ | _CAP_WRITE | _CAP_DUPLEX | _CAP_SUBS_READ | _CAP_SUBS_WRITE
@@ -109,7 +113,16 @@ class Akai:
         """Raw bytes out of the device, as one message."""
         message = bytes(data)
         with self._lock:
-            self._check(self._lib.snd_rawmidi_write(self._out, message, len(message)), "snd_rawmidi_write")
+            # v7.9 ticket 172: the sequencer is non-blocking, so a full queue answers EAGAIN (or
+            # takes part of the message): wait and send the rest, as a blocking one would.
+            deadline = time.monotonic() + 1
+            while message:
+                sent = self._lib.snd_rawmidi_write(self._out, message, len(message))
+                if sent == -errno.EAGAIN and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                    continue
+                self._check(sent, "snd_rawmidi_write")
+                message = message[sent:]
             self._lib.snd_rawmidi_drain(self._out)
 
     @property
@@ -201,3 +214,24 @@ class Akai:
                     if byte == 0xF7:
                         self._answer(bytes(frame))
                         frame = None
+
+
+def listed(client):
+    """Whether ALSA still lists the sequencer client `client` (`aconnect -l`)."""
+    import subprocess
+    out = subprocess.run(["aconnect", "-l"], capture_output=True, text=True, check=True).stdout
+    return f"client {client}: " in out
+
+
+if __name__ == "__main__":
+    # v7.9 ticket 172: a closed emulator's ALSA client goes within 1 s, so a second one in the
+    # same process is the only emulator VibeConsole can find. Run: python3 scripts/emulate/akai.py
+    for _ in range(2):
+        akai = Akai()
+        assert listed(akai.client), akai.client
+        akai.close()
+        deadline = time.monotonic() + 1
+        while listed(akai.client):
+            assert time.monotonic() < deadline, f"client {akai.client} still listed 1 s after close"
+            time.sleep(0.05)
+        print(f"ok: emulator client {akai.client} opened, closed and gone within 1 s")
