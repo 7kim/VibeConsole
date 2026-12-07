@@ -11829,18 +11829,10 @@ fn starter_packs(ui: &mut impl Ui, path: &Path) -> Result<()> {
     .flat_map(|(heading, rows)| rows.iter().map(move |r| format!("{heading} · {r}")))
     .collect::<Vec<_>>();
     let n = changes.len();
-    // A row is cut at the pane's edge, so a long one goes on over indented rows.
-    let every = [&notes[..warned], &changes[..], &notes[warned..]]
-        .concat()
-        .iter()
-        .flat_map(|line| {
-            let mut parts = crate::screen::wrap(line, ui.width().saturating_sub(9));
-            for part in parts.iter_mut().skip(1) {
-                part.insert_str(0, "    ");
-            }
-            parts
-        })
-        .collect::<Vec<_>>();
+    let every = wrapped_rows(
+        ui,
+        &[&notes[..warned], &changes[..], &notes[warned..]].concat(),
+    );
     let cut = fitted_title(ui, &text, 2) != text;
     let mut rows = strings(&["Cancel", "Install"]);
     if cut {
@@ -14000,13 +13992,15 @@ fn remove_layer_target(
         })
         .collect::<Vec<_>>();
     options.extend(strings(&["Clear them", "Cancel"]));
-    let Some(pick) = question(
+    let Some(pick) = question_listing(
         ui,
         &format!(
             "Layer {gone} has {} assignment(s): {}. Move them to which layer, or clear them?",
             uses.len(),
             uses.join(", ")
         ),
+        "See every assignment",
+        &uses,
         &options,
     )?
     else {
@@ -14017,12 +14011,14 @@ fn remove_layer_target(
     };
     let clashes = mappings::layer_uses(config, to, Some(gone));
     if !clashes.is_empty()
-        && question(
+        && question_listing(
             ui,
             &format!(
                 "Not moved: layer {to} already has {}. Replace them with layer {gone}'s?",
                 clashes.join(", ")
             ),
+            "See every clash",
+            &clashes,
             &strings(&["Cancel", "Replace them"]),
         )? != Some(1)
     {
@@ -14294,11 +14290,16 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
             } else {
                 format!("Every Xbox program: changes {}", changes.join(", "))
             };
-            let Some(scope) = choose(
-                ui,
-                &format!("Mouse {}: for which programs?", stick.text()),
-                &[format!("This program ({name})"), every],
-            )?
+            // v7.9 ticket 187: a row cut at the pane's edge; the title wraps, so it names them.
+            let mut title = format!("Mouse {}: for which programs?", stick.text());
+            let width = ui.width().saturating_sub(7);
+            if crate::screen::fit(&every, width).trim_end() != every {
+                title.push_str(&format!(
+                    " Every Xbox program changes {}.",
+                    changes.join(", ")
+                ));
+            }
+            let Some(scope) = choose(ui, &title, &[format!("This program ({name})"), every])?
             else {
                 return Ok(());
             };
@@ -15967,6 +15968,42 @@ fn fitted_title(ui: &impl Ui, title: &str, options: usize) -> String {
         kept
     } else {
         title.to_owned()
+    }
+}
+/// A row is cut at the pane's edge, so a long line goes on over indented rows.
+fn wrapped_rows(ui: &impl Ui, lines: &[String]) -> Vec<String> {
+    (lines.iter())
+        .flat_map(|line| {
+            let mut parts = crate::screen::wrap(line, ui.width().saturating_sub(9));
+            for part in parts.iter_mut().skip(1) {
+                part.insert_str(0, "    ");
+            }
+            parts
+        })
+        .collect()
+}
+/// v7.9 ticket 187: [`question`]; when [`fitted_title`] would cut `title`, a last row
+/// "`see` (n)" lists `every` one per line (as Install's "See every change"), then asks again.
+/// The answer is a row of `options`; nothing is picked from the list.
+fn question_listing(
+    ui: &mut impl Ui,
+    title: &str,
+    see: &str,
+    every: &[String],
+    options: &[String],
+) -> Result<Option<usize>> {
+    let mut rows = options.to_vec();
+    if fitted_title(ui, title, rows.len() + 1) != title {
+        rows.push(format!("{see} ({})", every.len()));
+    }
+    loop {
+        match question(ui, title, &rows)? {
+            Some(at) if at == options.len() => {
+                let list = wrapped_rows(ui, every);
+                choose(ui, &format!("{see}:"), &[list, strings(&["Back"])].concat())?;
+            }
+            answer => return Ok(answer),
+        }
     }
 }
 fn back_label(label: &str) -> bool {
@@ -23894,6 +23931,106 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 187: some screen shows `item` (as wrapped rows read: words in order).
+    fn readable(ui: &Script, item: &str) -> bool {
+        let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let item = words(item);
+        ui.screens.iter().any(|s| words(s).contains(&item))
+    }
+    /// v7.9 ticket 187: `three_layers` with 12 assignments on layer 3 (A and 11 more), and,
+    /// with `clash`, the same 12 controls on layer 2. Their names, as the questions list them.
+    fn twelve_on_layer_3(
+        name: &str,
+        clash: bool,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        usize,
+        Vec<String>,
+        Vec<String>,
+    ) {
+        let (dir, path, row) = three_layers(name);
+        let mut config = mappings::load_config(&path).unwrap();
+        // Every button but LB, RB and LT, the layer buttons.
+        let buttons = [0, 1, 2, 3, 7, 8, 9, 10, 11, 12, 13, 14];
+        for (n, &b) in buttons.iter().enumerate().skip(1) {
+            config
+                .mappings
+                .push(on_layer(b, &format!("Ctrl+Shift+F{n}"), 3));
+        }
+        if clash {
+            for (n, &b) in buttons.iter().enumerate() {
+                // Long enough that the clash question's title is cut at 80×24.
+                let keys = format!("Ctrl+Alt+Shift+Super+F{}", n + 1);
+                config.mappings.push(on_layer(b, &keys, 2));
+            }
+        }
+        mappings::save_config(&path, &config).unwrap();
+        let config = mappings::load_config(&path).unwrap();
+        let (moving, clashes) = (
+            mappings::layer_uses(&config, 3, None),
+            mappings::layer_uses(&config, 2, Some(3)),
+        );
+        assert_eq!(moving.len(), 12);
+        assert_eq!(clashes.len(), if clash { 12 } else { 0 });
+        (dir, path, row, moving, clashes)
+    }
+
+    /// v7.9 ticket 187: with 12 assignments on layer 3 at 80×24, the question's title is cut,
+    /// so a "See every assignment (12)" row lists all 12 (each with its action); Back asks
+    /// again, and Move them to layer 2 still moves all 12 in one save.
+    #[test]
+    fn removing_a_layer_with_12_assignments_shows_every_one() {
+        use Key::*;
+        let (dir, path, row, moving, _) = twelve_on_layer_3("remove-layer-12", false);
+        let mut keys = remove_layer_3(5); // See every assignment (12)
+        keys.extend([Escape, Down, Enter]); // Back; Move them to layer 2 (LB)
+        let mut ui = Script {
+            keys,
+            ..Default::default()
+        };
+        tuning_choice(&mut ui, &path, row).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(
+            readable(&ui, "See every assignment (12)"),
+            "{:?}",
+            ui.screens
+        );
+        for item in &moving {
+            assert!(readable(&ui, item), "{item} in {:?}", ui.screens);
+        }
+        let (default, _) = placed(&path);
+        assert_eq!(
+            default.iter().filter(|(l, _)| *l == 2).count(),
+            12,
+            "{default:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 187: a clash with 12 assignments on the target layer names all 12 (through
+    /// "See every clash (12)") before Cancel or Replace them; Cancel still saves nothing.
+    #[test]
+    fn a_clash_with_12_assignments_names_every_one_before_cancel() {
+        use Key::*;
+        let (dir, path, row, _, clashes) = twelve_on_layer_3("remove-layer-clash-12", true);
+        let before = config_bytes(&path);
+        let mut keys = remove_layer_3(1); // Move them to layer 2 (LB): it clashes
+        keys.extend([Down, Down, Enter, Escape, Enter]); // See every clash (12); Back; Cancel
+        let mut ui = Script {
+            keys,
+            ..Default::default()
+        };
+        tuning_choice(&mut ui, &path, row).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(readable(&ui, "See every clash (12)"), "{:?}", ui.screens);
+        for item in &clashes {
+            assert!(readable(&ui, item), "{item} in {:?}", ui.screens);
+        }
+        assert_eq!(config_bytes(&path), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.8 ticket 10: volume, mute and media assignments, old and new, are Music & Sound.
     #[test]
     fn volume_mute_and_media_are_music_and_sound() {
@@ -30390,6 +30527,9 @@ mod tests {
             "{:?}",
             ui.screens.last()
         );
+        // v7.9 ticket 187: a list that fits the row isn't repeated in the title.
+        let asked = (ui.screens.iter()).find(|s| s.contains(row)).unwrap();
+        assert_eq!(asked.matches("Program 2 (now left)").count(), 1, "{asked}");
         let saved = mappings::load_config(&path).unwrap();
         assert_eq!(saved.xbox_mouse, [mappings::MouseStick::Right; 8]);
         // Every program already on the right stick: nothing would change.
@@ -30399,6 +30539,57 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("Every Xbox program (all already right: nothing changes)"))
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 187: at 80 columns, seven programs on another stick cut the "Every Xbox
+    /// program" row, so the question's title names all seven with their stick now; picking
+    /// the row sets all eight in one save. Two that fit the row aren't repeated in the title.
+    #[test]
+    fn every_xbox_program_names_all_seven_in_the_title_when_the_row_is_cut() {
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-mouse-seven-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let mut config = mappings::load_config(&path).unwrap();
+        config.xbox_mouse = [mappings::MouseStick::Left; 8];
+        config.xbox_mouse[0] = mappings::MouseStick::Right;
+        config.xbox_mouse[3] = mappings::MouseStick::Off;
+        config.xbox_names[4] = "Games".into();
+        config.xbox_names[6] = "Video editing".into();
+        mappings::save_config(&path, &config).unwrap();
+        // Settings -> Xbox tuning -> Mouse -> Program 1 -> Right stick -> Every Xbox program.
+        let mut keys = vec![Down; 8];
+        keys.extend([
+            Enter, Down, Down, Down, Enter, Enter, Down, Down, Enter, Down, Enter,
+        ]);
+        keys.push(Escape);
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        settings_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        let asked = (ui.screens.iter())
+            .find(|s| s.contains("Mouse right: for which programs?"))
+            .expect("the scope question");
+        let title = asked.split("\n\n").next().unwrap().replace('\n', " ");
+        for each in [
+            "Program 2 (now left)",
+            "Program 3 (now left)",
+            "Program 4 (now off)",
+            "Games (now left)",
+            "Program 6 (now left)",
+            "Video editing (now left)",
+            "Program 8 (now left)",
+        ] {
+            assert!(title.contains(each), "{each} in {title}");
+        }
+        let saved = mappings::load_config(&path).unwrap();
+        assert_eq!(saved.xbox_mouse, [mappings::MouseStick::Right; 8]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
