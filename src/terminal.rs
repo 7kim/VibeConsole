@@ -10245,13 +10245,13 @@ fn last_change(path: &Path, current: &mappings::Config) -> Option<String> {
 }
 /// v7.7 ticket 163: Undo: put back the file the last save replaced (atomically; the undo
 /// itself lands in history, so Undo again redoes it).
-fn undo_last(ui: &mut impl Ui, path: &Path) -> Result<String> {
+fn undo_last(ui: &mut impl Ui, path: &Path) -> Result<Option<String>> {
     let current = mappings::load_config(path)?;
     let change = last_change(path, &current).ok_or("history: nothing to undo yet")?;
     let (file, _) = mappings::history(path).remove(0);
     let next = mappings::config_before_history(path, &file, &current)?;
-    save_changed_agent_folders(ui, path, &current, &next)?;
-    Ok(format!("Undone: {change}. Undo again to redo it."))
+    let saved = save_changed_agent_folders(ui, path, &current, next)?;
+    Ok(saved.then(|| format!("Undone: {change}. Undo again to redo it.")))
 }
 /// v7.7 ticket 163: History: the last ten saves, each `HH:MM · what that save changed`;
 /// Enter puts one back (which can be undone too).
@@ -10289,11 +10289,13 @@ fn history_menu(ui: &mut impl Ui, path: &Path) -> Result<Option<String>> {
         return Ok(None);
     };
     let next = mappings::config_before_history(path, &entries[index].0, &current)?;
-    save_changed_agent_folders(ui, path, &current, &next)?;
-    Ok(Some(format!(
-        "Put back: before {}. Undo to go forward again.",
-        rows[index]
-    )))
+    let saved = save_changed_agent_folders(ui, path, &current, next)?;
+    Ok(saved.then(|| {
+        format!(
+            "Put back: before {}. Undo to go forward again.",
+            rows[index]
+        )
+    }))
 }
 /// The home folder, when HOME is an absolute path. In tests a temporary folder: no test may
 /// write into the real home (v7.7 ticket 158).
@@ -10944,15 +10946,9 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 };
                 if folders.is_empty() {
                     not_saved(ui, &error)?;
-                } else {
-                    let mut choices = folders.clone();
-                    choices.push("Back".into());
-                    let title = format!("Not saved: {error}\nOrca has these folders open:");
-                    if let Some(picked) = choose(ui, &title, &choices)?.and_then(|i| folders.get(i))
-                    {
-                        dir = picked.clone();
-                        continue;
-                    }
+                } else if let Some(picked) = choose_orca_workspace(ui, &error, folders)? {
+                    dir = picked;
+                    continue;
                 }
             }
             (Ok(()), Some(notice)) => {
@@ -10997,6 +10993,19 @@ fn orca_workspace_folders(ui: &mut impl Ui) -> Vec<String> {
         .collect()
 }
 
+fn choose_orca_workspace(
+    ui: &mut impl Ui,
+    error: &dyn std::fmt::Display,
+    mut folders: Vec<String>,
+) -> Result<Option<String>> {
+    folders.push("Back".into());
+    let title = format!("Not saved: {error}\nOrca has these folders open:");
+    let choice = choose(ui, &title, &folders)?;
+    folders.pop();
+    Ok(choice.and_then(|index| folders.into_iter().nth(index)))
+}
+
+/// With a folder present, an error means Orca confirmed that it isn't a workspace.
 fn check_orca_agent_folder(
     ui: &mut impl Ui,
     name: &str,
@@ -11014,34 +11023,57 @@ fn check_orca_agent_folder(
     }
 }
 
+/// Retry the whole proposed save after each replacement. Back returns false without saving.
 fn save_changed_agent_folders(
     ui: &mut impl Ui,
     path: &Path,
     current: &mappings::Config,
-    next: &mappings::Config,
-) -> Result<()> {
-    let mut unchecked = Vec::new();
-    for agent in next
-        .agents
-        .iter()
-        .filter(|a| a.host == mappings::Host::Orca)
-    {
-        let folder = next.agent_directory(agent)?;
-        let previous = current
+    mut next: mappings::Config,
+) -> Result<bool> {
+    let mut picked = BTreeSet::new();
+    'retry: loop {
+        let mut unchecked = Vec::new();
+        for (index, agent) in next
             .agents
             .iter()
-            .find(|a| a.name == agent.name && a.host == mappings::Host::Orca)
-            .map(|a| current.agent_directory(a))
-            .transpose()?;
-        if previous.as_ref() != Some(&folder) {
-            unchecked.extend(check_orca_agent_folder(ui, &agent.name, folder.as_deref())?);
+            .enumerate()
+            .filter(|(_, a)| a.host == mappings::Host::Orca)
+        {
+            let folder = next.agent_directory(agent)?;
+            let previous = current
+                .agents
+                .iter()
+                .find(|a| a.name == agent.name && a.host == mappings::Host::Orca)
+                .map(|a| current.agent_directory(a))
+                .transpose()?;
+            // A picked folder still needs a fresh check if it matches the agent's old folder.
+            if previous.as_ref() == Some(&folder) && !picked.contains(&index) {
+                continue;
+            }
+            match check_orca_agent_folder(ui, &agent.name, folder.as_deref()) {
+                Ok(notice) => unchecked.extend(notice),
+                Err(error) if folder.is_some() => {
+                    let folders = orca_workspace_folders(ui);
+                    if folders.is_empty() {
+                        return Err(error);
+                    }
+                    let Some(dir) = choose_orca_workspace(ui, &error, folders)? else {
+                        return Ok(false);
+                    };
+                    existing_directory(&dir, &next).map_err(stage("validation"))?;
+                    next.agents[index].dir = Some(dir);
+                    picked.insert(index);
+                    continue 'retry;
+                }
+                Err(error) => return Err(error),
+            }
         }
+        mappings::save_config(path, &next)?;
+        if !unchecked.is_empty() {
+            choose(ui, &unchecked.join("\n"), &strings(&["Back"]))?;
+        }
+        return Ok(true);
     }
-    mappings::save_config(path, next)?;
-    if !unchecked.is_empty() {
-        choose(ui, &unchecked.join("\n"), &strings(&["Back"]))?;
-    }
-    Ok(())
 }
 
 /// v7.9 tickets 126, 194, 195: one check per visit, repeated when the distinct resolved folders
@@ -11335,7 +11367,7 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
                     existing_directory(&dir, &config)?;
                     Some(dir)
                 };
-                save_changed_agent_folders(ui, path, &config, &next)
+                save_changed_agent_folders(ui, path, &config, next).map(|_| ())
             })()
         }
         1 => {
@@ -12942,7 +12974,7 @@ fn ask_setup_agents(ui: &mut impl Ui, path: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    save_changed_agent_folders(ui, path, &config, &new)
+    save_changed_agent_folders(ui, path, &config, new).map(|_| ())
 }
 /// v7.7 ticket 169: Ask for a prompt: what it's for, up to three questions from the agent
 /// (each answered in a text entry), then the prompt it writes; Name it opens it in the prompt box
@@ -15601,7 +15633,7 @@ fn variables_menu(ui: &mut impl Ui, path: &Path, user: bool) -> Result<()> {
                         &mut config.env
                     };
                     list.remove(index);
-                    if let Err(error) = save_changed_agent_folders(ui, path, &previous, &config) {
+                    if let Err(error) = save_changed_agent_folders(ui, path, &previous, config) {
                         not_saved(ui, &error)?;
                     }
                     continue;
@@ -15626,7 +15658,7 @@ fn variables_menu(ui: &mut impl Ui, path: &Path, user: bool) -> Result<()> {
         } else {
             list.push((name, value));
         }
-        if let Err(error) = save_changed_agent_folders(ui, path, &previous, &config) {
+        if let Err(error) = save_changed_agent_folders(ui, path, &previous, config) {
             not_saved(ui, &error)?;
         }
     }
@@ -21034,7 +21066,7 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
             // keys released by that transition.
             23 | 24 => (|| {
                 let note = ui.menu_fires(false, |ui| match command {
-                    23 => undo_last(ui, path).map(Some),
+                    23 => undo_last(ui, path),
                     _ => history_menu(ui, path),
                 });
                 match note {
@@ -26509,6 +26541,104 @@ mod tests {
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn ask_to_set_up_agents_offers_replacements_and_saves_only_after_all_checks() {
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!(
+            "vibeconsole-ai-orca-folders-{}",
+            std::process::id()
+        ));
+        let home = dir.join("home");
+        let refused = home.join("Documents");
+        let first = dir.join("first workspace");
+        let second = dir.join("second");
+        let review = first.join(".git/review");
+        let missing = dir.join("missing");
+        for folder in [&refused.join(".git"), &second, &review] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::Config::default();
+        config.agent_dir = Some(first.display().to_string());
+        for name in ["orca-first", "orca-second"] {
+            let mut agent = mappings::Agent::new(name, "claude", name).unwrap();
+            agent.host = mappings::Host::Orca;
+            config.agents.push(agent);
+        }
+        mappings::save_config(&path, &config).unwrap();
+        let before = config_bytes(&path);
+        let history = mappings::history(&path);
+        let worktrees = [&first, &second, &review, &missing]
+            .map(|path| serde_json::json!({"path": path, "displayName": "workspace"}));
+        let run = |keys: &[Key]| {
+            let mut ui = Script {
+                keys: [&[Enter, Down, Enter][..], keys].concat().into(),
+                claude: format!(
+                    "agent-dir\t{}\nlight-folder\t{}\t2\n",
+                    refused.display(),
+                    refused.display()
+                ),
+                lookup: (String::new(), Some(home.clone()), None),
+                orca_refuses: vec![refused.display().to_string()],
+                orca_list: Some(
+                    serde_json::json!({"ok": true, "result": {"worktrees": worktrees}}).to_string(),
+                ),
+                ..Default::default()
+            };
+            ask_for(&mut ui, &path, AskKind::SetupAgents).unwrap();
+            assert!(ui.keys.is_empty(), "{:?}", ui.screens);
+            ui
+        };
+
+        // Pick a folder for the first agent, then Back at the second refusal.
+        let ui = run(&[Enter, Down, Down, Enter]);
+        let offer = ui
+            .screens
+            .iter()
+            .find(|s| s.contains("Orca has these folders open:"))
+            .unwrap();
+        assert!(
+            offer.contains(&first.display().to_string())
+                && offer.contains(&second.display().to_string()),
+            "{offer}"
+        );
+        assert!(
+            !offer.contains(".git/review") && !offer.contains("missing"),
+            "{offer}"
+        );
+        assert_eq!(config_bytes(&path), before);
+        assert_eq!(mappings::history(&path), history);
+
+        let ui = run(&[Enter, Down, Enter]);
+        let checked = ui
+            .argv
+            .iter()
+            .filter_map(|args| args.get(7))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            checked,
+            [&refused, &first, &refused, &first, &second]
+                .map(|dir| format!("path:{}", dir.display()))
+        );
+        let mut expected = config;
+        expected.agent_dir = Some(refused.display().to_string());
+        expected
+            .light_folders
+            .push((refused.display().to_string(), 2));
+        for (name, folder) in [("orca-first", first), ("orca-second", second)] {
+            expected
+                .agents
+                .iter_mut()
+                .find(|agent| agent.name == name)
+                .unwrap()
+                .dir = Some(folder.display().to_string());
+        }
+        assert_eq!(mappings::load_config(&path).unwrap(), expected);
+        assert_eq!(mappings::history(&path).len(), history.len() + 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.7 ticket 168: Map agents saves jump buttons to the agents there are and octave
     /// lights; a jump to an agent that isn't set up is refused.
     #[test]
@@ -30196,7 +30326,7 @@ mod tests {
         };
         change_input(&mut ui, &path, &mut current, None, a, 0).unwrap();
         assert_ne!(mappings::load(&path).unwrap(), original, "swapped");
-        let note = undo_last(&mut ui, &path).unwrap();
+        let note = undo_last(&mut ui, &path).unwrap().unwrap();
         assert!(note.starts_with("Undone: "), "{note}");
         assert_eq!(mappings::load(&path).unwrap(), original);
 
@@ -33516,6 +33646,7 @@ mod tests {
         assert_eq!(mappings::load_config(&path).unwrap(), base);
         assert!(
             undo_last(&mut Script::default(), &path)
+                .unwrap()
                 .unwrap()
                 .starts_with("Undone:"),
             "undo the undo"
@@ -37274,6 +37405,21 @@ mod tests {
             "{error}"
         );
         assert_eq!(ui.argv[0][7], format!("path:{documents}"));
+        assert_eq!(config_bytes(&path), before);
+        assert_eq!(mappings::history(&path), history);
+
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        ui.orca_list = Some(
+            serde_json::json!({"ok": true, "result": {"worktrees": [{"path": project}]}})
+                .to_string(),
+        );
+        ui.keys = [Enter, Down, Enter].into(); // History entry, then Back from the picker.
+        assert!(history_menu(&mut ui, &path).unwrap().is_none());
+        assert!(ui.keys.is_empty());
+        ui.keys = [Escape].into(); // Undo opens the picker directly.
+        assert!(undo_last(&mut ui, &path).unwrap().is_none());
+        assert!(ui.keys.is_empty());
         assert_eq!(config_bytes(&path), before);
         assert_eq!(mappings::history(&path), history);
 
