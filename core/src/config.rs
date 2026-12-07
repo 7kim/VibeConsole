@@ -78,9 +78,15 @@ pub fn load(path: &Path) -> Result<Config> {
     if !FILES.iter().any(|f| dir.join(f).exists()) && path.exists() {
         let config = mappings::load_tsv(path)?;
         move_from_tsv(dir, &config)?;
+        // The move is this process's own write: what it wrote is what it knows.
+        if let (Ok(mut known), Ok(disk)) = (KNOWN.lock(), on_disk(dir)) {
+            known.insert(dir.to_path_buf(), disk);
+        }
         return Ok(config);
     }
-    read_files(dir, Config::default())
+    let config = read_files(dir, Config::default())?;
+    known(dir);
+    Ok(config)
 }
 /// The same config, reading only: a `mappings.tsv` not moved yet is read as it is and left
 /// for the session (which holds the owner lock) to move. For hooks and read-only commands.
@@ -202,38 +208,81 @@ pub fn save(path: &Path, config: &Config) -> Result<()> {
     for file in FILES {
         files.push((dir.join(file), text(file, config)?));
     }
+    // v7.9 ticket 173: another process's change is never saved over, nor taken in by a save
+    // that loaded it first.
+    // A folder with no config file left has nothing to lose.
+    // ponytail: checked in this process only; another process saving between this check and
+    // the renames below still wins the race. A flock on the folder if that is ever seen.
+    let mut known = KNOWN.lock().map_err(|_| "file I/O: config lock poisoned")?;
+    let disk = on_disk(dir)?;
+    if disk.iter().any(Option::is_some) && known.get(dir).is_some_and(|text| *text != disk) {
+        return Err(
+            "file I/O: saved configuration changed outside this session; reload before saving"
+                .into(),
+        );
+    }
     write_all(&files, Some(&mappings::history_dir(path)))?;
+    known.insert(
+        dir.to_path_buf(),
+        files.iter().map(|(_, t)| Some(t.clone())).collect(),
+    );
+    drop(known);
     // v7.9 ticket 52: counted only once every file is in place (a refused save isn't).
     if let Ok(mut saves) = SAVES.lock() {
-        let saved = saves.entry(dir.to_path_buf()).or_default();
-        saved.0 += 1;
-        saved.1 = files.into_iter().map(|(_, text)| text).collect();
+        *saves.entry(dir.to_path_buf()).or_default() += 1;
     }
     Ok(())
 }
+/// v7.9 ticket 173: per config folder, the files' text as this process last saved them, or
+/// first loaded them (None: no file); a save refuses when the disk differs. Nothing known yet
+/// (the first save of a process that never loaded) saves as before.
+static KNOWN: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Vec<Option<String>>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// Each file's text, None when it doesn't exist; a file that exists but can't be read is an
+/// error, never taken for a missing one.
+fn on_disk(dir: &Path) -> Result<Vec<Option<String>>> {
+    FILES
+        .iter()
+        .map(|f| match fs::read_to_string(dir.join(f)) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("file I/O: {}: {e}", dir.join(f).display()).into()),
+        })
+        .collect()
+}
+/// Tests: a fresh process, which knows nothing of `path`'s folder yet (a file written by hand
+/// stands for another process or an older install).
+#[cfg(test)]
+pub fn forget(path: &Path) {
+    if let (Ok(dir), Ok(mut known)) = (folder(path), KNOWN.lock()) {
+        known.remove(dir);
+    }
+}
+/// The first load of a folder in this process is what it knows; later loads change nothing,
+/// so a load before a save can't take in another process's change.
+fn known(dir: &Path) {
+    if let (Ok(mut known), Ok(disk)) = (KNOWN.lock(), on_disk(dir)) {
+        known.entry(dir.to_path_buf()).or_insert(disk);
+    }
+}
 /// v7.9 ticket 52: successful saves per config folder in this process, so a running session
-/// rebuilds what it shows from the saved config at once, every save path alike; ticket 97:
-/// with the text of the last one.
-static SAVES: std::sync::Mutex<std::collections::BTreeMap<PathBuf, (u64, Vec<String>)>> =
+/// rebuilds what it shows from the saved config at once, every save path alike.
+static SAVES: std::sync::Mutex<std::collections::BTreeMap<PathBuf, u64>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 pub fn saves(path: &Path) -> u64 {
     let Ok(dir) = folder(path) else { return 0 };
     SAVES
         .lock()
         .ok()
-        .and_then(|s| s.get(dir).map(|saved| saved.0))
+        .and_then(|s| s.get(dir).copied())
         .unwrap_or(0)
 }
-/// v7.9 ticket 97: the config on disk is exactly what this process last saved there, so no
-/// other process has changed it since.
+/// v7.9 ticket 97: the config on disk is exactly what this process last saved there (ticket
+/// 173: or first loaded), so no other process has changed it since.
 pub fn saved_here(path: &Path) -> bool {
     let Ok(dir) = folder(path) else { return false };
-    let on_disk = FILES.iter().map(|f| fs::read_to_string(dir.join(f)).ok());
-    let on_disk = on_disk.collect::<Option<Vec<_>>>();
-    SAVES.lock().ok().is_some_and(|s| {
-        s.get(dir)
-            .is_some_and(|saved| Some(&saved.1) == on_disk.as_ref())
-    })
+    let Ok(disk) = on_disk(dir) else { return false };
+    KNOWN.lock().ok().is_some_and(|k| k.get(dir) == Some(&disk))
 }
 
 /// Write each changed file through a staging file, then rename them all; if a rename fails
@@ -2122,6 +2171,7 @@ mod tests {
             let mut saved: Value = serde_json::from_str(&text).unwrap();
             saved["mappings"][0]["risky"] = json!(false);
             fs::write(dir.join("mappings.json"), saved.to_string()).unwrap();
+            super::forget(&dir.join("mappings.json"));
             let error = mappings::load_config(&path).unwrap_err().to_string();
             assert!(
                 error.contains("held") && error.contains(&pad.label()),
@@ -2130,6 +2180,7 @@ mod tests {
             // The same in a file from before the change: loads held (a safe default).
             saved["version"] = json!(8);
             fs::write(dir.join("mappings.json"), saved.to_string()).unwrap();
+            super::forget(&dir.join("mappings.json"));
             assert!(
                 mappings::load_config(&path).unwrap().mappings[0].risky,
                 "{action:?}"
@@ -2439,6 +2490,7 @@ mod tests {
         let mut v9 = read();
         v9["version"] = json!(9);
         fs::write(&file, v9.to_string()).unwrap();
+        super::forget(&file);
         let loaded = mappings::load_config(&path).unwrap();
         assert_eq!(loaded.tuning.layers, [5, 6]);
         mappings::save_config(&path, &loaded).unwrap();
@@ -2446,8 +2498,56 @@ mod tests {
         // A v9 file never held an empty list: refused, naming the field.
         v9["tuning"]["layer_buttons"] = json!([]);
         fs::write(&file, v9.to_string()).unwrap();
+        super::forget(&file);
         let error = mappings::load_config(&path).unwrap_err().to_string();
         assert!(error.contains("layer_buttons"), "{error}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 173: saves by this process, one after another and after its own load,
+    /// succeed; a save after another process rewrote the config writes nothing and names
+    /// the stage, and a load in between doesn't take the change in.
+    #[test]
+    fn a_save_refuses_a_config_changed_outside_this_process() {
+        let dir = folder("outside");
+        let path = dir.join("mappings.tsv");
+        let mut config = Config::default();
+        mappings::save_config(&path, &config).unwrap(); // the first save: nothing known yet
+        super::forget(&path); // a new process: its own load, then its saves
+        let mut config2 = mappings::load_config(&path).unwrap();
+        config2.look.theme = "Dracula".into();
+        mappings::save_config(&path, &config2).unwrap();
+        config2.look.theme = "Nord".into();
+        mappings::save_config(&path, &config2).unwrap();
+        // Another process saves its own theme.
+        config.look.theme = "Gruvbox Dark".into();
+        fs::write(
+            dir.join("settings.json"),
+            text("settings.json", &config).unwrap(),
+        )
+        .unwrap();
+        let files = || FILES.map(|f| fs::read_to_string(dir.join(f)).ok());
+        let outside = files();
+        let history = fs::read_dir(mappings::history_dir(&path)).unwrap().count();
+        config2.look.theme = "One Dark".into();
+        let error = mappings::save_config(&path, &config2)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("file I/O: saved configuration changed outside this session"),
+            "{error}"
+        );
+        let loaded = mappings::load_config(&path).unwrap();
+        assert_eq!(loaded.look.theme, "Gruvbox Dark");
+        assert!(
+            mappings::save_config(&path, &loaded).is_err(),
+            "a load doesn't take it in"
+        );
+        assert_eq!(files(), outside, "nothing written");
+        assert_eq!(
+            fs::read_dir(mappings::history_dir(&path)).unwrap().count(),
+            history
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2470,6 +2570,7 @@ mod tests {
             .unwrap()
             .replace("\"Nord\"", "\"Dracula\"");
         fs::write(dir.join("settings.json"), edited).unwrap();
+        super::forget(&dir.join("settings.json"));
         assert_eq!(mappings::load_config(&path).unwrap().look.theme, "Dracula");
         // v7.9 ticket 44: the spoken feedback switched on round-trips; a v1 file has none.
         let mut spoken = config.clone();
@@ -2484,6 +2585,7 @@ mod tests {
         v1["version"] = json!(1);
         v1.as_object_mut().unwrap().remove("spoken");
         fs::write(dir.join("settings.json"), v1.to_string()).unwrap();
+        super::forget(&dir.join("settings.json"));
         assert!(mappings::load_config(&path).unwrap().look.spoken.is_empty());
     }
 
@@ -2530,6 +2632,7 @@ mod tests {
         let mut v2 = saved.clone();
         v2["version"] = 2.into();
         fs::write(&file, serde_json::to_string_pretty(&v2).unwrap()).unwrap();
+        super::forget(&file);
         assert_eq!(mappings::load_config(&path).unwrap(), config);
 
         let mut cx = mappings::Agent::new("cx", "codex", "cx").unwrap();
@@ -2567,9 +2670,11 @@ mod tests {
             last["launch"] = bad.agents.last().unwrap().launch.clone().into();
             last["dir"] = json!(bad.agents.last().unwrap().dir);
             fs::write(&file, text.to_string()).unwrap();
+            super::forget(&file);
             let load = mappings::load_config(&path).unwrap_err().to_string();
             assert!(load.contains(says), "{load}");
             fs::write(&file, &good).unwrap();
+            super::forget(&file);
         }
     }
 
@@ -2771,6 +2876,7 @@ mod tests {
             ),
         ] {
             fs::write(&file, &bad).unwrap();
+            super::forget(&file);
             let error = mappings::load_config(&path).unwrap_err().to_string();
             assert!(
                 error.contains("lights.json") && error.contains(&format!("`{field}")),
@@ -2789,6 +2895,7 @@ mod tests {
         let end = at + v1[at..].find('}').unwrap() + 1;
         let v1 = format!("{}\"brightness\": 77{}", &v1[..at], &v1[end..]);
         fs::write(&file, &v1).unwrap();
+        super::forget(&file);
         let old = mappings::load_config(&path).unwrap();
         assert_eq!(old.device_lights.rgb_brightness, [77; 4]);
         mappings::save_config(&path, &old).unwrap();
@@ -2808,6 +2915,7 @@ mod tests {
             .replace("  \"rgb_in_step\": false,\n", "")
             .replace("  \"rgb_step_period\": 6000,\n", "");
         fs::write(&file, &v2).unwrap();
+        super::forget(&file);
         let old = mappings::load_config(&path).unwrap();
         assert!(old.device_lights.rgb_in_step);
         mappings::save_config(&path, &old).unwrap();
@@ -2823,6 +2931,7 @@ mod tests {
             .replace("\"version\": 5", "\"version\": 3")
             .replace("  \"rgb_step_period\": 6000,\n", "");
         fs::write(&file, &v3).unwrap();
+        super::forget(&file);
         assert_eq!(
             mappings::load_config(&path)
                 .unwrap()
@@ -2835,6 +2944,7 @@ mod tests {
             good.replace("  \"rgb_step_period\": 6000,\n", ""),
         ] {
             fs::write(&file, &bad).unwrap();
+            super::forget(&file);
             let error = mappings::load_config(&path).unwrap_err().to_string();
             assert!(
                 error.contains("lights.json") && error.contains("rgb_step_period"),
@@ -2843,18 +2953,21 @@ mod tests {
         }
         let missing = good.replace("  \"rgb_in_step\": false,\n", "");
         fs::write(&file, &missing).unwrap();
+        super::forget(&file);
         let error = mappings::load_config(&path).unwrap_err().to_string();
         assert!(
             error.contains("lights.json") && error.contains("rgb_in_step"),
             "{error}"
         );
         fs::write(&file, &good).unwrap();
+        super::forget(&file);
 
         let v34 = mappings::serialize_config(&lit()).unwrap();
         for (name, tsv) in [("v34", v34.as_str()), ("v15", OLDER)] {
             let dir = folder(&format!("lights-move-{name}"));
             let path = dir.join("mappings.tsv");
             fs::write(&path, tsv).unwrap();
+            super::forget(&path);
             let from_tsv = mappings::load_tsv(&path).unwrap();
             assert_eq!(mappings::load_config(&path).unwrap(), from_tsv, "{name}");
             assert!(dir.join("lights.json").exists());
@@ -2982,6 +3095,7 @@ mod tests {
         assert!(saved.contains(&current), "{saved}");
         let old = saved.replace(&current, "\"version\": 1");
         fs::write(dir.join("mappings.json"), &old).unwrap();
+        super::forget(&dir.join("mappings.json"));
         assert_eq!(
             mappings::load_config(&path).unwrap().mappings,
             [volume.clone()]
@@ -2995,6 +3109,7 @@ mod tests {
         assert_eq!(mappings::load_config(&path).unwrap().mappings, [media]);
         let newer = saved.replace(&current, &format!("\"version\": {}", MAPPINGS_VERSION + 1));
         fs::write(dir.join("mappings.json"), newer).unwrap();
+        super::forget(&dir.join("mappings.json"));
         let error = mappings::load_config(&path).unwrap_err().to_string();
         assert!(error.contains("newer VibeConsole"), "{error}");
         fs::remove_dir_all(dir).unwrap();
@@ -3111,6 +3226,7 @@ mod tests {
         for (fire, hard) in [(30, Some(90)), (95, Some(96)), (100, None)] {
             legacy["tuning"]["trigger"] = json!(fire);
             fs::write(dir.join("devices.json"), legacy.to_string()).unwrap();
+            super::forget(&dir.join("devices.json"));
             let config = mappings::load_config(&path).unwrap();
             assert_eq!(
                 (config.tuning.trigger, config.tuning.hard_point),
