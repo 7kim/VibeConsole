@@ -32832,6 +32832,53 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 204: on 1 Live's painted header, "(hard)" is in the theme's accent (bold,
+    /// as other accent words), the rest of the row keeps its style, and "(soft)" stays plain.
+    #[test]
+    fn a_hard_hit_is_in_the_accent_on_the_header() {
+        let (dir, mut ui, _, _) = configure_session("header-accent");
+        ui.hard_level = 90;
+        ui.tab = 0;
+        let header_row = |ui: &mut Terminal| {
+            let frame = ui.screen("").render(160, 30, true);
+            let row = frame.split("\r\n").find(|r| r.contains("last hit"));
+            row.expect("the hit row").to_owned()
+        };
+        for theme in ["Tokyo Night", "Catppuccin Latte"] {
+            crate::screen::set_theme(theme);
+            let index = mappings::THEMES.iter().position(|t| *t == theme).unwrap();
+            let [r, g, b] = crate::screen::PALETTES[index].unwrap().accent;
+            let accent = format!("1;38;2;{r};{g};{b}m");
+            for (velocity, word) in [(95, "(hard)"), (64, "(soft)")] {
+                let hit = ui.note_event([0x99, 37, velocity]).into_iter().collect();
+                ui.handle_events(hit).unwrap();
+                let row = header_row(&mut ui);
+                assert_eq!(
+                    row.contains(&format!("{accent}{word}\x1b[")),
+                    word == "(hard)",
+                    "{theme} {word}: {row:?}"
+                );
+                // The row's own style (as before " · Program") is back after the word.
+                let end = row.find("m · Program").unwrap();
+                let own = &row[row[..end].rfind("\x1b[").unwrap()..=end];
+                let after = row.split(word).nth(1).unwrap();
+                let resumed = after.contains(&format!("{own} | Default")) || word == "(soft)";
+                assert!(resumed, "{theme}: {row:?}");
+                let release = ui.note_event([0x89, 37, 0]).into_iter().collect();
+                ui.handle_events(release).unwrap();
+            }
+        }
+        // NO_COLOR (no colour at all): the word is there, plain.
+        let row = ui.screen("").render(160, 30, false);
+        assert!(row.contains("last hit 64 (soft)") && !row.contains('\x1b'));
+        let hit = ui.note_event([0x99, 37, 95]).into_iter().collect();
+        ui.handle_events(hit).unwrap();
+        let row = ui.screen("").render(160, 30, false);
+        assert!(row.contains("last hit 95 (hard)") && !row.contains('\x1b'));
+        crate::screen::set_theme("Tokyo Night");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 83: one command family. Configure lists "Terminal command" once (no "Run
     /// command in tmux"); a command saved from it reopens on it; a command saved before the
     /// change loads unchanged; a star on the old family shows on the kept one.
