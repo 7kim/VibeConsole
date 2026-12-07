@@ -802,6 +802,10 @@ struct Terminal {
     /// Tests only: scripted keys and controller events instead of stdin.
     #[cfg(test)]
     script: Option<tests::Play>,
+    /// Ticket 180: a scripted session's now. It starts at the first scripted read of the
+    /// clock and moves only on `Step::Advance`, so timed reads never depend on the wall clock.
+    #[cfg(test)]
+    test_now: Option<Instant>,
     retry: Option<Instant>,
     connecting: bool,
     reconnected: bool,
@@ -2220,6 +2224,8 @@ impl Terminal {
             detecting: false,
             #[cfg(test)]
             script: None,
+            #[cfg(test)]
+            test_now: None,
             retry: None,
             connecting: false,
             reconnected: false,
@@ -7777,12 +7783,10 @@ impl Terminal {
             self.connecting = false;
             self.error = error.to_string();
         }
-        // v7.7 ticket 208: every status interval (tests: every tick).
-        let due = self.own_focus_at.elapsed() >= STATUS_EVERY;
-        #[cfg(test)]
-        let due = due || self.script.is_some();
-        if due {
-            self.own_focus_at = Instant::now();
+        // v7.7 ticket 208: every status interval (scripted sessions: on their test clock, ticket 180).
+        let now = self.now();
+        if now.saturating_duration_since(self.own_focus_at) >= STATUS_EVERY {
+            self.own_focus_at = now;
             if let Err(error) = self.follow_own_focus() {
                 self.error = format!("own terminal focus: {error}");
             }
@@ -8572,6 +8576,15 @@ Changing musical settings while running is unsupported.",
                 return Ok(None);
             }
         }
+    }
+
+    /// Now: the wall clock, or a scripted session's test clock (`test_now`, ticket 180).
+    fn now(&mut self) -> Instant {
+        #[cfg(test)]
+        if self.script.is_some() {
+            return *self.test_now.get_or_insert_with(Instant::now);
+        }
+        Instant::now()
     }
 
     /// Tests script the controller's events (`script`); then no real device is opened.
@@ -27674,7 +27687,14 @@ mod tests {
         assert_eq!(ui.notice, "Xbox controller ready: Stand-in controller");
         // Another window in front: the buttons fire their mappings (their keys reach the
         // terminal, as a typed Down and Enter would).
-        let picked = play(&mut ui, "Two", "Mozilla Firefox", vec![xtap(down), xtap(a)]);
+        // Ticket 180: the extension is read again once the test clock has moved 500 ms.
+        let read = || Step::Advance(STATUS_EVERY);
+        let picked = play(
+            &mut ui,
+            "Two",
+            "Mozilla Firefox",
+            vec![read(), xtap(down), xtap(a)],
+        );
         assert_eq!(picked, Some(1));
         let recorded = &ui.output.as_ref().unwrap().recorded;
         for key in [evdev::KeyCode::KEY_DOWN, evdev::KeyCode::KEY_ENTER] {
@@ -27686,10 +27706,59 @@ mod tests {
             &mut ui,
             "Three",
             &own,
-            vec![Step::Key(Key::Focus(false)), xtap(down), xtap(a)],
+            vec![read(), Step::Key(Key::Focus(false)), xtap(down), xtap(a)],
         );
         assert_eq!(picked, Some(1));
         assert_eq!(sent(&ui), before + 2, "the mappings fired");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 180: on the session's test clock. A new session reads the window extension
+    /// on its first tick (ticket 103), the clock not moved: its own window in front, the D-pad
+    /// and A drive the menu. Another window then comes to the front: until the clock has moved
+    /// 500 ms the old answer holds (the buttons still drive the menu, nothing is sent); at
+    /// 500 ms it is read, and the buttons fire their mappings.
+    #[test]
+    fn a_session_reads_focus_on_its_first_tick_then_every_half_second() {
+        let (dir, mut ui, _ran, _) = configure_session("focus-clock");
+        stand_in(&mut ui);
+        let [a, down] = [0, 14].map(Control::button);
+        let xtap = Step::XboxTap;
+        let options = strings(&["one", "two", "three"]);
+        let own = ui.own_title.clone();
+        let sent = |ui: &Terminal| ui.output.as_ref().unwrap().recorded.clone();
+        let play = |ui: &mut Terminal, title: &str, focus: &str, steps: Vec<Step>| {
+            ui.script = Some(Play {
+                steps: steps.into(),
+                focus: Some(focus.into()),
+                seen: ui.output.as_ref().unwrap().recorded.len(),
+                ..Play::default()
+            });
+            choose(ui, title, &options).unwrap()
+        };
+        let picked = play(&mut ui, "One", &own, vec![xtap(down), xtap(a)]);
+        assert_eq!(
+            (picked, sent(&ui)),
+            (Some(1), vec![]),
+            "the first tick read own focus"
+        );
+        let almost = STATUS_EVERY - Duration::from_millis(1);
+        let steps = vec![Step::Advance(almost), xtap(down), xtap(a)];
+        let picked = play(&mut ui, "Two", "Mozilla Firefox", steps);
+        assert_eq!((picked, sent(&ui)), (Some(1), vec![]), "read before 500 ms");
+        let steps = vec![Step::Advance(Duration::from_millis(1)), xtap(down), xtap(a)];
+        let picked = play(&mut ui, "Three", "Mozilla Firefox", steps);
+        assert_eq!(picked, Some(1));
+        let pressed: Vec<_> = sent(&ui)
+            .into_iter()
+            .filter(|(_, down)| *down)
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            pressed,
+            [evdev::KeyCode::KEY_DOWN, evdev::KeyCode::KEY_ENTER],
+            "read at 500 ms"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -37921,8 +37990,11 @@ mod tests {
                 .filter(|(k, d)| *k == evdev::KeyCode::KEY_DOWN && *d)
                 .count()
         };
+        // Ticket 180: each script moves the test clock 500 ms first, so its title is read.
         let play = |ui: &mut Terminal, focus: Option<&str>, steps: Vec<Step>| {
-            let mut steps = steps;
+            let mut steps = std::iter::once(Step::Advance(STATUS_EVERY))
+                .chain(steps)
+                .collect::<Vec<_>>();
             steps.push(Step::Key(Key::Escape));
             ui.script = Some(Play {
                 steps: steps.into(),
@@ -40814,6 +40886,8 @@ mod tests {
         Events(Vec<Event>),
         /// v7.9 ticket 26: real time passes (a button held).
         Sleep(Duration),
+        /// v7.9 ticket 180: the session's test clock moves on; no real time passes.
+        Advance(Duration),
         /// v7.9 ticket 57: the stand-in controller's button pressed and let go; the session's
         /// next tick reads both.
         XboxTap(Control),
@@ -40869,6 +40943,10 @@ mod tests {
                 Step::Events(events) => self.handle_events(events).map(|()| None),
                 Step::Sleep(time) => {
                     std::thread::sleep(time);
+                    Ok(None)
+                }
+                Step::Advance(time) => {
+                    self.test_now = Some(self.now() + time);
                     Ok(None)
                 }
                 Step::XboxTap(button) => {
