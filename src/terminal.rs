@@ -1112,13 +1112,16 @@ impl Terminal {
                 "select hardware to verify"
             };
             // v7.9 ticket 84: on 1 Live, the hard-press level, and the last hit's strength once
-            // there is one. Other tabs keep their rows.
+            // there is one; ticket 163: hard or soft, by the session's own test. Other tabs keep
+            // their rows (Mappings' short form is added below, only when it fits).
+            let level = self.hard_level;
             let strength = match self.detector.velocity {
                 _ if self.tab != 0 => String::new(),
                 Some((_, hit)) => {
-                    format!(" · hard press from {} · last hit {hit}", self.hard_level)
+                    let kind = if hit >= level { "hard" } else { "soft" };
+                    format!(" · hard press from {level} · last hit {hit} ({kind})")
                 }
-                None => format!(" · hard press from {}", self.hard_level),
+                None => format!(" · hard press from {level}"),
             };
             format!("{program} ({verified}){strength}")
         };
@@ -1139,10 +1142,19 @@ impl Terminal {
                 state_lines.next().unwrap_or_default()
             )
         } else {
-            format!(
-                "{connection_line}\n{program} | {chip} | {}",
-                state_lines.next().unwrap_or_default()
-            )
+            let state = state_lines.next().unwrap_or_default();
+            // v7.9 ticket 164 (in 163): Mappings shows a short form only when its row still fits,
+            // so Configure keeps every row (narrow_resize at 19x100).
+            let short = match self.detector.velocity {
+                Some((_, hit)) => format!(" · hard ≥{} · hit {hit}", self.hard_level),
+                None => format!(" · hard ≥{}", self.hard_level),
+            };
+            let with = format!("{program}{short} | {chip} | {state}");
+            if self.tab == 1 && with.chars().count() < size.0 {
+                format!("{connection_line}\n{with}")
+            } else {
+                format!("{connection_line}\n{program} | {chip} | {state}")
+            }
         };
         let mut live = state_lines.map(String::from).collect::<Vec<_>>();
         let notice = if !self.error.is_empty() {
@@ -32038,8 +32050,8 @@ mod tests {
     fn the_akai_header_shows_the_level_and_the_last_hit() {
         let (dir, mut ui, _, _) = configure_session("header-hit");
         ui.hard_level = 90;
-        ui.tab = 1;
-        assert!(!ui.screen("").header.contains("hard press"));
+        ui.tab = 2;
+        assert!(!ui.screen("").header.contains(" · hard"));
         ui.tab = 0;
         let header = ui.screen("").header;
         assert!(header.contains("hard press from 90"), "{header}");
@@ -32047,10 +32059,34 @@ mod tests {
         let events = ui.note_event([0x99, 37, 64]).into_iter().collect();
         ui.handle_events(events).unwrap();
         let header = ui.screen("").header;
+        // v7.9 ticket 163: and whether it counted as hard or soft.
         assert!(
-            header.contains("hard press from 90 · last hit 64"),
+            header.contains("hard press from 90 · last hit 64 (soft)"),
             "{header}"
         );
+        // Ticket 164 (merged into 163): the Mappings tab shows it too, when its row has room;
+        // when it hasn't, the row is left as it was.
+        ui.tab = 1;
+        for (width, shown) in [(200, true), (100, false)] {
+            ui.script = Some(Play {
+                size: Some((width, 24)),
+                ..Play::default()
+            });
+            let header = ui.screen("").header;
+            assert_eq!(
+                header.contains("hard ≥90 · hit 64"),
+                shown,
+                "{width}: {header}"
+            );
+        }
+        ui.script = None;
+        ui.tab = 0;
+        let release = ui.note_event([0x89, 37, 0]).into_iter().collect();
+        ui.handle_events(release).unwrap();
+        let events = ui.note_event([0x99, 37, 95]).into_iter().collect();
+        ui.handle_events(events).unwrap();
+        let header = ui.screen("").header;
+        assert!(header.contains("last hit 95 (hard)"), "{header}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
