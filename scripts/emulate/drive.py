@@ -245,10 +245,10 @@ def check_real_config():
         before = snapshot(real)
         os.environ["VIBECONSOLE_REAL_CONFIG"] = str(real)
         try:
-            # Xbox only: a closed Akai emulator keeps its ALSA client until this process ends,
-            # and test_17's Akai would find the old one.
-            with Drive(xbox=True, real_config=True) as d:
-                d.wait("No verified MIDI program", 15)
+            # v7.9 ticket 172: an Akai emulator; once closed its ALSA client is gone, so
+            # test_17's own Akai, later in this process, is the one the run finds.
+            with Drive(akai=True, real_config=True) as d:
+                d.wait("Pads fire on their next press", 15)
                 d.type("2")
                 d.wait("Favourites (2)")
                 copied = d.run.dir / ".config/vibeconsole"
