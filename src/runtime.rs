@@ -578,11 +578,29 @@ pub fn install_skills(home: &Path) -> Result<String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| format!("install skills: clock: {e}"))?
         .as_secs();
-    let (mut written, mut backups) = (0, Vec::new());
-    for (path, text) in roots
+    let (mut written, mut backups, mut refused) = (0, Vec::new(), Vec::<String>::new());
+    for (root, path, text) in roots
         .iter()
-        .flat_map(|root| SKILLS.map(|(p, t)| (root.join(p), t)))
+        .flat_map(|root| SKILLS.map(|(p, t)| (root, root.join(p), t)))
     {
+        // v7.9 ticket 165: a broken link (the skill file, its folder or the skills folder) is
+        // the user's; it stays as it is, named, and nothing is written through it.
+        if let Some(link) = path
+            .ancestors()
+            .take_while(|p| p.starts_with(root))
+            .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink()) && !p.exists())
+        {
+            let to = fs::read_link(link).unwrap_or_default();
+            let line = format!(
+                "install skills: {}: broken link to {}",
+                link.display(),
+                to.display()
+            );
+            if !refused.contains(&line) {
+                refused.push(line);
+            }
+            continue;
+        }
         let stage = |e: &dyn std::fmt::Display| format!("install skills: {}: {e}", path.display());
         let target = match fs::read(&path) {
             Ok(old) if old == text.as_bytes() => continue,
@@ -606,13 +624,18 @@ pub fn install_skills(home: &Path) -> Result<String> {
         .map(|r| r.display().to_string())
         .collect::<Vec<_>>()
         .join(" and ");
-    Ok(match (written, backups.is_empty()) {
+    let note = match (written, backups.is_empty()) {
+        (0, _) if !refused.is_empty() => "Install /skills: nothing written.".into(),
         (0, _) => "Install /skills: already installed; nothing changed.".into(),
         (n, true) => format!("Install /skills: {n} files written into {into}."),
         (n, false) => format!(
             "Install /skills: {n} files written into {into}; backed up first: {}",
             backups.join(", ")
         ),
+    };
+    Ok(match refused.is_empty() {
+        true => note,
+        false => format!("{note} Left as they are: {}", refused.join("; ")),
     })
 }
 /// v7.9 ticket 85: Claude Code's skills folder, then the one Codex and Oh My Pi read.
@@ -1986,6 +2009,59 @@ mod tests {
         assert!(text.contains("≠ herdr (herdr agents and their lights)\n    terminal: found · service: not on PATH\n    why: "));
         fs::remove_dir_all(dir).unwrap();
     }
+
+    /// v7.9 ticket 165: a broken link, to a skill file or a skill folder, in either folder,
+    /// stays a link; the note names it and its target; every other skill file is written.
+    #[test]
+    fn install_skills_leaves_broken_links_and_names_them() {
+        use std::os::unix::fs::symlink;
+        let home = std::env::temp_dir().join(format!(
+            "vibeconsole-skills-dangling-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&home);
+        let (skills, agents) = (home.join(".claude/skills"), home.join(".agents/skills"));
+        let gone = home.join("gone");
+        fs::create_dir_all(skills.join("vibeconsole")).unwrap();
+        fs::create_dir_all(&agents).unwrap();
+        let file_link = skills.join("vibeconsole/SKILL.md");
+        let folder_link = agents.join("vibeconsole-release");
+        symlink(gone.join("SKILL.md"), &file_link).unwrap();
+        symlink(gone.join("release"), &folder_link).unwrap();
+        let note = install_skills(&home).unwrap();
+        for (link, target) in [
+            (&file_link, gone.join("SKILL.md")),
+            (&folder_link, gone.join("release")),
+        ] {
+            assert_eq!(fs::read_link(link).unwrap(), target, "still the same link");
+            let named = format!(
+                "install skills: {}: broken link to {}",
+                link.display(),
+                target.display()
+            );
+            assert!(note.contains(&named), "{note}");
+        }
+        assert!(!gone.exists(), "nothing written through the links");
+        let mut written = 0;
+        for root in [&skills, &agents] {
+            for (path, text) in SKILLS {
+                let path = root.join(path);
+                if path == file_link || path.starts_with(&folder_link) {
+                    continue;
+                }
+                assert_eq!(
+                    fs::read_to_string(&path).unwrap(),
+                    text,
+                    "{}",
+                    path.display()
+                );
+                written += 1;
+            }
+        }
+        assert!(note.contains(&format!("{written} files written")), "{note}");
+        fs::remove_dir_all(&home).unwrap();
+    }
+
     /// v7.7 ticket 158: Install /skills writes the missing files into a home, backs up a
     /// differing one before replacing it, deletes nothing, and reports installed only when
     /// every file is there and equal; the embedded list is the repo's `.claude/skills`.
