@@ -1041,10 +1041,10 @@ mod tests {
         let shared = Arc::new(Shared::default());
         let running = &shared.running;
         let mut events = turn_events(dir.clone(), "cx".into(), shared.clone());
-        let mut sent = Vec::new();
-        let reply = recorded(&[r#"{"id":3,"result":{"turn":{"id":"u1","status":"inProgress"}}}"#]);
-        turn(&reply, &mut sent, 3, "t-9", running, "Fix the bug.", LIMIT).unwrap();
-        let sent: Value = serde_json::from_slice(&sent).unwrap();
+        let (mut to, reply) =
+            answers(r#"{"id":3,"result":{"turn":{"id":"u1","status":"inProgress"}}}"#);
+        turn(&reply, &mut to, 3, "t-9", running, "Fix the bug.", LIMIT).unwrap();
+        let sent: Value = serde_json::from_slice(&to.0.lock().unwrap()).unwrap();
         assert_eq!(
             sent,
             json!({"id": 3, "method": "turn/start", "params": {"threadId": "t-9", "input": [{"type": "text", "text": "Fix the bug."}]}})
@@ -1084,15 +1084,9 @@ mod tests {
 
         // The filter keeps an error's code, never its text; a stale reply is skipped.
         let error = kept(r#"{"id":5,"error":{"code":-32600,"message":"quoting the thread"}}"#);
-        let (tx, error_reply) = std::sync::mpsc::channel();
-        tx.send(Ok(r#"{"id":4,"result":{}}"#.to_owned())).unwrap(); // stale, before the send
-        let late = error.unwrap().to_string();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            tx.send(Ok(late)).unwrap();
-        });
-        let error = error_reply;
-        let failed = turn(&error, &mut Vec::new(), 5, "t-9", running, "x", LIMIT).unwrap_err();
+        let (mut to, error) = answers(&error.unwrap().to_string());
+        stale(&to, r#"{"id":4,"result":{}}"#);
+        let failed = turn(&error, &mut to, 5, "t-9", running, "x", LIMIT).unwrap_err();
         assert_eq!(failed.to_string(), r#"turn/start: "codex error -32600""#);
         assert!(
             !running.load(Ordering::SeqCst),
@@ -1380,17 +1374,35 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// What a stand-in session wrote, readable after the session is gone.
+    /// What a stand-in session wrote, readable after the session is gone; from [`answers`],
+    /// each flush (a send) also queues its reply.
     #[derive(Clone, Default)]
-    struct Sink(Arc<Mutex<Vec<u8>>>);
+    struct Sink(
+        Arc<Mutex<Vec<u8>>>,
+        Option<(std::sync::mpsc::Sender<io::Result<String>>, String)>,
+    );
     impl Write for Sink {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             self.0.lock().unwrap().extend_from_slice(bytes);
             Ok(bytes.len())
         }
         fn flush(&mut self) -> io::Result<()> {
+            if let Some((tx, reply)) = &self.1 {
+                let _ = tx.send(Ok(reply.clone()));
+            }
             Ok(())
         }
+    }
+    /// A stand-in server that answers each send with `reply`, never before it: a reply queued
+    /// before the send is drained as stale (ticket 185: a recorded reply raced its turn/start
+    /// and failed "exited first"). The channel stays open while the sink lives.
+    fn answers(reply: &str) -> (Sink, Receiver<io::Result<String>>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Sink(Arc::default(), Some((tx, reply.into()))), rx)
+    }
+    /// Queues `line` now, before any send: a stale reply.
+    fn stale(sink: &Sink, line: &str) {
+        sink.1.as_ref().unwrap().0.send(Ok(line.into())).unwrap();
     }
     /// A session on a stand-in child (never real Codex), its reader already done.
     fn stand_in(
@@ -1426,7 +1438,8 @@ mod tests {
             std::fs::write(socket_path(&dir, agent), "").unwrap();
             crate::status::write_in(&dir, agent, "thinking").unwrap();
         }
-        let sink = Sink::default();
+        let (sink, from) = answers(r#"{"id":5,"result":{}}"#);
+        stale(&sink, r#"{"id":3,"result":{}}"#); // late turn/start reply
         let quiet = Command::new("sleep").arg("60").spawn().unwrap();
         // Ignores SIGTERM (as once seen for 10 s).
         let stubborn = Command::new("sh")
@@ -1434,12 +1447,6 @@ mod tests {
             .spawn()
             .unwrap();
         std::thread::sleep(Duration::from_millis(200)); // the trap is set
-        let (tx, from) = std::sync::mpsc::channel();
-        tx.send(Ok(r#"{"id":3,"result":{}}"#.to_owned())).unwrap(); // late turn/start reply
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50)); // the answer, after the send
-            let _ = tx.send(Ok(r#"{"id":5,"result":{}}"#.to_owned()));
-        });
         let cx = stand_in(&dir, quiet, from, Some("u1"), &sink);
         let cy = stand_in(&dir, stubborn, recorded(&[]), None, &Sink::default());
         let sessions = BTreeMap::from([("cx".to_owned(), cx), ("cy".to_owned(), cy)]);
@@ -1474,25 +1481,20 @@ mod tests {
         let sessions = Sessions::default();
         let sleep = || Command::new("sleep").arg("60").spawn().unwrap();
         let (reply_a, from_a) = std::sync::mpsc::channel();
-        let a = stand_in(&dir, sleep(), from_a, None, &Sink::default());
-        let (reply_b, from_b) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50)); // the reply, after the send
-            let _ = reply_b.send(Ok(r#"{"id":5,"result":{}}"#.to_owned()));
-            std::thread::sleep(Duration::from_secs(2)); // still connected meanwhile
-        });
-        let b = stand_in(&dir, sleep(), from_b, None, &Sink::default());
-        let slot_a: Slot = Arc::new(Mutex::new(Some(a)));
-        sessions.lock().unwrap().insert("ca".into(), slot_a.clone());
-        sessions
-            .lock()
-            .unwrap()
-            .insert("cb".into(), Arc::new(Mutex::new(Some(b))));
+        let to_a = Sink::default();
+        let a = stand_in(&dir, sleep(), from_a, None, &to_a);
+        let (to_b, from_b) = answers(r#"{"id":5,"result":{}}"#);
+        let b = stand_in(&dir, sleep(), from_b, None, &to_b);
+        for (agent, session) in [("ca", a), ("cb", b)] {
+            let slot: Slot = Arc::new(Mutex::new(Some(session)));
+            sessions.lock().unwrap().insert(agent.into(), slot);
+        }
         std::thread::scope(|scope| {
             let slow =
                 scope.spawn(|| send_turn_in(&sessions, "ca", "x").map_err(|e| e.to_string()));
-            while slot_a.try_lock().is_ok() && !slow.is_finished() {
-                std::thread::sleep(Duration::from_millis(5)); // A holds its session
+            // A sent (so its reply can't be drained as stale), holding its session.
+            while to_a.0.lock().unwrap().is_empty() && !slow.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
             }
             let since = Instant::now();
             send_turn_in(&sessions, "cb", "y").unwrap();
