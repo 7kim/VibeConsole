@@ -343,7 +343,7 @@ pub fn akai_only(akai: bool) -> crate::Result<()> {
 pub fn real_midi() -> crate::Result<()> {
     if cfg!(any(test, feature = "fakes")) {
         return Err(
-            "MIDI: real MIDI is not opened in tests (the Akai is not connected here)".into(),
+            "MIDI input: real MIDI is not opened in tests (the Akai is not connected here)".into(),
         );
     }
     Ok(())
@@ -355,7 +355,7 @@ pub fn other_devices() -> crate::Result<Vec<String>> {
         return Ok(Vec::new()); // v7.8 ticket 01: only emulators in an emulated run
     }
     let midi = midir::MidiInput::new("VibeConsole probe")
-        .map_err(|e| format!("MIDI input unavailable: {e}"))?;
+        .map_err(|e| format!("MIDI input: unavailable: {e}"))?;
     let mut names = midi
         .ports()
         .iter()
@@ -433,15 +433,17 @@ impl Input {
     /// The Akai (`None`) or another MIDI device by its device name.
     pub fn open_device(device: Option<&str>) -> crate::Result<Self> {
         real_midi()?;
+        // v7.9 ticket 175: every failure opening input names the "MIDI input" stage.
+        let input = |e: Box<dyn std::error::Error>| format!("MIDI input: {e}");
         if device.is_none() {
-            crate::akai_connected()?;
+            crate::akai_connected().map_err(input)?;
         }
         let mut midi = midir::MidiInput::new("VibeConsole")
-            .map_err(|e| format!("MIDI input unavailable: {e}"))?;
+            .map_err(|e| format!("MIDI input: unavailable: {e}"))?;
         // SysEx carries the controller's replies; nothing is filtered by midir.
         midi.ignore(midir::Ignore::None);
         let (port, name) = match device {
-            None => akai_port(&midi)?,
+            None => akai_port(&midi).map_err(input)?,
             Some(device) => {
                 let mut matches = midi
                     .ports()
@@ -453,10 +455,10 @@ impl Input {
                     .collect::<Vec<_>>();
                 match matches.len() {
                     1 => matches.remove(0),
-                    0 => return Err(format!("MIDI device {device} is not connected").into()),
+                    0 => return Err(format!("MIDI input: device {device} is not connected").into()),
                     _ => {
                         return Err(format!(
-                            "several ports named {device}; refusing ambiguous selection"
+                            "MIDI input: several ports named {device}; refusing ambiguous selection"
                         )
                         .into());
                     }
@@ -473,12 +475,12 @@ impl Input {
                 |stamp_us, message, senders: &mut Senders| deliver(senders, stamp_us, message),
                 Some((sender, sysex_sender)),
             )
-            .map_err(|e| format!("cannot open MIDI input {name}: {e}"))?;
+            .map_err(|e| format!("MIDI input: cannot open {name}: {e}"))?;
         Ok(Self {
             _connection: connection,
             receiver,
             probe: midir::MidiInput::new("VibeConsole probe")
-                .map_err(|e| format!("MIDI input unavailable: {e}"))?,
+                .map_err(|e| format!("MIDI input: unavailable: {e}"))?,
             id,
             checked: std::cell::Cell::new(std::time::Instant::now()),
             timing: std::cell::Cell::new(None),
@@ -493,12 +495,12 @@ impl Input {
     pub fn output(&self) -> crate::Result<Output> {
         akai_only(self.akai)?;
         let midi = midir::MidiOutput::new("VibeConsole")
-            .map_err(|e| format!("MIDI output unavailable: {e}"))?;
+            .map_err(|e| format!("controller I/O: MIDI output unavailable: {e}"))?;
         let port = midi
             .find_port_by_id(&self.id)
-            .ok_or("MIDI device changed while opening output")?;
+            .ok_or("controller I/O: MIDI device changed while opening output")?;
         Ok(Output(midi.connect(&port, "VibeConsole output").map_err(
-            |e| format!("cannot open MIDI output {}: {e}", self.port),
+            |e| format!("controller I/O: cannot open MIDI output {}: {e}", self.port),
         )?))
     }
 
@@ -512,7 +514,7 @@ impl Input {
         if self.checked.get().elapsed() >= std::time::Duration::from_millis(250) {
             self.checked.set(std::time::Instant::now());
             if self.probe.find_port_by_id(&self.id).is_none() {
-                return Err("MIDI device disconnected".into());
+                return Err("MIDI input: device disconnected".into());
             }
         }
         match self.receiver.try_recv() {
@@ -523,7 +525,7 @@ impl Input {
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Err("MIDI input ended or queue overflowed; check device/port".into())
+                Err("MIDI input: ended or queue overflowed; check device/port".into())
             }
         }
     }
@@ -535,6 +537,6 @@ impl Output {
     pub fn send(&mut self, message: &[u8]) -> crate::Result<()> {
         self.0
             .send(message)
-            .map_err(|e| format!("MIDI transmission failed: {e}").into())
+            .map_err(|e| format!("controller I/O: MIDI transmission failed: {e}").into())
     }
 }
