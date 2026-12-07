@@ -15,6 +15,11 @@ and follows symlinked skill folders. Claude Code reads `.claude/skills` (repo) a
 | Ticket skills (`ticket-*`) | `~/.local/share/claude-scripts/skills/` | Individual links in `~/.agents/skills/` |
 | Orca skills (`orca-cli`, `orca-computer-use`, `orchestration`) | `~/.agents/skills/` | Claude Code already links here |
 | Personal skills (`21st-ai`, `21st-video`, `readme-style-match`, `ui-ux-pro-max`) | `~/.claude/skills/` | Individual links in `~/.agents/skills/` |
+| Installed VibeConsole skills (`vibeconsole*`), outside the repo | `<repo>/.claude/skills/` | Real copies in `~/.agents/skills/` (and `~/.claude/skills/`), written by `vibeconsole install-skills`; `mise run install` runs it |
+
+Edit a `vibeconsole*` skill in the repo, then run `vibeconsole install-skills`. It replaces
+an installed copy that differs and keeps the old one beside it as `*.bak-vibeconsole-<time>`,
+so an edit made to the installed copy does not last. The loop below skips these names.
 
 ```sh
 mkdir -p .agents ~/.agents/skills
