@@ -1,0 +1,83 @@
+{
+  "version": 6,
+  "midi_devices": [],
+  "midi_active": null,
+  "idle": {
+    "octave": null,
+    "tempo": null,
+    "arp": null
+  },
+  "program_idle": {
+    "1": {
+      "octave": null,
+      "tempo": null,
+      "arp": null
+    },
+    "2": {
+      "octave": null,
+      "tempo": null,
+      "arp": null
+    },
+    "3": {
+      "octave": null,
+      "tempo": null,
+      "arp": null
+    },
+    "4": {
+      "octave": null,
+      "tempo": null,
+      "arp": null
+    },
+    "5": {
+      "octave": null,
+      "tempo": null,
+      "arp": null
+    },
+    "6": {
+      "octave": null,
+      "tempo": null,
+      "arp": null
+    },
+    "7": {
+      "octave": null,
+      "tempo": null,
+      "arp": null
+    }
+  },
+  "xbox_programs": [
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    ""
+  ],
+  "xbox_mouse": [
+    "off",
+    "off",
+    "off",
+    "off",
+    "off",
+    "off",
+    "off",
+    "off"
+  ],
+  "sound_combos": [],
+  "tuning": {
+    "dead_zone": 15,
+    "trigger": 30,
+    "hard_point": 90,
+    "mouse_speed": 10,
+    "rumble": false,
+    "sticks": [
+      "linear",
+      "linear"
+    ],
+    "headset": false,
+    "layer_button": "LB",
+    "rumble_strength": "medium",
+    "rumble_ms": 300
+  }
+}

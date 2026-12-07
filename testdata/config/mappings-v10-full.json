@@ -1,0 +1,336 @@
+{
+  "version": 10,
+  "vars": [
+    {
+      "name": "PROJ",
+      "value": "/home/me/project"
+    }
+  ],
+  "mappings": [
+    {
+      "context": 0,
+      "label": "Bank A Pad 2",
+      "input": "pad",
+      "message": "note",
+      "channel": 10,
+      "id": 37,
+      "direction": 0,
+      "behavior": "trigger",
+      "keys": null,
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "saved-sequence:notes",
+      "risky": false,
+      "status": false
+    },
+    {
+      "context": 0,
+      "label": "Bank A Pad 3",
+      "input": "pad",
+      "message": "note",
+      "channel": 10,
+      "id": 38,
+      "direction": 0,
+      "behavior": "trigger",
+      "keys": null,
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "command:dev:${PROJ}/web:make",
+      "risky": true,
+      "status": false
+    },
+    {
+      "context": 0,
+      "label": "Bank A Pad 5",
+      "input": "pad",
+      "message": "note",
+      "channel": 10,
+      "id": 40,
+      "direction": 0,
+      "behavior": "hold",
+      "keys": "Shift",
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "shortcut",
+      "risky": false,
+      "status": false
+    },
+    {
+      "context": 0,
+      "label": "Bank A Pad 5 (hard)",
+      "input": "pad",
+      "message": "note",
+      "channel": 10,
+      "id": 40,
+      "direction": 1,
+      "behavior": "hold",
+      "keys": "Ctrl",
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "shortcut",
+      "risky": false,
+      "status": false
+    },
+    {
+      "context": 1,
+      "label": "Bank A Pad 1",
+      "input": "pad",
+      "message": "note",
+      "channel": 10,
+      "id": 36,
+      "direction": 0,
+      "behavior": "tap",
+      "keys": "Ctrl+T",
+      "octave": null,
+      "tempo": 120,
+      "arp": null,
+      "action": "shortcut",
+      "risky": false,
+      "status": false
+    },
+    {
+      "context": 7,
+      "label": "Bank A Pad 6",
+      "input": "pad",
+      "message": "note",
+      "channel": 10,
+      "id": 41,
+      "direction": 0,
+      "behavior": "trigger",
+      "keys": null,
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "sound-combo:desk",
+      "risky": false,
+      "status": false
+    },
+    {
+      "context": 7,
+      "label": "Bank A Pad 7",
+      "input": "pad",
+      "message": "note",
+      "channel": 10,
+      "id": 42,
+      "direction": 0,
+      "behavior": "trigger",
+      "keys": null,
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "sequence:keys:F1\u001frun:save-all",
+      "risky": false,
+      "status": false
+    },
+    {
+      "context": 223,
+      "label": "Xbox A",
+      "input": "pad",
+      "message": "button",
+      "channel": 1,
+      "id": 0,
+      "direction": 0,
+      "behavior": "tap",
+      "keys": "F4",
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "shortcut",
+      "risky": false,
+      "status": false
+    },
+    {
+      "context": 237,
+      "label": "Xbox A",
+      "input": "pad",
+      "message": "button",
+      "channel": 1,
+      "id": 0,
+      "direction": 0,
+      "behavior": "tap",
+      "keys": "Enter",
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "shortcut",
+      "risky": false,
+      "status": false
+    },
+    {
+      "context": 239,
+      "label": "Xbox A",
+      "input": "pad",
+      "message": "button",
+      "channel": 1,
+      "id": 0,
+      "direction": 0,
+      "behavior": "tap",
+      "keys": "F1",
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "shortcut",
+      "risky": false,
+      "status": false
+    },
+    {
+      "context": 239,
+      "label": "Xbox A hold",
+      "input": "pad",
+      "message": "button",
+      "channel": 1,
+      "id": 0,
+      "direction": 2,
+      "behavior": "hold",
+      "keys": "F2",
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "shortcut",
+      "risky": false,
+      "status": false
+    },
+    {
+      "context": 239,
+      "label": "Xbox A double-tap",
+      "input": "pad",
+      "message": "button",
+      "channel": 1,
+      "id": 0,
+      "direction": 3,
+      "behavior": "tap",
+      "keys": "F3",
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "shortcut",
+      "risky": false,
+      "status": false
+    },
+    {
+      "context": 239,
+      "label": "Xbox RT",
+      "input": "pad",
+      "message": "button",
+      "channel": 1,
+      "id": 7,
+      "direction": 0,
+      "behavior": "hold",
+      "keys": "Shift",
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "shortcut",
+      "risky": false,
+      "status": false,
+      "hard": {
+        "context": 239,
+        "label": "Xbox RT hard press",
+        "input": "pad",
+        "message": "button",
+        "channel": 1,
+        "id": 7,
+        "direction": 1,
+        "behavior": "tap",
+        "keys": "Ctrl+Enter",
+        "octave": null,
+        "tempo": null,
+        "arp": null,
+        "action": "shortcut",
+        "risky": false,
+        "status": false
+      }
+    },
+    {
+      "context": 240,
+      "label": "Launchkey note 60",
+      "input": "pad",
+      "message": "note",
+      "channel": 1,
+      "id": 60,
+      "direction": 0,
+      "behavior": "hold",
+      "keys": "F5",
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "shortcut",
+      "risky": false,
+      "status": false
+    }
+  ],
+  "profiles": [
+    {
+      "name": "Firefox",
+      "apps": [
+        "firefox.desktop"
+      ],
+      "mappings": [
+        {
+          "context": 0,
+          "label": "Bank A Pad 1",
+          "input": "pad",
+          "message": "note",
+          "channel": 10,
+          "id": 36,
+          "direction": 0,
+          "behavior": "tap",
+          "keys": "Ctrl+W",
+          "octave": null,
+          "tempo": null,
+          "arp": null,
+          "action": "shortcut",
+          "risky": false,
+          "status": false
+        }
+      ]
+    },
+    {
+      "name": "Terminal",
+      "apps": [
+        "org.gnome.Ptyxis.desktop"
+      ],
+      "mappings": [
+        {
+          "hard": {
+            "context": 239,
+            "label": "Xbox RT hard press",
+            "input": "pad",
+            "message": "button",
+            "channel": 1,
+            "id": 7,
+            "direction": 1,
+            "behavior": "tap",
+            "keys": "Ctrl+Enter",
+            "octave": null,
+            "tempo": null,
+            "arp": null,
+            "action": "shortcut",
+            "risky": false,
+            "status": false
+          }
+        }
+      ]
+    }
+  ],
+  "lock": "Firefox",
+  "favourites": [
+    "profile:Firefox"
+  ],
+  "sequences": [
+    {
+      "name": "notes",
+      "sequence": "prompts:prompt:plan:claude:enter\u001fprompt:notes:claude:enter"
+    }
+  ],
+  "step_sequences": [
+    {
+      "name": "save-all",
+      "steps": "sequence:keys:F6\u001fkeys:F7"
+    }
+  ]
+}
