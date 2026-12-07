@@ -73,14 +73,13 @@ def main():
             time.sleep(0.5)
             d.akai.pad(1)          # Ctrl+S: saved
             saved("akai", "hi\nx\ny")
-        keys = d.keys_during(akai_page)
-        assert not keys, f"output.log recorded {keys}, not nothing"
+        d.no_keys_during(akai_page, what="the Akai page")
         print("ok: Akai pad saved as Ctrl+S saved 'hi\\nx\\ny'; Enter's pad and Ⓐ added new lines; "
               "F1's pad, Ⓧ and the D-pad changed nothing; no key recorded")
 
         page("xbox")
-        keys = d.keys_during(lambda: (d.type("o", "k"), d.xbox.tap("Y"), saved("xbox", "ok")))  # Ⓨ: Ctrl+S, saved
-        assert not keys, f"output.log recorded {keys}, not nothing"
+        d.no_keys_during(lambda: (d.type("o", "k"), d.xbox.tap("Y"), saved("xbox", "ok")),  # Ⓨ: Ctrl+S, saved
+                         what="Ⓨ saving")
         print("ok: Xbox Ⓨ saved as Ctrl+S saved 'ok'; no key recorded")
 
         # v7.9 ticket 94: Menu fires on release, as its hint says.
@@ -93,16 +92,14 @@ def main():
             assert not (prompts / "menu").exists(), "Menu saved while still held"
             d.xbox.release("Menu")
             saved("menu", "m")
-        keys = d.keys_during(menu_page)
-        assert not keys, f"output.log recorded {keys}, not nothing"
+        d.no_keys_during(menu_page, what="Menu saving")
         print("ok: Menu (on release) saved 'm' only when let go; no key recorded")
 
         for name, cancel in [("padgone", lambda: d.akai.pad(3)), ("xboxgone", lambda: d.xbox.tap("B"))]:
             page(name)
             mark = d.mark()
-            keys = d.keys_during(lambda: (d.type("z"), cancel(), d.wait("New prompt", since=mark)))
+            d.no_keys_during(lambda: (d.type("z"), cancel(), d.wait("New prompt", since=mark)), what=f"{name}'s cancel")
             assert not (prompts / name).exists(), f"{name} saved on cancel"
-            assert not keys, f"output.log recorded {keys}, not nothing"
         print("ok: the Akai pad saved as Escape and Xbox Ⓑ cancelled; nothing saved, no key recorded")
 
 

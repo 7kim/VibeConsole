@@ -161,14 +161,11 @@ class Drive:
     def wait_recorded(self, line, seconds=5):
         self.run.wait_recorded(line, seconds)
 
-    def keys_during(self, action, settle=0.5):
-        """Run `action`, wait `settle` seconds, and return the `key …` lines (down and up)
-        output.log recorded from before it started, so a key sent during the action itself (a
-        double-tap's, on the second press) is never missed (ticket 101)."""
-        before = len(self.recorded())
-        action()
-        time.sleep(settle)
-        return [line for line in self.recorded()[before:] if line.startswith("key ")]
+    def keys_during(self, action, settle=0.5, prefix="key "):
+        return self.run.keys_during(action, settle, prefix)
+
+    def no_keys_during(self, action, settle=0.5, what="the action"):
+        self.run.no_keys_during(action, settle, what)
 
 
 def test_17():
@@ -201,8 +198,8 @@ def test_17():
             d.akai.pad(1)
             d.wait_recorded(f"key KEY_{key} up")
         mark = d.mark()
-        held = d.keys_during(lambda: (d.akai.pad(1, hold=1.4), d.wait("sequence starts over at step 1", 5, since=mark)))
-        assert held == [], f"the hold sent {held}, not nothing"
+        d.no_keys_during(lambda: (d.akai.pad(1, hold=1.4), d.wait("sequence starts over at step 1", 5, since=mark)),
+                         what="the hold")
         sent = d.keys_during(lambda: d.akai.pad(1), 1)  # F5 up is already logged from step 1: settle, don't wait_recorded
         assert sent == ["key KEY_F5 down", "key KEY_F5 up"], f"the next press sent {sent or 'nothing'}"
     print("ok: test 17: presses 1, 2, 3 sent F5, F6, F7; the 1 s hold started over; the next press sent F5")
@@ -221,6 +218,32 @@ def check_rows():
     assert [row_of(rows, w) for w in ("Pause", "Pressed", "Done selecting")] == [0, 1, 2]
     assert row_of(["│   Cancel   │ │ Delete prompt X? │"], "Delete") is None, "a title in another pane"
     print("ok: pick finds rows, not titles")
+
+
+def check_during():
+    """Ticket 177: `Run.keys_during` counts from before the action and keeps only its prefix
+    (keys, or rumbles too); `no_keys_during` fails naming what was sent. No emulator: a
+    stand-in output.log."""
+    with tempfile.TemporaryDirectory() as directory:
+        run = Run.__new__(Run)  # only its folder: keys_during reads nothing else
+        run.dir = Path(directory)
+        log = run.dir / "output.log"
+        log.write_text("key KEY_ENTER down\nkey KEY_ENTER up\n")
+        play = lambda *lines: lambda: log.write_text(log.read_text() + "".join(f"{l}\n" for l in lines))
+        sent = run.keys_during(play("key KEY_F1 down", "rumble strong 20000 weak 0 200 ms", "key KEY_F1 up"), 0)
+        assert sent == ["key KEY_F1 down", "key KEY_F1 up"], sent
+        played = run.keys_during(play("rumble strong 20000 weak 0 200 ms"), 0, prefix="rumble ")
+        assert played == ["rumble strong 20000 weak 0 200 ms"], played
+        both = run.keys_during(play("key KEY_F1 down", "rumble strong 1 weak 0 50 ms"), 0, prefix=("key ", "rumble "))
+        assert both == ["key KEY_F1 down", "rumble strong 1 weak 0 50 ms"], both
+        run.no_keys_during(play("rumble strong 1 weak 0 50 ms"), 0)  # a rumble is not a key
+        try:
+            run.no_keys_during(play("key KEY_TAB down"), 0, "the hold")
+        except AssertionError as failed:
+            assert str(failed) == "the hold sent ['key KEY_TAB down'], not nothing", failed
+        else:
+            raise AssertionError("no_keys_during passed a sent key")
+    print("ok: keys_during counts from before the action, rumbles by prefix; no_keys_during names what was sent")
 
 
 def check_real_config():
@@ -272,5 +295,6 @@ def check_real_config():
 
 if __name__ == "__main__":
     check_rows()
+    check_during()
     check_real_config()
     test_17()

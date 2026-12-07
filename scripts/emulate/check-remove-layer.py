@@ -66,10 +66,8 @@ def main():
         assert sent == ["key KEY_BACKSPACE down", "key KEY_BACKSPACE up"], sent
         print("ok: removing layer 3 released Backspace; nothing else was sent while RB and B stayed held")
 
-        mark = len(d.recorded())
-        d.xbox.release("B")
-        d.xbox.release("RB")
-        assert settle(d, mark) == [], "a release without a seen press sent something"
+        d.no_keys_during(lambda: (d.xbox.release("B"), d.xbox.release("RB")), 1.0,
+                         "a release without a seen press")
         print("ok: letting go of RB and B sent nothing")
 
         mark = d.mark()

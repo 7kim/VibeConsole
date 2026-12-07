@@ -165,6 +165,22 @@ class Run:
             time.sleep(0.05)
         assert line in self.recorded(), (line, self.recorded())
 
+    def keys_during(self, action, settle=0.5, prefix="key "):
+        """Run `action`, wait `settle` seconds, and return the `key …` lines (down and up)
+        output.log recorded from before it started, so a key sent during the action itself (a
+        double-tap's, on the second press) is never missed (tickets 101, 177). `prefix="rumble "`
+        returns the rumbles instead, a tuple both (ticket 178)."""
+        before = len(self.recorded())
+        action()
+        time.sleep(settle)
+        return [line for line in self.recorded()[before:] if line.startswith(prefix)]
+
+    def no_keys_during(self, action, settle=0.5, what="the action"):
+        """Run `action` (as `keys_during`) and fail naming the keys it sent, if any (ticket 179).
+        Not an assert: `python -O` would skip the action too."""
+        if keys := self.keys_during(action, settle):
+            raise AssertionError(f"{what} sent {keys}, not nothing")
+
 
 def describe(sandbox):
     """A normal (not emulated) run's view of the devices; read-only, opens nothing."""

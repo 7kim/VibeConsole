@@ -103,10 +103,8 @@ def main():
             gone("Right stick x")
             print("ok: on Detect a B tap stays; B held one second left")
 
-        keys = d.keys_during(unavailable)
-        assert keys == [], f"output.log recorded {keys} while paused"
-        keys = d.keys_during(focused)
-        assert keys == [], f"output.log recorded {keys}, not nothing"
+        d.no_keys_during(unavailable, what="A while paused")
+        d.no_keys_during(focused, what="the controller steps with focus")
         print("ok: output.log recorded no key: no mapping fired while the screen had focus")
 
         # Focus lost (ESC [ O) and running again: A is an ordinary control, its built-in Enter.
