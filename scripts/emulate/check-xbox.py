@@ -8,7 +8,8 @@ Run: uv run scripts/emulate/check-xbox.py
 Checks: A (built-in default Enter) records Enter in output.log; RT mapped to F2 and pulled
 straight to full fires once and lets go on release; a normal run beside the
 emulator never lists it; 7 Xbox's Test rumble reaches the emulator with its strength and length
-(ticket 79), and so do agent rumbles, short and long (ticket 94), tmux agents' too (ticket 95); Detect drops a controller that leaves mid-test (ticket 97). The run sees only the emulator's own event node (bwrap hides the rest).
+(ticket 79), and so do agent rumbles, short and long (ticket 94), tmux agents' too (ticket 95); Detect drops a controller that leaves mid-test (ticket 97); with the Xbox alone (no
+verified MIDI program) View + Menu pauses and resumes it, and A fires after (v7.9 ticket 169). The run sees only the emulator's own event node (bwrap hides the rest).
 The emulator refuses to start while a VibeConsole older than ticket 01 runs (see xbox.py).
 """
 import json
@@ -21,7 +22,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from drive import Drive  # noqa: E402
-from run import BINARY, Run, describe, hide, mapping, without_bus  # noqa: E402
+from run import BINARY, Run, describe, hide, mapping, screen, without_bus  # noqa: E402
 from xbox import Xbox  # noqa: E402
 
 if not shutil.which("bwrap"):
@@ -86,6 +87,42 @@ def main():
     agent_rumble()
     tmux_agent_rumble()
     detect_follows_the_controller()
+    combo_resumes_xbox_alone()
+
+
+def combo_resumes_xbox_alone():
+    """v7.9 ticket 169 (ticket 89's one-off run): the Xbox alone, so no MIDI program is
+    verified. View + Menu pauses, View + Menu again resumes the Xbox (not refused as an
+    "unverified program transition"), and A records Enter after the resume."""
+    def combo(xbox):
+        xbox.press("View")
+        xbox.press("Menu")
+        time.sleep(0.15)  # a tap: a two-second hold is the panic hold
+        xbox.release("View")
+        xbox.release("Menu")
+
+    with tempfile.TemporaryDirectory() as directory, Xbox() as xbox:
+        with Run(directory, [], hide(xbox.node)) as run:
+            run.read_until("No verified MIDI program", 15)
+            run.xbox_ready(xbox)
+            print("ok: the Xbox alone runs on an unverified program")
+            mark = run.mark()
+            combo(xbox)
+            run.read_until("Paused (View + Menu)", 5, since=mark)
+            print("ok: View + Menu pauses")
+            mark = run.mark()
+            combo(xbox)
+            run.read_until("Running again (View + Menu)", 5, since=mark)
+            shown = screen(run.data[mark:])
+            assert "unverified program transition" not in shown, shown[-1500:]
+            print("ok: View + Menu again resumes: Running again (View + Menu)")
+            enters = run.recorded().count("key KEY_ENTER up")
+            xbox.tap("A")
+            deadline = time.monotonic() + 5
+            while run.recorded().count("key KEY_ENTER up") == enters and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert run.recorded().count("key KEY_ENTER up") == enters + 1, run.recorded()
+            print("ok: A records Enter after the resume")
 
 
 def detect_follows_the_controller():
