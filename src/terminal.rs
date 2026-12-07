@@ -22983,19 +22983,56 @@ mod tests {
         let screens = ui.screens.join("\n----\n");
         assert!(screens.contains(restore), "{screens}");
         assert!(!screens.contains("Remove assignment"), "{screens}");
-        // In a profile it's offered only where no Default assignment would show through.
-        let [one, two] = [1, 2].map(|p| mappings::xbox_context(p, 1));
-        // v7.9 ticket 115: where one would, the row names it.
-        let row = |profile, context, control| guide_restore(&path, profile, context, control);
-        assert_eq!(row(Some("Orca"), one, guide).as_deref(), Some(restore));
-        assert_eq!(
-            row(Some("Orca"), two, guide).as_deref(),
-            Some("Use the Default's Xbox button (F5)")
-        );
-        assert_eq!(
-            row(None, one, Control::button(0)),
-            None,
-            "only the Xbox button"
+        let mut config = mappings::load_config(&path).unwrap();
+        let override_in = |control, program| {
+            let mut m = Mapping::new(control, "F6", "tap").unwrap();
+            m.context = mappings::xbox_context(program, 1);
+            m
+        };
+        config.profiles.push(mappings::Profile {
+            name: "Orca".into(),
+            apps: vec!["orca.desktop".into()],
+            mappings: vec![
+                override_in(guide, 1),
+                override_in(guide, 2),
+                override_in(Control::button(0), 1),
+            ],
+        });
+        mappings::save_config(&path, &config).unwrap();
+        let profile_edit = |program, select_row: &[Key], title: &str| {
+            let mut ui = Script {
+                keys: [
+                    &[Enter, Tab, Enter][..],
+                    select_row,
+                    &[Enter, Escape, Escape],
+                ]
+                .concat()
+                .into(),
+                xbox: true,
+                xbox_program: program,
+                ..Default::default()
+            };
+            profile_menu(&mut ui, &path, "Orca").unwrap();
+            let screens = ui.screens.join("\n----\n");
+            assert!(ui.keys.is_empty(), "{screens}");
+            ui.screens
+                .into_iter()
+                .find(|screen| screen.starts_with(title))
+                .unwrap_or_else(|| panic!("expected {title}\n{screens}"))
+        };
+        // In a profile, Edit names the Default assignment if it would show through, or the
+        // Xbox button's built-in behaviour if Default has no assignment in that program.
+        let use_default = "Use the Default's Xbox button (F5)";
+        let built_in = profile_edit(1, &[], "Edit Xbox controller | Xbox Xbox |");
+        assert!(built_in.contains(restore), "{built_in}");
+        assert!(!built_in.contains(use_default), "{built_in}");
+        let inherited = profile_edit(2, &[], "Edit Xbox Program 2 | Xbox Xbox |");
+        assert!(inherited.contains(use_default), "{inherited}");
+        assert!(!inherited.contains(restore), "{inherited}");
+        let other = profile_edit(1, &[Down], "Edit Xbox controller | Xbox A |");
+        assert!(
+            !other.contains(restore) && !other.contains(use_default),
+            "{other}"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -23006,11 +23043,17 @@ mod tests {
     #[test]
     fn profile_xbox_button_names_the_defaults_assignment_coming_back() {
         use Key::*;
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let dir =
             std::env::temp_dir().join(format!("vibeconsole-guide-115-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("mappings.tsv");
+        std::fs::create_dir(&dir).unwrap();
+        let dir = TempDir(dir);
+        let path = dir.0.join("mappings.tsv");
         let guide = |key: &str| {
             let mut m = Mapping::new(Control::button(10), key, "tap").unwrap();
             m.context = mappings::xbox_context(1, 1);
@@ -23055,7 +23098,6 @@ mod tests {
         assert!(saved.profile("Orca").unwrap().mappings.is_empty());
         assert_eq!(saved.mappings, [guide("F5")], "the Default's is untouched");
         assert_eq!(ui.applied, 1, "held keys released (a transition)");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// v7.9 ticket 193: at 80 columns the saved-assignment list still shows a long row's
