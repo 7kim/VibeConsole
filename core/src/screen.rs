@@ -743,7 +743,20 @@ impl Screen {
             } else {
                 Role::Paused
             };
-            paint_bulbs(&paint_program_row(&fit(row, width), role, color), color)
+            let row = paint_program_row(&fit(row, width), role, color);
+            // v7.9 ticket 204: a hard hit's "(hard)" in the accent; the row's style resumes.
+            let hard = format!(
+                " {}\x1b[{};{}m",
+                paint("(hard)", Role::Focus, true),
+                base(),
+                style(role)
+            );
+            let row = if color {
+                row.replacen(" (hard)", &hard, 1)
+            } else {
+                row
+            };
+            paint_bulbs(&row, color)
         }));
         if !self.panes.is_empty() {
             let notice = wrap(&self.notice, width.saturating_sub(1));
