@@ -4,7 +4,7 @@ use crate::{
     mappings::{self, Mapping},
     midi,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -727,13 +727,8 @@ struct Terminal {
     installer_tools: Vec<&'static str>,
     /// v7.8 ticket 50: 3 Agents' Claude Code and Codex rows: CLI, hooks, last report.
     reporting: [String; crate::status::TOOLS.len()],
-    /// v7.9 ticket 126: on 3 Agents, the Orca agents and folders Orca was asked about, and
-    /// the agents whose folder it refused (Err: why it couldn't be asked). Asked once per
-    /// visit, again when those folders change; cleared on leaving the tab.
-    orca_check: Option<(
-        Vec<(String, String)>,
-        std::result::Result<Vec<String>, String>,
-    )>,
+    /// v7.9 ticket 126: the Orca folder check for this visit to 3 Agents.
+    orca_check: Option<OrcaFolderCheck>,
     lookup_path: Option<String>,
     #[cfg(test)]
     lookup_home: Option<PathBuf>,
@@ -3349,15 +3344,8 @@ impl Terminal {
             self.reporting = self.reporting_rows();
         }
         if self.tab == 2 {
-            let asked = orca_agent_folders(&config);
-            if self
-                .orca_check
-                .as_ref()
-                .is_none_or(|(was, _)| *was != asked)
-            {
-                let refused = refused_orca_agents(self, &asked);
-                self.orca_check = Some((asked, refused));
-            }
+            let previous = self.orca_check.take();
+            self.orca_check = Some(OrcaFolderCheck::refresh(self, previous, &config));
         } else {
             self.orca_check = None;
         }
@@ -3497,10 +3485,15 @@ impl Terminal {
                     let state = (self.agent_states.iter())
                         .find(|(name, _, _)| *name == agent.name)
                         .map_or("idle", |(_, _, state)| state);
+                    let directory = config.agent_directory(agent).ok().flatten();
+                    let mark = self
+                        .orca_check
+                        .as_ref()
+                        .map_or("", |check| check.mark(agent.host, directory.as_deref()));
                     let folder = AgentRow {
                         name: String::new(),
                         project: String::new(),
-                        folder: config.agent_directory(agent).ok().flatten(),
+                        folder: directory,
                         workspace: None,
                         window: String::new(),
                         state,
@@ -3510,12 +3503,6 @@ impl Terminal {
                         context: None,
                     }
                     .place();
-                    let refused = matches!(&self.orca_check, Some((_, Ok(refused))) if refused.contains(&agent.name));
-                    let mark = if refused {
-                        " · ⚠ folder isn't an Orca workspace"
-                    } else {
-                        ""
-                    };
                     rows.push(one(
                         format!(
                             "{} · {host} · {folder}{mark} · {}",
@@ -3525,8 +3512,8 @@ impl Terminal {
                         Some(AGENT + index),
                     ));
                 }
-                if let Some((_, Err(why))) = &self.orca_check {
-                    rows.push((vec![format!("Orca folders weren't checked: {why}")], None));
+                if let Some(notice) = self.orca_check.as_ref().and_then(OrcaFolderCheck::notice) {
+                    rows.push((vec![notice], None));
                 }
                 rows.push(one(
                     if n == 0 {
@@ -10658,8 +10645,10 @@ fn status_word(phase: Option<Phase>, running: Option<bool>) -> &'static str {
 }
 
 fn agents_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
+    let mut previous = None;
     loop {
         let config = mappings::load_config(path)?;
+        let check = OrcaFolderCheck::refresh(ui, previous, &config);
         let mut choices = config
             .agents
             .iter()
@@ -10678,7 +10667,9 @@ fn agents_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
                         a.dir.as_deref().unwrap_or("the default folder")
                     ),
                 };
-                format!("{} | {host} | {}", a.name, agent_state(a))
+                let mark = check.mark(a.host, config.agent_directory(a).ok().flatten().as_deref());
+                // Keep the warning visible when a narrow pane cuts the folder path.
+                format!("{}{mark} | {host} | {}", a.name, agent_state(a))
             })
             .collect::<Vec<_>>();
         choices.push("Add agent".into());
@@ -10688,9 +10679,15 @@ fn agents_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
             if config.status_lights { "On" } else { "Off" }
         ));
         choices.push("Prompts".into());
-        let Some(index) = choose(ui, "Agents | tmux attach -t vibe", &choices)? else {
+        let mut title = String::from("Agents | tmux attach -t vibe");
+        if let Some(notice) = check.notice() {
+            title.push('\n');
+            title.push_str(&notice);
+        }
+        let Some(index) = choose(ui, &title, &choices)? else {
             return Ok(());
         };
+        previous = Some(check);
         agent_choice(ui, path, index)?;
     }
 }
@@ -11016,37 +11013,60 @@ fn save_changed_agent_folders(
     Ok(())
 }
 
-/// v7.9 ticket 126: each Orca agent's name and folder, as presses would use it (an agent
-/// without one is refused at save, so it is left out).
-fn orca_agent_folders(config: &mappings::Config) -> Vec<(String, String)> {
-    (config.agents.iter())
-        .filter(|a| a.host == mappings::Host::Orca)
-        .filter_map(|a| Some((a.name.clone(), config.agent_directory(a).ok()??)))
-        .collect()
+/// v7.9 tickets 126, 194: one check per visit, repeated when the distinct resolved folders
+/// from the Orca agents change.
+struct OrcaFolderCheck {
+    folders: BTreeSet<String>,
+    refused: std::result::Result<BTreeSet<String>, String>,
 }
 
-/// v7.9 ticket 126: the agents whose folder Orca refuses, one ask per folder; changes
+impl OrcaFolderCheck {
+    fn refresh(ui: &mut impl Ui, previous: Option<Self>, config: &mappings::Config) -> Self {
+        let folders = config
+            .agents
+            .iter()
+            .filter(|agent| agent.host == mappings::Host::Orca)
+            .filter_map(|agent| config.agent_directory(agent).ok().flatten())
+            .collect();
+        previous
+            .filter(|check| check.folders == folders)
+            .unwrap_or_else(|| Self {
+                refused: refused_orca_folders(ui, &folders),
+                folders,
+            })
+    }
+
+    fn mark(&self, host: mappings::Host, folder: Option<&str>) -> &'static str {
+        if host == mappings::Host::Orca
+            && matches!((&self.refused, folder), (Ok(refused), Some(folder)) if refused.contains(folder))
+        {
+            " · ⚠ folder isn't an Orca workspace"
+        } else {
+            ""
+        }
+    }
+
+    fn notice(&self) -> Option<String> {
+        self.refused
+            .as_ref()
+            .err()
+            .map(|why| format!("Orca folders weren't checked: {why}"))
+    }
+}
+
+/// v7.9 ticket 126: the folders Orca refuses, one ask per folder; changes
 /// nothing. The first ask Orca doesn't answer ends it with why, so a list waits at most one
 /// 3 s time limit for a stopped Orca.
-fn refused_orca_agents(
+fn refused_orca_folders(
     ui: &mut impl Ui,
-    agents: &[(String, String)],
-) -> std::result::Result<Vec<String>, String> {
-    let mut answers: Vec<(&str, bool)> = Vec::new();
-    let mut refused = Vec::new();
-    for (name, folder) in agents {
-        let has = match answers.iter().find(|(f, _)| f == folder) {
-            Some(&(_, has)) => has,
-            None => {
-                // ponytail: one ask after another; a slow but answering Orca waits up to
-                // 3 s per distinct folder. Ask in threads if users get many folders.
-                let has = orca_workspace(ui, folder).map_err(|e| e.to_string())?;
-                answers.push((folder, has));
-                has
-            }
-        };
-        if !has {
-            refused.push(name.clone());
+    folders: &BTreeSet<String>,
+) -> std::result::Result<BTreeSet<String>, String> {
+    let mut refused = BTreeSet::new();
+    for folder in folders {
+        // ponytail: one ask after another; a slow but answering Orca waits up to
+        // 3 s per distinct folder. Ask in threads if users get many folders.
+        if !orca_workspace(ui, folder).map_err(|e| e.to_string())? {
+            refused.insert(folder.clone());
         }
     }
     Ok(refused)
@@ -36741,22 +36761,20 @@ mod tests {
             };
             agents_menu(&mut ui, &path).unwrap();
             assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n----\n"));
-            assert_eq!(
-                ui.ran[0],
-                format!(
-                    "timeout --kill-after=1 3 orca worktree show --worktree path:{documents} --json"
-                )
+            let show = format!(
+                "timeout --kill-after=1 3 orca worktree show --worktree path:{documents} --json"
             );
+            assert_eq!(ui.ran[0], show);
             // v7.9 ticket 127: a refusal also asks Orca for its folders (here unanswered).
-            let refused = run_error == Some(ORCA_WORKSPACE_REFUSAL);
-            assert_eq!(
-                &ui.ran[1..],
-                if refused {
-                    &["timeout --kill-after=1 3 orca worktree list --json"][..]
-                } else {
-                    &[]
-                }
-            );
+            if run_error == Some(ORCA_WORKSPACE_REFUSAL) {
+                assert_eq!(
+                    &ui.ran[1..],
+                    ["timeout --kill-after=1 3 orca worktree list --json"]
+                );
+            } else {
+                // The newly saved folder is checked when the Agents list returns.
+                assert_eq!(&ui.ran[1..], [show]);
+            }
             ui.screens.join("\n----\n")
         };
         let screens = save(Some(ORCA_WORKSPACE_REFUSAL), true);
@@ -36882,6 +36900,93 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn agents_sublist_marks_refused_orca_folders_and_rechecks_after_an_edit() {
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-orca-sublist-{}", std::process::id()));
+        let folder = |name: &str| {
+            let folder = dir.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            folder.display().to_string()
+        };
+        let (documents, project, work) = (folder("Documents"), folder("project"), folder("work"));
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::Config::default();
+        config.agents.clear();
+        config.agent_dir = Some(documents.clone());
+        for (name, folder) in [
+            ("on-docs", None),
+            ("docs-too", Some(&documents)),
+            ("on-proj", Some(&project)),
+        ] {
+            let mut agent = mappings::Agent::new(name, "claude", name).unwrap();
+            agent.host = mappings::Host::Orca;
+            agent.dir = folder.cloned();
+            config.agents.push(agent);
+        }
+        mappings::save_config(&path, &config).unwrap();
+        let before = config_bytes(&path);
+        let mark = "⚠ folder isn't an Orca workspace";
+        let marked = |screen: &str, name: &str| {
+            let row = screen
+                .lines()
+                .find(|row| row.trim_start_matches([' ', '>']).starts_with(name))
+                .unwrap_or_else(|| panic!("missing {name}\n{screen}"));
+            row.contains(mark)
+        };
+        let show = |folder: &str| {
+            format!("timeout --kill-after=1 3 orca worktree show --worktree path:{folder} --json")
+        };
+        // Redraw and return from an agent without editing. The list asks once per folder.
+        let mut ui = Script {
+            keys: [Down, Up, Enter, Escape, Escape].into(),
+            orca_refuses: vec![documents.clone()],
+            ..Default::default()
+        };
+        agents_menu(&mut ui, &path).unwrap();
+        let last = ui.screens.last().unwrap();
+        assert!(marked(last, "on-docs"), "{last}");
+        assert!(marked(last, "docs-too"), "{last}");
+        assert!(!marked(last, "on-proj"), "{last}");
+        assert!(!last.contains("weren't checked"), "{last}");
+        assert_eq!(ui.ran, [show(&documents), show(&project)]);
+        assert_eq!(config_bytes(&path), before);
+
+        // Refusal followed by a timeout discards the marks and reports the incomplete check.
+        ui.keys = [Escape].into();
+        ui.run_error = Some("timeout: ".into());
+        agents_menu(&mut ui, &path).unwrap();
+        let last = ui.screens.last().unwrap();
+        assert!(last.contains("Orca folders weren't checked"), "{last}");
+        assert!(!last.contains(mark), "{last}");
+        assert_eq!(config_bytes(&path), before);
+
+        // Edit on-docs, confirm the existing name, host and kind, then save a valid folder.
+        ui.keys = [&[Enter; 5][..], &typed(&work), &[Enter, Enter, Escape]]
+            .concat()
+            .into();
+        ui.run_error = None;
+        ui.ran.clear();
+        agents_menu(&mut ui, &path).unwrap();
+        let last = ui.screens.last().unwrap();
+        assert!(ui.keys.is_empty(), "{last}");
+        assert!(!marked(last, "on-docs"), "{last}");
+        assert!(marked(last, "docs-too"), "{last}");
+        assert_eq!(
+            ui.ran,
+            [
+                show(&documents),
+                show(&project),
+                show(&work),
+                show(&documents),
+                show(&project),
+                show(&work)
+            ]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 127: a save Orca refuses offers the folders `orca worktree list` names
     /// (only each row's path; review checkouts inside `.git` and folders not on this disk left
     /// out); picking one saves through the same check, Back saves nothing.
@@ -36953,7 +37058,10 @@ mod tests {
         assert_eq!(config_bytes(&path), before, "Back saves nothing");
         // Picking the second folder saves the agent with it, after Orca was asked again.
         let (_, ran) = save(&[Down, Enter], Some(&list));
-        assert_eq!(ran, [show(&documents), listed.clone(), show(&other)]);
+        assert_eq!(
+            ran,
+            [show(&documents), listed.clone(), show(&other), show(&other)]
+        );
         let agents = mappings::load_config(&path).unwrap().agents;
         assert_eq!(
             (agents.len(), agents[0].host, agents[0].dir.as_deref()),
