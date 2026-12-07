@@ -4,6 +4,7 @@ use crate::{
     mappings::{self, Mapping},
     midi,
 };
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -711,6 +712,8 @@ struct Terminal {
     /// refresh, never while drawing: the config, the prompt files, Xbox tuning's rows.
     view: Option<mappings::Config>,
     prompt_names: Vec<String>,
+    /// Delete's dry run copies config. Reuse its counts until the view changes.
+    prompt_sequence_use_counts: OnceCell<Vec<Option<usize>>>,
     tuning_rows: Vec<String>,
     /// v7.7 ticket 156: a MIDI press was seen (with `last_xbox`: the device used last); an
     /// Xbox controller was connected at some point; the hint line for the device used last.
@@ -2163,6 +2166,7 @@ impl Terminal {
             pressed: None,
             view: None,
             prompt_names: Vec::new(),
+            prompt_sequence_use_counts: OnceCell::new(),
             tuning_rows: Vec::new(),
             midi_used: false,
             xbox_seen: false,
@@ -3361,6 +3365,9 @@ impl Terminal {
         }
         self.agent_cards = config.look.agent_cards;
         crate::screen::set_theme(&config.look.theme); // v7.7 ticket 154
+        if self.prompt_sequence_use_counts.get().is_some() && self.view.as_ref() != Some(&config) {
+            self.prompt_sequence_use_counts = OnceCell::new();
+        }
         self.view = Some(config);
     }
     /// v7.8 ticket 66: F on 6 Apps & profiles: star or unstar the profile row `command` opens
@@ -3666,10 +3673,29 @@ impl Terminal {
                     ));
                 }
                 let m = cap(config.sequences.len());
-                let mut sequences = (config.sequences.iter().take(m).enumerate())
-                    .map(|(index, (name, steps))| {
-                        let used =
-                            users(&|a| *a == crate::actions::Action::SavedSequence(name.clone()));
+                let counts = self.prompt_sequence_use_counts.get_or_init(|| {
+                    config
+                        .sequences
+                        .iter()
+                        .take(m)
+                        .map(|(name, _)| {
+                            preview_prompt_sequence_delete(config, name)
+                                .ok()
+                                .map(|(_, uses)| uses.len())
+                        })
+                        .collect()
+                });
+                let mut sequences = config
+                    .sequences
+                    .iter()
+                    .zip(counts)
+                    .enumerate()
+                    .map(|(index, ((name, steps), count))| {
+                        let used = match count {
+                            Some(0) => "not used".to_owned(),
+                            Some(n) => format!("used by {n}"),
+                            None => "use count unavailable".to_owned(),
+                        };
                         let line = format!("{name} · {} steps · {used}", steps.len());
                         one(line, Some(SEQUENCE + index))
                     })
@@ -18346,6 +18372,22 @@ fn saved_sequences_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         sequence_choice(ui, path, index)?;
     }
 }
+/// Build Delete's exact list of affected controls and steps along with its proposed config.
+fn preview_prompt_sequence_delete(
+    config: &mappings::Config,
+    name: &str,
+) -> Result<(mappings::Config, Vec<String>)> {
+    use crate::actions::{Action, Step};
+    let names = |action: &Action| matches!(action, Action::SavedSequence(n) if n == name);
+    let mut users = mappings::uses_of(config, &names);
+    let mut next = config.clone();
+    mappings::clear_uses(&mut next, &names).map_err(stage("validation"))?;
+    let sends = |step: &Step| matches!(step, Step::NextPrompt(n) if n == name);
+    users.extend(mappings::drop_steps(&mut next, &sends).map_err(stage("validation"))?);
+    next.sequences.retain(|(n, _)| n != name);
+    Ok((next, users))
+}
+
 /// One row of Saved prompt sequences (v7.7 ticket 152: also a row of 4 Prompts): sequence
 /// `index`, then New sequence.
 fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
@@ -18424,12 +18466,7 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 // sequence in one atomic save.
                 let gone = Action::SavedSequence(name.clone());
                 let names = |a: &Action| *a == gone;
-                let mut users = mappings::uses_of(&config, &names);
-                // v7.9 ticket 128: its next-prompt: steps go too, listed with the rest.
-                let mut next = config.clone();
-                mappings::clear_uses(&mut next, &names).map_err(stage("validation"))?;
-                let sends = |s: &crate::actions::Step| matches!(s, crate::actions::Step::NextPrompt(n) if *n == name);
-                users.extend(mappings::drop_steps(&mut next, &sends).map_err(stage("validation"))?);
+                let (next, users) = preview_prompt_sequence_delete(&config, &name)?;
                 if question(
                     ui,
                     &format!(
@@ -18442,7 +18479,6 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 {
                     return Ok(());
                 }
-                next.sequences.retain(|(n, _)| *n != name);
                 mappings::save_config(path, &next).map_err(stage("config save"))?;
                 if !users.is_empty() {
                     ui.applied().map_err(stage("controller I/O"))?;
@@ -41382,6 +41418,98 @@ mod tests {
             saved.mappings[0].action,
             Action::Sequence(vec![Step::Wait(100)])
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prompt_sequence_rows_count_the_uses_listed_by_delete() {
+        use crate::actions::{Action, Step, Target};
+        use Key::*;
+        let (dir, mut ui, _, _) = configure_session("prompt-sequence-uses");
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::load_config(&path).unwrap();
+        config.sequences = ["standup", "unused", "shared"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name.into(),
+                    vec![Action::Prompt {
+                        file: "review".into(),
+                        target: Target::Agent("claude".into()),
+                        enter: false,
+                    }],
+                )
+            })
+            .collect();
+        let next = |name: &str| Step::NextPrompt(name.into());
+        config.step_sequences = vec![("daily".into(), vec![next("standup")])];
+        let mapped = |note, action| {
+            Mapping::new_action(
+                Control::from_note(10, note).unwrap(),
+                mappings::Input::Pad,
+                action,
+            )
+            .unwrap()
+        };
+        config.mappings = vec![
+            mapped(
+                36,
+                Action::Sequence(vec![next("shared"), next("shared"), Step::Wait(100)]),
+            ),
+            mapped(37, Action::SavedSequence("shared".into())),
+        ];
+        config.profiles = vec![mappings::Profile {
+            name: "Orca".into(),
+            apps: vec!["orca.desktop".into()],
+            mappings: vec![mapped(
+                38,
+                Action::PressSequence(vec![next("shared"), Step::Wait(100)]),
+            )],
+        }];
+        mappings::save_config(&path, &config).unwrap();
+        let before = config_bytes(&path);
+        ui.tab = 3; // 4 Prompts
+        ui.read_view(None);
+        let rows = |ui: &Terminal| {
+            ui.tab_panes(3, 80, usize::MAX)
+                .into_iter()
+                .find(|(title, _)| title.starts_with("Saved prompt sequences"))
+                .unwrap()
+                .1
+                .into_iter()
+                .map(|(lines, _)| lines[0].trim().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows(&ui),
+            [
+                "standup · 1 steps · used by 1",
+                "unused · 1 steps · not used",
+                "shared · 1 steps · used by 3"
+            ]
+        );
+
+        let mut dialog = Script {
+            keys: [Down, Down, Enter, Enter].into(),
+            ..Default::default()
+        };
+        sequence_choice(&mut dialog, &path, 2).unwrap(); // Delete shared, then Cancel.
+        let confirm = dialog
+            .screens
+            .iter()
+            .find(|s| s.contains("Delete sequence shared?"))
+            .unwrap();
+        for usage in ["Note ch10 #37", "step 1, 2", "profile Orca:"] {
+            assert!(confirm.contains(usage), "{confirm}");
+        }
+        assert_eq!(config_bytes(&path), before);
+
+        config
+            .step_sequences
+            .push(("later".into(), vec![next("unused")]));
+        mappings::save_config(&path, &config).unwrap();
+        ui.read_view(None);
+        assert_eq!(rows(&ui)[1], "unused · 1 steps · used by 1");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
