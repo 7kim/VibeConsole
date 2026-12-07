@@ -58,6 +58,10 @@ _Avoid_: Velocity press, strong press
 Overrides to mappings that apply while one app has focus.
 _Avoid_: App mode, app profile set
 
+**Override**:
+One entry in a profile: a context and the mapping that replaces the program's own there while the app has focus.
+_Avoid_: Exception, app mapping
+
 **Step sequence**:
 A named list of steps (keys, waits, prompts, other sequences) one control runs in order.
 _Avoid_: Macro, script
@@ -77,8 +81,12 @@ Where an agent lives: tmux, Orca, herdr or a Codex app-server.
 _Avoid_: Backend, provider
 
 **Agent state**:
-What an agent is doing as its lights show it: needs a decision, needs input, thinking or finished.
+What an agent is doing, one value per agent read by every page and light: needs a decision, needs input, thinking, finished, idle, not running or unknown.
 _Avoid_: Status (alone), agent mode
+
+**Hook report**:
+The state an agent's hook writes each time the agent changes state; cleared at every boot.
+_Avoid_: Ping, heartbeat
 
 ## Running
 
