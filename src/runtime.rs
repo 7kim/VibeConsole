@@ -149,7 +149,7 @@ fn extension_dir() -> Result<PathBuf> {
     Ok(base.join("gnome-shell/extensions").join(EXTENSION_UUID))
 }
 fn service() -> &'static str {
-    "# Managed by VibeConsole\n[Unit]\nDescription=VibeConsole controller shortcuts\nAfter=graphical-session.target pipewire.service wireplumber.service\nPartOf=graphical-session.target\n\n[Service]\nType=simple\nExecStart=\"%h/.local/bin/vibeconsole\" daemon\nRestart=no\n# SIGTERM goes to the main process only, so its handled shutdown restores controller feedback\nKillMode=mixed\nTimeoutStopSec=15\n\n[Install]\nWantedBy=graphical-session.target\n"
+    "# Managed by VibeConsole\n[Unit]\nDescription=VibeConsole controller shortcuts\nAfter=graphical-session.target pipewire.service wireplumber.service\nPartOf=graphical-session.target\n\n[Service]\nType=simple\nExecStart=\"%h/.local/bin/vibeconsole\" daemon\nRestart=no\n# SIGTERM goes to the main process only, so its handled shutdown restores controller feedback\nKillMode=mixed\nTimeoutStopSec=45\n\n[Install]\nWantedBy=graphical-session.target\n"
 }
 fn managed(path: &Path) -> Result<()> {
     if path.exists() && !fs::read_to_string(path)?.starts_with("# Managed by VibeConsole\n") {
@@ -2619,6 +2619,22 @@ mod tests {
                 .contains(&format!("\"uuid\": \"{EXTENSION_UUID}\""))
         );
         assert!(EXTENSION_FILES[1].1.contains("org.vibeconsole.Windows"));
+    }
+
+    /// v7.9 ticket 200: the written unit gives quit's app-server stop (5 s interrupt, SIGKILL
+    /// 30 s after SIGTERM) 45 s; every other line stays word for word.
+    #[test]
+    fn written_unit_gives_the_app_server_stop_45_seconds() {
+        let dir = std::env::temp_dir().join(format!("vibeconsole-unit45-{}", std::process::id()));
+        let path = dir.join("systemd/user/vibeconsole.service");
+        write_unit_at(&path, |_| Ok(())).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            written.replace("\nTimeoutStopSec=45\n", "\nTimeoutStopSec=15\n"),
+            "# Managed by VibeConsole\n[Unit]\nDescription=VibeConsole controller shortcuts\nAfter=graphical-session.target pipewire.service wireplumber.service\nPartOf=graphical-session.target\n\n[Service]\nType=simple\nExecStart=\"%h/.local/bin/vibeconsole\" daemon\nRestart=no\n# SIGTERM goes to the main process only, so its handled shutdown restores controller feedback\nKillMode=mixed\nTimeoutStopSec=15\n\n[Install]\nWantedBy=graphical-session.target\n"
+        );
+        assert!(written.contains("\nTimeoutStopSec=45\n"));
     }
 
     /// v8 ticket 117: the unit starts after the desktop session is up, and reinstalling
