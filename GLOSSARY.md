@@ -9,7 +9,7 @@ A controller VibeConsole reads: the Akai MPK mini, another MIDI device, or the X
 _Avoid_: Gamepad, hardware, controller (for a MIDI device)
 
 **Program**:
-A numbered set of mappings on a device, in slots 1 to 8. Akai slot 8 is the piano.
+A numbered set of mappings on the Akai or the Xbox controller, in slots 1 to 8, which may belong to a project. Akai slot 8 is the piano. Other MIDI devices have no programs.
 _Avoid_: Bank, preset
 
 **Layer**:
@@ -89,7 +89,7 @@ The state an agent's hook writes each time the agent changes state; cleared at e
 _Avoid_: Ping, heartbeat
 
 **Project**:
-A name and a folder for one piece of work, grouping its agents, prompts, light colour and Xbox program.
+A name and a folder for one piece of work, grouping its agents, prompts, light colour and up to one program on each device.
 _Avoid_: Workspace (that is Orca's), repo, folder (alone)
 
 ## Running
