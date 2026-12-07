@@ -3477,6 +3477,11 @@ impl Terminal {
                         "History… · put back one of the last 10 saves".into(),
                         Some(24),
                     ),
+                    // v7.9 ticket 205: the way out of "changed outside this session".
+                    one(
+                        "Reload from disk · take in a change made outside this session".into(),
+                        Some(25),
+                    ),
                     (vec![String::new()], None),
                     (
                         vec!["━━ Start over (asks first, keeps a backup)".into()],
@@ -8177,6 +8182,19 @@ impl Terminal {
         }
         Ok(())
     }
+    /// v7.9 ticket 205: Mappings › Reload from disk takes in a config another process
+    /// changed. A transition: held keys are released first; the list, idle feedback and the
+    /// Flow setting follow the file (the app profile is read from it); resuming goes through
+    /// its usual checks. A config that doesn't load changes nothing.
+    fn reload_config(&mut self, path: &Path, current: &mut Vec<Mapping>) -> Result<()> {
+        self.suspend()?;
+        let config = vibeconsole_core::config::reload(path).map_err(stage("file I/O"))?;
+        self.idle = config.idle_for(self.context);
+        self.start_flow_enabled = config.start_flow;
+        *current = config.mappings;
+        self.notice = "Reloaded the saved configuration from disk.".into();
+        Ok(())
+    }
     /// Resuming runs only what is saved: `mappings` (and idle) must match the file.
     fn saved_unchanged(&self, mappings: &[Mapping]) -> Result<()> {
         let config = mappings::load_config(&self.path)?;
@@ -8184,7 +8202,7 @@ impl Terminal {
             || config.idle_for(self.context) != self.idle
         {
             return Err(
-                "validation: saved configuration changed outside this session; reload before running"
+                "validation: saved configuration changed outside this session; reload before running (Mappings › Reload from disk)"
                     .into(),
             );
         }
@@ -21178,6 +21196,7 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
                 Ok(())
             })(),
             20 => ui.menu_fires(false, |ui| rename_xbox_program(ui, path)),
+            25 => ui.reload_config(path, &mut current),
             15 => (|| {
                 if !reset_confirmation(&mut ui)? {
                     return Ok(());
@@ -21210,7 +21229,7 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
         };
         let resumes = matches!(
             command,
-            0 | 6 | 7 | 8 | 9 | 14 | 17 | 19 | 20 | 23 | 24 | SETTING..
+            0 | 6 | 7 | 8 | 9 | 14 | 17 | 19 | 20 | 23 | 24 | 25 | SETTING..
         );
         // v7.9 ticket 173 (174): what these commands saved is the session's list now, so
         // resuming is a transition, never a stale set; a change by another process isn't
@@ -25231,7 +25250,7 @@ mod tests {
         ids.sort();
         ids.dedup();
         let commands = [
-            0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 19, 20, 21, 23, 24,
+            0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 19, 20, 21, 23, 24, 25,
         ];
         // v7.8 ticket 47: 13 is 3 Agents › Agent installer.
         let settings = [0, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14].map(|row| SETTING + row);
@@ -43087,6 +43106,77 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ui.run_label(), "PAUSED (controller I/O failed)");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 205: after another process changed the config, saving and resuming refuse
+    /// and name the Reload row; Mappings › Reload from disk releases a held key, takes the
+    /// file in as the session's list, and then resuming and saving work again.
+    #[test]
+    fn reload_takes_in_a_change_made_outside_the_session() {
+        let (dir, mut ui, _ran, [_, down, _, shift]) = configure_session("reload-outside");
+        let path = dir.join("mappings.tsv");
+        let mut current = mappings::load_config(&path).unwrap().mappings;
+        let row = (ui.tab_panes(1, 120, 0).into_iter())
+            .flat_map(|(_, entries)| entries)
+            .find(|(lines, _)| lines[0].contains("Reload from disk"))
+            .expect("the Reload row on Mappings");
+        assert!(matches!(row.1, Some(Open::Command(25))), "{:?}", row.0);
+        ui.handle_events(vec![Event::Press(shift)]).unwrap();
+        assert_eq!(shifts(&ui), 1, "Shift held");
+        // Another process saves its own mappings: pad Down gone.
+        let mut theirs = mappings::load_config(&path).unwrap();
+        theirs.mappings.retain(|m| m.control != down);
+        let text = vibeconsole_core::config::text("mappings.json", &theirs).unwrap();
+        std::fs::write(dir.join("mappings.json"), &text).unwrap();
+        let named = "(Mappings › Reload from disk)";
+        let error = mappings::save_config(&path, &theirs).unwrap_err();
+        assert!(error.to_string().ends_with(named), "{error}");
+        let error = (ui.saved_unchanged(&ui.context_mappings(&current))).unwrap_err();
+        assert!(error.to_string().ends_with(named), "{error}");
+        // What the row runs (command 25), then the session's resume after it.
+        ui.reload_config(&path, &mut current).unwrap();
+        let recorded = &ui.output.as_ref().unwrap().recorded;
+        assert_eq!(
+            recorded.last(),
+            Some(&(evdev::KeyCode::KEY_LEFTSHIFT, false)),
+            "the transition released Shift"
+        );
+        assert_eq!(current, theirs.mappings, "the file's list");
+        ui.follow_own_saves(&path, &mut current).unwrap();
+        ui.saved_unchanged(&ui.context_mappings(&current)).unwrap();
+        resume(&mut ui);
+        ui.run_mappings = ui.context_mappings(&current);
+        ui.reload_keyboard().unwrap();
+        ui.handle_events(vec![Event::Press(shift)]).unwrap();
+        assert_eq!(shifts(&ui), 2, "running again on the reloaded list");
+        mappings::save_config(&path, &theirs).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 205: Reload of a config that doesn't load names its stage and changes
+    /// nothing: the session's list, idle and what it knew stay (saves still refuse).
+    #[test]
+    fn reload_of_an_invalid_config_changes_nothing() {
+        let (dir, mut ui, _ran, _) = configure_session("reload-invalid");
+        let path = dir.join("mappings.tsv");
+        let mut current = mappings::load_config(&path).unwrap().mappings;
+        let before = (current.clone(), ui.idle);
+        std::fs::write(dir.join("mappings.json"), "{ not json").unwrap();
+        let error = ui
+            .reload_config(&path, &mut current)
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("file I/O: "), "{error}");
+        assert_eq!((current, ui.idle), before);
+        let config = mappings::Config::default();
+        let refused = mappings::save_config(&path, &config)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("changed outside this session"),
+            "{refused}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
