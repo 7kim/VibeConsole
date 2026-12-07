@@ -5463,6 +5463,150 @@ mod tests {
         assert_eq!(joystick.name(Some(&p1)), "Joystick Right");
     }
 
+    /// v7.9 ticket 207: piano mappings and musical feedback (idle feedback or a mapping's)
+    /// can't be saved or loaded together, in Default, another program or an app profile:
+    /// Run, which only runs the saved config, needs no check of its own.
+    #[test]
+    fn piano_with_musical_feedback_is_refused_at_save_and_load() {
+        use super::*;
+        use serde_json::Value;
+        let root =
+            std::env::temp_dir().join(format!("vibeconsole-piano-fb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let read = |dir: &Path| -> Value {
+            serde_json::from_str(&fs::read_to_string(dir.join("mappings.json")).unwrap()).unwrap()
+        };
+        // Saves `good` in its own folder, refuses `bad` keeping the files, then writes `bad`
+        // by hand (`edit` on a valid save's mappings.json) and returns the load's error.
+        let refused = |name: &str,
+                       good: &Config,
+                       bad: &Config,
+                       valid: &Config,
+                       edit: &dyn Fn(&mut Value, &Value)| {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("mappings.tsv");
+            save_config(&path, good).unwrap();
+            let before = config_bytes(&path);
+            let saved = save_config(&path, bad).unwrap_err().to_string();
+            assert_eq!(config_bytes(&path), before, "{name}: nothing saved");
+            let good_json = read(&dir);
+            save_config(&path, valid).unwrap();
+            let mut file = read(&dir);
+            edit(&mut file, &good_json);
+            fs::write(dir.join("mappings.json"), file.to_string()).unwrap();
+            let loaded = load_config(&path).unwrap_err().to_string();
+            (saved, loaded)
+        };
+        let add_piano = |file: &mut Value, good: &Value| {
+            let piano = (good["mappings"].as_array().unwrap().iter())
+                .find(|m| m["input"] == "piano")
+                .unwrap()
+                .clone();
+            file["mappings"].as_array_mut().unwrap().push(piano);
+        };
+        for context in [0, 2] {
+            let mut piano = Mapping::new(Control::note(1, 60).unwrap(), "Shift", "hold").unwrap();
+            (piano.input, piano.context) = (Input::Piano, context);
+            let mut pad =
+                Mapping::new(Control::from_note(10, 36).unwrap(), "Ctrl+T", "hold").unwrap();
+            pad.context = context;
+            let mut good = Config::default();
+            good.mappings = vec![piano, pad];
+            // Idle feedback in the piano's program.
+            let mut bad = good.clone();
+            let tempo = Settings {
+                tempo: Some(90),
+                ..Settings::default()
+            };
+            bad.set_idle(context, tempo).unwrap();
+            let mut valid = bad.clone();
+            valid.mappings.remove(0);
+            let (saved, loaded) =
+                refused(&format!("idle-{context}"), &good, &bad, &valid, &add_piano);
+            for error in [saved, loaded] {
+                assert!(
+                    error.contains("piano context must leave musical feedback unchanged"),
+                    "{error}"
+                );
+            }
+            // A mapping's feedback in the piano's program.
+            let mut bad = good.clone();
+            bad.mappings[1].feedback.octave = Some(Octave::Offset(1));
+            let mut valid = bad.clone();
+            valid.mappings.remove(0);
+            let (saved, loaded) = refused(
+                &format!("mapping-{context}"),
+                &good,
+                &bad,
+                &valid,
+                &add_piano,
+            );
+            for error in [saved, loaded] {
+                assert!(
+                    error.contains("piano context must leave musical feedback unchanged"),
+                    "{error}"
+                );
+            }
+        }
+        // A preset holding both is refused when loaded (an older TSV config: the
+        // per-program idle test below).
+        let piano = (read(&root.join("idle-0"))["mappings"]
+            .as_array()
+            .unwrap()
+            .iter())
+        .find(|m| m["input"] == "piano")
+        .unwrap()
+        .clone();
+        let mut config = Config::default();
+        config.mappings =
+            vec![Mapping::new(Control::from_note(10, 36).unwrap(), "Ctrl+T", "hold").unwrap()];
+        config
+            .set_idle(
+                0,
+                Settings {
+                    tempo: Some(90),
+                    ..Settings::default()
+                },
+            )
+            .unwrap();
+        let preset = root.join("preset.json");
+        save_config(&preset, &config).unwrap();
+        let mut file: Value = serde_json::from_str(&fs::read_to_string(&preset).unwrap()).unwrap();
+        file["files"]["mappings.json"]["mappings"]
+            .as_array_mut()
+            .unwrap()
+            .push(piano);
+        fs::write(&preset, file.to_string()).unwrap();
+        let error = load_config(&preset).unwrap_err().to_string();
+        assert!(
+            error.contains("piano context must leave musical feedback unchanged"),
+            "{error}"
+        );
+        // An app profile can't hold a piano override (nor feedback: profiles' own test).
+        let pad = Control::from_note(10, 36).unwrap();
+        let mut good = Config::default();
+        good.mappings = vec![Mapping::new(pad, "F1", "hold").unwrap()];
+        good.profiles = vec![Profile {
+            name: "Firefox".into(),
+            apps: vec!["firefox.desktop".into()],
+            mappings: vec![Mapping::new(pad, "Ctrl+T", "hold").unwrap()],
+        }];
+        let mut bad = good.clone();
+        bad.profiles[0].mappings[0].input = Input::Piano;
+        let to_piano = |file: &mut Value, _: &Value| {
+            file["profiles"][0]["mappings"][0]["input"] = "piano".into();
+        };
+        let (saved, loaded) = refused("profile", &good, &bad, &good, &to_piano);
+        for error in [saved, loaded] {
+            assert!(
+                error.contains("overrides are pads and Xbox buttons without feedback"),
+                "{error}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn per_program_idle_migrates_preserves_mappings_and_rejects_piano_feedback() {
         let old = "vibeconsole-mappings-v4\nidle\t0\t1\ton\n";
