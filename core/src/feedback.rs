@@ -19,13 +19,13 @@ pub struct State {
 impl State {
     pub fn validate(self) -> Result<Self> {
         if !(-4..=4).contains(&self.octave) || !(1..=300).contains(&self.tempo) {
-            return Err("octave must be -4..+4 and tempo 1..300 BPM".into());
+            return Err("validation: octave must be -4..+4 and tempo 1..300 BPM".into());
         }
         Ok(self)
     }
     fn read(payload: &Payload) -> Result<Self> {
         if payload[0x13] > 8 || payload[0x14] > 1 {
-            return Err("invalid octave/arpeggiator fields".into());
+            return Err("validation: invalid octave/arpeggiator fields".into());
         }
         Self {
             octave: payload[0x13] as i8 - 4,
@@ -63,7 +63,7 @@ impl Settings {
         if self.octave.is_some_and(|n| !(-4..=4).contains(&n))
             || self.tempo.is_some_and(|n| !(1..=300).contains(&n))
         {
-            return Err("invalid feedback: octave -4..+4, tempo 1..300".into());
+            return Err("validation: invalid feedback: octave -4..+4, tempo 1..300".into());
         }
         Ok(self)
     }
@@ -95,7 +95,7 @@ impl Feedback {
         }
         .validate()?;
         if self.tempo.is_some() && self.arp == Some(false) {
-            return Err("tempo blinking requires arpeggiator On".into());
+            return Err("validation: tempo blinking requires arpeggiator On".into());
         }
         Ok(())
     }
@@ -184,7 +184,7 @@ impl Resolver {
                 .mappings
                 .iter()
                 .find(|m| m.control == *pad)
-                .ok_or("unknown active feedback owner")?;
+                .ok_or("validation: unknown active feedback owner")?;
             let feedback = mapping.feedback;
             if result.octave.is_none() {
                 result.octave = match feedback.octave {
@@ -230,12 +230,12 @@ fn program_response(frame: &[u8], slot: u8) -> Result<Payload> {
         || frame[7] != slot
         || frame[253] != 0xF7
     {
-        return Err("wrong device/program or malformed program response".into());
+        return Err("controller I/O: wrong device/program or malformed program response".into());
     }
     if frame[1..253].iter().any(|byte| *byte > 127)
         || ((frame[5] as usize) << 7 | frame[6] as usize) != 246
     {
-        return Err("invalid SysEx data/declared length".into());
+        return Err("controller I/O: invalid SysEx data/declared length".into());
     }
     let payload: Payload = frame[8..253].try_into()?;
     State::read(&payload)?;
@@ -248,11 +248,11 @@ fn write_message(payload: &Payload) -> Result<Vec<u8>> {
 
 fn program_write_message(slot: u8, payload: &Payload) -> Result<Vec<u8>> {
     if slot > 8 {
-        return Err("program slot must be 0–8".into());
+        return Err("validation: program slot must be 0–8".into());
     }
     State::read(payload)?;
     if payload.iter().any(|byte| *byte > 127) {
-        return Err("payload must contain 7-bit data".into());
+        return Err("validation: payload must contain 7-bit data".into());
     }
     let mut message = vec![0xF0, 0x47, 0x7F, 0x49, 0x64, 1, 118, slot];
     message.extend(payload);
@@ -285,14 +285,14 @@ impl Owned {
             .enumerate()
             .any(|(i, byte)| !OFFSETS.contains(&i) && *byte != self.last[i])
         {
-            return Err("controller preset/settings changed externally; refusing stale feedback/restoration".into());
+            return Err("controller I/O: controller preset/settings changed externally; refusing stale feedback/restoration".into());
         }
         for (i, offset) in OFFSETS.iter().enumerate() {
             if self.mask[i]
                 && fresh[*offset] != self.last[*offset]
                 && !(self.uncertain && fresh[*offset] == self.previous[*offset])
             {
-                return Err("controller state conflict: an owned field changed externally; paused without overwriting it".into());
+                return Err("controller I/O: controller state conflict: an owned field changed externally; paused without overwriting it".into());
             }
         }
         let mut next = fresh;
@@ -338,11 +338,11 @@ impl Owned {
 
 trait Transport {
     fn stored_program(&mut self, _slot: u8) -> Result<Payload> {
-        Err("stored-program queries unavailable".into())
+        Err("controller I/O: stored-program queries unavailable".into())
     }
     /// v7.7 ticket 270: load stored program `slot` (1–8) into RAM, as /prog-select does.
     fn select_stored(&mut self, _slot: u8) -> Result<()> {
-        Err("program selection unavailable".into())
+        Err("controller I/O: program selection unavailable".into())
     }
     fn read(&mut self) -> Result<Payload>;
     fn write(&mut self, payload: &Payload) -> Result<()>;
@@ -385,7 +385,7 @@ impl Programs for Hardware {
 
     fn read_slot(&mut self, slot: u8) -> Result<Payload> {
         if slot > 8 {
-            return Err("program slot must be 0–8".into());
+            return Err("validation: program slot must be 0–8".into());
         }
         while self.replies.try_recv().is_ok() {}
         let mut query = QUERY;
@@ -394,7 +394,10 @@ impl Programs for Hardware {
         let frame = self
             .replies
             .recv_timeout(Duration::from_secs(2))
-            .map_err(|e| format!("Program {slot} query failed: {e}"))?
+            .map_err(|e| {
+                let (stage, e) = crate::split_stage(&e, "controller I/O");
+                format!("{stage}: Program {slot} query failed: {e}")
+            })?
             .map_err(io::Error::other)?;
         program_response(&frame, slot)
     }
@@ -407,7 +410,7 @@ impl Programs for Hardware {
 }
 fn selection_message(slot: u8) -> Result<[u8; 9]> {
     if !(1..=8).contains(&slot) {
-        return Err("stored program must be 1–8".into());
+        return Err("validation: stored program must be 1–8".into());
     }
     Ok([0xf0, 0x47, 0x7f, 0x49, 0x62, 0, 1, slot, 0xf7])
 }
@@ -415,7 +418,7 @@ fn select_program(transport: &mut impl Programs, context: u8) -> Result<Payload>
     let slot = context
         .checked_add(1)
         .filter(|n| *n <= 8)
-        .ok_or("mapping context must be 0–7")?;
+        .ok_or("validation: mapping context must be 0–7")?;
     let expected = transport.read_slot(slot)?;
     transport.select_slot(slot)?;
     if transport.read_slot(0)? != expected {
@@ -471,7 +474,7 @@ fn program_name(payload: &Payload) -> String {
 }
 fn name_bytes(name: &str) -> Result<[u8; 16]> {
     if name.trim().is_empty() || name.len() > 16 || !name.bytes().all(|b| (32..=126).contains(&b)) {
-        return Err("Use 1–16 printable ASCII characters; name cannot be blank".into());
+        return Err("validation: Use 1–16 printable ASCII characters; name cannot be blank".into());
     }
     let mut bytes = [0; 16];
     bytes[..name.len()].copy_from_slice(name.as_bytes());
@@ -483,13 +486,15 @@ fn rename_program(transport: &mut impl Programs, slot: u8, name: &str) -> Result
     let mut payload = transport.read_slot(slot)?;
     payload[..16].copy_from_slice(&name);
     transport.write_slot(slot, &payload).map_err(|e| {
-        format!("Rename write uncertain: {e}; read the stored preset before retrying")
+        let (stage, e) = crate::split_stage(&e, "controller I/O");
+        format!("{stage}: Rename write uncertain: {e}; read the stored preset before retrying")
     })?;
-    let readback = transport
-        .read_slot(slot)
-        .map_err(|e| format!("Rename readback failed; stored name uncertain: {e}"))?;
+    let readback = transport.read_slot(slot).map_err(|e| {
+        let (stage, e) = crate::split_stage(&e, "controller I/O");
+        format!("{stage}: Rename readback failed; stored name uncertain: {e}")
+    })?;
     if readback != payload {
-        return Err("Rename readback mismatch; stored name uncertain".into());
+        return Err("controller I/O: Rename readback mismatch; stored name uncertain".into());
     }
     Ok(())
 }
@@ -535,9 +540,9 @@ fn change_knob_mode(
     let slot = context
         .checked_add(1)
         .filter(|n| *n <= 8)
-        .ok_or("program must be 1–8")?;
+        .ok_or("validation: program must be 1–8")?;
     if !(1..=8).contains(&knob) {
-        return Err("knob must be 1–8".into());
+        return Err("validation: knob must be 1–8".into());
     }
     (|| {
         let original = hardware.read_slot(slot)?;
@@ -549,7 +554,10 @@ fn change_knob_mode(
         }
         let offset = 0x54 + 20 * usize::from(knob - 1);
         if original[offset + 1] != cc || original[offset] > 1 {
-            return Err("knob CC or mode differs from the observed program; retry learning".into());
+            return Err(
+                "validation: knob CC or mode differs from the observed program; retry learning"
+                    .into(),
+            );
         }
         let mut next = original;
         next[offset] = u8::from(relative);
@@ -559,11 +567,11 @@ fn change_knob_mode(
         let changed = (|| -> Result<()> {
             hardware.write_slot(slot, &next)?;
             if hardware.read_slot(slot)? != next {
-                return Err("stored knob-mode readback mismatch".into());
+                return Err("controller I/O: stored knob-mode readback mismatch".into());
             }
             hardware.write_slot(0, &next)?;
             if hardware.read_slot(0)? != next {
-                return Err("RAM knob-mode readback mismatch".into());
+                return Err("controller I/O: RAM knob-mode readback mismatch".into());
             }
             Ok(())
         })();
@@ -572,32 +580,35 @@ fn change_knob_mode(
                 hardware.write_slot(slot, &original)?;
                 hardware.write_slot(0, &original)?;
                 if hardware.read_slot(slot)? != original || hardware.read_slot(0)? != original {
-                    return Err("restoration readback mismatch".into());
+                    return Err("controller I/O: restoration readback mismatch".into());
                 }
                 Ok(())
             })();
-            return Err(
-                format!("Knob mode change failed: {error}; restore result: {restored:?}").into(),
-            );
+            let (stage, error) = crate::split_stage(&error, "controller I/O");
+            return Err(format!(
+                "{stage}: Knob mode change failed: {error}; restore result: {restored:?}"
+            )
+            .into());
         }
         Ok(next)
     })()
 }
 
 // The feedback worker must be finished before borrowing its single response stream.
+/// v7.9 ticket 206: every error it returns is staged, "controller I/O" unless it names one.
 fn with_programs<T>(
     input: &mut midi::Input,
     operation: impl FnOnce(&mut Hardware) -> Result<T>,
 ) -> Result<T> {
-    let output = input.output()?;
+    let output = input.output().map_err(crate::staged("controller I/O"))?;
     let replies = input
         .sysex
         .take()
-        .ok_or("controller response stream already owned")?;
+        .ok_or("controller I/O: controller response stream already owned")?;
     let mut hardware = Hardware { output, replies };
     let result = operation(&mut hardware);
     input.sysex = Some(hardware.replies);
-    result
+    result.map_err(crate::staged("controller I/O"))
 }
 pub fn select(input: &mut midi::Input, context: u8) -> Result<Payload> {
     with_programs(input, |hardware| select_program(hardware, context))
@@ -627,7 +638,9 @@ fn apply(
     ));
     let readback = transport.read()?;
     if readback != next {
-        return Err("controller read-back mismatch; update/restoration unconfirmed".into());
+        return Err(
+            "controller I/O: controller read-back mismatch; update/restoration unconfirmed".into(),
+        );
     }
     owned.confirmed(readback);
     report(format!(
@@ -667,20 +680,20 @@ impl Controller {
         Self::start_verified(input, None)
     }
     pub fn start_verified(input: &mut midi::Input, expected: Option<Payload>) -> Result<Self> {
-        let output = input.output()?;
+        let output = input.output().map_err(crate::staged("controller I/O"))?;
         let replies = input
             .sysex
             .take()
-            .ok_or("controller response stream already owned")?;
+            .ok_or("controller I/O: controller response stream already owned")?;
         let hardware = Hardware { output, replies };
         Ok(Self::spawn_verified(hardware, expected))
     }
     pub fn start_follow(input: &mut midi::Input, selected: Option<(u8, Payload)>) -> Result<Self> {
-        let output = input.output()?;
+        let output = input.output().map_err(crate::staged("controller I/O"))?;
         let replies = input
             .sysex
             .take()
-            .ok_or("controller response stream already owned")?;
+            .ok_or("controller I/O: controller response stream already owned")?;
         Ok(Self::spawn_worker(
             Hardware { output, replies },
             selected.map(|(_, p)| p),
@@ -716,10 +729,10 @@ impl Controller {
         struct Lost;
         impl Transport for Lost {
             fn read(&mut self) -> Result<Payload> {
-                Err("device unplugged".into())
+                Err("controller I/O: device unplugged".into())
             }
             fn write(&mut self, _: &Payload) -> Result<()> {
-                Err("device unplugged".into())
+                Err("controller I/O: device unplugged".into())
             }
         }
         Self::spawn(Lost)
@@ -760,8 +773,9 @@ impl Controller {
             let mut original = match transport.read() {
                 Ok(payload) => payload,
                 Err(error) => {
+                    let (stage, error) = crate::split_stage(&error, "controller I/O");
                     let _ = sender.send(Notice::Failed(format!(
-                        "Snapshot rejected: {error}; no update sent"
+                        "{stage}: Snapshot rejected: {error}; no update sent"
                     )));
                     return Ok("No owned hardware fields to restore".into());
                 }
@@ -867,7 +881,9 @@ impl Controller {
                         if follow {
                             lock.lock().unwrap().abandon = true;
                         }
-                        let _ = sender.send(Notice::Failed(format!("Feedback failed: {error}")));
+                        let (stage, error) = crate::split_stage(&error, "controller I/O");
+                        let _ = sender
+                            .send(Notice::Failed(format!("{stage}: Feedback failed: {error}")));
                     }
                     break;
                 }
@@ -940,7 +956,7 @@ impl Controller {
                 Notice::Status(text) => self.status = text,
                 Notice::Failed(error) => {
                     self.status = error.clone();
-                    return Err(error.into());
+                    return Err(crate::staged("controller I/O")(error)); // v7.9 ticket 206
                 }
             }
         }
@@ -964,8 +980,10 @@ impl Controller {
         match self.worker.take() {
             Some(worker) => worker
                 .join()
-                .map_err(|_| "Feedback worker failed; hardware restoration unconfirmed")?
-                .map_err(Into::into),
+                .map_err(
+                    |_| "controller I/O: Feedback worker failed; hardware restoration unconfirmed",
+                )?
+                .map_err(crate::staged("controller I/O")),
             None => Ok("Controller worker already closed".into()),
         }
     }
