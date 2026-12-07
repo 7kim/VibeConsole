@@ -271,6 +271,8 @@ const LINK_TEST: Duration = Duration::from_secs(3);
 const KNOB_WAITS: &str = "ready: turn one knob; the 3 s start with its first report";
 const AKAI_PRESSES: usize = 10;
 
+type OrcaWorkspaceProbe = Box<dyn FnOnce() -> Option<bool> + Send>;
+
 trait Ui {
     fn draw(&mut self, text: &str) -> Result<()>;
     fn key(&mut self) -> Result<Option<Key>>;
@@ -389,6 +391,10 @@ trait Ui {
     /// aplay); unavailable unless the real terminal provides it.
     fn run(&mut self, _args: &[&str]) -> Result<String> {
         Err("unavailable here".into())
+    }
+    fn orca_workspace_probe(&mut self, args: &[&str; 9]) -> OrcaWorkspaceProbe {
+        let answer = orca_workspace_answer(self.run(args));
+        Box::new(move || answer)
     }
     /// v7 ticket 130: whether VibeConsole's Xbox light rule is installed.
     fn light_rule(&self) -> bool {
@@ -8902,6 +8908,31 @@ impl Ui for Terminal {
         #[cfg(not(test))]
         (crate::gamepad::run_program())(args)
     }
+    fn orca_workspace_probe(&mut self, args: &[&str; 9]) -> OrcaWorkspaceProbe {
+        #[cfg(test)]
+        {
+            let answer = orca_workspace_answer(Ui::run(self, args));
+            let delay = self
+                .script
+                .as_ref()
+                .and_then(|play| play.orca_delays.get(args[7]))
+                .copied();
+            Box::new(move || {
+                if let Some(delay) = delay {
+                    std::thread::sleep(delay);
+                }
+                answer
+            })
+        }
+        #[cfg(not(test))]
+        {
+            let args = args.map(str::to_owned);
+            Box::new(move || {
+                let args = args.each_ref().map(String::as_str);
+                orca_workspace_answer((crate::gamepad::run_program())(&args))
+            })
+        }
+    }
     fn light_rule(&self) -> bool {
         crate::gamepad::light_rule_installed()
     }
@@ -11013,11 +11044,12 @@ fn save_changed_agent_folders(
     Ok(())
 }
 
-/// v7.9 tickets 126, 194: one check per visit, repeated when the distinct resolved folders
+/// v7.9 tickets 126, 194, 195: one check per visit, repeated when the distinct resolved folders
 /// from the Orca agents change.
 struct OrcaFolderCheck {
     folders: BTreeSet<String>,
-    refused: std::result::Result<BTreeSet<String>, String>,
+    refused: BTreeSet<String>,
+    unchecked: Option<String>,
 }
 
 impl OrcaFolderCheck {
@@ -11030,15 +11062,19 @@ impl OrcaFolderCheck {
             .collect();
         previous
             .filter(|check| check.folders == folders)
-            .unwrap_or_else(|| Self {
-                refused: refused_orca_folders(ui, &folders),
-                folders,
+            .unwrap_or_else(|| {
+                let (refused, unchecked) = check_orca_folders(ui, &folders);
+                Self {
+                    folders,
+                    refused,
+                    unchecked,
+                }
             })
     }
 
     fn mark(&self, host: mappings::Host, folder: Option<&str>) -> &'static str {
         if host == mappings::Host::Orca
-            && matches!((&self.refused, folder), (Ok(refused), Some(folder)) if refused.contains(folder))
+            && folder.is_some_and(|folder| self.refused.contains(folder))
         {
             " · ⚠ folder isn't an Orca workspace"
         } else {
@@ -11047,51 +11083,102 @@ impl OrcaFolderCheck {
     }
 
     fn notice(&self) -> Option<String> {
-        self.refused
+        self.unchecked
             .as_ref()
-            .err()
             .map(|why| format!("Orca folders weren't checked: {why}"))
     }
 }
 
-/// v7.9 ticket 126: the folders Orca refuses, one ask per folder; changes
-/// nothing. The first ask Orca doesn't answer ends it with why, so a list waits at most one
-/// 3 s time limit for a stopped Orca.
-fn refused_orca_folders(
+const ORCA_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+const ORCA_NO_ANSWER: &str = "Orca didn't answer (is it running?)";
+
+/// One request per folder, with one deadline for the entire list.
+fn check_orca_folders(
     ui: &mut impl Ui,
     folders: &BTreeSet<String>,
-) -> std::result::Result<BTreeSet<String>, String> {
+) -> (BTreeSet<String>, Option<String>) {
     let mut refused = BTreeSet::new();
+    if folders.is_empty() {
+        return (refused, None);
+    }
+    let program = match orca_workspace_program() {
+        Ok(program) => program,
+        Err(error) => return (refused, Some(error.to_string())),
+    };
+    let deadline = Instant::now() + ORCA_CHECK_TIMEOUT;
+    let (send, recv) = std::sync::mpsc::channel();
     for folder in folders {
-        // ponytail: one ask after another; a slow but answering Orca waits up to
-        // 3 s per distinct folder. Ask in threads if users get many folders.
-        if !orca_workspace(ui, folder).map_err(|e| e.to_string())? {
-            refused.insert(folder.clone());
+        let worktree = format!("path:{folder}");
+        let probe =
+            ui.orca_workspace_probe(&orca_workspace_args(&program, &worktree, "--signal=KILL"));
+        let send = send.clone();
+        let folder = folder.clone();
+        // A failed spawn or an expired command contributes no answer.
+        let _ = std::thread::Builder::new().spawn(move || {
+            if Instant::now() < deadline
+                && let Some(has_workspace) = probe()
+                && Instant::now() < deadline
+            {
+                let _ = send.send((folder, has_workspace));
+            }
+        });
+    }
+    drop(send);
+    let mut answered = 0;
+    for _ in folders {
+        let Ok((folder, has_workspace)) =
+            recv.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        else {
+            break;
+        };
+        answered += 1;
+        if !has_workspace {
+            refused.insert(folder);
         }
     }
-    Ok(refused)
+    let unchecked = if answered == folders.len() {
+        None
+    } else if answered == 0 {
+        Some(ORCA_NO_ANSWER.to_owned())
+    } else {
+        Some("some workspace requests got no reply".into())
+    };
+    (refused, unchecked)
 }
 
 /// v7.9 ticket 67: whether Orca has `folder` as a workspace (`orca worktree show`, 3 s at
 /// most, through the injected runner; the folder is one argument). Ok(false): Orca refused
 /// it; Err: Orca couldn't be asked.
 fn orca_workspace(ui: &mut impl Ui, folder: &str) -> Result<bool> {
-    #[cfg(test)]
-    let program = String::from("orca"); // scripted runners never start it
-    #[cfg(not(test))]
-    let program = crate::actions::orca_program()?;
+    let program = orca_workspace_program()?;
     let worktree = format!("path:{folder}");
-    let (output, succeeded) = match ui.run(&[
+    orca_workspace_answer(ui.run(&orca_workspace_args(&program, &worktree, "--kill-after=1")))
+        .ok_or_else(|| ORCA_NO_ANSWER.into())
+}
+
+fn orca_workspace_program() -> Result<String> {
+    #[cfg(test)]
+    return Ok("orca".into()); // scripted runners never start it
+    #[cfg(not(test))]
+    crate::actions::orca_program()
+}
+
+fn orca_workspace_args<'a>(program: &'a str, worktree: &'a str, signal: &'a str) -> [&'a str; 9] {
+    [
         "timeout",
-        "--kill-after=1",
+        signal,
         "3",
-        &program,
+        program,
         "worktree",
         "show",
         "--worktree",
-        &worktree,
+        worktree,
         "--json",
-    ]) {
+    ]
+}
+
+fn orca_workspace_answer(reply: Result<String>) -> Option<bool> {
+    let (output, succeeded) = match reply {
         Ok(output) => (output, true),
         Err(error) => (error.to_string(), false),
     };
@@ -11099,11 +11186,11 @@ fn orca_workspace(ui: &mut impl Ui, folder: &str) -> Result<bool> {
     let json = output.strip_prefix("timeout: ").unwrap_or(&output);
     let reply: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
     if reply["ok"] == false && reply["error"]["code"] == "selector_not_found" {
-        Ok(false)
+        Some(false)
     } else if succeeded && reply["ok"] == true {
-        Ok(true)
+        Some(true)
     } else {
-        Err("Orca didn't answer (is it running?)".into())
+        None
     }
 }
 
@@ -21367,7 +21454,7 @@ mod tests {
                     args,
                     [
                         "timeout",
-                        "--kill-after=1",
+                        "--kill-after=1" | "--signal=KILL",
                         "3",
                         "orca",
                         "worktree",
@@ -36773,7 +36860,10 @@ mod tests {
                 );
             } else {
                 // The newly saved folder is checked when the Agents list returns.
-                assert_eq!(&ui.ran[1..], [show]);
+                assert_eq!(
+                    &ui.ran[1..],
+                    [show.replace("--kill-after=1", "--signal=KILL")]
+                );
             }
             ui.screens.join("\n----\n")
         };
@@ -36855,7 +36945,7 @@ mod tests {
             "{shown:?}"
         );
         let show = |folder: &str| {
-            format!("timeout --kill-after=1 3 orca worktree show --worktree path:{folder} --json")
+            format!("timeout --signal=KILL 3 orca worktree show --worktree path:{folder} --json")
         };
         // Once per folder, once per visit: a redraw on the same visit asks nothing.
         rows(&mut ui);
@@ -36892,11 +36982,78 @@ mod tests {
         );
         assert_eq!(
             ui.script.as_ref().unwrap().ran,
-            [show(&documents)],
-            "stops at the first unanswered ask"
+            [show(&documents), show(&proj)],
+            "all folders are asked about even when none answer"
         );
         // The check saves nothing.
         assert_eq!(config_bytes(&path), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn agents_tab_checks_slow_orca_folders_with_one_deadline() {
+        let (dir, mut ui, _, _) = configure_session("orca-deadline");
+        let path = dir.join("mappings.tsv");
+        let folders = ["first", "second", "third"].map(|name| dir.join(name).display().to_string());
+        let mut config = mappings::load_config(&path).unwrap();
+        for (name, folder) in ["first", "second", "third"].into_iter().zip(&folders) {
+            let mut agent = mappings::Agent::new(name, "claude", name).unwrap();
+            agent.host = mappings::Host::Orca;
+            agent.dir = Some(folder.clone());
+            config.agents.push(agent);
+        }
+        mappings::save_config(&path, &config).unwrap();
+        let before = config_bytes(&path);
+        let mark = "⚠ folder isn't an Orca workspace";
+
+        for (third_delay, max_elapsed) in [(2, 3), (5, 4)] {
+            ui.tab = 1;
+            ui.read_view(None);
+            ui.tab = 2;
+            ui.script = Some(Play {
+                orca_refuses: Some(vec![folders[0].clone(), folders[2].clone()]),
+                orca_delays: folders
+                    .iter()
+                    .zip([2, 2, third_delay])
+                    .map(|(folder, secs)| (format!("path:{folder}"), Duration::from_secs(secs)))
+                    .collect(),
+                ..Play::default()
+            });
+            let start = Instant::now();
+            ui.read_view(None);
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(max_elapsed),
+                "folder checks took {elapsed:?}"
+            );
+            let shown = ui
+                .tab_panes(2, 300, usize::MAX)
+                .into_iter()
+                .flat_map(|(_, entries)| entries)
+                .flat_map(|(lines, _)| lines)
+                .collect::<Vec<_>>();
+            let row = |name: &str| {
+                shown
+                    .iter()
+                    .find(|line| line.trim_start().starts_with(&format!("{name} ·")))
+                    .unwrap()
+            };
+            assert!(row("first").contains(mark), "{shown:?}");
+            assert!(!row("second").contains(mark), "{shown:?}");
+            assert_eq!(row("third").contains(mark), third_delay == 2, "{shown:?}");
+            assert_eq!(
+                shown
+                    .iter()
+                    .any(|line| line.contains("Orca folders weren't checked")),
+                third_delay > 2,
+                "{shown:?}"
+            );
+            assert_eq!(ui.script.as_ref().unwrap().ran.len(), folders.len());
+            assert_eq!(config_bytes(&path), before);
+            eprintln!(
+                "Third Orca reply delayed {third_delay}s, Agents rows ready after {elapsed:?}"
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -36936,7 +37093,7 @@ mod tests {
             row.contains(mark)
         };
         let show = |folder: &str| {
-            format!("timeout --kill-after=1 3 orca worktree show --worktree path:{folder} --json")
+            format!("timeout --signal=KILL 3 orca worktree show --worktree path:{folder} --json")
         };
         // Redraw and return from an agent without editing. The list asks once per folder.
         let mut ui = Script {
@@ -36953,13 +37110,14 @@ mod tests {
         assert_eq!(ui.ran, [show(&documents), show(&project)]);
         assert_eq!(config_bytes(&path), before);
 
-        // Refusal followed by a timeout discards the marks and reports the incomplete check.
+        // An incomplete check keeps confirmed warnings and leaves unanswered folders unmarked.
         ui.keys = [Escape].into();
         ui.run_error = Some("timeout: ".into());
         agents_menu(&mut ui, &path).unwrap();
         let last = ui.screens.last().unwrap();
         assert!(last.contains("Orca folders weren't checked"), "{last}");
-        assert!(!last.contains(mark), "{last}");
+        assert!(marked(last, "on-docs"), "{last}");
+        assert!(!marked(last, "on-proj"), "{last}");
         assert_eq!(config_bytes(&path), before);
 
         // Edit on-docs, confirm the existing name, host and kind, then save a valid folder.
@@ -36978,7 +37136,7 @@ mod tests {
             [
                 show(&documents),
                 show(&project),
-                show(&work),
+                show(&work).replace("--signal=KILL", "--kill-after=1"),
                 show(&documents),
                 show(&project),
                 show(&work)
@@ -37060,7 +37218,12 @@ mod tests {
         let (_, ran) = save(&[Down, Enter], Some(&list));
         assert_eq!(
             ran,
-            [show(&documents), listed.clone(), show(&other), show(&other)]
+            [
+                show(&documents),
+                listed.clone(),
+                show(&other),
+                show(&other).replace("--kill-after=1", "--signal=KILL")
+            ]
         );
         let agents = mappings::load_config(&path).unwrap().agents;
         assert_eq!(
@@ -41538,6 +41701,7 @@ mod tests {
         /// v7.9 ticket 126: Orca answers `worktree show`, refusing these folders with its
         /// real reply; None: Orca doesn't answer.
         pub(super) orca_refuses: Option<Vec<String>>,
+        pub(super) orca_delays: BTreeMap<String, Duration>,
     }
     impl Terminal {
         pub(super) fn scripted_key(&mut self) -> Result<Option<Key>> {
