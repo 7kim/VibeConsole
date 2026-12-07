@@ -201,7 +201,11 @@ impl Motion {
                         0 => 0,
                         1..=63 => i32::from(raw),
                         65..=127 => i32::from(raw) - 128,
-                        _ => return Err("invalid relative knob tick; output paused".into()),
+                        _ => {
+                            return Err(
+                                "validation: invalid relative knob tick; output paused".into()
+                            );
+                        }
                     };
                     if ticks.signum() == i32::from(control.direction) {
                         for _ in 0..ticks.unsigned_abs() * u32::from(step) {
@@ -238,7 +242,7 @@ impl Motion {
                     hysteresis,
                 } => {
                     if value < i32::from(min) || value > i32::from(max) {
-                        return Err("joystick value outside observed calibration; paused, recalibrate this preset".into());
+                        return Err("validation: joystick value outside observed calibration; paused, recalibrate this preset".into());
                     }
                     let delta = value - i32::from(center);
                     let release = i32::from(deadzone - hysteresis);

@@ -84,7 +84,7 @@ impl Keyboard {
         for mapping in mappings {
             mapping.validate()?;
             if !seen.insert(mapping.control) {
-                return Err("duplicate assignment".into());
+                return Err("validation: duplicate assignment".into());
             }
             let keys = mapping
                 .keys
@@ -298,7 +298,7 @@ impl Keyboard {
 
     pub fn replace(&mut self, mappings: &[Mapping]) -> Result<()> {
         if self.running || !self.held.is_empty() {
-            return Err("pause and release keys before editing mappings".into());
+            return Err("validation: pause and release keys before editing mappings".into());
         }
         let mut next = Self::new(mappings)?;
         next.down = self.down.clone();
@@ -369,7 +369,7 @@ impl Keyboard {
     pub fn can_tap_control(&self, mapping: &Mapping) -> Result<()> {
         let control = mapping.control;
         if self.down.contains(&control) || self.blocked.contains(&control) {
-            return Err("control is already held or awaiting release".into());
+            return Err("validation: control is already held or awaiting release".into());
         }
         let keys = mapping
             .keys
@@ -379,7 +379,7 @@ impl Keyboard {
         if !self.assignments.iter().any(|a| {
             a.control == control && a.keys == keys && a.behavior == mapping.behavior && !a.risky
         }) {
-            return Err("assignment is not active in the keyboard".into());
+            return Err("validation: assignment is not active in the keyboard".into());
         }
         Ok(())
     }
@@ -1356,22 +1356,27 @@ impl Output {
         }
         let mut keyboard = Keyboard::new(mappings)?;
         keyboard.running = false;
-        let mut device = create_output()?;
+        // v7.9 ticket 206: the virtual keyboard's errors are staged "keyboard output".
+        let mut device = create_output().map_err(crate::staged("keyboard output"))?;
         let started = std::time::Instant::now();
         let node = loop {
             match device.enumerate_dev_nodes_blocking() {
                 Ok(mut nodes) => {
-                    if let Some(path) = nodes.next().transpose()? {
+                    if let Some(path) = nodes
+                        .next()
+                        .transpose()
+                        .map_err(crate::staged("keyboard output"))?
+                    {
                         if path.exists() {
                             break path;
                         }
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(crate::staged("keyboard output")(e)),
             }
             if started.elapsed() > Duration::from_secs(2) {
-                return Err("keyboard registration timed out".into());
+                return Err("keyboard output: keyboard registration timed out".into());
             }
             thread::sleep(Duration::from_millis(20));
         };
@@ -1402,33 +1407,36 @@ impl Output {
     }
     pub fn fire_due(&mut self) -> Result<Vec<(Control, bool)>> {
         let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
-        Ok(self.keyboard.fire_due(Instant::now(), &mut |key, down| {
+        (self.keyboard.fire_due(Instant::now(), &mut |key, down| {
             send(device, pointer, recorded, key, down)
-        })?)
+        }))
+        .map_err(crate::staged("keyboard output"))
     }
     pub fn observe(&mut self, event: Event) -> Result<Option<(Control, bool)>> {
         let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
-        Ok(self.keyboard.observe(event, &mut |key, down| {
+        (self.keyboard.observe(event, &mut |key, down| {
             send(device, pointer, recorded, key, down)
-        })?)
+        }))
+        .map_err(crate::staged("keyboard output"))
     }
     pub fn tap(&mut self, keys: &[KeyCode]) -> Result<()> {
         let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
-        Ok(self.keyboard.tap(keys, &mut |key, down| {
+        (self.keyboard.tap(keys, &mut |key, down| {
             send(device, pointer, recorded, key, down)
-        })?)
+        }))
+        .map_err(crate::staged("keyboard output"))
     }
     pub fn pause(&mut self) -> Result<()> {
         let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
         self.keyboard
-            .pause(&mut |key, down| send(device, pointer, recorded, key, down))?;
-        Ok(())
+            .pause(&mut |key, down| send(device, pointer, recorded, key, down))
+            .map_err(crate::staged("keyboard output"))
     }
     pub fn clear(&mut self) -> Result<()> {
         let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
         self.keyboard
-            .clear(&mut |key, down| send(device, pointer, recorded, key, down))?;
-        Ok(())
+            .clear(&mut |key, down| send(device, pointer, recorded, key, down))
+            .map_err(crate::staged("keyboard output"))
     }
 }
 impl Drop for Output {

@@ -4566,12 +4566,14 @@ pub fn validate_light_folders(folders: &[(String, i8)]) -> Result<()> {
 fn is_main(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name == "mappings.tsv")
 }
+/// v7.9 ticket 206: its errors are staged: "file I/O" unless they name a more exact one.
 pub fn load_config(path: &Path) -> Result<Config> {
     if is_main(path) {
         crate::config::load(path)
     } else {
         load_file(path)
     }
+    .map_err(crate::staged("file I/O"))
 }
 /// v7.7 ticket 198: a preset: the JSON format (`{`…) or an older TSV one.
 fn load_file(path: &Path) -> Result<Config> {
@@ -5131,12 +5133,15 @@ pub fn change_summary(older: &Config, newer: &Config) -> String {
     }
 }
 
+/// v7.9 ticket 206: its errors are staged: "config save" unless they name a more exact one
+/// (the rule check's "validation", another process's change as "file I/O").
 pub fn save_config(path: &Path, config: &Config) -> Result<()> {
     if is_main(path) {
         crate::config::save(path, config)
     } else {
         crate::config::save_preset(path, config)
     }
+    .map_err(crate::staged("config save"))
 }
 #[cfg(test)]
 mod tests {

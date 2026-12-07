@@ -22,7 +22,7 @@ pub fn packets(reader: impl Read) -> impl Iterator<Item = io::Result<Packet>> {
                 None => {
                     return sysex
                         .take()
-                        .map(|_| Ok(Packet::SysEx(Err("truncated SysEx".into()))));
+                        .map(|_| Ok(Packet::SysEx(Err("controller I/O: truncated SysEx".into()))));
                 }
             };
             if byte >= 0xF8 {
@@ -50,7 +50,9 @@ pub fn packets(reader: impl Read) -> impl Iterator<Item = io::Result<Packet>> {
                 if byte == 0xF0 {
                     sysex = Some(vec![byte]);
                 }
-                return Some(Ok(Packet::SysEx(Err("interrupted/malformed SysEx".into()))));
+                return Some(Ok(Packet::SysEx(Err(
+                    "controller I/O: interrupted/malformed SysEx".into(),
+                ))));
             }
             if byte == 0xF0 {
                 status = 0;
@@ -334,7 +336,7 @@ pub fn akai_only(akai: bool) -> crate::Result<()> {
     if akai {
         Ok(())
     } else {
-        Err("device-specific messages go only to the Akai MPK mini 3; this device gets none".into())
+        Err("validation: device-specific messages go only to the Akai MPK mini 3; this device gets none".into())
     }
 }
 /// v7.7 ticket 258: every real MIDI open and the Akai's USB check pass through here. A test

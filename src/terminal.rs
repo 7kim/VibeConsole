@@ -303,7 +303,7 @@ trait Ui {
         None
     }
     fn edit_file(&mut self, _path: &Path) -> Result<()> {
-        Err("editor unavailable".into())
+        Err("file I/O: editor unavailable".into())
     }
     /// v7.9 ticket 07: the prompt-writing page opens (`on`) or closes. While it is open a
     /// controller press fires nothing; one saved as Enter, Ctrl+S, Escape or Ctrl+E comes
@@ -6752,7 +6752,7 @@ impl Terminal {
         }
         self.output
             .as_ref()
-            .ok_or("keyboard is unavailable")?
+            .ok_or("keyboard output: keyboard is unavailable")?
             .keyboard
             .can_tap_control(&mapping)?;
         self.count_press(control, Some(&mapping));
@@ -6762,11 +6762,9 @@ impl Terminal {
                 Event::Press(control),
                 Event::Release(control, crate::ReleaseType::ButtonUp),
             ] {
-                let output = self.output.as_mut().ok_or("keyboard is unavailable")?;
-                if let Some((_, active)) = output
-                    .observe(event)
-                    .map_err(|e| format!("keyboard output: {e}"))?
-                {
+                let output =
+                    (self.output.as_mut()).ok_or("keyboard output: keyboard is unavailable")?;
+                if let Some((_, active)) = output.observe(event)? {
                     self.transition_mapping(control, active, Some(&mapping))
                         .map_err(|e| format!("action: {e}"))?;
                 }
@@ -6867,7 +6865,10 @@ impl Terminal {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        self.error = format!("Keyboard output failed: {error}");
+                        self.error = format!(
+                            "Keyboard output failed: {}",
+                            vibeconsole_core::unstaged(&error)
+                        );
                         self.output = None;
                         self.pause("keyboard output failed")?;
                         break;
@@ -7197,14 +7198,16 @@ impl Terminal {
                 if let Some(settings) = resolver.clear()? {
                     self.controller
                         .as_mut()
-                        .ok_or("Feedback unavailable")?
+                        .ok_or("controller I/O: Feedback unavailable")?
                         .set(settings)?;
                 }
                 self.resolver = Some(resolver);
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err("Feedback baseline timed out; select program again".into());
+                return Err(
+                    "controller I/O: Feedback baseline timed out; select program again".into(),
+                );
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -7515,7 +7518,7 @@ impl Terminal {
                 self.notice = "Controller settings changed; detecting current program. Old holds/toggles cleared.".into();
                 if !self.at_menu {
                     return Err(
-                        "Controller changed during operation; return to commands for detection"
+                        "controller I/O: Controller changed during operation; return to commands for detection"
                             .into(),
                     );
                 }
@@ -7534,7 +7537,7 @@ impl Terminal {
                 }
                 if !self.at_menu {
                     self.abandon_program()?;
-                    return Err("Controller changed during operation; configuration interrupted; return to commands for detection".into());
+                    return Err("controller I/O: Controller changed during operation; configuration interrupted; return to commands for detection".into());
                 }
                 self.resolver = None;
                 self.suspend()?;
@@ -7998,7 +8001,9 @@ impl Terminal {
             };
             if let Some(capture) = &mut self.capture {
                 if capture.len() >= 4096 {
-                    return Err("input capture limit reached; retry shorter movement".into());
+                    return Err(
+                        "validation: input capture limit reached; retry shorter movement".into(),
+                    );
                 }
                 capture.push(message);
             }
@@ -8124,7 +8129,10 @@ impl Terminal {
                 }
             }
             Some(Err(error)) => {
-                self.error = format!("Keyboard output failed: {error}");
+                self.error = format!(
+                    "Keyboard output failed: {}",
+                    vibeconsole_core::unstaged(&error)
+                );
                 self.output = None;
                 self.pause("keyboard output failed")?;
             }
@@ -8294,7 +8302,9 @@ Changing musical settings while running is unsupported.",
         if self.context_mappings(&config.mappings) != self.run_mappings
             || config.idle_for(self.context) != self.idle
         {
-            return Err("saved configuration changed/invalid; paused until reloaded".into());
+            return Err(
+                "file I/O: saved configuration changed/invalid; paused until reloaded".into(),
+            );
         }
         let xbox = self.xbox_layout_in(&config);
         if let Some(pad) = &mut self.gamepad {
@@ -8353,7 +8363,9 @@ Changing musical settings while running is unsupported.",
         if self.context_mappings(&config.mappings) != self.run_mappings
             || config.idle_for(self.context) != self.idle
         {
-            return Err("saved configuration changed/invalid; paused until reloaded".into());
+            return Err(
+                "file I/O: saved configuration changed/invalid; paused until reloaded".into(),
+            );
         }
         if self.input.is_none() {
             match self.open_input() {
@@ -9048,7 +9060,7 @@ impl Ui for Terminal {
         self.suspend()?;
         let original = self
             .original
-            .ok_or("editor needs an interactive terminal")?;
+            .ok_or("validation: editor needs an interactive terminal")?;
         // SAFETY: restore the saved terminal state only while the editor owns it.
         if unsafe { libc::tcsetattr(0, libc::TCSANOW, &original) } != 0 {
             return Err(io::Error::last_os_error().into());
@@ -9061,7 +9073,7 @@ impl Ui for Terminal {
             .unwrap_or_else(|| "nano".into());
         let editor = editor.to_string_lossy();
         let mut parts = editor.split_whitespace();
-        let program = parts.next().ok_or("editor command is empty")?;
+        let program = parts.next().ok_or("validation: editor command is empty")?;
         let result = vibeconsole_core::program(program)
             .args(parts)
             .arg(path)
@@ -9083,7 +9095,7 @@ impl Ui for Terminal {
         io::stdout().flush()?;
         self.rendered.clear();
         if !result?.success() {
-            return Err("editor exited unsuccessfully".into());
+            return Err("file I/O: editor exited unsuccessfully".into());
         }
         Ok(())
     }
@@ -9423,7 +9435,7 @@ fn program_name_prompt(ui: &mut impl Ui, label: &str) -> Result<Option<String>> 
             Some(Key::Escape) => return Ok(None),
             Some(Key::Enter) => {
                 if name.trim().is_empty() {
-                    return Err("Name cannot be blank; nothing written".into());
+                    return Err("validation: Name cannot be blank; nothing written".into());
                 }
                 return Ok(Some(name));
             }
@@ -9440,7 +9452,7 @@ fn program_name_prompt(ui: &mut impl Ui, label: &str) -> Result<Option<String>> 
             _ => {}
         }
         if name.len() > 16 {
-            return Err("Program name exceeds 16 bytes; nothing written".into());
+            return Err("validation: Program name exceeds 16 bytes; nothing written".into());
         }
     }
 }
@@ -11328,7 +11340,7 @@ fn not_saved(ui: &mut impl Ui, error: &dyn std::fmt::Display) -> Result<()> {
 fn existing_directory(dir: &str, config: &mappings::Config) -> Result<String> {
     let expanded = mappings::absolute_directory(dir, config)?;
     if !Path::new(&expanded).is_dir() {
-        return Err(format!("directory {expanded} is missing").into());
+        return Err(format!("validation: directory {expanded} is missing").into());
     }
     Ok(expanded)
 }
@@ -11427,7 +11439,7 @@ fn spoken_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         } else {
             let (path_var, _, _) = ui.lookup_env();
             if !mappings::executable_on_path(&path_var, "spd-say") {
-                return Err(format!("unavailable: {SPD_SAY_MISSING}").into());
+                return Err(format!("validation: unavailable: {SPD_SAY_MISSING}").into());
             }
             // In SPOKEN's order, so the file reads the same way each time.
             spoken.push((*word).into());
@@ -11639,7 +11651,7 @@ fn sound_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
                 .collect::<Vec<_>>();
             let what = if sink { "speaker" } else { "microphone" };
             if nodes.is_empty() {
-                return Err(format!("sound: no {what} in PipeWire").into());
+                return Err(format!("validation: sound: no {what} in PipeWire").into());
             }
             let labels = nodes
                 .iter()
@@ -11791,7 +11803,7 @@ fn pick_app(ui: &mut impl Ui) -> Result<Option<String>> {
     };
     crate::actions::desktop_id(&apps[index].1)
         .map(Some)
-        .ok_or_else(|| "that app has no desktop ID".into())
+        .ok_or_else(|| "validation: that app has no desktop ID".into())
 }
 /// Settings -> Presets (v7 tickets 25, 47): a program preset is the selected program's
 /// mappings and loads back into the selected program only; an all-programs preset is the
@@ -11881,7 +11893,7 @@ fn presets_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
                     return Ok(());
                 };
                 if !mappings::valid_profile_name(&name) {
-                    return Err("a preset name is 1–32 printable characters".into());
+                    return Err("validation: a preset name is 1–32 printable characters".into());
                 }
                 std::fs::create_dir_all(&dir)?;
                 let config = mappings::load_config(path)?;
@@ -12113,14 +12125,14 @@ fn import_profile_file(ui: &mut impl Ui, path: &Path) -> Result<()> {
         .unwrap_or_default();
     files.sort();
     if files.is_empty() {
-        return Err(format!("no .profile files in {}", dir.display()).into());
+        return Err(format!("file I/O: no .profile files in {}", dir.display()).into());
     }
     let Some(index) = choose(ui, "Import which profile file?", &files)? else {
         return Ok(());
     };
     let file = dir.join(&files[index]);
     if std::fs::metadata(&file)?.len() > 1 << 20 {
-        return Err("profile file is larger than 1 MB".into());
+        return Err("validation: profile file is larger than 1 MB".into());
     }
     let text = std::fs::read_to_string(&file)?;
     let mut config = mappings::load_config(path)?;
@@ -12657,7 +12669,7 @@ fn provision(ui: &mut impl Ui, tool: &str) -> Result<()> {
     };
     let (path_var, _, _) = ui.lookup_env();
     if !mappings::executable_on_path(&path_var, "mise") {
-        return Err(format!("mise: not found on PATH, so {tool} can't be provisioned here; install mise (mise.jdx.dev) or {tool} yourself").into());
+        return Err(format!("validation: mise: not found on PATH, so {tool} can't be provisioned here; install mise (mise.jdx.dev) or {tool} yourself").into());
     }
     if question(
         ui,
@@ -13643,7 +13655,7 @@ fn profile_menu(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
             let config = mappings::load_config(path)?;
             let mut current = config
                 .profile(name)
-                .ok_or("this profile no longer exists")?
+                .ok_or("validation: this profile no longer exists")?
                 .mappings
                 .clone();
             configure_for(ui, path, &mut current, Some(name))
@@ -13657,7 +13669,7 @@ fn profile_menu(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
                 .profiles
                 .iter_mut()
                 .find(|p| p.name == name)
-                .ok_or("this profile no longer exists")?;
+                .ok_or("validation: this profile no longer exists")?;
             if !profile.apps.contains(&app) {
                 profile.apps.push(app);
             }
@@ -13681,7 +13693,7 @@ fn profile_menu(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
             let text = mappings::export_profile(
                 config
                     .profile(name)
-                    .ok_or("this profile no longer exists")?,
+                    .ok_or("validation: this profile no longer exists")?,
             )?;
             let dir = beside(path, "profiles");
             std::fs::create_dir_all(&dir)?;
@@ -15661,7 +15673,10 @@ fn light_sources_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
                 };
                 let folder = folder.trim().trim_end_matches('/').to_owned();
                 if !Path::new(&folder).is_dir() {
-                    return Err(format!("folder {folder:?} is missing or not absolute").into());
+                    return Err(format!(
+                        "validation: folder {folder:?} is missing or not absolute"
+                    )
+                    .into());
                 }
                 // First unused octave, so a new folder is told apart by default.
                 let free = [1, -1, 2, -2, 3, -3, 4, -4]
@@ -15798,7 +15813,7 @@ fn edit_prompt_from(ui: &mut impl Ui, dir: &Path, name: &str, start: Option<&str
             return Ok(()); // Esc: the saved prompt (or none) stays
         }
         if std::fs::read(&scratch)?.iter().all(u8::is_ascii_whitespace) {
-            return Err("prompt is empty; nothing saved".into());
+            return Err("validation: prompt is empty; nothing saved".into());
         }
         std::fs::rename(&scratch, &target)?;
         Ok(())
@@ -16075,7 +16090,7 @@ fn stamp() -> Result<String> {
         libc::time(&mut now);
         let mut date = std::mem::zeroed::<libc::tm>();
         if libc::localtime_r(&now, &mut date).is_null() {
-            return Err("Cannot create reset backup timestamp".into());
+            return Err("config save: Cannot create reset backup timestamp".into());
         }
         let mut buffer = [0u8; 16];
         if libc::strftime(
@@ -16085,7 +16100,7 @@ fn stamp() -> Result<String> {
             &date,
         ) == 0
         {
-            return Err("Cannot format reset backup timestamp".into());
+            return Err("config save: Cannot format reset backup timestamp".into());
         }
         std::ffi::CStr::from_ptr(buffer.as_ptr().cast())
             .to_str()?
@@ -17905,7 +17920,7 @@ fn commit_all(
         Some(name) => {
             (mappings::load_config(path)?.profiles.into_iter())
                 .find(|p| p.name == name)
-                .ok_or("this profile no longer exists")?
+                .ok_or("validation: this profile no longer exists")?
                 .mappings
         }
         None => mappings::load(path)?,
@@ -17941,7 +17956,7 @@ fn commit_all(
                 .profiles
                 .iter_mut()
                 .find(|p| p.name == name)
-                .ok_or("this profile no longer exists")?
+                .ok_or("validation: this profile no longer exists")?
                 .mappings = next.clone();
             mappings::save_config(path, &config)?;
         }
@@ -18044,29 +18059,12 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
 
 /// Configuration failure stages (SPEC: a failure names its stage).
 /// v7.9 ticket 175 (176): "MIDI input" is MIDI's own; a failure there is a loss.
-const STAGES: [&str; 5] = [
-    "validation",
-    "controller I/O",
-    "file I/O",
-    "config save",
-    "MIDI input",
-];
+/// The stages an error names (v7.9 ticket 206: core's list, with "keyboard output").
+const STAGES: [&str; 6] = vibeconsole_core::STAGES;
 
-/// Prefixes an error with the stage it came from.
-/// An error that already names this stage keeps its one prefix (v7.9 ticket 173); a MIDI
-/// input failure keeps its own, so it still reads as a loss (ticket 175).
-fn stage<E: std::fmt::Display>(name: &'static str) -> impl Fn(E) -> Box<dyn std::error::Error> {
-    move |error| {
-        let text = error.to_string();
-        match [name, "MIDI input"]
-            .iter()
-            .any(|s| text.starts_with(&format!("{s}: ")))
-        {
-            true => text.into(),
-            false => format!("{name}: {text}").into(),
-        }
-    }
-}
+/// Prefixes an error with the stage it came from; one that names a stage keeps it (tickets
+/// 173, 175; v7.9 ticket 206: any stage, the one rule core uses too).
+use vibeconsole_core::staged as stage;
 
 /// Action families (indexes into `FAMILIES`) a control can use; others are not offered.
 fn families(input: mappings::Input) -> Vec<usize> {
@@ -18798,7 +18796,7 @@ fn save_new_prompt(
         std::fs::write(&scratch, text)?;
         match std::fs::hard_link(&scratch, dir.join(name)) {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                Err(format!("prompt {name} already exists; nothing overwritten").into())
+                Err(format!("validation: prompt {name} already exists; nothing overwritten").into())
             }
             other => Ok(other?),
         }
@@ -18850,7 +18848,7 @@ fn edit_step(
             enter,
             ..
         } => (file, target, *enter),
-        _ => return Err("only a prompt step can be edited".into()),
+        _ => return Err("validation: only a prompt step can be edited".into()),
     };
     let dir = crate::actions::prompts_dir_for(path)?;
     let scratch = dir.join(format!(".{file}.sequence-edit"));
@@ -21279,7 +21277,7 @@ impl Terminal {
             return Err(error);
         }
         self.error = format!(
-            "{error}{}",
+            "{text}{}",
             cleanup
                 .err()
                 .map(|e| format!("; cleanup failed: {e}"))
@@ -35692,8 +35690,8 @@ mod tests {
             ui.screens.iter().find(|s| s.contains("Used by"))
         );
         assert!(
-            shown(&ui, "Not saved: config save:"),
-            "the failed save names its stage"
+            shown(&ui, "Not saved: file I/O: cannot save"),
+            "the failed save names its stage (the writer's own, v7.9 ticket 206)"
         );
         assert_eq!(
             config_bytes(&path),
@@ -41218,8 +41216,8 @@ mod tests {
             ui.screens.iter().find(|s| s.contains("Used by"))
         );
         assert!(
-            shown(&ui, "Not saved: config save:"),
-            "the failed save names its stage"
+            shown(&ui, "Not saved: file I/O: cannot save"),
+            "the failed save names its stage (the writer's own, v7.9 ticket 206)"
         );
         assert_eq!(
             config_bytes(&path),
@@ -43024,6 +43022,82 @@ mod tests {
         for file in vibeconsole_core::config::FILES {
             let _ = std::fs::remove_dir(path.with_file_name(format!("{file}.tmp")));
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 206: errors that used to reach the pause without a stage, each reached
+    /// through its menu command, now name the stage where they were raised: none pauses as
+    /// "operation failed", and only a real MIDI loss reads "MIDI input lost".
+    #[test]
+    fn menu_command_errors_name_their_stage() {
+        let (dir, mut ui, _ran, _) = configure_session("stage-every-error");
+        let path = dir.join("mappings.tsv");
+        let paused = |ui: &mut Terminal, command: usize, error: Box<dyn std::error::Error>| {
+            ui.script = Some(Play {
+                steps: [Step::Key(Key::Enter)].into(),
+                ..Play::default()
+            });
+            ui.command_failed(command, error).unwrap();
+            let screen = ui.script.take().unwrap().screens.pop().unwrap();
+            assert!(!screen.contains("operation failed"), "{screen}");
+            ui.run_label()
+        };
+        // 8 Feedback trial on a device that isn't the Akai: the controller-write gate refuses
+        // before anything is written.
+        ui.device = Some("Other keyboard".into());
+        ui.script = Some(Play {
+            steps: [Key::Down, Key::Enter].map(Step::Key).into(),
+            ..Play::default()
+        });
+        let error = ui.feedback_trial().unwrap_err();
+        assert_eq!(paused(&mut ui, 8, error), "PAUSED (validation failed)");
+        ui.device = None;
+        // 19 Xbox program pick on a config file that doesn't parse: its load names file I/O.
+        let good = std::fs::read_to_string(dir.join("mappings.json")).unwrap();
+        std::fs::write(dir.join("mappings.json"), "{ not json").unwrap();
+        let error = ui.pick_xbox_program().unwrap_err();
+        assert_eq!(paused(&mut ui, 19, error), "PAUSED (file I/O failed)");
+        // 25 Reload from disk of the same file.
+        let mut current = Vec::new();
+        let error = ui.reload_config(&path, &mut current).unwrap_err();
+        assert_eq!(paused(&mut ui, 25, error), "PAUSED (file I/O failed)");
+        std::fs::write(dir.join("mappings.json"), &good).unwrap();
+        // 20 Rename an Xbox program whose save fails: the writer's own "file I/O" is kept.
+        let mut keys = vec![Key::Enter];
+        keys.extend(typed("Browser"));
+        keys.push(Key::Enter);
+        let mut script = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        // The staging files can't be made, so the save fails.
+        let staging = vibeconsole_core::config::FILES.map(|f| dir.join(format!("{f}.tmp")));
+        staging.iter().for_each(|d| std::fs::create_dir(d).unwrap());
+        let error = rename_xbox_program(&mut script, &path).unwrap_err();
+        staging.iter().for_each(|d| std::fs::remove_dir(d).unwrap());
+        assert_eq!(paused(&mut ui, 20, error), "PAUSED (file I/O failed)");
+        // The virtual keyboard and the controller name their own stages, and a wrapper with
+        // another stage (applied()'s "controller I/O") keeps it.
+        let mut output = crate::keyboard::Output::recording(&[]).unwrap();
+        let error = output.tap(&[evdev::KeyCode::KEY_A]).unwrap_err(); // paused: keys not sent
+        let error = stage("controller I/O")(error);
+        assert_eq!(
+            error.to_string(),
+            "keyboard output: output paused; keys not sent"
+        );
+        assert_eq!(paused(&mut ui, 1, error), "PAUSED (keyboard output failed)");
+        ui.controller = Some(crate::feedback::Controller::fake_lost());
+        let error = loop {
+            match ui.controller.as_mut().unwrap().poll() {
+                Err(error) => break error,
+                Ok(()) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        ui.controller = None;
+        assert_eq!(paused(&mut ui, 9, error), "PAUSED (controller I/O failed)");
+        // A MIDI loss still says so.
+        let lost = "MIDI input: device disconnected".into();
+        assert_eq!(paused(&mut ui, 0, lost), "PAUSED (MIDI input lost)");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
