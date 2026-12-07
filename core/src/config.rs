@@ -88,6 +88,22 @@ pub fn load(path: &Path) -> Result<Config> {
     known(dir);
     Ok(config)
 }
+/// v7.9 ticket 205: the user's Reload. What is on disk becomes what this process knows, so
+/// its next save goes ahead; a config that doesn't load, or changes while it loads, changes
+/// nothing.
+pub fn reload(path: &Path) -> Result<Config> {
+    let dir = folder(path)?;
+    let disk = on_disk(dir)?;
+    let config = load(path)?;
+    let mut known = KNOWN.lock().map_err(|_| "file I/O: config lock poisoned")?;
+    if on_disk(dir)? != disk {
+        return Err(
+            "file I/O: saved configuration changed while it was reloaded; reload again".into(),
+        );
+    }
+    known.insert(dir.to_path_buf(), disk);
+    Ok(config)
+}
 /// The same config, reading only: a `mappings.tsv` not moved yet is read as it is and left
 /// for the session (which holds the owner lock) to move. For hooks and read-only commands.
 pub fn peek(path: &Path) -> Result<Config> {
@@ -217,7 +233,7 @@ pub fn save(path: &Path, config: &Config) -> Result<()> {
     let disk = on_disk(dir)?;
     if disk.iter().any(Option::is_some) && known.get(dir).is_some_and(|text| *text != disk) {
         return Err(
-            "file I/O: saved configuration changed outside this session; reload before saving"
+            "file I/O: saved configuration changed outside this session; reload before saving (Mappings › Reload from disk)"
                 .into(),
         );
     }
@@ -2548,6 +2564,18 @@ mod tests {
             fs::read_dir(mappings::history_dir(&path)).unwrap().count(),
             history
         );
+        // v7.9 ticket 205: the user's Reload takes it in; the next save goes ahead.
+        let mut reloaded = super::reload(&path).unwrap();
+        assert_eq!(reloaded.look.theme, "Gruvbox Dark");
+        reloaded.look.theme = "Nord".into();
+        mappings::save_config(&path, &reloaded).unwrap();
+        assert_eq!(mappings::load_config(&path).unwrap().look.theme, "Nord");
+        // A config on disk that doesn't load changes nothing: saves still go ahead.
+        let good = files();
+        fs::write(dir.join("settings.json"), "{ not json").unwrap();
+        assert!(super::reload(&path).is_err());
+        fs::write(dir.join("settings.json"), good[0].as_deref().unwrap()).unwrap();
+        mappings::save_config(&path, &reloaded).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 
