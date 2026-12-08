@@ -1444,12 +1444,18 @@ mod tests {
         let (sink, from) = answers(r#"{"id":5,"result":{}}"#);
         stale(&sink, r#"{"id":3,"result":{}}"#); // late turn/start reply
         let quiet = Command::new("sleep").arg("60").spawn().unwrap();
-        // Ignores SIGTERM (as once seen for 10 s).
+        // Ignores SIGTERM (as once seen for 10 s); ticket 214: says so with a marker file.
+        let ready = dir.join("trap-set");
         let stubborn = Command::new("sh")
-            .args(["-c", "trap '' TERM; exec sleep 60"])
+            .args(["-c", "trap '' TERM; : > \"$0\"; exec sleep 60"])
+            .arg(&ready)
             .spawn()
             .unwrap();
-        std::thread::sleep(Duration::from_millis(200)); // the trap is set
+        let set_by = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() {
+            assert!(Instant::now() < set_by, "no SIGTERM trap in 5 s: {ready:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let cx = stand_in(&dir, quiet, from, Some("u1"), &sink);
         let cy = stand_in(&dir, stubborn, recorded(&[]), None, &Sink::default());
         let sessions = BTreeMap::from([("cx".to_owned(), cx), ("cy".to_owned(), cy)]);
