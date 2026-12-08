@@ -595,7 +595,8 @@ mod tests {
         assert_eq!(motion.dial([0xb0, 72, 0], t), [write("1.00\n")]);
         assert!(motion.dial([0xb0, 73, 0], t).is_empty()); // another CC
         // Atomic write: the file holds the new text and no staging file is left.
-        let dir = std::env::temp_dir().join(format!("vibeconsole-value-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-value-motion-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("temperature");
         write_atomic(&file, "0.42\n").unwrap();
