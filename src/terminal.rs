@@ -7027,6 +7027,10 @@ impl Terminal {
         }
     }
     fn open_input(&self) -> Result<midi::Input> {
+        #[cfg(test)]
+        if let Some(fail) = self.script.as_ref().and_then(|play| play.midi) {
+            return Err(fail());
+        }
         midi::Input::open_device(self.device.as_deref())
     }
     /// Settings -> MIDI device chose another device: its own context, nothing to verify,
@@ -8375,9 +8379,8 @@ Changing musical settings while running is unsupported.",
                     self.reset_input_lights();
                 }
                 Err(error) => {
-                    if !error.to_string().contains("not connected")
-                        && !error.to_string().contains("unavailable; check lsusb")
-                    {
+                    // v7.9 ticket 210: wait only for an absent device, by the error's type.
+                    if !error.is::<midi::Absent>() {
                         return Err(error);
                     }
                     self.error = format!("Waiting for MIDI (retry every second): {error}");
@@ -38297,6 +38300,66 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 210: a run waiting for MIDI keeps waiting only while the device is absent
+    /// (found by the error's type: the same words in another error pause), and any other
+    /// open failure pauses with the "MIDI input" stage named.
+    #[test]
+    fn the_midi_retry_waits_only_for_an_absent_device() {
+        use vibeconsole_core::midi::Absent;
+        let (dir, mut ui, _ran, _) = configure_session("midi-retry-by-type");
+        let current = mappings::load_config(&dir.join("mappings.tsv")).unwrap();
+        let resume = |ui: &mut Terminal, midi: fn() -> Box<dyn std::error::Error>| {
+            ui.context_verified = true;
+            ui.wanted_run = false;
+            ui.input = None;
+            ui.script = Some(Play {
+                midi: Some(midi),
+                ..Play::default()
+            });
+            ui.run_mode(&current.mappings, false).unwrap();
+            assert!(ui.input.is_none());
+            (ui.run_label(), std::mem::take(&mut ui.error))
+        };
+        let absent: [fn() -> Box<dyn std::error::Error>; 4] = [
+            || Absent::new("AKAI MPK mini 3 (USB 09e8:1049) is not connected"),
+            || Absent::new("AKAI MPK mini 3 (USB 09e8:1049) is unavailable; check lsusb"),
+            || Absent::new("device Launchkey is not connected"),
+            || Absent::new("the device went away"), // no "not connected": still waits
+        ];
+        for midi in absent {
+            let (label, error) = resume(&mut ui, midi);
+            assert!(!label.starts_with("PAUSED"), "{label}: {error}");
+            assert_eq!(
+                error,
+                format!("Waiting for MIDI (retry every second): {}", midi())
+            );
+            assert!(ui.retry.is_some(), "retries in a second");
+        }
+        let broken: [fn() -> Box<dyn std::error::Error>; 3] = [
+            || "MIDI input: several ports named Launchkey; refusing ambiguous selection".into(),
+            || "MIDI input: cannot open MPK mini 3 20:0: busy".into(),
+            || "MIDI input: AKAI MPK mini 3 (USB 09e8:1049) is not connected".into(), // words alone
+        ];
+        for midi in broken {
+            let (label, error) = resume(&mut ui, midi);
+            assert_eq!(label, "PAUSED (MIDI reconnection failed)", "{error}");
+            assert_eq!(error, midi().to_string());
+            assert!(error.starts_with("MIDI input: "), "{error}");
+            assert!(ui.retry.is_none(), "no retry once paused");
+            // From a menu command (e.g. Learn opening input), the same error reads as a loss.
+            ui.script = Some(Play {
+                steps: [Step::Key(Key::Enter)].into(),
+                midi: Some(midi),
+                ..Play::default()
+            });
+            let error = ui.open_input().map(drop).unwrap_err();
+            ui.command_failed(0, error).unwrap();
+            assert_eq!(ui.run_label(), "PAUSED (MIDI input lost)");
+        }
+        drop(ui);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.7 ticket 257: Enter on a tmux agent with no tmux server says so plainly and asks,
     /// opening on Cancel; Cancel starts nothing; Start submits the agent's Ensure agent step
     /// to the (fake) dispatcher. No tmux or agent is started.
@@ -42342,6 +42405,8 @@ mod tests {
         /// real reply; None: Orca doesn't answer.
         pub(super) orca_refuses: Option<Vec<String>>,
         pub(super) orca_delays: BTreeMap<String, Duration>,
+        /// v7.9 ticket 210: opening MIDI input fails with this error.
+        pub(super) midi: Option<fn() -> Box<dyn std::error::Error>>,
     }
     impl Terminal {
         pub(super) fn scripted_key(&mut self) -> Result<Option<Key>> {

@@ -111,15 +111,21 @@ mod tests {
     /// input and the device list never reach real MIDI.
     #[test]
     fn tests_never_open_real_midi() {
+        // v7.9 ticket 210: refused as an absent device, so a run waits for it.
         let refused = |r: crate::Result<()>| {
-            let e = r.unwrap_err().to_string();
-            assert!(e.contains("real MIDI is not opened in tests"), "{e}");
+            let e = r.unwrap_err();
+            assert!(e.is::<Absent>(), "{e}");
+            assert!(
+                e.to_string().contains("real MIDI is not opened in tests"),
+                "{e}"
+            );
         };
         refused(crate::akai_connected());
         refused(Input::open_device(None).map(drop));
         refused(Input::open_device(Some("Other")).map(drop));
         refused(other_devices().map(drop));
-        refused(crate::input_port().map(drop));
+        let e = crate::input_port().unwrap_err().to_string();
+        assert!(e.contains("real MIDI is not opened in tests"), "{e}");
     }
 
     /// v7 ticket 06: a device is named without its sequencer id (which changes on replug);
@@ -344,12 +350,28 @@ pub fn akai_only(akai: bool) -> crate::Result<()> {
 /// it reads as an Akai that isn't connected, so a run waits for MIDI as it would without one.
 pub fn real_midi() -> crate::Result<()> {
     if cfg!(any(test, feature = "fakes")) {
-        return Err(
-            "MIDI input: real MIDI is not opened in tests (the Akai is not connected here)".into(),
-        );
+        return Err(Absent::new(
+            "real MIDI is not opened in tests (the Akai is not connected here)",
+        ));
     }
     Ok(())
 }
+/// v7.9 ticket 210: the MIDI device isn't there (unplugged, lsusb can't tell, or a test
+/// build). A run waiting for MIDI retries on this error alone, found by its type, never its
+/// words; every other open failure pauses. Its text names the "MIDI input" stage.
+#[derive(Debug)]
+pub struct Absent(String);
+impl Absent {
+    pub fn new(cause: impl Into<String>) -> Box<dyn std::error::Error> {
+        Box::new(Self(cause.into()))
+    }
+}
+impl std::fmt::Display for Absent {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "MIDI input: {}", self.0)
+    }
+}
+impl std::error::Error for Absent {}
 /// Connected other MIDI devices, by device name.
 pub fn other_devices() -> crate::Result<Vec<String>> {
     real_midi()?;
@@ -436,7 +458,13 @@ impl Input {
     pub fn open_device(device: Option<&str>) -> crate::Result<Self> {
         real_midi()?;
         // v7.9 ticket 175: every failure opening input names the "MIDI input" stage.
-        let input = |e: Box<dyn std::error::Error>| format!("MIDI input: {e}");
+        // v7.9 ticket 210: an absent device stays `Absent`, so a run waits for it.
+        let input = |e: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
+            match e.is::<Absent>() {
+                true => e,
+                false => format!("MIDI input: {e}").into(),
+            }
+        };
         if device.is_none() {
             crate::akai_connected().map_err(input)?;
         }
@@ -457,7 +485,7 @@ impl Input {
                     .collect::<Vec<_>>();
                 match matches.len() {
                     1 => matches.remove(0),
-                    0 => return Err(format!("MIDI input: device {device} is not connected").into()),
+                    0 => return Err(Absent::new(format!("device {device} is not connected"))),
                     _ => {
                         return Err(format!(
                             "MIDI input: several ports named {device}; refusing ambiguous selection"
