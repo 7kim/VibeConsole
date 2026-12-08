@@ -11823,13 +11823,15 @@ fn delete_combo(
     let gone = crate::actions::Action::SoundCombo(name.into());
     let names = |a: &crate::actions::Action| *a == gone;
     let users = mappings::uses_of(&config, &names);
-    if question(
+    if question_listing(
         ui,
         &format!(
             "Delete sound combo {name}?\n{}{}",
             uses_warning(&users),
             presets_warning(path, &config, &names, "sound combo")
         ),
+        "See every use",
+        &users,
         &strings(&["Cancel", "Delete"]),
     )? != Some(1)
     {
@@ -16001,9 +16003,11 @@ fn delete_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Resul
     let names = |a: &crate::actions::Action| a.prompt_files().contains(&name);
     let users = mappings::uses_of(&config, &names);
     let warning = uses_warning(&users) + &presets_warning(path, &config, &names, "prompt");
-    if question(
+    if question_listing(
         ui,
         &format!("Delete prompt {name}?\n{warning}"),
+        "See every use",
+        &users,
         &strings(&["Cancel", "Delete"]),
     )? != Some(1)
     {
@@ -18592,13 +18596,15 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 let gone = Action::SavedSequence(name.clone());
                 let names = |a: &Action| *a == gone;
                 let (next, users) = preview_prompt_sequence_delete(&config, &name)?;
-                if question(
+                if question_listing(
                     ui,
                     &format!(
                         "Delete sequence {name}?\n{}{}",
                         uses_warning(&users),
                         presets_warning(path, &config, &names, "sequence")
                     ),
+                    "See every use",
+                    &users,
                     &strings(&["Cancel", "Delete"]),
                 )? != Some(1)
                 {
@@ -42246,6 +42252,114 @@ mod tests {
             saved.mappings[0].action,
             Action::Sequence(vec![Step::Wait(100)])
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 216: deleting a prompt used by 12 assignments at 80×24 cuts the title, so
+    /// "See every use (12)" lists all 12 before Delete; Back, then Cancel saves nothing.
+    #[test]
+    fn deleting_a_prompt_with_12_uses_lists_every_one() {
+        use crate::actions::{Action, Target};
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-prompt-12-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prompts = dir.join("prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::write(prompts.join("review"), "Review it.\n").unwrap();
+        let path = dir.join("mappings.tsv");
+        let review = Action::Prompt {
+            file: "review".into(),
+            target: Target::Agent("claude".into()),
+            enter: false,
+        };
+        let mut config = mappings::Config::default();
+        // In an app profile, so each use is long enough that 12 cut the title at 80×24.
+        config.profiles.push(mappings::Profile {
+            name: "Firefox Developer Edition".into(),
+            apps: vec!["firefox.desktop".into()],
+            mappings: (36..48)
+                .map(|note| {
+                    let pad = Control::from_note(10, note).unwrap();
+                    Mapping::new_action(pad, mappings::Input::Pad, review.clone()).unwrap()
+                })
+                .collect(),
+        });
+        mappings::save_config(&path, &config).unwrap();
+        let config = mappings::load_config(&path).unwrap();
+        let uses = mappings::uses_of(&config, &|a: &Action| *a == review);
+        assert_eq!(uses.len(), 12);
+        let before = config_bytes(&path);
+        // review › Delete › See every use (12), scrolled to its end › Back › Cancel › leave.
+        let mut ui = Script {
+            keys: [Enter, Down, Down, Enter, Down, Down, Enter].into(),
+            ..Default::default()
+        };
+        ui.keys.extend([Down; 30]);
+        ui.keys.extend([Escape, Up, Up, Enter, Escape, Escape]);
+        prompts_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(readable(&ui, "See every use (12)"), "{:?}", ui.screens);
+        for item in &uses {
+            assert!(readable(&ui, item), "{item} in {:?}", ui.screens);
+        }
+        assert_eq!(config_bytes(&path), before);
+        assert!(prompts.join("review").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 216: a sound combo with 2 uses keeps them in the title, with no See row.
+    #[test]
+    fn deleting_a_sound_combo_with_2_uses_lists_them_in_the_title() {
+        use crate::actions::Action;
+        use Key::*;
+        use vibeconsole_core::sound::{Combo, Named};
+        let dir = std::env::temp_dir().join(format!("vibeconsole-combo-2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let named = |name: &str| Named {
+            name: name.into(),
+            label: name.into(),
+        };
+        let combo = |name: &str| Combo {
+            name: name.into(),
+            speaker: named("alsa_output.x"),
+            mic: named("alsa_input.x"),
+            mode: None,
+        };
+        let headset = Action::SoundCombo("headset".into());
+        let mut config = mappings::Config::default();
+        config.sound_combos = vec![combo("headset"), combo("tv")];
+        let pad = Control::from_note(10, 36).unwrap();
+        let mut button =
+            Mapping::new_action(Control::button(0), mappings::Input::Pad, headset.clone()).unwrap();
+        button.context = mappings::xbox_context(1, 1);
+        config.mappings = vec![
+            Mapping::new_action(pad, mappings::Input::Pad, headset.clone()).unwrap(),
+            button,
+        ];
+        mappings::save_config(&path, &config).unwrap();
+        let config = mappings::load_config(&path).unwrap();
+        let uses = mappings::uses_of(&config, &|a: &Action| *a == headset);
+        assert_eq!(uses.len(), 2);
+        let before = config_bytes(&path);
+        // headset › Delete › Cancel › Back.
+        let mut ui = Script {
+            keys: [Enter, Down, Down, Enter, Enter, Down, Down, Down, Enter].into(),
+            ..Default::default()
+        };
+        sound_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        let asked = (ui.screens.iter())
+            .find(|s| s.contains("Delete sound combo headset?"))
+            .unwrap();
+        assert!(
+            asked.contains(&format!("Used by: {}", uses.join(", "))),
+            "{asked}"
+        );
+        assert!(!asked.contains("See every use"), "{asked}");
+        assert_eq!(config_bytes(&path), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
