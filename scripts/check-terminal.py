@@ -7,6 +7,7 @@ uv run scripts/check-terminal.py (or mise run pty). It builds the binary first, 
 tests stale code (v7.9 ticket 137).
 """
 import fcntl
+import json
 import os
 from pathlib import Path
 import pty
@@ -97,7 +98,6 @@ def read_until_any(master, tokens, seconds=3):
 def preserved(before, config):
     """v7.7 ticket 197: mappings.tsv is moved into JSON files once and kept as it was, and
     every old mapping is in mappings.json with its control and keys."""
-    import json
     if (config / "mappings.tsv").read_bytes() != before:
         return False
     saved = json.loads((config / "mappings.json").read_text())["mappings"]
@@ -193,7 +193,6 @@ LAYER_3_BUTTONS = [0, 1, 2, 3, 7, 8, 9, 10, 11, 12, 13, 14]  # every button but 
 
 
 def seed_long_lists(config):
-    import json
     root = Path(__file__).resolve().parents[1]
     entry = lambda n, button: {  # noqa: E731
         "context": 223, "label": f"Xbox {button}", "input": "pad", "message": "button", "channel": 1,
@@ -508,7 +507,22 @@ for ending in (*STARTUP, "quit", "sigint", "ctrl_c_key", "sigterm", "configurati
                 read_until(master, b"> On")
                 os.write(master, b"\x1b")
                 read_until(master, b"> Arpeggiator")
-                os.write(master, b"\x1b")
+                pick(master, "No hardware feedback")
+                read_until(master, b"> Cancel")
+                # Ticket 223: a different process edits a mapping before Save is confirmed.
+                mappings_file = config / "mappings.json"
+                external = json.loads(mappings_file.read_text())
+                external["mappings"][0]["label"] = "Renamed outside the session"
+                mappings_file.write_text(json.dumps(external))
+                before = {f.name: f.read_bytes() for f in config.glob("*.json")}
+                pick(master, "Save")
+                rows = drawn(read_until(master, b"> Back"), 24)
+                details = " ".join(row.split("││", 1)[1].strip(" │") for row in rows if "││" in row)
+                refusal = details.partition("Saved configuration preserved")[0].strip()
+                assert refusal.endswith("file I/O: mappings changed externally; reload before saving idle feedback "
+                                        "(Mappings › Reload from disk)"), refusal
+                assert {f.name: f.read_bytes() for f in config.glob("*.json")} == before
+                os.write(master, b"\r")
                 read_until(master, b"> /feedback-idle")
                 go(master, "/feedback-idle", "/quit")
             else:

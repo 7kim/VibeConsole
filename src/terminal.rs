@@ -21250,7 +21250,7 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
                     let mut config = mappings::load_config(path)?;
                     if config.mappings != current {
                         return Err(
-                            "file I/O: mappings changed externally; reload before saving idle feedback"
+                            "file I/O: mappings changed externally; reload before saving idle feedback (Mappings › Reload from disk)"
                                 .into(),
                         );
                     }
