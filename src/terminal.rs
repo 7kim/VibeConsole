@@ -16311,11 +16311,18 @@ fn question_listing(
     if fitted_title(ui, title, rows.len() + 1) != title {
         rows.push(format!("{see} ({})", every.len()));
     }
+    // v7.9 ticket 215: first on its safe row; after the list, back on the See row.
+    let mut seen = false;
     loop {
-        match question(ui, title, &rows)? {
+        let answer = match seen {
+            true => pick(ui, title, &rows, options.len(), false)?,
+            false => question(ui, title, &rows)?,
+        };
+        match answer {
             Some(at) if at == options.len() => {
                 let list = wrapped_rows(ui, every);
                 choose(ui, &format!("{see}:"), &[list, strings(&["Back"])].concat())?;
+                seen = true;
             }
             answer => return Ok(answer),
         }
@@ -24358,7 +24365,7 @@ mod tests {
         use Key::*;
         let (dir, path, row, moving, _) = twelve_on_layer_3("remove-layer-12", false);
         let mut keys = remove_layer_3(5); // See every assignment (12)
-        keys.extend([Escape, Down, Enter]); // Back; Move them to layer 2 (LB)
+        keys.extend([Escape, Up, Up, Up, Up, Enter]); // Back (on the See row); Move them to layer 2 (LB)
         let mut ui = Script {
             keys,
             ..Default::default()
@@ -24390,7 +24397,7 @@ mod tests {
         let (dir, path, row, _, clashes) = twelve_on_layer_3("remove-layer-clash-12", true);
         let before = config_bytes(&path);
         let mut keys = remove_layer_3(1); // Move them to layer 2 (LB): it clashes
-        keys.extend([Down, Down, Enter, Escape, Enter]); // See every clash (12); Back; Cancel
+        keys.extend([Down, Down, Enter, Escape, Up, Up, Enter]); // See every clash (12); Back; Cancel
         let mut ui = Script {
             keys,
             ..Default::default()
@@ -24401,6 +24408,60 @@ mod tests {
         for item in &clashes {
             assert!(readable(&ui, item), "{item} in {:?}", ui.screens);
         }
+        assert_eq!(config_bytes(&path), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 215: Back from "See every assignment" asks again on the See row, not on
+    /// "Move them to layer 1": an Enter right after Back opens the list again, saving nothing.
+    #[test]
+    fn back_from_see_every_assignment_lands_on_the_see_row() {
+        use Key::*;
+        let (dir, path, row, _, _) = twelve_on_layer_3("remove-layer-see-row", false);
+        let before = config_bytes(&path);
+        let mut keys = remove_layer_3(5); // See every assignment (12)
+        keys.extend([Escape, Enter, Escape, Escape]); // Back; Enter; Back; leave the question
+        let mut ui = Script {
+            keys,
+            ..Default::default()
+        };
+        tuning_choice(&mut ui, &path, row).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        let list = |s: &String| s.contains("See every assignment:");
+        let opened = (ui.screens.windows(2))
+            .filter(|w| !list(&w[0]) && list(&w[1]))
+            .count();
+        assert_eq!(opened, 2, "{:?}", ui.screens);
+        let first_back = ui.screens.iter().position(list).unwrap()
+            + ui.screens
+                .iter()
+                .skip_while(|s| !list(s))
+                .take_while(|s| list(s))
+                .count();
+        assert!(
+            ui.screens[first_back].contains("> See every assignment (12)"),
+            "{}",
+            ui.screens[first_back]
+        );
+        assert_eq!(config_bytes(&path), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 215: the clash question still first opens on Cancel: Enter saves nothing.
+    #[test]
+    fn the_clash_question_still_opens_on_cancel() {
+        use Key::*;
+        let (dir, path, row, _, _) = twelve_on_layer_3("remove-layer-clash-cancel", true);
+        let before = config_bytes(&path);
+        let mut keys = remove_layer_3(1); // Move them to layer 2 (LB): it clashes
+        keys.push_back(Enter);
+        let mut ui = Script {
+            keys,
+            ..Default::default()
+        };
+        tuning_choice(&mut ui, &path, row).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(readable(&ui, "See every clash (12)"), "{:?}", ui.screens);
         assert_eq!(config_bytes(&path), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
