@@ -2671,6 +2671,22 @@ mod tests {
         assert!(written.contains("\nTimeoutStopSec=45\n"));
     }
 
+    /// v7.9 ticket 218: the unit's stop timeout stays above the app-server stop's worst case,
+    /// read from the unit text itself, so raising a stop limit can't outrun systemd.
+    #[test]
+    fn unit_stop_timeout_outlasts_the_app_server_stop() {
+        let timeout: u64 = (service().lines())
+            .find_map(|line| line.strip_prefix("TimeoutStopSec="))
+            .expect("TimeoutStopSec in the unit")
+            .parse()
+            .unwrap();
+        let worst = crate::app_server::STOP_WORST_CASE;
+        assert!(
+            std::time::Duration::from_secs(timeout) > worst,
+            "{timeout} s vs {worst:?}"
+        );
+    }
+
     /// v8 ticket 117: the unit starts after the desktop session is up, and reinstalling
     /// rewrites an old managed unit without enabling or disabling it.
     #[test]
