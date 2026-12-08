@@ -21148,18 +21148,22 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
         Ok(None) => {}
         Err(error) => ui.notice = format!("config: {error}; What moved shows again next time"),
     }
+    session_loop(&mut ui, path, current)
+}
+
+fn session_loop(ui: &mut Terminal, path: &Path, mut current: Vec<Mapping>) -> Result<()> {
     loop {
         ui.run_mappings = ui.context_mappings(&current);
         ui.read_view(None); // what a command changed shows at once (v7.7 ticket 152)
         ui.at_menu = true;
-        let Some(command) = command_menu(&mut ui)? else {
-            return quit_login(&mut ui, false); // Esc quits like Quit
+        let Some(command) = command_menu(ui)? else {
+            return quit_login(ui, false); // Esc quits like Quit
         };
         // v7.7 ticket 204: how this command was opened, used once.
         let opened_by = std::mem::replace(&mut ui.opened_by, "Enter");
         if matches!(command, 11 | 21) {
             ui.at_menu = false; // Quit until next login's question is a dialog
-            if quit_command(&mut ui, command == 21)? {
+            if quit_command(ui, command == 21)? {
                 return Ok(());
             }
             continue;
@@ -21173,7 +21177,7 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
             // v7.7 ticket 204: the key, the click, or Find's /pause that did it.
             1 if ui.wanted_run => ui.pause_by(opened_by),
             1 if !ui.context_verified => choose(
-                &mut ui,
+                ui,
                 "Select /prog-select before running.\nChoose the matching hardware program, then select Run. No mapped actions are enabled yet.",
                 &strings(&["Back"]),
             ).map(|_| ()),
@@ -21197,7 +21201,7 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
                         }
                     })
                     .collect::<Vec<_>>();
-                choose(&mut ui, "Saved assignments", &labels).map(|_| ())
+                choose(ui, "Saved assignments", &labels).map(|_| ())
             }
             3 => ui.pause("pause command"),
             5 => ui.release_all(),
@@ -21208,7 +21212,7 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
                         .find(|m| m.context == ui.context() && m.control == pad)
                         .map(|m| mapping_label(m, ui.program().as_ref(), agents.as_deref()))
                         .unwrap_or_else(|| "Unassigned".into());
-                    choose(&mut ui, &text, &strings(&["Back"]))?;
+                    choose(ui, &text, &strings(&["Back"]))?;
                 }
                 Ok(())
             })(),
@@ -21289,12 +21293,12 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
             20 => ui.menu_fires(false, |ui| rename_xbox_program(ui, path)),
             25 => ui.reload_config(path, &mut current),
             15 => (|| {
-                if !reset_confirmation(&mut ui)? {
+                if !reset_confirmation(ui)? {
                     return Ok(());
                 }
                 ui.reset_confirmed(&mut current)?;
                 let notice = ui.notice.clone();
-                choose(&mut ui, &notice, &strings(&["Continue"]))?;
+                choose(ui, &notice, &strings(&["Continue"]))?;
                 Ok(())
             })(),
             16 => (|| {
@@ -43720,6 +43724,38 @@ mod tests {
         ui.handle_events(vec![Event::Press(shift)]).unwrap();
         assert_eq!(shifts(&ui), 2, "running again on the reloaded list");
         mappings::save_config(&path, &theirs).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_session_loop_resumes_on_the_reloaded_mappings() {
+        let (dir, mut ui, _ran, [_, _, _, shift]) = configure_session("session-loop-reload");
+        let path = dir.join("mappings.tsv");
+        let mut edited = mappings::load_config(&path).unwrap();
+        let current = std::mem::take(&mut edited.mappings);
+        // Another writer removes the assignments while the session still runs the old list.
+        let text = vibeconsole_core::config::text("mappings.json", &edited).unwrap();
+        std::fs::write(dir.join("mappings.json"), text).unwrap();
+
+        let mut steps = VecDeque::from([tap(shift)]);
+        steps.extend(typed("/Reload from disk").into_iter().map(Step::Key));
+        steps.extend([
+            Step::Key(Key::Enter), // Find selects the row on Mappings.
+            Step::Key(Key::Enter), // Run Reload from disk.
+            tap(shift),
+            Step::Key(Key::Escape),
+        ]);
+        ui.script = Some(Play {
+            steps,
+            login: Some(false),
+            ..Play::default()
+        });
+        session_loop(&mut ui, &path, current).unwrap();
+
+        assert_eq!(ui.run_label(), "RUNNING");
+        assert!(ui.output.as_ref().unwrap().keyboard.running());
+        assert_eq!(ui.run_mappings, edited.mappings);
+        assert_eq!(shifts(&ui), 1, "only the press before Reload typed Shift");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
