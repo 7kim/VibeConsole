@@ -1880,21 +1880,18 @@ mod tests {
             midi_line(crate::input_port()),
             "MIDI unavailable: real MIDI is not opened in tests (the Akai is not connected here)"
         );
-        for (error, line) in [
-            (
-                "AKAI MPK mini 3 (USB 09e8:1049) is not connected",
-                "MIDI unavailable: AKAI MPK mini 3 (USB 09e8:1049) is not connected",
-            ),
-            (
-                "MIDI input: ALSA sequencer could not be opened",
-                "MIDI unavailable: ALSA sequencer could not be opened",
-            ),
-            (
-                "MIDI input: MPK mini 3 is connected, but no matching MIDI port is available",
-                "MIDI unavailable: MPK mini 3 is connected, but no matching MIDI port is available",
-            ),
+        // Each cause input_port can meet outside tests (lsusb, midir, the port match), staged
+        // as input_port stages it; seen on the real binary in an isolated run, 8 Dec.
+        for cause in [
+            "AKAI MPK mini 3 (USB 09e8:1049) is not connected",
+            "AKAI MPK mini 3 (USB 09e8:1049) is unavailable; check lsusb",
+            "Permission denied (os error 13)",
+            "MIDI support could not be initialized",
+            "MPK mini 3 is connected, but no matching MIDI port is available",
+            "multiple MPK mini 3 MIDI ports found; refusing ambiguous selection",
         ] {
-            assert_eq!(midi_line(Err(error.into())), line);
+            let error = vibeconsole_core::staged("MIDI input")(cause);
+            assert_eq!(midi_line(Err(error)), format!("MIDI unavailable: {cause}"));
         }
         assert_eq!(
             midi_line(Ok("MPK mini 3 20:0".into())),

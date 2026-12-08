@@ -341,9 +341,10 @@ pub fn akai_connected() -> Result<()> {
 /// The Akai's MIDI port name, without opening it (`doctor`). v7.9 ticket 208: its MIDI
 /// failures name the "MIDI input" stage, as the session's open does (ticket 175).
 pub fn input_port() -> Result<String> {
-    akai_connected()?;
-    let midi =
-        midir::MidiInput::new("VibeConsole probe").map_err(|e| format!("MIDI input: {e}"))?;
-    let port = midi::akai_port(&midi).map_err(|e| format!("MIDI input: {e}"))?;
-    Ok(port.1)
+    let probe = || -> Result<String> {
+        akai_connected()?;
+        let midi = midir::MidiInput::new("VibeConsole probe")?;
+        Ok(midi::akai_port(&midi)?.1)
+    };
+    probe().map_err(staged("MIDI input"))
 }
