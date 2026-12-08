@@ -330,10 +330,14 @@ pub fn akai_connected() -> Result<()> {
     }
     let usb = Command::new("lsusb").args(["-d", DEVICE]).output()?;
     if !usb.status.success() {
-        return Err("AKAI MPK mini 3 (USB 09e8:1049) is unavailable; check lsusb".into());
+        return Err(midi::Absent::new(
+            "AKAI MPK mini 3 (USB 09e8:1049) is unavailable; check lsusb",
+        ));
     }
     if String::from_utf8(usb.stdout)?.trim().is_empty() {
-        return Err("AKAI MPK mini 3 (USB 09e8:1049) is not connected".into());
+        return Err(midi::Absent::new(
+            "AKAI MPK mini 3 (USB 09e8:1049) is not connected",
+        ));
     }
     Ok(())
 }
