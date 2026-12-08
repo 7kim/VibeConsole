@@ -810,6 +810,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
+    /// Recorded replies, all queued at once by a background thread, possibly before any send.
+    /// A call that drains stale replies before it sends (`turn`, `stop`'s turn/interrupt) can
+    /// drop them and fail "exited first" (ticket 185): test it with `answers()` instead.
     fn recorded(lines: &[&str]) -> Receiver<io::Result<String>> {
         codex_probe::lines(io::Cursor::new(lines.join("\n").into_bytes()))
     }
