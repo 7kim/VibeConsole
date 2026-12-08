@@ -2800,16 +2800,18 @@ impl Terminal {
                 .actions
                 .submit(Action::HerdrFocus(row.name.clone()), None)?,
             Some(mappings::Host::Tmux) => {
-                // v7.9 ticket 154: by its id, looked up by exact name (`2` isn't index 2).
-                use crate::actions::{WINDOW_IDS, window_id};
-                let list = ["tmux", "list-windows", "-t", "=vibe", "-F", WINDOW_IDS];
-                let listed = Ui::run(self, &list).unwrap_or_default();
-                let Some(id) = window_id(&listed, &row.window) else {
+                // v7.9 ticket 154: by its id, looked up by exact name (`2` isn't index 2);
+                // ticket 220: through the shared lookup.
+                let mut tmux = |args: &[&str]| {
+                    Ui::run(self, &[&["tmux"][..], args].concat()).map(|out| (true, out))
+                };
+                let id = crate::actions::vibe_window(&row.window, &mut tmux);
+                let Some(id) = id.ok().flatten() else {
                     // v7.7 ticket 257: no tmux server, no `vibe` session or no window of its
                     // own: say so and offer its start (Ensure agent).
                     return self.offer_agent_start(&row.name);
                 };
-                Ui::run(self, &["tmux", "select-window", "-t", id])?;
+                Ui::run(self, &["tmux", "select-window", "-t", &id])?;
             }
             // v7.9 ticket 143: Ensure agent first (it starts the server when none runs); its
             // result opens Codex's terminal (`take_results`).
@@ -2851,6 +2853,7 @@ impl Terminal {
         );
         // v7.9 ticket 155: each window's id, name and the command tmux started it with (what
         // VibeConsole ran, never Codex's output): an open window is found by exact name.
+        // Not `vibe_window` (ticket 220): that lists no start command, which this needs.
         let format = "#{window_id}\t#{window_name}\t#{pane_start_command}";
         let list = ["tmux", "list-windows", "-t", "=vibe", "-F", format];
         let resume = ["codex", "resume", "--remote", &socket, &thread];
