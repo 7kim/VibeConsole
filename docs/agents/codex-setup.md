@@ -3,6 +3,20 @@
 Codex CLI 0.172.0 was used for this setup. Start a fresh Codex session from the VibeConsole
 root so it loads [AGENTS.md](../../AGENTS.md).
 
+## Client conventions
+
+The root guide is shared. When the repo's Claude-facing docs name a Claude Code tool or command, use these equivalents in Codex:
+
+- **Skills:** use `$skill-name` or `/skills`. Run `` !`cmd` `` steps before using their output, and
+  substitute the user's arguments for `$ARGUMENTS`. Invoke `disable-model-invocation: true` skills
+  only when asked by name. For ticket skills, use their corresponding `tickets` command.
+- **Tracing:** use an LSP when available. Otherwise trace callers with `rg`, use
+  `cargo check --message-format short` when a type check is needed, and disclose that LSP was not used.
+- **Decisions and UI:** for `AskUserQuestion`, ask in one plain-text message. Ask before page or window UI
+  work; Claude-only design artifacts are not required in Codex. Spawn Codex agents only when asked.
+- **Approvals and commits:** keep project confirmations regardless of approval mode. Don't add a Claude
+  attribution trailer unless asked.
+
 ## Skills: one shared set
 
 Codex reads skills from `$REPO_ROOT/.agents/skills` (repo) and `$HOME/.agents/skills` (user),
@@ -41,9 +55,8 @@ and also discovers older copies under `~/.codex/skills`. In `~/.codex/config.tom
 VibeConsole. The old copies remain on disk. Claude Code plugins and account-synced
 skills have their own installation. Codex uses its installed `ponytail@ponytail` plugin.
 
-Use `/skills` to browse or type a `$skill-name` mention. The ticket skills are
-invoked by name per [AGENTS.md](../../AGENTS.md). Codex reads the shared skill and
-runs its `` !`cmd` `` step explicitly, passing supplied arguments to `tickets`.
+The ticket skills are invoked by name. Codex reads the shared skill and runs its `` !`cmd` ``
+step explicitly, passing supplied arguments to `tickets`.
 [Codex skills documentation](https://learn.chatgpt.com/docs/skills-and-plugins)
 
 ## Status line
@@ -90,8 +103,8 @@ Ponytail starts at Full with the current local defaults. Say `stop ponytail` or
 
 Claude Code's memory for this repo is `~/.claude/projects/<repo path, / as ->/memory/`
 (`MEMORY.md` index + one file per fact, frontmatter `name`, `description`, `metadata.type`).
-Codex reads it (AGENTS.md, Start of a session). To share new facts, write a file in the same
-format there and add one line to `MEMORY.md`; check for an existing file first.
+The [root guide](../../AGENTS.md) tells agents to read the index at session start. When asked to share
+a new fact, check for an existing entry first; use the same format and add one line to `MEMORY.md`.
 
 ## Docs lookup (CLAUDE.md, Research first)
 
