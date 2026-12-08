@@ -307,6 +307,11 @@ pub fn akai_port<T: midir::MidiIO>(midi: &T) -> crate::Result<(T::Port, String)>
         .collect::<Vec<_>>();
     match matches.len() {
         1 => Ok(matches.remove(0)),
+        // v7.9 ticket 211: an emulated run has no USB check; its closed emulator is the
+        // unplugged Akai that lsusb reports, so a run waits for it as for the real one.
+        0 if crate::emulated().is_some() => {
+            Err(Absent::new("the emulated MPK mini 3 is not connected"))
+        }
         0 => Err("MPK mini 3 is connected, but no matching MIDI port is available".into()),
         _ => Err("multiple MPK mini 3 MIDI ports found; refusing ambiguous selection".into()),
     }

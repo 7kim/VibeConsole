@@ -823,6 +823,8 @@ struct Terminal {
     cc_values: BTreeMap<(u8, u8), u8>,
     bend: Option<(u8, u16)>,
     at_menu: bool,
+    /// v7.9 ticket 211: the MIDI input was lost and a reconnect is pending; cleared once open.
+    midi_lost: bool,
     /// v7 ticket 144: a screen that holds the Akai's own port (a program query, a rename, a
     /// hardware check) is open: only the Xbox controller fires there.
     akai_owned: bool,
@@ -2244,6 +2246,7 @@ impl Terminal {
             cc_values: BTreeMap::new(),
             bend: None,
             at_menu: false,
+            midi_lost: false,
             akai_owned: false,
             menu: 0,
             tab: 0,
@@ -7857,6 +7860,36 @@ impl Terminal {
                 return Err(error);
             }
         }
+        // v7.9 ticket 211: on Learn (a command, so the program watch waits for the command
+        // list) only the lost input reopens, every second: nothing is written to the device;
+        // the watch starts on it back at the command list.
+        if self.midi_lost
+            && self.detecting
+            && self.follow_programs
+            && !self.at_menu
+            && !self.midi_open()
+            && Instant::now() >= self.follow_retry
+        {
+            self.follow_retry = Instant::now() + Duration::from_secs(1);
+            match self.open_input() {
+                Ok(input) => {
+                    self.input = Some(input);
+                    self.reset_input_lights();
+                }
+                // v7.9 ticket 210's rule: only an absent device is waited for.
+                Err(error) if error.is::<midi::Absent>() => {
+                    self.error = format!("Waiting for MIDI (retry every second): {error}");
+                }
+                Err(error) => {
+                    self.pause("MIDI reconnection failed")?;
+                    self.midi_lost = false;
+                    self.error = error.to_string();
+                }
+            }
+        }
+        if self.midi_open() {
+            self.midi_lost = false;
+        }
         if let Err(error) = self.retry_connection() {
             self.pause("MIDI reconnection failed")?;
             self.retry = None;
@@ -7962,44 +7995,7 @@ impl Terminal {
                 Ok(Some(message)) => message,
                 Ok(None) => break,
                 Err(error) => {
-                    let reconfirm = true;
-                    let resume = self.wanted_run;
-                    let suspended = self.suspended || reconfirm;
-                    if reconfirm {
-                        self.context_verified = false;
-                        self.feedback_allowed = false;
-                        self.program_snapshot = None;
-                    }
-                    let cleanup = self.suspend();
-                    self.suspended = suspended;
-                    self.error = format!(
-                        "{error}{}; hardware restoration unavailable on disconnected device",
-                        cleanup
-                            .err()
-                            .map(|e| format!("; key release failed: {e}"))
-                            .unwrap_or_default()
-                    );
-                    if let Some(mut controller) = self.controller.take() {
-                        match controller.finish() {
-                            Ok(text) => self.error.push_str(&format!("; {text}")),
-                            Err(error) => self.error.push_str(&format!("; {error}")),
-                        }
-                    }
-                    self.resolver = None;
-                    self.input = None;
-                    self.reset_input_lights();
-                    self.last_press = None;
-                    if self.output.is_some() {
-                        self.wanted_run = resume;
-                        self.reconnected = true;
-                        self.connecting = false;
-                        self.retry = if self.follow_programs {
-                            None
-                        } else {
-                            Some(Instant::now() + Duration::from_secs(1))
-                        };
-                    }
-                    self.follow_retry = Instant::now() + Duration::from_secs(1);
+                    self.input_lost(error);
                     break;
                 }
             };
@@ -8357,6 +8353,60 @@ Changing musical settings while running is unsupported.",
         Ok(())
     }
 
+    /// The MIDI input failed while read (the device went away): held keys are released, the
+    /// program is re-confirmed and a reconnect is scheduled. v7.9 ticket 211: while one is
+    /// pending (`retry`, or the program watch reopening it), `midi_lost` lets Learn say so.
+    fn input_lost(&mut self, error: Box<dyn std::error::Error>) {
+        let resume = self.wanted_run;
+        self.context_verified = false;
+        self.feedback_allowed = false;
+        self.program_snapshot = None;
+        let cleanup = self.suspend();
+        self.suspended = true;
+        self.error = format!(
+            "{error}{}; hardware restoration unavailable on disconnected device",
+            cleanup
+                .err()
+                .map(|e| format!("; key release failed: {e}"))
+                .unwrap_or_default()
+        );
+        if let Some(mut controller) = self.controller.take() {
+            match controller.finish() {
+                Ok(text) => self.error.push_str(&format!("; {text}")),
+                Err(error) => self.error.push_str(&format!("; {error}")),
+            }
+        }
+        self.resolver = None;
+        self.input = None;
+        self.reset_input_lights();
+        self.last_press = None;
+        if self.output.is_some() {
+            self.wanted_run = resume;
+            self.reconnected = true;
+            self.connecting = false;
+            self.retry = if self.follow_programs {
+                None
+            } else {
+                Some(Instant::now() + Duration::from_secs(1))
+            };
+        }
+        self.follow_retry = Instant::now() + Duration::from_secs(1);
+        self.midi_lost = self.retry.is_some() || self.follow_programs;
+    }
+    /// v7.9 ticket 211: the MIDI input was lost and a reconnect is still pending (the run's
+    /// retry, or the program watch), so Learn can say it waits for the device.
+    fn reconnecting(&self) -> bool {
+        self.midi_lost && !self.midi_open() && (self.retry.is_some() || self.follow_programs)
+    }
+    /// Whether a MIDI input is open (tests: unless a script step took it away, ticket 211).
+    fn midi_open(&self) -> bool {
+        #[cfg(test)]
+        if let Some(play) = &self.script {
+            return !play.midi_gone;
+        }
+        self.input.is_some()
+    }
+
     fn retry_connection(&mut self) -> Result<()> {
         let Some(deadline) = self.retry else {
             return Ok(());
@@ -8610,8 +8660,23 @@ Changing musical settings while running is unsupported.",
         let (cc_before, bend_before) = (self.cc_values.clone(), self.bend);
         let mut learned = None;
         loop {
-            self.draw(&format!("{title}: press then release one control (or move a knob or the joystick).\nTurn arpeggiator OFF for piano input; hold/release must be observed.\nCC/Program Change pad mode is unsupported. Esc cancels.\n{}", self.last_event))?;
-            if self.input.is_none() && self.gamepad.is_none() && !self.scripted() {
+            // v7.9 ticket 211: the lost device is named until it is back.
+            if self.reconnecting() {
+                let device = self.device.as_deref().unwrap_or("The Akai");
+                let xbox = match self.gamepad {
+                    Some(_) => "\nAn Xbox button can still be learned.",
+                    None => "",
+                };
+                self.draw(&format!("{title}: {device} is disconnected; waiting for it to come back. Esc cancels.{xbox}"))?;
+            } else {
+                self.draw(&format!("{title}: press then release one control (or move a knob or the joystick).\nTurn arpeggiator OFF for piano input; hold/release must be observed.\nCC/Program Change pad mode is unsupported. Esc cancels.\n{}", self.last_event))?;
+            }
+            // v7.9 ticket 211: a lost device with a reconnect pending is waited for.
+            if self.input.is_none()
+                && self.gamepad.is_none()
+                && !self.reconnecting()
+                && !self.scripted()
+            {
                 return Err(self.error.clone().into());
             }
             if learned.is_none() {
@@ -38300,6 +38365,117 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 211: the Akai lost while Learn a pad waits: the page says it is waiting for
+    /// it (a key other than Esc changes nothing) and held keys are released; once it is back
+    /// the normal text returns and the first press after it is learned.
+    #[test]
+    fn learn_says_it_waits_for_a_lost_akai_and_learns_once_it_is_back() {
+        let (dir, mut ui, _ran, [_, _, _, shift]) = configure_session("learn-waits");
+        let after = Control::from_note(10, 41).unwrap();
+        ui.handle_events(vec![Event::Press(shift)]).unwrap();
+        assert_eq!(shifts(&ui), 1, "Shift is held");
+        let waiting = "Learn a pad in either bank: The Akai is disconnected; waiting for it";
+        ui.script = Some(Play {
+            steps: VecDeque::from([
+                Step::MidiLost,
+                Step::Key(Key::Down), // changes nothing
+                Step::MidiBack,
+                Step::Events(vec![Event::Press(after)]),
+                Step::Events(vec![Event::Release(after, crate::ReleaseType::NoteOff)]),
+                Step::Key(Key::Down), // Use observed control
+                Step::Key(Key::Enter),
+            ]),
+            ..Play::default()
+        });
+        let learned = ui.learn().unwrap();
+        let play = ui.script.take().unwrap();
+        assert!(play.steps.is_empty(), "every step was read");
+        let screens = &play.screens;
+        let lost = screens
+            .iter()
+            .position(|s| s.contains(waiting))
+            .unwrap_or_else(|| panic!("waiting not shown\n{}", screens.join("\n----\n")));
+        assert!(
+            !screens[lost].contains("press then release"),
+            "{}",
+            screens[lost]
+        );
+        assert!(screens[lost + 1].contains(waiting), "Down changed nothing");
+        assert!(
+            screens[lost + 2].contains("press then release"),
+            "normal text is back"
+        );
+        assert!(
+            ui.error.starts_with("MIDI input: device disconnected"),
+            "{}",
+            ui.error
+        );
+        assert_eq!(
+            learned,
+            Some(after),
+            "the first press after the return is learned"
+        );
+        let recorded = &ui.output.as_ref().unwrap().recorded;
+        let shift = recorded
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == evdev::KeyCode::KEY_LEFTSHIFT);
+        assert_eq!(
+            shift.map(|(_, down)| *down),
+            Some(false),
+            "Shift released at the loss"
+        );
+        // While the program is being detected only the command list's watch reopened the
+        // Akai; on Learn (a command) the input itself is retried, and the page says so.
+        ui.follow_programs = true;
+        ui.at_menu = false;
+        ui.script = Some(Play {
+            steps: VecDeque::from([
+                Step::MidiLost,
+                Step::Sleep(Duration::from_millis(1100)),
+                Step::Key(Key::Down), // a tick past the retry time
+                Step::Key(Key::Escape),
+            ]),
+            midi: Some(|| vibeconsole_core::midi::Absent::new("device MPK is not connected")),
+            ..Play::default()
+        });
+        assert_eq!(ui.learn().unwrap(), None);
+        let play = ui.script.take().unwrap();
+        assert!(play.steps.is_empty(), "every step was read");
+        assert!(
+            play.screens.iter().any(|s| s.contains(waiting)),
+            "{}",
+            play.screens.join("\n----\n")
+        );
+        assert_eq!(
+            ui.error,
+            "Waiting for MIDI (retry every second): MIDI input: device MPK is not connected"
+        );
+        // A device that is there but can't be opened pauses (ticket 210), and the page stops
+        // saying it waits.
+        ui.script = Some(Play {
+            steps: VecDeque::from([
+                Step::MidiLost,
+                Step::Sleep(Duration::from_millis(1100)),
+                Step::Key(Key::Down), // a tick past the retry time: paused
+                Step::Key(Key::Escape),
+            ]),
+            midi: Some(|| "MIDI input: cannot open MPK mini 3 20:0: busy".into()),
+            ..Play::default()
+        });
+        assert_eq!(ui.learn().unwrap(), None);
+        let play = ui.script.take().unwrap();
+        assert_eq!(ui.run_label(), "PAUSED (MIDI reconnection failed)");
+        assert_eq!(ui.error, "MIDI input: cannot open MPK mini 3 20:0: busy");
+        assert!(
+            !play.screens.last().unwrap().contains(waiting),
+            "{}",
+            play.screens.last().unwrap()
+        );
+        drop(ui);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 210: a run waiting for MIDI keeps waiting only while the device is absent
     /// (found by the error's type: the same words in another error pause), and any other
     /// open failure pauses with the "MIDI input" stage named.
@@ -42379,6 +42555,10 @@ mod tests {
         /// v7.9 ticket 57: the stand-in controller's button pressed and let go; the session's
         /// next tick reads both.
         XboxTap(Control),
+        /// v7.9 ticket 211: reading the MIDI input fails ("device disconnected"), as `tick`
+        /// meets an unplugged device; it stays gone until `MidiBack`.
+        MidiLost,
+        MidiBack,
     }
     #[derive(Default)]
     pub(super) struct Play {
@@ -42407,6 +42587,8 @@ mod tests {
         pub(super) orca_delays: BTreeMap<String, Duration>,
         /// v7.9 ticket 210: opening MIDI input fails with this error.
         pub(super) midi: Option<fn() -> Box<dyn std::error::Error>>,
+        /// v7.9 ticket 211: the MIDI input is gone (`Step::MidiLost`) until `Step::MidiBack`.
+        pub(super) midi_gone: bool,
     }
     impl Terminal {
         pub(super) fn scripted_key(&mut self) -> Result<Option<Key>> {
@@ -42440,6 +42622,15 @@ mod tests {
                 }
                 Step::Advance(time) => {
                     self.test_now = Some(self.now() + time);
+                    Ok(None)
+                }
+                Step::MidiLost => {
+                    self.script.as_mut().unwrap().midi_gone = true;
+                    self.input_lost("MIDI input: device disconnected".into());
+                    Ok(None)
+                }
+                Step::MidiBack => {
+                    self.script.as_mut().unwrap().midi_gone = false;
                     Ok(None)
                 }
                 Step::XboxTap(button) => {
