@@ -133,25 +133,87 @@ assert highlighted("\x1b[1m> Run\x1b[0m\r\nall".encode(), "Run")  # the next row
 
 def pick(master, label, limit=20):
     """Press Down until the row named `label` is highlighted, then Enter. Finds the row by its
-    label, so a menu that gains rows doesn't send the check somewhere else (v8 ticket 135)."""
+    label, so a menu that gains rows doesn't send the check somewhere else (v8 ticket 135).
+    Returns everything it read (v7.9 ticket 217: `drawn` needs the whole output)."""
+    read = b""
     for _ in range(limit):
         data, deadline = b"", time.monotonic() + 0.5
         while not highlighted(data, label) and time.monotonic() < deadline:
             if select.select([master], [], [], 0.1)[0]:
                 data += os.read(master, 65536)
+        read += data
         if highlighted(data, label):
             break
         os.write(master, b"\x1b[B")
     else:
         raise AssertionError(f"no row named {label!r} within {limit} rows")
     os.write(master, b"\r")
+    return read
+
+
+def drawn(data, rows):
+    """v7.9 ticket 217: the screen as last drawn, one plain row each. The app draws a whole
+    frame after a resize (`2J H`, then its rows) and otherwise each changed row (`row;1H … K`)."""
+    screen = [""] * rows
+    at = None
+    for part in re.split(rb"(\x1b\[2J\x1b\[H|\x1b\[\d+;1H)", data):
+        if part == b"\x1b[2J\x1b[H":
+            at = "all"
+        elif row := re.fullmatch(rb"\x1b\[(\d+);1H", part):
+            at = int(row[1]) - 1
+        else:
+            text = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", part).decode(errors="replace")
+            if at == "all":
+                lines = re.split(r"\r?\n", text)[:rows]
+                screen = lines + [""] * (rows - len(lines))
+            elif at is not None and at < rows:
+                screen[at] = text
+            at = None
+    return screen
+
+
+def pane_text(screen):
+    """The words of the screen's boxed rows (inside the │ borders), as one line: wrapped text
+    reads as it would unwrapped."""
+    inside = [row.strip().strip("│").strip() for row in screen if row.strip().startswith("│")]
+    return " ".join(" ".join(inside).split())
+
+
+# v7.9 ticket 217: a full frame, then one changed row.
+assert drawn(b"\x1b[2J\x1b[Hab\r\n\x1b[1mcd\x1b[0m\r\nef\x1b[2;1Hxy\x1b[K", 3) == ["ab", "xy", "ef"]
+assert pane_text(["│ Mouse right: for │", "│ which programs? │", "x"]) == "Mouse right: for which programs?"
+
+# v7.9 ticket 217 (long_lists): 80×24, programs on different mouse sticks and 12 assignments on
+# layer 3 (RB), written fresh here (never the real config). Program names and keys as the screen
+# lists them.
+LONG_LISTS_PROGRAMS = ["Program 2 (now left)", "Program 3 (now left)", "Program 4 (now off)",
+                       "Games (now left)", "Program 6 (now left)", "Video editing (now left)",
+                       "Program 8 (now left)"]
+LAYER_3_BUTTONS = [0, 1, 2, 3, 7, 8, 9, 10, 11, 12, 13, 14]  # every button but LB, RB and LT
+
+
+def seed_long_lists(config):
+    import json
+    root = Path(__file__).resolve().parents[1]
+    entry = lambda n, button: {  # noqa: E731
+        "context": 223, "label": f"Xbox {button}", "input": "pad", "message": "button", "channel": 1,
+        "id": button, "direction": 0, "behavior": "hold", "keys": f"Ctrl+Shift+F{n}", "octave": None,
+        "tempo": None, "arp": None, "action": "shortcut", "risky": False, "status": False}
+    (config / "mappings.json").write_text(json.dumps({
+        "version": 1, "vars": [], "profiles": [], "lock": None, "favourites": [], "sequences": [],
+        "mappings": [entry(n, b) for n, b in enumerate(LAYER_3_BUTTONS, 1)]}))
+    devices = json.loads((root / "core/defaults/devices.json").read_text())
+    devices["xbox_mouse"] = ["right", "left", "left", "off", "left", "left", "left", "left"]
+    devices["xbox_programs"] = ["", "", "", "", "Games", "", "Video editing", ""]
+    devices["tuning"]["layer_buttons"] = ["LB", "RB"]
+    (config / "devices.json").write_text(json.dumps(devices))
 
 
 # v7.7 ticket 213: what the shell may leave queued when VibeConsole starts: the Enter that
 # started it, a CRLF, a kitty key-release report, or a held Enter's repeats (31 ms apart).
 STARTUP = {"startup_cr": b"\r", "startup_crlf": b"\r\n", "startup_kitty_release": b"\x1b[13;1:3u",
            "startup_enter_held": b"\r" * 10}
-for ending in (*STARTUP, "quit", "sigint", "ctrl_c_key", "sigterm", "configuration_error", "current_settings", "contexts", "default_running", "run_subcommand", "toggle_run_pause", "modified_navigation", "flow_setting", "panes", "narrow_resize", "toggle_panel", "idle_no_device", "unverified_run"):
+for ending in (*STARTUP, "quit", "sigint", "ctrl_c_key", "sigterm", "configuration_error", "current_settings", "contexts", "default_running", "run_subcommand", "toggle_run_pause", "modified_navigation", "flow_setting", "panes", "narrow_resize", "toggle_panel", "idle_no_device", "unverified_run", "long_lists"):
     with tempfile.TemporaryDirectory(prefix="vibeconsole-pty-") as directory:
         config = Path(directory) / "vibeconsole"
         config.mkdir()
@@ -163,7 +225,10 @@ for ending in (*STARTUP, "quit", "sigint", "ctrl_c_key", "sigterm", "configurati
             contents = b"vibeconsole-mappings-v2\nidle\t0\t240\ton\n09e8:1049\tnote\t10\t36\ttoggle\tShift\tabsolute:1\t240\ton\n"
         if ending == "toggle_panel":
             contents = b"vibeconsole-mappings-v1\n09e8:1049\tnote\t10\t36\ttoggle\tShift\n09e8:1049\tnote\t10\t37\ttoggle\tCtrl+K\n"
-        path.write_bytes(contents)
+        if ending == "long_lists":
+            seed_long_lists(config)
+        else:
+            path.write_bytes(contents)
         # No PTY scenario may reach real MIDI, even on a connected developer desktop.
         bin_dir = Path(directory) / "bin"
         bin_dir.mkdir()
@@ -181,7 +246,7 @@ for ending in (*STARTUP, "quit", "sigint", "ctrl_c_key", "sigterm", "configurati
         master, slave = pty.openpty()
         original = termios.tcgetattr(slave)
         os.write(master, STARTUP.get(ending, b""))  # typed before the first frame
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80 if ending == "long_lists" else 100, 0, 0))
         child = subprocess.Popen(
             [*HIDE_INPUT, binary, *(["run"] if ending == "run_subcommand" else [] if ending in ("default_running", "toggle_run_pause", "idle_no_device", *STARTUP) else ["--paused"])], stdin=slave, stdout=slave, stderr=slave,
             env=dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"], XDG_CONFIG_HOME=directory, XDG_RUNTIME_DIR=directory, XDG_DATA_HOME=directory, XDG_DATA_DIRS=directory, XDG_STATE_HOME=directory, TERM="xterm-256color", **({"NO_COLOR": "1"} if ending == "narrow_resize" else {})),
@@ -223,6 +288,47 @@ for ending in (*STARTUP, "quit", "sigint", "ctrl_c_key", "sigterm", "configurati
                     os.read(master, 65536)
                 assert not select.select([master], [], [], 2)[0], "wrote while idle"
                 go(master, "Pause", "/quit")
+            elif ending == "long_lists":
+                before = {f.name: f.read_bytes() for f in sorted(config.glob("*.json"))}
+                stream = initial_screen
+                # 7 Xbox › Mouse › Program 1 › Right stick: the scope question's title names every
+                # program the cut "Every Xbox program" row would change.
+                os.write(master, b"7")
+                stream += pick(master, "Mouse stick per Xbox program")
+                stream += pick(master, "Program 1")
+                stream += pick(master, "Right stick")
+                stream += read_until(master, b"for which programs?")
+                time.sleep(0.3)
+                while select.select([master], [], [], 0.2)[0]:
+                    stream += os.read(master, 65536)
+                shown = pane_text(drawn(stream, 24))
+                assert "Mouse right: for which programs?" in shown, "\n".join(drawn(stream, 24))
+                for program in LONG_LISTS_PROGRAMS:
+                    assert program in shown, f"{program!r} not named:\n" + "\n".join(drawn(stream, 24))
+                os.write(master, b"\x1b")  # nothing chosen, nothing saved
+                stream += read_until(master, b"Mouse stick per Xbox program")
+                # Layer buttons › Remove a layer… › Layer 3: See every assignment (12) lists all 12.
+                stream += pick(master, "Layer buttons")
+                stream += pick(master, "Remove a layer…")
+                stream += pick(master, "Layer 3")
+                stream += read_until(master, b"See every assignment (12)")
+                stream += pick(master, "See every assignment (12)")
+                stream += read_until(master, b"See every assignment:")
+                listed = set()
+                for _ in range(len(LAYER_3_BUTTONS) + 2):  # down the list, reading every row
+                    time.sleep(0.15)
+                    while select.select([master], [], [], 0.1)[0]:
+                        stream += os.read(master, 65536)
+                    shown = pane_text(drawn(stream, 24))
+                    listed |= {n for n in range(1, 13) if re.search(rf"Ctrl\+Shift\+F{n}(?!\d)", shown)}
+                    os.write(master, b"\x1b[B")
+                missing = sorted(set(range(1, 13)) - listed)
+                assert not missing, f"not listed: {['Ctrl+Shift+F%d' % n for n in missing]}\n" + "\n".join(drawn(stream, 24))
+                os.write(master, b"\x1b")  # Back: the question again
+                read_until(master, b"See every assignment (12)")
+                os.write(master, b"\x1b")  # no answer: nothing moved, cleared or saved
+                read_until(master, b"> Layer buttons")
+                go(master, "Run", "/quit")
             elif ending == "unverified_run":
                 go(master, "Release all", "Run")
                 notice = read_until(master, b"Select /prog-select before running")
@@ -432,6 +538,9 @@ for ending in (*STARTUP, "quit", "sigint", "ctrl_c_key", "sigterm", "configurati
             if ending == "flow_setting":
                 assert b'"start_flow": false' in (config / "settings.json").read_bytes()
                 assert path.read_bytes() == contents
+            elif ending == "long_lists":
+                after = {f.name: f.read_bytes() for f in sorted(config.glob("*.json"))}
+                assert after == before, "the long_lists scenario saved a config file"
             else:
                 assert preserved(contents, config)
             calls = (bin_dir / "systemctl.log").read_text() if (bin_dir / "systemctl.log").exists() else ""
