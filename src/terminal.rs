@@ -1128,7 +1128,7 @@ impl Terminal {
             let strength = match self.detector.velocity {
                 _ if self.tab != 0 => String::new(),
                 Some((_, hit)) => {
-                    let kind = if hit >= level { "hard" } else { "soft" };
+                    let kind = hit_kind(hit, level);
                     format!(" · hard press from {level} · last hit {hit} ({kind})")
                 }
                 None => format!(" · hard press from {level}"),
@@ -6802,7 +6802,7 @@ impl Terminal {
                 // v7.9 ticket 203: hard or soft, by the session's own test (as 1 Live's header),
                 // right after the press: the line is cut to the width, so it shows at 50 columns.
                 let level = self.hard_level;
-                let kind = if velocity >= level { "hard" } else { "soft" };
+                let kind = hit_kind(velocity, level);
                 let hit = format!(" · hit {velocity}/127 · {kind} (hard press from {level})");
                 let at = self.last_event.find(" | ").unwrap_or(self.last_event.len());
                 self.last_event.insert_str(at, &hit);
@@ -19157,6 +19157,10 @@ fn xbox_header(name: &str, program: u8, link: &str) -> String {
     let number = format!("Program {program}");
     let label = if name.is_empty() { &number } else { name };
     format!("Xbox · {label}{link}")
+}
+
+fn hit_kind(velocity: u8, level: u8) -> &'static str {
+    if velocity >= level { "hard" } else { "soft" }
 }
 
 fn named_program(title: &str) -> &str {
