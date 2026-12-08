@@ -523,6 +523,13 @@ fn start(
 /// ignoring SIGTERM for 10 s), and how long quit waits for `turn/interrupt`'s answer.
 const KILL_AFTER: Duration = Duration::from_secs(30);
 const INTERRUPT_WAIT: Duration = Duration::from_secs(5);
+/// How long stop waits, for all readers at once, for each reader's last word.
+const READER_WAIT: Duration = Duration::from_secs(2);
+/// Ticket 218: quit's app-server stop at its longest, whatever the number of agents; the
+/// login service's `TimeoutStopSec` must stay above it.
+pub const STOP_WORST_CASE: Duration = INTERRUPT_WAIT
+    .saturating_add(KILL_AFTER)
+    .saturating_add(READER_WAIT);
 
 /// Ticket 144: quit, or the owner lock's release: every server this process started gets its
 /// running turn interrupted and is stopped; the saved threads stay for the next start.
@@ -545,7 +552,7 @@ pub fn stop_all() {
     crate::note(format_args!(
         "Stopping {} app-server agent(s) (up to {} s)…",
         sessions.len(),
-        (INTERRUPT_WAIT + KILL_AFTER).as_secs()
+        STOP_WORST_CASE.as_secs()
     ));
     for (agent, e) in stop(sessions, KILL_AFTER) {
         crate::note(format_args!("app-server agent {agent}: {e}"));
@@ -554,8 +561,8 @@ pub fn stop_all() {
 
 /// All at once, so the waits don't add up: `turn/interrupt` for each running turn (answers
 /// awaited up to [`INTERRUPT_WAIT`] in all), SIGTERM to each child, SIGKILL to any still
-/// running `kill_after` later. Then each reader's last word, and the socket and state file
-/// (not-running) go; the thread file stays. Returns the errors, each naming its stage.
+/// running `kill_after` later. Then each reader's last word (awaited up to [`READER_WAIT`] in
+/// all), and the socket and state file (not-running) go; the thread file stays. Returns the errors, each naming its stage.
 fn stop(sessions: BTreeMap<String, Session>, kill_after: Duration) -> Vec<(String, String)> {
     let mut errors = Vec::new();
     let mut sessions: Vec<_> = sessions.into_iter().collect();
@@ -617,10 +624,13 @@ fn stop(sessions: BTreeMap<String, Session>, kill_after: Duration) -> Vec<(Strin
         if let Err(e) = stopped {
             errors.push((agent.clone(), format!("stop codex app-server: {e}")));
         }
-        // ponytail: a reader lagging over 2 s could still write once more; a session
-        // generation number would stop that if it is ever seen.
-        let read = Instant::now();
-        while !s.shared.closed.load(Ordering::SeqCst) && read.elapsed() < Duration::from_secs(2) {
+    }
+    // Ticket 218: one reader wait for all, after every child is stopped.
+    // ponytail: a reader lagging over READER_WAIT could still write once more; a session
+    // generation number would stop that if it is ever seen.
+    let read = Instant::now() + READER_WAIT;
+    for (agent, s) in &sessions {
+        while !s.shared.closed.load(Ordering::SeqCst) && Instant::now() < read {
             std::thread::sleep(Duration::from_millis(10));
         }
         let _ = std::fs::remove_file(socket_path(&s.dir, agent));
@@ -1476,6 +1486,35 @@ mod tests {
                 !dir.join(format!("agent-{agent}")).exists(),
                 "{agent} not-running"
             );
+            assert_eq!(saved_thread(&dir, agent).as_deref(), Some("t-9"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 218: two agents whose readers both lag share one reader wait, not one
+    /// each; each still loses its socket and state file and keeps its thread file.
+    #[test]
+    fn lagging_readers_share_one_wait() {
+        let dir = folder("app-server-readers");
+        let mut sessions = BTreeMap::new();
+        for agent in ["ra", "rb"] {
+            std::fs::write(thread_path(&dir, agent), "t-9\n").unwrap();
+            std::fs::write(socket_path(&dir, agent), "").unwrap();
+            crate::status::write_in(&dir, agent, "idle").unwrap();
+            let child = Command::new("sleep").arg("60").spawn().unwrap();
+            let s = stand_in(&dir, child, recorded(&[]), None, &Sink::default());
+            s.shared.closed.store(false, Ordering::SeqCst); // its reader never ends
+            sessions.insert(agent.to_owned(), s);
+        }
+        let since = Instant::now();
+        assert_eq!(stop(sessions, Duration::ZERO), []);
+        let took = since.elapsed();
+        assert!(took >= READER_WAIT && took < 2 * READER_WAIT, "{took:?}");
+        // Quit's note ("up to N s") is this constant: 5 + 30 + 2.
+        assert_eq!(STOP_WORST_CASE, Duration::from_secs(37));
+        for agent in ["ra", "rb"] {
+            assert!(!socket_path(&dir, agent).exists(), "{agent}");
+            assert!(!dir.join(format!("agent-{agent}")).exists(), "{agent}");
             assert_eq!(saved_thread(&dir, agent).as_deref(), Some("t-9"));
         }
         std::fs::remove_dir_all(dir).unwrap();
