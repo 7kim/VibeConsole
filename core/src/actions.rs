@@ -2982,8 +2982,9 @@ fn wait(duration: Duration, cancelled: &dyn Fn() -> bool) -> Result<()> {
 
 /// Where a prompt for an agent goes, once the agent is running (v7 ticket 49).
 enum Reached {
-    /// Its tmux window in the `vibe` session, and whether this call started it.
-    Tmux(String, bool),
+    /// Its tmux window in the `vibe` session, its `@N` id (None: two windows of that name, so
+    /// nothing is pasted) and whether this call started it.
+    Tmux(String, Option<String>, bool),
     /// Its Orca terminal handle.
     Orca(String),
     /// Its herdr name; herdr checks it is running when prompted.
@@ -3004,7 +3005,7 @@ fn reach_agent(agent_name: &str, cancelled: &dyn Fn() -> bool) -> Result<Reached
             ensure_agent(&config, agent, &mut |args| tmux(args), &mut || {
                 wait(AGENT_START, cancelled)
             })
-            .map(|(window, started)| Reached::Tmux(window, started))
+            .map(|(window, id, started)| Reached::Tmux(window, id, started))
         }
         crate::mappings::Host::Orca => {
             let folder = config.agent_directory(agent)?.ok_or_else(|| {
@@ -3035,21 +3036,22 @@ fn reach_agent(agent_name: &str, cancelled: &dyn Fn() -> bool) -> Result<Reached
 }
 
 /// Start the agent's tmux window when missing (`tmux` runs one tmux call, each argument one
-/// argument; `started` waits for a new agent to start); returns its window name and whether
-/// it was started now.
+/// argument; `started` waits for a new agent to start); returns its window name, its `@N` id
+/// and whether it was started now. v7.9 ticket 221: the id comes from this one listing, or
+/// from the start itself (`-P`), so a prompt never lists the windows again.
 fn ensure_agent(
     config: &crate::mappings::Config,
     agent: &crate::mappings::Agent,
     tmux: &mut dyn FnMut(&[&str]) -> Result<std::process::Output>,
     started: &mut dyn FnMut() -> Result<()>,
-) -> Result<(String, bool)> {
+) -> Result<(String, Option<String>, bool)> {
     // Lets `agent-status -` hooks know which agent they run in.
     let tag = format!("{}={}", crate::status::AGENT_ENV, agent.name);
     let env = startup_env(config);
     // The directory matters only when a window starts; a running agent ignores it.
     let start = |session: bool,
                  tmux: &mut dyn FnMut(&[&str]) -> Result<std::process::Output>|
-     -> Result<()> {
+     -> Result<Option<String>> {
         let dir = config.agent_directory(agent)?;
         if let Some(dir) = &dir {
             if !Path::new(dir).is_dir() {
@@ -3077,36 +3079,40 @@ fn ensure_agent(
             )
             .into());
         }
-        Ok(())
+        // The id `-P -F #{window_id}` printed; anything else is never used as a target.
+        let id = String::from_utf8(output.stdout)?.trim().to_owned();
+        Ok(Some(id).filter(|id| id.starts_with('@')))
     };
-    let new = if !tmux(&["has-session", "-t", "=vibe"])?.status.success() {
-        start(false, tmux)?;
-        true
+    let (id, new) = if !tmux(&["has-session", "-t", "=vibe"])?.status.success() {
+        (start(false, tmux)?, true)
     } else {
-        let windows = tmux(&["list-windows", "-t", "=vibe", "-F", "#{window_name}"])?;
+        let windows = tmux(&["list-windows", "-t", "=vibe", "-F", WINDOW_IDS])?;
         if !windows.status.success() {
             return Err("cannot list vibe tmux windows".into());
         }
-        let missing = !String::from_utf8(windows.stdout)?
-            .lines()
-            .any(|name| name == agent.window);
+        let listed = String::from_utf8(windows.stdout)?;
+        let missing = !(listed.lines()).any(|line| {
+            line.split_once('\t')
+                .is_some_and(|(_, name)| name == agent.window)
+        });
         if missing {
-            start(true, tmux)?;
+            (start(true, tmux)?, true)
+        } else {
+            (window_id(&listed, &agent.window).map(str::to_owned), false)
         }
-        missing
     };
     if new {
         started()?;
     }
-    Ok((agent.window.clone(), new))
+    Ok((agent.window.clone(), id, new))
 }
 /// v7.9 ticket 04: what an Ensure agent step did, and where to see it.
 fn ensure_report(name: &str, reached: &Reached) -> String {
     match reached {
-        Reached::Tmux(window, true) => {
+        Reached::Tmux(window, _, true) => {
             format!("started {name} in tmux window vibe:{window} (Live › Go to shows it)")
         }
-        Reached::Tmux(window, false) => {
+        Reached::Tmux(window, _, false) => {
             format!("{name} already running in tmux window vibe:{window}")
         }
         Reached::Orca(handle) => format!("{name} ready in Orca (terminal {handle})"),
@@ -3132,7 +3138,8 @@ fn agent_tmux_args(
     } else {
         strings(&["new-session", "-d", "-s", "vibe"])
     };
-    args.extend(strings(&["-n", window]));
+    // v7.9 ticket 221: print the new window's id, the target a prompt pastes into.
+    args.extend(strings(&["-P", "-F", "#{window_id}", "-n", window]));
     if let Some(dir) = dir {
         args.extend(strings(&["-c", dir]));
     }
@@ -3194,8 +3201,8 @@ fn send_prompt_at(
     if cancelled() {
         return Err("prompt cancelled".into());
     }
-    let window = match reach_agent(agent_name, cancelled)? {
-        Reached::Tmux(window, _) => window,
+    let (window, id) = match reach_agent(agent_name, cancelled)? {
+        Reached::Tmux(window, id, _) => (window, id),
         Reached::Orca(handle) => {
             let text = hosted_text(&fs::read_to_string(&path)?, enter)?;
             if cancelled() {
@@ -3235,23 +3242,30 @@ fn send_prompt_at(
         return Err("prompt cancelled".into());
     }
     let path = path.to_str().ok_or("prompt path is not UTF-8")?;
-    prompt_into_window(path, &window, enter, cancelled, &mut tmux_status)?;
+    prompt_into_window(
+        path,
+        &window,
+        id.as_deref(),
+        enter,
+        cancelled,
+        &mut tmux_status,
+    )?;
     Ok(format!(
         "Prompt {file} sent to {agent_name}; tmux attach -t vibe"
     ))
 }
 /// v7.9 ticket 201: paste into the agent's window by its id (`2` or `a.b` as a target would
-/// be misread); a window that isn't there gets nothing.
+/// be misread); no id gets nothing. Ticket 221: the id is the one `ensure_agent` found.
 fn prompt_into_window(
     path: &str,
     window: &str,
+    id: Option<&str>,
     enter: bool,
     cancelled: &dyn Fn() -> bool,
     tmux: &mut dyn FnMut(&[&str]) -> Result<(bool, String)>,
 ) -> Result<()> {
-    let id = vibe_window(window, tmux)?
-        .ok_or_else(|| format!("tmux: agent window {window} isn't in session vibe"))?;
-    paste_into_tmux(path, &id, enter, cancelled, &mut |args| match tmux(args)? {
+    let id = id.ok_or_else(|| format!("tmux: agent window {window} isn't in session vibe"))?;
+    paste_into_tmux(path, id, enter, cancelled, &mut |args| match tmux(args)? {
         (true, _) => Ok(()),
         (false, error) => Err(format!("tmux {}: {error}", args.join(" ")).into()),
     })
@@ -4400,21 +4414,20 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// v7.9 ticket 201: a prompt for tmux agent `a.b` pastes into the window id `list-windows`
-    /// gives for that exact name (tmux reads `=vibe:=a.b` as window `a`, pane `b`); a window
-    /// that isn't listed gets nothing pasted.
+    /// v7.9 ticket 201: a prompt for tmux agent `a.b` pastes into its window id (tmux reads
+    /// `=vibe:=a.b` as window `a`, pane `b`); no id gets nothing pasted. Ticket 221: the id
+    /// comes from `ensure_agent`'s listing (`a_tmux_prompt_lists_the_windows_once`).
     #[test]
     fn a_prompt_pastes_into_the_agents_window_by_its_id() {
         let mut calls = Vec::new();
         let mut tmux = |args: &[&str]| -> Result<(bool, String)> {
             calls.push(args.join(" "));
-            Ok((true, "@1\ta\n@2\t2\n@7\ta.b\n".into()))
+            Ok((true, String::new()))
         };
-        prompt_into_window("/tmp/p", "a.b", true, &|| false, &mut tmux).unwrap();
+        prompt_into_window("/tmp/p", "a.b", Some("@7"), true, &|| false, &mut tmux).unwrap();
         assert_eq!(
             calls,
             [
-                "list-windows -t =vibe -F #{window_id}\t#{window_name}",
                 "load-buffer -b vibeconsole-prompt /tmp/p",
                 "paste-buffer -d -p -b vibeconsole-prompt -t @7",
                 "send-keys -t @7 Enter",
@@ -4423,22 +4436,14 @@ mod tests {
         calls.clear();
         let mut tmux = |args: &[&str]| -> Result<(bool, String)> {
             calls.push(args.join(" "));
-            Ok((true, "@1\ta\n".into()))
+            Ok((true, String::new()))
         };
-        let missing = prompt_into_window("/tmp/p", "a.b", true, &|| false, &mut tmux);
+        let missing = prompt_into_window("/tmp/p", "a.b", None, true, &|| false, &mut tmux);
         assert_eq!(
             missing.unwrap_err().to_string(),
             "tmux: agent window a.b isn't in session vibe"
         );
-        assert_eq!(calls.len(), 1, "nothing pasted: {calls:?}");
-        // Two windows of that exact name: neither is picked (tmux refuses `=vibe:=a.b` too).
-        calls.clear();
-        let mut tmux = |args: &[&str]| -> Result<(bool, String)> {
-            calls.push(args.join(" "));
-            Ok((true, "@2\ta.b\n@7\ta.b\n".into()))
-        };
-        assert!(prompt_into_window("/tmp/p", "a.b", true, &|| false, &mut tmux).is_err());
-        assert_eq!(calls.len(), 1, "nothing pasted into either: {calls:?}");
+        assert!(calls.is_empty(), "nothing pasted: {calls:?}");
     }
 
     /// v7 ticket 81: a sequence step edited "for this sequence only" carries its own text,
@@ -6162,6 +6167,9 @@ mod tests {
                 "-d",
                 "-s",
                 "vibe",
+                "-P",
+                "-F",
+                "#{window_id}",
                 "-n",
                 "claude",
                 "-c",
@@ -6180,6 +6188,9 @@ mod tests {
                 "new-window",
                 "-t",
                 "=vibe:",
+                "-P",
+                "-F",
+                "#{window_id}",
                 "-n",
                 "claude",
                 "-e",
@@ -6259,17 +6270,19 @@ mod ensure_tests {
                 },
             );
             (
-                result.map(|(w, started)| ensure_report("codex", &Reached::Tmux(w, started))),
+                result
+                    .map(|(w, id, started)| ensure_report("codex", &Reached::Tmux(w, id, started))),
                 calls,
                 waited,
             )
         };
-        let (said, calls, waited) = run(true, "claude\n", true);
+        let (said, calls, waited) = run(true, "@1\tclaude\n", true);
         assert_eq!(
             said.unwrap(),
             "started codex in tmux window vibe:codex (Live › Go to shows it)"
         );
-        assert_eq!(calls[2][..5], ["new-window", "-t", "=vibe:", "-n", "codex"]);
+        assert_eq!(calls[2][..3], ["new-window", "-t", "=vibe:"]);
+        assert_eq!(calls[2][6..8], ["-n", "codex"]);
         assert_eq!(
             calls[2].last().unwrap(),
             &agent.launch,
@@ -6280,13 +6293,13 @@ mod ensure_tests {
         assert!(said.unwrap().starts_with("started codex"));
         assert_eq!(calls[1][0], "new-session");
         assert_eq!(waited, 1);
-        let (said, calls, waited) = run(true, "claude\ncodex\n", true);
+        let (said, calls, waited) = run(true, "@1\tclaude\n@2\tcodex\n", true);
         assert_eq!(
             said.unwrap(),
             "codex already running in tmux window vibe:codex"
         );
         assert_eq!((calls.len(), waited), (2, 0), "nothing started, no wait");
-        let (said, _, waited) = run(true, "claude\n", false);
+        let (said, _, waited) = run(true, "@1\tclaude\n", false);
         let error = said.unwrap_err().to_string();
         assert_eq!(
             error,
@@ -6316,5 +6329,97 @@ mod ensure_tests {
             ensure_report("cx", &Reached::AppServer("t-9".into(), false)),
             "cx already running (app-server, thread t-9)"
         );
+    }
+
+    /// v7.9 ticket 221: a prompt to a tmux agent lists the `vibe` windows once: the `@N` id
+    /// found while making sure the agent runs (or the id tmux prints for a window started
+    /// now) is the one the prompt pastes into. `a.b` matches by its exact name, never as
+    /// window.pane; two windows of that name get nothing.
+    #[test]
+    fn a_tmux_prompt_lists_the_windows_once() {
+        let config = crate::mappings::Config::default();
+        let mut agent = (config.agents.iter())
+            .find(|a| a.name == "codex")
+            .unwrap()
+            .clone();
+        agent.window = "a.b".into();
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let run = |session: bool, windows: &str| {
+            calls.borrow_mut().clear();
+            let (window, id, _) = ensure_agent(
+                &config,
+                &agent,
+                &mut |args: &[&str]| {
+                    calls.borrow_mut().push(args.join(" "));
+                    Ok(std::process::Output {
+                        status: std::process::ExitStatus::from_raw(
+                            if args[0] == "has-session" && !session {
+                                256
+                            } else {
+                                0
+                            },
+                        ),
+                        stdout: match args[0] {
+                            "list-windows" => windows,
+                            "has-session" => "",
+                            _ => "@9\n",
+                        }
+                        .into(),
+                        stderr: Vec::new(),
+                    })
+                },
+                &mut || Ok(()),
+            )
+            .unwrap();
+            let sent = prompt_into_window(
+                "/tmp/p",
+                &window,
+                id.as_deref(),
+                true,
+                &|| false,
+                &mut |args| {
+                    calls.borrow_mut().push(args.join(" "));
+                    Ok((true, String::new()))
+                },
+            );
+            (sent, calls.borrow().clone())
+        };
+        let pasted = |id: &str| {
+            [
+                "load-buffer -b vibeconsole-prompt /tmp/p".to_string(),
+                format!("paste-buffer -d -p -b vibeconsole-prompt -t {id}"),
+                format!("send-keys -t {id} Enter"),
+            ]
+        };
+        let listing = "list-windows -t =vibe -F #{window_id}\t#{window_name}";
+        // Running: one listing, then load, paste and Enter into its id.
+        let (sent, calls) = run(true, "@1\ta\n@2\t2\n@7\ta.b\n");
+        sent.unwrap();
+        assert_eq!(calls[..2], ["has-session -t =vibe", listing]);
+        assert_eq!(calls[2..], pasted("@7"));
+        // Started now in the session: the id `new-window -P` prints; no second listing.
+        let (sent, calls) = run(true, "@1\ta\n");
+        sent.unwrap();
+        assert!(calls[2].starts_with("new-window -t =vibe: -P -F #{window_id} -n a.b"));
+        assert_eq!(calls[3..], pasted("@9"));
+        // Started with the session: the id `new-session -P` prints.
+        let (sent, calls) = run(false, "");
+        sent.unwrap();
+        assert!(calls[1].starts_with("new-session -d -s vibe -P -F #{window_id} -n a.b"));
+        assert_eq!(calls[2..], pasted("@9"));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.starts_with("list-windows"))
+                .count(),
+            0
+        );
+        // Two windows named `a.b`: neither is picked, nothing started or pasted.
+        let (sent, calls) = run(true, "@2\ta.b\n@7\ta.b\n");
+        assert_eq!(
+            sent.unwrap_err().to_string(),
+            "tmux: agent window a.b isn't in session vibe"
+        );
+        assert_eq!(calls, ["has-session -t =vibe", listing]);
     }
 }
