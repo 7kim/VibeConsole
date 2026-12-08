@@ -1359,10 +1359,7 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     "uinput permission/device failure: {e}; see README permission commands"
                 )),
             }
-            match crate::input_port() {
-                Ok(p) => out.push(format!("MIDI identity: {p} (no input opened)")),
-                Err(e) => out.push(format!("MIDI unavailable: {e}")),
-            }
+            out.push(midi_line(crate::input_port()));
             // v7.7 ticket 250: the same open says whether a terminal run's Xbox wake works.
             let controllers = crate::gamepad::Pad::open()
                 .map(|pad| pad.connection_info())
@@ -1642,6 +1639,15 @@ fn battery_lines(controllers: &[ControllerConnection]) -> Vec<String> {
         .collect()
 }
 
+/// doctor's MIDI line: the Akai's port, or (v7.9 ticket 208) "MIDI unavailable" and the
+/// cause without its stage, so the prefix never doubles.
+fn midi_line(port: crate::Result<String>) -> String {
+    match port {
+        Ok(p) => format!("MIDI identity: {p} (no input opened)"),
+        Err(e) => format!("MIDI unavailable: {}", vibeconsole_core::unstaged(&e)),
+    }
+}
+
 /// doctor --all's controller line: each controller with its details, then its mapping:
 /// the fallback warning, or (v7.8 ticket 59) an SDL mapping's name and IDs.
 fn controllers_line(controllers: std::result::Result<&[ControllerConnection], &String>) -> String {
@@ -1863,6 +1869,37 @@ mod tests {
             "Oh My Pi status hooks: CLI not found · missing (no x)"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// v7.9 ticket 208: every MIDI failure doctor reports says "MIDI unavailable" once,
+    /// then its cause, never a second stage prefix.
+    #[test]
+    fn doctor_midi_line_names_its_cause_once() {
+        // In a test build the real probe is refused at the "MIDI input" stage.
+        assert_eq!(
+            midi_line(crate::input_port()),
+            "MIDI unavailable: real MIDI is not opened in tests (the Akai is not connected here)"
+        );
+        for (error, line) in [
+            (
+                "AKAI MPK mini 3 (USB 09e8:1049) is not connected",
+                "MIDI unavailable: AKAI MPK mini 3 (USB 09e8:1049) is not connected",
+            ),
+            (
+                "MIDI input: ALSA sequencer could not be opened",
+                "MIDI unavailable: ALSA sequencer could not be opened",
+            ),
+            (
+                "MIDI input: MPK mini 3 is connected, but no matching MIDI port is available",
+                "MIDI unavailable: MPK mini 3 is connected, but no matching MIDI port is available",
+            ),
+        ] {
+            assert_eq!(midi_line(Err(error.into())), line);
+        }
+        assert_eq!(
+            midi_line(Ok("MPK mini 3 20:0".into())),
+            "MIDI identity: MPK mini 3 20:0 (no input opened)"
+        );
     }
 
     #[test]
