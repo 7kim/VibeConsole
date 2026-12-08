@@ -128,6 +128,57 @@ mod tests {
         assert!(e.contains("real MIDI is not opened in tests"), "{e}");
     }
 
+    /// v7.9 ticket 212: with no Akai port, an emulated run names its closed emulator (and
+    /// waits for it); a real run keeps its connected-but-no-port text. Emulators are never
+    /// the real Akai, and a real Akai never serves an emulated run.
+    #[test]
+    fn a_missing_akai_port_names_the_closed_emulator_only_in_an_emulated_run() {
+        struct Ports(Vec<&'static str>);
+        impl midir::MidiIO for Ports {
+            type Port = String;
+            fn ports(&self) -> Vec<String> {
+                self.0.iter().map(|&p| p.to_owned()).collect()
+            }
+            fn port_count(&self) -> usize {
+                self.0.len()
+            }
+            fn port_name(
+                &self,
+                port: &String,
+            ) -> std::result::Result<String, midir::PortInfoError> {
+                Ok(port.clone())
+            }
+        }
+        let emulator = "VibeConsole emulator MPK mini 3:0 128:0";
+        let akai = "MPK mini 3:MPK mini 3 MIDI 1 20:0";
+        let missing = |ports, emulated| match_akai(&Ports(ports), emulated).unwrap_err();
+
+        for ports in [vec![], vec![akai]] {
+            let e = missing(ports, true);
+            assert!(e.is::<Absent>(), "{e}");
+            assert_eq!(
+                e.to_string(),
+                "MIDI input: the Akai emulator is not running"
+            );
+        }
+        for ports in [vec![], vec![emulator]] {
+            let e = missing(ports, false);
+            assert!(!e.is::<Absent>(), "{e}");
+            assert_eq!(
+                e.to_string(),
+                "MPK mini 3 is connected, but no matching MIDI port is available"
+            );
+        }
+        assert_eq!(
+            match_akai(&Ports(vec![emulator, akai]), true).unwrap().1,
+            emulator
+        );
+        assert_eq!(
+            match_akai(&Ports(vec![emulator, akai]), false).unwrap().1,
+            akai
+        );
+    }
+
     /// v7 ticket 06: a device is named without its sequencer id (which changes on replug);
     /// only the Akai counts as the Akai, and system ports are never offered.
     #[test]
@@ -293,14 +344,18 @@ mod tests {
 /// The Akai's port on the ALSA sequencer, found by name through midir. Exactly one must
 /// match, so a second Akai (or a renamed port) is never guessed.
 pub fn akai_port<T: midir::MidiIO>(midi: &T) -> crate::Result<(T::Port, String)> {
+    match_akai(midi, crate::emulated().is_some())
+}
+
+fn match_akai<T: midir::MidiIO>(midi: &T, emulated: bool) -> crate::Result<(T::Port, String)> {
     let mut matches = midi
         .ports()
         .into_iter()
         .filter_map(|port| {
             let name = midi.port_name(&port).ok()?;
-            let akai = match crate::emulated() {
-                Some(_) => crate::is_emulator(&name) && name.to_lowercase().contains("mpk mini 3"),
-                None => is_akai(&name),
+            let akai = match emulated {
+                true => crate::is_emulator(&name) && name.to_lowercase().contains("mpk mini 3"),
+                false => is_akai(&name),
             };
             akai.then_some((port, name))
         })
@@ -309,9 +364,8 @@ pub fn akai_port<T: midir::MidiIO>(midi: &T) -> crate::Result<(T::Port, String)>
         1 => Ok(matches.remove(0)),
         // v7.9 ticket 211: an emulated run has no USB check; its closed emulator is the
         // unplugged Akai that lsusb reports, so a run waits for it as for the real one.
-        0 if crate::emulated().is_some() => {
-            Err(Absent::new("the emulated MPK mini 3 is not connected"))
-        }
+        // v7.9 ticket 212: and says so, never "is connected".
+        0 if emulated => Err(Absent::new("the Akai emulator is not running")),
         0 => Err("MPK mini 3 is connected, but no matching MIDI port is available".into()),
         _ => Err("multiple MPK mini 3 MIDI ports found; refusing ambiguous selection".into()),
     }
