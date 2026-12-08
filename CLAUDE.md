@@ -8,6 +8,8 @@ Library, framework, SDK, API or CLI behaviour → its docs in the `context7` MCP
 
 ## Reply format
 
+Use this format only for ticket work or when asking for approval. Otherwise, answer directly.
+
 Sections in this order, empty ones skipped:
 
 - **The idea**: ≤5 bullets.
