@@ -63,7 +63,7 @@ def real_config():
 
 class Run:
     def __init__(self, directory, mappings, sandbox, command=(), tuning=None, devices=None, files=None,
-                 real=None):
+                 real=None, size=(110, 30)):
         if real and mappings:  # the copied mappings.json would silently drop them
             raise ValueError("mappings and a real config together: put them in the real config instead")
         self.dir = Path(directory)
@@ -86,7 +86,8 @@ class Run:
         for name, value in (files or {}).items():  # other config files, e.g. lights.json (ticket 94)
             (config / name).write_text(json.dumps(value))
         self.master, self.slave = pty.openpty()
-        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 110, 0, 0))
+        columns, rows = size  # ticket 236: set before start, so the first screen has it too
+        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
         self.child = subprocess.Popen([*sandbox, BINARY, "--emulated", directory, *command], stdin=self.slave,
                                       stdout=self.slave, stderr=self.slave,
                                       env=without_bus(TERM="xterm-256color"), start_new_session=True)
