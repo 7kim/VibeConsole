@@ -34,7 +34,6 @@ import pyte
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run import Run, hide, real_config as real_folder  # noqa: E402
 
-COLUMNS, ROWS = 110, 30  # run.Run's PTY size
 KEYS = {"up": "\x1b[A", "down": "\x1b[B", "right": "\x1b[C", "left": "\x1b[D", "enter": "\r", "esc": "\x1b",
         "tab": "\t", "space": " ", "backspace": "\x7f"}
 
@@ -55,12 +54,13 @@ def emulated_left():
 
 class Drive:
     def __init__(self, akai=False, xbox=False, mappings=(), command=(), devices=None, tuning=None, files=None,
-                 real_config=False):
+                 real_config=False, size=(110, 30)):
+        """`size`: the PTY's (columns, rows), from the start (ticket 236)."""
         assert shutil.which("bwrap"), "bwrap not found: install it (sudo dnf install bubblewrap)"
         assert not emulated_left(), f"an emulated run is already running: {emulated_left()}"
         self.real = real_folder() if real_config else None  # ticket 91: before anything starts
         self.akai_on, self.xbox_on, self.mappings, self.command = akai, xbox, list(mappings), command
-        self.devices, self.tuning, self.files = devices, tuning, files
+        self.devices, self.tuning, self.files, self.size = devices, tuning, files, size
 
     def __enter__(self):
         self.run = None
@@ -95,7 +95,7 @@ class Drive:
         os.environ["PATH"] = path  # run.Run passes the environment on
         try:
             self.run = Run(str(run_dir), self.mappings, sandbox, self.command, self.tuning,
-                           self.devices, self.files, self.real).__enter__()
+                           self.devices, self.files, self.real, self.size).__enter__()
         finally:
             os.environ["PATH"] = old
         return self
@@ -115,7 +115,7 @@ class Drive:
 
     def screen(self):
         """The screen as the user sees it now, one string per row."""
-        stream = pyte.ByteStream(screen := pyte.Screen(COLUMNS, ROWS))
+        stream = pyte.ByteStream(screen := pyte.Screen(*self.size))
         stream.feed(self.run.data)
         return [row.rstrip() for row in screen.display]
 
