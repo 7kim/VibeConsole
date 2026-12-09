@@ -16059,7 +16059,8 @@ fn uses_warning(users: &[String]) -> String {
 /// v7.9 tickets 08, 54, 56, 105, 216: Delete `what` `name`? with its `users` and the saved
 /// presets that name it (only read, never changed) in the title; Cancel first. Ticket 235:
 /// when the title is cut, "See every use (n)" lists the uses, then the presets lines; n stays
-/// the number of uses. Whether Delete was chosen.
+/// the number of uses. Ticket 242: with no uses, it is "See every preset (n)", n the presets
+/// listed (unreadable ones included). Whether Delete was chosen.
 fn confirm_delete(
     ui: &mut impl Ui,
     path: &Path,
@@ -16072,6 +16073,10 @@ fn confirm_delete(
     let mut title = format!("Delete {what} {name}?\n{}", uses_warning(users));
     let mut every = users.to_vec();
     let presets = preset_uses(path, config, names);
+    let (see, count) = match users.len() {
+        0 if !presets.is_empty() => ("See every preset", presets.len()),
+        uses => ("See every use", uses),
+    };
     if !presets.is_empty() {
         let line =
             format!("Presets aren't changed: their controls report a missing {what} once loaded.");
@@ -16080,7 +16085,7 @@ fn confirm_delete(
         every.extend(presets);
     }
     let options = strings(&["Cancel", "Delete"]);
-    Ok(question_listing(ui, &title, "See every use", &every, users.len(), &options)? == Some(1))
+    Ok(question_listing(ui, &title, see, &every, count, &options)? == Some(1))
 }
 
 /// v7.9 ticket 08: Delete lists every use of prompt `name`, asks, then clears those uses in
@@ -42807,6 +42812,82 @@ mod tests {
             listed.rfind("Presets aren't changed").unwrap() > last_use,
             "after the uses"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 242: a prompt with no uses, named by 6 presets (4 pads each) and an
+    /// unreadable one, at 80×24: the cut title's See row reads "See every preset (7)", not
+    /// "See every use (0)", and its list, titled "See every preset:", shows each preset.
+    /// Cancel saves nothing and no preset file changes.
+    #[test]
+    fn deleting_an_unused_prompt_named_by_presets_offers_see_every_preset() {
+        use crate::actions::{Action, Target};
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!(
+            "vibeconsole-prompt-presets-only-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prompts = dir.join("prompts");
+        let presets = dir.join("presets");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::create_dir_all(&presets).unwrap();
+        std::fs::write(prompts.join("review"), "Review it.\n").unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save_config(&path, &mappings::Config::default()).unwrap();
+        let review = Action::Prompt {
+            file: "review".into(),
+            target: Target::Agent("claude".into()),
+            enter: false,
+        };
+        let names = ["Stream", "Edit", "Code", "Games", "Music", "Talk"];
+        for name in names {
+            let mut preset = mappings::Config::default();
+            preset.mappings = (36..40)
+                .map(|note| {
+                    let pad = Control::from_note(10, note).unwrap();
+                    Mapping::new_action(pad, mappings::Input::Pad, review.clone()).unwrap()
+                })
+                .collect();
+            mappings::save_config(&presets.join(format!("{name}.preset")), &preset).unwrap();
+        }
+        std::fs::write(presets.join("Broken.preset"), "not a preset\n").unwrap();
+        let files = || {
+            let mut files = (std::fs::read_dir(&presets).unwrap())
+                .map(|e| {
+                    let e = e.unwrap();
+                    (e.file_name(), std::fs::read(e.path()).unwrap())
+                })
+                .collect::<Vec<_>>();
+            files.sort();
+            files
+        };
+        let before = (config_bytes(&path), files());
+        // review › Delete › See every preset (7), scrolled to its end › Back › Cancel › leave.
+        let mut ui = Script {
+            keys: [Enter, Down, Down, Enter, Down, Down, Enter].into(),
+            ..Default::default()
+        };
+        ui.keys.extend([Down; 80]);
+        ui.keys.extend([Escape, Up, Up, Enter, Escape, Escape]);
+        prompts_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(readable(&ui, "See every preset (7)"), "{:?}", ui.screens);
+        assert!(!readable(&ui, "See every use"), "{:?}", ui.screens);
+        assert_eq!((config_bytes(&path), files()), before);
+        assert!(prompts.join("review").exists());
+        let listed = (ui.screens.iter())
+            .filter(|s| s.contains("See every preset:"))
+            .flat_map(|s| s.split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for name in names {
+            assert!(
+                listed.contains(&format!("preset {name}: ")),
+                "{name} in {listed}"
+            );
+        }
+        assert!(listed.contains("preset Broken: unreadable"), "{listed}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
