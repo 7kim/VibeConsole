@@ -193,9 +193,10 @@ mod tests {
         for ports in [vec![], vec![emulator]] {
             let e = missing(ports, false);
             assert!(!e.is::<Absent>(), "{e}");
+            assert!(e.is::<NoPort>(), "{e}"); // ticket 232: waited for briefly
             assert_eq!(
                 e.to_string(),
-                "MPK mini 3 is connected, but no matching MIDI port is available"
+                "MIDI input: MPK mini 3 is connected, but no matching MIDI port is available"
             );
         }
         assert_eq!(
@@ -395,7 +396,11 @@ fn match_akai<T: midir::MidiIO>(midi: &T, emulated: bool) -> crate::Result<(T::P
         // unplugged Akai that lsusb reports, so a run waits for it as for the real one.
         // v7.9 ticket 212: and says so, never "is connected".
         0 if emulated => Err(Absent::new("the Akai emulator is not running")),
-        0 => Err("MPK mini 3 is connected, but no matching MIDI port is available".into()),
+        // v7.9 ticket 232: USB lists a replugged Akai before ALSA makes its port; a run
+        // waits a few seconds for it.
+        0 => Err(NoPort::new(
+            "MPK mini 3 is connected, but no matching MIDI port is available",
+        )),
         _ => Err("multiple MPK mini 3 MIDI ports found; refusing ambiguous selection".into()),
     }
 }
@@ -460,6 +465,21 @@ impl std::fmt::Display for Absent {
     }
 }
 impl std::error::Error for Absent {}
+/// v7.9 ticket 232: USB lists the Akai, but ALSA has no port for it (yet, after a replug).
+/// A run waiting for MIDI waits through a short grace on this error, found by its type.
+#[derive(Debug)]
+pub struct NoPort(String);
+impl NoPort {
+    pub fn new(cause: impl Into<String>) -> Box<dyn std::error::Error> {
+        Box::new(Self(cause.into()))
+    }
+}
+impl std::fmt::Display for NoPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "MIDI input: {}", self.0)
+    }
+}
+impl std::error::Error for NoPort {}
 /// Connected other MIDI devices, by device name.
 pub fn other_devices() -> crate::Result<Vec<String>> {
     real_midi()?;
@@ -548,7 +568,7 @@ impl Input {
         // v7.9 ticket 175: every failure opening input names the "MIDI input" stage.
         // v7.9 ticket 210: an absent device stays `Absent`, so a run waits for it.
         let input = |e: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
-            match e.is::<Absent>() {
+            match e.is::<Absent>() || e.is::<NoPort>() {
                 true => e,
                 false => format!("MIDI input: {e}").into(),
             }
