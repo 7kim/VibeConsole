@@ -6892,10 +6892,7 @@ impl Terminal {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        self.error = format!(
-                            "Keyboard output failed: {}",
-                            vibeconsole_core::unstaged(&error)
-                        );
+                        self.error = error.to_string();
                         self.output = None;
                         self.pause("keyboard output failed")?;
                         break;
@@ -8153,10 +8150,7 @@ impl Terminal {
                 }
             }
             Some(Err(error)) => {
-                self.error = format!(
-                    "Keyboard output failed: {}",
-                    vibeconsole_core::unstaged(&error)
-                );
+                self.error = error.to_string();
                 self.output = None;
                 self.pause("keyboard output failed")?;
             }
@@ -39005,6 +38999,51 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn a_keyboard_output_failure_shows_its_original_stage() {
+        for hold in [false, true] {
+            let (dir, mut ui, _ran, [_, _, _, pad]) = configure_session("keyboard-failure");
+            let mut mapping = Mapping::new(pad, "Shift", "hold").unwrap();
+            mapping.risky = hold;
+            ui.run_mappings = vec![mapping];
+            let mut output = crate::keyboard::Output::recording(&ui.run_mappings).unwrap();
+            output.keyboard.resume();
+            output.fail_next_press = true;
+            let mut steps = VecDeque::new();
+            if hold {
+                // Arm the hold with an elapsed press time. The menu's first redraw ticks it.
+                output
+                    .keyboard
+                    .observe_at(
+                        Event::Press(pad),
+                        Instant::now() - Duration::from_secs(1),
+                        &mut |_, _| panic!("arming a hold must send no key"),
+                    )
+                    .unwrap();
+            } else {
+                steps.push_back(Step::Events(vec![Event::Press(pad)]));
+            }
+            steps.push_back(Step::Key(Key::Escape));
+            ui.output = Some(output);
+            ui.script = Some(Play {
+                steps,
+                ..Play::default()
+            });
+            assert_eq!(command_menu(&mut ui).unwrap(), None);
+            assert!(ui.output.is_none(), "failed keyboard dropped");
+            let screen = plain_rows(&ui.rendered).join("\n");
+            assert!(
+                screen.contains("PAUSED (keyboard output failed)"),
+                "{screen}"
+            );
+            assert!(
+                screen.contains("Error: keyboard output: simulated keyboard write failure"),
+                "{screen}"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// v7.7 ticket 204: a rejected action and a lost controller pause with the cause and
     /// the error that names its stage.
     #[test]
@@ -39209,9 +39248,9 @@ mod tests {
         assert_eq!(said(&ui), ["Paused"]);
         // The next one waits 1.5 s after the last ended; a fresh queue skips the wait here.
         ui.speech = crate::status::Speech::default();
-        ui.error = "Keyboard output failed: /home/u/secret prompt text".into();
+        ui.error = "keyboard output: /home/u/secret prompt text".into();
         ui.tick().unwrap();
-        assert_eq!(said(&ui)[1], "Error: Keyboard output failed");
+        assert_eq!(said(&ui)[1], "Error: keyboard output");
         ui.speech = crate::status::Speech::default();
         let before = ui.alert_states();
         ui.agent_states = vec![("claude".into(), "w".into(), "needs-input")];
