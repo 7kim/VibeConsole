@@ -20,6 +20,7 @@ import subprocess
 import tempfile
 import termios
 import time
+from types import SimpleNamespace
 
 binary = Path(__file__).resolve().parents[1] / "target/debug/vibeconsole"
 # v7.9 ticket 139: stamped like install.sh's build; its --version line prints first.
@@ -219,7 +220,367 @@ def seed_long_lists(config):
 # started it, a CRLF, a kitty key-release report, or a held Enter's repeats (31 ms apart).
 STARTUP = {"startup_cr": b"\r", "startup_crlf": b"\r\n", "startup_kitty_release": b"\x1b[13;1:3u",
            "startup_enter_held": b"\r" * 10}
-for ending in (*STARTUP, "quit", "sigint", "ctrl_c_key", "sigterm", "configuration_error", "current_settings", "contexts", "default_running", "run_subcommand", "toggle_run_pause", "modified_navigation", "flow_setting", "panes", "narrow_resize", "toggle_panel", "idle_no_device", "unverified_run", "long_lists"):
+
+
+# v7.9 ticket 238: each scenario is a function of `r`, the run `run()` set up: r.ending (the
+# scenario's name), r.master and r.slave (the PTY), r.child, r.config (the temp config folder),
+# r.path and r.contents (mappings.tsv as written) and r.screen (everything read so far). A
+# scenario's own names stay local; r.before and r.pressed carry values to the ending checks.
+def startup_queued(r):
+    """What the shell left queued reached no screen: What moved is still open, nothing paused."""
+    if r.ending == "startup_enter_held":  # still held after the first frame
+        for _ in range(32):
+            os.write(r.master, b"\r")
+            # Read while typing, as a terminal does: unread output fills the PTY, the
+            # app blocks mid-redraw and the queued repeats then look like new presses
+            # (v7.8 ticket 73).
+            end = time.monotonic() + 0.031
+            while (left := end - time.monotonic()) > 0:
+                if select.select([r.master], [], [], left)[0]:
+                    r.screen += os.read(r.master, 65536)
+    time.sleep(0.3)
+    while select.select([r.master], [], [], 0.2)[0]:
+        r.screen += os.read(r.master, 65536)
+    assert b"What moved in 7.7" in r.screen, r.screen[-300:]
+    assert b"PAUSED" not in r.screen, r.screen[-300:]
+
+
+def startup(r):
+    assert PAUSE not in r.screen and b"RUNNING" in r.screen
+    assert b"PAUSED" not in r.screen
+    # Idle on Live: nothing changes, so nothing is written between ticks.
+    time.sleep(1)
+    while select.select([r.master], [], [], 0)[0]:
+        os.read(r.master, 65536)
+    assert not select.select([r.master], [], [], 2)[0], "wrote while idle"
+    go(r.master, "Pause", "/quit")
+
+
+def long_lists(r):
+    master = r.master
+    r.before = {f.name: f.read_bytes() for f in sorted(r.config.glob("*.json"))}
+    stream = r.screen
+    # 7 Xbox › Mouse › Program 1 › Right stick: the scope question's title names every
+    # program the cut "Every Xbox program" row would change.
+    os.write(master, b"7")
+    stream += pick(master, "Mouse stick per Xbox program")
+    stream += pick(master, "Program 1")
+    stream += pick(master, "Right stick")
+    stream += read_until(master, b"for which programs?")
+    time.sleep(0.3)
+    while select.select([master], [], [], 0.2)[0]:
+        stream += os.read(master, 65536)
+    shown = pane_text(drawn(stream, 24))
+    assert "Mouse right: for which programs?" in shown, "\n".join(drawn(stream, 24))
+    for program in LONG_LISTS_PROGRAMS:
+        assert program in shown, f"{program!r} not named:\n" + "\n".join(drawn(stream, 24))
+    os.write(master, b"\x1b")  # nothing chosen, nothing saved
+    stream += read_until(master, b"Mouse stick per Xbox program")
+    # Layer buttons › Remove a layer… › Layer 3: See every assignment (12) lists all 12.
+    stream += pick(master, "Layer buttons")
+    stream += pick(master, "Remove a layer…")
+    stream += pick(master, "Layer 3")
+    stream += read_until(master, b"See every assignment (12)")
+    stream += pick(master, "See every assignment (12)")
+    stream += read_until(master, b"See every assignment:")
+    listed = set()
+    for _ in range(len(LAYER_3_BUTTONS) + 2):  # down the list, reading every row
+        time.sleep(0.15)
+        while select.select([master], [], [], 0.1)[0]:
+            stream += os.read(master, 65536)
+        shown = pane_text(drawn(stream, 24))
+        listed |= {n for n in range(1, 13) if re.search(rf"Ctrl\+Shift\+F{n}(?!\d)", shown)}
+        os.write(master, b"\x1b[B")
+    missing = sorted(set(range(1, 13)) - listed)
+    assert not missing, f"not listed: {['Ctrl+Shift+F%d' % n for n in missing]}\n" + "\n".join(drawn(stream, 24))
+    # v7.9 ticket 237 (215's check): Back asks again on the See row; Enter opens the
+    # list again.
+    os.write(master, b"\x1b")  # Back: the question again
+    back = read_until(master, b"See every assignment (12)")
+    time.sleep(0.3)
+    while select.select([master], [], [], 0.2)[0]:
+        back += os.read(master, 65536)
+    assert highlighted(back, "See every assignment (12)"), "\n".join(drawn(stream + back, 24))
+    os.write(master, b"\r")
+    read_until(master, b"See every assignment:")
+    os.write(master, b"\x1b")  # Back
+    read_until(master, b"See every assignment (12)")
+    os.write(master, b"\x1b")  # no answer: nothing moved, cleared or saved
+    read_until(master, b"> Layer buttons")
+    # v7.9 ticket 237 (216's check): 4 Prompts › review › Delete: the cut title offers
+    # See every use (16), whose list names all 16 pads; Cancel keeps the prompt file.
+    os.write(master, b"4")
+    stream = pick(master, "review")
+    stream += pick(master, "Delete")
+    stream += read_until(master, b"See every use (16)")
+    stream += pick(master, "See every use (16)")
+    stream += read_until(master, b"See every use:")
+    listed = set()
+    for _ in range(len(REVIEW_PADS) * 2 + 2):  # down the list (two rows a use), reading every row
+        time.sleep(0.15)
+        while select.select([master], [], [], 0.1)[0]:
+            stream += os.read(master, 65536)
+        shown = pane_text(drawn(stream, 24))
+        listed |= {n for n in REVIEW_PADS if re.search(rf"#{n}(?!\d)", shown)}
+        os.write(master, b"\x1b[B")
+    missing = sorted(set(REVIEW_PADS) - listed)
+    assert not missing, f"uses not listed: {missing}\n" + "\n".join(drawn(stream, 24))
+    os.write(master, b"\x1b")  # Back: the question again
+    read_until(master, b"See every use (16)")
+    pick(master, "Cancel")
+    time.sleep(0.5)
+    assert (r.config / "prompts/review").read_bytes() == b"Review it.\n", "the prompt file changed"
+    os.write(master, b"\x1b")  # review's own menu (Edit, Delete …) back to the prompts
+    read_until(master, b"> review")
+    go(master, "Run", "/quit")
+
+
+def unverified_run(r):
+    go(r.master, "Release all", "Run")
+    notice = read_until(r.master, b"Select /prog-select before running")
+    assert b"Operation failed" not in notice
+    assert b"PAUSED" in r.screen
+    assert b"RUNNING" not in notice
+    assert b"Registered VibeConsole keyboard" not in notice
+    os.write(r.master, b"\r")
+    read_until(r.master, MENU)
+    go(r.master, "Run", "/quit")
+
+
+def toggle_run_pause(r):
+    assert b"RUNNING (detecting program" in r.screen
+    assert PAUSE not in r.screen and "❚❚ Pause".encode() in r.screen
+    go(r.master, "Release all", "Pause")
+    paused = read_until(r.master, RESUME)
+    assert b"PAUSED" in paused
+    go(r.master, "Run", "Run")
+    read_until(r.master, b"Select /prog-select before running")
+    os.write(r.master, b"\r")
+    read_until(r.master, MENU)
+    go(r.master, "Run", "/quit")
+
+
+def modified_navigation(r):
+    master = r.master
+    # Shift+Up until Resume: Live starts on the top agent once its row is
+    # there, else on Release all (v7.7 ticket 205).
+    for _ in range(10):
+        os.write(master, b"\x1b[1;2A")  # Shift+Up
+        try:
+            read_until(master, RESUME, seconds=0.5)
+            break
+        except AssertionError:
+            pass
+    else:
+        raise AssertionError("Shift+Up never reached Resume")
+    os.write(master, b"\x1b[1;5B")  # Ctrl+Down
+    read_until(master, b"> Release all")
+    os.write(master, b"\x1b[1;3A")  # Alt+Up
+    read_until(master, RESUME)
+    os.write(master, b"\x1b[13;5u")  # Ctrl+Enter
+    read_until(master, b"Select /prog-select before running")
+    os.write(master, b"\x1b[27;3u")  # Alt+Esc
+    read_until(master, RESUME)
+    go(master, "Run", "Reset settings")
+    read_until(master, b"Type reset")
+    os.write(master, b"ReSeT\r")
+    read_until(master, "> ⚠ Reset settings".encode())
+    assert not list(r.config.glob("mappings.tsv.bak-*"))
+    go(master, "Reset settings", "/quit")
+
+
+def flow_setting(r):
+    assert b"Wispr Flow not installed" in r.screen
+    go(r.master, "Run", "Start Wispr Flow with VibeConsole")
+    read_until(r.master, "Start Wispr Flow with VibeConsole · Off".encode())
+    assert b'"start_flow": false' in (r.config / "settings.json").read_bytes()
+    go(r.master, "Start Wispr Flow with VibeConsole", "/quit")
+
+
+def idle_no_device(r):
+    go(r.master, "Run", "/feedback-idle")
+    read_until(r.master, b"> No hardware feedback")
+    os.write(r.master, b"\x1b")
+    read_until(r.master, b"> /feedback-idle")
+    go(r.master, "/feedback-idle", "/quit")
+
+
+def default_running(r):
+    assert b"RUNNING (detecting program" in r.screen
+    # Startup retains intent, but no output is created before verified selection.
+    prog_select_unavailable(r, "Pause")
+
+
+def contexts(r):
+    prog_select_unavailable(r, "Run")
+
+
+def prog_select_unavailable(r, source):
+    go(r.master, source, "/prog-select")
+    failure = read_until(r.master, b"Operation failed")
+    if b"unavailable" not in failure:  # error notice, pinned below in the details pane
+        read_until(r.master, b"unavailable")
+    os.write(r.master, b"\r")
+    read_until(r.master, MENU)
+    go(r.master, "/prog-select", "/quit")
+
+
+def quit_(r):
+    go(r.master, "Run", "/quit")
+
+
+def configuration_error(r):
+    go(r.master, "Run", "/configure")
+    read_until(r.master, b"Configure controls")
+    pick(r.master, "Remove saved assignment")
+    read_until(r.master, b"Saved assignments")
+    os.write(r.master, b"\r")
+    pick(r.master, "Remove assignment")
+    read_until(r.master, b"Operation failed")
+    assert r.path.read_bytes() == r.contents
+    assert b'"keys": "Shift"' in (r.config / "mappings.json").read_bytes()
+    os.write(r.master, b"\r")
+    read_until(r.master, MENU)
+    go(r.master, "/configure", "/quit")
+
+
+def panes(r):
+    master, slave = r.master, r.slave
+    go(master, "Run", "/configure")
+    wide = read_until(master, b"Tab / Left / Right")
+    assert b"Learn a piano key" in wide and b"Learn a knob" in wide
+    # v7 ticket 109: a MIDI keyboard pane (with its Xbox controller part) beside the saved one.
+    assert re.search(rb"MIDI keyboard[^\n]*Saved assignments", wide)
+    assert b"Learn an Xbox button" in wide
+    # The cursor row is bold, filled with the accent (9e09296 replaced v7.7 ticket 150's
+    # selection background; v7.8 ticket 73).
+    assert b";1;38;2;26;27;38;48;2;122;162;247m" in wide or r.ending == "narrow_resize" or "NO_COLOR" in os.environ
+    if r.ending == "narrow_resize":
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 50, 0, 0))
+        narrow = read_until(master, b"Tab / Left / Right")
+        assert not re.search(rb"\x1b\[[0-9;]*m", narrow)
+        frame = narrow.rsplit(b"\x1b[H", 1)[-1]
+        plain = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", frame).decode()
+        # Tiled panes and the unclipped notice leave Configure in its scrolling short mode here.
+        assert "> Learn a pad" in plain and "Ctrl+C: quit" in plain, plain
+        assert len(plain.splitlines()) == 18
+        assert all(len(line) < 50 for line in plain.splitlines())
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 30, 0, 0))
+        read_until(master, b"Resize terminal")
+        os.write(master, b"\t\t\r")  # Confirm is suppressed below the minimum size.
+        time.sleep(0.1)
+        # 19 rows: the tab bar (v7.7 ticket 150) takes one; at 18 Configure is short.
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 19, 100, 0, 0))
+        restored = read_until(master, b"Tab / Left / Right")
+        assert b"> Learn a pad" in restored and b"Finish" in restored
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+        read_until(master, b"Tab / Left / Right")
+        os.write(master, b"\t\x1b[B")
+        read_until(master, b"> Remove saved assignment")
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 50, 0, 0))
+        # 50×16 with the tab bar: the rows scroll with the selection; the pane
+        # hint line is below them.
+        read_until(master, b"> Remove saved assignment")
+        os.write(master, b"\x1b")
+        read_until(master, b"/configure")
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+        read_until(master, b"> /configure")
+        os.write(master, b"\r")
+        read_until(master, b"Tab / Left / Right")
+    os.write(master, b"\t\r")  # Saved pane -> Edit, without MIDI.
+    read_until(master, b"Saved assignments")
+    os.write(master, b"\x1b")
+    read_until(master, b"Tab / Left / Right")
+    os.write(master, b"\t\t\r")  # Finish centered below both panes.
+    read_until(master, MENU)
+    go(master, "/configure", "/quit")
+
+
+def toggle_panel(r):
+    master = r.master
+    if b"Ctrl+K" not in r.screen:  # Toggles is Live's last pane (v7.7 ticket 151)
+        r.screen += read_until(master, b"Ctrl+K")
+    assert b"Release all" in r.screen and "Toggles · 0 of 2 on".encode() in r.screen
+    assert b"Shift" in r.screen and b"Ctrl+K" in r.screen
+    assert "[○] Toggle 1:".encode() in r.screen and "[○] Toggle 2:".encode() in r.screen
+    fcntl.ioctl(r.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 50, 0, 0))
+    # Long raw names wrap rather than truncate; the pane shows what fits and points to /list.
+    # 50 columns: the Toggles pane stays, its rows cut to fit.
+    narrow = read_until(master, "Toggles · 0 of 2 on".encode())
+    assert "[○] Toggle 1:".encode() in narrow
+    # v7.9 ticket 84: Live's Akai header names the hard-press level and still fits.
+    frame = narrow.rsplit(b"\x1b[H", 1)[-1]
+    plain = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", frame).decode()
+    assert re.search(r"hard\s+press\s+from\s+\d+", plain), plain
+    assert all(len(line) < 50 for line in plain.splitlines()), plain
+    fcntl.ioctl(r.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+    read_until(master, b"Release all")
+    go(master, "Run", "/quit")
+
+
+def current_settings(r):
+    master = r.master
+    go(master, "Run", "/feedback-idle")
+    read_until(master, b"> Octave")
+    os.write(master, b"\r")
+    read_until(master, b"> Absolute octave")
+    os.write(master, b"\r")
+    read_until(master, b"Value: 0")
+    os.write(master, b"\r")
+    read_until(master, b"> Octave")
+    pick(master, "Tempo")
+    read_until(master, b"> Set BPM")
+    os.write(master, b"\r")
+    read_until(master, b"Value: 240")
+    os.write(master, b"\x1b")
+    read_until(master, b"> Tempo")
+    pick(master, "Arpeggiator")
+    read_until(master, b"> On")
+    os.write(master, b"\x1b")
+    read_until(master, b"> Arpeggiator")
+    pick(master, "No hardware feedback")
+    read_until(master, b"> Cancel")
+    # Ticket 223: a different process edits a mapping before Save is confirmed.
+    mappings_file = r.config / "mappings.json"
+    external = json.loads(mappings_file.read_text())
+    external["mappings"][0]["label"] = "Renamed outside the session"
+    mappings_file.write_text(json.dumps(external))
+    before = {f.name: f.read_bytes() for f in r.config.glob("*.json")}
+    pick(master, "Save")
+    rows = drawn(read_until(master, b"> Back"), 24)
+    details = " ".join(row.split("││", 1)[1].strip(" │") for row in rows if "││" in row)
+    refusal = details.partition("Saved configuration preserved")[0].strip()
+    assert refusal.endswith("file I/O: mappings changed externally; reload before saving idle feedback "
+                            "(Mappings › Reload from disk)"), refusal
+    assert {f.name: f.read_bytes() for f in r.config.glob("*.json")} == before
+    os.write(master, b"\r")
+    read_until(master, b"> /feedback-idle")
+    go(master, "/feedback-idle", "/quit")
+
+
+def interrupted(r):
+    """Configure open, then Ctrl+C (the key), SIGINT or SIGTERM ends the session."""
+    go(r.master, "Run", "/configure")
+    read_until(r.master, b"Configure controls")
+    if r.ending == "ctrl_c_key":
+        r.pressed = time.monotonic()
+        os.write(r.master, b"\x03")  # the Ctrl+C key itself
+    else:
+        signal_app(r.child, signal.SIGINT if r.ending == "sigint" else signal.SIGTERM)
+
+
+# In the order they run.
+SCENARIOS = {**dict.fromkeys(STARTUP, startup), "quit": quit_, "sigint": interrupted, "ctrl_c_key": interrupted,
+             "sigterm": interrupted, "configuration_error": configuration_error, "current_settings": current_settings,
+             "contexts": contexts, "default_running": default_running, "run_subcommand": default_running,
+             "toggle_run_pause": toggle_run_pause, "modified_navigation": modified_navigation,
+             "flow_setting": flow_setting, "panes": panes, "narrow_resize": panes, "toggle_panel": toggle_panel,
+             "idle_no_device": idle_no_device, "unverified_run": unverified_run, "long_lists": long_lists}
+
+
+def run(ending, scenario):
+    """The shared setup (temp config, fake lsusb and systemctl, PTY, child), the scenario, then
+    the shared ending checks (terminal restored, mouse reporting off, exit status, saved config)."""
     with tempfile.TemporaryDirectory(prefix="vibeconsole-pty-") as directory:
         config = Path(directory) / "vibeconsole"
         config.mkdir()
@@ -261,332 +622,30 @@ for ending in (*STARTUP, "quit", "sigint", "ctrl_c_key", "sigterm", "configurati
             **({"start_new_session": True, "preexec_fn": lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0)}
                if ending == "ctrl_c_key" else {}),
         )
+        r = SimpleNamespace(ending=ending, master=master, slave=slave, child=child, config=config, path=path,
+                            contents=contents, screen=b"", before=None, pressed=None)
         try:
             # v7.7 ticket 155: these configs are older than 7.7, so What moved shows first; Esc
             # closes it and marks it seen.
-            initial_screen = read_until_any(master, [MENU, b"What moved in 7.7"])
+            r.screen = read_until_any(master, [MENU, b"What moved in 7.7"])
             if ending in STARTUP:
-                if ending == "startup_enter_held":  # still held after the first frame
-                    for _ in range(32):
-                        os.write(master, b"\r")
-                        # Read while typing, as a terminal does: unread output fills the PTY, the
-                        # app blocks mid-redraw and the queued repeats then look like new presses
-                        # (v7.8 ticket 73).
-                        end = time.monotonic() + 0.031
-                        while (left := end - time.monotonic()) > 0:
-                            if select.select([master], [], [], left)[0]:
-                                initial_screen += os.read(master, 65536)
-                # Nothing queued reached a screen: What moved is still open, nothing paused.
-                time.sleep(0.3)
-                while select.select([master], [], [], 0.2)[0]:
-                    initial_screen += os.read(master, 65536)
-                assert b"What moved in 7.7" in initial_screen, initial_screen[-300:]
-                assert b"PAUSED" not in initial_screen, initial_screen[-300:]
-            if b"What moved in 7.7" in initial_screen:
+                startup_queued(r)
+            if b"What moved in 7.7" in r.screen:
                 os.write(master, b"\x1b")
-                initial_screen += read_until(master, MENU)
-            if ending in STARTUP:
-                assert PAUSE not in initial_screen and b"RUNNING" in initial_screen
-                assert b"PAUSED" not in initial_screen
-                # Idle on Live: nothing changes, so nothing is written between ticks.
-                time.sleep(1)
-                while select.select([master], [], [], 0)[0]:
-                    os.read(master, 65536)
-                assert not select.select([master], [], [], 2)[0], "wrote while idle"
-                go(master, "Pause", "/quit")
-            elif ending == "long_lists":
-                before = {f.name: f.read_bytes() for f in sorted(config.glob("*.json"))}
-                stream = initial_screen
-                # 7 Xbox › Mouse › Program 1 › Right stick: the scope question's title names every
-                # program the cut "Every Xbox program" row would change.
-                os.write(master, b"7")
-                stream += pick(master, "Mouse stick per Xbox program")
-                stream += pick(master, "Program 1")
-                stream += pick(master, "Right stick")
-                stream += read_until(master, b"for which programs?")
-                time.sleep(0.3)
-                while select.select([master], [], [], 0.2)[0]:
-                    stream += os.read(master, 65536)
-                shown = pane_text(drawn(stream, 24))
-                assert "Mouse right: for which programs?" in shown, "\n".join(drawn(stream, 24))
-                for program in LONG_LISTS_PROGRAMS:
-                    assert program in shown, f"{program!r} not named:\n" + "\n".join(drawn(stream, 24))
-                os.write(master, b"\x1b")  # nothing chosen, nothing saved
-                stream += read_until(master, b"Mouse stick per Xbox program")
-                # Layer buttons › Remove a layer… › Layer 3: See every assignment (12) lists all 12.
-                stream += pick(master, "Layer buttons")
-                stream += pick(master, "Remove a layer…")
-                stream += pick(master, "Layer 3")
-                stream += read_until(master, b"See every assignment (12)")
-                stream += pick(master, "See every assignment (12)")
-                stream += read_until(master, b"See every assignment:")
-                listed = set()
-                for _ in range(len(LAYER_3_BUTTONS) + 2):  # down the list, reading every row
-                    time.sleep(0.15)
-                    while select.select([master], [], [], 0.1)[0]:
-                        stream += os.read(master, 65536)
-                    shown = pane_text(drawn(stream, 24))
-                    listed |= {n for n in range(1, 13) if re.search(rf"Ctrl\+Shift\+F{n}(?!\d)", shown)}
-                    os.write(master, b"\x1b[B")
-                missing = sorted(set(range(1, 13)) - listed)
-                assert not missing, f"not listed: {['Ctrl+Shift+F%d' % n for n in missing]}\n" + "\n".join(drawn(stream, 24))
-                # v7.9 ticket 237 (215's check): Back asks again on the See row; Enter opens the
-                # list again.
-                os.write(master, b"\x1b")  # Back: the question again
-                back = read_until(master, b"See every assignment (12)")
-                time.sleep(0.3)
-                while select.select([master], [], [], 0.2)[0]:
-                    back += os.read(master, 65536)
-                assert highlighted(back, "See every assignment (12)"), "\n".join(drawn(stream + back, 24))
-                os.write(master, b"\r")
-                read_until(master, b"See every assignment:")
-                os.write(master, b"\x1b")  # Back
-                read_until(master, b"See every assignment (12)")
-                os.write(master, b"\x1b")  # no answer: nothing moved, cleared or saved
-                read_until(master, b"> Layer buttons")
-                # v7.9 ticket 237 (216's check): 4 Prompts › review › Delete: the cut title offers
-                # See every use (16), whose list names all 16 pads; Cancel keeps the prompt file.
-                os.write(master, b"4")
-                stream = pick(master, "review")
-                stream += pick(master, "Delete")
-                stream += read_until(master, b"See every use (16)")
-                stream += pick(master, "See every use (16)")
-                stream += read_until(master, b"See every use:")
-                listed = set()
-                for _ in range(len(REVIEW_PADS) * 2 + 2):  # down the list (two rows a use), reading every row
-                    time.sleep(0.15)
-                    while select.select([master], [], [], 0.1)[0]:
-                        stream += os.read(master, 65536)
-                    shown = pane_text(drawn(stream, 24))
-                    listed |= {n for n in REVIEW_PADS if re.search(rf"#{n}(?!\d)", shown)}
-                    os.write(master, b"\x1b[B")
-                missing = sorted(set(REVIEW_PADS) - listed)
-                assert not missing, f"uses not listed: {missing}\n" + "\n".join(drawn(stream, 24))
-                os.write(master, b"\x1b")  # Back: the question again
-                read_until(master, b"See every use (16)")
-                pick(master, "Cancel")
-                time.sleep(0.5)
-                assert (config / "prompts/review").read_bytes() == b"Review it.\n", "the prompt file changed"
-                os.write(master, b"\x1b")  # review's own menu (Edit, Delete …) back to the prompts
-                read_until(master, b"> review")
-                go(master, "Run", "/quit")
-            elif ending == "unverified_run":
-                go(master, "Release all", "Run")
-                notice = read_until(master, b"Select /prog-select before running")
-                assert b"Operation failed" not in notice
-                assert b"PAUSED" in initial_screen
-                assert b"RUNNING" not in notice
-                assert b"Registered VibeConsole keyboard" not in notice
-                os.write(master, b"\r")
-                read_until(master, MENU)
-                go(master, "Run", "/quit")
-            elif ending == "toggle_run_pause":
-                assert b"RUNNING (detecting program" in initial_screen
-                assert PAUSE not in initial_screen and "❚❚ Pause".encode() in initial_screen
-                go(master, "Release all", "Pause")
-                paused = read_until(master, RESUME)
-                assert b"PAUSED" in paused
-                go(master, "Run", "Run")
-                read_until(master, b"Select /prog-select before running")
-                os.write(master, b"\r")
-                read_until(master, MENU)
-                go(master, "Run", "/quit")
-            elif ending == "modified_navigation":
-                # Shift+Up until Resume: Live starts on the top agent once its row is
-                # there, else on Release all (v7.7 ticket 205).
-                for _ in range(10):
-                    os.write(master, b"\x1b[1;2A")  # Shift+Up
-                    try:
-                        read_until(master, RESUME, seconds=0.5)
-                        break
-                    except AssertionError:
-                        pass
-                else:
-                    raise AssertionError("Shift+Up never reached Resume")
-                os.write(master, b"\x1b[1;5B")  # Ctrl+Down
-                read_until(master, b"> Release all")
-                os.write(master, b"\x1b[1;3A")  # Alt+Up
-                read_until(master, RESUME)
-                os.write(master, b"\x1b[13;5u")  # Ctrl+Enter
-                read_until(master, b"Select /prog-select before running")
-                os.write(master, b"\x1b[27;3u")  # Alt+Esc
-                read_until(master, RESUME)
-                go(master, "Run", "Reset settings")
-                read_until(master, b"Type reset")
-                os.write(master, b"ReSeT\r")
-                read_until(master, "> ⚠ Reset settings".encode())
-                assert not list(config.glob("mappings.tsv.bak-*"))
-                go(master, "Reset settings", "/quit")
-            elif ending == "flow_setting":
-                assert b"Wispr Flow not installed" in initial_screen
-                go(master, "Run", "Start Wispr Flow with VibeConsole")
-                read_until(master, "Start Wispr Flow with VibeConsole · Off".encode())
-                assert b'"start_flow": false' in (config / "settings.json").read_bytes()
-                go(master, "Start Wispr Flow with VibeConsole", "/quit")
-            elif ending == "idle_no_device":
-                go(master, "Run", "/feedback-idle")
-                read_until(master, b"> No hardware feedback")
-                os.write(master, b"\x1b")
-                read_until(master, b"> /feedback-idle")
-                go(master, "/feedback-idle", "/quit")
-            elif ending in ("default_running", "run_subcommand"):
-                assert b"RUNNING (detecting program" in initial_screen
-                # Startup retains intent, but no output is created before verified selection.
-                go(master, "Pause", "/prog-select")
-                failure = read_until(master, b"Operation failed")
-                if b"unavailable" not in failure:  # error notice, pinned below in the details pane
-                    read_until(master, b"unavailable")
-                os.write(master, b"\r")
-                read_until(master, MENU)
-                go(master, "/prog-select", "/quit")
-            elif ending == "quit":
-                go(master, "Run", "/quit")
-            elif ending == "configuration_error":
-                go(master, "Run", "/configure")
-                read_until(master, b"Configure controls")
-                pick(master, "Remove saved assignment")
-                read_until(master, b"Saved assignments")
-                os.write(master, b"\r")
-                pick(master, "Remove assignment")
-                read_until(master, b"Operation failed")
-                assert path.read_bytes() == contents
-                assert b'"keys": "Shift"' in (config / "mappings.json").read_bytes()
-                os.write(master, b"\r")
-                read_until(master, MENU)
-                go(master, "/configure", "/quit")
-            elif ending in ("panes", "narrow_resize"):
-                go(master, "Run", "/configure")
-                wide = read_until(master, b"Tab / Left / Right")
-                assert b"Learn a piano key" in wide and b"Learn a knob" in wide
-                # v7 ticket 109: a MIDI keyboard pane (with its Xbox controller part) beside the saved one.
-                assert re.search(rb"MIDI keyboard[^\n]*Saved assignments", wide)
-                assert b"Learn an Xbox button" in wide
-                # The cursor row is bold, filled with the accent (9e09296 replaced v7.7 ticket 150's
-                # selection background; v7.8 ticket 73).
-                assert b";1;38;2;26;27;38;48;2;122;162;247m" in wide or ending == "narrow_resize" or "NO_COLOR" in os.environ
-                if ending == "narrow_resize":
-                    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 50, 0, 0))
-                    narrow = read_until(master, b"Tab / Left / Right")
-                    assert not re.search(rb"\x1b\[[0-9;]*m", narrow)
-                    frame = narrow.rsplit(b"\x1b[H", 1)[-1]
-                    plain = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", frame).decode()
-                    # Tiled panes and the unclipped notice leave Configure in its scrolling short mode here.
-                    assert "> Learn a pad" in plain and "Ctrl+C: quit" in plain, plain
-                    assert len(plain.splitlines()) == 18
-                    assert all(len(line) < 50 for line in plain.splitlines())
-                    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 30, 0, 0))
-                    read_until(master, b"Resize terminal")
-                    os.write(master, b"\t\t\r")  # Confirm is suppressed below the minimum size.
-                    time.sleep(0.1)
-                    # 19 rows: the tab bar (v7.7 ticket 150) takes one; at 18 Configure is short.
-                    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 19, 100, 0, 0))
-                    restored = read_until(master, b"Tab / Left / Right")
-                    assert b"> Learn a pad" in restored and b"Finish" in restored
-                    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
-                    read_until(master, b"Tab / Left / Right")
-                    os.write(master, b"\t\x1b[B")
-                    read_until(master, b"> Remove saved assignment")
-                    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 50, 0, 0))
-                    # 50×16 with the tab bar: the rows scroll with the selection; the pane
-                    # hint line is below them.
-                    read_until(master, b"> Remove saved assignment")
-                    os.write(master, b"\x1b")
-                    read_until(master, b"/configure")
-                    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
-                    read_until(master, b"> /configure")
-                    os.write(master, b"\r")
-                    read_until(master, b"Tab / Left / Right")
-                os.write(master, b"\t\r")  # Saved pane -> Edit, without MIDI.
-                read_until(master, b"Saved assignments")
-                os.write(master, b"\x1b")
-                read_until(master, b"Tab / Left / Right")
-                os.write(master, b"\t\t\r")  # Finish centered below both panes.
-                read_until(master, MENU)
-                go(master, "/configure", "/quit")
-            elif ending == "toggle_panel":
-                if b"Ctrl+K" not in initial_screen:  # Toggles is Live's last pane (v7.7 ticket 151)
-                    initial_screen += read_until(master, b"Ctrl+K")
-                assert b"Release all" in initial_screen and "Toggles · 0 of 2 on".encode() in initial_screen
-                assert b"Shift" in initial_screen and b"Ctrl+K" in initial_screen
-                assert "[○] Toggle 1:".encode() in initial_screen and "[○] Toggle 2:".encode() in initial_screen
-                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 50, 0, 0))
-                # Long raw names wrap rather than truncate; the pane shows what fits and points to /list.
-                # 50 columns: the Toggles pane stays, its rows cut to fit.
-                narrow = read_until(master, "Toggles · 0 of 2 on".encode())
-                assert "[○] Toggle 1:".encode() in narrow
-                # v7.9 ticket 84: Live's Akai header names the hard-press level and still fits.
-                frame = narrow.rsplit(b"\x1b[H", 1)[-1]
-                plain = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", frame).decode()
-                assert re.search(r"hard\s+press\s+from\s+\d+", plain), plain
-                assert all(len(line) < 50 for line in plain.splitlines()), plain
-                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
-                read_until(master, b"Release all")
-                go(master, "Run", "/quit")
-            elif ending == "contexts":
-                go(master, "Run", "/prog-select")
-                failure = read_until(master, b"Operation failed")
-                if b"unavailable" not in failure:  # error notice, pinned below in the details pane
-                    read_until(master, b"unavailable")
-                os.write(master, b"\r")
-                read_until(master, MENU)
-                go(master, "/prog-select", "/quit")
-            elif ending == "current_settings":
-                go(master, "Run", "/feedback-idle")
-                read_until(master, b"> Octave")
-                os.write(master, b"\r")
-                read_until(master, b"> Absolute octave")
-                os.write(master, b"\r")
-                read_until(master, b"Value: 0")
-                os.write(master, b"\r")
-                read_until(master, b"> Octave")
-                pick(master, "Tempo")
-                read_until(master, b"> Set BPM")
-                os.write(master, b"\r")
-                read_until(master, b"Value: 240")
-                os.write(master, b"\x1b")
-                read_until(master, b"> Tempo")
-                pick(master, "Arpeggiator")
-                read_until(master, b"> On")
-                os.write(master, b"\x1b")
-                read_until(master, b"> Arpeggiator")
-                pick(master, "No hardware feedback")
-                read_until(master, b"> Cancel")
-                # Ticket 223: a different process edits a mapping before Save is confirmed.
-                mappings_file = config / "mappings.json"
-                external = json.loads(mappings_file.read_text())
-                external["mappings"][0]["label"] = "Renamed outside the session"
-                mappings_file.write_text(json.dumps(external))
-                before = {f.name: f.read_bytes() for f in config.glob("*.json")}
-                pick(master, "Save")
-                rows = drawn(read_until(master, b"> Back"), 24)
-                details = " ".join(row.split("││", 1)[1].strip(" │") for row in rows if "││" in row)
-                refusal = details.partition("Saved configuration preserved")[0].strip()
-                assert refusal.endswith("file I/O: mappings changed externally; reload before saving idle feedback "
-                                        "(Mappings › Reload from disk)"), refusal
-                assert {f.name: f.read_bytes() for f in config.glob("*.json")} == before
-                os.write(master, b"\r")
-                read_until(master, b"> /feedback-idle")
-                go(master, "/feedback-idle", "/quit")
-            else:
-                go(master, "Run", "/configure")
-                read_until(master, b"Configure controls")
-                if ending == "ctrl_c_key":
-                    pressed = time.monotonic()
-                    os.write(master, b"\x03")  # the Ctrl+C key itself
-                else:
-                    signal_app(child, signal.SIGINT if ending == "sigint" else signal.SIGTERM)
+                r.screen += read_until(master, MENU)
+            scenario(r)
             # Drain full-screen frames while quitting; a PTY is a bounded output buffer.
             restored = read_until(master, b"\x1b[?1049l")
             assert b"\x1b[?25h" in restored
             # v7.7 ticket 159: mouse reporting was on while drawn and is off on every exit.
-            assert b"\x1b[?1000h" in initial_screen or ending in ("sigint", "sigterm", "ctrl_c_key")
+            assert b"\x1b[?1000h" in r.screen or ending in ("sigint", "sigterm", "ctrl_c_key")
             assert b"\x1b[?1000l" in restored, restored[-200:]
-            assert b"journal" not in initial_screen + restored  # no journal: no error shown
+            assert b"journal" not in r.screen + restored  # no journal: no error shown
             child.wait(timeout=3)
             if ending == "ctrl_c_key":
                 # Quit within 2 s, the app's own clean exit (restored above); bwrap itself
                 # takes the terminal's SIGINT (-2); without bwrap the app exits 1, as on SIGINT.
-                assert time.monotonic() - pressed < 2, time.monotonic() - pressed
+                assert time.monotonic() - r.pressed < 2, time.monotonic() - r.pressed
                 assert child.returncode == (-signal.SIGINT if HIDE_INPUT else 1), child.returncode
             else:
                 assert child.returncode == (1 if ending in ("sigint", "sigterm") else 0)
@@ -596,7 +655,7 @@ for ending in (*STARTUP, "quit", "sigint", "ctrl_c_key", "sigterm", "configurati
                 assert path.read_bytes() == contents
             elif ending == "long_lists":
                 after = {f.name: f.read_bytes() for f in sorted(config.glob("*.json"))}
-                assert after == before, "the long_lists scenario saved a config file"
+                assert after == r.before, "the long_lists scenario saved a config file"
             else:
                 assert preserved(contents, config)
             calls = (bin_dir / "systemctl.log").read_text() if (bin_dir / "systemctl.log").exists() else ""
@@ -624,43 +683,54 @@ for ending in (*STARTUP, "quit", "sigint", "ctrl_c_key", "sigterm", "configurati
 HOLDER = ("import os, socket, sys, time\n"
           "s = socket.socket(socket.AF_UNIX); s.bind('\\0vibeconsole-owner-%d' % os.geteuid()); s.listen(1)\n"
           "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)\n")
-with tempfile.TemporaryDirectory(prefix="vibeconsole-pty-") as directory:
-    config = Path(directory) / "vibeconsole"
-    config.mkdir()
-    contents = b"vibeconsole-mappings-v4\nidle\t-\t-\t-\n"
-    (config / "mappings.tsv").write_bytes(contents)
-    bin_dir = Path(directory) / "bin"
-    bin_dir.mkdir()
-    (bin_dir / "lsusb").write_text("#!/bin/sh\nexit 1\n")
-    (bin_dir / "lsusb").chmod(0o755)
-    (bin_dir / "holder.py").write_text(HOLDER)
-    (bin_dir / "systemctl").write_text(
-        '#!/bin/sh\nd="$(dirname "$0")"\necho "$@" >> "$d/systemctl.log"\n[ "$1" = --user ] && shift\ncase "$1" in\n'
-        '  is-active) [ -e "$d/holder.pid" ] && exit 0; exit 3;;\n'
-        '  stop) kill "$(cat "$d/holder.pid")"; rm -f "$d/holder.pid"; sleep 0.3; exit 0;;\n'
-        '  start) exit 0;;\nesac\nexit 1\n')
-    (bin_dir / "systemctl").chmod(0o755)
-    master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
-    script = ('python3 "$0/holder.py" "$0/holder.pid" & '
-              'while [ ! -e "$0/holder.pid" ]; do sleep 0.05; done; '
-              '"$1"; echo $? > "$0/exit"')
-    child = subprocess.Popen(
-        [*HIDE_INPUT, "sh", "-c", script, str(bin_dir), str(binary)], stdin=slave, stdout=slave, stderr=slave,
-        env=dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"], XDG_CONFIG_HOME=directory, XDG_RUNTIME_DIR=directory, XDG_DATA_HOME=directory, XDG_DATA_DIRS=directory, XDG_STATE_HOME=directory, TERM="xterm-256color"),
-    )
-    try:
-        screen = read_until_any(master, [MENU, b"What moved in 7.7"], seconds=8)
-        assert b"Login service paused for this session" in screen, screen[-300:]
-        os.close(master)  # the window closes
-        child.wait(timeout=10)
-        status = (bin_dir / "exit").read_text().strip()
-        assert status in ("0", "1"), f"exit status {status} (134 is SIGABRT: a panic during cleanup)"
-        calls = (bin_dir / "systemctl.log").read_text()
-        assert "start vibeconsole.service" in calls, calls
-        print("terminal_closed: PASS (no crash, the paused login service started again)")
-    finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait(timeout=3)
-        os.close(slave)
+
+
+def terminal_closed():
+    with tempfile.TemporaryDirectory(prefix="vibeconsole-pty-") as directory:
+        config = Path(directory) / "vibeconsole"
+        config.mkdir()
+        (config / "mappings.tsv").write_bytes(b"vibeconsole-mappings-v4\nidle\t-\t-\t-\n")
+        bin_dir = Path(directory) / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "lsusb").write_text("#!/bin/sh\nexit 1\n")
+        (bin_dir / "lsusb").chmod(0o755)
+        (bin_dir / "holder.py").write_text(HOLDER)
+        (bin_dir / "systemctl").write_text(
+            '#!/bin/sh\nd="$(dirname "$0")"\necho "$@" >> "$d/systemctl.log"\n[ "$1" = --user ] && shift\ncase "$1" in\n'
+            '  is-active) [ -e "$d/holder.pid" ] && exit 0; exit 3;;\n'
+            '  stop) kill "$(cat "$d/holder.pid")"; rm -f "$d/holder.pid"; sleep 0.3; exit 0;;\n'
+            '  start) exit 0;;\nesac\nexit 1\n')
+        (bin_dir / "systemctl").chmod(0o755)
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+        script = ('python3 "$0/holder.py" "$0/holder.pid" & '
+                  'while [ ! -e "$0/holder.pid" ]; do sleep 0.05; done; '
+                  '"$1"; echo $? > "$0/exit"')
+        child = subprocess.Popen(
+            [*HIDE_INPUT, "sh", "-c", script, str(bin_dir), str(binary)], stdin=slave, stdout=slave, stderr=slave,
+            env=dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"], XDG_CONFIG_HOME=directory, XDG_RUNTIME_DIR=directory, XDG_DATA_HOME=directory, XDG_DATA_DIRS=directory, XDG_STATE_HOME=directory, TERM="xterm-256color"),
+        )
+        try:
+            screen = read_until_any(master, [MENU, b"What moved in 7.7"], seconds=8)
+            assert b"Login service paused for this session" in screen, screen[-300:]
+            os.close(master)  # the window closes
+            child.wait(timeout=10)
+            status = (bin_dir / "exit").read_text().strip()
+            assert status in ("0", "1"), f"exit status {status} (134 is SIGABRT: a panic during cleanup)"
+            calls = (bin_dir / "systemctl.log").read_text()
+            assert "start vibeconsole.service" in calls, calls
+            print("terminal_closed: PASS (no crash, the paused login service started again)")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=3)
+            os.close(slave)
+
+
+def main():
+    for name, scenario in SCENARIOS.items():
+        run(name, scenario)
+    terminal_closed()
+
+
+main()
