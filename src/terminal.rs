@@ -16402,11 +16402,14 @@ fn question_listing(
         rows.push(format!("{see} ({})", every.len()));
     }
     // v7.9 ticket 215: first on its safe row; after the list, back on the See row.
+    // v7.9 ticket 234: a Cancel row is the safe row wherever it is (Remove a layer's last).
+    let cancel = options.iter().position(|o| o == "Cancel");
     let mut seen = false;
     loop {
-        let answer = match seen {
-            true => pick(ui, title, &rows, options.len(), false)?,
-            false => question(ui, title, &rows)?,
+        let answer = match (seen, cancel) {
+            (true, _) => pick(ui, title, &rows, options.len(), false)?,
+            (false, Some(at)) => pick(ui, title, &rows, at, false)?,
+            (false, None) => question(ui, title, &rows)?,
         };
         match answer {
             Some(at) if at == options.len() => {
@@ -24213,7 +24216,8 @@ mod tests {
         // Layer 2: LB (change), Add a button for layer 3, Remove a layer… -> Layer 2 -> Move.
         let remove = [Down, Down, Enter, Enter];
         let (dir, path, row) = setup("remove-only-layer");
-        let ui = run(&path, row, &[&remove[..], &[Enter]].concat());
+        // The question opens on Cancel (ticket 234): Move them to layer 1 is two rows up.
+        let ui = run(&path, row, &[&remove[..], &[Up, Up, Enter]].concat());
         assert!(
             (ui.screens.iter()).any(|s| s.contains("Move them to layer 1 (no layer button held)")),
             "{:?}",
@@ -24244,7 +24248,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
         // Clear them: the assignments go, the layer too.
         let (dir, path, row) = setup("clear-only-layer");
-        run(&path, row, &[&remove[..], &[Down, Enter]].concat());
+        run(&path, row, &[&remove[..], &[Up, Enter]].concat());
         assert!(
             mappings::load_config(&path)
                 .unwrap()
@@ -24300,13 +24304,15 @@ mod tests {
         };
         (place(&config.mappings), place(&config.profiles[0].mappings))
     }
-    // Layer 2, Layer 3, Layer 4, Add, Remove a layer… -> Layer 3 -> (row `to`).
+    // Layer 2, Layer 3, Layer 4, Add, Remove a layer… -> Layer 3 -> (row `to`). The question
+    // opens on Cancel, row 4 (ticket 234); Up goes back to a Move row, Down to the See row.
     fn remove_layer_3(to: usize) -> std::collections::VecDeque<Key> {
         use Key::*;
         [
             vec![Down; 4],
             vec![Enter, Down, Enter],
-            vec![Down; to],
+            vec![Up; 4usize.saturating_sub(to)],
+            vec![Down; to.saturating_sub(4)],
             vec![Enter],
         ]
         .concat()
@@ -24362,6 +24368,58 @@ mod tests {
             (
                 vec![(2, "F10".into()), (3, "F11".into())],
                 vec![(2, String::new()), (3, "F9".into())]
+            )
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 234: Remove a layer's move question opens on Cancel: an Enter at once saves
+    /// nothing and every assignment stays on layer 3; Move them to layer 2, chosen from the
+    /// opened question, still moves them all in one save.
+    #[test]
+    fn remove_a_layer_question_opens_on_cancel() {
+        use Key::*;
+        let (dir, path, row) = three_layers("remove-layer-opens-on-cancel");
+        let before = config_bytes(&path);
+        let saves = vibeconsole_core::config::saves(&path);
+        let mut ui = Script {
+            keys: [vec![Down; 4], vec![Enter, Down, Enter, Enter]]
+                .concat()
+                .into(),
+            ..Default::default()
+        };
+        tuning_choice(&mut ui, &path, row).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(
+            (ui.screens.iter()).any(|s| s.contains("Layer 3 has 1 assignment(s)")),
+            "{:?}",
+            ui.screens.last()
+        );
+        assert_eq!(config_bytes(&path), before, "Enter at once saves nothing");
+        assert_eq!(vibeconsole_core::config::saves(&path), saves);
+        assert_eq!(
+            placed(&path),
+            (
+                vec![(3, "F10".into()), (4, "F11".into())],
+                vec![(4, "F9".into())]
+            )
+        );
+        let mut ui = Script {
+            keys: remove_layer_3(1), // Move them to layer 2 (LB)
+            ..Default::default()
+        };
+        tuning_choice(&mut ui, &path, row).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert_eq!(
+            vibeconsole_core::config::saves(&path),
+            saves + 1,
+            "one save"
+        );
+        assert_eq!(
+            placed(&path),
+            (
+                vec![(2, "F10".into()), (3, "F11".into())],
+                vec![(3, "F9".into())]
             )
         );
         std::fs::remove_dir_all(dir).unwrap();
