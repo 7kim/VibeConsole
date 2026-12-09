@@ -32,7 +32,8 @@ if subprocess.run([binary.parents[2] / "scripts/build-debug.sh"]).returncode:
 TABS = {
     b"1": ["▶ Resume", "Release all", "Quit"],
     b"2": ["/configure", "/list", "Presets", "Undo last change", "History…", "⚠ Reset settings"],
-    # v7.7 ticket 152: 3 Agents, 4 Prompts, 6 and 7 list the config's own items; no scenario opens them.
+    # v7.7 ticket 152: 3 Agents, 4 Prompts, 6 and 7 list the config's own items; `go` opens none
+    # (long_lists types 4 and 7 itself).
     b"5": ["/prog-select", "/program-name", "/feedback-idle", "/feedback-check", "/prog-select (Xbox)",
            "/program-name (Xbox)", "/detect", "/get", "MIDI device"],
     b"8": ["Start at login", "Start Wispr Flow with VibeConsole", "Start or repair Wispr Flow", "Sound combos", "Startup variables", "User variables"],
@@ -185,11 +186,12 @@ assert pane_text(["│ Mouse right: for │", "│ which programs? │", "x"]) =
 
 # v7.9 ticket 217 (long_lists): 80×24, programs on different mouse sticks and 12 assignments on
 # layer 3 (RB), written fresh here (never the real config). Program names and keys as the screen
-# lists them.
+# lists them. v7.9 ticket 237: and prompt review used by 16 pads (ticket 216's check).
 LONG_LISTS_PROGRAMS = ["Program 2 (now left)", "Program 3 (now left)", "Program 4 (now off)",
                        "Games (now left)", "Program 6 (now left)", "Video editing (now left)",
                        "Program 8 (now left)"]
 LAYER_3_BUTTONS = [0, 1, 2, 3, 7, 8, 9, 10, 11, 12, 13, 14]  # every button but LB, RB and LT
+REVIEW_PADS = range(36, 52)  # 16 pads (notes) sending prompt review
 
 
 def seed_long_lists(config):
@@ -200,7 +202,12 @@ def seed_long_lists(config):
         "tempo": None, "arp": None, "action": "shortcut", "risky": False, "status": False}
     (config / "mappings.json").write_text(json.dumps({
         "version": 1, "vars": [], "profiles": [], "lock": None, "favourites": [], "sequences": [],
-        "mappings": [entry(n, b) for n, b in enumerate(LAYER_3_BUTTONS, 1)]}))
+        "mappings": [entry(n, b) for n, b in enumerate(LAYER_3_BUTTONS, 1)]
+        + [{**entry(0, 0), "context": 0, "label": f"Bank A Pad {n - 35}", "message": "note", "channel": 10,
+            "id": n, "behavior": "trigger", "keys": None, "action": "prompt:review:claude:paste"}
+           for n in REVIEW_PADS]}))
+    (config / "prompts").mkdir()
+    (config / "prompts/review").write_text("Review it.\n")
     devices = json.loads((root / "core/defaults/devices.json").read_text())
     devices["xbox_mouse"] = ["right", "left", "left", "off", "left", "left", "left", "left"]
     devices["xbox_programs"] = ["", "", "", "", "Games", "", "Video editing", ""]
@@ -323,10 +330,45 @@ for ending in (*STARTUP, "quit", "sigint", "ctrl_c_key", "sigterm", "configurati
                     os.write(master, b"\x1b[B")
                 missing = sorted(set(range(1, 13)) - listed)
                 assert not missing, f"not listed: {['Ctrl+Shift+F%d' % n for n in missing]}\n" + "\n".join(drawn(stream, 24))
+                # v7.9 ticket 237 (215's check): Back asks again on the See row; Enter opens the
+                # list again.
                 os.write(master, b"\x1b")  # Back: the question again
+                back = read_until(master, b"See every assignment (12)")
+                time.sleep(0.3)
+                while select.select([master], [], [], 0.2)[0]:
+                    back += os.read(master, 65536)
+                assert highlighted(back, "See every assignment (12)"), "\n".join(drawn(stream + back, 24))
+                os.write(master, b"\r")
+                read_until(master, b"See every assignment:")
+                os.write(master, b"\x1b")  # Back
                 read_until(master, b"See every assignment (12)")
                 os.write(master, b"\x1b")  # no answer: nothing moved, cleared or saved
                 read_until(master, b"> Layer buttons")
+                # v7.9 ticket 237 (216's check): 4 Prompts › review › Delete: the cut title offers
+                # See every use (16), whose list names all 16 pads; Cancel keeps the prompt file.
+                os.write(master, b"4")
+                stream = pick(master, "review")
+                stream += pick(master, "Delete")
+                stream += read_until(master, b"See every use (16)")
+                stream += pick(master, "See every use (16)")
+                stream += read_until(master, b"See every use:")
+                listed = set()
+                for _ in range(len(REVIEW_PADS) * 2 + 2):  # down the list (two rows a use), reading every row
+                    time.sleep(0.15)
+                    while select.select([master], [], [], 0.1)[0]:
+                        stream += os.read(master, 65536)
+                    shown = pane_text(drawn(stream, 24))
+                    listed |= {n for n in REVIEW_PADS if re.search(rf"#{n}(?!\d)", shown)}
+                    os.write(master, b"\x1b[B")
+                missing = sorted(set(REVIEW_PADS) - listed)
+                assert not missing, f"uses not listed: {missing}\n" + "\n".join(drawn(stream, 24))
+                os.write(master, b"\x1b")  # Back: the question again
+                read_until(master, b"See every use (16)")
+                pick(master, "Cancel")
+                time.sleep(0.5)
+                assert (config / "prompts/review").read_bytes() == b"Review it.\n", "the prompt file changed"
+                os.write(master, b"\x1b")  # review's own menu (Edit, Delete …) back to the prompts
+                read_until(master, b"> review")
                 go(master, "Run", "/quit")
             elif ending == "unverified_run":
                 go(master, "Release all", "Run")
