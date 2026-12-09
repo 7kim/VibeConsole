@@ -8507,7 +8507,7 @@ Changing musical settings while running is unsupported.",
         if relative && self.program().is_none() {
             return Err("select a verified program before changing knob mode".into());
         }
-        if self.input.is_none() {
+        if self.input.is_none() && !self.scripted() {
             self.input = Some(self.open_input()?);
         }
         self.tick()?;
@@ -8523,25 +8523,36 @@ Changing musical settings while running is unsupported.",
                     if let Some(control) = self.last_press.take() {
                         return Ok(Some(Learned::Press(control)));
                     }
-                    self.draw(&format!(
-                        "{}\n{}\nEnter finishes observation; Esc cancels. Shortcuts remain paused.",
-                        if knob {
-                            if relative {
-                                "Turn ONE knob both ways to identify it."
+                    // v7.9 ticket 233: the lost Akai is named until it is back, as on Learn a
+                    // pad (211); a movement from before it returns is never learned.
+                    let waiting = self.reconnecting();
+                    if waiting {
+                        self.capture = Some(Vec::new());
+                        let device = self.device.as_deref().unwrap_or("The Akai");
+                        self.draw(&format!(
+                            "{device} is disconnected; waiting for it to come back. Esc cancels."
+                        ))?;
+                    } else {
+                        self.draw(&format!(
+                            "{}\n{}\nEnter finishes observation; Esc cancels. Shortcuts remain paused.",
+                            if knob {
+                                if relative {
+                                    "Turn ONE knob both ways to identify it."
+                                } else {
+                                    "Turn ONE knob slowly both ways to its stops."
+                                }
                             } else {
-                                "Turn ONE knob slowly both ways to its stops."
-                            }
-                        } else {
-                            "Move ONE joystick axis to BOTH endpoints, then let it center."
-                        },
-                        self.last_event
-                    ))?;
-                    if self.input.is_none() {
+                                "Move ONE joystick axis to BOTH endpoints, then let it center."
+                            },
+                            self.last_event
+                        ))?;
+                    }
+                    if self.input.is_none() && !waiting && !self.scripted() {
                         return Err(self.error.clone().into());
                     }
                     match self.key()? {
                         Some(Key::Escape) => return Ok(None),
-                        Some(Key::Enter) => break,
+                        Some(Key::Enter) if !waiting => break,
                         _ => {}
                     }
                 }
@@ -38716,6 +38727,60 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 233: Learn a knob with the Akai lost says it waits for it (no error, a
+    /// key other than Esc changes nothing); once it is back the normal text returns, and
+    /// only a turn after the return is learned (a turn before the loss is dropped).
+    #[test]
+    fn learn_a_knob_says_it_waits_for_a_lost_akai_and_learns_once_it_is_back() {
+        let (dir, mut ui, _ran, _) = configure_session("learn-knob-waits");
+        let waiting = "The Akai is disconnected; waiting for it to come back. Esc cancels.";
+        let normal = "Turn ONE knob slowly both ways to its stops.";
+        ui.script = Some(Play {
+            steps: VecDeque::from([
+                Step::Key(Key::Enter),                            // Absolute
+                Step::Midi(vec![[0xb0, 70, 10], [0xb0, 70, 60]]), // knob A, before the loss
+                Step::MidiLost,
+                Step::Key(Key::Down), // changes nothing
+                Step::MidiBack,
+                Step::Key(Key::Down),
+                Step::Midi(vec![[0xb0, 71, 20], [0xb0, 71, 90], [0xb0, 71, 40]]), // knob B
+                Step::Key(Key::Enter), // finish observing
+                Step::Key(Key::Down),  // Confirm absolute position, no wrap
+                Step::Key(Key::Enter),
+                Step::Key(Key::Enter), // Increasing values
+                Step::Key(Key::Enter), // knob 1
+            ]),
+            ..Play::default()
+        });
+        let learned = ui.learn_knob().unwrap();
+        let play = ui.script.take().unwrap();
+        assert!(play.steps.is_empty(), "every step was read");
+        let screens = &play.screens;
+        let lost = screens
+            .iter()
+            .position(|s| s.contains(waiting))
+            .unwrap_or_else(|| panic!("waiting not shown\n{}", screens.join("\n----\n")));
+        assert!(!screens[lost].contains(normal), "{}", screens[lost]);
+        assert!(screens[lost + 1].contains(waiting), "Down changed nothing");
+        assert!(screens[lost + 2].contains(normal), "normal text is back");
+        let knob_b = Control {
+            message: crate::Message::Cc,
+            channel: 1,
+            id: 71,
+            direction: 1,
+        };
+        assert_eq!(
+            learned,
+            Some(Learned::Motion(
+                knob_b,
+                mappings::Input::Knob { step: 4 },
+                "Knob 1 increase".into()
+            ))
+        );
+        drop(ui);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 210: a run waiting for MIDI keeps waiting only while the device is absent
     /// (found by the error's type: the same words in another error pause), and any other
     /// open failure pauses with the "MIDI input" stage named.
@@ -43027,6 +43092,9 @@ mod tests {
         /// meets an unplugged device; it stays gone until `MidiBack`.
         MidiLost,
         MidiBack,
+        /// v7.9 ticket 233: the open MIDI input delivers these messages (a knob turned), as
+        /// `tick` reads them into a Learn page's capture; a lost input delivers none.
+        Midi(Vec<[u8; 3]>),
     }
     #[derive(Default)]
     pub(super) struct Play {
@@ -43102,6 +43170,14 @@ mod tests {
                 }
                 Step::MidiBack => {
                     self.script.as_mut().unwrap().midi_gone = false;
+                    Ok(None)
+                }
+                Step::Midi(messages) => {
+                    if !self.script.as_ref().unwrap().midi_gone
+                        && let Some(capture) = &mut self.capture
+                    {
+                        capture.extend(messages);
+                    }
                     Ok(None)
                 }
                 Step::XboxTap(button) => {
