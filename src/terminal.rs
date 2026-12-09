@@ -622,6 +622,8 @@ struct Terminal {
     context_verified: bool,
     follow_programs: bool,
     follow_retry: Instant,
+    /// v7.9 ticket 232: since when the connected Akai has had no MIDI port.
+    port_missing_since: Option<Instant>,
     program_names: Vec<String>,
     program_snapshot: Option<crate::feedback::Payload>,
     original: Option<libc::termios>,
@@ -2111,6 +2113,7 @@ impl Terminal {
             context_verified: true,
             follow_programs: false,
             follow_retry: Instant::now(),
+            port_missing_since: None,
             program_names: (1..=8).map(|n| format!("Program {n}")).collect(),
             program_snapshot: None,
             original,
@@ -7897,9 +7900,11 @@ impl Terminal {
                 Ok(input) => {
                     self.input = Some(input);
                     self.reset_input_lights();
+                    self.port_missing_since = None;
                 }
-                // v7.9 ticket 210's rule: only an absent device is waited for.
-                Err(error) if error.is::<midi::Absent>() => {
+                // v7.9 ticket 210's rule: only an absent device is waited for (232: and a
+                // replugged Akai's port, through a grace).
+                Err(error) if self.waits_for_midi(&*error) => {
                     self.error = format!("Waiting for MIDI (retry every second): {error}");
                 }
                 Err(error) => {
@@ -8426,6 +8431,28 @@ Changing musical settings while running is unsupported.",
         self.input.is_some()
     }
 
+    /// Whether a run waits for MIDI after this open failure, by its type: an absent device
+    /// always (ticket 210); a connected Akai without its port yet (a replug, ticket 232) only
+    /// for `PORT_GRACE` from the first such failure. Anything else pauses.
+    fn waits_for_midi(&mut self, error: &(dyn std::error::Error + 'static)) -> bool {
+        let now = self.now();
+        let waits = match error {
+            e if e.is::<midi::Absent>() => {
+                self.port_missing_since = None;
+                return true;
+            }
+            e if e.is::<midi::NoPort>() => {
+                now.saturating_duration_since(*self.port_missing_since.get_or_insert(now))
+                    < PORT_GRACE
+            }
+            _ => false,
+        };
+        if !waits {
+            self.port_missing_since = None;
+        }
+        waits
+    }
+
     fn retry_connection(&mut self) -> Result<()> {
         let Some(deadline) = self.retry else {
             return Ok(());
@@ -8446,10 +8473,11 @@ Changing musical settings while running is unsupported.",
                 Ok(input) => {
                     self.input = Some(input);
                     self.reset_input_lights();
+                    self.port_missing_since = None;
                 }
                 Err(error) => {
                     // v7.9 ticket 210: wait only for an absent device, by the error's type.
-                    if !error.is::<midi::Absent>() {
+                    if !self.waits_for_midi(&*error) {
                         return Err(error);
                     }
                     self.error = format!("Waiting for MIDI (retry every second): {error}");
@@ -10386,6 +10414,8 @@ fn window_name(name: &str) -> String {
 /// The longest gap between a held key's repeats (GNOME's default interval is 30 ms).
 const HELD_REPEAT: Duration = Duration::from_millis(150);
 const STATUS_EVERY: Duration = Duration::from_millis(500);
+/// v7.9 ticket 232: how long a run waits for a replugged Akai's MIDI port before pausing.
+const PORT_GRACE: Duration = Duration::from_secs(5);
 
 /// What a status pad's last press did: sent until the worker answers, then done or failed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38741,6 +38771,80 @@ mod tests {
             let error = ui.open_input().map(drop).unwrap_err();
             ui.command_failed(0, error).unwrap();
             assert_eq!(ui.run_label(), "PAUSED (MIDI input lost)");
+        }
+        drop(ui);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 232: a replugged Akai that USB lists before ALSA makes its port is waited
+    /// for through a grace of a few seconds; still missing after it, the run pauses with the
+    /// "MIDI input" stage named. Ambiguous or unopenable ports still pause at once (210).
+    #[test]
+    fn a_replugged_akai_without_its_port_yet_waits_through_the_grace() {
+        use vibeconsole_core::midi::NoPort;
+        let (dir, mut ui, _ran, _) = configure_session("akai-replug-grace");
+        let current = mappings::load_config(&dir.join("mappings.tsv")).unwrap();
+        let no_port: fn() -> Box<dyn std::error::Error> =
+            || NoPort::new("MPK mini 3 is connected, but no matching MIDI port is available");
+        let resume = |ui: &mut Terminal, midi: fn() -> Box<dyn std::error::Error>| {
+            ui.context_verified = true;
+            ui.wanted_run = false;
+            ui.input = None;
+            ui.script = Some(Play {
+                midi: Some(midi),
+                ..Play::default()
+            });
+            ui.run_mode(&current.mappings, false).unwrap();
+            assert!(ui.input.is_none());
+            (ui.run_label(), std::mem::take(&mut ui.error))
+        };
+        let advance = |ui: &mut Terminal, secs| {
+            let now = ui.now();
+            ui.test_now = Some(now + Duration::from_secs(secs));
+        };
+        let waiting = "Waiting for MIDI (retry every second): MIDI input: MPK mini 3 is connected, \
+                       but no matching MIDI port is available";
+        for _ in 0..2 {
+            for step in [0, 2, 2] {
+                advance(&mut ui, step);
+                let (label, error) = resume(&mut ui, no_port);
+                assert!(!label.starts_with("PAUSED"), "{label}: {error}");
+                assert_eq!(error, waiting);
+                assert!(ui.retry.is_some(), "retries in a second");
+            }
+            // An unplug in between (absent) starts the grace again.
+            resume(&mut ui, || {
+                vibeconsole_core::midi::Absent::new(
+                    "AKAI MPK mini 3 (USB 09e8:1049) is not connected",
+                )
+            });
+        }
+        for step in [0, 2, 2] {
+            advance(&mut ui, step);
+            assert!(!resume(&mut ui, no_port).0.starts_with("PAUSED"));
+        }
+        advance(&mut ui, 2); // 6 seconds without the port
+        let (label, error) = resume(&mut ui, no_port);
+        assert_eq!(label, "PAUSED (MIDI reconnection failed)", "{error}");
+        assert_eq!(
+            error,
+            "MIDI input: MPK mini 3 is connected, but no matching MIDI port is available"
+        );
+        assert!(ui.retry.is_none(), "no retry once paused");
+        // A later resume starts a fresh grace.
+        assert!(!resume(&mut ui, no_port).0.starts_with("PAUSED"));
+        // Ambiguous or unopenable ports pause at once, inside a grace too.
+        for midi in [
+            (|| {
+                "MIDI input: multiple MPK mini 3 MIDI ports found; refusing ambiguous selection"
+                    .into()
+            }) as fn() -> Box<dyn std::error::Error>,
+            || "MIDI input: cannot open MPK mini 3 20:0: busy".into(),
+        ] {
+            resume(&mut ui, no_port);
+            let (label, error) = resume(&mut ui, midi);
+            assert_eq!(label, "PAUSED (MIDI reconnection failed)", "{error}");
+            assert_eq!(error, midi().to_string());
         }
         drop(ui);
         std::fs::remove_dir_all(dir).unwrap();
