@@ -11903,18 +11903,7 @@ fn delete_combo(
     let gone = crate::actions::Action::SoundCombo(name.into());
     let names = |a: &crate::actions::Action| *a == gone;
     let users = mappings::uses_of(&config, &names);
-    if question_listing(
-        ui,
-        &format!(
-            "Delete sound combo {name}?\n{}{}",
-            uses_warning(&users),
-            presets_warning(path, &config, &names, "sound combo")
-        ),
-        "See every use",
-        &users,
-        &strings(&["Cancel", "Delete"]),
-    )? != Some(1)
-    {
+    if !confirm_delete(ui, path, &config, &names, "sound combo", name, &users)? {
         return Ok(());
     }
     mappings::clear_uses(&mut config, &names).map_err(stage("validation"))?;
@@ -14401,6 +14390,7 @@ fn remove_layer_target(
         ),
         "See every assignment",
         &uses,
+        uses.len(),
         &options,
     )?
     else {
@@ -14419,6 +14409,7 @@ fn remove_layer_target(
             ),
             "See every clash",
             &clashes,
+            clashes.len(),
             &strings(&["Cancel", "Replace them"]),
         )? != Some(1)
     {
@@ -16064,22 +16055,31 @@ fn uses_warning(users: &[String]) -> String {
     }
 }
 
-/// v7.9 tickets 56 and 105: what a delete confirm adds about saved presets that use a `what`
-/// (prompt, sequence, sound combo): nothing when none does.
-fn presets_warning(
+/// v7.9 tickets 08, 54, 56, 105, 216: Delete `what` `name`? with its `users` and the saved
+/// presets that name it (only read, never changed) in the title; Cancel first. Ticket 235:
+/// when the title is cut, "See every use (n)" lists the uses, then the presets lines; n stays
+/// the number of uses. Whether Delete was chosen.
+fn confirm_delete(
+    ui: &mut impl Ui,
     path: &Path,
     config: &mappings::Config,
     names: &dyn Fn(&crate::actions::Action) -> bool,
     what: &str,
-) -> String {
+    name: &str,
+    users: &[String],
+) -> Result<bool> {
+    let mut title = format!("Delete {what} {name}?\n{}", uses_warning(users));
+    let mut every = users.to_vec();
     let presets = preset_uses(path, config, names);
-    if presets.is_empty() {
-        return String::new();
+    if !presets.is_empty() {
+        let line =
+            format!("Presets aren't changed: their controls report a missing {what} once loaded.");
+        title.push_str(&format!("\n{line} {}.", presets.join("; ")));
+        every.push(line);
+        every.extend(presets);
     }
-    format!(
-        "\nPresets aren't changed: their controls report a missing {what} once loaded. {}.",
-        presets.join("; ")
-    )
+    let options = strings(&["Cancel", "Delete"]);
+    Ok(question_listing(ui, &title, "See every use", &every, users.len(), &options)? == Some(1))
 }
 
 /// v7.9 ticket 08: Delete lists every use of prompt `name`, asks, then clears those uses in
@@ -16088,15 +16088,7 @@ fn delete_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Resul
     let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
     let names = |a: &crate::actions::Action| a.prompt_files().contains(&name);
     let users = mappings::uses_of(&config, &names);
-    let warning = uses_warning(&users) + &presets_warning(path, &config, &names, "prompt");
-    if question_listing(
-        ui,
-        &format!("Delete prompt {name}?\n{warning}"),
-        "See every use",
-        &users,
-        &strings(&["Cancel", "Delete"]),
-    )? != Some(1)
-    {
+    if !confirm_delete(ui, path, &config, &names, "prompt", name, &users)? {
         return Ok(false);
     }
     if !users.is_empty() {
@@ -16388,18 +16380,19 @@ fn wrapped_rows(ui: &impl Ui, lines: &[String]) -> Vec<String> {
         .collect()
 }
 /// v7.9 ticket 187: [`question`]; when [`fitted_title`] would cut `title`, a last row
-/// "`see` (n)" lists `every` one per line (as Install's "See every change"), then asks again.
+/// "`see` (`count`)" lists `every` one per line (as Install's "See every change"), then asks again.
 /// The answer is a row of `options`; nothing is picked from the list.
 fn question_listing(
     ui: &mut impl Ui,
     title: &str,
     see: &str,
     every: &[String],
+    count: usize,
     options: &[String],
 ) -> Result<Option<usize>> {
     let mut rows = options.to_vec();
     if fitted_title(ui, title, rows.len() + 1) != title {
-        rows.push(format!("{see} ({})", every.len()));
+        rows.push(format!("{see} ({count})"));
     }
     // v7.9 ticket 215: first on its safe row; after the list, back on the See row.
     // v7.9 ticket 234: a Cancel row is the safe row wherever it is (Remove a layer's last).
@@ -18658,6 +18651,7 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                         ),
                         "See affected presets",
                         &presets,
+                        presets.len(),
                         &strings(&["Cancel", "Rename"]),
                     )? != Some(1)
                 {
@@ -18685,18 +18679,7 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 let gone = Action::SavedSequence(name.clone());
                 let names = |a: &Action| *a == gone;
                 let (next, users) = preview_prompt_sequence_delete(&config, &name)?;
-                if question_listing(
-                    ui,
-                    &format!(
-                        "Delete sequence {name}?\n{}{}",
-                        uses_warning(&users),
-                        presets_warning(path, &config, &names, "sequence")
-                    ),
-                    "See every use",
-                    &users,
-                    &strings(&["Cancel", "Delete"]),
-                )? != Some(1)
-                {
+                if !confirm_delete(ui, path, &config, &names, "sequence", &name, &users)? {
                     return Ok(());
                 }
                 mappings::save_config(path, &next).map_err(stage("config save"))?;
@@ -42720,6 +42703,109 @@ mod tests {
         }
         assert_eq!(config_bytes(&path), before);
         assert!(prompts.join("review").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 235: a prompt with 12 uses at 80×24: with no preset the See list holds the
+    /// uses only; with a preset naming it (and an unreadable one) the list also shows the
+    /// presets sentence and each preset after the uses. The count stays the uses'. Cancel
+    /// saves nothing and no preset file changes.
+    #[test]
+    fn deleting_a_prompt_lists_its_presets_in_see_every_use() {
+        use crate::actions::{Action, Target};
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!(
+            "vibeconsole-prompt-12-presets-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prompts = dir.join("prompts");
+        let presets = dir.join("presets");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::write(prompts.join("review"), "Review it.\n").unwrap();
+        let path = dir.join("mappings.tsv");
+        let review = Action::Prompt {
+            file: "review".into(),
+            target: Target::Agent("claude".into()),
+            enter: false,
+        };
+        let on_pads = |notes: std::ops::Range<u8>| {
+            (notes.map(|note| {
+                let pad = Control::from_note(10, note).unwrap();
+                Mapping::new_action(pad, mappings::Input::Pad, review.clone()).unwrap()
+            }))
+            .collect::<Vec<_>>()
+        };
+        let mut config = mappings::Config::default();
+        config.profiles.push(mappings::Profile {
+            name: "Firefox Developer Edition".into(),
+            apps: vec!["firefox.desktop".into()],
+            mappings: on_pads(36..48),
+        });
+        mappings::save_config(&path, &config).unwrap();
+        let uses = mappings::uses_of(&mappings::load_config(&path).unwrap(), &|a: &Action| {
+            *a == review
+        });
+        assert_eq!(uses.len(), 12);
+        let files = |dir: &Path| {
+            let mut files = (std::fs::read_dir(dir).into_iter().flatten())
+                .map(|e| {
+                    let e = e.unwrap();
+                    (e.file_name(), std::fs::read(e.path()).unwrap())
+                })
+                .collect::<Vec<_>>();
+            files.sort();
+            files
+        };
+        // review › Delete › See every use (12), scrolled to its end › Back › Cancel › leave.
+        // The list's pages, as one text.
+        let see = || {
+            let before = (config_bytes(&path), files(&presets));
+            let mut ui = Script {
+                keys: [Enter, Down, Down, Enter, Down, Down, Enter].into(),
+                ..Default::default()
+            };
+            ui.keys.extend([Down; 40]);
+            ui.keys.extend([Escape, Up, Up, Enter, Escape, Escape]);
+            prompts_menu(&mut ui, &path).unwrap();
+            assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+            assert!(readable(&ui, "See every use (12)"), "{:?}", ui.screens);
+            assert_eq!((config_bytes(&path), files(&presets)), before);
+            assert!(prompts.join("review").exists());
+            (ui.screens.iter())
+                .filter(|s| s.contains("See every use:"))
+                .flat_map(|s| s.split_whitespace())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let listed = see();
+        for item in &uses {
+            assert!(listed.contains(&words(item)), "{item} in {listed}");
+        }
+        assert!(!listed.contains("preset"), "uses only: {listed}");
+        // A preset naming it, and one that can't be read.
+        std::fs::create_dir_all(&presets).unwrap();
+        let mut stream = mappings::Config::default();
+        stream.mappings = on_pads(36..37);
+        mappings::save_config(&presets.join("Stream.preset"), &stream).unwrap();
+        std::fs::write(presets.join("Broken.preset"), "not a preset\n").unwrap();
+        let listed = see();
+        for item in &uses {
+            assert!(listed.contains(&words(item)), "{item} in {listed}");
+        }
+        for line in [
+            "Presets aren't changed: their controls report a missing prompt once loaded.",
+            "preset Stream: Program 1 Note ch10 #36",
+            "preset Broken: unreadable",
+        ] {
+            assert!(listed.contains(line), "{line} not listed");
+        }
+        let last_use = listed.rfind(&words(uses.last().unwrap())).unwrap();
+        assert!(
+            listed.rfind("Presets aren't changed").unwrap() > last_use,
+            "after the uses"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
