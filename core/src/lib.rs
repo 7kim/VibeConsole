@@ -82,13 +82,14 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// The stages an error names (`<stage>: …`); a paused session says which failed. v7.9
 /// ticket 206 adds "keyboard output" (the virtual keyboard, not the controller).
-pub const STAGES: [&str; 6] = [
+pub const STAGES: [&str; 7] = [
     "validation",
     "controller I/O",
     "file I/O",
     "config save",
     "MIDI input",
     "keyboard output",
+    "process",
 ];
 /// v7.9 ticket 206: an error's text without the stage it names, for a message that says
 /// the stage elsewhere (no "keyboard output: … keyboard output: …").

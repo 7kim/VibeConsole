@@ -820,19 +820,24 @@ mod tests {
         }
     }
     #[test]
-    fn agents_md_embeds_claude_md_verbatim() {
-        // Codex reads only AGENTS.md, so its copy of CLAUDE.md must never drift.
+    fn agents_md_links_to_shared_guidance() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
-        let agents = read("AGENTS.md");
-        let marker = "<!-- Embedded CLAUDE.md starts below. Update CLAUDE.md first, then refresh this copy verbatim. -->\n\n";
-        let (_, embedded) = agents
-            .split_once(marker)
-            .expect("AGENTS.md has lost its embed marker");
-        assert_eq!(
-            embedded,
-            read("CLAUDE.md"),
-            "AGENTS.md's embedded CLAUDE.md is stale: copy CLAUDE.md below its marker"
-        );
+        let guide = std::fs::read_to_string(root.join("AGENTS.md")).unwrap();
+        for (file, heading) in [
+            ("CLAUDE.md", "Research first"),
+            ("CLAUDE.md", "Reply format"),
+            ("docs/agents/codex-setup.md", "Client conventions"),
+        ] {
+            let anchor = heading.to_ascii_lowercase().replace(' ', "-");
+            assert!(
+                guide.contains(&format!("]({file}#{anchor})")),
+                "missing link to {file}#{anchor}"
+            );
+            let target = std::fs::read_to_string(root.join(file)).unwrap();
+            assert!(
+                target.lines().any(|line| line == format!("## {heading}")),
+                "missing heading in {file}: {heading}"
+            );
+        }
     }
 }
