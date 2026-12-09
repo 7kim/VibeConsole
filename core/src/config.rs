@@ -131,12 +131,15 @@ fn read_file(dir: &Path, file: &str, config: &mut Config) -> Result<bool> {
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("{}: {e}", path.display()).into()),
+        Err(e) => return Err(format!("file I/O: {}: {e}", path.display()).into()),
     };
-    let named = |e: Box<dyn std::error::Error>| format!("{}: {e}", path.display());
-    let value: Value = serde_json::from_str(&text).map_err(|e| named(e.into()))?;
-    apply(file, &value, config).map_err(named)?;
-    mappings::serialize_config(config).map_err(named)?;
+    let value: Value =
+        serde_json::from_str(&text).map_err(|e| format!("file I/O: {}: {e}", path.display()))?;
+    let validation = |e: Box<dyn std::error::Error>| {
+        format!("validation: {}: {}", path.display(), crate::unstaged(&e))
+    };
+    apply(file, &value, config).map_err(validation)?;
+    mappings::serialize_config(config).map_err(validation)?;
     Ok(true)
 }
 
@@ -3347,7 +3350,7 @@ mod tests {
             fs::write(dir.join(file), &bad).unwrap();
             let error = mappings::load_config(&path).unwrap_err().to_string();
             assert!(
-                error.contains(file) && error.contains(field),
+                error.starts_with("validation: ") && error.contains(file) && error.contains(field),
                 "{field}: {error}"
             );
             assert_eq!(read(file), bad);
@@ -3361,6 +3364,17 @@ mod tests {
             )
             .unwrap();
         }
+        let saved = dir.join("mappings.json");
+        for invalid in [b"{ invalid".as_slice(), b"\xff"] {
+            fs::write(&saved, invalid).unwrap();
+            let error = mappings::load_config(&path).unwrap_err().to_string();
+            assert!(
+                error.starts_with("file I/O: ") && error.contains("mappings.json"),
+                "{error}"
+            );
+            assert_eq!(fs::read(&saved).unwrap(), invalid);
+        }
+        fs::write(&saved, &good_m).unwrap();
         assert_eq!(mappings::load_config(&path).unwrap(), controls());
 
         let v34 = mappings::serialize_config(&controls()).unwrap();
