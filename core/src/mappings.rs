@@ -5598,7 +5598,14 @@ mod tests {
             file["profiles"][0]["mappings"][0]["input"] = "piano".into();
         };
         let (saved, loaded) = refused("profile", &good, &bad, &good, &to_piano);
-        for error in [saved, loaded] {
+        let exported = export_profile(&good.profiles[0]).unwrap();
+        let imported = import_profile(
+            &exported.replace("\tpad\t", "\tpiano\t"),
+            &Config::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        for error in [saved, loaded, imported] {
             assert!(
                 error.contains("overrides are pads and Xbox buttons without feedback"),
                 "{error}"

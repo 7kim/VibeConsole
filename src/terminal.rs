@@ -3332,8 +3332,9 @@ impl Terminal {
         }
         if self.tab == 1 {
             self.undo_row = match last_change(&self.path, &config) {
-                Some(change) => change,
-                None => "nothing to undo yet".into(),
+                Ok(Some((_, change))) => change,
+                Ok(None) => "nothing to undo yet".into(),
+                Err(error) => error.to_string(),
             };
         }
         if self.tab == 2 || self.tab == 9 {
@@ -10403,22 +10404,27 @@ fn clock(secs: u64) -> String {
     format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
 }
 /// v7.7 ticket 163: the newest history entry against `current`: `14:02 · <what changed>`.
-fn last_change(path: &Path, current: &mappings::Config) -> Option<String> {
-    let (file, secs) = mappings::history(path).into_iter().next()?;
-    let older = vibeconsole_core::config::before(&file, current).ok()?;
-    Some(format!(
+fn last_change(
+    path: &Path,
+    current: &mappings::Config,
+) -> Result<Option<(mappings::Config, String)>> {
+    let Some((file, secs)) = mappings::history(path).into_iter().next() else {
+        return Ok(None);
+    };
+    let older = vibeconsole_core::config::before(&file, current).map_err(stage("file I/O"))?;
+    let change = format!(
         "{} · {}",
         clock(secs),
         mappings::change_summary(&older, current)
-    ))
+    );
+    Ok(Some((older, change)))
 }
 /// v7.7 ticket 163: Undo: put back the file the last save replaced (atomically; the undo
 /// itself lands in history, so Undo again redoes it).
 fn undo_last(ui: &mut impl Ui, path: &Path) -> Result<Option<String>> {
     let current = mappings::load_config(path)?;
-    let change = last_change(path, &current).ok_or("validation: history: nothing to undo yet")?;
-    let (file, _) = mappings::history(path).remove(0);
-    let next = mappings::config_before_history(path, &file, &current).map_err(stage("file I/O"))?;
+    let (next, change) =
+        last_change(path, &current)?.ok_or("validation: history: nothing to undo yet")?;
     let saved = save_changed_agent_folders(ui, path, &current, next)?;
     Ok(saved.then(|| format!("Undone: {change}. Undo again to redo it.")))
 }
@@ -37799,6 +37805,87 @@ mod tests {
         );
         assert_eq!(config_bytes(&path), before);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn piano_with_idle_feedback_is_refused_at_every_config_entry() {
+        use serde_json::{Value, json};
+        use std::fs;
+        use vibeconsole_core::config;
+
+        let root =
+            std::env::temp_dir().join(format!("vibeconsole-piano-entry-{}", std::process::id()));
+        let live = root.join("live/mappings.tsv");
+        let candidate = root.join("candidate/mappings.tsv");
+        let legacy = root.join("legacy/mappings.tsv");
+        for path in [&live, &candidate, &legacy] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        let mut piano = Mapping::new(Control::note(1, 60).unwrap(), "Shift", "hold").unwrap();
+        piano.input = mappings::Input::Piano;
+        let mut good = mappings::Config::default();
+        good.mappings = vec![piano];
+        mappings::save_config(&live, &good).unwrap();
+        let saved = config_bytes(&live);
+
+        let mut preset: Value = serde_json::from_str(&config::preset_text(&good).unwrap()).unwrap();
+        let devices = &mut preset["files"]["devices.json"];
+        devices["idle"]["tempo"] = json!(90);
+        let devices = devices.to_string();
+        let snapshot = json!({"version": config::VERSION, "files": {"devices.json": devices}});
+        let history = mappings::history_dir(&live);
+        fs::create_dir_all(&history).unwrap();
+        fs::write(history.join("1.json"), snapshot.to_string()).unwrap();
+        let entries = mappings::history(&live);
+
+        for file in config::FILES {
+            fs::write(
+                candidate.with_file_name(file),
+                preset["files"][file].to_string(),
+            )
+            .unwrap();
+        }
+        let preset_file = root.join("preset.json");
+        fs::write(&preset_file, preset.to_string()).unwrap();
+        let old = format!(
+            "vibeconsole-mappings-v3\nidle\t-\t90\t-\n0\t{}\tpiano\t09e8:1049\tnote\t1\t60\t0\thold\tShift\t-\t-\t-\n",
+            good.mappings[0].label
+        );
+        fs::write(&legacy, &old).unwrap();
+
+        let refused = |entry: &str, error: String| {
+            assert!(
+                error.contains("piano context must leave musical feedback unchanged"),
+                "{entry}: {error}"
+            );
+            assert_eq!(config_bytes(&live), saved, "{entry}");
+            assert_eq!(mappings::history(&live), entries, "{entry}");
+        };
+        let candidate_bytes = config_bytes(&candidate);
+        for (entry, path) in [
+            ("JSON", &candidate),
+            ("preset", &preset_file),
+            ("legacy TSV", &legacy),
+        ] {
+            refused(entry, mappings::load_config(path).unwrap_err().to_string());
+        }
+        assert_eq!(config_bytes(&candidate), candidate_bytes);
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), old);
+        assert!(
+            config::FILES
+                .iter()
+                .all(|file| !legacy.with_file_name(file).exists())
+        );
+        let mut ui = Script {
+            keys: [Key::Enter].into(),
+            ..Default::default()
+        };
+        refused(
+            "history",
+            history_menu(&mut ui, &live).unwrap_err().to_string(),
+        );
+        refused("Undo", undo_last(&mut ui, &live).unwrap_err().to_string());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
