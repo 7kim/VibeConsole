@@ -10,7 +10,10 @@ description: Use when the user pastes or asks about `vibeconsole doctor` output,
 | Line | Meaning | Fix |
 |---|---|---|
 | `uinput read/write` not ready | VibeConsole can't make a virtual keyboard | `sudo modprobe uinput` and `sudo setfacl -m "u:$USER:rw" /dev/uinput` |
-| `MIDI unavailable` | no Akai or MIDI port | replug it; close other MIDI apps |
+| `MIDI unavailable` · `is not connected` | the USB check did not find the Akai | Replug the Akai. |
+| `MIDI unavailable` · `unavailable; check lsusb`, `lsusb could not run`, or `lsusb output is not UTF-8` | the USB check could not confirm the Akai | Run `lsusb -d 09e8:1049` and check its output. If the command is missing, install `usbutils`. |
+| `MIDI unavailable` · `MIDI support could not be initialized` | ALSA sequencer initialization failed | Check that `/dev/snd/seq` exists and your user can read and write it. |
+| `MIDI unavailable` · `no matching MIDI port` or `multiple MPK mini 3 MIDI ports found` | the Akai is on USB, but VibeConsole cannot select a unique MIDI port | Close other MIDI apps, then replug the Akai. |
 | `Xbox controllers: none connected` | no controller seen | plug it in or pair it; USB or Bluetooth is named per controller |
 | `Xbox headset audio` | headset audio needs a USB driver | the Bluetooth firmware carries none; on USB use the xone driver in Settings |
 | `Xbox button light` unavailable | the light needs the xone driver and its udev rule | Settings, Xbox tuning |
