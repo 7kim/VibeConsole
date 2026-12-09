@@ -2707,7 +2707,8 @@ mod tests {
     }
 
     /// v7.9 ticket 200: the written unit gives quit's app-server stop (5 s interrupt, SIGKILL
-    /// 30 s after SIGTERM) 45 s; every other line stays word for word.
+    /// 30 s after SIGTERM, then a 2 s reader wait: 37 s, `STOP_WORST_CASE`) 45 s; every other
+    /// line stays word for word.
     #[test]
     fn written_unit_gives_the_app_server_stop_45_seconds() {
         let dir = std::env::temp_dir().join(format!("vibeconsole-unit45-{}", std::process::id()));
