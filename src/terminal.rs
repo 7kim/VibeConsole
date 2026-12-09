@@ -8547,12 +8547,13 @@ Changing musical settings while running is unsupported.",
                             self.last_event
                         ))?;
                     }
-                    if self.input.is_none() && !waiting && !self.scripted() {
+                    // Asked again, not `waiting`: drawing can notice the loss (as on Learn a pad).
+                    if self.input.is_none() && !self.reconnecting() && !self.scripted() {
                         return Err(self.error.clone().into());
                     }
                     match self.key()? {
                         Some(Key::Escape) => return Ok(None),
-                        Some(Key::Enter) if !waiting => break,
+                        Some(Key::Enter) if !waiting && !self.reconnecting() => break,
                         _ => {}
                     }
                 }
