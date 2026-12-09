@@ -487,6 +487,9 @@ pub struct Output {
     pub node: std::path::PathBuf,
     /// Keys a recording output was asked to press (true) and release (false), in order.
     pub recorded: Vec<(KeyCode, bool)>,
+    /// Inject a failed key-down in a scripted terminal test.
+    #[cfg(any(test, feature = "fakes"))]
+    pub fail_next_press: bool,
 }
 
 /// v7.8 ticket 11: a key the pointer sends (mouse buttons, and the wheel's scroll keys).
@@ -1386,6 +1389,8 @@ impl Output {
             pointer: None,
             node,
             recorded: Vec::new(),
+            #[cfg(any(test, feature = "fakes"))]
+            fail_next_press: false,
         })
     }
     /// An output with no uinput device that records its keys instead (v7 ticket 51): lets a
@@ -1399,6 +1404,8 @@ impl Output {
             pointer: None,
             node: std::path::PathBuf::new(),
             recorded: Vec::new(),
+            #[cfg(any(test, feature = "fakes"))]
+            fail_next_press: false,
         })
     }
     /// v7 ticket 99: see [`Keyboard::take_early`].
@@ -1408,6 +1415,10 @@ impl Output {
     pub fn fire_due(&mut self) -> Result<Vec<(Control, bool)>> {
         let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
         (self.keyboard.fire_due(Instant::now(), &mut |key, down| {
+            #[cfg(any(test, feature = "fakes"))]
+            if down && std::mem::take(&mut self.fail_next_press) {
+                return Err(io::Error::other("simulated keyboard write failure"));
+            }
             send(device, pointer, recorded, key, down)
         }))
         .map_err(crate::staged("keyboard output"))
@@ -1415,6 +1426,10 @@ impl Output {
     pub fn observe(&mut self, event: Event) -> Result<Option<(Control, bool)>> {
         let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
         (self.keyboard.observe(event, &mut |key, down| {
+            #[cfg(any(test, feature = "fakes"))]
+            if down && std::mem::take(&mut self.fail_next_press) {
+                return Err(io::Error::other("simulated keyboard write failure"));
+            }
             send(device, pointer, recorded, key, down)
         }))
         .map_err(crate::staged("keyboard output"))
