@@ -520,8 +520,9 @@ fn start(
 }
 
 /// Ticket 144: how long a stopped server gets after SIGTERM before SIGKILL (once seen
-/// ignoring SIGTERM for 10 s), and how long quit waits for `turn/interrupt`'s answer.
+/// ignoring SIGTERM for 10 s).
 const KILL_AFTER: Duration = Duration::from_secs(30);
+/// Ticket 144: how long quit waits, for all agents at once, for `turn/interrupt`'s answers.
 const INTERRUPT_WAIT: Duration = Duration::from_secs(5);
 /// How long stop waits, for all readers at once, for each reader's last word.
 const READER_WAIT: Duration = Duration::from_secs(2);
