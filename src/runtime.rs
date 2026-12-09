@@ -148,8 +148,17 @@ fn extension_dir() -> Result<PathBuf> {
     }
     Ok(base.join("gnome-shell/extensions").join(EXTENSION_UUID))
 }
-fn service() -> &'static str {
-    "# Managed by VibeConsole\n[Unit]\nDescription=VibeConsole controller shortcuts\nAfter=graphical-session.target pipewire.service wireplumber.service\nPartOf=graphical-session.target\n\n[Service]\nType=simple\nExecStart=\"%h/.local/bin/vibeconsole\" daemon\nRestart=no\n# SIGTERM goes to the main process only, so its handled shutdown restores controller feedback\nKillMode=mixed\nTimeoutStopSec=45\n\n[Install]\nWantedBy=graphical-session.target\n"
+/// v7.9 ticket 240: how long past quit's app-server stop at its longest the login service gets
+/// before systemd kills it (37 s + 8 s = `TimeoutStopSec=45`).
+const UNIT_STOP_MARGIN: std::time::Duration = std::time::Duration::from_secs(8);
+fn service() -> String {
+    service_for(crate::app_server::STOP_WORST_CASE)
+}
+fn service_for(stop_worst_case: std::time::Duration) -> String {
+    format!(
+        "# Managed by VibeConsole\n[Unit]\nDescription=VibeConsole controller shortcuts\nAfter=graphical-session.target pipewire.service wireplumber.service\nPartOf=graphical-session.target\n\n[Service]\nType=simple\nExecStart=\"%h/.local/bin/vibeconsole\" daemon\nRestart=no\n# SIGTERM goes to the main process only, so its handled shutdown restores controller feedback\nKillMode=mixed\nTimeoutStopSec={}\n\n[Install]\nWantedBy=graphical-session.target\n",
+        (stop_worst_case + UNIT_STOP_MARGIN).as_secs()
+    )
 }
 fn managed(path: &Path) -> Result<()> {
     if path.exists() && !fs::read_to_string(path)?.starts_with("# Managed by VibeConsole\n") {
@@ -2721,6 +2730,19 @@ mod tests {
             "# Managed by VibeConsole\n[Unit]\nDescription=VibeConsole controller shortcuts\nAfter=graphical-session.target pipewire.service wireplumber.service\nPartOf=graphical-session.target\n\n[Service]\nType=simple\nExecStart=\"%h/.local/bin/vibeconsole\" daemon\nRestart=no\n# SIGTERM goes to the main process only, so its handled shutdown restores controller feedback\nKillMode=mixed\nTimeoutStopSec=15\n\n[Install]\nWantedBy=graphical-session.target\n"
         );
         assert!(written.contains("\nTimeoutStopSec=45\n"));
+    }
+
+    /// v7.9 ticket 240: the unit's stop timeout follows the stop's worst case: 10 s more of
+    /// SIGKILL wait (or any stop limit) gives the unit 10 s more, and nothing else changes.
+    #[test]
+    fn a_longer_app_server_stop_raises_the_unit_stop_timeout() {
+        let worst = crate::app_server::STOP_WORST_CASE;
+        let longer = service_for(worst + std::time::Duration::from_secs(10));
+        assert!(service().contains("\nTimeoutStopSec=45\n"));
+        assert_eq!(
+            longer,
+            service().replace("\nTimeoutStopSec=45\n", "\nTimeoutStopSec=55\n")
+        );
     }
 
     /// v7.9 ticket 218: the unit's stop timeout stays above the app-server stop's worst case,
