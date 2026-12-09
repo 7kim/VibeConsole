@@ -1871,33 +1871,83 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// v7.9 ticket 208: every MIDI failure doctor reports says "MIDI unavailable" once,
-    /// then its cause, never a second stage prefix.
     #[test]
-    fn doctor_midi_line_names_its_cause_once() {
-        // In a test build the real probe is refused at the "MIDI input" stage.
-        assert_eq!(
-            midi_line(crate::input_port()),
-            "MIDI unavailable: real MIDI is not opened in tests (the Akai is not connected here)"
-        );
-        // Each cause input_port can meet outside tests (lsusb, midir, the port match), staged
-        // as input_port stages it; seen on the real binary in an isolated run, 8 Dec.
-        for cause in [
-            "AKAI MPK mini 3 (USB 09e8:1049) is not connected",
-            "AKAI MPK mini 3 (USB 09e8:1049) is unavailable; check lsusb",
-            "AKAI MPK mini 3 (USB 09e8:1049) can't be checked: lsusb could not run (Permission denied (os error 13)); is usbutils installed?",
-            "AKAI MPK mini 3 (USB 09e8:1049) can't be checked: lsusb output is not UTF-8 (invalid utf-8 sequence of 1 bytes from index 0)",
-            "MIDI support could not be initialized",
-            "MPK mini 3 is connected, but no matching MIDI port is available",
-            "multiple MPK mini 3 MIDI ports found; refusing ambiguous selection",
+    fn doctor_midi_checks_report_the_cause_once() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{ExitStatus, Output};
+
+        let usb = |code: i32, stdout: &[u8]| {
+            Ok(Output {
+                status: ExitStatus::from_raw(code << 8),
+                stdout: stdout.to_vec(),
+                stderr: Vec::new(),
+            })
+        };
+        let connected = || usb(0, b"ID 09e8:1049 AKAI MPK mini 3");
+        for (output, probe_error, cause) in [
+            (
+                usb(0, b""),
+                None,
+                "AKAI MPK mini 3 (USB 09e8:1049) is not connected",
+            ),
+            (
+                usb(1, b""),
+                None,
+                "AKAI MPK mini 3 (USB 09e8:1049) is unavailable; check lsusb",
+            ),
+            (
+                Err(std::io::Error::from_raw_os_error(libc::EACCES)),
+                None,
+                "AKAI MPK mini 3 (USB 09e8:1049) can't be checked: lsusb could not run (Permission denied (os error 13)); is usbutils installed?",
+            ),
+            (
+                usb(0, &[0xff]),
+                None,
+                "AKAI MPK mini 3 (USB 09e8:1049) can't be checked: lsusb output is not UTF-8 (invalid utf-8 sequence of 1 bytes from index 0)",
+            ),
+            (
+                connected(),
+                Some("MIDI support could not be initialized"),
+                "MIDI support could not be initialized",
+            ),
+            (
+                connected(),
+                Some("MPK mini 3 is connected, but no matching MIDI port is available"),
+                "MPK mini 3 is connected, but no matching MIDI port is available",
+            ),
+            (
+                connected(),
+                Some("multiple MPK mini 3 MIDI ports found; refusing ambiguous selection"),
+                "multiple MPK mini 3 MIDI ports found; refusing ambiguous selection",
+            ),
         ] {
-            let error = vibeconsole_core::staged("MIDI input")(cause);
-            assert_eq!(midi_line(Err(error)), format!("MIDI unavailable: {cause}"));
+            let port = vibeconsole_core::input_port_with(
+                |args| {
+                    assert_eq!(args, ["-d", "09e8:1049"]);
+                    output
+                },
+                || {
+                    Err(probe_error
+                        .expect("USB failure must skip the MIDI probe")
+                        .into())
+                },
+            );
+            assert_eq!(
+                port.as_ref().unwrap_err().to_string(),
+                format!("MIDI input: {cause}")
+            );
+            let line = midi_line(port);
+            assert_eq!(line, format!("MIDI unavailable: {cause}"));
+            let rows = checklist(&[line], &None, Ok(&[]));
+            assert!(rows.contains(&format!("🔴 {:<21} {cause}", "Akai MPK mini 3")));
         }
-        assert_eq!(
-            midi_line(Ok("MPK mini 3 20:0".into())),
-            "MIDI identity: MPK mini 3 20:0 (no input opened)"
-        );
+
+        let port =
+            vibeconsole_core::input_port_with(|_| connected(), || Ok("MPK mini 3 20:0".into()));
+        let line = midi_line(port);
+        assert_eq!(line, "MIDI identity: MPK mini 3 20:0 (no input opened)");
+        let rows = checklist(&[line], &None, Ok(&[]));
+        assert!(rows.contains(&format!("🟢 {:<21} connected", "Akai MPK mini 3")));
     }
 
     #[test]

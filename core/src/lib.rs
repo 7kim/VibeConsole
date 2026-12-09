@@ -326,10 +326,20 @@ impl Detector {
 /// The Akai is on USB (`lsusb -d 09e8:1049`), checked before any MIDI port is opened.
 pub fn akai_connected() -> Result<()> {
     midi::real_midi()?; // v7.7 ticket 258: not even lsusb in tests
+    akai_connected_with(lsusb)
+}
+
+fn lsusb(args: &[&str]) -> std::io::Result<std::process::Output> {
+    program("lsusb").args(args).output()
+}
+
+fn akai_connected_with(
+    run_lsusb: impl FnOnce(&[&str]) -> std::io::Result<std::process::Output>,
+) -> Result<()> {
     if emulated().is_some() {
         return Ok(()); // v7.8 ticket 01: the emulator's port is found by name below
     }
-    check_akai_usb(Command::new("lsusb").args(["-d", DEVICE]).output())
+    check_akai_usb(run_lsusb(&["-d", DEVICE]))
 }
 
 fn check_akai_usb(output: std::io::Result<std::process::Output>) -> Result<()> {
@@ -355,10 +365,19 @@ fn check_akai_usb(output: std::io::Result<std::process::Output>) -> Result<()> {
 /// The Akai's MIDI port name, without opening it (`doctor`). v7.9 ticket 208: its MIDI
 /// failures name the "MIDI input" stage, as the session's open does (ticket 175).
 pub fn input_port() -> Result<String> {
-    let probe = || -> Result<String> {
-        akai_connected()?;
+    midi::real_midi()?;
+    input_port_with(lsusb, || {
         let midi = midir::MidiInput::new("VibeConsole probe")?;
         Ok(midi::akai_port(&midi)?.1)
-    };
-    probe().map_err(staged("MIDI input"))
+    })
+}
+
+/// Run the input-port checks with a supplied lsusb runner and MIDI port probe.
+pub fn input_port_with(
+    run_lsusb: impl FnOnce(&[&str]) -> std::io::Result<std::process::Output>,
+    probe: impl FnOnce() -> Result<String>,
+) -> Result<String> {
+    akai_connected_with(run_lsusb)
+        .and_then(|()| probe())
+        .map_err(staged("MIDI input"))
 }
