@@ -329,13 +329,22 @@ pub fn akai_connected() -> Result<()> {
     if emulated().is_some() {
         return Ok(()); // v7.8 ticket 01: the emulator's port is found by name below
     }
-    let usb = Command::new("lsusb").args(["-d", DEVICE]).output()?;
+    check_akai_usb(Command::new("lsusb").args(["-d", DEVICE]).output())
+}
+
+fn check_akai_usb(output: std::io::Result<std::process::Output>) -> Result<()> {
+    let device = "AKAI MPK mini 3 (USB 09e8:1049)";
+    let usb = output.map_err(|e| {
+        format!("{device} can't be checked: lsusb could not run ({e}); is usbutils installed?")
+    })?;
     if !usb.status.success() {
         return Err(midi::Absent::new(
             "AKAI MPK mini 3 (USB 09e8:1049) is unavailable; check lsusb",
         ));
     }
-    if String::from_utf8(usb.stdout)?.trim().is_empty() {
+    let listing = std::str::from_utf8(&usb.stdout)
+        .map_err(|e| format!("{device} can't be checked: lsusb output is not UTF-8 ({e})"))?;
+    if listing.trim().is_empty() {
         return Err(midi::Absent::new(
             "AKAI MPK mini 3 (USB 09e8:1049) is not connected",
         ));

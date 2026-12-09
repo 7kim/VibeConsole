@@ -1885,7 +1885,8 @@ mod tests {
         for cause in [
             "AKAI MPK mini 3 (USB 09e8:1049) is not connected",
             "AKAI MPK mini 3 (USB 09e8:1049) is unavailable; check lsusb",
-            "Permission denied (os error 13)",
+            "AKAI MPK mini 3 (USB 09e8:1049) can't be checked: lsusb could not run (Permission denied (os error 13)); is usbutils installed?",
+            "AKAI MPK mini 3 (USB 09e8:1049) can't be checked: lsusb output is not UTF-8 (invalid utf-8 sequence of 1 bytes from index 0)",
             "MIDI support could not be initialized",
             "MPK mini 3 is connected, but no matching MIDI port is available",
             "multiple MPK mini 3 MIDI ports found; refusing ambiguous selection",

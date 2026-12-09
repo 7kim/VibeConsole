@@ -107,6 +107,35 @@ pub fn messages(reader: impl Read) -> impl Iterator<Item = io::Result<[u8; 3]>> 
 mod tests {
     use super::*;
 
+    #[test]
+    fn lsusb_failures_name_the_command_and_the_akai() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{ExitStatus, Output};
+
+        let bad_text = Output {
+            status: ExitStatus::from_raw(0),
+            stdout: vec![0xff],
+            stderr: vec![],
+        };
+        for (output, cause) in [
+            (
+                Err(io::Error::from_raw_os_error(13)),
+                "lsusb could not run (Permission denied",
+            ),
+            (Ok(bad_text), "lsusb output is not UTF-8"),
+        ] {
+            let error = crate::check_akai_usb(output).unwrap_err();
+            assert!(!error.is::<Absent>());
+            let staged = crate::staged("MIDI input")(error).to_string();
+            assert!(
+                staged
+                    .starts_with("MIDI input: AKAI MPK mini 3 (USB 09e8:1049) can't be checked: "),
+                "{staged}"
+            );
+            assert!(staged.contains(cause), "{staged}");
+        }
+    }
+
     /// v7.7 ticket 258: in a test build the Akai's USB check, its input, another device's
     /// input and the device list never reach real MIDI.
     #[test]
