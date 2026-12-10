@@ -187,6 +187,9 @@ const XBOX_TWO_LAYERS: u8 = GAMEPAD_CONTEXT + 1 - 2 * XBOX_PROGRAMS;
 /// v7.9 ticket 11 (mappings.json v5): layers 3–8 take the six contexts per program below
 /// those (176–223), which no older file can hold, so no saved number changes meaning.
 const XBOX_LOWEST: u8 = XBOX_TWO_LAYERS - (XBOX_LAYERS - 2) * XBOX_PROGRAMS;
+/// v7.9 ticket 36 (mappings.json v13): the answer layer, the Xbox buttons while Answer the
+/// waiting agent runs: one set for every program, just below the lowest Xbox layer.
+pub const ANSWER_CONTEXT: u8 = XBOX_LOWEST - 1;
 /// The context of Xbox `program` (1–8), `layer` (1–8).
 pub fn xbox_context(program: u8, layer: u8) -> u8 {
     let (program, layer) = (
@@ -224,6 +227,8 @@ pub fn program_label(context: u8) -> String {
         } else {
             base
         }
+    } else if context == ANSWER_CONTEXT {
+        "Answer layer".into()
     } else if context >= DEVICE_CONTEXT {
         format!("Other MIDI device {}", context - DEVICE_CONTEXT + 1)
     } else if context < 8 {
@@ -390,8 +395,9 @@ impl Mapping {
             )
             .into());
         }
-        if (self.context > 16 && self.context < XBOX_LOWEST)
-            || gamepad_context(self.context) != (self.control.message == crate::Message::Button)
+        let xbox = gamepad_context(self.context) || self.context == ANSWER_CONTEXT;
+        if (self.context > 16 && self.context < ANSWER_CONTEXT)
+            || xbox != (self.control.message == crate::Message::Button)
             // v7.8 ticket 23: the layer button is tuning's, checked with the whole config.
             // v7.9 ticket 19: the Xbox button is mappable.
             || self.label.is_empty()
@@ -723,6 +729,9 @@ pub struct Config {
     /// v7.9 ticket 33 (settings.json v3): Wispr Flow's push-to-talk shortcut, recorded by the
     /// user (VibeConsole can't read Flow's). Empty: none recorded; Hold to talk refuses.
     pub flow_shortcut: Vec<String>,
+    /// v7.9 ticket 36 (settings.json v4): the app (desktop ID) the user shows tmux agents in:
+    /// answer mode's A is a tap while it's focused with a tmux client attached. None: unknown.
+    pub tmux_app: Option<String>,
     /// Default working directory for agents (Settings); `${NAME}` allowed.
     pub agent_dir: Option<String>,
     /// Startup variables: exported into every tmux session and command VibeConsole starts.
@@ -3103,6 +3112,7 @@ impl Config {
             program_idle: std::collections::BTreeMap::new(),
             start_flow: false,
             flow_shortcut: Vec::new(),
+            tmux_app: None,
             agent_dir: None,
             env: Vec::new(),
             vars: Vec::new(),
@@ -4570,6 +4580,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         program_idle,
         start_flow,
         flow_shortcut: Vec::new(),
+        tmux_app: None,
         agent_dir,
         env,
         vars,

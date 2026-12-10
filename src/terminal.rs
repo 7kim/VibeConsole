@@ -527,8 +527,29 @@ struct DetectXbox {
     lock: Option<String>,
 }
 
+/// v7.9 ticket 36: answer mode: the tmux agent being answered, its window's id (where the
+/// answer layer's keys go), and whether its app is known to be in front (A is then a tap).
+struct Answering {
+    agent: String,
+    id: String,
+    /// A tmux client shows session `vibe`; asked again each status refresh until one does.
+    attached: bool,
+    /// Settings' "My tmux agents are shown in", read when answering starts.
+    app: Option<String>,
+    in_front: bool,
+}
+/// v7.9 ticket 36: held this long, B leaves answer mode.
+const ANSWER_LEAVE: Control = Control {
+    message: crate::Message::Button,
+    channel: 1,
+    id: 1,
+    direction: 0,
+};
+
 struct Terminal {
     context: u8,
+    /// v7.9 ticket 36: Answer the waiting agent's answer mode, while it lasts.
+    answer: Option<Answering>,
     /// Another MIDI device by name (v7 ticket 06); None is the Akai. It never gets
     /// device-specific messages and has no programs to verify.
     device: Option<String>,
@@ -2092,6 +2113,7 @@ impl Terminal {
             pad_key: false,
             terminal_focus: None,
             leave_hold: None,
+            answer: None,
             lock_lights: None,
             lock_failed: false,
             lock_choice: [false; 4],
@@ -3619,6 +3641,17 @@ impl Terminal {
                                 .unwrap_or("not set (tmux default)")
                         ),
                         Some(SETTING),
+                    ),
+                    // v7.9 ticket 36
+                    one(
+                        format!(
+                            "My tmux agents are shown in · {}",
+                            config
+                                .tmux_app
+                                .as_deref()
+                                .unwrap_or("not set (answering, A needs a 1 s hold)")
+                        ),
+                        Some(SETTING + 17),
                     ),
                     one(
                         format!(
@@ -5217,6 +5250,7 @@ impl Terminal {
     }
     fn suspend(&mut self) -> Result<()> {
         self.suspended = true;
+        self.answer = None; // v7.9 ticket 36: a pause or any suspend leaves answer mode
         self.refuse_control_socket("session paused");
         // v7.7 ticket 211: a transition ends Test the lights; the lights rest below.
         if self.light_test.take().is_some() {
@@ -5610,6 +5644,22 @@ impl Terminal {
         active: bool,
         fired: Option<&Mapping>,
     ) -> Result<()> {
+        // v7.9 ticket 36: an answer-layer key goes to the agent's window, on the press.
+        if let Some(m) = fired.filter(|m| {
+            m.context == mappings::ANSWER_CONTEXT && m.action == crate::actions::Action::Shortcut
+        }) {
+            // B's key waits for its release: held one second, B leaves without sending it.
+            if active && pad != ANSWER_LEAVE {
+                self.answer_keys(pad, &m.keys);
+            }
+            return Ok(());
+        }
+        if fired.is_some_and(|m| m.action == crate::actions::Action::Answer) {
+            if active {
+                self.answer_next()?;
+            }
+            return Ok(());
+        }
         if let Some(action) = fired.map(|m| m.action.clone()) {
             // v7.9 ticket 33: the keyboard holds Flow's shortcut; the session only says so.
             if action == crate::actions::Action::HoldToTalk {
@@ -5821,6 +5871,27 @@ impl Terminal {
                 }
             }
         }
+        // v7.9 ticket 36: the answer layer's keys go to the agent's tmux window (the session
+        // sends them), so the keyboard only reports the press. Any key but moving or
+        // cancelling may accept (Enter, Shift+Tab's "allow for this session", a letter), so it
+        // waits for the one-second hold unless the agent's app is known to be in front.
+        if let Some(answer) = &self.answer {
+            let keys = all.iter_mut().filter(|m| {
+                m.context == mappings::ANSWER_CONTEXT
+                    && m.action == crate::actions::Action::Shortcut
+            });
+            for m in keys {
+                const MOVES: [&str; 9] = [
+                    "Up", "Down", "Left", "Right", "Escape", "Home", "End", "PageUp", "PageDown",
+                ];
+                let moves = matches!(m.keys.as_slice(), [k] if MOVES.contains(&k.as_str()));
+                m.risky |= !answer.in_front && !moves;
+                m.action = crate::actions::Action::Nothing;
+                m.keys.clear();
+                m.behavior = mappings::Behavior::Trigger;
+                m.feedback = Default::default();
+            }
+        }
         // v7 ticket 112: Shift, Ctrl, Alt or Super alone never type into VibeConsole. v7.7
         // ticket 208: with its own terminal's focus known, they are held back only while that
         // terminal is focused, on every screen; unknown, only inside menus, as before (ticket
@@ -5838,6 +5909,10 @@ impl Terminal {
         Ok(self.xbox_layout_in(&mappings::load_config(&self.path)?))
     }
     fn xbox_layout_in(&self, config: &mappings::Config) -> Vec<Mapping> {
+        // v7.9 ticket 36: while answering, the answer layer replaces every layer and profile.
+        if self.answer.is_some() {
+            return crate::gamepad::answer_layer(&config.mappings);
+        }
         self.xbox_layer_in(config, self.layer)
     }
     fn xbox_layer_in(&self, config: &mappings::Config, layer_n: u8) -> Vec<Mapping> {
@@ -6729,6 +6804,7 @@ impl Terminal {
     /// Plugging or unplugging a controller is a transition: held keys are released, queued
     /// buttons dropped, and the next fresh press fires.
     fn gamepad_transition(&mut self, notice: String) -> Result<()> {
+        self.end_answer("")?; // v7.9 ticket 36: plugging or unplugging leaves answer mode
         self.layer_key = None; // a held layer button waits for a fresh press
         self.set_layer(1)?;
         self.release_all()?;
@@ -6946,6 +7022,27 @@ impl Terminal {
                 }
                 continue;
             }
+            // v7.9 ticket 36: B held one second leaves answer mode (`quit_holds`) without
+            // answering; let go sooner, it sends its key (Escape) then.
+            if self.answer.is_some() {
+                match &event {
+                    Event::Press(pad) if *pad == ANSWER_LEAVE => {
+                        self.holds.press(*pad, Instant::now())
+                    }
+                    Event::Release(pad, _)
+                        if *pad == ANSWER_LEAVE && self.holds.release(*pad, Instant::now()) =>
+                    {
+                        let keys = (self.fired(*pad)?)
+                            .filter(|m| m.context == mappings::ANSWER_CONTEXT)
+                            .filter(|m| m.action == crate::actions::Action::Shortcut)
+                            .map(|m| m.keys);
+                        if let Some(keys) = keys {
+                            self.answer_keys(*pad, &keys);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             // v7 ticket 21: hold-to-quit pads decide on release (tap) or at one second (quit).
             if let Event::Press(pad) | Event::Release(pad, _) = &event {
                 let fired = self.fired(*pad)?;
@@ -7023,11 +7120,19 @@ impl Terminal {
                 .as_mut()
                 .and_then(crate::keyboard::Output::take_early)
             {
-                let what = self
-                    .fired(pad)?
-                    .map(|m| m.action_label())
+                let fired = self.fired(pad)?;
+                let what = fired
+                    .as_ref()
+                    .map(Mapping::action_label)
                     .unwrap_or_default();
-                self.notice = format!("{}: hold 1 s to run {what}", self.name(pad));
+                self.notice = match fired.is_some_and(|m| m.context == mappings::ANSWER_CONTEXT) {
+                    // v7.9 ticket 36
+                    true => format!(
+                        "{}: hold 1 s to accept: the agent's app isn't known to be in front",
+                        self.name(pad)
+                    ),
+                    false => format!("{}: hold 1 s to run {what}", self.name(pad)),
+                };
             }
         }
         Ok(())
@@ -7044,6 +7149,7 @@ impl Terminal {
                 pad.set_tuning(config.tuning_in(program));
             }
             self.release_all()?;
+            self.answer = None; // v7.9 ticket 36
             self.xbox_program = program;
             self.reload_keyboard()?;
         }
@@ -7077,6 +7183,7 @@ impl Terminal {
             return Ok(());
         }
         self.release_all()?;
+        self.answer = None; // v7.9 ticket 36: a layer change leaves answer mode
         self.layer = layer;
         self.reload_keyboard()?;
         self.notice = match self.layer_key {
@@ -7135,10 +7242,201 @@ impl Terminal {
             self.pointer = None;
         }
     }
+    /// v7.9 ticket 36: the tmux agents waiting on the user, a decision before input, the
+    /// longest wait first.
+    fn waiting_agents(&self) -> Vec<(String, String, &'static str)> {
+        let now = Instant::now();
+        let mut waiting = (self.agent_states.iter().enumerate())
+            .filter(|(i, (_, _, state))| {
+                matches!(*state, "needs-decision" | "needs-input")
+                    && (self.agent_places.get(*i))
+                        .is_none_or(|(host, _)| *host == mappings::Host::Tmux)
+            })
+            .map(|(_, (name, window, state))| (name.clone(), window.clone(), *state))
+            .collect::<Vec<_>>();
+        waiting.sort_by_key(|(name, _, state)| {
+            let since = (self.agent_since.get(name))
+                .filter(|(s, _)| s == state)
+                .map_or(now, |(_, at)| *at);
+            (*state != "needs-decision", since)
+        });
+        waiting
+    }
+    /// v7.9 ticket 36: Answer the waiting agent: the one that needs the user most, or while
+    /// answering, the next one waiting.
+    fn answer_next(&mut self) -> Result<()> {
+        let waiting = self.waiting_agents();
+        let now = self.answer.as_ref().map(|a| a.agent.clone());
+        let at = now
+            .as_ref()
+            .and_then(|now| waiting.iter().position(|(name, ..)| name == now));
+        let next = match at {
+            Some(at) if waiting.len() == 1 => {
+                self.notice = format!(
+                    "No other agent is waiting; still answering {}",
+                    waiting[at].0
+                );
+                return Ok(());
+            }
+            Some(at) => waiting[(at + 1) % waiting.len()].clone(),
+            None => match waiting.into_iter().next() {
+                Some(first) => first,
+                None => {
+                    self.notice = "No agent is waiting".into();
+                    return Ok(());
+                }
+            },
+        };
+        self.answer_agent(next)?;
+        Ok(())
+    }
+    /// v7.9 ticket 36: go to `agent`'s tmux window (by its id, an identifier, one argument)
+    /// and answer it: a transition (held keys released), then the answer layer. A session no
+    /// client shows is opened in a terminal. False, with the reason said, when its window
+    /// isn't there. VibeConsole never reads the agent's question.
+    fn answer_agent(&mut self, (agent, window, state): (String, String, &str)) -> Result<bool> {
+        let mut tmux =
+            |args: &[&str]| Ui::run(self, &[&["tmux"][..], args].concat()).map(|out| (true, out));
+        let id = crate::actions::vibe_window(&window, &mut tmux)
+            .ok()
+            .flatten();
+        let Some(id) = id else {
+            self.notice = format!("tmux: agent {agent} isn't running (no window {window})");
+            return Ok(false);
+        };
+        if let Err(error) = Ui::run(self, &["tmux", "select-window", "-t", &id]) {
+            self.notice = format!("tmux: {error}");
+            return Ok(false);
+        }
+        let attached = self.tmux_attached();
+        let app = mappings::load_config(&self.path)?.tmux_app;
+        self.release_all()?;
+        if !attached {
+            let show = crate::actions::Action::TmuxJump(window);
+            if let Err(error) = self.actions.submit_own(show) {
+                self.error = format!("tmux: session vibe not shown: {error}");
+            }
+        }
+        self.answer = Some(Answering {
+            agent: agent.clone(),
+            id,
+            attached,
+            app,
+            in_front: false,
+        });
+        let in_front = self.answer_in_front();
+        if let Some(answer) = &mut self.answer {
+            answer.in_front = in_front;
+        }
+        self.reload_keyboard()?;
+        let what = match state {
+            "needs-decision" => "needs a decision",
+            _ => "needs input",
+        };
+        let accept = match in_front {
+            true => "A accepts",
+            false => "A held 1 s accepts",
+        };
+        self.notice = format!(
+            "Answering {agent} ({what}): D-pad moves, {accept}, B cancels, X allows for the session, Y next; hold B 1 s to leave"
+        );
+        Ok(true)
+    }
+    /// v7.9 ticket 36: whether a tmux client shows session `vibe`.
+    fn tmux_attached(&mut self) -> bool {
+        Ui::run(
+            self,
+            &[
+                "tmux",
+                "list-clients",
+                "-t",
+                "=vibe",
+                "-F",
+                "#{client_name}",
+            ],
+        )
+        .is_ok_and(|clients| !clients.trim().is_empty())
+    }
+    /// v7.9 ticket 36: the agent's app is focused (the window extension's answer, never a
+    /// guess) and a tmux client shows the session.
+    fn answer_in_front(&self) -> bool {
+        self.answer
+            .as_ref()
+            .is_some_and(|a| a.attached && a.app.is_some() && self.last_focus == a.app)
+    }
+    /// v7.9 ticket 36: an answer-layer key, sent to the agent's window as tmux names it.
+    fn answer_keys(&mut self, pad: Control, keys: &[String]) {
+        let Some(id) = self.answer.as_ref().map(|a| a.id.clone()) else {
+            return;
+        };
+        let Some(key) = tmux_key(keys) else {
+            self.notice = format!(
+                "{}: {} is unavailable on tmux",
+                self.name(pad),
+                keys.join("+")
+            );
+            return;
+        };
+        if let Err(error) = Ui::run(self, &["tmux", "send-keys", "-t", &id, &key]) {
+            self.notice = format!("tmux: {error}");
+        }
+    }
+    /// v7.9 ticket 36: the answered agent moved on: the next one waiting, or back to normal.
+    /// Its app coming in front or leaving changes A (a transition).
+    fn follow_answer(&mut self) -> Result<()> {
+        let Some(answer) = &self.answer else {
+            return Ok(());
+        };
+        let waits = (self.agent_states.iter()).any(|(name, _, state)| {
+            *name == answer.agent && matches!(*state, "needs-decision" | "needs-input")
+        });
+        if !waits {
+            let waiting = self.waiting_agents();
+            let none = waiting.is_empty();
+            for next in waiting {
+                if self.answer_agent(next)? {
+                    return Ok(());
+                }
+            }
+            self.end_answer(match none {
+                true => "No agent waits any more: the controller is back",
+                false => "Answer mode ended: no waiting agent's tmux window can be reached",
+            })?;
+            return Ok(());
+        }
+        let in_front = self.answer_in_front();
+        if self.answer.as_ref().is_some_and(|a| a.in_front != in_front) {
+            self.release_all()?;
+            if let Some(answer) = &mut self.answer {
+                answer.in_front = in_front;
+            }
+            self.reload_keyboard()?;
+        }
+        Ok(())
+    }
+    /// v7.9 ticket 36: leave answer mode: a transition, then the layout it replaced.
+    fn end_answer(&mut self, notice: &str) -> Result<()> {
+        if self.answer.is_none() {
+            return Ok(());
+        }
+        self.release_all()?;
+        self.answer = None;
+        self.reload_keyboard()?;
+        if !notice.is_empty() {
+            self.notice = notice.into();
+        }
+        Ok(())
+    }
     /// Holds that reached one second: hold-to-quit pads quit (v7 ticket 21); a finished
     /// prompt sequence starts over at step 1, sending nothing (ticket 88).
     fn quit_holds(&mut self) {
         for pad in self.holds.due(Instant::now()) {
+            if pad == ANSWER_LEAVE && self.answer.is_some() {
+                if let Err(error) = self.end_answer("Left answer mode (B held 1 s)") {
+                    self.error = format!("Answer mode: {error}");
+                }
+                continue;
+            }
             match self.fired(pad).ok().flatten().map(|m| m.action) {
                 Some(crate::actions::Action::AppToggleQuit(path)) => {
                     self.submit_quiet(crate::actions::Action::AppQuit(path))
@@ -7820,6 +8118,14 @@ impl Terminal {
                     self.flow_resume &= ok;
                 }
             }
+            // v7.9 ticket 36: answer mode's own terminal on session vibe keeps "Answering …".
+            if ok
+                && own
+                && self.answer.is_some()
+                && matches!(action, crate::actions::Action::TmuxJump(_))
+            {
+                continue;
+            }
             // v7 ticket 103: a result ("Restored …", "Launched …") is a notice and clears an
             // old error; only a failure is an error.
             if ok {
@@ -8064,6 +8370,13 @@ impl Terminal {
             }
             self.refresh_agent_states();
             self.probe_status();
+            // v7.9 ticket 36: whether a terminal still (or now) shows session `vibe`.
+            if self.answer.is_some() {
+                let attached = self.tmux_attached();
+                if let Some(answer) = &mut self.answer {
+                    answer.attached = attached;
+                }
+            }
             if self.follow_apps {
                 if let Ok(config) = mappings::load_config(&self.path) {
                     if let Err(error) = self.follow_focus(&config) {
@@ -8072,6 +8385,10 @@ impl Terminal {
                     }
                 }
             }
+        }
+        if let Err(error) = self.follow_answer() {
+            self.end_answer("")?;
+            self.error = format!("Answer mode: {error}");
         }
         if let Err(error) = self.status_lights() {
             self.pause("status lights failed")?;
@@ -8437,6 +8754,7 @@ Changing musical settings while running is unsupported.",
 
     fn prepare_connection(&mut self) -> Result<()> {
         self.refuse_control_socket("session is transitioning");
+        self.answer = None; // v7.9 ticket 36: a reconnect leaves answer mode
         let config = mappings::load_config(&self.path)?;
         if self.context_mappings(&config.mappings) != self.run_mappings
             || config.idle_for(self.context) != self.idle
@@ -9199,6 +9517,9 @@ impl Ui for Terminal {
             }
             if let ["tmux", "list-panes", ..] = args {
                 return Ok(play.tmux_panes.into());
+            }
+            if let ["tmux", "list-clients", ..] = args {
+                return Ok(play.tmux_clients.into());
             }
             if let (Some(refuses), [.., "show", "--worktree", worktree, "--json"]) =
                 (&play.orca_refuses, args)
@@ -11766,6 +12087,7 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
         14 => spoken_menu(ui, path),
         15 => hard_level_menu(ui, path),
         16 => flow_shortcut_menu(ui, path),
+        17 => tmux_app_menu(ui, path),
         _ => presets_menu(ui, path),
     };
     if let Err(error) = result {
@@ -11802,6 +12124,26 @@ fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
             None => return Ok(()),
         },
         Some(1) => Vec::new(),
+        _ => return Ok(()),
+    };
+    mappings::save_config(path, &config).map_err(stage("file I/O"))
+}
+/// v7.9 ticket 36: 3 Agents › My tmux agents are shown in: the app whose window shows tmux
+/// session `vibe`. Answer mode's A accepts with a tap only while it's focused; VibeConsole
+/// can't tell otherwise, so without one A needs the one-second hold.
+fn tmux_app_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
+    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let now = config.tmux_app.as_deref().unwrap_or("not set").to_owned();
+    let title = format!(
+        "My tmux agents are shown in: {now}\nThe app (a terminal) whose window shows tmux session vibe. While answering an agent, A accepts with a tap only while this app is focused; otherwise A needs a one-second hold."
+    );
+    let rows = strings(&["Choose the app", "Clear", "Back"]);
+    config.tmux_app = match choose(ui, &title, &rows)? {
+        Some(0) => match pick_app(ui)? {
+            Some(id) => Some(id),
+            None => return Ok(()),
+        },
+        Some(1) => None,
         _ => return Ok(()),
     };
     mappings::save_config(path, &config).map_err(stage("file I/O"))
@@ -12090,6 +12432,51 @@ fn profile_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
         not_saved(ui, &error)?;
     }
     Ok(())
+}
+/// v7.9 ticket 36: a shortcut as one tmux key name for `send-keys` (C- Ctrl, M- Alt, S- Shift,
+/// BTab for Shift+Tab, tmux's names for the editing keys); None for what tmux can't send as
+/// one key (Meta, punctuation, a modifier alone).
+fn tmux_key(keys: &[String]) -> Option<String> {
+    let (key, mods) = keys.split_last()?;
+    let (mut prefix, mut shift) = (String::new(), false);
+    for m in mods {
+        match m.as_str() {
+            "Ctrl" | "RightCtrl" => prefix += "C-",
+            "Alt" | "RightAlt" => prefix += "M-",
+            "Shift" | "RightShift" => shift = true,
+            _ => return None,
+        }
+    }
+    let name = match key.as_str() {
+        "Tab" if shift => {
+            shift = false;
+            "BTab".to_owned()
+        }
+        k @ ("Up" | "Down" | "Left" | "Right" | "Enter" | "Escape" | "Tab" | "Space" | "Home"
+        | "End") => k.to_owned(),
+        "Backspace" => "BSpace".into(),
+        "Delete" => "DC".into(),
+        "Insert" => "IC".into(),
+        "PageUp" => "PPage".into(),
+        "PageDown" => "NPage".into(),
+        k if k.len() == 1 && k.chars().all(|c| c.is_ascii_alphabetic()) => match shift {
+            true => {
+                shift = false;
+                k.to_owned()
+            }
+            false => k.to_ascii_lowercase(),
+        },
+        k if k.len() == 1 && k.chars().all(|c| c.is_ascii_digit()) => k.to_owned(),
+        k if k
+            .strip_prefix('F')
+            .and_then(|n| n.parse::<u8>().ok())
+            .is_some_and(|n| (1..=12).contains(&n)) =>
+        {
+            k.to_owned()
+        }
+        _ => return None,
+    };
+    Some(format!("{prefix}{}{name}", if shift { "S-" } else { "" }))
 }
 /// An installed app's desktop ID, picked from the app list.
 fn pick_app(ui: &mut impl Ui) -> Result<Option<String>> {
@@ -16918,7 +17305,8 @@ const FAMILY_WORDS: [&str; FAMILIES.len()] = [
     "fedora",
     "browser",
     "agent-knob",
-    "voice", // v7.9 ticket 33
+    "voice",  // v7.9 ticket 33
+    "agents", // v7.9 ticket 36
 ];
 fn family_star(family: usize) -> String {
     format!("family:{}", FAMILY_WORDS[family])
@@ -18506,6 +18894,7 @@ fn families(input: mappings::Input) -> Vec<usize> {
         offered.push(17); // v7.8 ticket 12
         offered.push(18); // v7.8 ticket 14
         offered.push(20); // v7.9 ticket 33: Voice
+        offered.push(21); // v7.9 ticket 36: Agents
     }
     offered
 }
@@ -18537,12 +18926,13 @@ fn action_family(mapping: &Mapping) -> usize {
         Action::System(_) => 17,
         Action::Browser { .. } | Action::Playwright(_) => 18,
         Action::HoldToTalk => 20,
+        Action::Answer => 21,
         action if action.audio() => 2,
         _ => 1, // launchers, hold to quit, Wispr Flow
     }
 }
 
-const FAMILIES: [&str; 21] = [
+const FAMILIES: [&str; 22] = [
     "Keyboard shortcut",
     "Launch application",
     "Music & Sound", // v7.8 ticket 10: was "Fedora system action" (volume and mute only)
@@ -18564,6 +18954,7 @@ const FAMILIES: [&str; 21] = [
     "Browser (Firefox, Google Chrome: tabs, open a URL)", // v7.8 ticket 14
     "Agent knob (/effort or /model per zone, typed while the agent waits)", // v7.9 ticket 107
     "Voice (Hold to talk: Wispr Flow types while it's held)", // v7.9 ticket 33
+    "Agents (Answer the waiting agent: the controller becomes its answer pad)", // v7.9 ticket 36
 ];
 
 /// v7.9 ticket 21: a Mermaid mind map of the tabs, devices and action families, built from
@@ -19647,6 +20038,18 @@ fn learn_target(
                 }
             }
         }
+        // v7.9 ticket 36: the answer layer, while Answer the waiting agent runs.
+        let answer_row = layers.len();
+        let answer = (current.iter())
+            .find(|m| m.context == mappings::ANSWER_CONTEXT && m.control == control)
+            .map(Mapping::action_label)
+            .or_else(|| {
+                (crate::gamepad::answer_defaults().into_iter())
+                    .find(|d| d.control == control)
+                    .map(|d| format!("{} (default)", d.action_label()))
+            })
+            .unwrap_or_else(|| "free".into());
+        layers.push(format!("Answer layer (while answering an agent): {answer}"));
         let title = if presses.is_empty() {
             format!("Which layer is {} on?", control.label())
         } else {
@@ -19656,6 +20059,7 @@ fn learn_target(
             )
         };
         match choose(ui, &title, &layers)? {
+            Some(i) if i == answer_row => mappings::ANSWER_CONTEXT,
             Some(i) if i < count => mappings::xbox_context(program, u8::try_from(i + 1)?),
             Some(i) => {
                 let (n, press) = presses[i - count];
@@ -20075,6 +20479,10 @@ fn assignment_action(
     } else if family == 20 {
         // v7.9 ticket 33: Hold to talk, the one voice action so far.
         Mapping::new_action(pad, input, crate::actions::Action::HoldToTalk)
+            .map_err(stage("validation"))?
+    } else if family == 21 {
+        // v7.9 ticket 36: Answer the waiting agent, the one agents action so far.
+        Mapping::new_action(pad, input, crate::actions::Action::Answer)
             .map_err(stage("validation"))?
     } else if family == 18 {
         let Some(action) = browser_action(ui, path, saved.map(|m| &m.action))? else {
@@ -21043,6 +21451,14 @@ const TABS: [(&str, TabRows); 10] = [
                 Some((
                     SETTING,
                     "Where new agents start (absolute path or ${NAME}).",
+                )),
+            ),
+            // v7.9 ticket 36
+            (
+                "My tmux agents are shown in",
+                Some((
+                    SETTING + 17,
+                    "The app showing tmux session vibe: answering, A is a tap while it's focused.",
                 )),
             ),
         ],
@@ -25820,8 +26236,9 @@ mod tests {
             0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 19, 20, 21, 23, 24, 25,
         ];
         // v7.8 ticket 47: 13 is 3 Agents › Agent installer.
-        // v7.9 ticket 33: 16 is 8 System › Wispr Flow › Push-to-talk shortcut.
-        let settings = [0, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 16].map(|row| SETTING + row);
+        // v7.9 ticket 33: 16 is 8 System › Wispr Flow › Push-to-talk shortcut. Ticket 36: 17 is
+        // 3 Agents › My tmux agents are shown in.
+        let settings = [0, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 16, 17].map(|row| SETTING + row);
         // Each agent, then Add agent, a hooks row per agent tool and Status lights; no prompts,
         // sequences or profiles, so each of those lists is its "New …" row.
         let agents = mappings::load_config(&dir.join("mappings.tsv"))
@@ -30617,6 +31034,7 @@ mod tests {
                 18 => vec![Enter; 3], // v7.8 ticket 14: Firefox, New tab, fire when
                 19 => vec![Enter, Enter], // v7.9 ticket 107: Effort knob, the agent
                 20 => vec![Enter],    // v7.9 ticket 33: Hold to talk, fire when
+                21 => vec![Enter],    // v7.9 ticket 36: Answer the waiting agent, fire when
                 // v7.8 ticket 11: Left click, then what a shortcut asks after its behaviour.
                 16 => match kind {
                     "pad" => vec![Enter; 3],  // click, hardware feedback, fire when
@@ -30647,8 +31065,8 @@ mod tests {
             deadzone: 1024,
             hysteresis: 128,
         };
-        // v7.9 ticket 83: no 4. Ticket 33: 20 (Voice).
-        let pressed = vec![0, 1, 2, 3, 5, 8, 9, 10, 11, 12, 16, 14, 15, 17, 18, 20];
+        // v7.9 ticket 83: no 4. Ticket 33: 20 (Voice). Ticket 36: 21 (Agents).
+        let pressed = vec![0, 1, 2, 3, 5, 8, 9, 10, 11, 12, 16, 14, 15, 17, 18, 20, 21];
         let pedal = Control { id: 64, ..knob };
         // (kind, learn page, control, motion, families offered)
         let kinds: Vec<(&str, usize, Control, Option<Input>, Vec<usize>)> = vec![
@@ -40117,6 +40535,252 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 36: Answer the waiting agent picks the tmux agent that needs the user most
+    /// (a decision before input, the longest wait first), selects its window by id and sets
+    /// the answer layer, whose keys go to that window through tmux, never the keyboard. A is a
+    /// tap only while the agent's app ("My tmux agents are shown in") is focused with a tmux
+    /// client attached, else a one-second hold. Y goes to the next waiting agent; the
+    /// controller goes back once no agent waits, when B is held one second, and on pause.
+    #[test]
+    fn answer_mode_sends_keys_to_the_waiting_tmux_agent() {
+        use crate::actions::Action;
+        use evdev::KeyCode;
+        let (dir, mut ui, dispatched, _) = configure_session("answer-mode");
+        let [a, b, x, y, down] = [0, 1, 2, 3, 14].map(Control::button);
+        let mut config = mappings::load_config(&ui.path).unwrap();
+        let mut answer = Mapping::new_action(y, mappings::Input::Pad, Action::Answer).unwrap();
+        answer.context = mappings::xbox_context(1, 1);
+        config.mappings.push(answer);
+        let app = "org.gnome.Ptyxis.desktop";
+        config.tmux_app = Some(app.into());
+        mappings::save_config(&ui.path, &config).unwrap();
+        stand_in(&mut ui);
+        ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agents
+        let tap = |ui: &mut Terminal, button| {
+            xbox(ui, button, true);
+            xbox(ui, button, false);
+        };
+        let ran = |ui: &Terminal| ui.script.as_ref().unwrap().ran.clone();
+        let typed = |ui: &Terminal| ui.output.as_ref().unwrap().recorded.clone();
+
+        // Nobody waits: said, nothing run.
+        ui.script = Some(Play::default());
+        tap(&mut ui, y);
+        assert_eq!(ui.notice, "No agent is waiting");
+        assert!(ran(&ui).is_empty(), "{:?}", ran(&ui));
+
+        // A decision before input; of two decisions, the longer wait.
+        let folder = Some(dir.to_string_lossy().into_owned());
+        ui.agent_places = vec![(mappings::Host::Tmux, folder); 3];
+        ui.agent_states = vec![
+            ("asker".into(), "w1".into(), "needs-input"),
+            ("newer".into(), "w2".into(), "needs-decision"),
+            ("older".into(), "w3".into(), "needs-decision"),
+        ];
+        let ago = |s| Instant::now().checked_sub(Duration::from_secs(s)).unwrap();
+        for (name, state, wait) in [
+            ("asker", "needs-input", 300),
+            ("newer", "needs-decision", 10),
+            ("older", "needs-decision", 60),
+        ] {
+            ui.agent_since.insert(name.into(), (state, ago(wait)));
+        }
+        ui.script = Some(Play {
+            tmux_windows: "@1\tw1\n@2\tw2\n@3\tw3\n",
+            tmux_clients: "/dev/pts/3\n",
+            ..Play::default()
+        });
+        tap(&mut ui, y);
+        let list = "tmux list-windows -t =vibe -F #{window_id}\t#{window_name}";
+        let clients = "tmux list-clients -t =vibe -F #{client_name}";
+        assert_eq!(
+            ran(&ui),
+            [list, "tmux select-window -t @3", clients],
+            "{}",
+            ui.notice
+        );
+        assert!(
+            ui.notice.starts_with("Answering older (needs a decision)"),
+            "{}",
+            ui.notice
+        );
+
+        // The answer pad: keys by the window's id, nothing typed on the keyboard.
+        let before = typed(&ui);
+        for (button, key) in [(down, "Down"), (b, "Escape")] {
+            tap(&mut ui, button);
+            assert_eq!(
+                ran(&ui).last().unwrap(),
+                &format!("tmux send-keys -t @3 {key}")
+            );
+        }
+        assert_eq!(typed(&ui), before, "nothing reaches the keyboard");
+
+        // Its app isn't known to be in front: a tap on A, or on X (allow for the session),
+        // sends nothing and says to hold.
+        let sent = ran(&ui).len();
+        for button in [a, x] {
+            tap(&mut ui, button);
+            assert_eq!(ran(&ui).len(), sent, "{:?}", ran(&ui));
+            assert!(ui.notice.contains("hold 1 s to accept"), "{}", ui.notice);
+        }
+        xbox(&mut ui, a, true);
+        std::thread::sleep(crate::keyboard::ARM);
+        ui.tick().unwrap();
+        assert_eq!(ran(&ui).last().unwrap(), "tmux send-keys -t @3 Enter");
+        xbox(&mut ui, a, false);
+        // In front (focused, a client attached): A and X are taps.
+        ui.last_focus = Some(app.into());
+        ui.tick().unwrap();
+        tap(&mut ui, a);
+        assert_eq!(ran(&ui).last().unwrap(), "tmux send-keys -t @3 Enter");
+        tap(&mut ui, x);
+        assert_eq!(ran(&ui).last().unwrap(), "tmux send-keys -t @3 BTab");
+
+        // Y: the next waiting agent; with no client attached its session is shown.
+        ui.script.as_mut().unwrap().tmux_clients = "";
+        tap(&mut ui, y);
+        assert!(ran(&ui).ends_with(&[
+            list.into(),
+            "tmux select-window -t @2".into(),
+            clients.into()
+        ]));
+        assert!(
+            ui.notice.starts_with("Answering newer (needs a decision)"),
+            "{}",
+            ui.notice
+        );
+        assert_eq!(
+            dispatched.try_recv().unwrap(),
+            Action::TmuxJump("w2".into())
+        );
+        ui.script.as_mut().unwrap().tmux_clients = "/dev/pts/3\n";
+
+        // newer has its answer: on to one still waiting; once none waits, back to normal.
+        ui.agent_states[1].2 = "thinking";
+        ui.tick().unwrap();
+        assert!(ui.notice.starts_with("Answering older"), "{}", ui.notice);
+        ui.agent_states[0].2 = "idle";
+        ui.agent_states[2].2 = "finished";
+        ui.tick().unwrap();
+        assert_eq!(ui.notice, "No agent waits any more: the controller is back");
+        let sent = ran(&ui).len();
+        tap(&mut ui, down);
+        assert_eq!(ran(&ui).len(), sent);
+        assert_eq!(
+            typed(&ui).last(),
+            Some(&(KeyCode::KEY_DOWN, false)),
+            "D-pad down is the keyboard's again"
+        );
+
+        // B held one second leaves without answering (no Escape); so does a pause.
+        ui.agent_states[0].2 = "needs-input";
+        tap(&mut ui, y);
+        assert!(
+            ui.notice.starts_with("Answering asker (needs input)"),
+            "{}",
+            ui.notice
+        );
+        let sent = ran(&ui).len();
+        xbox(&mut ui, b, true);
+        std::thread::sleep(crate::keyboard::ARM);
+        ui.tick().unwrap();
+        assert_eq!(ui.notice, "Left answer mode (B held 1 s)");
+        xbox(&mut ui, b, false);
+        assert_eq!(ran(&ui).len(), sent, "{:?}", ran(&ui));
+        tap(&mut ui, y);
+        assert!(ui.notice.starts_with("Answering asker"), "{}", ui.notice);
+        ui.pause("test").unwrap();
+        ui.reload_keyboard().unwrap(); // as resuming does
+        resume(&mut ui);
+        let sent = ran(&ui).len();
+        tap(&mut ui, down);
+        assert_eq!(ran(&ui).len(), sent, "a pause left answer mode");
+        assert_eq!(typed(&ui).last(), Some(&(KeyCode::KEY_DOWN, false)));
+        assert!(
+            dispatched.try_recv().is_err(),
+            "the worker never runs Answer"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 36: 3 Agents › My tmux agents are shown in picks an installed app and saves
+    /// its desktop ID; Clear forgets it. The screen says what it changes.
+    #[test]
+    fn the_app_showing_tmux_agents_is_chosen_in_settings() {
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-tmux-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let mut ui = Script {
+            keys: [Enter, Enter].into(), // Choose the app → the first app
+            apps: vec![(
+                "Ptyxis".into(),
+                "/usr/share/applications/org.gnome.Ptyxis.desktop".into(),
+            )],
+            ..Default::default()
+        };
+        setting(&mut ui, &path, 17).unwrap();
+        assert!(
+            ui.screens[0].contains("My tmux agents are shown in: not set")
+                && ui.screens[0].contains("one-second hold"),
+            "{}",
+            ui.screens[0]
+        );
+        let saved = mappings::load_config(&path).unwrap().tmux_app;
+        assert_eq!(saved.as_deref(), Some("org.gnome.Ptyxis.desktop"));
+        ui.keys = [Down, Enter].into(); // Clear
+        setting(&mut ui, &path, 17).unwrap();
+        assert!(mappings::load_config(&path).unwrap().tmux_app.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 36: Learn's layer question offers the answer layer with what the button
+    /// does there (its default first); picking it saves the button in the answer layer.
+    #[test]
+    fn learning_a_button_can_put_it_on_the_answer_layer() {
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-answer-layer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let a = Control::button(0);
+        let mut current = Vec::new();
+        // learn, the 7th row (Layer 1, Layer 2, their holds and double-taps, Answer layer), Ctrl
+        let mut keys = vec![Enter];
+        keys.extend(std::iter::repeat_n(Down, 6));
+        keys.extend([Enter, Enter, Enter, Enter, Space, Enter]);
+        keys.extend(std::iter::repeat_n(Down, 7));
+        keys.extend([Enter, Enter, Enter, Enter, Tab, Tab, Enter]);
+        let mut ui = Script {
+            keys: keys.into(),
+            pads: [a].into(),
+            ..Default::default()
+        };
+        let result = configure(&mut ui, &path, &mut current);
+        let screens = ui.screens.join("\n----\n");
+        assert!(
+            result.is_ok() && ui.keys.is_empty(),
+            "{result:?}\n{screens}"
+        );
+        assert!(
+            screens.contains("Answer layer (while answering an agent): Enter (default)"),
+            "{screens}"
+        );
+        let saved = mappings::load_config(&path).unwrap().mappings;
+        assert_eq!(
+            saved
+                .iter()
+                .map(|m| (m.control, m.context))
+                .collect::<Vec<_>>(),
+            [(a, mappings::ANSWER_CONTEXT)]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     /// v7.9 ticket 33: 8 System › Wispr Flow › Push-to-talk shortcut records Flow's shortcut
     /// with the shortcut recorder and saves it; Clear removes it. VibeConsole can't read
     /// Flow's own setting, so the screen says to record the same one.
@@ -43985,6 +44649,8 @@ mod tests {
         pub(super) tmux_windows: &'static str,
         /// v7.9 ticket 184: tmux's `list-panes` reply (`#{pane_dead}` per line).
         pub(super) tmux_panes: &'static str,
+        /// v7.9 ticket 36: tmux's `list-clients` reply (a client name per line).
+        pub(super) tmux_clients: &'static str,
         /// v7.9 ticket 126: Orca answers `worktree show`, refusing these folders with its
         /// real reply; None: Orca doesn't answer.
         pub(super) orca_refuses: Option<Vec<String>>,

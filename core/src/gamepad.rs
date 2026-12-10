@@ -359,6 +359,49 @@ pub fn default_layout() -> Vec<Mapping> {
     })
     .collect()
 }
+/// v7.9 ticket 36: the answer layer as shipped, from Claude Code's keybindings and Codex's
+/// approval list (both read 11 Dec 2026): arrows move, Enter accepts, Escape cancels,
+/// Shift+Tab allows for the session where Claude Code offers it; Y goes to the next waiting
+/// agent. No digits: Claude Code sends them to a question's "Other" row.
+pub fn answer_defaults() -> Vec<Mapping> {
+    use gilrs::Button::*;
+    let keys = [
+        (DPadUp, "Up"),
+        (DPadDown, "Down"),
+        (DPadLeft, "Left"),
+        (DPadRight, "Right"),
+        (South, "Enter"),
+        (East, "Escape"),
+        (West, "Shift+Tab"),
+    ]
+    .map(|(button, keys)| {
+        let control = control(button).expect("listed button");
+        Mapping::new(control, keys, "tap").expect("valid default")
+    });
+    let next = control(North).expect("listed button");
+    let next = Mapping::new_action(
+        next,
+        crate::mappings::Input::Pad,
+        crate::actions::Action::Answer,
+    )
+    .expect("valid default");
+    let mut layer = keys.to_vec();
+    layer.push(next);
+    for m in &mut layer {
+        m.context = crate::mappings::ANSWER_CONTEXT;
+    }
+    layer
+}
+/// v7.9 ticket 36: the answer layer in use: each saved answer-layer button replaces its
+/// default.
+pub fn answer_layer(saved: &[Mapping]) -> Vec<Mapping> {
+    let context = crate::mappings::ANSWER_CONTEXT;
+    let saved = saved.iter().filter(|m| m.context == context);
+    let mut layer = answer_defaults();
+    layer.retain(|d| !saved.clone().any(|m| m.control == d.control));
+    layer.extend(saved.cloned());
+    layer
+}
 /// v7.8 ticket 24: what a rumble pattern plays with Xbox tuning: the strong motor's
 /// magnitude for the strength, and the length (a long pattern three times it, as v7 ticket
 /// 86's 300/900 ms). None: no rumble.
