@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 pub const VERSION: u64 = 1;
 /// settings.json's own version: v2 (v7.9 ticket 44) adds `spoken`, the spoken feedback
 /// switched on; a version 1 file has none (all off). v3 (v7.9 ticket 33) adds
-/// `flow_shortcut`, Wispr Flow's push-to-talk shortcut; older files have none recorded.
-pub const SETTINGS_VERSION: u64 = 3;
+/// `flow_shortcut`, Wispr Flow's push-to-talk shortcut; older files have none recorded. v4
+/// (v7.9 ticket 36) adds `tmux_app`, the app tmux agents are shown in; older files have none.
+pub const SETTINGS_VERSION: u64 = 4;
 /// v7.7 ticket 209: lights.json's own version: 2 holds the keyboard RGB brightness per
 /// state; a version 1 file's single brightness loads into all four. Ticket 212: 3 holds
 /// `rgb_in_step`; older files load it on (the shipped default). Ticket 237: 4 holds
@@ -39,7 +40,9 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// none.
 /// v12 (v7.9 ticket 33) may hold `hold-to-talk` and the `pedal` input; older files have
 /// neither.
-pub const MAPPINGS_VERSION: u64 = 12;
+/// v13 (v7.9 ticket 36) may hold `answer` and the answer layer (context 175); older files have
+/// neither, so the answer layer is its defaults.
+pub const MAPPINGS_VERSION: u64 = 13;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -662,6 +665,7 @@ fn settings(config: &Config) -> Value {
         "env": pairs_json(&config.env),
         "spoken": look.spoken,
         "flow_shortcut": config.flow_shortcut,
+        "tmux_app": config.tmux_app,
     })
 }
 fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
@@ -675,6 +679,7 @@ fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
         "env",
         "spoken",
         "flow_shortcut",
+        "tmux_app",
     ])?;
     let env = pairs(at, "env")?;
     // v7.9 ticket 44: v1 files have no spoken feedback (all off).
@@ -731,6 +736,22 @@ fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
         "flow_shortcut",
         mappings::flow_shortcut_valid(&config.flow_shortcut),
     )?;
+    // v7.9 ticket 36: older files name no app for tmux agents (A then always needs the hold).
+    config.tmux_app = match at.int::<u64>("version")? >= 4 {
+        true => match at.get("tmux_app")? {
+            Value::Null => None,
+            _ => Some(at.str("tmux_app")?.to_owned()),
+        },
+        false => None,
+    };
+    if let Some(id) = &config.tmux_app {
+        at.check(
+            "tmux_app",
+            mappings::valid_app_id(id)
+                .then_some(())
+                .ok_or_else(|| "must be an app's desktop ID".into()),
+        )?;
+    }
     config.env = env;
     Ok(())
 }
@@ -2815,7 +2836,12 @@ mod tests {
             ),
             (good.replace("\"EDITOR\"", "\"1BAD\""), "env"),
             (good.replace("\"seen_7_7\"", "\"seen_77\""), "seen_77"),
-            (good.replace("\"version\": 3", "\"version\": 4"), "version"),
+            (good.replace("\"version\": 4", "\"version\": 5"), "version"),
+            // v7.9 ticket 36: the app tmux agents are shown in is a desktop ID.
+            (
+                good.replace("\"tmux_app\": null", "\"tmux_app\": \"sh -c x\""),
+                "tmux_app",
+            ),
             // v7.9 ticket 33: Flow's shortcut is keyboard keys a shortcut can hold.
             (
                 good.replace(

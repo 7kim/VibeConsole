@@ -221,6 +221,10 @@ pub enum Action {
     /// v7.9 ticket 33: hold Flow's recorded push-to-talk shortcut while the control is held.
     /// The session holds it on the keyboard; the worker never runs it.
     HoldToTalk,
+    /// v7.9 ticket 36: answer the tmux agent that needs the user most: the session selects its
+    /// window and sets the answer layer, whose keys go to that window; pressed while
+    /// answering, it goes to the next waiting agent. The worker never runs it.
+    Answer,
     /// v7 ticket 15: bring Orca's tab for `agent` working in `folder` to the front. The
     /// terminal handle is looked up at press time, so a restarted agent is still found.
     OrcaJump {
@@ -1177,6 +1181,7 @@ impl Action {
             Self::TmuxJump(window) => format!("tmux-jump:{window}"),
             Self::Flow => "flow".into(),
             Self::HoldToTalk => "hold-to-talk".into(),
+            Self::Answer => "answer".into(),
             Self::OpenVibeConsole => "open-vibeconsole".into(),
         }
     }
@@ -1344,6 +1349,7 @@ impl Action {
             // Mappings saved before the merge used separate start and repair actions.
             "flow" | "flow-start" | "flow-repair" => Self::Flow,
             "hold-to-talk" => Self::HoldToTalk,
+            "answer" => Self::Answer,
             "open-vibeconsole" => Self::OpenVibeConsole,
             _ if value.starts_with("app:") => Self::Application(value[4..].into()),
             _ if value.starts_with("app-toggle:minimize+hold-quit:") => {
@@ -1526,6 +1532,7 @@ impl Action {
             Self::TmuxJump(window) => format!("tmux: go to agent {window}"),
             Self::Flow => "Start or repair Wispr Flow".into(),
             Self::HoldToTalk => "Hold to talk (Wispr Flow)".into(),
+            Self::Answer => "Answer the waiting agent".into(),
             Self::OpenVibeConsole => "Open VibeConsole".into(),
             Self::Shortcut => "Keyboard shortcut".into(),
         }
@@ -4108,7 +4115,7 @@ pub const UPDATES: [(&str, &str); 2] = [
 /// v7 ticket 141: every action as it is saved, with one example and what it does, for
 /// `vibeconsole describe` and the VibeConsole skills. `<US>` stands for the unit separator
 /// that joins steps. A test parses every example and checks the skills list each family.
-pub const ACTION_FORMS: [(&str, &str); 27] = [
+pub const ACTION_FORMS: [(&str, &str); 28] = [
     (
         "shortcut",
         "Press the keys in the keys field (a pad's default)",
@@ -4183,6 +4190,10 @@ pub const ACTION_FORMS: [(&str, &str); 27] = [
         "Hold to talk: holds Wispr Flow's push-to-talk shortcut (Settings) while held",
     ),
     (
+        "answer",
+        "Answer the waiting agent: the Xbox controller answers the tmux agent that needs you most (arrows, A Enter, B Escape, X Shift+Tab, Y next), in its window only",
+    ),
+    (
         "open-vibeconsole",
         "Open VibeConsole: from the login service, the terminal session in a visible terminal",
     ),
@@ -4225,6 +4236,7 @@ impl Action {
             Self::Playwright(_) => "playwright",
             Self::Flow => "flow",
             Self::HoldToTalk => "hold-to-talk",
+            Self::Answer => "answer",
             Self::OpenVibeConsole => "open-vibeconsole",
             Self::OrcaJump { .. } => "orca-jump",
             Self::AppToggleQuit(_) => "app-toggle-quit",
@@ -6573,8 +6585,8 @@ mod forms_tests {
             assert_eq!(action.encode(), saved, "{example}");
             families.insert(action.family());
         }
-        // ponytail: 25 families (v7.9 ticket 33 added hold-to-talk); a new Action breaks `family()`, then this count.
-        assert_eq!(families.len(), 25, "{families:?}");
+        // ponytail: 26 families (v7.9 ticket 36 added answer); a new Action breaks `family()`, then this count.
+        assert_eq!(families.len(), 26, "{families:?}");
     }
 }
 

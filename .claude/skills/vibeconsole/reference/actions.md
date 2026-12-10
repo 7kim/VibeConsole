@@ -24,6 +24,7 @@ Generated from the code (`UPDATE_SKILLS=1 cargo test vibeconsole_skills`). `<US>
 - `microphone-mute`: Toggle the microphone mute
 - `flow`: Start or repair Wispr Flow
 - `hold-to-talk`: Hold to talk: holds Wispr Flow's push-to-talk shortcut (Settings) while held
+- `answer`: Answer the waiting agent: the Xbox controller answers the tmux agent that needs you most (arrows, A Enter, B Escape, X Shift+Tab, Y next), in its window only
 - `open-vibeconsole`: Open VibeConsole: from the login service, the terminal session in a visible terminal
 - `orca-jump:claude:/tmp`: Jump to an agent in Orca IDE for a folder
 - `t3:chat.new`: Run a T3 Code command
