@@ -6,7 +6,8 @@
 Run: uv run scripts/emulate/check-xbox.py
 
 Checks: A (built-in default Enter) records Enter in output.log; RT mapped to F2 and pulled
-straight to full fires once and lets go on release; a normal run beside the
+straight to full fires once and lets go on release; Share mapped to F3 fires it once (v7.9
+ticket 18: read from the emulator's own event node, KEY_RECORD as xone and xpad send it); a normal run beside the
 emulator never lists it; 7 Xbox's Test rumble reaches the emulator with its strength and length
 (ticket 79), and so do agent rumbles, short and long (ticket 94), tmux agents' too (ticket 95); Detect drops a controller that leaves mid-test (ticket 97); with the Xbox alone (no
 verified MIDI program) View + Menu pauses and resumes it, and A fires after (v7.9 ticket 169). The run sees only the emulator's own event node (bwrap hides the rest).
@@ -28,13 +29,14 @@ from xbox import Xbox  # noqa: E402
 if not shutil.which("bwrap"):
     raise SystemExit("bwrap not found: install it (sudo dnf install bubblewrap); nothing was run.")
 REPO = Path(__file__).resolve().parents[2]
-GAMEPAD, RT = 239, 7  # mappings::GAMEPAD_CONTEXT, gamepad::BUTTONS' RT
+GAMEPAD, RT, SHARE = 239, 7, 133  # mappings::GAMEPAD_CONTEXT, gamepad::BUTTONS' RT, gamepad::SHARE
 
 
 def main():
     with tempfile.TemporaryDirectory() as directory, Xbox() as xbox:
         sandbox = hide(xbox.node)
-        with Run(directory, [mapping(GAMEPAD, "Xbox RT", "button", 1, RT, "F2")], sandbox) as run:
+        share = mapping(GAMEPAD, "Xbox Share", "button", 1, SHARE, "F3")
+        with Run(directory, [mapping(GAMEPAD, "Xbox RT", "button", 1, RT, "F2"), share], sandbox) as run:
             # v7.8 ticket 72: a controller there at startup says so (gilrs sends no Connected).
             run.read_until("Xbox controller ready: Microsoft Xbox One", 15)
             print("ok: the controller there at startup shows Xbox controller ready")
@@ -53,6 +55,11 @@ def main():
             f2 = [line for line in run.recorded() if line.startswith("key KEY_F2 ")]
             assert f2 == ["key KEY_F2 down", "key KEY_F2 up"], f2
             print("ok: RT pulled straight to full fires once and lets go on release")
+            xbox.tap("Share")
+            run.wait_recorded("key KEY_F3 up")
+            f3 = [line for line in run.recorded() if line.startswith("key KEY_F3 ")]
+            assert f3 == ["key KEY_F3 down", "key KEY_F3 up"], f3
+            print("ok: Share mapped to F3 fires it once (read from the emulator's event node)")
             # The built-in defaults name each button's key (gamepad::default_layout).
             for button, key in [("B", "ESC"), ("X", "BACKSPACE"), ("Y", "TAB")]:
                 xbox.tap(button)
