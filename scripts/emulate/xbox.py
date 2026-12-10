@@ -29,8 +29,9 @@ play to the play, stop or erase that ends it.
 
 Every program on the desktop sees a uinput device. A VibeConsole built before commit 7d505be
 doesn't skip emulators and fires the user's real shortcuts from it (it happened once, 25 Nov
-2026), so the device is refused while any running VibeConsole was built earlier (or from no
-known commit, e.g. a debug build).
+2026); from d5f55aa (v7.9 ticket 18) Share's evdev read skips them too. So the device is
+refused while any running VibeConsole was built before d5f55aa (or from no known commit, e.g.
+a debug build).
 """
 import fcntl
 import os
@@ -78,7 +79,7 @@ UI_BEGIN_FF_ERASE, UI_END_FF_ERASE = (3 << 30) | _iow(202, ERASE), _iow(203, ERA
 
 # The first commit whose VibeConsole skips an emulated gamepad (by its kernel name: gilrs's
 # name() is the SDL mapping's for these ids, which ticket 01's filter read).
-SKIPS_EMULATORS = "7d505be"
+SKIPS_EMULATORS = "d5f55aa"  # v7.9 ticket 18: Share's evdev read (was 7d505be)
 REPO = Path(__file__).resolve().parents[2]
 
 
