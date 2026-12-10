@@ -1531,7 +1531,7 @@ impl Action {
             Self::HerdrFocus(name) => format!("herdr: focus agent {name}"),
             Self::TmuxJump(window) => format!("tmux: go to agent {window}"),
             Self::Flow => "Start or repair Wispr Flow".into(),
-            Self::HoldToTalk => "Hold to talk (Wispr Flow)".into(),
+            Self::HoldToTalk => "Hold to talk (Wispr Flow or Handy)".into(),
             Self::Answer => "Answer the waiting agent".into(),
             Self::OpenVibeConsole => "Open VibeConsole".into(),
             Self::Shortcut => "Keyboard shortcut".into(),
@@ -1653,6 +1653,20 @@ fn flow_launcher() -> Result<Option<String>> {
 /// v7.9 ticket 33: whether Wispr Flow's app is running now (read from /proc; never started).
 pub fn flow_running() -> Result<bool> {
     Ok(!flow_processes()?.0.is_empty())
+}
+/// v7.9 ticket 106: whether Handy runs as this user (a process named `handy`).
+pub fn handy_running() -> Result<bool> {
+    let me = unsafe { libc::geteuid() };
+    for entry in fs::read_dir("/proc")? {
+        let p = entry?.path();
+        // The process may exit while we look; that is not an error.
+        if fs::metadata(&p).is_ok_and(|m| m.uid() == me)
+            && fs::read_to_string(p.join("comm")).is_ok_and(|c| c.trim_end() == "handy")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 pub fn flow_installed() -> Result<bool> {
     Ok(flow_launcher()?.is_some())
@@ -4187,7 +4201,7 @@ pub const ACTION_FORMS: [(&str, &str); 28] = [
     ("flow", "Start or repair Wispr Flow"),
     (
         "hold-to-talk",
-        "Hold to talk: holds Wispr Flow's push-to-talk shortcut (Settings) while held",
+        "Hold to talk: holds Wispr Flow's push-to-talk shortcut, or toggles Handy's recording, while held (Settings › Dictation app)",
     ),
     (
         "answer",

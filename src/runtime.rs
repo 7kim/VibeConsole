@@ -1388,6 +1388,14 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
             if let Ok(text) = flow {
                 out.push(format!("Flow: {}", text.trim()));
             }
+            // v7.9 ticket 106: the app Hold to talk drives, and whether it's running.
+            if let Ok(config) = crate::mappings::load_config(&crate::mappings::config_path()?) {
+                let running = match config.dictation {
+                    crate::mappings::Dictation::Flow => crate::actions::flow_running(),
+                    crate::mappings::Dictation::Handy => crate::actions::handy_running(),
+                };
+                out.push(dictation_line(config.dictation, running));
+            }
             // v7.7 ticket 192: each light's probe, then its switch in Status light patterns.
             let mut found: Vec<std::result::Result<String, String>> = Vec::new();
             found.push(xbox_light_found(
@@ -1677,6 +1685,21 @@ fn controllers_line(controllers: std::result::Result<&[ControllerConnection], &S
     format!("Xbox controllers: {report}")
 }
 
+/// v7.9 ticket 106: doctor's line for the app Hold to talk drives.
+fn dictation_line(app: crate::mappings::Dictation, running: Result<bool>) -> String {
+    let name = app.name();
+    match running {
+        Ok(true) => format!("Dictation app: {name} (running)"),
+        Ok(false) => {
+            format!("Dictation app: {name} isn't running; Hold to talk is refused until it is")
+        }
+        Err(error) => format!(
+            "Dictation app: {name}: process: whether it's running is unknown: {}",
+            vibeconsole_core::unstaged(&error)
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1860,6 +1883,19 @@ mod tests {
         );
     }
 
+    /// v7.9 ticket 106: doctor names the dictation app and whether it's running.
+    #[test]
+    fn doctor_names_the_dictation_app_and_whether_it_runs() {
+        use crate::mappings::Dictation::{Flow, Handy};
+        assert_eq!(
+            dictation_line(Handy, Ok(true)),
+            "Dictation app: Handy (running)"
+        );
+        assert!(
+            dictation_line(Flow, Ok(false)).starts_with("Dictation app: Wispr Flow isn't running")
+        );
+        assert!(dictation_line(Handy, Err("no /proc".into())).contains("process: "));
+    }
     /// v7.9 ticket 86: `doctor --all` keeps every tool's hooks line and says when its program
     /// isn't on PATH (looked up, never run).
     #[test]
