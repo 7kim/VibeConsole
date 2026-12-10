@@ -32,7 +32,10 @@ def controllers():
         lines = dict(line.split(": ", 1) for line in block.splitlines() if ": " in line)
         name = lines.get("N", "")
         if ("xbox" in name.lower() or "045e" in lines.get("I", "").lower()) and "emulator" not in name.lower():
-            event = next((h for h in lines.get("H", "").split() if h.startswith("event")), None)
+            # "Handlers=event28 js0": the first handler follows "Handlers=" (v7.9 ticket 17: the
+            # Bluetooth gamepad's event node was skipped).
+            handlers = lines.get("H", "").removeprefix("Handlers=").split()
+            event = next((h for h in handlers if h.startswith("event")), None)
             if event:
                 yield lines.get("I", ""), name, f"/dev/input/{event}"
 
