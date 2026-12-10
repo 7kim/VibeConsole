@@ -48,5 +48,6 @@ Generated from the code (`UPDATE_SKILLS=1 cargo test vibeconsole_skills`). Profi
 - Xbox Right stick down
 - Xbox Right stick left
 - Xbox Right stick right
+- Xbox Share
 
 

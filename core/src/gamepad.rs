@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 /// Every mappable button, in id order. gilrs calls the bumpers `LeftTrigger`/`RightTrigger`
 /// and the triggers `LeftTrigger2`/`RightTrigger2`; `Mode` is the Xbox button.
-/// ponytail: no Share button; gilrs 0.11 has no portable name for it.
+/// Share isn't here: gilrs 0.11 has no name for it; it is [`SHARE`], read through evdev.
 pub const BUTTONS: [(gilrs::Button, &str); 17] = [
     (gilrs::Button::South, "A"),
     (gilrs::Button::East, "B"),
@@ -58,8 +58,12 @@ pub const TURNS: [(u16, bool, &str); 6] = [
     (360, false, "full circle counterclockwise"),
 ];
 const PER_STICK: u8 = TURNS.len() as u8 + 2 * MAX_RANGES;
-/// Every control an Xbox controller has: buttons, stick directions, angle ranges, gestures.
-pub const CONTROLS: usize = GESTURE_BASE as usize + 2 * PER_STICK as usize;
+/// v7.9 ticket 18: Share, after every older control so saved ids keep their meaning. gilrs
+/// doesn't name it; it is read from the controller's own input device ([`ShareKeys`]).
+pub const SHARE: u8 = GESTURE_BASE + 2 * PER_STICK;
+/// Every control an Xbox controller has: buttons, stick directions, angle ranges, gestures,
+/// Share.
+pub const CONTROLS: usize = SHARE as usize + 1;
 
 /// A stick gesture (v7 ticket 76), each its own control.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -279,6 +283,9 @@ pub fn is_hard_trigger(control: Control) -> bool {
     control.direction == 1 && trigger_side(control).is_some()
 }
 pub fn button_name(id: u8) -> String {
+    if id == SHARE {
+        return "Share".into();
+    }
     if let Some((side, gesture)) = Gesture::of(id) {
         let side = if side == 0 { "Left" } else { "Right" };
         return format!("{side} stick {}", gesture.name());
@@ -297,10 +304,11 @@ pub fn button_name(id: u8) -> String {
 }
 /// v7 ticket 110: the kind of Xbox control an id is, shown wherever Xbox controls are
 /// listed instead of "pad": button, trigger, D-pad or stick (its press, directions, angle
-/// ranges and gestures). Share isn't read (gilrs reports it only as an unknown button).
+/// ranges and gestures).
 pub fn kind(id: u8) -> &'static str {
     match id {
         6 | 7 => "Xbox trigger",
+        SHARE => "Xbox button",
         13..=16 => "Xbox D-pad",
         11 | 12 => "Xbox stick",
         id if id >= STICK_BASE => "Xbox stick",
@@ -640,7 +648,8 @@ impl ProgramKeys {
 pub fn keep_held_analog(down: &mut HashSet<Control>) {
     let lt = control(gilrs::Button::LeftTrigger2);
     let rt = control(gilrs::Button::RightTrigger2);
-    down.retain(|c| Some(*c) == lt || Some(*c) == rt || c.id >= STICK_BASE);
+    // v7.9 ticket 18: stick controls only; Share is a button, forgotten like the others.
+    down.retain(|c| Some(*c) == lt || Some(*c) == rt || stick_of(*c).is_some());
 }
 
 /// What happened on a controller, already decided against the buttons held.
@@ -746,29 +755,26 @@ impl TriggerPull {
 pub enum Kind {
     Pressed(gilrs::Button),
     Released(gilrs::Button),
+    /// v7.9 ticket 18: Share down (true) or up, from [`ShareKeys`].
+    Share(bool),
     Connected,
     Disconnected,
 }
 /// A press is new only once; a release counts only for a press that was seen, so a button
 /// held through a transition never fires on its release.
 pub fn change(down: &mut HashSet<Control>, kind: Kind, name: &str) -> Option<Change> {
+    let edge = |down: &mut HashSet<Control>, control, pressed| {
+        Change::Event(match (pressed, pressed && down.insert(control)) {
+            (true, true) => Event::Press(control),
+            (true, false) => Event::DuplicatePress(control),
+            _ if down.remove(&control) => Event::Release(control, ReleaseType::ButtonUp),
+            _ => Event::UnmatchedRelease(control),
+        })
+    };
     Some(match kind {
-        Kind::Pressed(button) => {
-            let control = control(button)?;
-            Change::Event(if down.insert(control) {
-                Event::Press(control)
-            } else {
-                Event::DuplicatePress(control)
-            })
-        }
-        Kind::Released(button) => {
-            let control = control(button)?;
-            Change::Event(if down.remove(&control) {
-                Event::Release(control, ReleaseType::ButtonUp)
-            } else {
-                Event::UnmatchedRelease(control)
-            })
-        }
+        Kind::Pressed(button) => edge(down, control(button)?, true),
+        Kind::Released(button) => edge(down, control(button)?, false),
+        Kind::Share(pressed) => edge(down, Control::button(SHARE), pressed),
         Kind::Connected => Change::Connected(name.to_owned()),
         Kind::Disconnected => {
             down.clear();
@@ -2204,6 +2210,90 @@ enum Raw {
 #[cfg(any(test, feature = "fakes"))]
 const STAND_IN_NAME: &str = "Stand-in controller";
 
+/// v7.9 ticket 18, from ticket 17's probe (10 Dec 2026): Share is KEY_RECORD on the
+/// controller's gamepad device on USB (xpad, xone) and KEY_F12 on its own "… Keyboard" device
+/// over Bluetooth (xpadneo), with the key's name as Detect shows it.
+const SHARE_KEYS: [(evdev::KeyCode, &str); 2] = [
+    (evdev::KeyCode::KEY_RECORD, "Record"),
+    (evdev::KeyCode::KEY_F12, "F12"),
+];
+/// Whether an input device (its name and vendor, product ids) is one of `pads`' own (named
+/// after it, same ids) and one this run may read: as `crate::ours`, an emulated run reads
+/// only emulators and a normal run never reads one.
+fn share_device(name: &str, ids: (u16, u16), pads: &[(String, u16, u16)], emulated: bool) -> bool {
+    crate::is_emulator(name) == emulated
+        && pads.iter().any(|(pad, vendor, product)| {
+            (*vendor, *product) == ids && name.starts_with(pad.as_str())
+        })
+}
+/// v7.9 ticket 18: the input devices Share is read from, each with its Share key. Nothing is
+/// grabbed, so the key reaches the desktop as well.
+#[derive(Default)]
+struct ShareKeys(Vec<(evdev::Device, evdev::KeyCode)>);
+impl ShareKeys {
+    /// The devices of `gilrs`'s controllers (ours only) that have a Share key.
+    /// ponytail: scanned at open and on each connect or disconnect; a Keyboard device that
+    /// appears later than its controller is missed until the next one.
+    fn open(gilrs: &gilrs::Gilrs) -> Self {
+        let pads = (gilrs.gamepads())
+            .filter(|(_, pad)| crate::ours(pad.os_name()))
+            .filter_map(|(_, pad)| {
+                Some((pad.os_name().into(), pad.vendor_id()?, pad.product_id()?))
+            })
+            .collect::<Vec<_>>();
+        if pads.is_empty() {
+            return Self::default();
+        }
+        let emulated = crate::emulated().is_some();
+        Self(
+            evdev::enumerate()
+                .filter_map(|(_, device)| {
+                    let id = device.input_id();
+                    let ids = (id.vendor(), id.product());
+                    if !share_device(device.name()?, ids, &pads, emulated) {
+                        return None;
+                    }
+                    let keys = device.supported_keys()?;
+                    let (key, _) = SHARE_KEYS.iter().find(|(key, _)| keys.contains(*key))?;
+                    device.set_nonblocking(true).ok()?;
+                    Some((device, *key))
+                })
+                .collect(),
+        )
+    }
+    /// Share's key, as Detect names it.
+    fn key(&self) -> Option<&'static str> {
+        let (_, key) = self.0.first()?;
+        SHARE_KEYS
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, name)| *name)
+    }
+    /// Share's presses and releases since the last read (key repeats skipped); a device that
+    /// fails to read (unplugged) is dropped.
+    fn read(&mut self, into: &mut std::collections::VecDeque<Input>) {
+        self.0.retain_mut(|(device, key)| {
+            let name = device.name().unwrap_or("Xbox controller").to_owned();
+            match device.fetch_events() {
+                Ok(events) => {
+                    into.extend(
+                        events
+                            .filter(|e| e.event_type() == evdev::EventType::KEY)
+                            .filter(|e| e.code() == key.0 && e.value() != 2)
+                            .map(|e| Input {
+                                raw: Raw::Kind(Kind::Share(e.value() == 1)),
+                                time: e.timestamp(),
+                                name: name.clone(),
+                            }),
+                    );
+                    true
+                }
+                Err(error) => error.kind() == std::io::ErrorKind::WouldBlock,
+            }
+        });
+    }
+}
+
 pub struct Pad {
     /// None only for a stand-in ([`Pad::stand_in`]): no controller is opened.
     gilrs: Option<gilrs::Gilrs>,
@@ -2212,6 +2302,9 @@ pub struct Pad {
     queued: Option<std::collections::VecDeque<Input>>,
     /// The rumble playing now; dropping it stops it.
     effect: Option<gilrs::ff::Effect>,
+    /// v7.9 ticket 18: where Share is read, and its reads not yet returned.
+    share: ShareKeys,
+    share_read: std::collections::VecDeque<Input>,
     /// Buttons whose press was seen since the last transition.
     pub down: HashSet<Control>,
     pub analog: Analog,
@@ -2240,7 +2333,9 @@ impl Pad {
             .set_update_state(false)
             .build()
             .map_err(|e| format!("Xbox controllers unavailable: {e}"))?;
-        Ok(Self::with(Some(gilrs)))
+        let mut pad = Self::with(Some(gilrs));
+        pad.share = pad.gilrs.as_ref().map(ShareKeys::open).unwrap_or_default();
+        Ok(pad)
     }
     fn with(gilrs: Option<gilrs::Gilrs>) -> Self {
         Self {
@@ -2248,6 +2343,8 @@ impl Pad {
             #[cfg(any(test, feature = "fakes"))]
             queued: None,
             effect: None,
+            share: ShareKeys::default(),
+            share_read: Default::default(),
             down: HashSet::new(),
             analog: Analog::default(),
             tuning: crate::mappings::Tuning::default(),
@@ -2275,6 +2372,9 @@ impl Pad {
     /// down or up.
     #[cfg(any(test, feature = "fakes"))]
     pub fn stand_in_button(&mut self, button: Control, down: bool) {
+        if button.id == SHARE {
+            return self.stand_in_push(Raw::Kind(Kind::Share(down)));
+        }
         let (button, _) = BUTTONS[usize::from(button.id)];
         assert!(
             !matches!(
@@ -2307,6 +2407,15 @@ impl Pad {
             name: STAND_IN_NAME.into(),
         };
         self.queued.as_mut().expect("a stand-in").push_back(input);
+    }
+    /// v7.9 ticket 18: the key Share also sends to the desktop (Record or F12); None when no
+    /// Share input was found. The stand-in is a USB controller.
+    pub fn share_key(&self) -> Option<&'static str> {
+        #[cfg(any(test, feature = "fakes"))]
+        if self.queued.is_some() {
+            return Some("Record");
+        }
+        self.share.key()
     }
     /// v7.8 ticket 23: whether `control` is a layer button Xbox tuning names.
     pub fn is_layer_key(&self, control: Control) -> bool {
@@ -2414,8 +2523,15 @@ impl Pad {
             return queued.pop_front();
         }
         loop {
-            let event = self.next_event()?;
-            let pad = self.gilrs.as_ref()?.gamepad(event.id);
+            if let Some(input) = self.share_read.pop_front() {
+                return Some(input);
+            }
+            let Some(event) = self.next_event() else {
+                self.share.read(&mut self.share_read);
+                return self.share_read.pop_front();
+            };
+            let gilrs = self.gilrs.as_ref()?;
+            let pad = gilrs.gamepad(event.id);
             // v7.8 ticket 01: an emulated run reads only emulators; others never read them.
             // Ticket 02: the kernel's name (`os_name`); `name` is the SDL mapping's when the ids
             // match a known controller, as the emulator's do.
@@ -2437,6 +2553,9 @@ impl Pad {
                 (None, gilrs::EventType::Disconnected) => Raw::Kind(Kind::Disconnected),
                 _ => continue,
             };
+            if let Raw::Kind(Kind::Connected | Kind::Disconnected) = raw {
+                self.share = ShareKeys::open(gilrs);
+            }
             return Some(Input {
                 raw,
                 time: event.time,
@@ -3159,6 +3278,110 @@ mod tests {
             change(&mut down, Kind::Pressed(gilrs::Button::C), "pad"),
             None
         );
+    }
+
+    /// v7.9 ticket 18: Share, from the stand-in's input source, is a control of its own: mapped,
+    /// it fires its key through the keyboard; a transition releases it and nothing replays.
+    /// It comes after every older id, so a saved control keeps its meaning.
+    #[test]
+    fn share_is_a_new_control_that_fires_its_mapping_and_older_ids_keep_their_meaning() {
+        use evdev::KeyCode;
+        let share = Control::button(SHARE);
+        assert_eq!(share.label(), "Xbox Share");
+        assert_eq!(kind(SHARE), "Xbox button");
+        assert!(share.validate().is_ok());
+        assert!(Control::button(SHARE + 1).validate().is_err());
+        // Every id saved before Share keeps its name: the buttons, then the last gesture.
+        assert_eq!(button_name(10), "Xbox");
+        assert_eq!(button_name(SHARE - 1), "Right stick hold in range 16");
+        assert_eq!(Gesture::of(SHARE), None);
+        assert_eq!(stick_of(share), None);
+        let mut saved = Mapping::new(share, "F3", "hold").unwrap();
+        saved.context = crate::mappings::xbox_context(1, 1);
+        let mut keyboard = crate::keyboard::Keyboard::new(&layout(&[saved])).unwrap();
+        keyboard.resume();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let mut emit = |key, down| {
+            sent.borrow_mut().push((key, down));
+            Ok(())
+        };
+        let mut pad = Pad::stand_in();
+        pad.stand_in_button(share, true);
+        let Some(Change::Event(press)) = pad.poll(false) else {
+            panic!("Share's press is read");
+        };
+        assert_eq!(press, Event::Press(share));
+        keyboard.observe(press, &mut emit).unwrap();
+        assert_eq!(*sent.borrow(), [(KeyCode::KEY_F3, true)]);
+        // A transition while held: the key is released, the queued release is drained and
+        // Share's next press fires again.
+        keyboard.clear(&mut emit).unwrap();
+        pad.stand_in_button(share, false);
+        pad.drain();
+        assert_eq!(pad.poll(false), None, "nothing replays");
+        pad.stand_in_button(share, true);
+        pad.stand_in_button(share, false);
+        while let Some(Change::Event(event)) = pad.poll(false) {
+            keyboard.observe(event, &mut emit).unwrap();
+        }
+        assert_eq!(
+            *sent.borrow(),
+            [
+                (KeyCode::KEY_F3, true),
+                (KeyCode::KEY_F3, false),
+                (KeyCode::KEY_F3, true),
+                (KeyCode::KEY_F3, false),
+            ]
+        );
+    }
+
+    /// v7.9 ticket 18: Share is read only from a connected controller's own input devices
+    /// (its name, then " Keyboard" for xpadneo's; the same ids), and as `crate::ours`: an
+    /// emulated run never reads a real controller's, a normal run never an emulator's.
+    #[test]
+    fn share_is_read_only_from_our_controllers_own_devices() {
+        let real = ("Xbox Wireless Controller".to_string(), 0x045e, 0x0b13);
+        let emulator = (
+            format!("{} · Xbox Controller", crate::EMULATOR),
+            0x045e,
+            0x0b12,
+        );
+        let normal = [real.clone()];
+        assert!(share_device(
+            "Xbox Wireless Controller Keyboard",
+            (0x045e, 0x0b13),
+            &normal,
+            false
+        ));
+        assert!(share_device(
+            "Xbox Wireless Controller",
+            (0x045e, 0x0b13),
+            &normal,
+            false
+        ));
+        assert!(
+            !share_device("Microsoft Keyboard", (0x045e, 0x0b13), &normal, false),
+            "a device not named after the controller"
+        );
+        assert!(
+            !share_device(
+                "Xbox Wireless Controller Keyboard",
+                (0x045e, 0x0b12),
+                &normal,
+                false
+            ),
+            "other ids"
+        );
+        // Both controllers connected: each run reads only its own kind.
+        let both = [real, emulator.clone()];
+        assert!(!share_device(&emulator.0, (0x045e, 0x0b12), &both, false));
+        assert!(share_device(&emulator.0, (0x045e, 0x0b12), &both, true));
+        assert!(!share_device(
+            "Xbox Wireless Controller Keyboard",
+            (0x045e, 0x0b13),
+            &both,
+            true
+        ));
     }
 
     /// A held button drives its key; a transition (unplug, replug, layer or profile change)
@@ -4824,7 +5047,7 @@ mod tests {
             Gesture::Hold(0).control(1).label(),
             "Xbox Right stick hold in range 1"
         );
-        assert_eq!(Gesture::Hold(15).control(1).id as usize, CONTROLS - 1);
+        assert_eq!(Gesture::Hold(15).control(1).id, SHARE - 1);
         assert!(Control::button(CONTROLS as u8).validate().is_err());
         // Angle ranges keep their ids and names.
         assert_eq!(button_name(ANGLE_BASE + 17), "Right stick angle range 2");

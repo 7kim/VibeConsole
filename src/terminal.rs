@@ -553,6 +553,9 @@ struct Terminal {
     xbox_link: String,
     program_keys: crate::gamepad::ProgramKeys,
     last_xbox: bool,
+    /// v7.9 ticket 18: when Share was last pressed: over Bluetooth it also sends F12, which
+    /// arrives in the terminal as a key it can't name (once per press, as an echo).
+    share_echo: Option<Instant>,
     /// v7.8 ticket 19: the key VibeConsole sent for the last Xbox press, and when: that key
     /// arriving back in the terminal keeps the Xbox hints. Ticket 38: a combination too.
     /// v7.9 ticket 51: the Akai's too.
@@ -1561,7 +1564,8 @@ impl Terminal {
             .as_ref()
             .map_or((None, None), |xbox| (xbox.guide_mapped, xbox.lock.clone()));
         let lit = |c| live && self.note_light(c, now);
-        xbox_group(xbox, &warnings, guide, lock, lit, width)
+        let share = self.gamepad.as_ref().and_then(|pad| pad.share_key());
+        xbox_group(xbox, &warnings, guide, lock, share, lit, width)
     }
     fn refresh_detect_xbox(&mut self) {
         if self.gamepad.is_none() {
@@ -2076,6 +2080,7 @@ impl Terminal {
             xbox_link: String::new(),
             program_keys: crate::gamepad::ProgramKeys::default(),
             last_xbox: false,
+            share_echo: None,
             sent: None,
             akai_last: false,
             xbox_hints: [String::new(), String::new()],
@@ -6064,6 +6069,9 @@ impl Terminal {
     fn xbox_used(&mut self, event: &Event) {
         self.last_xbox = true;
         self.akai_last = false;
+        if *event == Event::Press(Control::button(crate::gamepad::SHARE)) {
+            self.share_echo = Some(Instant::now());
+        }
         if let Event::Press(control) = event {
             if let Ok(Some(m)) = self.fired(*control) {
                 if m.action == crate::actions::Action::Shortcut && !m.keys.is_empty() {
@@ -6091,6 +6099,13 @@ impl Terminal {
     /// 250 ms.
     fn keyboard_used(&mut self, key: &Key) {
         if matches!(key, Key::Click(..)) {
+            return;
+        }
+        // v7.9 ticket 18: Share's F12 is the controller's own, not the keyboard's: Detect
+        // stays on the Xbox controller instead of jumping to the Akai.
+        if *key == Key::Other
+            && (self.share_echo.take()).is_some_and(|at| at.elapsed() < Duration::from_millis(250))
+        {
             return;
         }
         let name = match key {
@@ -9443,6 +9458,7 @@ fn xbox_group(
     warnings: &[String],
     guide: Option<bool>,
     lock: Option<String>,
+    share: Option<&str>,
     lit: impl Fn(Control) -> bool,
     width: usize,
 ) -> Vec<String> {
@@ -9498,6 +9514,14 @@ fn xbox_group(
                 None => "",
             }
     }));
+    // v7.9 ticket 18: Share, with the key it also sends: nothing stops it reaching the desktop.
+    lines.push(
+        light(crate::gamepad::SHARE)
+            + &match share {
+                Some(key) => format!(" (also the key {key}: it reaches the desktop too)"),
+                None => " (not read: no Share input found on this controller)".into(),
+            },
+    );
     // v7.8 ticket 60: doctor's warning when LT and RT may not register (red rows).
     for warning in warnings {
         lines.extend(wrap(&format!("⚠ {warning}"), inner));
@@ -18468,7 +18492,8 @@ fn mind_map() -> String {
         node(4, &offered(input));
     }
     node(2, "Xbox controller");
-    let buttons: Vec<_> = crate::gamepad::BUTTONS.iter().map(|(_, n)| *n).collect();
+    let mut buttons: Vec<_> = crate::gamepad::BUTTONS.iter().map(|(_, n)| *n).collect();
+    buttons.push("Share"); // v7.9 ticket 18
     node(
         3,
         &format!("Buttons: {}; stick directions", buttons.join(", ")),
@@ -22240,6 +22265,7 @@ mod tests {
             &[],
             None,
             None,
+            None,
             |c| ui.note_light(c, now),
             120,
         )
@@ -22254,7 +22280,7 @@ mod tests {
         assert!(rows.contains("LT 50%") && rows.contains("RT 0%"), "{rows}");
         assert!(rows.contains("Left stick x +0.00 y -1.00"), "{rows}");
         assert!(rows.contains("Right stick x +0.25 y +0.00"), "{rows}");
-        let none = xbox_group(None, &[], None, None, |_| false, 120).join("\n");
+        let none = xbox_group(None, &[], None, None, None, |_| false, 120).join("\n");
         assert!(none.contains("No Xbox controller"), "{none}");
         // v7.8 ticket 60: doctor's fallback warning, with that controller's IDs; an SDL
         // mapping has none; an unknown source says it is unknown.
@@ -22274,6 +22300,7 @@ mod tests {
             xbox_group(
                 Some((&["Xbox, rev B".to_string()], &held, analog)),
                 &warnings,
+                None,
                 None,
                 None,
                 |_| false,
@@ -28821,6 +28848,64 @@ mod tests {
         xbox(&mut ui, x, false);
         xbox(&mut ui, lb, false);
         assert_eq!(sent(&ui)[before..], [KeyCode::KEY_F5, KeyCode::KEY_F6]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 18: Share from the stand-in input source, mapped in Configure's format,
+    /// types its key; on Detect it lights with the key it also sends to the desktop, and an
+    /// unknown key arriving in the terminal (Share's F12 over Bluetooth) keeps Detect on the
+    /// Xbox controller instead of jumping to the Akai.
+    #[test]
+    fn share_fires_its_mapping_and_detect_shows_it_on_the_xbox() {
+        let (dir, mut ui, _ran, _) = configure_session("share-detect");
+        let path = dir.join("mappings.tsv");
+        let share = Control::button(crate::gamepad::SHARE);
+        let mut config = mappings::load_config(&path).unwrap();
+        let mut m = Mapping::new(share, "F3", "hold").unwrap();
+        m.context = mappings::xbox_context(1, 1);
+        config.mappings.push(m);
+        mappings::save_config(&path, &config).unwrap();
+        let saved = mappings::load_config(&path).unwrap().mappings;
+        assert!(saved.iter().any(|m| m.control == share), "saved and loaded");
+        stand_in(&mut ui);
+        xbox(&mut ui, share, true);
+        xbox(&mut ui, share, false);
+        let recorded = &ui.output.as_ref().unwrap().recorded;
+        assert_eq!(
+            recorded[recorded.len() - 2..],
+            [
+                (evdev::KeyCode::KEY_F3, true),
+                (evdev::KeyCode::KEY_F3, false)
+            ]
+        );
+        ui.script = Some(Play {
+            steps: [
+                Step::XboxTap(share),
+                Step::Key(Key::Other), // `ESC [ 2 4 ~`: F12
+                Step::Key(Key::Escape),
+            ]
+            .into(),
+            size: Some((160, 60)),
+            ..Play::default()
+        });
+        ui.detect().unwrap();
+        let screens = (ui.script.as_ref().unwrap().screens.iter())
+            .map(|s| plain_rows(s).join("\n"))
+            .collect::<Vec<_>>();
+        let lit = (screens.iter())
+            .position(|s| s.contains("💡 ON Share"))
+            .unwrap_or_else(|| panic!("Share lights:\n{}", screens.join("\n----\n")));
+        assert!(
+            screens[lit].contains("Share (also the key Record: it reaches the desktop too)"),
+            "{}",
+            screens[lit]
+        );
+        for screen in &screens[lit..] {
+            assert!(
+                screen.contains("Xbox · ") && !screen.contains("Akai MPK mini ·"),
+                "stays on the Xbox controller:\n{screen}"
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

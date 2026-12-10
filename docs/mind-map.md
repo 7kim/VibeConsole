@@ -72,7 +72,7 @@ mindmap
         n66["`Joystick`"]
           n67["`Keyboard shortcut · Mouse Actions`"]
       n68["`Xbox controller`"]
-        n69["`Buttons: A, B, X, Y, LB, RB, LT, RT, View, Menu, Xbox, Left stick press, Right stick press, D-pad up, D-pad down, D-pad left, D-pad right; stick directions`"]
+        n69["`Buttons: A, B, X, Y, LB, RB, LT, RT, View, Menu, Xbox, Left stick press, Right stick press, D-pad up, D-pad down, D-pad left, D-pad right, Share; stick directions`"]
           n70["`Keyboard shortcut · Launch application · Music & Sound · Prompt · Sequence of steps · Orca · T3 Code · herdr · Prompt sequence · Terminal command · Mouse Actions · Your families · tmux agent · Fedora System · Browser`"]
     n71["`Action families`"]
       n72["`Keyboard shortcut`"]

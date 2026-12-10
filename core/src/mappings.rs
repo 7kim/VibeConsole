@@ -1739,8 +1739,9 @@ pub fn profile_devices(
             mapped
         }
     };
-    // v7.7 ticket 266: the buttons, then the stick directions.
+    // v7.7 ticket 266: the buttons, then the stick directions; v7.9 ticket 18: Share.
     let xbox = (0..crate::gamepad::STICK_BASE + 8)
+        .chain([crate::gamepad::SHARE])
         .map(Control::button)
         .filter(|c| !crate::gamepad::is_reserved(*c, &config.tuning.layers))
         .map(|c| (c, c.label()))
