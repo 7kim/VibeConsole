@@ -15,7 +15,8 @@ pub const VERSION: u64 = 1;
 /// switched on; a version 1 file has none (all off). v3 (v7.9 ticket 33) adds
 /// `flow_shortcut`, Wispr Flow's push-to-talk shortcut; older files have none recorded. v4
 /// (v7.9 ticket 36) adds `tmux_app`, the app tmux agents are shown in; older files have none.
-pub const SETTINGS_VERSION: u64 = 4;
+/// v5 (v7.9 ticket 106) adds `dictation`, the app Hold to talk drives; older files: Wispr Flow.
+pub const SETTINGS_VERSION: u64 = 5;
 /// v7.7 ticket 209: lights.json's own version: 2 holds the keyboard RGB brightness per
 /// state; a version 1 file's single brightness loads into all four. Ticket 212: 3 holds
 /// `rgb_in_step`; older files load it on (the shipped default). Ticket 237: 4 holds
@@ -666,6 +667,7 @@ fn settings(config: &Config) -> Value {
         "spoken": look.spoken,
         "flow_shortcut": config.flow_shortcut,
         "tmux_app": config.tmux_app,
+        "dictation": config.dictation.word(),
     })
 }
 fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
@@ -680,6 +682,7 @@ fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
         "spoken",
         "flow_shortcut",
         "tmux_app",
+        "dictation",
     ])?;
     let env = pairs(at, "env")?;
     // v7.9 ticket 44: v1 files have no spoken feedback (all off).
@@ -752,6 +755,12 @@ fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
                 .ok_or_else(|| "must be an app's desktop ID".into()),
         )?;
     }
+    // v7.9 ticket 106: older files drive Wispr Flow, as before.
+    let dictations = mappings::Dictation::ALL.map(|d| (d.word(), d));
+    config.dictation = match at.int::<u64>("version")? >= 5 {
+        true => at.pick("dictation", &dictations)?,
+        false => mappings::Dictation::Flow,
+    };
     config.env = env;
     Ok(())
 }
@@ -2682,6 +2691,25 @@ mod tests {
         fs::write(dir.join("settings.json"), v1.to_string()).unwrap();
         super::forget(&dir.join("settings.json"));
         assert!(mappings::load_config(&path).unwrap().look.spoken.is_empty());
+        // v7.9 ticket 106: Handy as the dictation app round-trips; a v4 file has none: Flow.
+        let mut handy = config.clone();
+        handy.dictation = mappings::Dictation::Handy;
+        mappings::save_config(&path, &handy).unwrap();
+        let saved = fs::read_to_string(dir.join("settings.json")).unwrap();
+        assert!(saved.contains("\"dictation\": \"handy\""), "{saved}");
+        assert_eq!(
+            mappings::load_config(&path).unwrap().dictation,
+            mappings::Dictation::Handy
+        );
+        let mut v4: Value = serde_json::from_str(&saved).unwrap();
+        v4["version"] = json!(4);
+        v4.as_object_mut().unwrap().remove("dictation");
+        fs::write(dir.join("settings.json"), v4.to_string()).unwrap();
+        super::forget(&dir.join("settings.json"));
+        assert_eq!(
+            mappings::load_config(&path).unwrap().dictation,
+            mappings::Dictation::Flow
+        );
     }
 
     /// v7.8 ticket 47: agents.json v2 keeps the agent installer; a v1 file (none saved)
@@ -2836,7 +2864,12 @@ mod tests {
             ),
             (good.replace("\"EDITOR\"", "\"1BAD\""), "env"),
             (good.replace("\"seen_7_7\"", "\"seen_77\""), "seen_77"),
-            (good.replace("\"version\": 4", "\"version\": 5"), "version"),
+            (good.replace("\"version\": 5", "\"version\": 6"), "version"),
+            // v7.9 ticket 106: the dictation app is one of the known words.
+            (
+                good.replace("\"dictation\": \"wispr-flow\"", "\"dictation\": \"sh\""),
+                "dictation",
+            ),
             // v7.9 ticket 36: the app tmux agents are shown in is a desktop ID.
             (
                 good.replace("\"tmux_app\": null", "\"tmux_app\": \"sh -c x\""),

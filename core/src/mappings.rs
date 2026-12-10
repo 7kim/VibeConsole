@@ -719,6 +719,31 @@ pub fn config_path() -> Result<PathBuf> {
     Ok(path)
 }
 
+/// v7.9 ticket 106: the dictation app Hold to talk drives: Wispr Flow (holds its recorded
+/// shortcut) or Handy (`handy --toggle-transcription` on the press and on the release).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Dictation {
+    #[default]
+    Flow,
+    Handy,
+}
+impl Dictation {
+    pub const ALL: [Self; 2] = [Self::Flow, Self::Handy];
+    /// The word settings.json saves.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Flow => "wispr-flow",
+            Self::Handy => "handy",
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Flow => "Wispr Flow",
+            Self::Handy => "Handy",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config {
     pub mappings: Vec<Mapping>,
@@ -732,6 +757,8 @@ pub struct Config {
     /// v7.9 ticket 36 (settings.json v4): the app (desktop ID) the user shows tmux agents in:
     /// answer mode's A is a tap while it's focused with a tmux client attached. None: unknown.
     pub tmux_app: Option<String>,
+    /// v7.9 ticket 106 (settings.json v5): the app Hold to talk drives; older files: Wispr Flow.
+    pub dictation: Dictation,
     /// Default working directory for agents (Settings); `${NAME}` allowed.
     pub agent_dir: Option<String>,
     /// Startup variables: exported into every tmux session and command VibeConsole starts.
@@ -3113,6 +3140,7 @@ impl Config {
             start_flow: false,
             flow_shortcut: Vec::new(),
             tmux_app: None,
+            dictation: Dictation::Flow,
             agent_dir: None,
             env: Vec::new(),
             vars: Vec::new(),
@@ -4581,6 +4609,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         start_flow,
         flow_shortcut: Vec::new(),
         tmux_app: None,
+        dictation: Dictation::Flow,
         agent_dir,
         env,
         vars,

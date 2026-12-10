@@ -727,6 +727,12 @@ struct Terminal {
     flow_installed: fn() -> Result<bool>,
     /// v7.9 ticket 33: whether Wispr Flow is running (`actions::flow_running`; tests fake it).
     flow_running: fn() -> Result<bool>,
+    /// v7.9 ticket 106: whether Handy is running (`actions::handy_running`; tests fake it).
+    handy_running: fn() -> Result<bool>,
+    /// v7.9 ticket 106: the control whose press toggled Handy's recording on: only its
+    /// release toggles it off (another control's press meanwhile sends nothing), and a
+    /// transition cancels it.
+    handy_on: Option<Control>,
     /// Tests: act as a terminal run, though opened headless.
     #[cfg(test)]
     terminal_run: bool,
@@ -2200,6 +2206,11 @@ impl Terminal {
             flow_running: crate::actions::flow_running,
             #[cfg(test)]
             flow_running: || Ok(false),
+            #[cfg(not(test))]
+            handy_running: crate::actions::handy_running,
+            #[cfg(test)]
+            handy_running: || Ok(false),
+            handy_on: None,
             #[cfg(test)]
             terminal_run: false,
             agent_places: Vec::new(),
@@ -3957,6 +3968,13 @@ impl Terminal {
                             ),
                             Some(SETTING + 16),
                         ),
+                        one(
+                            format!(
+                                "Dictation app · {} (what Hold to talk drives)",
+                                config.dictation.name()
+                            ),
+                            Some(SETTING + 18),
+                        ),
                         // v7.8 ticket 25 (developer test 25: it was missing from this pane).
                         head("Sound"),
                         one(
@@ -5287,6 +5305,7 @@ impl Terminal {
                 first = Err(error);
             }
         }
+        self.cancel_dictation(); // v7.9 ticket 106: after the held keys are let go
         self.cancel_actions();
         let settings = match self.resolver.as_mut().map(|r| r.clear()) {
             Some(Ok(settings)) => settings,
@@ -5443,6 +5462,7 @@ impl Terminal {
                 return Err("keyboard output: test device disconnected during release".into());
             }
         }
+        self.cancel_dictation(); // v7.9 ticket 106: after the held keys are let go
         if let Some(resolver) = &mut self.resolver {
             if let Some(settings) = resolver.clear()? {
                 if let Some(controller) = &mut self.controller {
@@ -5663,10 +5683,42 @@ impl Terminal {
         if let Some(action) = fired.map(|m| m.action.clone()) {
             // v7.9 ticket 33: the keyboard holds Flow's shortcut; the session only says so.
             if action == crate::actions::Action::HoldToTalk {
+                let app = mappings::load_config(&self.path)
+                    .map_err(stage("file I/O"))?
+                    .dictation;
+                // v7.9 ticket 106: Handy has only a toggle: one on the press, one on the
+                // release, the latter only when VibeConsole sent the first.
+                if app == mappings::Dictation::Handy && active {
+                    if self.handy_on.is_some() {
+                        return Ok(()); // already recording for another control
+                    }
+                    if let Err(error) = Ui::run(self, &["handy", "--toggle-transcription"]) {
+                        self.notice = format!(
+                            "{}: Hold to talk: process: Handy didn't answer: {}",
+                            self.name(pad),
+                            vibeconsole_core::unstaged(&error)
+                        );
+                        return Ok(());
+                    }
+                    self.handy_on = Some(pad);
+                } else if !active
+                    && self.handy_on == Some(pad)
+                    && self.handy_on.take().is_some()
+                    && let Err(error) = Ui::run(self, &["handy", "--toggle-transcription"])
+                {
+                    // Said, never retried: a second toggle could start a new recording.
+                    self.notice = format!(
+                        "{}: Hold to talk: process: Handy didn't stop recording ({}); stop it in Handy",
+                        self.name(pad),
+                        vibeconsole_core::unstaged(&error)
+                    );
+                    return Ok(());
+                }
                 if active {
                     self.notice = format!(
-                        "{}: Listening… Wispr Flow types what you say; let go to stop.",
-                        self.name(pad)
+                        "{}: Listening… {} types what you say; let go to stop.",
+                        self.name(pad),
+                        app.name()
                     );
                     if let Some(gamepad) = &mut self.gamepad
                         && let Err(error) = gamepad.rumble(crate::status::Rumble::Short)
@@ -5815,10 +5867,44 @@ impl Terminal {
         Ok(())
     }
 
+    /// v7.9 ticket 106: a transition while Handy records for a held Hold to talk cancels it,
+    /// like a held key is let go; its release then sends nothing.
+    /// Handy no longer running has nothing to cancel, and `handy --cancel` would start it.
+    fn cancel_dictation(&mut self) {
+        if self.handy_on.take().is_none() {
+            return;
+        }
+        let cancelled = match (self.handy_running)() {
+            Ok(false) => Ok(String::new()),
+            _ => Ui::run(self, &["handy", "--cancel"]),
+        };
+        if let Err(error) = cancelled {
+            let line = format!(
+                "process: Handy's recording wasn't cancelled: {}",
+                vibeconsole_core::unstaged(&error)
+            );
+            self.journal(&format!("Terminal run | {line}"));
+            self.notice = line;
+        }
+    }
     /// v7.9 ticket 33: why Hold to talk can't hold Flow's shortcut now, if it can't.
     fn talk_refused(&self) -> Option<String> {
         match mappings::load_config(&self.path) {
             Err(error) => return Some(stage("file I/O")(error).to_string()),
+            // v7.9 ticket 106: Handy needs no shortcut, only to be running.
+            Ok(c) if c.dictation == mappings::Dictation::Handy => {
+                return match (self.handy_running)() {
+                    Ok(true) => None,
+                    Ok(false) => Some(
+                        "process: unavailable: Handy isn't running; start Handy, then hold again"
+                            .into(),
+                    ),
+                    Err(error) => Some(format!(
+                        "process: whether Handy is running is unknown: {}",
+                        vibeconsole_core::unstaged(&error)
+                    )),
+                };
+            }
             Ok(c) if c.flow_shortcut.is_empty() => {
                 return Some("no Wispr Flow push-to-talk shortcut recorded; record it in 8 System › Wispr Flow › Push-to-talk shortcut".into());
             }
@@ -5863,7 +5949,12 @@ impl Terminal {
             .iter()
             .any(|m| m.action == crate::actions::Action::HoldToTalk)
         {
-            let keys = mappings::load_config(&self.path)?.flow_shortcut;
+            // v7.9 ticket 106: Handy is toggled by the session, so its control stays keyless.
+            let config = mappings::load_config(&self.path)?;
+            let keys = match config.dictation {
+                mappings::Dictation::Flow => config.flow_shortcut,
+                mappings::Dictation::Handy => Vec::new(),
+            };
             for m in all.iter_mut() {
                 if m.action == crate::actions::Action::HoldToTalk && !keys.is_empty() {
                     m.action = crate::actions::Action::Shortcut;
@@ -8755,6 +8846,7 @@ Changing musical settings while running is unsupported.",
     fn prepare_connection(&mut self) -> Result<()> {
         self.refuse_control_socket("session is transitioning");
         self.answer = None; // v7.9 ticket 36: a reconnect leaves answer mode
+        self.cancel_dictation();
         let config = mappings::load_config(&self.path)?;
         if self.context_mappings(&config.mappings) != self.run_mappings
             || config.idle_for(self.context) != self.idle
@@ -9351,6 +9443,7 @@ impl Drop for Terminal {
         }
         // Release before restoring terminal settings or waiting for MIDI shutdown.
         self.output = None;
+        self.cancel_dictation();
         self.actions.cancel();
         self.controller = None;
         self.input = None;
@@ -12088,6 +12181,7 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
         15 => hard_level_menu(ui, path),
         16 => flow_shortcut_menu(ui, path),
         17 => tmux_app_menu(ui, path),
+        18 => dictation_menu(ui, path),
         _ => presets_menu(ui, path),
     };
     if let Err(error) = result {
@@ -12126,6 +12220,27 @@ fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         Some(1) => Vec::new(),
         _ => return Ok(()),
     };
+    mappings::save_config(path, &config).map_err(stage("file I/O"))
+}
+/// v7.9 ticket 106: 8 System › Wispr Flow › Dictation app: what Hold to talk drives. Wispr
+/// Flow holds its recorded shortcut; Handy is toggled (`handy --toggle-transcription`) on the
+/// press and the release.
+fn dictation_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
+    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let title = format!(
+        "Dictation app: {}\nWhat Hold to talk drives. Wispr Flow: its push-to-talk shortcut is held while the control is. Handy: its recording starts on the press and stops on the release (handy --toggle-transcription); Handy must be running.",
+        config.dictation.name()
+    );
+    let mut rows: Vec<String> = mappings::Dictation::ALL
+        .iter()
+        .map(|d| d.name().to_owned())
+        .collect();
+    rows.push("Back".into());
+    let Some(&picked) = choose(ui, &title, &rows)?.and_then(|i| mappings::Dictation::ALL.get(i))
+    else {
+        return Ok(());
+    };
+    config.dictation = picked;
     mappings::save_config(path, &config).map_err(stage("file I/O"))
 }
 /// v7.9 ticket 36: 3 Agents › My tmux agents are shown in: the app whose window shows tmux
@@ -18953,7 +19068,7 @@ const FAMILIES: [&str; 22] = [
     "Fedora System (updates, lock, suspend, Wi-Fi, Bluetooth, …)", // v7.8 ticket 12
     "Browser (Firefox, Google Chrome: tabs, open a URL)", // v7.8 ticket 14
     "Agent knob (/effort or /model per zone, typed while the agent waits)", // v7.9 ticket 107
-    "Voice (Hold to talk: Wispr Flow types while it's held)", // v7.9 ticket 33
+    "Voice (Hold to talk: Wispr Flow or Handy types while it's held)", // v7.9 ticket 33
     "Agents (Answer the waiting agent: the controller becomes its answer pad)", // v7.9 ticket 36
 ];
 
@@ -21566,6 +21681,13 @@ const TABS: [(&str, TabRows); 10] = [
                 Some((
                     SETTING + 16,
                     "Wispr Flow's push-to-talk shortcut, recorded once: Hold to talk holds it while its control is held.",
+                )),
+            ),
+            (
+                "Dictation app",
+                Some((
+                    SETTING + 18,
+                    "What Hold to talk drives: Wispr Flow (its shortcut held) or Handy (its recording toggled on the press and the release).",
                 )),
             ),
             ("Sound", None),
@@ -26237,8 +26359,9 @@ mod tests {
         ];
         // v7.8 ticket 47: 13 is 3 Agents › Agent installer.
         // v7.9 ticket 33: 16 is 8 System › Wispr Flow › Push-to-talk shortcut. Ticket 36: 17 is
-        // 3 Agents › My tmux agents are shown in.
-        let settings = [0, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 16, 17].map(|row| SETTING + row);
+        // 3 Agents › My tmux agents are shown in. 18 (ticket 106) is 8 System › Wispr Flow › Dictation app.
+        let settings =
+            [0, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 16, 17, 18].map(|row| SETTING + row);
         // Each agent, then Add agent, a hooks row per agent tool and Status lights; no prompts,
         // sequences or profiles, so each of those lists is its "New …" row.
         let agents = mappings::load_config(&dir.join("mappings.tsv"))
@@ -40779,6 +40902,123 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(a, mappings::ANSWER_CONTEXT)]
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// v7.9 ticket 106: with Handy as the dictation app, holding Hold to talk sends one
+    /// `handy --toggle-transcription` on the press and one on the release, through the
+    /// injected runner; nothing is typed. A release whose press wasn't seen sends nothing, a
+    /// pause while held sends `handy --cancel` once, and Handy not running is refused naming
+    /// the stage, with nothing sent.
+    #[test]
+    fn hold_to_talk_with_handy_toggles_its_recording_and_cancels_on_pause() {
+        use crate::actions::Action;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-handy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let pad = Control::from_note(10, 36).unwrap();
+        let pedal = Control::from_note(10, 37).unwrap();
+        let mut config = mappings::Config::default();
+        config.mappings = [pad, pedal]
+            .map(|c| Mapping::new_action(c, mappings::Input::Pad, Action::HoldToTalk).unwrap())
+            .into();
+        config.dictation = mappings::Dictation::Handy; // no Flow shortcut recorded: not needed
+        mappings::save_config(&path, &config).unwrap();
+        let mut ui = Terminal::open_mode(&path, true).unwrap();
+        ui.script = Some(Play::default());
+        ui.actions = crate::actions::Dispatcher::with(|action, _, _| {
+            panic!("Hold to talk runs no action: {action:?}")
+        });
+        ui.handy_running = || Ok(true);
+        ui.context_verified = true;
+        let start = |ui: &mut Terminal| {
+            ui.wanted_run = true;
+            ui.suspended = false;
+            ui.run_mappings = ui.context_mappings(&mappings::load_config(&path).unwrap().mappings);
+            ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
+            ui.reload_keyboard().unwrap();
+        };
+        let press = Event::Press(pad);
+        let release = Event::Release(pad, crate::ReleaseType::NoteOff);
+        let ran = |ui: &Terminal| ui.script.as_ref().unwrap().ran.clone();
+        let toggle = "handy --toggle-transcription";
+
+        start(&mut ui);
+        ui.handle_events(vec![press.clone()]).unwrap();
+        assert_eq!(ran(&ui), [toggle]);
+        assert!(ui.notice.contains("Listening… Handy"), "{}", ui.notice);
+        ui.handle_events(vec![release.clone()]).unwrap();
+        assert_eq!(ran(&ui), [toggle, toggle]);
+        assert!(!ui.notice.contains("Listening"), "{}", ui.notice);
+        assert!(ui.output.as_ref().unwrap().recorded.is_empty());
+        // A release with no press seen: nothing.
+        ui.handle_events(vec![release.clone()]).unwrap();
+        assert_eq!(ran(&ui).len(), 2);
+
+        // Held through a pause: cancelled once; the release after it sends nothing.
+        ui.handle_events(vec![press.clone()]).unwrap();
+        ui.pause("test").unwrap();
+        ui.handle_events(vec![release.clone()]).unwrap();
+        assert_eq!(ran(&ui), [toggle, toggle, toggle, "handy --cancel"]);
+
+        // Two Hold to talk controls overlapping: only the first one's press and release toggle.
+        start(&mut ui);
+        let pedal_release = Event::Release(pedal, crate::ReleaseType::NoteOff);
+        ui.handle_events(vec![
+            press.clone(),
+            Event::Press(pedal),
+            pedal_release.clone(),
+        ])
+        .unwrap();
+        assert_eq!(ran(&ui).len(), 5);
+        ui.handle_events(vec![release.clone()]).unwrap();
+        assert_eq!(ran(&ui)[4..], [toggle, toggle]);
+
+        // Handy quit while held: a pause has nothing to cancel, and doesn't start Handy.
+        ui.handle_events(vec![press.clone()]).unwrap();
+        ui.handy_running = || Ok(false);
+        ui.pause("test").unwrap();
+        assert_eq!(ran(&ui).len(), 7);
+
+        // Handy not running: refused naming the stage, nothing sent.
+        start(&mut ui);
+        ui.handle_events(vec![press, release]).unwrap();
+        assert_eq!(ran(&ui).len(), 7);
+        assert!(
+            ui.notice
+                .contains("Hold to talk: process: unavailable: Handy isn't running"),
+            "{}",
+            ui.notice
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// v7.9 ticket 106: 8 System › Wispr Flow › Dictation app picks Wispr Flow or Handy and
+    /// saves it; reopening shows the choice.
+    #[test]
+    fn the_dictation_app_is_picked_in_settings() {
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-dict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let mut ui = Script {
+            keys: [Down, Enter].into(), // Handy
+            ..Default::default()
+        };
+        setting(&mut ui, &path, 18).unwrap();
+        assert!(
+            ui.screens[0].contains("Dictation app: Wispr Flow"),
+            "{}",
+            ui.screens[0]
+        );
+        let saved = mappings::load_config(&path).unwrap().dictation;
+        assert_eq!(saved, mappings::Dictation::Handy);
+        ui.keys = [Enter].into(); // Wispr Flow again
+        setting(&mut ui, &path, 18).unwrap();
+        assert!(ui.screens.last().unwrap().contains("Dictation app: Handy"));
+        let saved = mappings::load_config(&path).unwrap().dictation;
+        assert_eq!(saved, mappings::Dictation::Flow);
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// v7.9 ticket 33: 8 System › Wispr Flow › Push-to-talk shortcut records Flow's shortcut
