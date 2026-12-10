@@ -3738,7 +3738,11 @@ impl Terminal {
                 let mut prompts = (self.prompt_names.iter().take(n).enumerate())
                     .map(|(index, name)| {
                         let used = users(&|a| a.prompt_files().contains(&name.as_str()));
-                        one(format!("{name} · {used}"), Some(PROMPT + index))
+                        let once = match config.single_use.contains(name) {
+                            true => " · single use",
+                            false => "",
+                        };
+                        one(format!("{name} · {used}{once}"), Some(PROMPT + index))
                     })
                     .collect::<Vec<_>>();
                 if n == 0 {
@@ -3794,6 +3798,11 @@ impl Terminal {
                             one(
                                 "New sequence · pick prompts in order".into(),
                                 Some(SEQUENCE + m),
+                            ),
+                            // v7.9 ticket 15: prompt_choice's row after Saved prompt sequences.
+                            one(
+                                "Done · single-use prompts once sent, with their notes".into(),
+                                Some(PROMPT + self.prompt_names.len() + 2),
                             ),
                         ],
                     ),
@@ -6543,15 +6552,11 @@ impl Terminal {
         }
         Ok(())
     }
-    fn set_profile(&mut self, profile: Option<String>) -> Result<()> {
-        if self.profile == profile {
-            return Ok(());
-        }
-        self.release_all()?;
-        self.profile = profile;
+    /// The saved set for this context and profile becomes the running one: the keyboard and
+    /// (v7 ticket 53) the Akai lights follow it. Held keys were released by the caller.
+    fn take_saved_mappings(&mut self) -> Result<()> {
         let config = mappings::load_config(&self.path)?;
         self.run_mappings = self.context_mappings(&config.mappings);
-        // v7 ticket 53: the Akai lights follow the profile's set, as the keyboard does.
         if let Some(resolver) = &mut self.resolver {
             if let Some(settings) = resolver.replace(&self.run_mappings)? {
                 if let Some(controller) = &mut self.controller {
@@ -6559,7 +6564,93 @@ impl Terminal {
                 }
             }
         }
-        self.reload_keyboard()?;
+        self.reload_keyboard()
+    }
+    /// v7.9 ticket 15: single-use prompt `file` was just sent to `target`. Its note (the
+    /// agent, the time, the session id of the agent's latest hook event) is written into
+    /// `done/notes/`, every assignment of it cleared in one config save, then the file moves
+    /// to `done/` last; any failure undoes what was done and changes nothing. The cleared
+    /// controls leave the keyboard (a transition). The agent's reply is never read.
+    fn use_up(&mut self, file: &str, target: &crate::actions::Target) -> Result<String> {
+        let mut config = mappings::load_config(&self.path).map_err(stage("file I/O"))?;
+        if !config.single_use.iter().any(|n| n == file) {
+            return Ok(String::new());
+        }
+        let old = config.clone();
+        let dir = crate::actions::prompts_dir_for(&self.path).map_err(stage("file I/O"))?;
+        let (done, notes) = (dir.join(DONE), dir.join(DONE).join("notes"));
+        std::fs::create_dir_all(&notes).map_err(stage("file I/O"))?;
+        // An earlier prompt of the same name may be in Done: this one gets -2, -3, ….
+        let mut name = file.to_owned();
+        for n in 2.. {
+            if !done.join(&name).exists() && !notes.join(&name).exists() {
+                break;
+            }
+            name = format!("{file}-{n}");
+        }
+        #[cfg(test)]
+        let state = (self.lookup_home.as_ref())
+            .map_or_else(crate::status::state_dir, |h| Ok(h.join("run")));
+        #[cfg(not(test))]
+        let state = crate::status::state_dir();
+        let (agent, session) = match target {
+            crate::actions::Target::Agent(agent) => (
+                agent.clone(),
+                (state.ok()).and_then(|d| crate::status::last_session_in(&d, agent)),
+            ),
+            focused => (focused.description(), None),
+        };
+        let note = format!(
+            "Prompt: {file}\nSent to: {agent}\nSent at: {}\nSession: {}\n\nResult (yours to write):\n",
+            sent_at(),
+            session
+                .as_deref()
+                .unwrap_or("none (no hook event gave one)")
+        );
+        let note_file = notes.join(&name);
+        crate::actions::write_atomic(&note_file, &note).map_err(stage("file I/O"))?;
+        let names = |a: &crate::actions::Action| a.prompt_files().contains(&file);
+        let cleared = mappings::uses_of(&config, &names).len();
+        config.single_use.retain(|n| n != file);
+        let saved = mappings::clear_uses(&mut config, &names)
+            .map_err(stage("validation"))
+            .and_then(|()| {
+                mappings::save_config(&self.path, &config).map_err(stage("config save"))
+            });
+        if let Err(error) = saved {
+            let _ = std::fs::remove_file(&note_file);
+            return Err(format!("stays where it was: {error}").into());
+        }
+        if let Err(error) = std::fs::rename(dir.join(file), done.join(&name)) {
+            let _ = std::fs::remove_file(&note_file);
+            return Err(match mappings::save_config(&self.path, &old) {
+                Ok(()) => format!("stays where it was: file I/O: {error}").into(),
+                Err(undo) => format!(
+                    "file I/O: it couldn't move to Done ({error}), and config save: its {cleared} cleared assignment(s) couldn't be put back ({undo})"
+                )
+                .into(),
+            });
+        }
+        // The cleared controls leave the keyboard; held keys go first. Other queued sends
+        // aren't cancelled (`release_all` would).
+        let applied = match &mut self.output {
+            Some(output) => output.clear().map_err(stage("keyboard output")),
+            None => Ok(()),
+        }
+        .and_then(|()| self.take_saved_mappings().map_err(stage("keyboard output")));
+        let moved = format!("moved to Prompts › Done as {name}, {cleared} assignment(s) cleared");
+        match applied {
+            Ok(()) => Ok(format!("; single use: {moved}")),
+            Err(error) => Err(format!("{moved}, but {error}").into()),
+        }
+    }
+    fn set_profile(&mut self, profile: Option<String>) -> Result<()> {
+        if self.profile == profile {
+            return Ok(());
+        }
+        self.release_all()?;
+        self.profile = profile;
+        self.take_saved_mappings()?;
         self.error.clear(); // v7 ticket 103: a switch replaces an old error
         self.notice = format!("Profile: {}", self.profile.as_deref().unwrap_or("Default"));
         Ok(())
@@ -8224,6 +8315,13 @@ impl Terminal {
                 self.notice = notice;
             } else {
                 self.error = notice;
+            }
+            // v7.9 ticket 15: a single-use prompt is used up by its first successful send.
+            if let (true, crate::actions::Action::Prompt { file, target, .. }) = (ok, &action) {
+                match self.use_up(file, target) {
+                    Ok(moved) => self.notice.push_str(&moved),
+                    Err(error) => self.error = format!("single-use prompt {file}: {error}"),
+                }
             }
             // v7.9 ticket 143: Go to's Ensure agent step for an app-server agent is done; a
             // failed one (its error shown above) opens nothing.
@@ -10984,6 +11082,15 @@ fn clock(secs: u64) -> String {
     let time = secs as libc::time_t;
     unsafe { libc::localtime_r(&time, &mut tm) };
     format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
+/// v7.9 ticket 15: `YYYY-MM-DD HH:MM` local time now, for a single-use prompt's note.
+fn sent_at() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let (y, m, d) = crate::usage::civil(crate::usage::today());
+    format!(
+        "{y:04}-{m:02}-{d:02} {}",
+        clock(now.map_or(0, |t| t.as_secs()))
+    )
 }
 /// v7.7 ticket 163: the newest history entry against `current`: `14:02 · <what changed>`.
 fn last_change(
@@ -13958,18 +14065,24 @@ fn prompt_from_reply(reply: &str) -> String {
         .to_owned()
 }
 /// v7.8 ticket 48: how a new prompt (4 Prompts, a prompt pad, a sequence step) is written:
-/// Some(false) Write your own, Some(true) Draft with AI, None cancelled.
-fn authoring(ui: &mut impl Ui, path: &Path) -> Result<Option<bool>> {
+/// Some((false, _)) Write your own, Some((true, _)) Draft with AI, None cancelled. v7.9
+/// ticket 15: with `single`, the same two again as single use (the second value).
+fn authoring(ui: &mut impl Ui, path: &Path, single: bool) -> Result<Option<(bool, bool)>> {
     let agent = mappings::load_config(path)?.look.agent_label();
+    let mut rows = vec![
+        "Write your own".into(),
+        format!("Draft with AI (sent to {agent} when you choose)"),
+    ];
+    if single {
+        rows.push("Write your own, single use (moves to Done once sent)".into());
+        rows.push("Draft with AI, single use (moves to Done once sent)".into());
+    }
     Ok(choose(
         ui,
         "New prompt: write it yourself, or start from a rough idea your agent turns into a prompt",
-        &[
-            "Write your own".into(),
-            format!("Draft with AI (sent to {agent} when you choose)"),
-        ],
+        &rows,
     )?
-    .map(|i| i == 1))
+    .map(|i| (i % 2 == 1, i >= 2)))
 }
 /// v7.8 ticket 48: Draft with AI. A rough idea or a draft goes in the prompt box; Ctrl+S
 /// sends it to the default agent (named in the title), Esc sends nothing. Its reply comes
@@ -14033,21 +14146,37 @@ fn draft_with_ai(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Resul
 /// v7.8 ticket 48: a new saved prompt `name` (checked by the caller): Write your own opens
 /// the prompt box; Draft with AI saves the reviewed draft. Esc anywhere saves nothing.
 fn write_new_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Result<()> {
-    match authoring(ui, path)? {
-        None => Ok(()),
-        Some(false) => edit_prompt(ui, dir, name),
-        Some(true) => {
-            if !mappings::simple_name(name) {
-                return Err(PROMPT_NAME_RULE.into());
-            }
-            match draft_with_ai(ui, path, dir, name)? {
-                Some(text) => {
-                    crate::actions::write_atomic(&dir.join(name), &text).map_err(stage("file I/O"))
-                }
-                None => Ok(()),
-            }
+    let Some((ai, single)) = authoring(ui, path, true)? else {
+        return Ok(());
+    };
+    if !ai {
+        edit_prompt(ui, dir, name)?;
+    } else {
+        if !prompt_name(name) {
+            return Err(PROMPT_NAME_RULE.into());
+        }
+        if let Some(text) = draft_with_ai(ui, path, dir, name)? {
+            crate::actions::write_atomic(&dir.join(name), &text).map_err(stage("file I/O"))?;
         }
     }
+    // v7.9 ticket 15: saved (not Esc'd), the prompt is single use or not as picked; a save
+    // that fails takes the new prompt away again, so nothing is saved partially.
+    if !dir.join(name).is_file() {
+        return Ok(());
+    }
+    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    if config.single_use.iter().any(|n| n == name) == single {
+        return Ok(());
+    }
+    config.single_use.retain(|n| n != name);
+    if single {
+        config.single_use.push(name.to_owned());
+    }
+    if let Err(error) = mappings::save_config(path, &config) {
+        let _ = std::fs::remove_file(dir.join(name));
+        return Err(stage("config save")(error));
+    }
+    Ok(())
 }
 /// v7.7 ticket 169: Ask for a prompt sequence. Only the installed skills' names and
 /// one-line descriptions (`~/.claude/skills`, the working folder's `.claude/skills`) and the
@@ -14153,7 +14282,7 @@ fn ask_sequence(ui: &mut impl Ui, path: &Path) -> Result<()> {
         std::fs::create_dir_all(&dir).map_err(stage("file I/O"))?;
         for (name, text) in &new {
             let file = dir.join(name);
-            if file.exists() {
+            if file.exists() || !prompt_name(name) {
                 return Err(format!("prompt {name} exists").into());
             }
             crate::actions::write_atomic(&file, &format!("{text}\n")).map_err(stage("file I/O"))?;
@@ -16671,9 +16800,13 @@ fn prompt_files(dir: &Path) -> Result<Vec<String>> {
     Ok(files)
 }
 
-/// What a prompt name may be: it can't leave the prompts folder.
+/// What a prompt name may be: it can't leave the prompts folder (v7.9 ticket 15: nor be
+/// the Done folder's name).
 const PROMPT_NAME_RULE: &str =
-    "prompt names are letters, digits, '-', '_' and '.', not starting with '.'";
+    "prompt names are letters, digits, '-', '_' and '.', not starting with '.', and not done";
+fn prompt_name(name: &str) -> bool {
+    mappings::simple_name(name) && name != DONE
+}
 
 /// Edit (or create) prompt `name` on a hidden copy, then rename it into place: a failed or
 /// empty edit keeps the old prompt.
@@ -16682,7 +16815,7 @@ fn edit_prompt(ui: &mut impl Ui, dir: &Path, name: &str) -> Result<()> {
 }
 /// `start` (v7.7 ticket 169): the text a new prompt opens with, e.g. one an agent wrote.
 fn edit_prompt_from(ui: &mut impl Ui, dir: &Path, name: &str, start: Option<&str>) -> Result<()> {
-    if !mappings::simple_name(name) {
+    if !prompt_name(name) {
         return Err(PROMPT_NAME_RULE.into());
     }
     let target = dir.join(name);
@@ -16717,6 +16850,7 @@ fn prompts_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         let mut rows = files.clone();
         rows.push("New prompt".into());
         rows.push("Saved prompt sequences…".into()); // v7 ticket 116
+        rows.push(format!("Done ({})…", done_files(&dir)?.len())); // v7.9 ticket 15
         let Some(index) = choose(ui, &format!("Prompts in {}", dir.display()), &rows)? else {
             return Ok(());
         };
@@ -16724,10 +16858,13 @@ fn prompts_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     }
 }
 /// One row of the Prompts list (v7.7 ticket 152: also a row of 4 Prompts): prompt `index`,
-/// then New prompt, Saved prompt sequences.
+/// then New prompt, Saved prompt sequences, Done (v7.9 ticket 15).
 fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
     let dir = crate::actions::prompts_dir_for(path)?;
     let files = prompt_files(&dir)?;
+    if index == files.len() + 2 {
+        return done_menu(ui, &dir);
+    }
 
     if index == files.len() + 1 {
         saved_sequences_menu(ui, path)?;
@@ -16739,7 +16876,7 @@ fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
             name = entered;
             if files.contains(&name) {
                 not_saved(ui, &format!("validation: prompt {name} already exists"))?;
-            } else if !mappings::simple_name(&name) {
+            } else if !prompt_name(&name) {
                 not_saved(ui, &format!("validation: {PROMPT_NAME_RULE}"))?;
             } else {
                 match write_new_prompt(ui, path, &dir, &name) {
@@ -16751,11 +16888,16 @@ fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
         Ok(())
     } else if let Some(name) = files.get(index) {
         loop {
-            match choose(
-                ui,
-                &format!("Prompt {name}"),
-                &strings(&["Read", "Edit", "Delete", "Back"]),
-            )? {
+            // v7.9 ticket 15: a single-use prompt says so.
+            let single = mappings::load_config(path)
+                .map_err(stage("file I/O"))?
+                .single_use
+                .contains(name);
+            let title = match single {
+                true => format!("Prompt {name} (single use: moves to Done once sent)"),
+                false => format!("Prompt {name}"),
+            };
+            match choose(ui, &title, &strings(&["Read", "Edit", "Delete", "Back"]))? {
                 Some(0) => {
                     let text = std::fs::read_to_string(dir.join(name))
                         .unwrap_or_else(|e| format!("(unreadable: {e})"));
@@ -16780,6 +16922,59 @@ fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
         not_saved(ui, &error)?;
     }
     Ok(())
+}
+
+/// v7.9 ticket 15: single-use prompts once sent, in the prompts folder's `done/`, each with
+/// a note in `done/notes/` (agent, time, session id) where the user writes the result.
+const DONE: &str = "done";
+/// The prompts in Done; none (and no folder made) before the first single-use prompt is sent.
+fn done_files(dir: &Path) -> Result<Vec<String>> {
+    match dir.join(DONE).is_dir() {
+        true => prompt_files(&dir.join(DONE)),
+        false => Ok(Vec::new()),
+    }
+}
+/// Prompts › Done: each one can be read, its note opened for the result, or restored as a
+/// normal prompt (refused if that name is taken). VibeConsole never reads the agent's reply.
+fn done_menu(ui: &mut impl Ui, dir: &Path) -> Result<()> {
+    let done = dir.join(DONE);
+    let notes = done.join("notes");
+    loop {
+        let files = done_files(dir)?;
+        let title = format!("Done: single-use prompts once sent ({})", files.len());
+        let Some(name) = choose(ui, &title, &files)?.and_then(|i| files.get(i)) else {
+            return Ok(());
+        };
+        let rows = [
+            "Read",
+            "Open the note (write the result)",
+            "Restore",
+            "Back",
+        ];
+        let result = match choose(ui, &format!("Done: {name}"), &strings(&rows))? {
+            Some(0) => {
+                let read = |p: &Path| {
+                    std::fs::read_to_string(p).unwrap_or_else(|e| format!("(unreadable: {e})"))
+                };
+                let text = format!(
+                    "{}\n\nNote:\n{}",
+                    read(&done.join(name)),
+                    read(&notes.join(name))
+                );
+                choose(ui, &format!("{name}\n\n{text}"), &strings(&["Back"])).map(|_| ())
+            }
+            Some(1) => edit_prompt(ui, &notes, name),
+            Some(2) if dir.join(name).exists() => Err(format!(
+                "validation: a prompt named {name} already exists; rename or delete it first"
+            )
+            .into()),
+            Some(2) => std::fs::rename(done.join(name), dir.join(name)).map_err(stage("file I/O")),
+            _ => Ok(()),
+        };
+        if let Err(error) = result {
+            not_saved(ui, &error)?;
+        }
+    }
 }
 
 /// v7.9 ticket 08 (ticket 54 reuses it): what a delete confirm says about `users`.
@@ -16835,8 +17030,10 @@ fn delete_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Resul
     if !confirm_delete(ui, path, &config, &names, "prompt", name, &users)? {
         return Ok(false);
     }
-    if !users.is_empty() {
+    let single = config.single_use.iter().any(|n| n == name);
+    if !users.is_empty() || single {
         mappings::clear_uses(&mut config, &names).map_err(stage("validation"))?;
+        config.single_use.retain(|n| n != name); // v7.9 ticket 15
         mappings::save_config(path, &config).map_err(stage("config save"))?;
         ui.applied().map_err(stage("controller I/O"))?;
     }
@@ -16894,7 +17091,7 @@ fn prompt_action(
                     continue 'files;
                 };
                 name = entered;
-                if !mappings::simple_name(&name) {
+                if !prompt_name(&name) {
                     not_saved(ui, &"validation: invalid prompt file name")?;
                 } else if files[..index].contains(&name) {
                     not_saved(ui, &"validation: a prompt with that name already exists")?;
@@ -19613,7 +19810,7 @@ fn new_step(
     else {
         return Ok(None);
     };
-    if !mappings::simple_name(&name) {
+    if !prompt_name(&name) {
         return Err(format!("validation: {PROMPT_NAME_RULE}").into());
     }
     let dir = crate::actions::prompts_dir_for(path).map_err(stage("file I/O"))?;
@@ -19634,7 +19831,7 @@ fn new_step(
     };
     // v7.8 ticket 48: the step's text written here, or drafted with AI and reviewed; either
     // way it stays in the sequence (Save as new prompt makes it a saved prompt).
-    let Some(ai) = authoring(ui, path)? else {
+    let Some((ai, _)) = authoring(ui, path, false)? else {
         return Ok(None);
     };
     if ai {
@@ -19711,7 +19908,7 @@ fn save_new_prompt(
     else {
         return Err("validation: this step has no text of its own".into());
     };
-    if !mappings::simple_name(name) {
+    if !prompt_name(name) {
         return Err(format!("validation: {PROMPT_NAME_RULE}").into());
     }
     let scratch = dir.join(format!(".{name}.new"));
@@ -26372,6 +26569,7 @@ mod tests {
             .map(|n| AGENT + n)
             .chain([
                 PROMPT,
+                PROMPT + 2, // v7.9 ticket 15: Done (no prompts: after New prompt, Sequences)
                 SEQUENCE,
                 ASK_ABOUT,
                 ASK_RECOMMENDATIONS,
@@ -43401,6 +43599,193 @@ mod tests {
         prompts_menu(&mut ui, &path).unwrap();
         assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
         assert_eq!(prompt_files(&prompts).unwrap(), ["plan"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 15: a single-use prompt's pad sends it; a failed send changes nothing. The
+    /// first successful send clears the pad (the keyboard no longer has it), moves the file to
+    /// prompts/done/ and writes its note there: the agent, the time and the session id of the
+    /// agent's latest hook event. Another prompt and its pad stay.
+    #[test]
+    fn a_single_use_prompt_sent_once_moves_to_done_with_its_note() {
+        use crate::actions::{Action, Target};
+        let dir = std::env::temp_dir().join(format!("vibeconsole-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("mappings.tsv");
+        let prompts = dir.join("prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::create_dir_all(dir.join("run")).unwrap();
+        std::fs::write(prompts.join("fix-bug"), "Fix the bug.\n").unwrap();
+        std::fs::write(prompts.join("review"), "Review.\n").unwrap();
+        std::fs::write(dir.join("run/last-session-claude"), "4f2a-9b\n").unwrap();
+        let (once, kept) = (
+            Control::from_note(10, 36).unwrap(),
+            Control::from_note(10, 37).unwrap(),
+        );
+        let prompt = |file: &str| Action::Prompt {
+            file: file.into(),
+            target: Target::Agent("claude".into()),
+            enter: true,
+        };
+        let mut config = mappings::Config::default();
+        config.agents = vec![mappings::Agent {
+            name: "claude".into(),
+            launch: "claude".into(),
+            window: "claude".into(),
+            dir: None,
+            octave: 1,
+            host: mappings::Host::Tmux,
+        }];
+        config.mappings = vec![
+            Mapping::new_action(once, mappings::Input::Pad, prompt("fix-bug")).unwrap(),
+            Mapping::new_action(kept, mappings::Input::Pad, prompt("review")).unwrap(),
+        ];
+        config.single_use = vec!["fix-bug".into()];
+        mappings::save_config(&path, &config).unwrap();
+        let mut ui = Terminal::open_mode(&path, true).unwrap();
+        ui.lookup_home = Some(dir.clone());
+        // The worker: the first send fails, the next ones go.
+        let (sent, ran) = std::sync::mpsc::channel();
+        let mut first = true;
+        ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
+            sent.send(action.clone()).unwrap();
+            match std::mem::take(&mut first) {
+                true => Err("tmux: can't find window claude".into()),
+                false => Ok("Prompt fix-bug sent to claude".into()),
+            }
+        });
+        ui.context_verified = true;
+        ui.wanted_run = true;
+        ui.suspended = false;
+        ui.run_mappings = ui.context_mappings(&mappings::load_config(&path).unwrap().mappings);
+        ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
+        ui.reload_keyboard().unwrap();
+        let send = |ui: &mut Terminal| {
+            ui.handle_events(vec![
+                Event::Press(once),
+                Event::Release(once, crate::ReleaseType::NoteOff),
+            ])
+            .unwrap();
+            ran.recv_timeout(Duration::from_secs(2)).expect("sent");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while ui.actions.busy() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            ui.take_results();
+        };
+
+        // A failed send: nothing moves, nothing is cleared.
+        send(&mut ui);
+        assert!(prompts.join("fix-bug").is_file() && !prompts.join("done").exists());
+        let saved = mappings::load_config(&path).unwrap();
+        assert_eq!((saved.mappings.len(), saved.single_use.len()), (2, 1));
+
+        // Sent: unassigned, in Done with its note; the other prompt and pad stay.
+        send(&mut ui);
+        assert!(
+            ui.notice.contains("moved to Prompts › Done"),
+            "{}",
+            ui.notice
+        );
+        assert!(!prompts.join("fix-bug").exists());
+        assert_eq!(
+            std::fs::read_to_string(prompts.join("done/fix-bug")).unwrap(),
+            "Fix the bug.\n"
+        );
+        let note = std::fs::read_to_string(prompts.join("done/notes/fix-bug")).unwrap();
+        assert!(
+            note.contains("Sent to: claude")
+                && note.contains("Session: 4f2a-9b")
+                && note.contains("Sent at: 20"),
+            "{note}"
+        );
+        let saved = mappings::load_config(&path).unwrap();
+        assert!(saved.single_use.is_empty());
+        assert_eq!(
+            saved.mappings.iter().map(|m| m.control).collect::<Vec<_>>(),
+            [kept]
+        );
+        assert!(ui.run_mappings.iter().all(|m| m.control != once));
+        assert!(prompts.join("review").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 15: a new prompt written as single use is saved with the flag; Prompts ›
+    /// Done lists the used ones, Restore puts one back as a normal prompt, and Restore onto a
+    /// name already taken is refused, leaving it in Done.
+    #[test]
+    fn single_use_is_picked_when_writing_and_done_restores_prompts() {
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-done-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let prompts = crate::actions::prompts_dir_for(&path).unwrap();
+        std::fs::create_dir_all(prompts.join("done/notes")).unwrap();
+        for name in ["old", "taken"] {
+            std::fs::write(prompts.join("done").join(name), "Used.\n").unwrap();
+            std::fs::write(prompts.join("done/notes").join(name), "Sent to: claude\n").unwrap();
+        }
+        std::fs::write(prompts.join("taken"), "Mine.\n").unwrap();
+        // New prompt (below taken) › name › Write your own, single use › text › Ctrl+S.
+        let mut keys = vec![Down, Enter];
+        keys.extend(typed("once"));
+        keys.extend([Enter, Down, Down, Enter]);
+        keys.extend(typed("Do it once"));
+        keys.push(CtrlS);
+        // Done (after New prompt and Saved prompt sequences, below once and taken).
+        keys.extend([Down, Down, Down, Down, Enter]);
+        keys.extend([Enter, Down, Down, Enter]); // old › Restore
+        keys.extend([Enter, Down, Down, Enter, Enter]); // taken › Restore › refused › Back
+        keys.extend([Escape, Escape]);
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        prompts_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.contains("Write your own, single use")),
+            "{}",
+            ui.screens[1]
+        );
+        assert_eq!(mappings::load_config(&path).unwrap().single_use, ["once"]);
+        assert_eq!(
+            std::fs::read_to_string(prompts.join("once")).unwrap(),
+            "Do it once"
+        );
+        assert!(ui.screens.iter().any(|s| s.contains("Done (2)…")));
+        assert_eq!(
+            std::fs::read_to_string(prompts.join("old")).unwrap(),
+            "Used.\n"
+        );
+        assert!(!prompts.join("done/old").exists());
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.contains("a prompt named taken already exists"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(prompts.join("taken")).unwrap(),
+            "Mine.\n"
+        );
+        assert!(prompts.join("done/taken").is_file());
+        // A new prompt can't take the Done folder's name.
+        let mut keys = vec![Down, Down, Down, Enter]; // New prompt (below old, once, taken)
+        keys.extend(typed("done"));
+        keys.extend([Enter, Enter, Escape, Escape]); // refused › Back › leave
+        ui.keys = keys.into();
+        prompts_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(
+            ui.screens.iter().any(|s| s.contains("and not done")),
+            "{}",
+            ui.screens.last().unwrap()
+        );
+        assert!(prompts.join("done").is_dir());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
