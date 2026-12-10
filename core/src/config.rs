@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 /// Every file's format version.
 pub const VERSION: u64 = 1;
 /// settings.json's own version: v2 (v7.9 ticket 44) adds `spoken`, the spoken feedback
-/// switched on; a version 1 file has none (all off).
-pub const SETTINGS_VERSION: u64 = 2;
+/// switched on; a version 1 file has none (all off). v3 (v7.9 ticket 33) adds
+/// `flow_shortcut`, Wispr Flow's push-to-talk shortcut; older files have none recorded.
+pub const SETTINGS_VERSION: u64 = 3;
 /// v7.7 ticket 209: lights.json's own version: 2 holds the keyboard RGB brightness per
 /// state; a version 1 file's single brightness loads into all four. Ticket 212: 3 holds
 /// `rgb_in_step`; older files load it on (the shipped default). Ticket 237: 4 holds
@@ -36,7 +37,9 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// v10 (v7.9 ticket 32) may hold a pad or key's hard press (a note with direction 1).
 /// v11 (v7.9 ticket 107) may hold `agent-knob:` (an Effort or Model knob); older files have
 /// none.
-pub const MAPPINGS_VERSION: u64 = 11;
+/// v12 (v7.9 ticket 33) may hold `hold-to-talk` and the `pedal` input; older files have
+/// neither.
+pub const MAPPINGS_VERSION: u64 = 12;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -656,6 +659,7 @@ fn settings(config: &Config) -> Value {
         "start_flow": config.start_flow,
         "env": pairs_json(&config.env),
         "spoken": look.spoken,
+        "flow_shortcut": config.flow_shortcut,
     })
 }
 fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
@@ -668,6 +672,7 @@ fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
         "start_flow",
         "env",
         "spoken",
+        "flow_shortcut",
     ])?;
     let env = pairs(at, "env")?;
     // v7.9 ticket 44: v1 files have no spoken feedback (all off).
@@ -710,6 +715,20 @@ fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
     }
     look.spoken = spoken;
     config.start_flow = at.bool("start_flow")?;
+    // v7.9 ticket 33: older files have no Flow shortcut recorded.
+    config.flow_shortcut = match at.int::<u64>("version")? >= 3 {
+        true => (at.list("flow_shortcut")?.iter())
+            .map(|key| {
+                (key.as_str().map(str::to_owned))
+                    .ok_or_else(|| at.err("flow_shortcut", "a key name is text"))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        false => Vec::new(),
+    };
+    at.check(
+        "flow_shortcut",
+        mappings::flow_shortcut_valid(&config.flow_shortcut),
+    )?;
     config.env = env;
     Ok(())
 }
@@ -2794,7 +2813,19 @@ mod tests {
             ),
             (good.replace("\"EDITOR\"", "\"1BAD\""), "env"),
             (good.replace("\"seen_7_7\"", "\"seen_77\""), "seen_77"),
-            (good.replace("\"version\": 2", "\"version\": 3"), "version"),
+            (good.replace("\"version\": 3", "\"version\": 4"), "version"),
+            // v7.9 ticket 33: Flow's shortcut is keyboard keys a shortcut can hold.
+            (
+                good.replace(
+                    "\"flow_shortcut\": []",
+                    "\"flow_shortcut\": [\"MouseLeft\"]",
+                ),
+                "flow_shortcut",
+            ),
+            (
+                good.replace("\"flow_shortcut\": []", "\"flow_shortcut\": [\"Hyper\"]"),
+                "flow_shortcut",
+            ),
             (
                 good.replace("\"spoken\": []", "\"spoken\": [\"prompts\"]"),
                 "spoken",

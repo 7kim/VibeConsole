@@ -218,6 +218,9 @@ pub enum Action {
     Playwright(Playwright),
     /// Start Wispr Flow when it is not running; repair (quit and reopen) it once when it is.
     Flow,
+    /// v7.9 ticket 33: hold Flow's recorded push-to-talk shortcut while the control is held.
+    /// The session holds it on the keyboard; the worker never runs it.
+    HoldToTalk,
     /// v7 ticket 15: bring Orca's tab for `agent` working in `folder` to the front. The
     /// terminal handle is looked up at press time, so a restarted agent is still found.
     OrcaJump {
@@ -835,6 +838,14 @@ impl Action {
     pub fn flow(&self) -> bool {
         *self == Self::Flow
     }
+    /// How a mapping with this action behaves: Hold to talk (v7.9 ticket 33) is held while
+    /// its control is; every other action fires on the press (Trigger).
+    pub fn behavior(&self) -> crate::mappings::Behavior {
+        match self {
+            Self::HoldToTalk => crate::mappings::Behavior::Hold,
+            _ => crate::mappings::Behavior::Trigger,
+        }
+    }
     /// Agents this action sends to or starts (for clearing their finished state).
     pub fn agents(&self) -> Vec<&str> {
         match self {
@@ -1165,6 +1176,7 @@ impl Action {
             Self::HerdrFocus(name) => format!("herdr-focus:{name}"),
             Self::TmuxJump(window) => format!("tmux-jump:{window}"),
             Self::Flow => "flow".into(),
+            Self::HoldToTalk => "hold-to-talk".into(),
             Self::OpenVibeConsole => "open-vibeconsole".into(),
         }
     }
@@ -1331,6 +1343,7 @@ impl Action {
             "microphone-mute" => Self::MicrophoneMute,
             // Mappings saved before the merge used separate start and repair actions.
             "flow" | "flow-start" | "flow-repair" => Self::Flow,
+            "hold-to-talk" => Self::HoldToTalk,
             "open-vibeconsole" => Self::OpenVibeConsole,
             _ if value.starts_with("app:") => Self::Application(value[4..].into()),
             _ if value.starts_with("app-toggle:minimize+hold-quit:") => {
@@ -1512,6 +1525,7 @@ impl Action {
             Self::HerdrFocus(name) => format!("herdr: focus agent {name}"),
             Self::TmuxJump(window) => format!("tmux: go to agent {window}"),
             Self::Flow => "Start or repair Wispr Flow".into(),
+            Self::HoldToTalk => "Hold to talk (Wispr Flow)".into(),
             Self::OpenVibeConsole => "Open VibeConsole".into(),
             Self::Shortcut => "Keyboard shortcut".into(),
         }
@@ -1628,6 +1642,10 @@ fn flow_launcher() -> Result<Option<String>> {
                 .is_some_and(|n| n == "wispr-flow.desktop")
         })
         .map(|(_, path)| path))
+}
+/// v7.9 ticket 33: whether Wispr Flow's app is running now (read from /proc; never started).
+pub fn flow_running() -> Result<bool> {
+    Ok(!flow_processes()?.0.is_empty())
 }
 pub fn flow_installed() -> Result<bool> {
     Ok(flow_launcher()?.is_some())
@@ -3921,7 +3939,7 @@ pub const UPDATES: [(&str, &str); 2] = [
 /// v7 ticket 141: every action as it is saved, with one example and what it does, for
 /// `vibeconsole describe` and the VibeConsole skills. `<US>` stands for the unit separator
 /// that joins steps. A test parses every example and checks the skills list each family.
-pub const ACTION_FORMS: [(&str, &str); 26] = [
+pub const ACTION_FORMS: [(&str, &str); 27] = [
     (
         "shortcut",
         "Press the keys in the keys field (a pad's default)",
@@ -3992,6 +4010,10 @@ pub const ACTION_FORMS: [(&str, &str); 26] = [
     ("microphone-mute", "Toggle the microphone mute"),
     ("flow", "Start or repair Wispr Flow"),
     (
+        "hold-to-talk",
+        "Hold to talk: holds Wispr Flow's push-to-talk shortcut (Settings) while held",
+    ),
+    (
         "open-vibeconsole",
         "Open VibeConsole: from the login service, the terminal session in a visible terminal",
     ),
@@ -4033,6 +4055,7 @@ impl Action {
             Self::Browser { .. } => "browser",
             Self::Playwright(_) => "playwright",
             Self::Flow => "flow",
+            Self::HoldToTalk => "hold-to-talk",
             Self::OpenVibeConsole => "open-vibeconsole",
             Self::OrcaJump { .. } => "orca-jump",
             Self::AppToggleQuit(_) => "app-toggle-quit",
@@ -6223,8 +6246,8 @@ mod forms_tests {
             assert_eq!(action.encode(), saved, "{example}");
             families.insert(action.family());
         }
-        // ponytail: 24 families (v7.9 ticket 25 added open-vibeconsole); a new Action breaks `family()`, then this count.
-        assert_eq!(families.len(), 24, "{families:?}");
+        // ponytail: 25 families (v7.9 ticket 33 added hold-to-talk); a new Action breaks `family()`, then this count.
+        assert_eq!(families.len(), 25, "{families:?}");
     }
 }
 

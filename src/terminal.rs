@@ -704,6 +704,8 @@ struct Terminal {
     flow_auto_repaired: bool,
     /// Whether Wispr Flow is installed (`actions::flow_installed`; tests fake it).
     flow_installed: fn() -> Result<bool>,
+    /// v7.9 ticket 33: whether Wispr Flow is running (`actions::flow_running`; tests fake it).
+    flow_running: fn() -> Result<bool>,
     /// Tests: act as a terminal run, though opened headless.
     #[cfg(test)]
     terminal_run: bool,
@@ -2172,6 +2174,10 @@ impl Terminal {
             flow_installed: crate::actions::flow_installed,
             #[cfg(test)]
             flow_installed: || Ok(false),
+            #[cfg(not(test))]
+            flow_running: crate::actions::flow_running,
+            #[cfg(test)]
+            flow_running: || Ok(false),
             #[cfg(test)]
             terminal_run: false,
             agent_places: Vec::new(),
@@ -3908,6 +3914,16 @@ impl Terminal {
                             "Start or repair Wispr Flow · output pauses meanwhile".into(),
                             Some(12),
                         ),
+                        one(
+                            format!(
+                                "Push-to-talk shortcut · {} (Hold to talk holds it)",
+                                match config.flow_shortcut.is_empty() {
+                                    true => "none recorded".into(),
+                                    false => config.flow_shortcut.join("+"),
+                                }
+                            ),
+                            Some(SETTING + 16),
+                        ),
                         // v7.8 ticket 25 (developer test 25: it was missing from this pane).
                         head("Sound"),
                         one(
@@ -5595,6 +5611,23 @@ impl Terminal {
         fired: Option<&Mapping>,
     ) -> Result<()> {
         if let Some(action) = fired.map(|m| m.action.clone()) {
+            // v7.9 ticket 33: the keyboard holds Flow's shortcut; the session only says so.
+            if action == crate::actions::Action::HoldToTalk {
+                if active {
+                    self.notice = format!(
+                        "{}: Listening… Wispr Flow types what you say; let go to stop.",
+                        self.name(pad)
+                    );
+                    if let Some(gamepad) = &mut self.gamepad
+                        && let Err(error) = gamepad.rumble(crate::status::Rumble::Short)
+                    {
+                        self.notice = stage("controller I/O")(error).to_string();
+                    }
+                } else if self.notice.contains("Listening…") {
+                    self.notice.clear();
+                }
+                return Ok(());
+            }
             if action != crate::actions::Action::Shortcut {
                 if active {
                     let agents = action
@@ -5732,8 +5765,37 @@ impl Terminal {
         Ok(())
     }
 
+    /// v7.9 ticket 33: why Hold to talk can't hold Flow's shortcut now, if it can't.
+    fn talk_refused(&self) -> Option<String> {
+        match mappings::load_config(&self.path) {
+            Err(error) => return Some(stage("file I/O")(error).to_string()),
+            Ok(c) if c.flow_shortcut.is_empty() => {
+                return Some("no Wispr Flow push-to-talk shortcut recorded; record it in 8 System › Wispr Flow › Push-to-talk shortcut".into());
+            }
+            // `with_gamepad`'s v7 ticket 112 rule: modifiers alone never reach this terminal.
+            Ok(c)
+                if self.own_focus.unwrap_or(self.configuring) && {
+                    let modifiers = &mappings::key_groups()[0].1;
+                    c.flow_shortcut.iter().all(|k| modifiers.contains(k))
+                } =>
+            {
+                return Some("not while VibeConsole's own window is in front: Flow's shortcut is only modifiers, which never reach it".into());
+            }
+            Ok(_) => {}
+        }
+        match (self.flow_running)() {
+            Ok(true) => None,
+            Ok(false) => Some(
+                "Wispr Flow isn't running; start it (8 System › Start or repair Wispr Flow)".into(),
+            ),
+            Err(error) => Some(format!(
+                "process: whether Wispr Flow is running is unknown: {error}"
+            )),
+        }
+    }
     /// The keyboard's mappings: the MIDI context's plus, with a controller open, the Xbox
     /// layout (saved buttons over the defaults), active beside any program.
+    /// v7.9 ticket 33: Hold to talk becomes a held shortcut of Flow's recorded keys.
     fn with_gamepad(&self, mappings: &[Mapping]) -> Result<Vec<Mapping>> {
         // v7 ticket 40: until a program is verified, MIDI pads stay out of the keyboard.
         let mut all = if self.context_verified && !self.akai_owned {
@@ -5743,6 +5805,21 @@ impl Terminal {
         };
         if self.gamepad.is_some() {
             all.extend(self.xbox_layout()?);
+        }
+        // v7.9 ticket 33: Hold to talk holds Flow's recorded shortcut, so the keyboard lets it
+        // go on release and on every transition like any held key. None recorded: it stays an
+        // action with no keys, refused at the press (`talk_refused`).
+        if all
+            .iter()
+            .any(|m| m.action == crate::actions::Action::HoldToTalk)
+        {
+            let keys = mappings::load_config(&self.path)?.flow_shortcut;
+            for m in all.iter_mut() {
+                if m.action == crate::actions::Action::HoldToTalk && !keys.is_empty() {
+                    m.action = crate::actions::Action::Shortcut;
+                    m.keys = keys.clone();
+                }
+            }
         }
         // v7 ticket 112: Shift, Ctrl, Alt or Super alone never type into VibeConsole. v7.7
         // ticket 208: with its own terminal's focus known, they are held back only while that
@@ -6787,6 +6864,10 @@ impl Terminal {
         if mapping.action == Action::Nothing {
             return Err("control has no action assigned".into());
         }
+        // v7.9 ticket 33: a tap can't hold Flow's shortcut while someone speaks.
+        if mapping.action == Action::HoldToTalk {
+            return Err("Hold to talk needs a control held down, not a tap".into());
+        }
         let control = mapping.control;
         let physical = Control {
             direction: 0,
@@ -6889,6 +6970,20 @@ impl Terminal {
                     }
                     continue;
                 }
+            }
+            // v7.9 ticket 33: Hold to talk with no shortcut recorded or Flow not running is
+            // refused before the keyboard sees the press: nothing is held (its release is then
+            // one whose press wasn't seen) and Flow isn't started.
+            if let Event::Press(pad) = &event
+                && self.output.is_some()
+                && self.wanted_run
+                && !self.suspended
+                && (self.fired(*pad)?)
+                    .is_some_and(|m| m.action == crate::actions::Action::HoldToTalk)
+                && let Some(why) = self.talk_refused()
+            {
+                self.notice = format!("{}: Hold to talk: {why}", self.name(*pad));
+                continue;
             }
             // v7 ticket 101: a prompt sequence is a trigger, so its release never reaches
             // `transition`; letting go here cancels a finished sequence's start-over hold.
@@ -8558,7 +8653,7 @@ Changing musical settings while running is unsupported.",
                                 if relative {
                                     "Turn ONE knob both ways to identify it."
                                 } else {
-                                    "Turn ONE knob slowly both ways to its stops."
+                                    "Turn ONE knob slowly both ways to its stops, or press a pedal a few times."
                                 }
                             } else {
                                 "Move ONE joystick axis to BOTH endpoints, then let it center."
@@ -11670,6 +11765,7 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
         13 => installer_menu(ui, path),
         14 => spoken_menu(ui, path),
         15 => hard_level_menu(ui, path),
+        16 => flow_shortcut_menu(ui, path),
         _ => presets_menu(ui, path),
     };
     if let Err(error) = result {
@@ -11678,6 +11774,38 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
     Ok(())
 }
 
+/// v7.9 ticket 33: 8 System › Wispr Flow › Push-to-talk shortcut. VibeConsole can't read
+/// Flow's own setting, so the user records the same shortcut here with the shortcut recorder;
+/// Hold to talk holds it. Clear removes it (Hold to talk then refuses, saying why).
+fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
+    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let now = match config.flow_shortcut.is_empty() {
+        true => "none recorded".to_owned(),
+        false => config.flow_shortcut.join("+"),
+    };
+    let title = format!(
+        "Push-to-talk shortcut: {now}\nVibeConsole can't read Wispr Flow's own setting: record the shortcut Flow uses for push-to-talk (Flow › Settings › Shortcuts). Hold to talk holds it while its control is held."
+    );
+    let rows = strings(&["Record or select the shortcut", "Clear", "Back"]);
+    config.flow_shortcut = match choose(ui, &title, &rows)? {
+        Some(0) => match shortcut(ui, &config.flow_shortcut)? {
+            Some(ShortcutInput::Selected(keys)) => keys,
+            Some(ShortcutInput::Recorded(steps)) => match steps.as_slice() {
+                [crate::actions::Step::Keys(keys)] => keys.clone(),
+                _ => {
+                    return Err(
+                        "validation: Flow's push-to-talk shortcut is one chord; record it again"
+                            .into(),
+                    );
+                }
+            },
+            None => return Ok(()),
+        },
+        Some(1) => Vec::new(),
+        _ => return Ok(()),
+    };
+    mappings::save_config(path, &config).map_err(stage("file I/O"))
+}
 /// v7.9 ticket 32: a level between the soft and the hard hits: the middle of the widest gap
 /// between them (above the softest of the two groups, at most the hardest's lowest hit).
 /// None until there are soft and hard hits, or when every hit reads 127 (Full Level).
@@ -16769,7 +16897,7 @@ fn family_rows(
 }
 
 /// v7.8 ticket 18: the word a family's star is saved under (`family:<word>`).
-const FAMILY_WORDS: [&str; 20] = [
+const FAMILY_WORDS: [&str; FAMILIES.len()] = [
     "shortcut",
     "app",
     "music",
@@ -16790,6 +16918,7 @@ const FAMILY_WORDS: [&str; 20] = [
     "fedora",
     "browser",
     "agent-knob",
+    "voice", // v7.9 ticket 33
 ];
 fn family_star(family: usize) -> String {
     format!("family:{}", FAMILY_WORDS[family])
@@ -17230,9 +17359,7 @@ fn shortcut_mapping(
     loop {
         let keys = match shortcut(ui, saved.map_or(&[], |m| &m.keys))? {
             Some(ShortcutInput::Selected(keys)) => keys,
-            Some(ShortcutInput::Recorded(steps))
-                if matches!(input, mappings::Input::Pad | mappings::Input::Piano) =>
-            {
+            Some(ShortcutInput::Recorded(steps)) if input.press() => {
                 return Mapping::new_action(pad, input, Action::Sequence(steps))
                     .map(Some)
                     .map_err(stage("validation"));
@@ -17498,6 +17625,24 @@ fn calibrate_motion(
         id,
         direction: 1,
     };
+    // v7.9 ticket 33: a control that only ever sent its lowest and highest values is offered
+    // as a pedal (a sustain pedal): a button, pressed at 64 or above.
+    if knob && message == crate::Message::Cc && values.iter().all(|v| *v == 0 || *v == 127) {
+        match question(
+            ui,
+            &format!(
+                "Observed CC{id} channel {channel}: only 0 and 127, its lowest and highest values, like a sustain pedal.\nA pedal is a button: pressed at 64 or above, released below. It takes any action a pad takes."
+            ),
+            &strings(&["Cancel", "Use it as a pedal", "It's a knob"]),
+        )? {
+            Some(1) => {
+                let label = format!("Pedal (CC{id} channel {channel})");
+                return Ok(Some((control, mappings::Input::Pedal, label)));
+            }
+            Some(2) => {}
+            _ => return Ok(None),
+        }
+    }
     if knob {
         if !values.windows(2).any(|v| v[1] > v[0]) || !values.windows(2).any(|v| v[1] < v[0]) {
             return Err("observe both knob directions before saving".into());
@@ -18346,18 +18491,21 @@ use vibeconsole_core::staged as stage;
 fn families(input: mappings::Input) -> Vec<usize> {
     let mut offered = match input {
         // v7.9 ticket 83: no 4; every command is held, so Terminal command (12) is the one.
-        mappings::Input::Pad | mappings::Input::Piano => vec![0, 1, 2, 3, 5, 8, 9, 10, 11, 12],
+        mappings::Input::Pad | mappings::Input::Piano | mappings::Input::Pedal => {
+            vec![0, 1, 2, 3, 5, 8, 9, 10, 11, 12]
+        }
         mappings::Input::Knob { .. } => vec![0, 2, 6, 7, 19], // v7.9 ticket 107: 19
         mappings::Input::RelativeKnob { .. } => vec![0, 2],
         mappings::Input::Joystick { .. } => vec![0],
     };
     offered.push(16); // v7.8 ticket 11: Mouse Actions, wherever a shortcut can go
     // v7.7 ticket 169: the families made in 0 AI hold press actions.
-    if matches!(input, mappings::Input::Pad | mappings::Input::Piano) {
+    if input.press() {
         offered.push(14);
         offered.push(15); // v7.7 ticket 182
         offered.push(17); // v7.8 ticket 12
         offered.push(18); // v7.8 ticket 14
+        offered.push(20); // v7.9 ticket 33: Voice
     }
     offered
 }
@@ -18388,12 +18536,13 @@ fn action_family(mapping: &Mapping) -> usize {
         Action::Media(_) | Action::SoundCombo(_) => 2,
         Action::System(_) => 17,
         Action::Browser { .. } | Action::Playwright(_) => 18,
+        Action::HoldToTalk => 20,
         action if action.audio() => 2,
         _ => 1, // launchers, hold to quit, Wispr Flow
     }
 }
 
-const FAMILIES: [&str; 20] = [
+const FAMILIES: [&str; 21] = [
     "Keyboard shortcut",
     "Launch application",
     "Music & Sound", // v7.8 ticket 10: was "Fedora system action" (volume and mute only)
@@ -18414,6 +18563,7 @@ const FAMILIES: [&str; 20] = [
     "Fedora System (updates, lock, suspend, Wi-Fi, Bluetooth, …)", // v7.8 ticket 12
     "Browser (Firefox, Google Chrome: tabs, open a URL)", // v7.8 ticket 14
     "Agent knob (/effort or /model per zone, typed while the agent waits)", // v7.9 ticket 107
+    "Voice (Hold to talk: Wispr Flow types while it's held)", // v7.9 ticket 33
 ];
 
 /// v7.9 ticket 21: a Mermaid mind map of the tabs, devices and action families, built from
@@ -18487,6 +18637,7 @@ fn mind_map() -> String {
         ("Knobs", knob),
         ("Relative knobs", relative),
         ("Joystick", joystick),
+        ("Pedal (sustain)", mappings::Input::Pedal), // v7.9 ticket 33
     ] {
         node(3, name);
         node(4, &offered(input));
@@ -19627,7 +19778,7 @@ fn change_input(
     };
     let page = match original.input {
         Input::Piano => 1,
-        Input::Knob { .. } | Input::RelativeKnob { .. } => 2,
+        Input::Knob { .. } | Input::RelativeKnob { .. } | Input::Pedal => 2,
         Input::Joystick { .. } => 3,
         Input::Pad if from.message == crate::Message::Button => 4,
         Input::Pad => 0,
@@ -19665,7 +19816,7 @@ fn change_input(
             )
             .into());
         }
-        if mapping.risky && !matches!(input, Input::Pad | Input::Piano) {
+        if mapping.risky && !input.press() {
             return Err(format!("validation: {what} fires after a one-second hold; only a pad, key or button can be held, not {name}").into());
         }
         if input == Input::Piano
@@ -19806,7 +19957,7 @@ fn settle(
                     3
                 } else {
                     return Err(format!(
-                        "validation: {name} is neither a knob of this program nor the joystick"
+                        "validation: {name} is neither a knob of this program nor the joystick; a pedal is learned on Learn a knob"
                     )
                     .into());
                 };
@@ -19921,6 +20072,10 @@ fn assignment_action(
             _ => "hold",
         };
         Mapping::new(pad, mappings::MOUSE_KEYS[row].0, behavior).map_err(stage("validation"))?
+    } else if family == 20 {
+        // v7.9 ticket 33: Hold to talk, the one voice action so far.
+        Mapping::new_action(pad, input, crate::actions::Action::HoldToTalk)
+            .map_err(stage("validation"))?
     } else if family == 18 {
         let Some(action) = browser_action(ui, path, saved.map(|m| &m.action))? else {
             return Ok(None);
@@ -19933,7 +20088,7 @@ fn assignment_action(
         };
         Mapping::new_action(pad, input, action).map_err(stage("validation"))?
     } else if family == 11 {
-        if !matches!(input, mappings::Input::Pad | mappings::Input::Piano) {
+        if !input.press() {
             return Err("validation: prompt sequences require a pad or piano press".into());
         }
         // v7 ticket 116: a saved sequence, or one built for this pad.
@@ -19997,7 +20152,7 @@ fn assignment_action(
         };
         mapping
     } else if family == 3 {
-        if !matches!(input, mappings::Input::Pad | mappings::Input::Piano) {
+        if !input.press() {
             return Err("validation: prompts require a pad or piano press".into());
         }
         let Some(action) = prompt_action(ui, path, saved.map(|m| &m.action), true)? else {
@@ -20005,7 +20160,7 @@ fn assignment_action(
         };
         Mapping::new_action(pad, input, action).map_err(stage("validation"))?
     } else if family == 4 || family == 12 {
-        if !matches!(input, mappings::Input::Pad | mappings::Input::Piano) {
+        if !input.press() {
             return Err("validation: commands require a pad or piano press".into());
         }
         let Some(action) = command_action(ui, saved.map(|m| &m.action))? else {
@@ -20013,7 +20168,7 @@ fn assignment_action(
         };
         Mapping::new_action(pad, input, action).map_err(stage("validation"))?
     } else if family == 5 {
-        if !matches!(input, mappings::Input::Pad | mappings::Input::Piano) {
+        if !input.press() {
             return Err("validation: sequences require a pad or piano press".into());
         }
         use crate::actions::Action::{PressSequence, Sequence};
@@ -20125,7 +20280,7 @@ fn review_assignment(
         mapping.feedback = saved.map(|m| m.feedback).unwrap_or_default();
         steps.push(Step::Feedback);
     }
-    let press = matches!(mapping.input, mappings::Input::Pad | mappings::Input::Piano);
+    let press = mapping.input.press();
     // Terminal commands and other risky actions still require a one-second hold; v7.9
     // ticket 78: so does a sequence that runs a saved sequence holding one.
     let library = mappings::load_config(path)
@@ -20988,6 +21143,13 @@ const TABS: [(&str, TabRows); 10] = [
                 Some((
                     12,
                     "Starts Flow if it is not running, or quits and reopens it once if it is, then checks it opened VibeConsole's keyboard. Output pauses meanwhile and resumes on success.",
+                )),
+            ),
+            (
+                "Push-to-talk shortcut",
+                Some((
+                    SETTING + 16,
+                    "Wispr Flow's push-to-talk shortcut, recorded once: Hold to talk holds it while its control is held.",
                 )),
             ),
             ("Sound", None),
@@ -25658,7 +25820,8 @@ mod tests {
             0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 19, 20, 21, 23, 24, 25,
         ];
         // v7.8 ticket 47: 13 is 3 Agents › Agent installer.
-        let settings = [0, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14].map(|row| SETTING + row);
+        // v7.9 ticket 33: 16 is 8 System › Wispr Flow › Push-to-talk shortcut.
+        let settings = [0, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 16].map(|row| SETTING + row);
         // Each agent, then Add agent, a hooks row per agent tool and Status lights; no prompts,
         // sequences or profiles, so each of those lists is its "New …" row.
         let agents = mappings::load_config(&dir.join("mappings.tsv"))
@@ -30453,6 +30616,7 @@ mod tests {
                 17 => vec![Enter, Enter],
                 18 => vec![Enter; 3], // v7.8 ticket 14: Firefox, New tab, fire when
                 19 => vec![Enter, Enter], // v7.9 ticket 107: Effort knob, the agent
+                20 => vec![Enter],    // v7.9 ticket 33: Hold to talk, fire when
                 // v7.8 ticket 11: Left click, then what a shortcut asks after its behaviour.
                 16 => match kind {
                     "pad" => vec![Enter; 3],  // click, hardware feedback, fire when
@@ -30483,7 +30647,9 @@ mod tests {
             deadzone: 1024,
             hysteresis: 128,
         };
-        let pressed = vec![0, 1, 2, 3, 5, 8, 9, 10, 11, 12, 16, 14, 15, 17, 18]; // v7.9 ticket 83: no 4
+        // v7.9 ticket 83: no 4. Ticket 33: 20 (Voice).
+        let pressed = vec![0, 1, 2, 3, 5, 8, 9, 10, 11, 12, 16, 14, 15, 17, 18, 20];
+        let pedal = Control { id: 64, ..knob };
         // (kind, learn page, control, motion, families offered)
         let kinds: Vec<(&str, usize, Control, Option<Input>, Vec<usize>)> = vec![
             (
@@ -30508,6 +30674,8 @@ mod tests {
                 vec![0, 2, 6, 7, 19, 16],
             ),
             ("joystick", 3, joystick, Some(stick), vec![0, 16]),
+            // v7.9 ticket 33: a pedal takes every family a pad takes.
+            ("pedal", 2, pedal, Some(Input::Pedal), pressed.clone()),
             ("Xbox button", 4, Control::button(0), None, pressed),
         ];
         // The favourite: Output mute on another pad.
@@ -39065,7 +39233,7 @@ mod tests {
     fn learn_a_knob_says_it_waits_for_a_lost_akai_and_learns_once_it_is_back() {
         let (dir, mut ui, _ran, _) = configure_session("learn-knob-waits");
         let waiting = "The Akai is disconnected; waiting for it to come back. Esc cancels.";
-        let normal = "Turn ONE knob slowly both ways to its stops.";
+        let normal = "Turn ONE knob slowly both ways to its stops, or press a pedal a few times.";
         ui.script = Some(Play {
             steps: VecDeque::from([
                 Step::Key(Key::Enter),                            // Absolute
@@ -39846,6 +40014,194 @@ mod tests {
         assert_eq!(said(&ui)[2], "claude needs input");
         assert_eq!(said(&ui).len(), 3, "{:?}", said(&ui));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 33: a pad set to Hold to talk holds Flow's recorded push-to-talk shortcut
+    /// on the (recording) keyboard while it's held and lets go on release and on pause, with a
+    /// "Listening" notice. No shortcut recorded, or Flow not running: refused with the reason,
+    /// nothing held, and Flow isn't started.
+    #[test]
+    fn hold_to_talk_holds_flows_shortcut_until_release_or_pause() {
+        use crate::actions::Action;
+        use evdev::KeyCode;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-talk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let pad = Control::from_note(10, 36).unwrap();
+        let talk = Mapping::new_action(pad, mappings::Input::Pad, Action::HoldToTalk).unwrap();
+        let mut config = mappings::Config::default();
+        config.mappings = vec![talk];
+        mappings::save_config(&path, &config).unwrap();
+        let mut ui = Terminal::open_mode(&path, true).unwrap();
+        ui.actions = crate::actions::Dispatcher::with(|action, _, _| {
+            panic!("Hold to talk runs no action: {action:?}")
+        });
+        ui.flow_running = || Ok(true);
+        ui.context_verified = true;
+        ui.wanted_run = true;
+        ui.suspended = false;
+        let start = |ui: &mut Terminal| {
+            ui.run_mappings = ui.context_mappings(&mappings::load_config(&path).unwrap().mappings);
+            ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
+            ui.reload_keyboard().unwrap();
+        };
+        let press = Event::Press(pad);
+        let release = Event::Release(pad, crate::ReleaseType::NoteOff);
+        let recorded = |ui: &Terminal| ui.output.as_ref().unwrap().recorded.clone();
+
+        // No shortcut recorded: refused, nothing held.
+        start(&mut ui);
+        ui.handle_events(vec![press.clone(), release.clone()])
+            .unwrap();
+        assert!(recorded(&ui).is_empty());
+        assert!(
+            ui.notice
+                .contains("Hold to talk: no Wispr Flow push-to-talk shortcut recorded")
+                && ui.notice.contains("8 System › Wispr Flow"),
+            "{}",
+            ui.notice
+        );
+
+        // Recorded (Ctrl+Shift, held in order), Flow running: held while the pad is.
+        config.flow_shortcut = vec!["Ctrl".into(), "Shift".into()];
+        mappings::save_config(&path, &config).unwrap();
+        start(&mut ui);
+        let (ctrl, shift) = (KeyCode::KEY_LEFTCTRL, KeyCode::KEY_LEFTSHIFT);
+        ui.handle_events(vec![press.clone()]).unwrap();
+        assert_eq!(recorded(&ui), [(ctrl, true), (shift, true)]);
+        assert!(ui.notice.contains("Listening"), "{}", ui.notice);
+        ui.handle_events(vec![release.clone()]).unwrap();
+        assert_eq!(
+            recorded(&ui),
+            [(ctrl, true), (shift, true), (shift, false), (ctrl, false)]
+        );
+        assert!(!ui.notice.contains("Listening"), "{}", ui.notice);
+
+        // Held through a pause: let go by the pause; the release after it sends nothing.
+        ui.handle_events(vec![press.clone()]).unwrap();
+        ui.pause("test").unwrap();
+        let after_pause = recorded(&ui);
+        assert_eq!(after_pause.len(), 8, "{after_pause:?}");
+        assert!(after_pause[6..].iter().all(|(_, down)| !down));
+        ui.handle_events(vec![release.clone()]).unwrap();
+        assert_eq!(recorded(&ui), after_pause);
+
+        // VibeConsole's own window in front: a modifier-only shortcut never reaches it, said.
+        ui.wanted_run = true;
+        ui.suspended = false;
+        ui.own_focus = Some(true);
+        start(&mut ui);
+        ui.handle_events(vec![press.clone(), release.clone()])
+            .unwrap();
+        assert_eq!(recorded(&ui), []);
+        assert!(
+            ui.notice.contains("own window is in front"),
+            "{}",
+            ui.notice
+        );
+        ui.own_focus = Some(false);
+
+        // Flow not running: refused, nothing held, Flow not started.
+        ui.flow_running = || Ok(false);
+        ui.wanted_run = true;
+        ui.suspended = false;
+        start(&mut ui);
+        ui.handle_events(vec![press, release]).unwrap();
+        assert!(recorded(&ui).is_empty());
+        assert!(
+            ui.notice.contains("Hold to talk: Wispr Flow isn't running"),
+            "{}",
+            ui.notice
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 33: 8 System › Wispr Flow › Push-to-talk shortcut records Flow's shortcut
+    /// with the shortcut recorder and saves it; Clear removes it. VibeConsole can't read
+    /// Flow's own setting, so the screen says to record the same one.
+    #[test]
+    fn flows_push_to_talk_shortcut_is_recorded_in_settings() {
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-ptt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let mut ui = Script {
+            // Record or select → Record shortcut → Use.
+            keys: [Enter, Down, Enter, Enter].into(),
+            recordings: [Ok(vec![crate::actions::Step::Keys(vec!["Shift".into()])])].into(),
+            ..Default::default()
+        };
+        setting(&mut ui, &path, 16).unwrap();
+        assert!(
+            ui.screens[0].contains("Push-to-talk shortcut: none recorded")
+                && ui.screens[0].contains("can't read"),
+            "{}",
+            ui.screens[0]
+        );
+        assert_eq!(
+            mappings::load_config(&path).unwrap().flow_shortcut,
+            ["Shift"]
+        );
+        ui.keys = [Down, Enter].into(); // Clear
+        setting(&mut ui, &path, 16).unwrap();
+        assert!(
+            ui.screens
+                .last()
+                .unwrap()
+                .contains("Push-to-talk shortcut: Shift")
+        );
+        assert!(
+            mappings::load_config(&path)
+                .unwrap()
+                .flow_shortcut
+                .is_empty()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 33: Learn a knob offers a control that only ever sent its lowest and
+    /// highest values (a sustain pedal) as a pedal: a button, pressed at 64 or above.
+    #[test]
+    fn learn_offers_a_pedal_for_a_control_that_only_sends_its_ends() {
+        use Key::*;
+        let mut ui = Script {
+            keys: [Down, Enter].into(), // Use it as a pedal
+            ..Default::default()
+        };
+        let samples = vec![
+            [0xb0, 64, 127],
+            [0xb0, 64, 0],
+            [0xb0, 64, 127],
+            [0xb0, 64, 0],
+        ];
+        let (control, input, label) = calibrate_motion(&mut ui, samples, true).unwrap().unwrap();
+        assert_eq!(input, mappings::Input::Pedal);
+        assert_eq!(
+            (control.message, control.id, control.direction),
+            (crate::Message::Cc, 64, 1)
+        );
+        assert_eq!(label, "Pedal (CC64 channel 1)");
+        assert!(
+            ui.screens[0].contains("only 0 and 127"),
+            "{}",
+            ui.screens[0]
+        );
+        // A knob turned through its travel is not offered as one.
+        let mut ui = Script {
+            keys: [Escape].into(),
+            ..Default::default()
+        };
+        let samples = vec![
+            [0xb0, 70, 0],
+            [0xb0, 70, 60],
+            [0xb0, 70, 127],
+            [0xb0, 70, 30],
+        ];
+        assert!(calibrate_motion(&mut ui, samples, true).unwrap().is_none());
+        assert!(!ui.screens[0].contains("pedal"), "{}", ui.screens[0]);
     }
 
     /// v7.9 ticket 44: 3 Agents › Spoken feedback switches each phrase and saves at once;

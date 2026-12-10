@@ -1,0 +1,45 @@
+{
+  "version": 12,
+  "vars": [],
+  "mappings": [
+    {
+      "context": 0,
+      "label": "Pedal (CC64 channel 1)",
+      "input": "pedal",
+      "message": "cc",
+      "channel": 1,
+      "id": 64,
+      "direction": 1,
+      "behavior": "hold",
+      "keys": null,
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "hold-to-talk",
+      "risky": false,
+      "status": false
+    },
+    {
+      "context": 0,
+      "label": "Bank A Pad 1",
+      "input": "pad",
+      "message": "note",
+      "channel": 10,
+      "id": 36,
+      "direction": 0,
+      "behavior": "hold",
+      "keys": null,
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "hold-to-talk",
+      "risky": false,
+      "status": false
+    }
+  ],
+  "profiles": [],
+  "lock": null,
+  "favourites": [],
+  "sequences": [],
+  "step_sequences": []
+}

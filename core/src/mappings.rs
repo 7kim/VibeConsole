@@ -84,8 +84,16 @@ pub enum Input {
         deadzone: u16,
         hysteresis: u16,
     },
+    /// v7.9 ticket 33 (mappings.json v12): a sustain pedal: a CC that is a press at 64 or
+    /// above and a release below. A button for every purpose.
+    Pedal,
 }
 impl Input {
+    /// A control pressed and released (a pad, a piano key, an Xbox button, or a pedal since
+    /// v7.9 ticket 33), not moved: it takes press actions and can be held to fire.
+    pub fn press(self) -> bool {
+        matches!(self, Self::Pad | Self::Piano | Self::Pedal)
+    }
     pub fn description(self) -> String {
         match self {
             Self::Pad => "Pad Note press/release".into(),
@@ -98,6 +106,7 @@ impl Input {
                 hysteresis,
                 ..
             } => format!("Joystick neutral {center}, region {deadzone}, hysteresis {hysteresis}"),
+            Self::Pedal => "Pedal: pressed at 64 or above".into(),
         }
     }
 }
@@ -115,6 +124,7 @@ impl fmt::Display for Input {
                 deadzone,
                 hysteresis,
             } => write!(f, "joystick:{center}:{min}:{max}:{deadzone}:{hysteresis}"),
+            Self::Pedal => f.write_str("pedal"),
         }
     }
 }
@@ -125,6 +135,7 @@ impl std::str::FromStr for Input {
         Ok(match fields.as_slice() {
             ["pad"] => Self::Pad,
             ["piano"] => Self::Piano,
+            ["pedal"] => Self::Pedal,
             ["knob", step] => Self::Knob {
                 step: step.parse()?,
             },
@@ -294,7 +305,7 @@ pub fn control_name(
 impl Mapping {
     /// Joysticks keep their observed axis/side label; other controls are named by position.
     pub fn name(&self, program: Option<&(u8, crate::feedback::Payload)>) -> String {
-        if matches!(self.input, Input::Joystick { .. }) {
+        if matches!(self.input, Input::Joystick { .. } | Input::Pedal) {
             return self.label.clone();
         }
         control_name(self.control, Some(self.input), self.context, program)
@@ -340,7 +351,8 @@ impl Mapping {
         mapping.risky = action.must_hold();
         mapping.action = action;
         mapping.keys.clear();
-        mapping.behavior = Behavior::Trigger;
+        // v7.9 ticket 33: Hold to talk holds Flow's shortcut while the control is held.
+        mapping.behavior = mapping.action.behavior();
         mapping.validate()?;
         Ok(mapping)
     }
@@ -360,7 +372,7 @@ impl Mapping {
             {
                 return Err("invalid keyboard shortcut behavior/keys".into());
             }
-        } else if self.behavior != Behavior::Trigger
+        } else if self.behavior != self.action.behavior()
             || !self.keys.is_empty()
             || self.feedback.enabled()
         {
@@ -396,6 +408,11 @@ impl Mapping {
             }
             Input::Piano => {
                 self.control.message == Message::Note && self.behavior != Behavior::Pulse
+            }
+            Input::Pedal => {
+                self.control.message == Message::Cc
+                    && self.control.direction == 1
+                    && self.behavior != Behavior::Pulse
             }
             Input::Knob { step } | Input::RelativeKnob { step } => {
                 self.control.message == Message::Cc
@@ -447,7 +464,7 @@ impl Mapping {
         if self.status && !self.action.observable() {
             return Err("status feedback needs an action with observable state".into());
         }
-        if self.risky && !matches!(self.input, Input::Pad | Input::Piano) {
+        if self.risky && !self.input.press() {
             return Err("only pad and piano presses can be risky".into());
         }
         if !valid || ((self.input != Input::Pad || self.context > 7) && self.feedback.enabled()) {
@@ -703,6 +720,9 @@ pub struct Config {
     pub idle: Settings,
     pub program_idle: std::collections::BTreeMap<u8, Settings>,
     pub start_flow: bool,
+    /// v7.9 ticket 33 (settings.json v3): Wispr Flow's push-to-talk shortcut, recorded by the
+    /// user (VibeConsole can't read Flow's). Empty: none recorded; Hold to talk refuses.
+    pub flow_shortcut: Vec<String>,
     /// Default working directory for agents (Settings); `${NAME}` allowed.
     pub agent_dir: Option<String>,
     /// Startup variables: exported into every tmux session and command VibeConsole starts.
@@ -3082,6 +3102,7 @@ impl Config {
             idle: Settings::default(),
             program_idle: std::collections::BTreeMap::new(),
             start_flow: false,
+            flow_shortcut: Vec::new(),
             agent_dir: None,
             env: Vec::new(),
             vars: Vec::new(),
@@ -3607,7 +3628,8 @@ pub(crate) fn parse_mapping_line(
         }
         Mapping::new(pad, shortcut, behavior)?
     } else {
-        if behavior != "trigger" || shortcut != "-" {
+        // v7.9 ticket 33: Hold to talk is held while its control is.
+        if behavior != action.behavior().to_string() || shortcut != "-" {
             return Err("invalid action shortcut/behavior fields".into());
         }
         Mapping::new_action(pad, line.split('\t').nth(2).unwrap().parse()?, action)?
@@ -4519,6 +4541,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         idle,
         program_idle,
         start_flow,
+        flow_shortcut: Vec::new(),
         agent_dir,
         env,
         vars,
@@ -4745,6 +4768,23 @@ fn layer_button_free(config: &Config) -> Result<()> {
     .into())
 }
 
+/// v7.9 ticket 33: Flow's push-to-talk shortcut is none, or keys as a shortcut saves them
+/// (no mouse buttons or wheel: it is held on the keyboard).
+pub fn flow_shortcut_valid(keys: &[String]) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    if parse_shortcut(&keys.join("+"))? != keys
+        || keys.iter().any(|k| MOUSE_KEYS.iter().any(|(m, _)| m == k))
+    {
+        return Err(format!(
+            "Wispr Flow push-to-talk shortcut {:?}: keyboard keys only, as Select keys names them",
+            keys.join("+")
+        )
+        .into());
+    }
+    Ok(())
+}
 /// v7.9 ticket 27: a button's hold and double-tap fit its tap. Not on a layer button. The
 /// tap of a button with either is sent as one quick press after the decision, so a saved tap
 /// that holds its keys or needs the one-second hold (risky) is refused, naming the button.
@@ -4766,6 +4806,16 @@ fn presses_fit(config: &Config) -> Result<()> {
                 Some(name) => format!("{} (profile {name})", program_label(m.context)),
                 None => program_label(m.context),
             };
+            // v7.9 ticket 33: a double press belongs to Flow's own hands-free mode.
+            if press == crate::gamepad::Press::Double
+                && m.action == crate::actions::Action::HoldToTalk
+            {
+                return Err(format!(
+                    "{}: Hold to talk can't be a double-tap: Wispr Flow takes a double press as hands-free ({place})",
+                    button.label()
+                )
+                .into());
+            }
             if crate::gamepad::is_layer_key(button, &config.tuning.layers) {
                 return Err(format!(
                     "{} is a layer button: it takes no {what} ({place})",
@@ -4849,6 +4899,7 @@ pub(crate) fn mapping_line(mapping: &Mapping) -> Result<String> {
 const CONFIG_VERSION: u32 = 34;
 pub fn serialize_config(config: &Config) -> Result<String> {
     config.idle.validate()?;
+    flow_shortcut_valid(&config.flow_shortcut)?;
     layer_button_free(config)?;
     presses_fit(config)?;
     step_sequences_fit(config)?;
@@ -7849,5 +7900,33 @@ mod symbol_tests {
             );
         }
         assert!(symbol_keys(None).1.unwrap().contains("couldn't be read"));
+    }
+
+    /// v7.9 ticket 33: Hold to talk can't be a button's double-tap (Flow's hands-free), nor
+    /// share a button with one (it holds its keys while pressed).
+    #[test]
+    fn hold_to_talk_never_meets_a_double_tap() {
+        use crate::gamepad::{Press, with_press};
+        let a = crate::Control::button(0);
+        let talk = |control| {
+            super::Mapping::new_action(
+                control,
+                super::Input::Pad,
+                crate::actions::Action::HoldToTalk,
+            )
+            .unwrap()
+        };
+        let mut config = super::Config::default();
+        config.mappings = vec![talk(with_press(a, Press::Double))];
+        let error = super::serialize_config(&config).unwrap_err().to_string();
+        assert!(
+            error.contains("Hold to talk can't be a double-tap"),
+            "{error}"
+        );
+        let mut shift = super::Mapping::new(a, "Shift", "tap").unwrap();
+        shift.control = with_press(a, Press::Double);
+        config.mappings = vec![talk(a), shift];
+        let error = super::serialize_config(&config).unwrap_err().to_string();
+        assert!(error.contains("holds its keys while pressed"), "{error}");
     }
 }
