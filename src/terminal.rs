@@ -629,6 +629,8 @@ struct Terminal {
     guide: crate::gamepad::Guide,
     /// v7.9 ticket 27: buttons with a hold or double-tap deciding which.
     taps: crate::gamepad::Taps,
+    /// v7.9 ticket 28: the hold and double-tap times with no controller (read on a pad press).
+    tap_times: (u16, u16),
     /// v7.9 ticket 44: spoken feedback: the switches on (from the config), the queue, the
     /// `spd-say` in flight, and what was last heard of each thing it speaks about.
     spoken: Vec<String>,
@@ -2136,6 +2138,7 @@ impl Terminal {
             last_focus: None,
             guide: crate::gamepad::Guide::default(),
             taps: crate::gamepad::Taps::default(),
+            tap_times: (400, 300),
             spoken: Vec::new(),
             speech: crate::status::Speech::default(),
             speaker: None,
@@ -8430,23 +8433,11 @@ impl Terminal {
                 .is_some_and(|p| p.is_layer_key(control)) => {}
             // v7.9 ticket 27: a button with a hold or double-tap decides after the press;
             // Detect and Learn see every press as it is.
-            crate::gamepad::Change::Event(event) if !(self.detecting || self.speed.is_some()) => {
-                let mapped = match &event {
-                    Event::Press(c) if crate::gamepad::takes_presses(*c) => {
-                        let press = |p| crate::gamepad::with_press(*c, p);
-                        (
-                            self.fired(press(crate::gamepad::Press::Hold))?.is_some(),
-                            self.fired(press(crate::gamepad::Press::Double))?.is_some(),
-                        )
-                    }
-                    _ => (false, false),
-                };
-                let events = self.taps.event(&event, Instant::now(), |_| mapped);
+            crate::gamepad::Change::Event(event) => {
+                let events = self.gestures(event)?;
                 self.handle_events(events)?
             }
-            crate::gamepad::Change::Event(event) | crate::gamepad::Change::TriggerAction(event) => {
-                self.handle_events(vec![event])?
-            }
+            crate::gamepad::Change::TriggerAction(event) => self.handle_events(vec![event])?,
             crate::gamepad::Change::Connected(name) => {
                 self.xbox_link =
                     (self.gamepad.as_ref()).map_or_else(String::new, |p| link_text(&p.details()));
@@ -8463,6 +8454,51 @@ impl Terminal {
             }
         }
         Ok(())
+    }
+    /// v7.9 ticket 27 (28: Akai pads and keys too): a button or note with a hold or
+    /// double-tap mapped decides after the press; Detect and Learn see every press as it is.
+    fn gestures(&mut self, event: Event) -> Result<Vec<Event>> {
+        if self.detecting || self.speed.is_some() {
+            return Ok(vec![event]);
+        }
+        let mapped = match &event {
+            Event::Press(c) if crate::gamepad::takes_presses(crate::gamepad::decides_as(*c)) => {
+                let press = |p| crate::gamepad::with_press(crate::gamepad::decides_as(*c), p);
+                (
+                    self.fired(press(crate::gamepad::Press::Hold))?.is_some(),
+                    self.fired(press(crate::gamepad::Press::Double))?.is_some(),
+                )
+            }
+            _ => (false, false),
+        };
+        // Ticket 28: with no controller, a pad's times are the saved ones, read once a press.
+        if mapped != (false, false) && self.gamepad.is_none() {
+            let tuning = mappings::load_config(&self.path)
+                .map_err(stage("file I/O"))?
+                .tuning;
+            self.tap_times = (tuning.hold_ms, tuning.double_ms);
+        }
+        Ok(self.taps.event(&event, Instant::now(), |_| mapped))
+    }
+    /// One MIDI message from the Akai once program changes are dealt with: knobs and the
+    /// joystick, then a note (through its tap, hold and double-tap, ticket 28).
+    fn midi_message(&mut self, message: [u8; 3]) -> Result<()> {
+        for dialed in self.motion.dial(message, Instant::now()) {
+            self.dialed(dialed);
+        }
+        let mut events = match self.motion.observe(message) {
+            Ok(events) => events,
+            Err(error) => {
+                self.pause("knob or joystick event rejected")?;
+                self.error = error.to_string();
+                Vec::new()
+            }
+        };
+        if let Some(event) = self.note_event(message) {
+            self.akai_used(&event);
+            events.extend(self.gestures(event)?);
+        }
+        self.handle_events(events)
     }
     fn tick(&mut self) -> Result<()> {
         if self.stop.load(Ordering::Relaxed) {
@@ -8707,22 +8743,7 @@ impl Terminal {
                 }
                 self.error = "Program Change observed: preset transition unverified; select matching /prog-select to continue; no release inferred.".into();
             }
-            for dialed in self.motion.dial(message, Instant::now()) {
-                self.dialed(dialed);
-            }
-            let mut events = match self.motion.observe(message) {
-                Ok(events) => events,
-                Err(error) => {
-                    self.pause("knob or joystick event rejected")?;
-                    self.error = error.to_string();
-                    Vec::new()
-                }
-            };
-            if let Some(event) = self.note_event(message) {
-                self.akai_used(&event);
-                events.push(event);
-            }
-            self.handle_events(events)?;
+            self.midi_message(message)?;
         }
         // Xbox controllers (v7 ticket 07): buttons take the same path as MIDI events.
         while let Some(change) = self
@@ -8755,9 +8776,10 @@ impl Terminal {
         }
         self.speak_changes();
         self.speak_next();
-        // v7.9 ticket 27: holds reached and double-tap waits over.
-        let (hold, double) =
-            (self.gamepad.as_ref()).map_or((400, 300), |p| (p.tuning.hold_ms, p.tuning.double_ms));
+        // v7.9 ticket 27: holds reached and double-tap waits over. Ticket 28: without a
+        // controller (an Akai pad deciding), the saved times.
+        let (hold, double) = (self.gamepad.as_ref())
+            .map_or(self.tap_times, |p| (p.tuning.hold_ms, p.tuning.double_ms));
         let decided = self.taps.tick(Instant::now(), hold, double);
         if !decided.is_empty() {
             self.handle_events(decided)?;
@@ -15133,7 +15155,7 @@ fn tuning_items(ui: &impl Ui, config: &mappings::Config) -> Vec<String> {
         },
         // v7.9 ticket 27
         format!(
-            "Hold time: {} ms (a button's hold fires after it)",
+            "Hold time: {} ms (a button or pad's hold fires after it)",
             tuning.hold_ms
         ),
         format!(
@@ -15442,7 +15464,7 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
         Some(choice @ (18 | 19)) => {
             let (title, now, range) = if choice == 18 {
                 (
-                    "Hold time in milliseconds (200–900): a button with a hold, held this long, does its hold",
+                    "Hold time in milliseconds (200–900): a button or pad with a hold, held this long, does its hold",
                     tuning.hold_ms,
                     mappings::HOLD_MS,
                 )
@@ -21163,7 +21185,7 @@ fn configure_steps(
             None
         };
         let mut chose_default = false;
-        let (pad, pad_context) = if let Some(learned) = learned {
+        let (mut pad, pad_context) = if let Some(learned) = learned {
             learned
         } else {
             let favourites = mappings::load_config(path)
@@ -21369,7 +21391,7 @@ fn configure_steps(
             }
             continue;
         }
-        let saved = current
+        let mut saved = current
             .iter()
             .find(|m| m.context == pad_context && m.control == pad)
             .cloned();
@@ -21400,17 +21422,45 @@ fn configure_steps(
             }
         }
         // Learning an assigned control replaces it only after an explicit choice (ticket 05).
-        if action != 5 // editing asks nothing; learning an assigned control asks first
-            && saved.is_some()
-            && question(
-                ui,
-                &format!(
+        // v7.9 ticket 28: an assigned pad or key may take a hold or a double-tap instead.
+        if action != 5 && saved.is_some() {
+            use crate::gamepad::{Press, with_press};
+            let note = pad.message == crate::Message::Note;
+            let presses = match note && crate::gamepad::takes_presses(pad) {
+                true => [
+                    (Press::Hold, "Give it a hold"),
+                    (Press::Double, "Give it a double-tap"),
+                ]
+                .map(|(press, name)| {
+                    let control = with_press(pad, press);
+                    let now = (current.iter())
+                        .find(|m| m.context == pad_context && m.control == control)
+                        .map_or_else(|| "unassigned".into(), Mapping::action_label);
+                    (control, format!("{name} ({now})"))
+                })
+                .to_vec(),
+                false => Vec::new(),
+            };
+            let mut options = strings(&["Cancel", "Replace"]);
+            options.extend(presses.iter().map(|(_, row)| row.clone()));
+            let title = match presses.is_empty() {
+                true => format!(
                     "Already assigned: {existing}\nReplace it? Nothing changes until you save."
                 ),
-                &strings(&["Cancel", "Replace"]),
-            )? != Some(1)
-        {
-            continue;
+                false => format!(
+                    "Already assigned: {existing}\nReplace it, or give it a hold or double-tap? With either, a press waits to tell them apart (Hold time and Double-tap time in Xbox tuning set how long, for pads too). Nothing changes until you save."
+                ),
+            };
+            match question(ui, &title, &options)? {
+                Some(1) => {}
+                Some(i) if i >= 2 => {
+                    pad = presses[i - 2].0;
+                    saved = (current.iter())
+                        .find(|m| m.context == pad_context && m.control == pad)
+                        .cloned();
+                }
+                _ => continue,
+            }
         }
         let mut selected_family = saved.as_ref().map(action_family);
         let mut browsing_favourites = false;
@@ -23716,7 +23766,7 @@ mod tests {
         let row = |start: &str| rows.iter().position(|r| r.starts_with(start)).unwrap();
         assert_eq!(
             rows[row("Hold time")],
-            "Hold time: 400 ms (a button's hold fires after it)"
+            "Hold time: 400 ms (a button or pad's hold fires after it)"
         );
         ui.keys = [Right, Enter].into();
         tuning_choice(&mut ui, &path, row("Hold time")).unwrap();
@@ -29550,6 +29600,76 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 28: in a running session, an Akai pad with a tap, hold and double-tap
+    /// (MIDI note-on and note-off bytes, as the Akai sends them) fires each once and only its
+    /// own; a pad with one action still fires on the note-on, before any tick; hit hard, its
+    /// tap is the hard press and its hold the hold; no Xbox controller is open, so the saved
+    /// times decide.
+    #[test]
+    fn an_akai_pads_tap_hold_and_double_tap_fire_in_a_running_session() {
+        use crate::gamepad::{Press, with_press};
+        use evdev::KeyCode as K;
+        let (dir, mut ui, _ran, [_, down, ..]) = configure_session("pad-presses");
+        let path = dir.join("mappings.tsv");
+        let pad = Control::from_note(10, 40).unwrap();
+        let mut config = mappings::load_config(&path).unwrap();
+        for (press, key) in [
+            (Press::Tap, "F5"),
+            (Press::Hold, "F6"),
+            (Press::Double, "F7"),
+        ] {
+            let m = Mapping::new(with_press(pad, press), key, "tap").unwrap();
+            config.mappings.push(m);
+        }
+        let hard = vibeconsole_core::hard_press(pad);
+        config
+            .mappings
+            .push(Mapping::new(hard, "F8", "tap").unwrap());
+        mappings::save_config(&path, &config).unwrap();
+        ui.context_verified = true;
+        ui.run_mappings = ui.context_mappings(&config.mappings);
+        ui.reload_keyboard().unwrap();
+        assert!(ui.gamepad.is_none());
+        let (on, off) = ([0x99, 40, 60], [0x89, 40, 0]);
+        // What the pad sent (keys down) once the double-tap time is over.
+        let gesture = |ui: &mut Terminal, steps: &[([u8; 3], u64)]| {
+            let before = ui.output.as_ref().unwrap().recorded.len();
+            for &(message, wait) in steps {
+                ui.midi_message(message).unwrap();
+                std::thread::sleep(Duration::from_millis(wait));
+                ui.tick().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(350));
+            ui.tick().unwrap();
+            let recorded = &ui.output.as_ref().unwrap().recorded[before..];
+            (recorded.iter())
+                .filter(|(_, down)| *down)
+                .map(|(key, _)| *key)
+                .collect::<Vec<_>>()
+        };
+        // A single-action pad: its key goes down on the note-on itself.
+        let before = ui.output.as_ref().unwrap().recorded.len();
+        ui.midi_message([0x99, down.id, 100]).unwrap();
+        let recorded = &ui.output.as_ref().unwrap().recorded[before..];
+        assert_eq!(recorded.first(), Some(&(K::KEY_DOWN, true)));
+        ui.midi_message([0x89, down.id, 0]).unwrap();
+        assert_eq!(gesture(&mut ui, &[(on, 50), (off, 0)]), [K::KEY_F5]);
+        assert_eq!(gesture(&mut ui, &[(on, 500), (off, 0)]), [K::KEY_F6]);
+        let double = [(on, 50), (off, 100), (on, 50), (off, 0)];
+        assert_eq!(
+            gesture(&mut ui, &double),
+            [K::KEY_F7],
+            "the double-tap, not the tap"
+        );
+        // Hit hard: its tap is the hard press; held, the hold; no hard press then.
+        let hit = [0x99, 40, 127];
+        assert_eq!(gesture(&mut ui, &[(hit, 50), (off, 0)]), [K::KEY_F8]);
+        assert_eq!(gesture(&mut ui, &[(hit, 500), (off, 0)]), [K::KEY_F6]);
+        // A note-off with no note-on seen does nothing.
+        assert!(gesture(&mut ui, &[(off, 0)]).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 95: before any focus report from the terminal, the window extension's
     /// answer decides (from a new session's first tick, ticket 103): VibeConsole's own window in front, the D-pad and A drive a menu and fire
     /// no mapping; another window, they fire their mappings. A report (out) then overrides the
@@ -34169,6 +34289,51 @@ mod tests {
             "{meter}"
         );
         assert_eq!(config_bytes(&path), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 28: learning a pad that already has an action offers, beside Replace, its
+    /// hold and double-tap; the hold is saved beside the tap.
+    #[test]
+    fn learning_an_assigned_pad_offers_its_hold_and_double_tap() {
+        use crate::actions::{Action, System};
+        use crate::gamepad::{Press, with_press};
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-pad-press-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let pad = Control::from_note(10, 40).unwrap();
+        let mut current = vec![Mapping::new(pad, "F5", "tap").unwrap()];
+        mappings::save(&path, &current).unwrap();
+        let mut keys = vec![Enter, Down, Down, Enter]; // learn › Give it a hold
+        keys.extend(vec![Down; 13]); // Fedora System
+        keys.push(Enter);
+        keys.extend([Down, Down, Enter]); // Lock
+        keys.extend([Enter, Down, Enter]); // fire when pressed; save and finish
+        let mut ui = Script {
+            keys: keys.into(),
+            pads: [pad].into(),
+            ..Default::default()
+        };
+        configure(&mut ui, &path, &mut current).unwrap();
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
+        let asked = (ui.screens.iter())
+            .find(|s| s.starts_with("Already assigned:"))
+            .unwrap();
+        assert!(
+            asked.contains("F5")
+                && asked.contains("Give it a hold (unassigned)")
+                && asked.contains("Give it a double-tap (unassigned)"),
+            "{asked}"
+        );
+        let saved = mappings::load(&path).unwrap();
+        assert_eq!(saved.len(), 2);
+        let hold = saved
+            .iter()
+            .find(|m| m.control == with_press(pad, Press::Hold));
+        assert_eq!(hold.map(|m| &m.action), Some(&Action::System(System::Lock)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

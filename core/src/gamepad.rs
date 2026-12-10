@@ -141,8 +141,12 @@ impl Press {
 /// v7.9 ticket 27: a button that takes a hold and a double-tap. Not the triggers (their second
 /// action is the hard press), View and Menu (held, they pick programs; they fire on release)
 /// or the Xbox button (its own gesture; ticket 31). Layer buttons are refused with the config.
+/// Ticket 28: an Akai pad or piano key (a note) too.
 pub fn takes_presses(button: Control) -> bool {
     use gilrs::Button::*;
+    if button.message == crate::Message::Note {
+        return button.direction == 0;
+    }
     button.message == crate::Message::Button
         && button.direction == 0
         && BUTTONS.get(usize::from(button.id)).is_some_and(|(b, _)| {
@@ -174,13 +178,18 @@ pub fn with_press(button: Control, press: Press) -> Control {
 enum Deciding {
     /// Down since, waiting: the hold fires at the hold time; with a double-tap mapped, letting
     /// go waits for a second press.
+    /// `tap`: what its tap fires (ticket 28: a pad's hard press, hit hard).
     Down {
         since: std::time::Instant,
         hold: bool,
         double: bool,
+        tap: Control,
     },
     /// Let go, waiting for a second press until the double-tap time.
-    Up { at: std::time::Instant },
+    Up {
+        at: std::time::Instant,
+        tap: Control,
+    },
     /// Its hold or double-tap control is down; the button's release lets it go.
     Fired(Control),
     /// A transition cut it: its release does nothing.
@@ -207,41 +216,48 @@ impl Taps {
     ) -> Vec<Event> {
         let up = |c| Event::Release(c, ReleaseType::ButtonUp);
         match event {
-            Event::Press(c) if takes_presses(*c) => match self.buttons.get(c) {
-                Some(Deciding::Up { .. }) => {
-                    let double = with_press(*c, Press::Double);
-                    self.buttons.insert(*c, Deciding::Fired(double));
-                    vec![Event::Press(double)]
-                }
-                Some(_) => Vec::new(),
-                None => match mapped(*c) {
-                    (false, false) => vec![event.clone()],
-                    (hold, double) => {
-                        let since = now;
-                        self.buttons.insert(
-                            *c,
-                            Deciding::Down {
+            Event::Press(tap) if takes_presses(decides_as(*tap)) => {
+                let c = decides_as(*tap);
+                match self.buttons.get(&c) {
+                    Some(Deciding::Up { .. }) => {
+                        let double = with_press(c, Press::Double);
+                        self.buttons.insert(c, Deciding::Fired(double));
+                        vec![Event::Press(double)]
+                    }
+                    Some(_) => Vec::new(),
+                    None => match mapped(c) {
+                        (false, false) => vec![event.clone()],
+                        (hold, double) => {
+                            let (since, tap) = (now, *tap);
+                            let down = Deciding::Down {
                                 since,
                                 hold,
                                 double,
-                            },
-                        );
+                                tap,
+                            };
+                            self.buttons.insert(c, down);
+                            Vec::new()
+                        }
+                    },
+                }
+            }
+            Event::Release(c, _) | Event::UnmatchedRelease(c)
+                if self.buttons.contains_key(&decides_as(*c)) =>
+            {
+                let c = decides_as(*c);
+                match self.buttons.remove(&c) {
+                    Some(Deciding::Down {
+                        double: true, tap, ..
+                    }) => {
+                        self.buttons.insert(c, Deciding::Up { at: now, tap });
                         Vec::new()
                     }
-                },
-            },
-            Event::Release(c, _) | Event::UnmatchedRelease(c) if self.buttons.contains_key(c) => {
-                match self.buttons.remove(c) {
-                    Some(Deciding::Down { double: true, .. }) => {
-                        self.buttons.insert(*c, Deciding::Up { at: now });
-                        Vec::new()
-                    }
-                    Some(Deciding::Down { .. }) => vec![Event::Press(*c), up(*c)],
+                    Some(Deciding::Down { tap, .. }) => vec![Event::Press(tap), up(tap)],
                     Some(Deciding::Fired(fired)) => vec![up(fired)],
                     _ => Vec::new(),
                 }
             }
-            Event::DuplicatePress(c) if self.buttons.contains_key(c) => Vec::new(),
+            Event::DuplicatePress(c) if self.buttons.contains_key(&decides_as(*c)) => Vec::new(),
             _ => vec![event.clone()],
         }
     }
@@ -260,15 +276,16 @@ impl Taps {
                 events.push(Event::Press(hold));
                 true
             }
-            Deciding::Up { at } if after(at, double_ms) => {
-                events.push(Event::Press(*c));
-                events.push(Event::Release(*c, ReleaseType::ButtonUp));
+            Deciding::Up { at, tap } if after(at, double_ms) => {
+                events.push(Event::Press(tap));
+                events.push(Event::Release(tap, ReleaseType::ButtonUp));
                 false
             }
             _ => true,
         });
         events
     }
+
     /// A transition: a button still down does nothing more until let go; a double-tap wait
     /// ends with nothing fired.
     pub fn cancel(&mut self) {
@@ -277,6 +294,17 @@ impl Taps {
         for deciding in self.buttons.values_mut() {
             *deciding = Deciding::Inert;
         }
+    }
+}
+/// v7.9 ticket 28: the control a press decides its hold and double-tap on: a pad's hard press
+/// is the pad's (they ignore how hard it was); only its tap stays the hard press.
+pub fn decides_as(control: Control) -> Control {
+    match control.message == crate::Message::Note && control.direction == 1 {
+        true => Control {
+            direction: 0,
+            ..control
+        },
+        false => control,
     }
 }
 pub fn is_hard_trigger(control: Control) -> bool {
@@ -5261,6 +5289,71 @@ mod tests {
         }
         assert_eq!(hold.label(), "Xbox A hold");
         assert_eq!(double.label(), "Xbox A double-tap");
+        assert!(hold.validate().is_ok() && double.validate().is_ok());
+    }
+
+    /// v7.9 ticket 28: an Akai pad decides like a button: its tap, hold and double-tap each
+    /// fire once at their moment, a pad with only a tap fires on the note-on, a hard hit is
+    /// the hard press only as its tap, and a release with no note-on seen passes on.
+    #[test]
+    fn a_pads_tap_hold_and_double_tap_each_fire_once() {
+        use std::time::{Duration, Instant};
+        let at = Instant::now();
+        let ms = |n| at + Duration::from_millis(n);
+        let pad = Control::from_note(10, 36).unwrap();
+        let (hold, double) = (with_press(pad, Press::Hold), with_press(pad, Press::Double));
+        let off = |c| Event::Release(c, ReleaseType::NoteOff);
+        let up = |c| Event::Release(c, ReleaseType::ButtonUp);
+        let both = |_| (true, true);
+        let mut taps = Taps::default();
+        let tick = |taps: &mut Taps, n| taps.tick(ms(n), 400, 300);
+        // Only a tap: the note-on fires.
+        let on = Event::Press(pad);
+        assert_eq!(taps.event(&on, ms(0), |_| (false, false)), [on.clone()]);
+        assert_eq!(
+            taps.event(&off(pad), ms(50), |_| unreachable!()),
+            [off(pad)]
+        );
+        // The tap, once the double-tap time is over.
+        assert!(taps.event(&on, ms(1000), both).is_empty());
+        assert!(taps.event(&off(pad), ms(1100), both).is_empty());
+        assert_eq!(tick(&mut taps, 1400), [on.clone(), up(pad)]);
+        assert!(tick(&mut taps, 2000).is_empty(), "once");
+        // The hold at 400 ms, up on the note-off.
+        assert!(taps.event(&on, ms(3000), both).is_empty());
+        assert_eq!(tick(&mut taps, 3400), [Event::Press(hold)]);
+        assert!(tick(&mut taps, 3900).is_empty(), "once");
+        assert_eq!(taps.event(&off(pad), ms(4000), both), [up(hold)]);
+        // The double-tap on a second note-on within 300 ms; no tap.
+        assert!(taps.event(&on, ms(6000), both).is_empty());
+        assert!(taps.event(&off(pad), ms(6100), both).is_empty());
+        assert_eq!(taps.event(&on, ms(6350), both), [Event::Press(double)]);
+        assert!(tick(&mut taps, 7000).is_empty());
+        assert_eq!(taps.event(&off(pad), ms(7100), both), [up(double)]);
+        // Hit hard: its tap is the hard press; its hold and double-tap ignore how hard.
+        let hard = crate::hard_press(pad);
+        let hit = Event::Press(hard);
+        assert!(taps.event(&hit, ms(8000), both).is_empty());
+        assert!(taps.event(&off(hard), ms(8050), both).is_empty());
+        assert_eq!(tick(&mut taps, 8400), [hit.clone(), up(hard)]);
+        assert!(taps.event(&hit, ms(9000), both).is_empty());
+        assert_eq!(tick(&mut taps, 9400), [Event::Press(hold)]);
+        assert_eq!(taps.event(&off(hard), ms(9500), both), [up(hold)]);
+        assert!(taps.event(&on, ms(10000), both).is_empty());
+        assert!(taps.event(&off(pad), ms(10050), both).is_empty());
+        assert_eq!(taps.event(&hit, ms(10200), both), [Event::Press(double)]);
+        assert_eq!(taps.event(&off(hard), ms(10300), both), [up(double)]);
+        // Only a hard press mapped: the hit fires at once. A note-off with no note-on seen
+        // passes on (the keyboard ignores it).
+        assert_eq!(
+            taps.event(&hit, ms(11000), |_| (false, false)),
+            [hit.clone()]
+        );
+        assert_eq!(taps.event(&off(hard), ms(11050), both), [off(hard)]);
+        let unmatched = Event::UnmatchedRelease(pad);
+        assert_eq!(taps.event(&unmatched, ms(12000), both), [unmatched]);
+        assert_eq!(hold.label(), "Bank A Pad 1 hold");
+        assert_eq!(double.label(), "Bank A Pad 1 double-tap");
         assert!(hold.validate().is_ok() && double.validate().is_ok());
     }
 
