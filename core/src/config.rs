@@ -45,7 +45,9 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// neither, so the answer layer is its defaults.
 /// v14 (v7.9 ticket 15) adds `single_use`, the prompts that move to Done once sent; older
 /// files have none.
-pub const MAPPINGS_VERSION: u64 = 14;
+/// v15 (v7.9 ticket 28) may hold a pad or key's hold and double-tap (a note with direction 2
+/// or 3); older files have none.
+pub const MAPPINGS_VERSION: u64 = 15;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -1250,6 +1252,7 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
     // v7.9 ticket 27: holds and double-taps come with v7; an older file has every mapping a press.
     let allow_presses = at.int::<u64>("version")? >= 7;
     let allow_hard_notes = at.int::<u64>("version")? >= 10;
+    let allow_note_presses = at.int::<u64>("version")? >= 15;
     // v7.9 ticket 79: a file from before v9 loads newly held actions held.
     let hold_old = at.int::<u64>("version")? < 9;
     let read = |at: &Obj, key: &str| -> Result<Vec<mappings::Mapping>> {
@@ -1263,6 +1266,15 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
                 }
                 if !allow_presses && crate::gamepad::press_of(m.control).is_some() {
                     return Err(row.err("direction", "a hold or double-tap needs version 7"));
+                }
+                if !allow_note_presses
+                    && m.control.message == crate::Message::Note
+                    && crate::gamepad::press_of(m.control).is_some()
+                {
+                    return Err(row.err(
+                        "direction",
+                        "a pad or key's hold or double-tap needs version 15",
+                    ));
                 }
                 if !allow_hard_notes
                     && m.control == crate::hard_press(m.control)
@@ -2764,6 +2776,38 @@ mod tests {
         assert!(error.contains("single_use"), "{error}");
     }
 
+    /// v7.9 ticket 28: a pad's hold and double-tap round-trip in v15; a v14 file holding one
+    /// is refused naming the field.
+    #[test]
+    fn a_pads_hold_and_double_tap_need_version_15() {
+        use crate::gamepad::{Press, with_press};
+        let dir = folder("pad-presses");
+        let path = dir.join("mappings.tsv");
+        let pad = crate::Control::from_note(10, 36).unwrap();
+        let mut config = Config::default();
+        config.mappings = vec![
+            mappings::Mapping::new(pad, "F5", "tap").unwrap(),
+            mappings::Mapping::new(with_press(pad, Press::Hold), "F6", "tap").unwrap(),
+            mappings::Mapping::new(with_press(pad, Press::Double), "F7", "tap").unwrap(),
+        ];
+        mappings::save_config(&path, &config).unwrap();
+        assert_eq!(
+            mappings::load_config(&path).unwrap().mappings,
+            config.mappings
+        );
+        let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
+        let mut old: Value = serde_json::from_str(&text).unwrap();
+        old["version"] = json!(14);
+        fs::write(dir.join("mappings.json"), old.to_string()).unwrap();
+        super::forget(&dir.join("mappings.json"));
+        let error = mappings::load_config(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("hold or double-tap needs version 15"),
+            "{error}"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.8 ticket 47: agents.json v2 keeps the agent installer; a v1 file (none saved)
     /// loads Auto; an unknown method is refused by name and the last valid file stays.
     #[test]
@@ -3688,7 +3732,8 @@ mod tests {
     }
 
     /// Refactor groundwork (8 Dec 2026): every devices.json and mappings.json version that
-    /// VibeConsole shipped (its defaults, taken from git) and a full setup saved as mappings
+    /// VibeConsole shipped (its defaults, taken from git; from mappings v13 on, also a row of
+    /// what that version added) and a full setup saved as mappings
     /// v10 and devices v9 keep loading, and save back at today's versions unchanged. A version
     /// bump without its fixture fails here.
     #[test]

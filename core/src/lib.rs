@@ -184,7 +184,8 @@ impl Control {
         if !(1..=16).contains(&self.channel)
             || (self.message != Message::Button && self.id > 127)
             || match self.message {
-                Message::Note => ![0, 1].contains(&self.direction), // 1: hard press (ticket 32)
+                // 1: hard press (ticket 32); 2, 3: hold, double-tap (ticket 28)
+                Message::Note => !(0..=3).contains(&self.direction),
                 Message::Button => {
                     self.channel != 1
                         || !(self.direction == 0
@@ -222,10 +223,11 @@ impl Control {
                 self.direction
             );
         }
-        let hard = if self.direction == 1 {
-            " hard press"
-        } else {
-            ""
+        let hard = match (self.direction, gamepad::press_of(self)) {
+            (1, _) => " hard press",
+            (_, Some(gamepad::Press::Hold)) => " hold",
+            (_, Some(gamepad::Press::Double)) => " double-tap",
+            _ => "",
         };
         if Self::from_note(self.channel, self.id).is_some() {
             let bank = if self.id < 44 { 'A' } else { 'B' };
