@@ -797,6 +797,8 @@ pub struct Config {
     pub lock: Option<Lock>,
     /// v7 ticket 24: favourite mappings and profiles (`favourite_key`), listed first.
     pub favourites: Vec<String>,
+    /// v7.9 ticket 15 (mappings.json v14): prompts sent once, then moved to Done.
+    pub single_use: Vec<String>,
     /// v7 ticket 116 (config v25): prompt sequences saved by name, each its steps.
     pub sequences: Vec<(String, Vec<crate::actions::Action>)>,
     /// v7.9 ticket 13 (mappings.json v8): step sequences saved by name, used as a step.
@@ -3173,6 +3175,7 @@ impl Config {
             profiles: Vec::new(),
             lock: None,
             favourites: Vec::new(),
+            single_use: Vec::new(),
             sequences: Vec::new(),
             step_sequences: Vec::new(),
             look: Look {
@@ -4627,6 +4630,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         profiles,
         lock,
         favourites,
+        single_use: Vec::new(),
         sequences,
         step_sequences: Vec::new(), // the TSV never held them
         look,

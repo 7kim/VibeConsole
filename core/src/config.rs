@@ -43,7 +43,9 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// neither.
 /// v13 (v7.9 ticket 36) may hold `answer` and the answer layer (context 175); older files have
 /// neither, so the answer layer is its defaults.
-pub const MAPPINGS_VERSION: u64 = 13;
+/// v14 (v7.9 ticket 15) adds `single_use`, the prompts that move to Done once sent; older
+/// files have none.
+pub const MAPPINGS_VERSION: u64 = 14;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -1225,6 +1227,7 @@ fn mappings_json(config: &Config) -> Result<Value> {
             Some(mappings::Lock::Profile(name)) => name.as_str().into(),
         },
         "favourites": config.favourites,
+        "single_use": config.single_use,
         "sequences": sequences,
         "step_sequences": step_sequences,
     }))
@@ -1237,6 +1240,7 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
         "profiles",
         "lock",
         "favourites",
+        "single_use",
         "sequences",
         "step_sequences",
     ])?;
@@ -1375,6 +1379,22 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
     config.profiles = profiles;
     config.lock = lock;
     config.favourites = favourites;
+    // v7.9 ticket 15: prompt names, each a simple name in the prompts folder, once each.
+    config.single_use = match at.int::<u64>("version")? >= 14 {
+        true => at
+            .list("single_use")?
+            .iter()
+            .map(|n| match n.as_str() {
+                Some(n) if mappings::simple_name(n) => Ok(n.to_owned()),
+                _ => Err(at.err("single_use", "must be prompt names")),
+            })
+            .collect::<Result<Vec<_>>>()?,
+        false => Vec::new(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    if !config.single_use.iter().all(|n| seen.insert(n)) {
+        return Err(at.err("single_use", "names a prompt twice"));
+    }
     config.sequences = sequences;
     config.step_sequences = step_sequences;
     Ok(())
@@ -2710,6 +2730,38 @@ mod tests {
             mappings::load_config(&path).unwrap().dictation,
             mappings::Dictation::Flow
         );
+    }
+
+    /// v7.9 ticket 15: mappings.json v14 keeps which prompts are single use; a v13 file has
+    /// none; a name that could leave the prompts folder is refused naming the field.
+    #[test]
+    fn single_use_prompts_round_trip_and_older_files_have_none() {
+        let dir = folder("single-use");
+        let path = dir.join("mappings.tsv");
+        let mut config = Config::default();
+        config.single_use = vec!["fix-bug".into()];
+        mappings::save_config(&path, &config).unwrap();
+        let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
+        assert!(
+            text.contains("\"single_use\": [\n    \"fix-bug\"\n  ]"),
+            "{text}"
+        );
+        assert_eq!(
+            mappings::load_config(&path).unwrap().single_use,
+            ["fix-bug"]
+        );
+        let mut v13: Value = serde_json::from_str(&text).unwrap();
+        v13["version"] = json!(13);
+        v13.as_object_mut().unwrap().remove("single_use");
+        fs::write(dir.join("mappings.json"), v13.to_string()).unwrap();
+        super::forget(&dir.join("mappings.json"));
+        assert!(mappings::load_config(&path).unwrap().single_use.is_empty());
+        let mut bad: Value = serde_json::from_str(&text).unwrap();
+        bad["single_use"] = json!(["../x"]);
+        fs::write(dir.join("mappings.json"), bad.to_string()).unwrap();
+        super::forget(&dir.join("mappings.json"));
+        let error = mappings::load_config(&path).unwrap_err().to_string();
+        assert!(error.contains("single_use"), "{error}");
     }
 
     /// v7.8 ticket 47: agents.json v2 keeps the agent installer; a v1 file (none saved)

@@ -120,7 +120,7 @@ fn report(agent: String, state: &str, hook: bool) -> Result<()> {
     } else {
         agent
     };
-    report_named(&agent, state, hook, || session_hook(state))
+    report_named(&agent, state, hook, None, || session_hook(state))
 }
 
 /// `outside` reports a hook from a pane that is not the agent's own window as a session.
@@ -128,6 +128,7 @@ fn report_named(
     agent: &str,
     state: &str,
     hook: bool,
+    session_id: Option<&str>,
     outside: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     // v7.7 ticket 197: a hook reads only; the session moves an old mappings.tsv.
@@ -139,7 +140,33 @@ fn report_named(
     if hook && !own_window(pane_window().as_deref(), window) {
         return outside();
     }
-    write(agent, state)
+    write(agent, state)?;
+    // v7.9 ticket 15: best effort; only a single-use prompt's note loses its session id.
+    if let (Some(id), Ok(dir)) = (session_id, state_dir()) {
+        let _ = keep_last_session(&dir, agent, id);
+    }
+    Ok(())
+}
+
+/// v7.9 ticket 15: the session id of a named agent's latest hook event, kept so a
+/// single-use prompt's note can name the session it went to. Never the prompt or reply.
+fn keep_last_session(dir: &Path, agent: &str, id: &str) -> Result<()> {
+    if !crate::mappings::simple_name(agent) || !valid_session_id(id) {
+        return Err("invalid agent name or session id".into());
+    }
+    std::fs::create_dir_all(dir)?;
+    crate::actions::write_atomic(
+        &dir.join(format!("last-session-{agent}")),
+        &format!("{id}\n"),
+    )
+}
+/// The id `keep_last_session` kept for `agent`, if any and still valid.
+pub fn last_session_in(dir: &Path, agent: &str) -> Option<String> {
+    if !crate::mappings::simple_name(agent) {
+        return None;
+    }
+    let text = std::fs::read_to_string(dir.join(format!("last-session-{agent}"))).ok()?;
+    Some(text.trim_end().to_owned()).filter(|id| valid_session_id(id))
 }
 
 /// v7.9 ticket 03: the most a hook may send; PostToolUse carries the tool's output.
@@ -326,7 +353,9 @@ pub fn event_command(args: &[String]) -> Result<()> {
     let pane = std::env::var("ORCA_AGENT_PANE").ok();
     let session = || write_session(&dir, &event, pid, tool.program, pane.as_deref());
     let reported = match std::env::var(AGENT_ENV) {
-        Ok(agent) if !agent.is_empty() => report_named(&agent, event.state, true, session),
+        Ok(agent) if !agent.is_empty() => {
+            report_named(&agent, event.state, true, Some(&event.session_id), session)
+        }
         _ => session(),
     }
     .map_err(|e| format!("agent-event: recording the state: {e}"));
@@ -2295,6 +2324,20 @@ fn hooks(tool: Tool) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// v7.9 ticket 15: a named agent's last session id is kept and read back; a bad id or
+    /// a name that could leave the folder is neither written nor read.
+    #[test]
+    fn a_named_agents_last_session_id_is_kept() {
+        let dir = std::env::temp_dir().join(format!("vibeconsole-last-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(last_session_in(&dir, "claude"), None);
+        keep_last_session(&dir, "claude", "4f2a-b_9").unwrap();
+        assert_eq!(last_session_in(&dir, "claude").as_deref(), Some("4f2a-b_9"));
+        assert!(keep_last_session(&dir, "claude", "a/b").is_err());
+        assert!(keep_last_session(&dir, "../x", "ok").is_err());
+        assert_eq!(last_session_in(&dir, "../x"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     /// v7.8 ticket 50: a tool's last report keeps its state and its time; a file that isn't
     /// a state reads as none.
     #[test]

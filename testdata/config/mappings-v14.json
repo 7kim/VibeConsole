@@ -1,0 +1,48 @@
+{
+  "version": 14,
+  "vars": [],
+  "mappings": [
+    {
+      "context": 175,
+      "label": "Xbox X",
+      "input": "pad",
+      "message": "button",
+      "channel": 1,
+      "id": 2,
+      "direction": 0,
+      "behavior": "tap",
+      "keys": "Ctrl+C",
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "shortcut",
+      "risky": false,
+      "status": false
+    },
+    {
+      "context": 239,
+      "label": "Xbox Y",
+      "input": "pad",
+      "message": "button",
+      "channel": 1,
+      "id": 3,
+      "direction": 0,
+      "behavior": "trigger",
+      "keys": null,
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "answer",
+      "risky": false,
+      "status": false
+    }
+  ],
+  "profiles": [],
+  "lock": null,
+  "favourites": [],
+  "sequences": [],
+  "step_sequences": [],
+  "single_use": [
+    "fix-bug"
+  ]
+}
