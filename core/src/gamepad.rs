@@ -1853,6 +1853,99 @@ pub fn light_rule_installed() -> bool {
         .join(LIGHT_RULE_FILE)
         .exists()
 }
+/// v7.9 ticket 244: where the password-free driver switch lives: a root-owned folder (the
+/// user can't replace what runs as root) and polkit's actions folder.
+pub const HELPER_DIR: &str = "/usr/local/libexec/vibeconsole";
+pub const HELPER_POLICY: &str = "/usr/share/polkit-1/actions/org.vibeconsole.xbox-driver.policy";
+/// The helper pkexec runs without a password: [`HELPER_DIR`]`/xbox-driver`.
+pub fn driver_helper_path() -> std::path::PathBuf {
+    std::path::Path::new(HELPER_DIR).join("xbox-driver")
+}
+/// Whether the password-free switch is set up: the policy and its helper are both there.
+pub fn driver_helper_installed() -> bool {
+    std::path::Path::new(HELPER_POLICY).exists() && driver_helper_path().exists()
+}
+/// v7.9 ticket 244, run as root (`pkexec vibeconsole xbox-driver-helper <install|remove>`):
+/// install copies `exe` into `dir` with a helper that runs only that copy's `xbox-driver xpad`
+/// or `xbox-driver xone`, then writes `policy`: polkit lets an active local session run exactly
+/// that helper without a password (pkexec checks no arguments, so the helper checks them).
+/// The policy is written last; a failure removes whatever was written. Remove deletes all
+/// three. Errors name the stage.
+// ponytail: the copy is the VibeConsole installed at setup; setting up again refreshes it.
+pub fn driver_helper(
+    action: &str,
+    exe: &std::path::Path,
+    dir: &std::path::Path,
+    policy: &std::path::Path,
+) -> crate::Result<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let copy = dir.join("vibeconsole");
+    let helper = dir.join("xbox-driver");
+    // Every file is tried, the policy first; the first error is the one named.
+    let remove = || {
+        let mut first = Ok(());
+        for file in [policy, &helper, &copy] {
+            if let Err(e) = std::fs::remove_file(file)
+                && e.kind() != std::io::ErrorKind::NotFound
+                && first.is_ok()
+            {
+                first = Err(e);
+            }
+        }
+        let _ = std::fs::remove_dir(dir);
+        first
+    };
+    match action {
+        "install" => {}
+        "remove" => {
+            remove().map_err(|e| format!("xbox-driver-helper: remove: {e}"))?;
+            return Ok("Password-free Xbox driver switch removed".into());
+        }
+        _ => return Err("xbox-driver-helper: choose install or remove".into()),
+    }
+    let executable = |path: &std::path::Path| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+    };
+    let written = (|| -> std::result::Result<(), (&str, std::io::Error)> {
+        std::fs::create_dir_all(dir).map_err(|e| ("folder", e))?;
+        executable(dir).map_err(|e| ("folder", e))?;
+        let mut staged = copy.as_os_str().to_owned();
+        staged.push(".vibeconsole-tmp");
+        std::fs::copy(exe, &staged).map_err(|e| ("copy", e))?;
+        executable(staged.as_ref()).map_err(|e| ("copy", e))?;
+        std::fs::rename(&staged, &copy).map_err(|e| ("copy", e))?;
+        let script = format!(
+            "#!/bin/sh\n# Written by VibeConsole (7 Xbox › Xbox driver › Switch without a password).\n\
+             # pkexec runs it as root without a password, so it takes nothing but xpad or xone.\n\
+             case \"$#:$1\" in\n  1:xpad|1:xone) exec '{}' xbox-driver \"$1\" ;;\nesac\n\
+             echo 'xbox-driver: choose xpad or xone' >&2\nexit 2\n",
+            copy.display()
+        );
+        crate::actions::write_atomic(&helper, &script)
+            .map_err(|e| ("helper", std::io::Error::other(e.to_string())))?;
+        executable(&helper).map_err(|e| ("helper", e))?;
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE policyconfig PUBLIC\n \
+             \"-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN\"\n \
+             \"http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd\">\n\
+             <!-- Written by VibeConsole (7 Xbox › Xbox driver › Switch without a password). -->\n\
+             <policyconfig>\n  <vendor>VibeConsole</vendor>\n  <action id=\"org.vibeconsole.xbox-driver\">\n    \
+             <description>Switch the Xbox controller's driver (xpad or xone)</description>\n    \
+             <message>Switching the Xbox controller's driver</message>\n    <defaults>\n      \
+             <allow_any>no</allow_any>\n      <allow_inactive>no</allow_inactive>\n      \
+             <allow_active>yes</allow_active>\n    </defaults>\n    \
+             <annotate key=\"org.freedesktop.policykit.exec.path\">{}</annotate>\n  </action>\n</policyconfig>\n",
+            helper.display()
+        );
+        crate::actions::write_atomic(policy, &xml)
+            .map_err(|e| ("policy", std::io::Error::other(e.to_string())))
+    })();
+    if let Err((stage, e)) = written {
+        let _ = remove();
+        return Err(format!("xbox-driver-helper: {stage}: {e}; nothing was set up").into());
+    }
+    Ok("Password-free Xbox driver switch installed".into())
+}
 /// Whether xone's modules are installed for the running kernel (`modinfo` finds them).
 pub fn xone_installed(run: &mut dyn FnMut(&[&str]) -> crate::Result<String>) -> bool {
     run(&["modinfo", "-n", "xone_wired"]).is_ok_and(|path| !path.trim().is_empty())
@@ -4325,6 +4418,91 @@ mod tests {
         let mut never = |_: &[&str]| -> crate::Result<String> { panic!("nothing may run") };
         assert!(light_rule("chmod", &rules, &mut never).is_err());
         std::fs::remove_dir_all(&rules).unwrap();
+    }
+
+    /// v7.9 ticket 244: setup writes, in temp folders standing in for /usr/local/libexec and
+    /// polkit's actions: a 0755 copy of VibeConsole, a 0755 helper that runs only the copy's
+    /// `xbox-driver xpad|xone`, and a policy that lets only an active session run exactly that
+    /// helper without a password. Remove deletes all three; a failed write leaves none.
+    #[test]
+    fn driver_helper_installs_a_helper_that_takes_only_xpad_or_xone() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("vibeconsole-helper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("actions")).unwrap();
+        // The copied program says how it was run.
+        let exe = root.join("vibeconsole");
+        std::fs::write(&exe, "#!/bin/sh\necho \"ran $*\"\n").unwrap();
+        let dir = root.join("libexec/vibeconsole");
+        let policy = root.join("actions/org.vibeconsole.xbox-driver.policy");
+        let files = [
+            dir.join("vibeconsole"),
+            dir.join("xbox-driver"),
+            policy.clone(),
+        ];
+        driver_helper("install", &exe, &dir, &policy).unwrap();
+        for file in &files[..2] {
+            let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "{}", file.display());
+        }
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "the folder");
+        assert_eq!(
+            std::fs::read(&files[0]).unwrap(),
+            std::fs::read(&exe).unwrap()
+        );
+        let text = std::fs::read_to_string(&policy).unwrap();
+        for line in [
+            "<allow_any>no</allow_any>",
+            "<allow_inactive>no</allow_inactive>",
+            "<allow_active>yes</allow_active>",
+            &format!(
+                r#"<annotate key="org.freedesktop.policykit.exec.path">{}</annotate>"#,
+                files[1].display()
+            ),
+        ] {
+            assert!(text.contains(line), "{line} in {text}");
+        }
+        let helper = |args: &[&str]| {
+            let out = std::process::Command::new(&files[1])
+                .args(args)
+                .output()
+                .unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
+        };
+        assert_eq!(
+            helper(&["xone"]),
+            (Some(0), "ran xbox-driver xone\n".into())
+        );
+        assert_eq!(
+            helper(&["xpad"]),
+            (Some(0), "ran xbox-driver xpad\n".into())
+        );
+        for refused in [
+            &[][..],
+            &["xpad", "xone"],
+            &["xone; id"],
+            &["daemon"],
+            &["--help"],
+        ] {
+            assert_eq!(helper(refused), (Some(2), String::new()), "{refused:?}");
+        }
+        driver_helper("remove", &exe, &dir, &policy).unwrap();
+        assert!(files.iter().all(|f| !f.exists()), "removed");
+        // Policy can't be written (its folder is a file): nothing is left behind.
+        let blocked = root.join("blocked");
+        std::fs::write(&blocked, "").unwrap();
+        let error = driver_helper("install", &exe, &dir, &blocked.join("x.policy")).unwrap_err();
+        assert!(
+            error.to_string().starts_with("xbox-driver-helper: policy:"),
+            "{error}"
+        );
+        assert!(!dir.join("vibeconsole").exists() && !dir.join("xbox-driver").exists());
+        assert!(driver_helper("chmod", &exe, &dir, &policy).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Review fix: a trigger held through a transition doesn't fire again on jitter; it

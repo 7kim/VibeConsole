@@ -161,6 +161,10 @@ fn help(color: bool) -> String {
                     "xbox-light-rule",
                     "<install|remove>  The udev rule that lets you write xone's Xbox button light (as root)".into(),
                 ),
+                (
+                    "xbox-driver-helper",
+                    "<install|remove>  Let your session switch the driver without a password (as root)".into(),
+                ),
             ],
         ),
         (
@@ -383,6 +387,20 @@ fn main() -> Result<()> {
         println!("{done}");
         return Ok(());
     }
+    // v7.9 ticket 244: run as root by 7 Xbox › Xbox driver through pkexec.
+    if let [command, action] = &args[..]
+        && command == "xbox-driver-helper"
+    {
+        plain_output();
+        let done = vibeconsole_core::gamepad::driver_helper(
+            action,
+            &std::env::current_exe()?,
+            std::path::Path::new(vibeconsole_core::gamepad::HELPER_DIR),
+            std::path::Path::new(vibeconsole_core::gamepad::HELPER_POLICY),
+        )?;
+        println!("{done}");
+        return Ok(());
+    }
     if let Some(command) = args
         .first()
         .filter(|s| runtime::COMMANDS.contains(&s.as_str()))
@@ -581,6 +599,7 @@ mod tests {
                 "statusline",
                 "daemon",
                 "xbox-driver",
+                "xbox-driver-helper",
                 "--help",
                 "--version",
             ]);

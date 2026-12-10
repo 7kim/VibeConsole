@@ -401,6 +401,10 @@ trait Ui {
     fn light_rule(&self) -> bool {
         false
     }
+    /// v7.9 ticket 244: whether the password-free driver switch is set up.
+    fn driver_helper(&self) -> bool {
+        false
+    }
     fn learn_knob(&mut self) -> Result<Option<Learned>> {
         Err("knob learning unavailable".into())
     }
@@ -9132,6 +9136,9 @@ impl Ui for Terminal {
     fn light_rule(&self) -> bool {
         crate::gamepad::light_rule_installed()
     }
+    fn driver_helper(&self) -> bool {
+        crate::gamepad::driver_helper_installed()
+    }
     fn test_rumble(&mut self, tuning: &mappings::Tuning) -> Result<String> {
         let Some(pad) = self.gamepad.as_mut().filter(|p| !p.connected().is_empty()) else {
             return Ok("No controller connected: nothing played".into());
@@ -13898,7 +13905,16 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
                 link.unwrap_or(Link::Usb),
                 now.as_deref().unwrap_or("no controller connected")
             ),
-            &strings(&["xpad", "xone", "Back"]),
+            &strings(&[
+                "xpad",
+                "xone",
+                if ui.driver_helper() {
+                    "Password-free switching: on (Remove…)"
+                } else {
+                    "Switch without a password (set up once…)"
+                },
+                "Back",
+            ]),
             usize::from(now.as_deref() == Some("xone")),
         )?
         else {
@@ -13907,6 +13923,10 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
         let driver = match choice {
             0 => "xpad",
             1 => "xone",
+            2 => {
+                driver_helper_menu(ui)?;
+                continue;
+            }
             _ => return Ok(()),
         };
         if Some(driver) == now.as_deref() {
@@ -13930,8 +13950,13 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
         } else {
             "The controller headset stops working, and this controller has no Xbox button light on xpad."
         };
+        let asks = if ui.driver_helper() {
+            "This confirm is the only check"
+        } else {
+            "You're asked for your password"
+        };
         let confirm = format!(
-            "Switch the Xbox driver to {driver}? {warning} You're asked for your password; the choice stays after a reboot."
+            "Switch the Xbox driver to {driver}? {warning} {asks}; the choice stays after a reboot."
         );
         let yes = format!("Yes, switch to {driver}");
         if question(
@@ -13963,7 +13988,13 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
         .to_str()
         .ok_or("this program's path isn't text")?
         .to_owned();
-    let result = ui.run(&["pkexec", &exe, "xbox-driver", driver]);
+    // v7.9 ticket 244: once set up, pkexec runs the root-owned helper with no password.
+    let result = if ui.driver_helper() {
+        let helper = crate::gamepad::driver_helper_path();
+        ui.run(&["pkexec", &helper.to_string_lossy(), driver])
+    } else {
+        ui.run(&["pkexec", &exe, "xbox-driver", driver])
+    };
     let message = match result {
         Err(error) => format!(
             "Not switched: {}",
@@ -14037,6 +14068,59 @@ fn light_rule_menu(ui: &mut impl Ui) -> Result<()> {
             )
         }
         Ok(_) => "Light rule removed.".to_owned(),
+        Err(error) if error.to_string().contains("dismissed") => {
+            "Not changed: polkit: the password prompt was cancelled; nothing changed".to_owned()
+        }
+        Err(error) => format!("Not changed: {error}"),
+    };
+    choose(ui, &message, &strings(&["Back"]))?;
+    Ok(())
+}
+/// v7.9 ticket 244: set up (or remove) the password-free driver switch, after a question
+/// naming what it installs, as root through pkexec (`vibeconsole xbox-driver-helper`), which
+/// asks for the password this once.
+fn driver_helper_menu(ui: &mut impl Ui) -> Result<()> {
+    use crate::gamepad::{HELPER_DIR, HELPER_POLICY};
+    let (action, what, yes) = if ui.driver_helper() {
+        (
+            "remove",
+            format!(
+                "Ask for your password on every Xbox driver switch again? It removes {HELPER_DIR} \
+                 and {HELPER_POLICY}. You're asked for your password."
+            ),
+            "Yes, remove",
+        )
+    } else {
+        (
+            "install",
+            format!(
+                "Switch the Xbox driver without a password from now on? It installs, as root: a \
+                 copy of this VibeConsole and a helper that runs only its driver switch (xpad or \
+                 xone) in {HELPER_DIR}, and {HELPER_POLICY}, which lets your active session run \
+                 that helper without a password. You're asked for your password once. Set up \
+                 again after updating VibeConsole to refresh the copy."
+            ),
+            "Yes, set up",
+        )
+    };
+    if question(
+        ui,
+        &what,
+        &strings(&[yes, "Back (discard: nothing changes)"]),
+    )? != Some(0)
+    {
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?;
+    let exe = exe
+        .to_str()
+        .ok_or("this program's path isn't text")?
+        .to_owned();
+    let message = match ui.run(&["pkexec", &exe, "xbox-driver-helper", action]) {
+        Ok(_) if action == "install" => {
+            "Set up: Xbox driver switches now ask only here, with no password.".to_owned()
+        }
+        Ok(_) => "Removed: Xbox driver switches ask for your password again.".to_owned(),
         Err(error) if error.to_string().contains("dismissed") => {
             "Not changed: polkit: the password prompt was cancelled; nothing changed".to_owned()
         }
@@ -21719,6 +21803,8 @@ mod tests {
         /// v7.9 ticket 42: `gsettings get` answers (schema, key) → output; none: an error.
         gsettings: Option<fn(&str, &str) -> Option<String>>,
         rule: bool,
+        /// v7.9 ticket 244: password-free switching is set up.
+        helper: bool,
         /// v7.8 ticket 20: transitions run after a save (the session releases held keys).
         applied: usize,
         /// v7.8 ticket 24: each Test rumble asked for (strength, length).
@@ -21730,6 +21816,9 @@ mod tests {
         }
         fn light_rule(&self) -> bool {
             self.rule
+        }
+        fn driver_helper(&self) -> bool {
+            self.helper
         }
         fn xbox_audio(&self) -> (Option<&'static str>, String) {
             (self.driver, self.cards.clone())
@@ -21751,7 +21840,7 @@ mod tests {
         }
         fn run(&mut self, args: &[&str]) -> Result<String> {
             self.ran.push(args.join(" "));
-            if let ["pkexec", _, "xbox-driver", to] = args
+            if let ["pkexec", _, "xbox-driver", to] | ["pkexec", _, to @ ("xpad" | "xone")] = args
                 && self.switch_works
             {
                 self.driver = match *to {
@@ -31449,6 +31538,116 @@ mod tests {
         };
         settings_menu(&mut ui, &path).unwrap();
         assert!(ui.ran.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 244: with password-free switching set up, a switch runs `pkexec <helper>
+    /// xone` after the terminal confirm, which doesn't mention a password; without it, the
+    /// driver page offers the setup, which asks first and runs `pkexec <this program>
+    /// xbox-driver-helper install`; once set up, the same row removes it.
+    #[test]
+    fn xbox_driver_switch_needs_no_password_once_set_up() {
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-nopass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let driver_page = |then: &[Key]| {
+            let mut keys = vec![Down; 8];
+            keys.push(Enter); // Xbox tuning
+            keys.extend(vec![Down; 8]);
+            keys.push(Enter); // Xbox driver
+            keys.extend(then);
+            keys.push(Escape);
+            keys
+        };
+        let exe = std::env::current_exe().unwrap();
+        let helper = crate::gamepad::driver_helper_path();
+        // Set up: xone, Yes, Back from the result.
+        let mut ui = Script {
+            keys: driver_page(&[Down, Enter, Up, Enter, Enter]).into(),
+            driver: Some("xpad"),
+            switch_works: true,
+            helper: true,
+            ..Default::default()
+        };
+        settings_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert_eq!(
+            ui.ran,
+            [
+                "modinfo -n xone_wired".to_owned(),
+                format!("pkexec {} xone", helper.display())
+            ]
+        );
+        let confirm = (ui.screens.iter())
+            .find(|s| s.contains("Switch the Xbox driver to xone?"))
+            .unwrap();
+        assert!(!confirm.contains("password"), "{confirm}");
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.contains("Switched: xone holds the controller"))
+        );
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.contains("Password-free switching: on (Remove…)"))
+        );
+        // Not set up: the row sets it up, after a question naming what it installs.
+        let mut ui = Script {
+            keys: driver_page(&[Down, Down, Enter, Up, Enter, Enter, Escape]).into(),
+            driver: Some("xpad"),
+            ..Default::default()
+        };
+        settings_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.contains("Switch without a password (set up once…)"))
+        );
+        let question = (ui.screens.iter())
+            .find(|s| s.contains("Switch the Xbox driver without a password from now on?"))
+            .unwrap();
+        for part in [
+            crate::gamepad::HELPER_DIR,
+            crate::gamepad::HELPER_POLICY,
+            "password once",
+        ] {
+            assert!(question.contains(part), "{part} in {question}");
+        }
+        assert_eq!(
+            ui.ran,
+            [format!(
+                "pkexec {} xbox-driver-helper install",
+                exe.display()
+            )]
+        );
+        // Set up: the row removes it.
+        let mut ui = Script {
+            keys: driver_page(&[Down, Down, Enter, Up, Enter, Enter, Escape]).into(),
+            driver: Some("xpad"),
+            helper: true,
+            ..Default::default()
+        };
+        settings_menu(&mut ui, &path).unwrap();
+        assert_eq!(
+            ui.ran,
+            [format!(
+                "pkexec {} xbox-driver-helper remove",
+                exe.display()
+            )]
+        );
+        // Back at the question: nothing runs.
+        let mut ui = Script {
+            keys: driver_page(&[Down, Down, Enter, Enter, Escape]).into(),
+            driver: Some("xpad"),
+            ..Default::default()
+        };
+        settings_menu(&mut ui, &path).unwrap();
+        assert!(ui.ran.is_empty(), "{:?}", ui.ran);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
