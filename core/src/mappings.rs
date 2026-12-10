@@ -3384,6 +3384,34 @@ pub fn absolute_directory(dir: &str, config: &Config) -> Result<String> {
     }
     Ok(expanded)
 }
+/// v7.9 ticket 34: `${SELECTION}` and `${CLIPBOARD}` belong to prompt text only, so a save
+/// refuses either word in an agent's launch line or folder, the default folder, or a command
+/// or its folder (on any control, profile or step sequence). Checked at save, not at load: a
+/// file saved before keeps loading. Names allow neither already (`simple_name`).
+pub(crate) fn refuse_pasted_words(config: &Config) -> Result<()> {
+    use crate::actions::{Step, has_pasted_word};
+    let agents = config.agents.iter();
+    let folders = agents.flat_map(|a| [Some(&a.launch), a.dir.as_ref()]);
+    let profiles = config.profiles.iter().flat_map(|p| &p.mappings);
+    let actions = (config.mappings.iter().chain(profiles))
+        .map(|m| &m.action)
+        .chain(config.step_sequences.iter().flat_map(|(_, steps)| {
+            steps.iter().filter_map(|step| match step {
+                Step::Do(action) => Some(action),
+                _ => None,
+            })
+        }));
+    let commands: Vec<(&str, &str)> = actions.flat_map(|a| a.commands()).collect();
+    let fields = (folders.chain([config.agent_dir.as_ref()]).flatten())
+        .map(String::as_str)
+        .chain(commands.iter().flat_map(|(line, dir)| [*line, *dir]));
+    for field in fields {
+        if has_pasted_word(field) {
+            return Err(crate::actions::PASTED_ONLY_IN_PROMPTS.into());
+        }
+    }
+    Ok(())
+}
 pub(crate) fn validate_agents(agents: &[Agent]) -> Result<()> {
     if agents.len() > 64 {
         return Err("too many agents".into());
@@ -7679,6 +7707,76 @@ mod tests {
         let mut shortcut = Mapping::new(pad, "Shift", "hold").unwrap();
         shortcut.status = true;
         assert!(shortcut.validate().is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 34: `${SELECTION}` and `${CLIPBOARD}` belong to prompt text only. Either
+    /// word in a command, a directory, an agent's launch or a name is refused at save, and the
+    /// saved files keep their bytes; a prompt file whose text has them saves as before.
+    #[test]
+    fn selection_and_clipboard_words_are_refused_outside_prompt_text() {
+        use crate::actions::{Action, Target};
+        let dir = std::env::temp_dir().join(format!("vibeconsole-paste-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("prompts")).unwrap();
+        fs::write(dir.join("prompts/explain"), "Explain this: ${SELECTION}").unwrap();
+        let path = dir.join("mappings.tsv");
+        let mut config = Config::default();
+        config.agents = vec![Agent::new("claude", "claude", "claude").unwrap()];
+        let pad = |note| Control::from_note(10, note).unwrap();
+        let prompt = Action::Prompt {
+            file: "explain".into(),
+            target: Target::Agent("claude".into()),
+            enter: true,
+        };
+        let command = |dir: &str, line: &str| Action::Command {
+            window: "w".into(),
+            dir: dir.into(),
+            line: line.into(),
+        };
+        config.mappings = vec![
+            Mapping::new_action(pad(36), Input::Pad, prompt).unwrap(),
+            Mapping::new_action(pad(37), Input::Pad, command("/tmp", "ls")).unwrap(),
+        ];
+        save_config(&path, &config).unwrap();
+        let before = config_bytes(&path);
+        for word in ["${SELECTION}", "${CLIPBOARD}"] {
+            let mut bad: Vec<Box<dyn Fn(&mut Config)>> = vec![
+                Box::new(move |c| c.mappings[1].action = command("/tmp", &format!("echo {word}"))),
+                Box::new(move |c| c.mappings[1].action = command(&format!("/tmp/{word}"), "ls")),
+                Box::new(move |c| c.agent_dir = Some(format!("/tmp/{word}"))),
+                Box::new(move |c| c.agents[0].dir = Some(word.into())),
+                Box::new(move |c| c.agents[0].launch = format!("claude {word}")),
+                Box::new(move |c| c.agents[0].name = word.into()),
+                Box::new(move |c| {
+                    c.mappings[0].action = Action::Prompt {
+                        file: word.into(),
+                        target: Target::Agent("claude".into()),
+                        enter: true,
+                    }
+                }),
+            ];
+            for (i, bad) in bad.drain(..).enumerate() {
+                let mut changed = config.clone();
+                bad(&mut changed);
+                let error = save_config(&path, &changed).unwrap_err().to_string();
+                // Commands, directories and the launch line name the rule; names were already
+                // letters, digits, -, _ and . only.
+                let why = if i < 5 {
+                    "work only in prompt text"
+                } else {
+                    "simple names"
+                };
+                assert!(error.contains(why), "{word} case {i}: {error}");
+                assert_eq!(config_bytes(&path), before, "{word} case {i}");
+            }
+        }
+        // A file written before this rule (a shell's own ${CLIPBOARD}) still loads.
+        let mut old = config.clone();
+        old.mappings[1].action = command("/tmp", "echo ${CLIPBOARD}");
+        let file = path.with_file_name("mappings.json");
+        fs::write(&file, crate::config::text("mappings.json", &old).unwrap()).unwrap();
+        assert_eq!(load_config(&path).unwrap().mappings, old.mappings);
         fs::remove_dir_all(dir).unwrap();
     }
 

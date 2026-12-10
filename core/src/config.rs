@@ -229,6 +229,7 @@ fn move_from_tsv(dir: &Path, config: &Config) -> Result<()> {
 pub fn save(path: &Path, config: &Config) -> Result<()> {
     let dir = folder(path)?;
     // The whole config is checked with every rule before any file is written.
+    mappings::refuse_pasted_words(config).map_err(|e| format!("validation: {e}"))?;
     mappings::serialize_config(config).map_err(|e| format!("validation: {e}"))?;
     let mut files = Vec::new();
     for file in FILES {
@@ -615,6 +616,7 @@ fn pairs(at: &Obj, key: &str) -> Result<Vec<(String, String)>> {
 /// v7.7 ticket 198: a preset file: every config file's JSON in one file. Presets hold the
 /// whole setup as before; loading one still merges only what `apply_preset` takes.
 pub fn preset_text(config: &Config) -> Result<String> {
+    mappings::refuse_pasted_words(config).map_err(|e| format!("validation: {e}"))?;
     mappings::serialize_config(config).map_err(|e| format!("validation: {e}"))?;
     let mut files = Map::new();
     for file in FILES {

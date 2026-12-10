@@ -1675,11 +1675,17 @@ impl std::fmt::Debug for DispatchFailure {
 
 impl std::error::Error for DispatchFailure {}
 
-fn dispatch(
+fn dispatch(command: Command, args: &[String], cancelled: &impl Fn() -> bool) -> Result<String> {
+    let data = dispatch_bytes(command, args, cancelled, 65536)?;
+    Ok(String::from_utf8_lossy(&data).trim().to_string())
+}
+/// `dispatch`'s output as it came, up to `limit` bytes (more is an error).
+fn dispatch_bytes(
     mut command: Command,
     args: &[String],
     cancelled: &impl Fn() -> bool,
-) -> Result<String> {
+    limit: usize,
+) -> Result<Vec<u8>> {
     let program = command.get_program().to_string_lossy().into_owned();
     if cancelled() {
         return Err("action cancelled before dispatch".into());
@@ -1710,8 +1716,9 @@ fn dispatch(
             match reader.read(&mut bytes) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if data.len() + n > 65536 {
-                        return Err(io::Error::other("action output limit reached"));
+                    if data.len() + n > limit {
+                        let error = "action output limit reached";
+                        return Err(io::Error::new(io::ErrorKind::FileTooLarge, error));
                     }
                     data.extend_from_slice(&bytes[..n]);
                 }
@@ -1721,7 +1728,7 @@ fn dispatch(
         }
         Ok(())
     };
-    let result = (|| -> Result<String> {
+    let result = (|| -> Result<Vec<u8>> {
         loop {
             drain(&mut out, &mut data)?;
             drain(&mut err, &mut errors)?;
@@ -1746,7 +1753,7 @@ fn dispatch(
                     }
                     .into());
                 }
-                return Ok(String::from_utf8_lossy(&data).trim().to_string());
+                return Ok(std::mem::take(&mut data));
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -3175,26 +3182,22 @@ fn send_prompt(
     enter: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<String> {
-    send_prompt_at(
-        &prompts_dir()?.join(file),
-        file,
-        agent_name,
-        enter,
-        cancelled,
-    )
+    if !crate::mappings::simple_name(file) {
+        return Err("invalid prompt file or agent".into());
+    }
+    with_pasted(&prompts_dir()?.join(file), cancelled, |path| {
+        send_prompt_at(path, file, agent_name, enter, cancelled)
+    })
+    .map(|(done, _)| done)
 }
 
 /// Sends a sequence step's own text (v7 ticket 81) like a saved prompt, from a file of its
 /// own in the user's runtime directory, deleted once sent; the saved prompt is never touched.
-fn with_own_text(text: &str, send: impl FnOnce(&Path) -> Result<String>) -> Result<String> {
+fn with_own_text<T>(text: &str, send: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     with_own_text_in(&crate::status::state_dir()?, text, send)
 }
 /// v7 ticket 94: `dir` holds the step's text while it's sent; tests pass a temporary one.
-fn with_own_text_in(
-    dir: &Path,
-    text: &str,
-    send: impl FnOnce(&Path) -> Result<String>,
-) -> Result<String> {
+fn with_own_text_in<T>(dir: &Path, text: &str, send: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     static SENT: AtomicU64 = AtomicU64::new(0);
     fs::create_dir_all(dir)?;
     let n = SENT.fetch_add(1, Ordering::Relaxed);
@@ -3203,6 +3206,170 @@ fn with_own_text_in(
     let sent = send(&path);
     let _ = fs::remove_file(&path);
     sent
+}
+
+/// v7.9 ticket 34: the most a `${SELECTION}` or `${CLIPBOARD}` may insert.
+const MAX_PASTED_CHARS: usize = 20_000;
+/// The prompt words, whether each is the primary selection, and how a notice names it.
+const PASTED: [(&str, bool, &str); 2] = [
+    ("${SELECTION}", true, "the selection"),
+    ("${CLIPBOARD}", false, "the clipboard"),
+];
+/// v7.9 ticket 34: the refusal for either word outside prompt text.
+pub const PASTED_ONLY_IN_PROMPTS: &str =
+    "${SELECTION} and ${CLIPBOARD} work only in prompt text, not in a command, directory or name";
+/// v7.9 ticket 34: whether `text` holds `${SELECTION}` or `${CLIPBOARD}`, which only prompt
+/// text may.
+pub fn has_pasted_word(text: &str) -> bool {
+    PASTED.iter().any(|(word, ..)| text.contains(word))
+}
+/// v7.9 ticket 34: `send`s the prompt at `path`, with `${SELECTION}` and `${CLIPBOARD}`
+/// filled in when it fires; also gives the clipboard text it read, if any.
+fn with_pasted<T>(
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+    send: impl FnOnce(&Path) -> Result<T>,
+) -> Result<(T, Option<String>)> {
+    with_pasted_in(
+        crate::status::state_dir,
+        path,
+        |primary| wl_paste(primary, cancelled),
+        send,
+    )
+}
+/// A prompt with neither word is sent from its own file. Otherwise each word is read once
+/// through `read` (true: the primary selection) and replaced in one pass, so inserted text is
+/// never expanded again; the result is sent from a file of its own in `dir()` (asked only
+/// then), deleted once sent. Empty, over 20,000 characters, not text or a failed read: nothing is sent, and the
+/// notice gives the size, never the text.
+fn with_pasted_in<T>(
+    dir: impl FnOnce() -> Result<PathBuf>,
+    path: &Path,
+    mut read: impl FnMut(bool) -> Result<Vec<u8>>,
+    send: impl FnOnce(&Path) -> Result<T>,
+) -> Result<(T, Option<String>)> {
+    let text = String::from_utf8(read_prompt(path)?)?;
+    if !has_pasted_word(&text) {
+        return Ok((send(path)?, None));
+    }
+    let mut values: [Option<String>; 2] = [None, None];
+    let (mut out, mut rest) = (String::new(), text.as_str());
+    while let Some((at, i)) = (PASTED.iter().enumerate())
+        .filter_map(|(i, (word, ..))| rest.find(word).map(|at| (at, i)))
+        .min()
+    {
+        let (word, primary, what) = PASTED[i];
+        out.push_str(&rest[..at]);
+        if values[i].is_none() {
+            values[i] = Some(pasted_text(read(primary), what)?);
+        }
+        out.push_str(values[i].as_deref().unwrap_or_default());
+        rest = &rest[at + word.len()..];
+    }
+    out.push_str(rest);
+    let [_, clipboard] = values;
+    Ok((with_own_text_in(&dir()?, &out, send)?, clipboard))
+}
+/// v7.9 ticket 34: presses paste, then Enter if asked, once the clipboard holds the prompt.
+/// A prompt that read `${CLIPBOARD}` replaced it to paste, so its text is copied back once the
+/// window has read the prompt: the next `${CLIPBOARD}` is still what the user copied (as plain
+/// text, with Windows line ends made plain).
+fn paste_focused(
+    shift: bool,
+    enter: bool,
+    clipboard: Option<String>,
+    cancelled: &dyn Fn() -> bool,
+    tap: &dyn Fn(Vec<evdev::KeyCode>) -> Result<()>,
+    wl_copy: impl FnOnce() -> Command,
+) -> Result<()> {
+    tap(crate::keyboard::paste_keys(shift))?;
+    if enter || clipboard.is_some() {
+        // ponytail: the same fixed settle as Enter; nothing tells when the window has read it.
+        wait(PASTE_SETTLE, cancelled)?;
+    }
+    if let Some(text) = clipboard {
+        copy_back(&text, wl_copy())?;
+    }
+    if enter {
+        tap(vec![evdev::KeyCode::KEY_ENTER])?;
+    }
+    Ok(())
+}
+/// The user's clipboard text back on the clipboard, given on `wl-copy`'s input (never an
+/// argument).
+fn copy_back(text: &str, mut wl_copy: Command) -> Result<()> {
+    use std::io::Write;
+    let mut child = (wl_copy.stdin(Stdio::piped()))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("restore the clipboard: wl-copy unavailable ({e})"))?;
+    // The input closes when written, so wl-copy takes it and serves it.
+    let written = (child.stdin.take()).map(|mut input| input.write_all(text.as_bytes()));
+    let status = child.wait()?;
+    if !matches!(written, Some(Ok(()))) || !status.success() {
+        return Err(format!("restore the clipboard: wl-copy failed: {status}").into());
+    }
+    Ok(())
+}
+/// What a `wl-paste` read gave, checked; `what` names it in the notice.
+fn pasted_text(read: Result<Vec<u8>>, what: &str) -> Result<String> {
+    let refuse =
+        |why: String| -> Box<dyn std::error::Error> { format!("{why}; nothing sent").into() };
+    let over = format!("over {} characters", grouped(MAX_PASTED_CHARS));
+    let bytes = read.map_err(|e| match e.downcast_ref::<io::Error>() {
+        // `wl_paste` stopped reading at the limit.
+        Some(e) if e.kind() == io::ErrorKind::FileTooLarge => refuse(format!("{what} is {over}")),
+        _ => refuse(format!("read {what}: {e}")),
+    })?;
+    let not_text = || {
+        refuse(format!(
+            "{what} is not text ({} bytes)",
+            grouped(bytes.len())
+        ))
+    };
+    // Windows line ends become plain ones; a lone carriage return is not text.
+    let text = (std::str::from_utf8(&bytes).map_err(|_| not_text())?).replace("\r\n", "\n");
+    if text.trim().is_empty() {
+        return Err(refuse(format!("{what} is empty")));
+    }
+    // A terminal would act on control characters (escape sequences) rather than show them.
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err(not_text());
+    }
+    let chars = text.chars().count();
+    if chars > MAX_PASTED_CHARS {
+        return Err(refuse(format!(
+            "{what} is {} characters, {over}",
+            grouped(chars)
+        )));
+    }
+    Ok(text)
+}
+/// 20006 → "20,006".
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+/// `wl-paste` reads the primary selection or the clipboard as text (`--type text`: an image
+/// alone fails), with room for 20,000 characters of up to 4 bytes and no more.
+fn wl_paste(primary: bool, cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+    let mut args = strings(&["--no-newline", "--type", "text"]);
+    if primary {
+        args.push("--primary".into());
+    }
+    let limit = MAX_PASTED_CHARS * 4;
+    dispatch_bytes(crate::program("wl-paste"), &args, &cancelled, limit)
 }
 
 fn send_prompt_at(
@@ -3583,23 +3750,25 @@ fn perform(
             enter,
             text,
         } => with_own_text(text, |path| {
-            send_prompt_at(path, file, agent, *enter, cancelled)
+            with_pasted(path, cancelled, |path| {
+                send_prompt_at(path, file, agent, *enter, cancelled)
+            })
         })
-        .map(|done| format!("{done} (Edited in this sequence)")),
+        .map(|(done, _)| format!("{done} (Edited in this sequence)")),
         Action::PromptOwn {
             file,
             target: Target::Focused { shift },
             enter,
             text,
         } => {
-            with_own_text(text, |path| {
-                copy_prompt(path, wl_copy(in_unit())).map(|()| String::new())
+            let ((), clipboard) = with_own_text(text, |path| {
+                with_pasted(path, cancelled, |path| {
+                    copy_prompt(path, wl_copy(in_unit()))
+                })
             })?;
-            tap(crate::keyboard::paste_keys(*shift))?;
-            if *enter {
-                wait(PASTE_SETTLE, cancelled)?;
-                tap(vec![evdev::KeyCode::KEY_ENTER])?;
-            }
+            paste_focused(*shift, *enter, clipboard, cancelled, tap, || {
+                wl_copy(in_unit())
+            })?;
             Ok(format!(
                 "Prompt {file} (Edited in this sequence) pasted into the focused window"
             ))
@@ -3609,13 +3778,13 @@ fn perform(
             target: Target::Focused { shift },
             enter,
         } => {
-            copy_prompt(&prompts_dir()?.join(file), wl_copy(in_unit()))?;
-            tap(crate::keyboard::paste_keys(*shift))?;
-            if *enter {
-                // Enter only after the application has read the clipboard and inserted it.
-                wait(PASTE_SETTLE, cancelled)?;
-                tap(vec![evdev::KeyCode::KEY_ENTER])?;
-            }
+            let ((), clipboard) = with_pasted(&prompts_dir()?.join(file), cancelled, |path| {
+                copy_prompt(path, wl_copy(in_unit()))
+            })?;
+            // Enter only after the application has read the clipboard and inserted it.
+            paste_focused(*shift, *enter, clipboard, cancelled, tap, || {
+                wl_copy(in_unit())
+            })?;
             Ok(format!("Prompt {file} pasted into the focused window"))
         }
         Action::Command { window, dir, line } => run_command(window, dir, line),
@@ -4395,7 +4564,7 @@ mod tests {
         };
         let mut calls = Vec::new();
         let mut loaded = String::new();
-        let sent = with_own_text_in(&dir, "Step text.\n", |path| {
+        let sent = with_own_text_in::<String>(&dir, "Step text.\n", |path| {
             let path = path.to_str().unwrap();
             paste_into_tmux(path, "=vibe:=claude", true, &|| false, &mut |args| {
                 calls.push(args.join(" "));
@@ -4997,6 +5166,164 @@ mod tests {
             assert!(Action::parse(bad).is_err(), "{bad}");
         }
         assert!(run_command("w", "/nonexistent/vibeconsole", "ls").is_err());
+    }
+    /// v7.9 ticket 34: a focused-window prompt that read `${CLIPBOARD}` pastes (and presses
+    /// Enter) with the prompt on the clipboard, then puts the user's copied text back, so the
+    /// next `${CLIPBOARD}` is still what they copied. A prompt that didn't read it leaves the
+    /// prompt there, as before. Stand-in wl-copy and recording keyboard only.
+    #[test]
+    fn focused_clipboard_prompt_puts_the_copied_text_back() {
+        use evdev::KeyCode;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-restore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (prompt, clipboard) = (dir.join("explain"), dir.join("clipboard"));
+        // Stand-in for wl-copy: the clipboard is a file holding its last input.
+        let wl_copy = || {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(format!("cat > {}", clipboard.display()));
+            c
+        };
+        let fire = |text: &str, copied: &str| {
+            fs::write(&prompt, text).unwrap();
+            let own = dir.join("own");
+            let keys = std::cell::RefCell::new(Vec::new());
+            let ((), read) = with_pasted_in(
+                || Ok(own.clone()),
+                &prompt,
+                |_| Ok(copied.as_bytes().to_vec()),
+                |path| copy_prompt(path, wl_copy()),
+            )
+            .unwrap();
+            // The paste reads the clipboard at Ctrl+V: what the window got.
+            let pasted = std::cell::RefCell::new(None);
+            let tap = |k: Vec<KeyCode>| {
+                if k == [KeyCode::KEY_LEFTCTRL, KeyCode::KEY_V] {
+                    *pasted.borrow_mut() = Some(fs::read_to_string(&clipboard).unwrap());
+                }
+                keys.borrow_mut().push(k);
+                Ok(())
+            };
+            paste_focused(false, true, read, &|| false, &tap, wl_copy).unwrap();
+            let after = fs::read_to_string(&clipboard).unwrap();
+            (pasted.into_inner(), keys.into_inner(), after)
+        };
+        let (pasted, keys, after) = fire("Explain ${CLIPBOARD}", "foo");
+        assert_eq!(pasted.as_deref(), Some("Explain foo"));
+        assert_eq!(after, "foo", "the copied text is back");
+        let paste = vec![KeyCode::KEY_LEFTCTRL, KeyCode::KEY_V];
+        assert_eq!(keys, [paste.clone(), vec![KeyCode::KEY_ENTER]]);
+        // Firing again pastes the same prompt, not one built on the last.
+        assert_eq!(
+            fire("Explain ${CLIPBOARD}", &after).0.as_deref(),
+            Some("Explain foo")
+        );
+        // Only the selection read: the clipboard keeps the prompt, as before.
+        let (_, _, after) = fire("Explain ${SELECTION}", "bar");
+        assert_eq!(after, "Explain bar");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 34: a prompt's `${SELECTION}` and `${CLIPBOARD}` are read through the
+    /// injected `wl-paste` reader when it fires. Text is sent (each read once, never expanded
+    /// again, from a file of its own deleted once sent); empty, over 20,000 characters, not
+    /// text or a failed read sends nothing, and the notice gives the size, never the text.
+    #[test]
+    fn selection_and_clipboard_replies_send_or_refuse_by_size() {
+        let dir = std::env::temp_dir().join(format!("vibeconsole-pasted-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let prompt = dir.join("explain");
+        // Fires the prompt with these wl-paste replies (primary, clipboard); what reached the
+        // agent (None: nothing sent), the reads made, and the notice.
+        let fire = |text: &str, primary: Result<Vec<u8>>, clipboard: Result<Vec<u8>>| {
+            fs::write(&prompt, text).unwrap();
+            let mut replies = [Some(clipboard), Some(primary)];
+            let reads = std::cell::RefCell::new(Vec::new());
+            let mut sent = None;
+            let result = with_pasted_in(
+                || Ok(dir.clone()),
+                &prompt,
+                |is_primary| {
+                    reads.borrow_mut().push(is_primary);
+                    replies[usize::from(is_primary)].take().unwrap()
+                },
+                |path| {
+                    sent = Some(fs::read_to_string(path).unwrap());
+                    Ok(String::from("Prompt explain sent to claude"))
+                },
+            );
+            let result = result.map(|(done, _)| done).map_err(|e| e.to_string());
+            (sent, reads.into_inner(), result)
+        };
+        let text = |s: &str| Ok(s.as_bytes().to_vec());
+        let unread = || Err("not read".into());
+
+        // Text: sent, each word read once, the inserted text not expanded again.
+        let (sent, reads, result) = fire(
+            "Explain this: ${SELECTION}\nCopied: ${CLIPBOARD} and ${SELECTION}",
+            text("fn main() {}"),
+            text("${SELECTION} stays"),
+        );
+        assert_eq!(
+            sent.as_deref(),
+            Some("Explain this: fn main() {}\nCopied: ${SELECTION} stays and fn main() {}")
+        );
+        assert_eq!(reads, [true, false]);
+        assert_eq!(result.unwrap(), "Prompt explain sent to claude");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "the filled-in file is deleted"
+        );
+        // Windows line ends arrive as plain ones.
+        let (sent, _, _) = fire("${CLIPBOARD}", unread(), text("a\r\nb"));
+        assert_eq!(sent.as_deref(), Some("a\nb"));
+        // Exactly 20,000 characters (of 2 bytes each) is still sent.
+        let (sent, _, _) = fire("${CLIPBOARD}", unread(), text(&"é".repeat(20_000)));
+        assert_eq!(sent.map(|s| s.chars().count()), Some(20_000));
+        // No word: the saved file is sent as it is, and nothing is read.
+        let (sent, reads, _) = fire("Continue", unread(), unread());
+        assert_eq!((sent.as_deref(), reads.len()), (Some("Continue"), 0));
+
+        // Empty, too long, not text, a failed read: refused, nothing sent, no text shown.
+        let secret = "s3cret-".repeat(2_858); // 20,006 characters
+        for (primary, why) in [
+            (text(""), "the selection is empty"),
+            (text(" \n\t"), "the selection is empty"),
+            (
+                text(&secret),
+                "the selection is 20,006 characters, over 20,000",
+            ),
+            (
+                Ok(vec![0x89, b'P', b'N', b'G', 0xff]),
+                "the selection is not text (5 bytes)",
+            ),
+            (
+                text("s3cret-\x1b[31m"),
+                "the selection is not text (12 bytes)",
+            ),
+            (text("s3cret-\rx"), "the selection is not text (9 bytes)"),
+            (
+                Err(io::Error::new(io::ErrorKind::FileTooLarge, "limit").into()),
+                "the selection is over 20,000 characters",
+            ),
+            (
+                Err("wl-paste: exit status: 1: Nothing is copied".into()),
+                "read the selection: wl-paste: exit status: 1: Nothing is copied",
+            ),
+        ] {
+            let (sent, _, result) = fire("Explain ${SELECTION}", primary, unread());
+            let notice = result.unwrap_err();
+            assert_eq!(sent, None, "{why}");
+            assert!(notice.contains(why), "{notice}");
+            assert!(notice.ends_with("; nothing sent"), "{notice}");
+            assert!(!notice.contains("s3cret"), "{notice}");
+        }
+        // The clipboard is named as the clipboard.
+        let (_, _, result) = fire("${CLIPBOARD}", unread(), text(""));
+        assert!(result.unwrap_err().contains("the clipboard is empty"));
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn focused_prompt_feeds_the_file_to_wl_copy_and_rejects_empty_files() {
