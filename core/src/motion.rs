@@ -79,7 +79,10 @@ impl Motion {
                 });
             } else if matches!(
                 mapping.input,
-                Input::Knob { .. } | Input::RelativeKnob { .. } | Input::Joystick { .. }
+                Input::Knob { .. }
+                    | Input::RelativeKnob { .. }
+                    | Input::Joystick { .. }
+                    | Input::Pedal
             ) {
                 states.push(State {
                     control: mapping.control,
@@ -264,6 +267,19 @@ impl Motion {
                     } else if !state.active && distance > press {
                         state.active = true;
                         presses.push(Event::Press(control));
+                    }
+                }
+                // v7.9 ticket 33: a press at 64 or above, a release below; only a change of
+                // side counts (a pedal is up until it says otherwise). The keyboard ignores a
+                // release whose press it didn't see, as for any button.
+                Input::Pedal => {
+                    let down = raw >= 64;
+                    if down != state.active {
+                        state.active = down;
+                        match down {
+                            true => presses.push(Event::Press(control)),
+                            false => releases.push(Event::Release(control, ReleaseType::Neutral)),
+                        }
                     }
                 }
                 _ => unreachable!(),
@@ -699,5 +715,63 @@ mod tests {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
         assert!(Mapping::new_action(cc(73), Input::RelativeKnob { step: 1 }, effort).is_err());
+    }
+
+    /// v7.9 ticket 33: a sustain pedal (a CC: pressed at 64 or above) presses and releases
+    /// like a button: a held shortcut holds while it's down; repeated values while down are
+    /// not new presses; a release after a transition, whose press wasn't seen, is ignored.
+    #[test]
+    fn a_pedal_presses_and_releases_like_a_button() {
+        let pedal = Control {
+            message: Message::Cc,
+            channel: 1,
+            id: 64,
+            direction: 1,
+        };
+        let mut mapping = Mapping::new(pedal, "Shift", "hold").unwrap();
+        mapping.input = Input::Pedal;
+        mapping.label = "Sustain pedal".into();
+        mapping.validate().unwrap();
+        let mappings = [mapping];
+        let mut motion = Motion::new(&mappings).unwrap();
+        let mut keyboard = Keyboard::new(&mappings).unwrap();
+        let mut recorded = Vec::new();
+        let mut emit = |key, down| {
+            recorded.push((key, down));
+            Ok(())
+        };
+        let mut feed = |motion: &mut Motion, keyboard: &mut Keyboard, raw: u8| {
+            for event in motion.observe([0xb0, 64, raw]).unwrap() {
+                keyboard.observe(event, &mut emit).unwrap();
+            }
+        };
+        feed(&mut motion, &mut keyboard, 127);
+        feed(&mut motion, &mut keyboard, 100); // still down: no second press
+        feed(&mut motion, &mut keyboard, 0);
+        feed(&mut motion, &mut keyboard, 0);
+        feed(&mut motion, &mut keyboard, 127);
+        keyboard.pause(&mut |_, _| Ok(())).unwrap(); // a transition while it's held
+        keyboard.resume();
+        feed(&mut motion, &mut keyboard, 0); // its press was before the transition
+        feed(&mut motion, &mut keyboard, 127); // the first press after it fires
+        feed(&mut motion, &mut keyboard, 0);
+        let shift = KeyCode::KEY_LEFTSHIFT;
+        assert_eq!(
+            recorded,
+            [
+                (shift, true),
+                (shift, false),
+                (shift, true),
+                (shift, true),
+                (shift, false)
+            ]
+        );
+        // Only a CC can be a pedal, on its press side.
+        let mut note = mappings[0].clone();
+        note.control = Control::from_note(10, 36).unwrap();
+        assert!(note.validate().is_err());
+        let mut down = mappings[0].clone();
+        down.control.direction = -1;
+        assert!(down.validate().is_err());
     }
 }
