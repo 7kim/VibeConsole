@@ -1931,7 +1931,7 @@ pub fn agent_app(path: &str) -> Option<&'static str> {
 }
 
 /// `gdbus call` argv for the window extension's `method` (2 s timeout: never hang a caller).
-fn windows_call(method: &str, args: &[&str]) -> Vec<String> {
+pub(crate) fn windows_call(method: &str, args: &[&str]) -> Vec<String> {
     let mut argv = strings(&[
         "call",
         "--session",
@@ -2925,7 +2925,7 @@ fn open_vibeconsole() -> Result<String> {
     Ok("VibeConsole opened in a terminal; it takes over from the login service".into())
 }
 /// The installed terminal (Ptyxis first) running `tail`, detached from us.
-fn open_terminal_running(tail: &[&str]) -> Result<()> {
+pub fn open_terminal_running(tail: &[&str]) -> Result<()> {
     let mut paths = catalog()?.into_iter().map(|(_, p)| p).collect::<Vec<_>>();
     paths.sort_by_key(|p| !p.ends_with("/org.gnome.Ptyxis.desktop"));
     let texts = paths

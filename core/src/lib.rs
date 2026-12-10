@@ -7,6 +7,7 @@ pub mod config;
 pub mod feedback;
 pub mod gamepad;
 pub mod keyboard;
+pub mod listen_probe;
 pub mod mappings;
 pub mod midi;
 pub mod motion;

@@ -355,6 +355,17 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
+    // v7.9 ticket 24: throwaway prototype, the listening window's focus.
+    if args == ["listen-probe"] {
+        plain_output();
+        println!("{}", vibeconsole_core::listen_probe::probe()?);
+        return Ok(());
+    }
+    if let [command, title, result] = &args[..]
+        && command == "listen-probe-window"
+    {
+        return vibeconsole_core::listen_probe::window(title, result);
+    }
     // v7 ticket 129: run as root by Settings -> Xbox tuning through pkexec.
     if let [command, driver] = &args[..]
         && command == "xbox-driver"
