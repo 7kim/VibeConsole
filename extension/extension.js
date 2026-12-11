@@ -17,6 +17,10 @@ const IFACE = `<node>
     <method name="FocusedTitle">
       <arg type="s" direction="out" name="title"/>
     </method>
+    <method name="ActivateTitle">
+      <arg type="s" direction="in" name="title"/>
+      <arg type="u" direction="out" name="windows"/>
+    </method>
     <method name="Version">
       <arg type="u" direction="out" name="version"/>
     </method>
@@ -67,6 +71,21 @@ class Windows {
     // (it sets that title) from every other window; '' when nothing is focused.
     FocusedTitle() {
         return global.display.focus_window?.get_title() ?? '';
+    }
+
+    // v7.9 ticket 248: bring back the one window titled exactly `title` (the window that was in
+    // front before VibeConsole's listening window). Returns how many windows have that title;
+    // only exactly one is activated, never a guess between two.
+    ActivateTitle(title) {
+        const windows = global.get_window_actors()
+            .map(actor => actor.get_meta_window())
+            .filter(w => w && !w.skip_taskbar && w.get_title() === title);
+        if (windows.length === 1) {
+            if (windows[0].minimized)
+                windows[0].unminimize();
+            Main.activateWindow(windows[0], global.get_current_time());
+        }
+        return windows.length;
     }
 
     // minimize | close | restore; returns how many windows it acted on.

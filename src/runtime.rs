@@ -2709,9 +2709,15 @@ mod tests {
             extension_age(None, running(Ok("(uint32 1,)"))).is_none(),
             "not installed: nothing"
         );
-        // What install writes carries the version and the method.
-        assert!(EXTENSION_FILES[0].1.contains("\"version\": 2"));
+        // What install writes carries the version and the methods (v7.9 ticket 248: 3, with
+        // ActivateTitle, so doctor tells a running 2 is older).
+        assert!(EXTENSION_FILES[0].1.contains("\"version\": 3"));
         assert!(EXTENSION_FILES[1].1.contains("<method name=\"Version\">"));
+        assert!(
+            EXTENSION_FILES[1]
+                .1
+                .contains("<method name=\"ActivateTitle\">")
+        );
     }
 
     /// v7.7 ticket 215: `startup-status` shows the service's run state while it runs, and says
