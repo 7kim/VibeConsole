@@ -562,9 +562,8 @@ const ANSWER_LEAVE: Control = Control {
 /// Capture started by one held control. A release or transition consumes it once.
 enum DictationCapture {
     Handy,
-    OpenWhispr(crate::actions::BusOwner, crate::actions::OpenWhisprMode),
-    /// v7.9 ticket 109: `Stop` goes to the owner `Start` went to.
-    Vocalinux(crate::actions::BusOwner),
+    /// v7.9 tickets 108, 109: the release goes to the owner the press went to.
+    Bus(crate::actions::BusOwner, crate::actions::BusApp),
 }
 
 struct Terminal {
@@ -5893,7 +5892,7 @@ impl Terminal {
         active: bool,
         action: crate::actions::Action,
     ) -> Result<()> {
-        use crate::actions::{Action, OpenWhisprMode};
+        use crate::actions::Action;
         use mappings::Dictation;
 
         if !active {
@@ -5927,97 +5926,55 @@ impl Terminal {
             );
             return Ok(());
         }
-        match app {
-            Dictation::Flow => {} // the keyboard holds Flow's recorded shortcut
-            Dictation::Handy => {
-                if let Err(error) = handy(self, "--toggle-transcription") {
-                    // Review of ticket 265: a late toggle may still have reached Handy and
-                    // started it recording. A second call to a Handy that just hung would stall
-                    // the session again (and could cancel the user's own recording), so the
-                    // user is told to look instead.
-                    let late = match error.to_string() == HANDY_LATE {
-                        true => "; check Handy's recording indicator",
-                        false => "",
-                    };
-                    self.notice =
-                        format!("{}: Hold to talk: process: {error}{late}", self.name(pad));
+        // v7.9 ticket 277: Flow's shortcut is held by the keyboard; Handy is its CLI; every
+        // other app is a `BusApp`.
+        if let Some(mut bus) = app.bus() {
+            if assistant {
+                bus = crate::actions::OPENWHISPR_ASSISTANT;
+            }
+            let owner = match crate::actions::bus_owner(bus.bus, |argv| Ui::run(self, argv)) {
+                Ok(Some(owner)) => owner,
+                Ok(None) => {
+                    self.notice = format!("{}: {label}: process: {}", self.name(pad), bus.off);
                     return Ok(());
                 }
-                self.dictation_capture = Some((pad, DictationCapture::Handy));
-            }
-            Dictation::OpenWhispr => {
-                let owner = match crate::actions::bus_owner(
-                    crate::actions::OPENWHISPR_BUS,
-                    |argv| Ui::run(self, argv),
-                ) {
-                    Ok(Some(owner)) => owner,
-                    Ok(None) => {
-                        self.notice = format!(
-                            "{}: {label}: process: unavailable: OpenWhispr isn't running",
-                            self.name(pad)
-                        );
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        self.notice = format!(
-                            "{}: {label}: process: OpenWhispr's D-Bus owner couldn't be checked: {}",
-                            self.name(pad),
-                            vibeconsole_core::unstaged(&error)
-                        );
-                        return Ok(());
-                    }
-                };
-                let mode = if assistant {
-                    OpenWhisprMode::Assistant
-                } else {
-                    OpenWhisprMode::Dictation
-                };
-                if let Err(error) =
-                    crate::actions::openwhispr_toggle(&owner, mode, |argv| Ui::run(self, argv))
-                {
+                Err(error) => {
                     self.notice = format!(
-                        "{}: {label}: process: OpenWhispr didn't confirm the toggle ({}); check its recording indicator",
+                        "{}: {label}: process: {}'s D-Bus owner couldn't be checked: {}",
                         self.name(pad),
+                        bus.name,
                         vibeconsole_core::unstaged(&error)
                     );
                     return Ok(());
                 }
-                self.dictation_capture = Some((pad, DictationCapture::OpenWhispr(owner, mode)));
+            };
+            if let Err(error) =
+                crate::actions::bus_call(&owner, &bus, bus.start, |argv| Ui::run(self, argv))
+            {
+                self.notice = format!(
+                    "{}: {label}: process: {} {}",
+                    self.name(pad),
+                    bus.name,
+                    bus.start_failed
+                        .replace("{error}", &vibeconsole_core::unstaged(&error))
+                );
+                return Ok(());
             }
-            Dictation::Vocalinux => {
-                let owner = match crate::actions::bus_owner(crate::actions::VOCALINUX_BUS, |argv| {
-                    Ui::run(self, argv)
-                }) {
-                    Ok(Some(owner)) => owner,
-                    Ok(None) => {
-                        self.notice = format!(
-                            "{}: {label}: process: {}",
-                            self.name(pad),
-                            crate::runtime::VOCALINUX_OFF
-                        );
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        self.notice = format!(
-                            "{}: {label}: process: Vocalinux's D-Bus owner couldn't be checked: {}",
-                            self.name(pad),
-                            vibeconsole_core::unstaged(&error)
-                        );
-                        return Ok(());
-                    }
+            self.dictation_capture = Some((pad, DictationCapture::Bus(owner, bus)));
+        } else if app == Dictation::Handy {
+            if let Err(error) = handy(self, "--toggle-transcription") {
+                // Review of ticket 265: a late toggle may still have reached Handy and
+                // started it recording. A second call to a Handy that just hung would stall
+                // the session again (and could cancel the user's own recording), so the
+                // user is told to look instead.
+                let late = match error.to_string() == HANDY_LATE {
+                    true => "; check Handy's recording indicator",
+                    false => "",
                 };
-                if let Err(error) =
-                    crate::actions::vocalinux_call(&owner, true, |argv| Ui::run(self, argv))
-                {
-                    self.notice = format!(
-                        "{}: {label}: process: Vocalinux didn't answer Start: {}",
-                        self.name(pad),
-                        vibeconsole_core::unstaged(&error)
-                    );
-                    return Ok(());
-                }
-                self.dictation_capture = Some((pad, DictationCapture::Vocalinux(owner)));
+                self.notice = format!("{}: Hold to talk: process: {error}{late}", self.name(pad));
+                return Ok(());
             }
+            self.dictation_capture = Some((pad, DictationCapture::Handy));
         }
         self.notice = format!(
             "{}: Listening… {}. Let go to stop.",
@@ -6058,7 +6015,7 @@ impl Terminal {
         let Some((_, capture)) = self.dictation_capture.take() else {
             return;
         };
-        let (result, description) = match capture {
+        let (result, app, failed) = match capture {
             DictationCapture::Handy => {
                 let command = if interrupted {
                     "--cancel"
@@ -6069,20 +6026,17 @@ impl Terminal {
                     Ok(false) => Ok(()),
                     _ => handy(self, command),
                 };
-                (result, "Handy didn't confirm the end of recording")
+                (result, "Handy", "didn't confirm the end of recording")
             }
-            DictationCapture::OpenWhispr(owner, mode) => (
-                crate::actions::openwhispr_toggle(&owner, mode, |argv| Ui::run(self, argv)),
-                "OpenWhispr didn't confirm the stop toggle",
-            ),
-            DictationCapture::Vocalinux(owner) => (
-                crate::actions::vocalinux_call(&owner, false, |argv| Ui::run(self, argv)),
-                "Vocalinux didn't answer Stop",
+            DictationCapture::Bus(owner, app) => (
+                crate::actions::bus_call(&owner, &app, app.stop, |argv| Ui::run(self, argv)),
+                app.name,
+                app.stop_failed,
             ),
         };
         if let Err(error) = result {
             let line = format!(
-                "process: {description} ({}); check the app's recording indicator",
+                "process: {app} {failed} ({}); check the app's recording indicator",
                 vibeconsole_core::unstaged(&error)
             );
             self.journal(&format!("Terminal run | {line}"));
@@ -6108,14 +6062,8 @@ impl Terminal {
                     )),
                 };
             }
-            Ok(c)
-                if matches!(
-                    c.dictation,
-                    mappings::Dictation::OpenWhispr | mappings::Dictation::Vocalinux
-                ) =>
-            {
-                return None;
-            }
+            // v7.9 tickets 108, 109: a D-Bus app's owner is checked at the press.
+            Ok(c) if c.dictation.bus().is_some() => return None,
             Ok(c) if c.flow_shortcut.is_empty() => {
                 return Some("no Wispr Flow push-to-talk shortcut recorded; record it in 8 System › Hold to talk › Push-to-talk shortcut".into());
             }
@@ -6164,9 +6112,7 @@ impl Terminal {
             let config = mappings::load_config(&self.path)?;
             let keys = match config.dictation {
                 mappings::Dictation::Flow => config.flow_shortcut,
-                mappings::Dictation::Handy
-                | mappings::Dictation::OpenWhispr
-                | mappings::Dictation::Vocalinux => Vec::new(),
+                _ => Vec::new(),
             };
             for m in all.iter_mut() {
                 if m.action == crate::actions::Action::HoldToTalk && !keys.is_empty() {
@@ -10374,6 +10320,9 @@ impl Ui for Terminal {
                 return play.vocalinux_owner.map(str::to_owned).ok_or_else(|| {
                     "gdbus: Error: GDBus.Error:org.freedesktop.DBus.Error.NameHasNoOwner: The name does not have an owner".into()
                 });
+            }
+            if play.bus_fails.is_some() && args.last() == play.bus_fails.as_ref() {
+                return Err("Timeout was reached".into());
             }
             if args.last().is_some_and(|method| {
                 matches!(
@@ -43896,6 +43845,68 @@ mod tests {
     /// and the release `Stop`, on the bus owner seen at the press; nothing is typed. A release
     /// whose press wasn't seen sends nothing, a pause while held sends `Stop` once, and an
     /// unowned bus name names the stage and External Activation, with no call.
+    /// v7.9 ticket 277: a D-Bus app's failed Start or Stop names the app and the stage, in
+    /// each app's own words (tickets 108 and 109), and a failed Start captures nothing.
+    #[test]
+    fn a_dictation_apps_failed_bus_call_is_named_in_its_own_words() {
+        use crate::actions::Action;
+        for (app, owner, start, stop, start_said, stop_said) in [
+            (
+                mappings::Dictation::Vocalinux,
+                Play {
+                    vocalinux_owner: Some("(':1.7',)"),
+                    ..Play::default()
+                },
+                "com.vocalinux.Vocalinux.Start",
+                "com.vocalinux.Vocalinux.Stop",
+                "Hold to talk: process: Vocalinux didn't answer Start: Timeout was reached",
+                "process: Vocalinux didn't answer Stop (Timeout was reached); check the app's recording indicator",
+            ),
+            (
+                mappings::Dictation::OpenWhispr,
+                Play {
+                    openwhispr_owner: Some("(':1.42',)"),
+                    ..Play::default()
+                },
+                "com.openwhispr.App.Toggle",
+                "com.openwhispr.App.Toggle",
+                "Hold to talk: process: OpenWhispr didn't confirm the toggle (Timeout was reached); check its recording indicator",
+                "process: OpenWhispr didn't confirm the stop toggle (Timeout was reached); check the app's recording indicator",
+            ),
+        ] {
+            let (dir, mut ui, _ran, pads) = configure_session(app.word());
+            let path = dir.join("mappings.tsv");
+            let pad = pads[0];
+            let mut config = mappings::load_config(&path).unwrap();
+            config.dictation = app;
+            config.mappings =
+                vec![Mapping::new_action(pad, mappings::Input::Pad, Action::HoldToTalk).unwrap()];
+            mappings::save_config(&path, &config).unwrap();
+            ui.run_mappings = config.mappings.clone();
+            ui.script = Some(Play {
+                bus_fails: Some(start),
+                ..owner
+            });
+            ui.reload_keyboard().unwrap();
+            let release = Event::Release(pad, crate::ReleaseType::NoteOff);
+
+            // Start fails: told so; the release sends nothing more.
+            ui.handle_events(vec![Event::Press(pad)]).unwrap();
+            assert!(ui.notice.ends_with(start_said), "{}", ui.notice);
+            let calls = ui.script.as_ref().unwrap().ran.len();
+            ui.handle_events(vec![release.clone()]).unwrap();
+            assert_eq!(ui.script.as_ref().unwrap().ran.len(), calls);
+
+            // Start answers, Stop fails: told so on the release.
+            ui.script.as_mut().unwrap().bus_fails = None;
+            ui.handle_events(vec![Event::Press(pad)]).unwrap();
+            ui.script.as_mut().unwrap().bus_fails = Some(stop);
+            ui.handle_events(vec![release]).unwrap();
+            assert_eq!(ui.notice, stop_said);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn hold_to_talk_with_vocalinux_starts_and_stops_it_over_d_bus() {
         use crate::actions::Action;
@@ -48601,6 +48612,8 @@ mod tests {
         pub(super) openwhispr_owner: Option<&'static str>,
         /// v7.9 ticket 109: the fake bus owner of com.vocalinux.Vocalinux; none: unowned.
         pub(super) vocalinux_owner: Option<&'static str>,
+        /// v7.9 ticket 277: this D-Bus method's call times out.
+        pub(super) bus_fails: Option<&'static str>,
         pub(super) orca_answer_replies: VecDeque<&'static str>,
         /// v7.9 ticket 210: opening MIDI input fails with this error.
         pub(super) midi: Option<fn() -> Box<dyn std::error::Error>>,

@@ -1743,46 +1743,58 @@ pub fn bus_owner(
     Ok(Some(BusOwner(owner.into())))
 }
 
-#[derive(Clone, Copy)]
-pub enum OpenWhisprMode {
-    Dictation,
-    Assistant,
-}
-
-/// Address the unique owner of com.openwhispr.App so a release cannot start the
-/// app or toggle a replacement process after OpenWhispr restarts.
-pub fn openwhispr_toggle(
-    owner: &BusOwner,
-    mode: OpenWhisprMode,
-    mut run: impl FnMut(&[&str]) -> Result<String>,
-) -> Result<()> {
-    let method = match mode {
-        OpenWhisprMode::Dictation => "com.openwhispr.App.Toggle",
-        OpenWhisprMode::Assistant => "com.openwhispr.App.ToggleVoiceAgent",
-    };
-    run(&[
-        "gdbus",
-        "call",
-        "--session",
-        "--timeout",
-        "2",
-        "--dest",
-        &owner.0,
-        "--object-path",
-        "/com/openwhispr/App",
-        "--method",
-        method,
-    ])
-    .map(drop)
+/// v7.9 ticket 277: a D-Bus dictation app, defined once: its well-known name, object path,
+/// the press's and release's methods (a cancel is a release), its words when the name is
+/// unowned, and when a call fails (`start_failed` with `{error}` in it).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BusApp {
+    pub name: &'static str,
+    pub bus: &'static str,
+    pub path: &'static str,
+    pub start: &'static str,
+    pub stop: &'static str,
+    pub off: &'static str,
+    pub start_failed: &'static str,
+    pub stop_failed: &'static str,
 }
 
 pub const OPENWHISPR_BUS: &str = "com.openwhispr.App";
 pub const VOCALINUX_BUS: &str = "com.vocalinux.Vocalinux";
 
-/// v7.9 ticket 109: Vocalinux's `Start` (or `Stop`), sent to the owner seen at the press.
-pub fn vocalinux_call(
+pub const OPENWHISPR: BusApp = BusApp {
+    name: "OpenWhispr",
+    bus: OPENWHISPR_BUS,
+    path: "/com/openwhispr/App",
+    start: "com.openwhispr.App.Toggle",
+    stop: "com.openwhispr.App.Toggle",
+    off: "unavailable: OpenWhispr isn't running",
+    start_failed: "didn't confirm the toggle ({error}); check its recording indicator",
+    stop_failed: "didn't confirm the stop toggle",
+};
+/// Tell an agent: OpenWhispr's Voice Assistant, toggled the same way.
+pub const OPENWHISPR_ASSISTANT: BusApp = BusApp {
+    start: "com.openwhispr.App.ToggleVoiceAgent",
+    stop: "com.openwhispr.App.ToggleVoiceAgent",
+    ..OPENWHISPR
+};
+/// v7.9 ticket 109: its bus name is owned only with External Activation on.
+pub const VOCALINUX: BusApp = BusApp {
+    name: "Vocalinux",
+    bus: VOCALINUX_BUS,
+    path: "/com/vocalinux/Vocalinux",
+    start: "com.vocalinux.Vocalinux.Start",
+    stop: "com.vocalinux.Vocalinux.Stop",
+    off: "unavailable: turn on External Activation in Vocalinux (Settings → Shortcuts)",
+    start_failed: "didn't answer Start: {error}",
+    stop_failed: "didn't answer Stop",
+};
+
+/// One of a [`BusApp`]'s methods, sent to the owner seen at the press, so a release cannot
+/// start the app or reach a replacement process after it restarts.
+pub fn bus_call(
     owner: &BusOwner,
-    start: bool,
+    app: &BusApp,
+    method: &str,
     mut run: impl FnMut(&[&str]) -> Result<String>,
 ) -> Result<()> {
     run(&[
@@ -1794,13 +1806,9 @@ pub fn vocalinux_call(
         "--dest",
         &owner.0,
         "--object-path",
-        "/com/vocalinux/Vocalinux",
+        app.path,
         "--method",
-        if start {
-            "com.vocalinux.Vocalinux.Start"
-        } else {
-            "com.vocalinux.Vocalinux.Stop"
-        },
+        method,
     ])
     .map(drop)
 }
