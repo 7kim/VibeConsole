@@ -5927,12 +5927,8 @@ impl Terminal {
         match app {
             Dictation::Flow => {} // the keyboard holds Flow's recorded shortcut
             Dictation::Handy => {
-                if let Err(error) = Ui::run(self, &["handy", "--toggle-transcription"]) {
-                    self.notice = format!(
-                        "{}: Hold to talk: process: Handy didn't answer: {}",
-                        self.name(pad),
-                        vibeconsole_core::unstaged(&error)
-                    );
+                if let Err(error) = handy(self, "--toggle-transcription") {
+                    self.notice = format!("{}: Hold to talk: process: {error}", self.name(pad));
                     return Ok(());
                 }
                 self.dictation_capture = Some((pad, DictationCapture::Handy));
@@ -6059,7 +6055,7 @@ impl Terminal {
                 };
                 let result = match (self.handy_running)() {
                     Ok(false) => Ok(()),
-                    _ => Ui::run(self, &["handy", command]).map(drop),
+                    _ => handy(self, command),
                 };
                 (result, "Handy didn't confirm the end of recording")
             }
@@ -10284,6 +10280,10 @@ impl Ui for Terminal {
                     "error connecting to /tmp/tmux-1000/default (No such file or directory)".into(),
                 );
             }
+            if let (true, ["timeout", .., "handy", _]) = (play.handy_hangs, args) {
+                std::thread::sleep(HANDY_LIMIT);
+                return Err("timeout: ".into());
+            }
             if let ["tmux", "list-windows", ..] = args {
                 return Ok(play.tmux_windows.into());
             }
@@ -13308,6 +13308,25 @@ fn orca_answer_key(keys: &[String]) -> Option<Option<String>> {
     }
 }
 
+/// v7.9 ticket 265: how long a Handy call may take. Its remote flags hand over to the running
+/// Handy and exit; a hung one is stopped here, so the event loop, quit and held-key cleanup
+/// (keys are let go before Handy is called) never wait on it.
+const HANDY_LIMIT: Duration = Duration::from_secs(2);
+/// One time-limited Handy call with a fixed flag, no shell. `timeout` stops it at the limit,
+/// so a failure that took the whole limit is Handy not answering in time.
+fn handy(ui: &mut impl Ui, flag: &str) -> Result<()> {
+    let limit = HANDY_LIMIT.as_secs().to_string();
+    let asked = Instant::now();
+    match ui.run(&["timeout", "--kill-after=1", &limit, "handy", flag]) {
+        Ok(_) => Ok(()),
+        Err(_) if asked.elapsed() >= HANDY_LIMIT => Err("Handy didn't answer in time".into()),
+        Err(error) => Err(format!(
+            "Handy didn't answer: {}",
+            vibeconsole_core::unstaged(&error)
+        )
+        .into()),
+    }
+}
 /// An installed app's desktop ID, picked from the app list.
 fn pick_app(ui: &mut impl Ui) -> Result<Option<String>> {
     let apps = ui.applications()?;
@@ -43127,7 +43146,9 @@ mod tests {
         let press = Event::Press(pad);
         let release = Event::Release(pad, crate::ReleaseType::NoteOff);
         let ran = |ui: &Terminal| ui.script.as_ref().unwrap().ran.clone();
-        let toggle = "handy --toggle-transcription";
+        // v7.9 ticket 265: every Handy call has a time limit.
+        let toggle = "timeout --kill-after=1 2 handy --toggle-transcription";
+        let cancel = "timeout --kill-after=1 2 handy --cancel";
 
         start(&mut ui);
         ui.handle_events(vec![press.clone()]).unwrap();
@@ -43145,7 +43166,7 @@ mod tests {
         ui.handle_events(vec![press.clone()]).unwrap();
         ui.pause("test").unwrap();
         ui.handle_events(vec![release.clone()]).unwrap();
-        assert_eq!(ran(&ui), [toggle, toggle, toggle, "handy --cancel"]);
+        assert_eq!(ran(&ui), [toggle, toggle, toggle, cancel]);
 
         // Two Hold to talk controls overlapping: only the first one's press and release toggle.
         start(&mut ui);
@@ -43187,18 +43208,50 @@ mod tests {
         ui.set_layer(2).unwrap(); // LB held
         ui.handle_events(vec![release.clone()]).unwrap();
         ui.set_layer(1).unwrap(); // LB let go: nothing left to cancel
-        assert_eq!(ran(&ui)[7..], [toggle, "handy --cancel"]);
+        assert_eq!(ran(&ui)[7..], [toggle, cancel]);
         assert!(!ui.notice.contains("Listening"), "{}", ui.notice);
         ui.handle_events(vec![press.clone()]).unwrap();
         ui.input_lost("MIDI input: device disconnected".into());
         ui.prepare_connection().unwrap();
         start(&mut ui);
-        ui.handle_events(vec![release]).unwrap();
-        assert_eq!(ran(&ui)[9..], [toggle, "handy --cancel"]);
+        ui.handle_events(vec![release.clone()]).unwrap();
+        assert_eq!(ran(&ui)[9..], [toggle, cancel]);
         assert!(
             ui.output.as_ref().unwrap().recorded.is_empty(),
             "nothing typed"
         );
+
+        // v7.9 ticket 265: a hung Handy is stopped at the limit: the press says so naming the
+        // stage, records nothing, and the session goes on handling events.
+        ui.context_verified = true; // the program confirmed again after the reconnect
+        start(&mut ui);
+        ui.script.as_mut().unwrap().handy_hangs = true;
+        let asked = Instant::now();
+        ui.handle_events(vec![press.clone()]).unwrap();
+        assert!(asked.elapsed() < HANDY_LIMIT + Duration::from_secs(1));
+        assert_eq!(ran(&ui)[11..], [toggle]);
+        assert!(
+            ui.notice
+                .ends_with("Hold to talk: process: Handy didn't answer in time"),
+            "{}",
+            ui.notice
+        );
+        ui.handle_events(vec![release.clone()]).unwrap();
+        assert_eq!(ran(&ui).len(), 12, "no recording to stop");
+        // Hung while recording: the stop is stopped too, and says so.
+        ui.script.as_mut().unwrap().handy_hangs = false;
+        ui.handle_events(vec![press.clone()]).unwrap();
+        ui.script.as_mut().unwrap().handy_hangs = true;
+        ui.handle_events(vec![release]).unwrap();
+        assert_eq!(ran(&ui)[12..], [toggle, toggle]);
+        assert!(
+            ui.notice
+                .starts_with("process: Handy didn't confirm the end of recording")
+                && ui.notice.contains("didn't answer in time"),
+            "{}",
+            ui.notice
+        );
+        assert!(ui.output.as_ref().unwrap().recorded.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// v7.9 ticket 109: with Vocalinux as the dictation app, a press calls its D-Bus `Start`
@@ -47500,6 +47553,9 @@ mod tests {
         pub(super) tmux_windows: &'static str,
         /// v7.9 ticket 184: tmux's `list-panes` reply (`#{pane_dead}` per line).
         pub(super) tmux_panes: &'static str,
+        /// v7.9 ticket 265: Handy hangs: a time-limited Handy call waits out the limit and
+        /// fails as `timeout` stopping it does.
+        pub(super) handy_hangs: bool,
         /// v7.9 ticket 36: tmux's `list-clients` reply (a client name per line).
         pub(super) tmux_clients: &'static str,
         /// v7.9 ticket 126: Orca answers `worktree show`, refusing these folders with its
