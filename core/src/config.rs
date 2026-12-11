@@ -50,7 +50,9 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// or 3); older files have none.
 /// v16 adds two-button combo mappings; older files have none.
 /// v17 (v7.9 ticket 108) adds the held OpenWhispr Voice Assistant action.
-pub const MAPPINGS_VERSION: u64 = 17;
+/// v18 (v7.9 ticket 272) may hold a pedal's hold and double-tap (a CC with direction 2 or 3);
+/// older files have none.
+pub const MAPPINGS_VERSION: u64 = 18;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -1283,6 +1285,7 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
     let allow_note_presses = at.int::<u64>("version")? >= 15;
     let allow_combos = at.int::<u64>("version")? >= 16;
     let allow_assistant = at.int::<u64>("version")? >= 17;
+    let allow_pedal_presses = at.int::<u64>("version")? >= 18;
     // v7.9 ticket 79: a file from before v9 loads newly held actions held.
     let hold_old = at.int::<u64>("version")? < 9;
     let read = |at: &Obj, key: &str| -> Result<Vec<mappings::Mapping>> {
@@ -1304,6 +1307,14 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
                 }
                 if !allow_presses && crate::gamepad::press_of(m.control).is_some() {
                     return Err(row.err("direction", "a hold or double-tap needs version 7"));
+                }
+                if !allow_pedal_presses
+                    && m.control.message == crate::Message::Cc
+                    && crate::gamepad::press_of(m.control).is_some()
+                {
+                    return Err(
+                        row.err("direction", "a pedal's hold or double-tap needs version 18")
+                    );
                 }
                 if !allow_note_presses
                     && m.control.message == crate::Message::Note
@@ -2892,6 +2903,66 @@ mod tests {
             error.contains("hold or double-tap needs version 15"),
             "{error}"
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 272: a pedal's hold and double-tap (CC direction 2 and 3) round-trip in
+    /// v18; a v17 file holding one is refused naming the field.
+    #[test]
+    fn a_pedals_hold_and_double_tap_need_version_18() {
+        use crate::gamepad::{Press, with_press};
+        let dir = folder("pedal-presses");
+        let path = dir.join("mappings.tsv");
+        let pedal = crate::Control {
+            message: crate::Message::Cc,
+            channel: 1,
+            id: 64,
+            direction: 1,
+        };
+        let mut config = Config::default();
+        for (press, key) in [
+            (Press::Tap, "F5"),
+            (Press::Hold, "F6"),
+            (Press::Double, "F7"),
+        ] {
+            let mut m = mappings::Mapping::new(with_press(pedal, press), key, "tap").unwrap();
+            m.input = mappings::Input::Pedal;
+            m.label = format!("Pedal (CC64 channel 1) {press:?}");
+            config.mappings.push(m);
+        }
+        assert_eq!(with_press(pedal, Press::Tap), pedal);
+        mappings::save_config(&path, &config).unwrap();
+        assert_eq!(
+            mappings::load_config(&path).unwrap().mappings,
+            config.mappings
+        );
+        let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
+        let mut old: Value = serde_json::from_str(&text).unwrap();
+        old["version"] = json!(17);
+        fs::write(dir.join("mappings.json"), old.to_string()).unwrap();
+        super::forget(&dir.join("mappings.json"));
+        let error = mappings::load_config(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("a pedal's hold or double-tap needs version 18"),
+            "{error}"
+        );
+        // A knob on the same CC can't keep the pedal's hold: refused, the file kept.
+        mappings::save_config(&path, &config).unwrap();
+        let before = fs::read(dir.join("mappings.json")).unwrap();
+        let mut knob = config.clone();
+        knob.mappings[0] = mappings::Mapping::new(
+            crate::Control {
+                direction: -1,
+                ..pedal
+            },
+            "Ctrl+Z",
+            "pulse",
+        )
+        .unwrap();
+        knob.mappings[0].input = mappings::Input::Knob { step: 4 };
+        let error = mappings::save_config(&path, &knob).unwrap_err().to_string();
+        assert!(error.contains("uses that CC"), "{error}");
+        assert_eq!(fs::read(dir.join("mappings.json")).unwrap(), before);
         fs::remove_dir_all(dir).unwrap();
     }
 

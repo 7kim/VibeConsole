@@ -407,63 +407,67 @@ impl Mapping {
             return Err("invalid mapping context or label".into());
         }
         use crate::Message;
-        let valid = match self.input {
-            Input::Pad => {
-                matches!(self.control.message, Message::Note | Message::Button)
-                    && self.behavior != Behavior::Pulse
-            }
-            Input::Piano => {
-                self.control.message == Message::Note && self.behavior != Behavior::Pulse
-            }
-            Input::Pedal => {
-                self.control.message == Message::Cc
-                    && self.control.direction == 1
-                    && self.behavior != Behavior::Pulse
-            }
-            Input::Knob { step } | Input::RelativeKnob { step } => {
-                self.control.message == Message::Cc
-                    && (1..=if matches!(self.input, Input::RelativeKnob { .. }) {
-                        8
+        // v7.9 ticket 272: a CC's hold and double-tap (direction 2, 3) belong to a pedal only.
+        let pedal_press =
+            crate::gamepad::press_of(self.control).is_some() && self.control.message == Message::Cc;
+        let valid = (!pedal_press || self.input == Input::Pedal)
+            && match self.input {
+                Input::Pad => {
+                    matches!(self.control.message, Message::Note | Message::Button)
+                        && self.behavior != Behavior::Pulse
+                }
+                Input::Piano => {
+                    self.control.message == Message::Note && self.behavior != Behavior::Pulse
+                }
+                Input::Pedal => {
+                    self.control.message == Message::Cc
+                        && (self.control.direction == 1 || pedal_press)
+                        && self.behavior != Behavior::Pulse
+                }
+                Input::Knob { step } | Input::RelativeKnob { step } => {
+                    self.control.message == Message::Cc
+                        && (1..=if matches!(self.input, Input::RelativeKnob { .. }) {
+                            8
+                        } else {
+                            127
+                        })
+                            .contains(&step)
+                        && (self.behavior == Behavior::Pulse
+                            || (self.behavior == Behavior::Trigger
+                                && (self.action.audio()
+                                    || (self.action.dial()
+                                        && matches!(self.input, Input::Knob { .. })))))
+                        && !self.feedback.enabled()
+                }
+                Input::Joystick {
+                    center,
+                    min,
+                    max,
+                    deadzone,
+                    hysteresis,
+                } => {
+                    let limit = if self.control.message == Message::Bend {
+                        16383
                     } else {
                         127
-                    })
-                        .contains(&step)
-                    && (self.behavior == Behavior::Pulse
-                        || (self.behavior == Behavior::Trigger
-                            && (self.action.audio()
-                                || (self.action.dial()
-                                    && matches!(self.input, Input::Knob { .. })))))
-                    && !self.feedback.enabled()
-            }
-            Input::Joystick {
-                center,
-                min,
-                max,
-                deadzone,
-                hysteresis,
-            } => {
-                let limit = if self.control.message == Message::Bend {
-                    16383
-                } else {
-                    127
-                };
-                let reach = if self.control.direction > 0 {
-                    max.saturating_sub(center)
-                } else {
-                    center.saturating_sub(min)
-                };
-                self.control.message != Message::Note
-                    && self.behavior == Behavior::Hold
-                    && !self.feedback.enabled()
-                    && min <= center
-                    && center <= max
-                    && max <= limit
-                    && hysteresis < deadzone
-                    && deadzone
-                        .checked_add(hysteresis)
-                        .is_some_and(|threshold| threshold < reach)
-            }
-        };
+                    };
+                    let reach = if self.control.direction > 0 {
+                        max.saturating_sub(center)
+                    } else {
+                        center.saturating_sub(min)
+                    };
+                    self.control.message != Message::Note
+                        && self.behavior == Behavior::Hold
+                        && !self.feedback.enabled()
+                        && min <= center
+                        && center <= max
+                        && max <= limit
+                        && hysteresis < deadzone
+                        && deadzone
+                            .checked_add(hysteresis)
+                            .is_some_and(|threshold| threshold < reach)
+                }
+            };
         if self.action.dial() && !matches!(self.input, Input::Knob { .. }) {
             return Err("choice and value actions need an absolute knob".into());
         }
@@ -4951,6 +4955,23 @@ fn presses_fit(config: &Config) -> Result<()> {
                 Some(name) => format!("{} (profile {name})", program_label(m.context)),
                 None => program_label(m.context),
             };
+            // v7.9 ticket 272: a CC's hold or double-tap is a pedal's: no knob or joystick may
+            // share its CC there (Motion would read the CC as one or the other).
+            if m.control.message == crate::Message::Cc
+                && let Some(other) = list.iter().find(|o| {
+                    o.context == m.context
+                        && o.input != Input::Pedal
+                        && o.control.message == crate::Message::Cc
+                        && (o.control.channel, o.control.id) == (m.control.channel, m.control.id)
+                })
+            {
+                return Err(format!(
+                    "{} is a pedal's {what}, but {} uses that CC ({place}): remove the {what} first",
+                    m.label,
+                    other.label
+                )
+                .into());
+            }
             // v7.9 ticket 33: a double press belongs to Flow's own hands-free mode.
             if press == crate::gamepad::Press::Double
                 && m.action == crate::actions::Action::HoldToTalk
