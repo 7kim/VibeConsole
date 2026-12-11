@@ -1,5 +1,6 @@
 // VibeConsole window control: GNOME Shell can minimize, close and raise any app's windows;
 // a Wayland client cannot. Launcher pads ask through this session-bus service.
+import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Shell from 'gi://Shell';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -21,6 +22,9 @@ const IFACE = `<node>
       <arg type="s" direction="in" name="title"/>
       <arg type="u" direction="out" name="windows"/>
     </method>
+    <signal name="FocusChanged">
+      <arg type="s" name="title"/>
+    </signal>
     <method name="Version">
       <arg type="u" direction="out" name="version"/>
     </method>
@@ -112,11 +116,38 @@ export default class VibeConsoleWindows extends Extension {
         this._object = Gio.DBusExportedObject.wrapJSObject(IFACE,
             new Windows(this.metadata.version ?? 0));
         this._object.export(Gio.DBus.session, '/org/vibeconsole/Windows');
+        // v7.9 ticket 249: announce each focus change, and each title change of the focused
+        // window (a terminal sets its title after it takes focus). Only the title is sent.
+        this._focus = global.display.connect('notify::focus-window', () => this._follow());
+        this._follow();
         this._owner = Gio.bus_own_name(Gio.BusType.SESSION, 'org.vibeconsole.Windows',
             Gio.BusNameOwnerFlags.NONE, null, null, null);
     }
 
+    _announce() {
+        const title = global.display.focus_window?.get_title() ?? '';
+        this._object?.emit_signal('FocusChanged', new GLib.Variant('(s)', [title]));
+    }
+
+    // Stops following the earlier window's title; one that just closed may be disposed.
+    _unfollow() {
+        try {
+            this._titled?.window.disconnect(this._titled.id);
+        } catch {}
+        this._titled = null;
+    }
+
+    _follow() {
+        this._unfollow();
+        const window = global.display.focus_window;
+        if (window)
+            this._titled = {window, id: window.connect('notify::title', () => this._announce())};
+        this._announce();
+    }
+
     disable() {
+        global.display.disconnect(this._focus);
+        this._unfollow();
         Gio.bus_unown_name(this._owner);
         this._object.unexport();
         this._object = null;

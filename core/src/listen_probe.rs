@@ -25,13 +25,24 @@ pub fn listen(
     Ok((!text.is_empty()).then(|| String::from_utf8_lossy(&text).into_owned()))
 }
 
+/// v7.9 ticket 249: the window extension's announcements (version 4 on): the next focused
+/// title (as `FocusedTitle` prints it) within the limit, or None when none came.
+pub type Announcements = Box<dyn FnMut(Duration) -> crate::Result<Option<String>>>;
+/// The extension version that announces focus changes (`FocusChanged`).
+const ANNOUNCES: u32 = 4;
+/// How long focus may take to move, either way.
+const FOCUS_WAIT: Duration = Duration::from_secs(3);
+
 /// The opener. `open(title, result)` opens the window; the listener writes `heard <n>` or
-/// `nothing heard` to `result`. `pause` waits one step (100 ms). Errors name their stage.
+/// `nothing heard` to `result`. `pause` waits one step (100 ms). `listen` starts hearing the
+/// extension's announcements; it is used only when the running extension makes them, else
+/// focus is asked every 100 ms. Errors name their stage.
 pub fn run(
     open: impl FnOnce(&str, &Path) -> crate::Result<()>,
     mut gdbus: impl FnMut(&[String]) -> crate::Result<String>,
     result: &Path,
     mut pause: impl FnMut(Duration),
+    listen: impl FnOnce() -> crate::Result<Announcements>,
 ) -> crate::Result<String> {
     let focused = |gdbus: &mut dyn FnMut(&[String]) -> crate::Result<String>| {
         crate::actions::focused_title(gdbus)
@@ -40,25 +51,73 @@ pub fn run(
     let before = focused(&mut gdbus)?;
     // The app to give focus back to, when GNOME hands it to another window on close.
     let before_app = crate::actions::focused_app(&mut gdbus).ok().flatten();
+    // v7.9 ticket 249: heard before the window opens, so no change is missed.
+    let version = crate::actions::running_extension_version(&mut gdbus)
+        .ok()
+        .flatten();
+    let (mut announced, checks) = match version {
+        Some(v) if v >= ANNOUNCES => match listen() {
+            Ok(heard) => (Some(heard), "announced by the window extension".to_owned()),
+            Err(e) => (
+                None,
+                format!("every 100 ms (announcements unavailable: {e})"),
+            ),
+        },
+        _ => (
+            None,
+            "every 100 ms (the running window extension is older: no FocusChanged; log out \
+             and in to load the installed one)"
+                .to_owned(),
+        ),
+    };
+    // Waits up to FOCUS_WAIT for a focused title `wanted` accepts: (how long it took, if it
+    // came; the focused title at the end). Announced titles are heard as they come; with no
+    // announcements, or once they stop, the title is asked.
+    let mut wait = |gdbus: &mut dyn FnMut(&[String]) -> crate::Result<String>,
+                    pause: &mut dyn FnMut(Duration),
+                    wanted: &dyn Fn(&str) -> bool|
+     -> crate::Result<(Option<u128>, String)> {
+        if let Some(heard) = &mut announced {
+            let start = std::time::Instant::now();
+            while let Some(left) = FOCUS_WAIT.checked_sub(start.elapsed()) {
+                // A bad announcement ends the listening; the ask below still settles it.
+                let Ok(Some(mut now)) = heard(left) else {
+                    break;
+                };
+                // Only the latest counts: announcements queue up during the answer's wait.
+                while let Ok(Some(later)) = heard(Duration::ZERO) {
+                    now = later;
+                }
+                if wanted(&now) {
+                    return Ok((Some(start.elapsed().as_millis()), now));
+                }
+            }
+            // A missed announcement: one ask settles it.
+            let now = focused(gdbus)?;
+            let took = wanted(&now).then(|| start.elapsed().as_millis());
+            return Ok((took, now));
+        }
+        for step in 0..30 {
+            let now = focused(gdbus)?;
+            if wanted(&now) {
+                return Ok((Some(step * STEP.as_millis()), now));
+            }
+            pause(STEP);
+        }
+        Ok((None, focused(gdbus)?))
+    };
     let title = format!("VibeConsole listening {}", std::process::id());
     let _ = std::fs::remove_file(result);
     open(&title, result).map_err(|e| format!("listen-probe: opening the window: {e}"))?;
-    let mut report = vec![format!("Before: {before:?}")];
-    // ponytail: fixed polls (3 s focus, 2 min answer, 3 s return); a focus signal if they lag.
-    let mut taken = None;
-    for step in 0..30 {
-        if focused(&mut gdbus)? == title {
-            taken = Some(step * STEP.as_millis());
-            break;
-        }
-        pause(STEP);
-    }
+    let mut report = vec![
+        format!("Before: {before:?}"),
+        format!("Focus checks: {checks}"),
+    ];
+    // ponytail: the 2 min answer is still a 100 ms poll of the result file.
+    let (taken, now) = wait(&mut gdbus, &mut pause, &|now| now == title)?;
     report.push(match taken {
         Some(ms) => format!("Focus taken: yes, after about {ms} ms"),
-        None => format!(
-            "Focus taken: no, still {:?} after 3 s",
-            focused(&mut gdbus)?
-        ),
+        None => format!("Focus taken: no, still {now:?} after 3 s"),
     });
     let mut answer = None;
     // Long enough for any dictation: the listener ends only after 800 ms of quiet.
@@ -85,14 +144,7 @@ pub fn run(
         report.push("Focus returned: not checked, the window never had it".into());
         return Ok(report.join("\n"));
     }
-    let mut now = focused(&mut gdbus)?;
-    for _ in 0..30 {
-        if now != title {
-            break;
-        }
-        pause(STEP);
-        now = focused(&mut gdbus)?;
-    }
+    let (_, now) = wait(&mut gdbus, &mut pause, &|now| now != title)?;
     if now == before {
         report.push("Focus returned: yes".into());
     } else if now == title {
@@ -192,7 +244,76 @@ pub fn probe() -> crate::Result<String> {
         crate::actions::gdbus_output,
         &result,
         std::thread::sleep,
+        announcements,
     )
+}
+
+/// v7.9 ticket 249: the window extension's FocusChanged signals through `gdbus monitor`
+/// (lines `/org/vibeconsole/Windows: org.vibeconsole.Windows.FocusChanged ('title',)`, as
+/// seen on 11 Dec 2026). Ready once the monitor names the service's owner; the monitor stops
+/// when the returned reader is dropped.
+fn announcements() -> crate::Result<Announcements> {
+    struct Monitor(std::process::Child);
+    impl Drop for Monitor {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = crate::program("gdbus")
+        .args([
+            "monitor",
+            "--session",
+            "--dest",
+            "org.vibeconsole.Windows",
+            "--object-path",
+            "/org/vibeconsole/Windows",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("gdbus monitor: {e}"))?;
+    let stdout = child.stdout.take().ok_or("gdbus monitor: no output")?;
+    let monitor = Monitor(child);
+    let (send, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let ready = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let left = ready.saturating_duration_since(std::time::Instant::now());
+        let line = lines
+            .recv_timeout(left)
+            .map_err(|_| "gdbus monitor: not ready within 2 s")?;
+        if line.starts_with("The name org.vibeconsole.Windows is owned by") {
+            break;
+        }
+    }
+    Ok(Box::new(move |limit| {
+        let _keep = &monitor;
+        let until = std::time::Instant::now() + limit;
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            let Ok(line) = lines.recv_timeout(left) else {
+                return Ok(None);
+            };
+            if let Some((_, tuple)) = line.split_once(": org.vibeconsole.Windows.FocusChanged ") {
+                // The same GVariant text `FocusedTitle` replies with.
+                return crate::actions::focused_title(|_| Ok(tuple.to_owned()))
+                    .map(Some)
+                    .map_err(|e| format!("FocusChanged: {e}").into());
+            }
+        }
+    }))
 }
 
 /// `vibeconsole listen-probe-window <title> <result>`: the listener inside the opened terminal.
@@ -370,6 +491,7 @@ mod tests {
                     }
                     return Ok(format!("(uint32 {count},)\n"));
                 }
+                "org.vibeconsole.Windows.Version" => return Ok("(uint32 3,)\n".into()),
                 "org.vibeconsole.Windows.FocusedTitle" => {}
                 other => panic!("unexpected call {other}"),
             }
@@ -395,12 +517,23 @@ mod tests {
     }
 
     /// Runs the probe on `gdbus`: the window opens, answers `answer`, and closes itself
-    /// on the fifth wait.
+    /// on the fifth wait. The extension (version 3) announces nothing: focus is asked.
     fn probe_with(
         name: &str,
         opened: Rc<RefCell<String>>,
         gdbus: impl FnMut(&[String]) -> crate::Result<String>,
         answer: &'static str,
+    ) -> String {
+        probe_listening(name, opened, gdbus, answer, || {
+            panic!("an older extension is never listened to")
+        })
+    }
+    fn probe_listening(
+        name: &str,
+        opened: Rc<RefCell<String>>,
+        gdbus: impl FnMut(&[String]) -> crate::Result<String>,
+        answer: &'static str,
+        listen: impl FnOnce() -> crate::Result<Announcements>,
     ) -> String {
         let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -424,6 +557,7 @@ mod tests {
                     }
                 }
             },
+            listen,
         )
         .unwrap();
         assert!(!result.exists(), "the result file is removed");
@@ -439,6 +573,11 @@ mod tests {
             "notes.txt - Text Editor",
         );
         let report = probe_with("listen-probe-yes", opened, gdbus, "heard 11");
+        // v7.9 ticket 249: version 3 has no FocusChanged: asked every 100 ms, and said so.
+        assert!(
+            report.contains("Focus checks: every 100 ms (the running window extension is older"),
+            "{report}"
+        );
         assert!(
             report.contains("Before: \"notes.txt - Text Editor\""),
             "{report}"
@@ -512,6 +651,94 @@ mod tests {
         }
     }
 
+    /// v7.9 ticket 249: from version 4 the extension announces each focus (and focused title)
+    /// change; focus taken and focus returned come from the announcements, and the focused
+    /// title is asked once, before the window opens.
+    #[test]
+    fn focus_is_followed_from_the_extensions_announcements() {
+        let (opened, _, _, mut desktop) = desktop_with("Editor", None, "Status", Ok(1));
+        let asks = Rc::new(RefCell::new(0));
+        let counted = asks.clone();
+        let gdbus = move |argv: &[String]| -> crate::Result<String> {
+            if argv.iter().any(|a| a == "org.vibeconsole.Windows.Version") {
+                return Ok("(uint32 4,)\n".into());
+            }
+            if argv
+                .iter()
+                .any(|a| a == "org.vibeconsole.Windows.FocusedTitle")
+            {
+                *counted.borrow_mut() += 1;
+            }
+            desktop(argv)
+        };
+        let window = opened.clone();
+        let listen = move || -> crate::Result<Announcements> {
+            let mut said = 0;
+            Ok(Box::new(move |limit| {
+                assert!(limit <= Duration::from_secs(3), "{limit:?}");
+                if limit.is_zero() {
+                    return Ok(None); // nothing queued: each comes on its own wait
+                }
+                said += 1;
+                // The terminal takes focus under its own title, then sets ours; after the
+                // answer it closes and the editor is in front again.
+                Ok(match said {
+                    1 => Some("Terminal".into()),
+                    2 => Some(window.borrow().clone()),
+                    3 => Some("Editor".into()),
+                    _ => None,
+                })
+            }))
+        };
+        let report = probe_listening("listen-probe-signal", opened, gdbus, "heard 3", listen);
+        assert!(
+            report.contains("Focus checks: announced by the window extension"),
+            "{report}"
+        );
+        assert!(report.contains("Focus taken: yes"), "{report}");
+        assert!(report.ends_with("Focus returned: yes"), "{report}");
+        assert_eq!(*asks.borrow(), 1, "asked once, before opening");
+    }
+
+    /// v7.9 ticket 249: announcements queued while the answer was awaited count only by the
+    /// latest: a window that was in front for a moment during dictation isn't taken as where
+    /// focus went.
+    #[test]
+    fn queued_announcements_count_only_by_the_latest() {
+        let (opened, _, _, mut desktop) = desktop_with("Editor", None, "Status", Ok(1));
+        let gdbus = move |argv: &[String]| -> crate::Result<String> {
+            if argv.iter().any(|a| a == "org.vibeconsole.Windows.Version") {
+                return Ok("(uint32 4,)\n".into());
+            }
+            desktop(argv)
+        };
+        let window = opened.clone();
+        let listen = move || -> crate::Result<Announcements> {
+            let mut queue = std::collections::VecDeque::new();
+            let mut waits = 0;
+            Ok(Box::new(move |limit| {
+                if limit.is_zero() {
+                    return Ok(queue.pop_front()); // what already arrived
+                }
+                waits += 1;
+                let title = window.borrow().clone();
+                Ok(match waits {
+                    1 => Some(title), // focus taken
+                    2 => {
+                        // Arrived while the answer was awaited: Other for a moment and back,
+                        // then the window closed and Editor is in front.
+                        queue.extend([title, "Editor".into()]);
+                        Some("Other".into())
+                    }
+                    _ => None,
+                })
+            }))
+        };
+        let report = probe_listening("listen-probe-queue", opened, gdbus, "heard 3", listen);
+        assert!(report.ends_with("Focus returned: yes"), "{report}");
+        assert!(!report.contains("Other"), "{report}");
+    }
+
     #[test]
     fn a_window_shown_without_focus_is_reported_not_guessed() {
         let (opened, _, gdbus) = desktop("Editor", None, "Editor");
@@ -527,6 +754,7 @@ mod tests {
             |_| Err("no such name".into()),
             Path::new("/nonexistent/vibeconsole-listen-probe-3"),
             |_| {},
+            || panic!("listened"),
         )
         .unwrap_err()
         .to_string();

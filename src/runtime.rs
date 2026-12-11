@@ -2710,8 +2710,13 @@ mod tests {
             "not installed: nothing"
         );
         // What install writes carries the version and the methods (v7.9 ticket 248: 3, with
-        // ActivateTitle, so doctor tells a running 2 is older).
-        assert!(EXTENSION_FILES[0].1.contains("\"version\": 3"));
+        // ActivateTitle; ticket 249: 4, with the FocusChanged signal).
+        assert!(EXTENSION_FILES[0].1.contains("\"version\": 4"));
+        assert!(
+            EXTENSION_FILES[1]
+                .1
+                .contains("<signal name=\"FocusChanged\">")
+        );
         assert!(EXTENSION_FILES[1].1.contains("<method name=\"Version\">"));
         assert!(
             EXTENSION_FILES[1]
