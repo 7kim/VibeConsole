@@ -1673,12 +1673,14 @@ pub fn handy_running() -> Result<bool> {
     }
     Ok(false)
 }
-pub struct OpenWhisprOwner(String);
+/// The unique name owning a well-known session-bus name when it was checked.
+pub struct BusOwner(String);
 
-/// OpenWhispr's registered name can be checked without starting it.
-pub fn openwhispr_owner(
+/// Who owns a well-known name (OpenWhispr's, Vocalinux's), checked without starting the app.
+pub fn bus_owner(
+    name: &str,
     mut run: impl FnMut(&[&str]) -> Result<String>,
-) -> Result<Option<OpenWhisprOwner>> {
+) -> Result<Option<BusOwner>> {
     let reply = match run(&[
         "gdbus",
         "call",
@@ -1691,7 +1693,7 @@ pub fn openwhispr_owner(
         "/org/freedesktop/DBus",
         "--method",
         "org.freedesktop.DBus.GetNameOwner",
-        "com.openwhispr.App",
+        name,
     ]) {
         Ok(reply) => reply,
         Err(error)
@@ -1719,7 +1721,7 @@ pub fn openwhispr_owner(
             })
         })
         .ok_or("unexpected D-Bus GetNameOwner reply")?;
-    Ok(Some(OpenWhisprOwner(owner.into())))
+    Ok(Some(BusOwner(owner.into())))
 }
 
 #[derive(Clone, Copy)]
@@ -1731,7 +1733,7 @@ pub enum OpenWhisprMode {
 /// Address the unique owner of com.openwhispr.App so a release cannot start the
 /// app or toggle a replacement process after OpenWhispr restarts.
 pub fn openwhispr_toggle(
-    owner: &OpenWhisprOwner,
+    owner: &BusOwner,
     mode: OpenWhisprMode,
     mut run: impl FnMut(&[&str]) -> Result<String>,
 ) -> Result<()> {
@@ -1751,6 +1753,35 @@ pub fn openwhispr_toggle(
         "/com/openwhispr/App",
         "--method",
         method,
+    ])
+    .map(drop)
+}
+
+pub const OPENWHISPR_BUS: &str = "com.openwhispr.App";
+pub const VOCALINUX_BUS: &str = "com.vocalinux.Vocalinux";
+
+/// v7.9 ticket 109: Vocalinux's `Start` (or `Stop`), sent to the owner seen at the press.
+pub fn vocalinux_call(
+    owner: &BusOwner,
+    start: bool,
+    mut run: impl FnMut(&[&str]) -> Result<String>,
+) -> Result<()> {
+    run(&[
+        "gdbus",
+        "call",
+        "--session",
+        "--timeout",
+        "2",
+        "--dest",
+        &owner.0,
+        "--object-path",
+        "/com/vocalinux/Vocalinux",
+        "--method",
+        if start {
+            "com.vocalinux.Vocalinux.Start"
+        } else {
+            "com.vocalinux.Vocalinux.Stop"
+        },
     ])
     .map(drop)
 }
@@ -4301,7 +4332,7 @@ pub const ACTION_FORMS: [(&str, &str); 29] = [
     ("flow", "Start or repair Wispr Flow"),
     (
         "hold-to-talk",
-        "Use the selected Dictation app (Wispr Flow, Handy or OpenWhispr) while held",
+        "Use the selected Dictation app (Wispr Flow, Handy, OpenWhispr or Vocalinux) while held",
     ),
     (
         "openwhispr-assistant",

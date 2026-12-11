@@ -726,15 +726,18 @@ pub enum Dictation {
     Flow,
     Handy,
     OpenWhispr,
+    /// v7.9 ticket 109: its D-Bus `Start` on the press, `Stop` on the release.
+    Vocalinux,
 }
 impl Dictation {
-    pub const ALL: [Self; 3] = [Self::Flow, Self::Handy, Self::OpenWhispr];
+    pub const ALL: [Self; 4] = [Self::Flow, Self::Handy, Self::OpenWhispr, Self::Vocalinux];
     /// The word settings.json saves.
     pub fn word(self) -> &'static str {
         match self {
             Self::Flow => "wispr-flow",
             Self::Handy => "handy",
             Self::OpenWhispr => "openwhispr",
+            Self::Vocalinux => "vocalinux",
         }
     }
     pub fn name(self) -> &'static str {
@@ -742,6 +745,7 @@ impl Dictation {
             Self::Flow => "Wispr Flow",
             Self::Handy => "Handy",
             Self::OpenWhispr => "OpenWhispr",
+            Self::Vocalinux => "Vocalinux",
         }
     }
 }

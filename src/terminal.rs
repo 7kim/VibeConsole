@@ -561,10 +561,9 @@ const ANSWER_LEAVE: Control = Control {
 /// Capture started by one held control. A release or transition consumes it once.
 enum DictationCapture {
     Handy,
-    OpenWhispr(
-        crate::actions::OpenWhisprOwner,
-        crate::actions::OpenWhisprMode,
-    ),
+    OpenWhispr(crate::actions::BusOwner, crate::actions::OpenWhisprMode),
+    /// v7.9 ticket 109: `Stop` goes to the owner `Start` went to.
+    Vocalinux(crate::actions::BusOwner),
 }
 
 struct Terminal {
@@ -5934,7 +5933,10 @@ impl Terminal {
                 self.dictation_capture = Some((pad, DictationCapture::Handy));
             }
             Dictation::OpenWhispr => {
-                let owner = match crate::actions::openwhispr_owner(|argv| Ui::run(self, argv)) {
+                let owner = match crate::actions::bus_owner(
+                    crate::actions::OPENWHISPR_BUS,
+                    |argv| Ui::run(self, argv),
+                ) {
                     Ok(Some(owner)) => owner,
                     Ok(None) => {
                         self.notice = format!(
@@ -5968,6 +5970,40 @@ impl Terminal {
                     return Ok(());
                 }
                 self.dictation_capture = Some((pad, DictationCapture::OpenWhispr(owner, mode)));
+            }
+            Dictation::Vocalinux => {
+                let owner = match crate::actions::bus_owner(crate::actions::VOCALINUX_BUS, |argv| {
+                    Ui::run(self, argv)
+                }) {
+                    Ok(Some(owner)) => owner,
+                    Ok(None) => {
+                        self.notice = format!(
+                            "{}: {label}: process: {}",
+                            self.name(pad),
+                            crate::runtime::VOCALINUX_OFF
+                        );
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        self.notice = format!(
+                            "{}: {label}: process: Vocalinux's D-Bus owner couldn't be checked: {}",
+                            self.name(pad),
+                            vibeconsole_core::unstaged(&error)
+                        );
+                        return Ok(());
+                    }
+                };
+                if let Err(error) =
+                    crate::actions::vocalinux_call(&owner, true, |argv| Ui::run(self, argv))
+                {
+                    self.notice = format!(
+                        "{}: {label}: process: Vocalinux didn't answer Start: {}",
+                        self.name(pad),
+                        vibeconsole_core::unstaged(&error)
+                    );
+                    return Ok(());
+                }
+                self.dictation_capture = Some((pad, DictationCapture::Vocalinux(owner)));
             }
         }
         self.notice = format!(
@@ -6012,6 +6048,10 @@ impl Terminal {
                 crate::actions::openwhispr_toggle(&owner, mode, |argv| Ui::run(self, argv)),
                 "OpenWhispr didn't confirm the stop toggle",
             ),
+            DictationCapture::Vocalinux(owner) => (
+                crate::actions::vocalinux_call(&owner, false, |argv| Ui::run(self, argv)),
+                "Vocalinux didn't answer Stop",
+            ),
         };
         if let Err(error) = result {
             let line = format!(
@@ -6042,7 +6082,14 @@ impl Terminal {
                     )),
                 };
             }
-            Ok(c) if c.dictation == mappings::Dictation::OpenWhispr => return None,
+            Ok(c)
+                if matches!(
+                    c.dictation,
+                    mappings::Dictation::OpenWhispr | mappings::Dictation::Vocalinux
+                ) =>
+            {
+                return None;
+            }
             Ok(c) if c.flow_shortcut.is_empty() => {
                 return Some("no Wispr Flow push-to-talk shortcut recorded; record it in 8 System › Wispr Flow › Push-to-talk shortcut".into());
             }
@@ -6091,7 +6138,9 @@ impl Terminal {
             let config = mappings::load_config(&self.path)?;
             let keys = match config.dictation {
                 mappings::Dictation::Flow => config.flow_shortcut,
-                mappings::Dictation::Handy | mappings::Dictation::OpenWhispr => Vec::new(),
+                mappings::Dictation::Handy
+                | mappings::Dictation::OpenWhispr
+                | mappings::Dictation::Vocalinux => Vec::new(),
             };
             for m in all.iter_mut() {
                 if m.action == crate::actions::Action::HoldToTalk && !keys.is_empty() {
@@ -10136,6 +10185,21 @@ impl Ui for Terminal {
             };
             play.ran.push(args.join(" "));
             if args.contains(&"org.freedesktop.DBus.GetNameOwner")
+                && args.last() == Some(&"com.vocalinux.Vocalinux")
+            {
+                return play.vocalinux_owner.map(str::to_owned).ok_or_else(|| {
+                    "gdbus: Error: GDBus.Error:org.freedesktop.DBus.Error.NameHasNoOwner: The name does not have an owner".into()
+                });
+            }
+            if args.last().is_some_and(|method| {
+                matches!(
+                    *method,
+                    "com.vocalinux.Vocalinux.Start" | "com.vocalinux.Vocalinux.Stop"
+                )
+            }) {
+                return Ok("()".into());
+            }
+            if args.contains(&"org.freedesktop.DBus.GetNameOwner")
                 && args.last() == Some(&"com.openwhispr.App")
             {
                 return play.openwhispr_owner.map(str::to_owned).ok_or_else(|| {
@@ -12795,7 +12859,7 @@ fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
 fn dictation_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
     let title = format!(
-        "Dictation app: {}\nWispr Flow uses its recorded push-to-talk shortcut. Handy and OpenWhispr toggle recording on press and release. OpenWhispr is toggle only. VibeConsole can't tell if you started OpenWhispr by hand, so leave it idle before pressing the control.",
+        "Dictation app: {}\nWispr Flow uses its recorded push-to-talk shortcut. Handy and OpenWhispr toggle recording on press and release. OpenWhispr is toggle only. VibeConsole can't tell if you started OpenWhispr by hand, so leave it idle before pressing the control. Vocalinux starts on the press and stops on the release; turn on External Activation in Vocalinux (Settings → Shortcuts), and on GNOME set its Clipboard Paste Shortcut to Ctrl+Shift+V.",
         config.dictation.name()
     );
     let mut rows: Vec<String> = mappings::Dictation::ALL
@@ -22540,7 +22604,7 @@ const TABS: [(&str, TabRows); 10] = [
                 "Dictation app",
                 Some((
                     SETTING + 18,
-                    "Choose Wispr Flow, Handy or OpenWhispr for Hold to talk.",
+                    "Choose Wispr Flow, Handy, OpenWhispr or Vocalinux for Hold to talk.",
                 )),
             ),
             ("Sound", None),
@@ -42385,6 +42449,71 @@ mod tests {
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
+    /// v7.9 ticket 109: with Vocalinux as the dictation app, a press calls its D-Bus `Start`
+    /// and the release `Stop`, on the bus owner seen at the press; nothing is typed. A release
+    /// whose press wasn't seen sends nothing, a pause while held sends `Stop` once, and an
+    /// unowned bus name names the stage and External Activation, with no call.
+    #[test]
+    fn hold_to_talk_with_vocalinux_starts_and_stops_it_over_d_bus() {
+        use crate::actions::Action;
+        let (dir, mut ui, _ran, pads) = configure_session("vocalinux");
+        let path = dir.join("mappings.tsv");
+        let pad = pads[0];
+        let mut config = mappings::load_config(&path).unwrap();
+        config.dictation = mappings::Dictation::Vocalinux; // no Flow shortcut: not needed
+        config.mappings =
+            vec![Mapping::new_action(pad, mappings::Input::Pad, Action::HoldToTalk).unwrap()];
+        mappings::save_config(&path, &config).unwrap();
+        ui.run_mappings = config.mappings.clone();
+        ui.script = Some(Play {
+            vocalinux_owner: Some("(':1.7',)"),
+            ..Play::default()
+        });
+        ui.reload_keyboard().unwrap();
+
+        let probe = "gdbus call --session --timeout 2 --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.GetNameOwner com.vocalinux.Vocalinux";
+        let call = |method: &str| {
+            format!(
+                "gdbus call --session --timeout 2 --dest :1.7 --object-path /com/vocalinux/Vocalinux --method com.vocalinux.Vocalinux.{method}"
+            )
+        };
+        let (start, stop) = (call("Start"), call("Stop"));
+        let ran = |ui: &Terminal| ui.script.as_ref().unwrap().ran.clone();
+        let release = Event::Release(pad, crate::ReleaseType::NoteOff);
+
+        // A release with no press seen: nothing.
+        ui.handle_events(vec![release.clone()]).unwrap();
+        assert!(ran(&ui).is_empty());
+        ui.handle_events(vec![Event::Press(pad)]).unwrap();
+        assert_eq!(ran(&ui), [probe, start.as_str()]);
+        assert!(ui.notice.contains("Listening… Vocalinux"), "{}", ui.notice);
+        ui.handle_events(vec![release.clone()]).unwrap();
+        assert_eq!(ran(&ui)[2..], [stop.as_str()]);
+        assert!(!ui.notice.contains("Listening"), "{}", ui.notice);
+
+        // Held through a pause: Stop once; the release after it sends nothing.
+        ui.handle_events(vec![Event::Press(pad)]).unwrap();
+        ui.pause("test").unwrap();
+        ui.handle_events(vec![release.clone()]).unwrap();
+        assert_eq!(ran(&ui)[3..], [probe, start.as_str(), stop.as_str()]);
+
+        // External Activation off: the hint, naming the stage; only the probe ran.
+        ui.wanted_run = true;
+        ui.suspended = false;
+        ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
+        ui.reload_keyboard().unwrap();
+        ui.script.as_mut().unwrap().vocalinux_owner = None;
+        ui.handle_events(vec![Event::Press(pad), release]).unwrap();
+        assert_eq!(ran(&ui)[6..], [probe]);
+        assert!(
+            ui.notice.contains("Hold to talk: process: unavailable: turn on External Activation in Vocalinux (Settings → Shortcuts)"),
+            "{}",
+            ui.notice
+        );
+        assert!(ui.output.as_ref().unwrap().recorded.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn openwhispr_holds_dictation_and_voice_assistant_on_the_pinned_bus_owner() {
         use crate::actions::Action;
@@ -42506,6 +42635,13 @@ mod tests {
         assert_eq!(
             mappings::load_config(&path).unwrap().dictation.name(),
             "OpenWhispr"
+        );
+        // v7.9 ticket 109: Vocalinux is the fourth choice.
+        ui.keys = [Down, Down, Down, Enter].into();
+        setting(&mut ui, &path, 18).unwrap();
+        assert_eq!(
+            mappings::load_config(&path).unwrap().dictation,
+            mappings::Dictation::Vocalinux
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -46572,6 +46708,8 @@ mod tests {
         pub(super) orca_delays: BTreeMap<String, Duration>,
         pub(super) orca_answer_calls: Vec<Vec<String>>,
         pub(super) openwhispr_owner: Option<&'static str>,
+        /// v7.9 ticket 109: the fake bus owner of com.vocalinux.Vocalinux; none: unowned.
+        pub(super) vocalinux_owner: Option<&'static str>,
         pub(super) orca_answer_replies: VecDeque<&'static str>,
         /// v7.9 ticket 210: opening MIDI input fails with this error.
         pub(super) midi: Option<fn() -> Box<dyn std::error::Error>>,
