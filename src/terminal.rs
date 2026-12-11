@@ -3973,7 +3973,8 @@ impl Terminal {
                     },
                 ),
                 (
-                    "System · VibeConsole itself: login, Wispr Flow, variables".into(),
+                    "System · VibeConsole itself: login, Wispr Flow, Hold to talk, variables"
+                        .into(),
                     vec![
                         head("Login service"),
                         one(
@@ -3999,22 +4000,24 @@ impl Terminal {
                             "Start or repair Wispr Flow · output pauses meanwhile".into(),
                             Some(12),
                         ),
-                        one(
-                            format!(
-                                "Push-to-talk shortcut · {} (Hold to talk holds it)",
-                                match config.flow_shortcut.is_empty() {
-                                    true => "none recorded".into(),
-                                    false => config.flow_shortcut.join("+"),
-                                }
-                            ),
-                            Some(SETTING + 16),
-                        ),
+                        // v7.9 ticket 266: its own section, so Handy isn't picked under Flow.
+                        head("Hold to talk"),
                         one(
                             format!(
                                 "Dictation app · {} (what Hold to talk drives)",
                                 config.dictation.name()
                             ),
                             Some(SETTING + 18),
+                        ),
+                        one(
+                            format!(
+                                "Push-to-talk shortcut · {} (Wispr Flow's; Hold to talk holds it)",
+                                match config.flow_shortcut.is_empty() {
+                                    true => "none recorded".into(),
+                                    false => config.flow_shortcut.join("+"),
+                                }
+                            ),
+                            Some(SETTING + 16),
                         ),
                         // v7.8 ticket 25 (developer test 25: it was missing from this pane).
                         head("Sound"),
@@ -6105,7 +6108,7 @@ impl Terminal {
                 return None;
             }
             Ok(c) if c.flow_shortcut.is_empty() => {
-                return Some("no Wispr Flow push-to-talk shortcut recorded; record it in 8 System › Wispr Flow › Push-to-talk shortcut".into());
+                return Some("no Wispr Flow push-to-talk shortcut recorded; record it in 8 System › Hold to talk › Push-to-talk shortcut".into());
             }
             // `with_gamepad`'s v7 ticket 112 rule: modifiers alone never reach this terminal.
             Ok(c)
@@ -12878,7 +12881,7 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
     Ok(())
 }
 
-/// v7.9 ticket 33: 8 System › Wispr Flow › Push-to-talk shortcut. VibeConsole can't read
+/// v7.9 ticket 33: 8 System › Hold to talk › Push-to-talk shortcut. VibeConsole can't read
 /// Flow's own setting, so the user records the same shortcut here with the shortcut recorder;
 /// Hold to talk holds it. Clear removes it (Hold to talk then refuses, saying why).
 fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
@@ -12911,7 +12914,7 @@ fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     mappings::flow_rules(&config.flow_shortcut).map_err(stage("validation"))?;
     mappings::save_config(path, &config).map_err(stage("file I/O"))
 }
-/// v7.9 ticket 106: 8 System › Wispr Flow › Dictation app: what Hold to talk drives. Wispr
+/// v7.9 ticket 106: 8 System › Hold to talk › Dictation app: what Hold to talk drives. Wispr
 /// Flow holds its recorded shortcut; Handy is toggled (`handy --toggle-transcription`) on the
 /// press and the release.
 fn dictation_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
@@ -22767,18 +22770,19 @@ const TABS: [(&str, TabRows); 10] = [
                     "Starts Flow if it is not running, or quits and reopens it once if it is, then checks it opened VibeConsole's keyboard. Output pauses meanwhile and resumes on success.",
                 )),
             ),
-            (
-                "Push-to-talk shortcut",
-                Some((
-                    SETTING + 16,
-                    "Wispr Flow's push-to-talk shortcut, recorded once: Hold to talk holds it while its control is held.",
-                )),
-            ),
+            ("Hold to talk", None),
             (
                 "Dictation app",
                 Some((
                     SETTING + 18,
                     "Choose Wispr Flow, Handy, OpenWhispr or Vocalinux for Hold to talk.",
+                )),
+            ),
+            (
+                "Push-to-talk shortcut",
+                Some((
+                    SETTING + 16,
+                    "Wispr Flow's push-to-talk shortcut, recorded once: Hold to talk holds it while its control is held.",
                 )),
             ),
             ("Sound", None),
@@ -27464,8 +27468,8 @@ mod tests {
             0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 19, 20, 21, 23, 24, 25,
         ];
         // v7.8 ticket 47: 13 is 3 Agents › Agent installer.
-        // v7.9 ticket 33: 16 is 8 System › Wispr Flow › Push-to-talk shortcut. Ticket 36: 17 is
-        // 3 Agents › My tmux agents are shown in. 18 (ticket 106) is 8 System › Wispr Flow › Dictation app.
+        // v7.9 ticket 33: 16 is 8 System › Hold to talk › Push-to-talk shortcut. Ticket 36: 17 is
+        // 3 Agents › My tmux agents are shown in. 18 (ticket 106) is 8 System › Hold to talk › Dictation app.
         let settings =
             [0, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 16, 17, 18].map(|row| SETTING + row);
         // Each agent, then Add agent, a hooks row per agent tool and Status lights; no prompts,
@@ -28047,6 +28051,56 @@ mod tests {
                 .any(|l| l.ends_with("Sound combos (0) · speaker, mic and card mode")),
             "{rows:?}"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// v7.9 ticket 266: 8 System has a Hold to talk heading holding Dictation app and Wispr
+    /// Flow's push-to-talk shortcut, each opening its menu; Wispr Flow keeps only its start
+    /// rows.
+    #[test]
+    fn system_tab_has_a_hold_to_talk_section() {
+        let (dir, mut ui, _ran, _) = configure_session("talk-section");
+        let path = dir.join("mappings.tsv");
+        ui.tab = 7;
+        ui.read_view(None);
+        let rows = (ui.tab_panes(7, 120, usize::MAX).into_iter())
+            .flat_map(|(_, entries)| entries)
+            .map(|(lines, target)| (lines[0].clone(), target))
+            .collect::<Vec<_>>();
+        let at = |text: &str| {
+            (rows.iter().position(|(l, _)| l.ends_with(text)))
+                .unwrap_or_else(|| panic!("{text}: {rows:?}"))
+        };
+        let talk = at("── Hold to talk");
+        let flow = at("── Wispr Flow");
+        let [app, shortcut] = [talk + 1, talk + 2];
+        assert!(
+            rows[app].0.contains("Dictation app · Wispr Flow"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[shortcut]
+                .0
+                .contains("Push-to-talk shortcut · none recorded (Wispr Flow's"),
+            "{rows:?}"
+        );
+        assert!(
+            (flow + 1..talk).all(|i| rows[i].0.contains("Wispr Flow")),
+            "only Flow's start rows under Wispr Flow: {rows:?}"
+        );
+        for (row, menu) in [
+            (app, "Dictation app: Wispr Flow"),
+            (shortcut, "Push-to-talk shortcut: none recorded"),
+        ] {
+            let mut script = Script {
+                keys: [Key::Escape].into(),
+                ..Default::default()
+            };
+            let Some(Open::Command(id)) = rows[row].1 else {
+                panic!("{:?} opens no setting", rows[row].0)
+            };
+            tab_row(&mut script, &path, id).unwrap();
+            assert!(script.screens[0].contains(menu), "{}", script.screens[0]);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// v7.7 ticket 183: every kind's request carries its own skill (never another's) for any
@@ -42558,7 +42612,9 @@ mod tests {
         assert!(
             ui.notice
                 .contains("Hold to talk: no Wispr Flow push-to-talk shortcut recorded")
-                && ui.notice.contains("8 System › Wispr Flow"),
+                && ui
+                    .notice
+                    .contains("8 System › Hold to talk › Push-to-talk shortcut"),
             "{}",
             ui.notice
         );
@@ -43408,7 +43464,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// v7.9 ticket 106: 8 System › Wispr Flow › Dictation app picks Wispr Flow or Handy and
+    /// v7.9 ticket 106: 8 System › Hold to talk › Dictation app picks Wispr Flow or Handy and
     /// saves it; reopening shows the choice.
     #[test]
     fn the_dictation_app_is_picked_in_settings() {
@@ -43450,7 +43506,7 @@ mod tests {
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
-    /// v7.9 ticket 33: 8 System › Wispr Flow › Push-to-talk shortcut records Flow's shortcut
+    /// v7.9 ticket 33: 8 System › Hold to talk › Push-to-talk shortcut records Flow's shortcut
     /// with the shortcut recorder and saves it; Clear removes it. VibeConsole can't read
     /// Flow's own setting, so the screen says to record the same one.
     #[test]
