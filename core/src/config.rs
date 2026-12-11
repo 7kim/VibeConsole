@@ -3072,6 +3072,68 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 259: a save whose rename fails after devices.json and mappings.json were
+    /// already replaced puts both back byte for byte (and every other file stays as it was),
+    /// names the stage and leaves no temporary file. `save`'s own check reads every file
+    /// first, so a folder in agents.json's place would stop it before any rename; the shared
+    /// writer every save goes through is driven with the save's own file list instead.
+    #[test]
+    fn a_rename_failing_after_the_first_files_keeps_every_files_last_bytes() {
+        let dir = folder("mid-rename");
+        let path = dir.join("mappings.tsv");
+        let mut good = changed();
+        good.agents = vec![mappings::Agent::new("claude", "claude", "claude").unwrap()];
+        mappings::save_config(&path, &good).unwrap();
+        let bytes = |dir: &Path| FILES.map(|f| (f, fs::read(dir.join(f)).ok()));
+        let before = bytes(&dir);
+        let mut next = good.clone();
+        next.tuning.combo_ms = 80; // devices.json
+        next.vars = vec![("PROJ".into(), "/tmp/project".into())]; // mappings.json
+        next.agents
+            .push(mappings::Agent::new("codex", "codex", "codex").unwrap()); // agents.json
+        let files = FILES
+            .iter()
+            .map(|f| (dir.join(f), text(f, &next).unwrap()))
+            .collect::<Vec<_>>();
+        // agents.json is renamed last; a folder holding a file there can't be replaced.
+        fs::remove_file(dir.join("agents.json")).unwrap();
+        fs::create_dir_all(dir.join("agents.json/kept")).unwrap();
+        let history = dir.join("history");
+        let error = write_all(&files, Some(&history)).unwrap_err().to_string();
+        assert!(
+            error.starts_with("file I/O: cannot save")
+                && error.contains("agents.json")
+                && error.ends_with("saved config unchanged"),
+            "{error}"
+        );
+        let after = bytes(&dir);
+        for ((file, was), (_, now)) in before.iter().zip(&after) {
+            if *file != "agents.json" {
+                assert_eq!(now, was, "{file} keeps its last bytes");
+            }
+        }
+        for file in ["devices.json", "mappings.json"] {
+            assert!(
+                text(file, &next).unwrap().as_bytes()
+                    != before
+                        .iter()
+                        .find(|(f, _)| *f == file)
+                        .unwrap()
+                        .1
+                        .as_deref()
+                        .unwrap(),
+                "{file} was part of the save"
+            );
+        }
+        let left = (fs::read_dir(&dir).unwrap())
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect::<Vec<_>>();
+        assert!(left.is_empty(), "{left:?}");
+        assert!(!history.exists(), "a failed save keeps no history step");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Ticket 194: an invalid settings.json is refused naming the file and the field, and
     /// stays as it was; a failed save keeps the last valid files; a failed move writes
     /// nothing.
