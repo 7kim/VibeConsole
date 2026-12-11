@@ -22418,17 +22418,16 @@ fn configure_steps(
                 continue;
             }
         }
-        // Learning an assigned control replaces it only after an explicit choice (ticket 05).
-        // v7.9 ticket 28: an assigned pad or key may take a hold or a double-tap instead.
-        // Ticket 272: a pedal too.
-        if action != 5 && saved.is_some() {
+        // v7.9 ticket 28: Learn may give a pad or key a hold or a double-tap. Ticket 272: a
+        // pedal too, only when the saved control is a pedal (not a knob there).
+        let presses = {
             use crate::gamepad::{Press, with_press};
-            // Ticket 272: a pedal's only when the saved control is a pedal (not a knob there).
-            let pedal = saved
-                .as_ref()
-                .is_some_and(|m| m.input == mappings::Input::Pedal);
+            let pedal = input == mappings::Input::Pedal
+                && saved
+                    .as_ref()
+                    .is_none_or(|m| m.input == mappings::Input::Pedal);
             let note = pad.message == crate::Message::Note || pedal;
-            let presses = match note && crate::gamepad::takes_presses(pad) {
+            match action != 5 && note && crate::gamepad::takes_presses(pad) {
                 true => [
                     (Press::Hold, "Give it a hold"),
                     (Press::Double, "Give it a double-tap"),
@@ -22442,7 +22441,10 @@ fn configure_steps(
                 })
                 .to_vec(),
                 false => Vec::new(),
-            };
+            }
+        };
+        // Learning an assigned control replaces it only after an explicit choice (ticket 05).
+        if action != 5 && saved.is_some() {
             let mut options = strings(&["Cancel", "Replace"]);
             options.extend(presses.iter().map(|(_, row)| row.clone()));
             let title = match presses.is_empty() {
@@ -22464,6 +22466,13 @@ fn configure_steps(
                 _ => continue,
             }
         }
+        // v7.9 ticket 273: a free pad's hold and double-tap, last in the family list (until
+        // one is picked); nothing changes until the user saves.
+        let mut free_presses = match saved {
+            None => presses,
+            Some(_) => Vec::new(),
+        };
+        let mut picked = None; // the tap and its rows, while a free press is picked
         let mut selected_family = saved.as_ref().map(action_family);
         let mut browsing_favourites = false;
         loop {
@@ -22489,6 +22498,11 @@ fn configure_steps(
                 let label = format!("★ Favourites ({} starred actions)", starred_actions.len());
                 rows.insert(0, (label, String::new()));
             }
+            rows.extend(
+                free_presses
+                    .iter()
+                    .map(|(_, row)| (row.clone(), String::new())),
+            );
             let row_of = |family: Option<usize>| {
                 (family.and_then(|f| offered.iter().position(|o| *o == f))).map(|i| i + top)
             };
@@ -22503,12 +22517,43 @@ fn configure_steps(
                     }
                 }
             } else {
-                let Some(row) = choose_starred(ui, path, "Action family", &rows, at, saved_row)?
-                else {
+                // Ticket 273: a hold or double-tap picked here says so.
+                let title = match crate::gamepad::press_of(pad) {
+                    Some(_) => format!("Action family for {}", pad.label()),
+                    None => "Action family".into(),
+                };
+                let Some(row) = choose_starred(ui, path, &title, &rows, at, saved_row)? else {
+                    // Back from a free pad's hold or double-tap: its tap and rows again.
+                    if let Some((tap, rows)) = picked.take() {
+                        (pad, saved, selected_family, free_presses) = (tap, None, None, rows);
+                        continue;
+                    }
                     continue 'control;
                 };
                 if top == 1 && row == 0 {
                     browsing_favourites = true;
+                    continue;
+                }
+                let free = (row - top).checked_sub(offered.len());
+                if let Some(&(control, _)) = free.and_then(|i| free_presses.get(i)) {
+                    let existing = (current.iter())
+                        .find(|m| m.context == pad_context && m.control == control)
+                        .cloned();
+                    // Ticket 05: an assigned one is replaced only after an explicit choice.
+                    if let Some(m) = &existing {
+                        let title = format!(
+                            "Already assigned: {}: {}\nReplace it? Nothing changes until you save.",
+                            control.label(),
+                            m.action_label()
+                        );
+                        if question(ui, &title, &strings(&["Cancel", "Replace"]))? != Some(1) {
+                            continue;
+                        }
+                    }
+                    picked = Some((pad, std::mem::take(&mut free_presses)));
+                    pad = control;
+                    saved = existing;
+                    selected_family = saved.as_ref().map(action_family);
                     continue;
                 }
                 offered[row - top]
@@ -35947,6 +35992,91 @@ mod tests {
             .iter()
             .find(|m| m.control == with_press(pad, Press::Hold));
         assert_eq!(hold.map(|m| &m.action), Some(&Action::System(System::Lock)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 273: learning a free pad offers its hold and double-tap at the end of the
+    /// family list; a chosen hold is saved alone (no tap), and a pad with only a hold fires
+    /// nothing on a quick press.
+    #[test]
+    fn learning_a_free_pad_offers_its_hold_and_double_tap() {
+        use crate::actions::{Action, System};
+        use crate::gamepad::{Press, with_press};
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-free-press-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let pad = Control::from_note(10, 40).unwrap();
+        let mut current = Vec::new();
+        // Learn › Give it a hold (last-but-one family row) › Esc: the tap's list and rows
+        // again › Give it a hold › Fedora System › Lock.
+        let mut keys = vec![Enter, Up, Up, Enter, Escape, Up, Up, Enter];
+        keys.extend(vec![Down; 13]);
+        keys.push(Enter);
+        keys.extend([Down, Down, Enter]); // Lock
+        keys.extend([Enter, Down, Enter]); // fire when pressed; save and finish
+        let mut ui = Script {
+            keys: keys.into(),
+            pads: [pad].into(),
+            ..Default::default()
+        };
+        configure(&mut ui, &path, &mut current).unwrap();
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
+        let families = (ui.screens.iter())
+            .find(|s| s.contains("Give it a hold"))
+            .unwrap();
+        assert!(
+            families.contains("Give it a hold (unassigned)")
+                && families.contains("Give it a double-tap (unassigned)"),
+            "{families}"
+        );
+        let saved = mappings::load(&path).unwrap();
+        assert_eq!(saved.len(), 1, "the hold alone");
+        assert_eq!(saved[0].control, with_press(pad, Press::Hold));
+        assert_eq!(saved[0].action, Action::System(System::Lock));
+        assert!(
+            (ui.screens.iter()).any(|s| s.starts_with("Action family for Bank A Pad 5 hold")),
+            "the family list names the hold"
+        );
+        // Learned again, its assigned hold is replaced only after Replace; Cancel keeps it.
+        let mut current = saved.clone();
+        let mut ui = Script {
+            keys: [Enter, Up, Up, Enter, Enter, Escape, Escape].into(), // hold (Lock) › Cancel › leave
+            pads: [pad].into(),
+            ..Default::default()
+        };
+        configure(&mut ui, &path, &mut current).unwrap();
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
+        assert!(
+            (ui.screens.iter()).any(|s| s.contains("Give it a hold (Lock screen)")),
+            "{}",
+            ui.screens.join("\n---\n")
+        );
+        assert!(
+            (ui.screens.iter())
+                .any(|s| s.starts_with("Already assigned: Bank A Pad 5 hold: Lock screen")),
+            "{}",
+            ui.screens.join("\n---\n")
+        );
+        assert_eq!(mappings::load(&path).unwrap(), saved);
+        // Alone, the hold still decides: a quick press fires nothing; held, the hold.
+        let mut taps = crate::gamepad::Taps::default();
+        let t = std::time::Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let up = |c| crate::Event::Release(c, crate::ReleaseType::ButtonUp);
+        let hold_only = |_| (true, false);
+        assert!(
+            taps.event(&crate::Event::Press(pad), ms(0), hold_only)
+                .is_empty()
+        );
+        assert_eq!(
+            taps.event(&up(pad), ms(50), hold_only),
+            [crate::Event::Press(pad), up(pad)],
+            "the tap, which has no mapping: nothing fires"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
