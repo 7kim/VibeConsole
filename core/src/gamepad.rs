@@ -2045,6 +2045,30 @@ pub fn switch_driver(
             _ => {}
         }
     }
+    // v7.9 ticket 243: read back what the new driver holds; never "switched" when it didn't
+    // take the controller (seen 10 Dec 2026: xone_wired loaded, no client until a replug).
+    let held = bound(to);
+    let missing = (interfaces.iter())
+        .filter(|i| !held.contains(i))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if held.is_empty() || !missing.is_empty() {
+        let holds = if held.is_empty() {
+            "nothing".to_owned()
+        } else {
+            held.join(", ")
+        };
+        let not = match missing.is_empty() {
+            true => String::new(),
+            false if held.is_empty() => format!(" (the controller is {})", missing.join(", ")),
+            false => format!(", not {}", missing.join(", ")),
+        };
+        return Ok(format!(
+            "Asked for {driver} (saved for the next replug and reboot), but {to} holds {holds}{not}, \
+             read back from {}; replug the controller so {driver} picks it up{note}",
+            usb.join(to).display()
+        ));
+    }
     Ok(format!("Xbox driver switched to {driver}{note}"))
 }
 /// v7 ticket 130: VibeConsole's udev rule that lets the `input` group (the user is in it to
@@ -2643,6 +2667,16 @@ impl Pad {
         let [ax, ay] = [[LeftStickX, LeftStickY], [RightStickX, RightStickY]][side];
         self.stand_in_push(Raw::Motion(Motion::Axis(ax, x)));
         self.stand_in_push(Raw::Motion(Motion::Axis(ay, y)));
+    }
+    /// v7.9 ticket 243: the stand-in disconnects (`false`) or connects again (`true`).
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn stand_in_link(&mut self, connected: bool) {
+        let kind = if connected {
+            Kind::Connected
+        } else {
+            Kind::Disconnected
+        };
+        self.stand_in_push(Raw::Kind(kind));
     }
     #[cfg(any(test, feature = "fakes"))]
     fn stand_in_push(&mut self, raw: Raw) {
@@ -4682,15 +4716,21 @@ mod tests {
         std::fs::write(etc.join(XONE_FILE), "blacklist xpad\nblacklist mt76x2u\n").unwrap();
         let loaded = "xone_gip_headset 28672 3 - Live\nxone_gip_gamepad 20480 0 - Live\nxone_wired 24576 0 - Live\nxone_gip 81920 3 xone_gip_gamepad - Live\nsnd 1 0 - Live\n";
         let mut ran = Vec::new();
+        // Loading xpad binds the free controller (the stand-in kernel); the switch reads it back.
         let mut run = |args: &[&str]| -> crate::Result<String> {
             ran.push(args.join(" "));
+            if args == ["modprobe", "xpad"] {
+                for interface in ["1-1:1.0", "1-1:1.1"] {
+                    std::fs::write(usb.join("xpad").join(interface), "").unwrap();
+                }
+            }
             Ok(String::new())
         };
         let done = switch_driver("xpad", &etc, &usb, loaded, true, &mut run).unwrap();
         assert_eq!(done, "Xbox driver switched to xpad");
-        // Unbound from xone first, then xpad loaded and bound, then xone unloaded.
+        // Unbound from xone first, then xpad loaded (binding it), then xone unloaded.
         assert_eq!(wrote("xone-wired", "unbind").as_deref(), Some("1-1:1.1"));
-        assert_eq!(wrote("xpad", "bind").as_deref(), Some("1-1:1.1"));
+        assert_eq!(wrote("xpad", "bind"), None, "already bound by the load");
         assert_eq!(
             ran,
             [
@@ -4853,6 +4893,9 @@ mod tests {
         let mut ran = Vec::new();
         let mut run = |args: &[&str]| -> crate::Result<String> {
             ran.push(args.join(" "));
+            if args == ["modprobe", "xone_wired"] {
+                std::fs::write(usb.join("xone-wired/1-1:1.0"), "").unwrap();
+            }
             Ok(String::new())
         };
         let done = switch_driver("xone", &etc, &usb, "xpad 1 0 - Live\n", true, &mut run).unwrap();
@@ -4861,6 +4904,43 @@ mod tests {
         let unbound = std::fs::read_to_string(usb.join("xpad/unbind")).unwrap();
         assert_eq!(unbound, "1-1:1.0");
         assert!(!etc.join(DRIVER_FILE).exists() && etc.join(XONE_FILE).exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// v7.9 ticket 243: after a switch the new driver's /sys folder is read back. When it holds
+    /// none (or only some) of the controller's interfaces the answer names what it holds and
+    /// says to replug; it never says "switched". The choice is still saved.
+    #[test]
+    fn a_switch_the_new_driver_did_not_take_names_what_was_read_back() {
+        let root = std::env::temp_dir().join(format!("vibeconsole-243-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (etc, usb) = (root.join("etc"), root.join("usb"));
+        std::fs::create_dir_all(&etc).unwrap();
+        for dir in ["xone-wired", "xpad"] {
+            std::fs::create_dir_all(usb.join(dir)).unwrap();
+        }
+        for interface in ["3-4.1:1.0", "3-4.1:1.1"] {
+            std::fs::write(usb.join("xpad").join(interface), "").unwrap();
+        }
+        let mut run = |_: &[&str]| -> crate::Result<String> { Ok(String::new()) };
+        // xone_wired loads, but neither interface turns up under it.
+        let done = switch_driver("xone", &etc, &usb, "xpad 1 0 - Live\n", true, &mut run).unwrap();
+        assert!(!done.to_lowercase().contains("switched"), "{done}");
+        assert!(done.contains("xone-wired holds nothing"), "{done}");
+        assert!(done.contains("3-4.1:1.0, 3-4.1:1.1"), "{done}");
+        assert!(done.contains("replug the controller"), "{done}");
+        assert!(!etc.join(DRIVER_FILE).exists(), "xone's choice is saved");
+
+        // Only one of two interfaces taken: named, still not "switched".
+        std::fs::write(usb.join("xone-wired/3-4.1:1.0"), "").unwrap();
+        let done = switch_driver("xone", &etc, &usb, "", true, &mut run).unwrap();
+        assert!(!done.to_lowercase().contains("switched"), "{done}");
+        assert!(
+            done.contains("xone-wired holds 3-4.1:1.0, not 3-4.1:1.1"),
+            "{done}"
+        );
+        let bound = std::fs::read_to_string(usb.join("xone-wired/bind")).unwrap();
+        assert_eq!(bound, "3-4.1:1.1", "the one not taken was bound by hand");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
