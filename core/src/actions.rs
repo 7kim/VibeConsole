@@ -3451,10 +3451,16 @@ fn with_pasted_in<T>(
     let [_, clipboard] = values;
     Ok((with_own_text_in(&dir()?, &out, send)?, clipboard))
 }
+/// v7.9 ticket 256: the clipboard's text before a focused-window prompt replaces it, read as
+/// `${CLIPBOARD}` is (text only, same limits); empty, not text or unreadable: None, and the
+/// prompt stays on the clipboard. Never saved, logged or shown.
+fn earlier_clipboard(cancelled: &dyn Fn() -> bool) -> Option<String> {
+    pasted_text(wl_paste(false, cancelled), "the clipboard").ok()
+}
 /// v7.9 ticket 34: presses paste, then Enter if asked, once the clipboard holds the prompt.
-/// A prompt that read `${CLIPBOARD}` replaced it to paste, so its text is copied back once the
-/// window has read the prompt: the next `${CLIPBOARD}` is still what the user copied (as plain
-/// text, with Windows line ends made plain).
+/// The clipboard's earlier text (ticket 256: for every focused-window prompt) is copied back
+/// once the window has read the prompt, so Ctrl+V and the next `${CLIPBOARD}` still give what
+/// the user copied (as plain text, with Windows line ends made plain).
 fn paste_focused(
     shift: bool,
     enter: bool,
@@ -3660,8 +3666,9 @@ fn paste_into_tmux(
 }
 
 // The worker then asks the session to press the paste shortcut (and Enter) on its keyboard.
-// ponytail: the previous clipboard is not restored; restoring races the receiving
-// application's clipboard read. Revisit if a paste-completion signal becomes available.
+// The earlier clipboard text is put back after PASTE_SETTLE (ticket 256; `paste_focused`).
+// ponytail: a fixed 200 ms; an app that reads the clipboard later pastes (and with Enter
+// submits) the earlier text instead. Revisit if a paste-completion signal becomes available.
 fn copy_prompt(path: &Path, mut wl_copy: Command) -> Result<()> {
     read_prompt(path)?;
     let status = wl_copy
@@ -3942,11 +3949,13 @@ fn perform(
             enter,
             text,
         } => {
+            let earlier = earlier_clipboard(cancelled);
             let ((), clipboard) = with_own_text(text, |path| {
                 with_pasted(path, cancelled, |path| {
                     copy_prompt(path, wl_copy(in_unit()))
                 })
             })?;
+            let clipboard = clipboard.or(earlier);
             paste_focused(*shift, *enter, clipboard, cancelled, tap, || {
                 wl_copy(in_unit())
             })?;
@@ -3959,9 +3968,11 @@ fn perform(
             target: Target::Focused { shift },
             enter,
         } => {
+            let earlier = earlier_clipboard(cancelled);
             let ((), clipboard) = with_pasted(&prompts_dir()?.join(file), cancelled, |path| {
                 copy_prompt(path, wl_copy(in_unit()))
             })?;
+            let clipboard = clipboard.or(earlier);
             // Enter only after the application has read the clipboard and inserted it.
             paste_focused(*shift, *enter, clipboard, cancelled, tap, || {
                 wl_copy(in_unit())
@@ -5360,8 +5371,10 @@ mod tests {
     }
     /// v7.9 ticket 34: a focused-window prompt that read `${CLIPBOARD}` pastes (and presses
     /// Enter) with the prompt on the clipboard, then puts the user's copied text back, so the
-    /// next `${CLIPBOARD}` is still what they copied. A prompt that didn't read it leaves the
-    /// prompt there, as before. Stand-in wl-copy and recording keyboard only.
+    /// next `${CLIPBOARD}` is still what they copied. Here only text `with_pasted_in` read is
+    /// put back; since ticket 256 the perform arms also give the earlier clipboard for every
+    /// prompt (`a_focused_window_prompt_puts_the_earlier_clipboard_back`). Stand-in wl-copy
+    /// and recording keyboard only.
     #[test]
     fn focused_clipboard_prompt_puts_the_copied_text_back() {
         use evdev::KeyCode;
@@ -6297,17 +6310,14 @@ mod tests {
         assert!(System::ControllerOff.risky());
         std::fs::remove_dir_all(root).unwrap();
     }
-    /// v7.9 ticket 255: each of the four prompt kinds (a saved prompt or a step's own text, to
-    /// an agent or the focused window) is fired as a pad fires it, through stand-in `wl-paste`,
-    /// `wl-copy`, `tmux` and `systemd-run`: `${SELECTION}` and `${CLIPBOARD}` are filled in
-    /// what reached the agent or the clipboard, the copied text is put back after a paste, and
-    /// an empty selection sends nothing.
-    #[test]
-    fn every_prompt_kind_fills_in_the_selection_and_clipboard() {
-        use evdev::KeyCode as K;
-        let root = std::env::temp_dir().join(format!("vibeconsole-kinds-{}", std::process::id()));
+    /// v7.9 tickets 255, 256: a stand-in desktop for this thread (see `crate::StandIn`):
+    /// `wl-paste` gives `<root>/primary` or `<root>/clipboard`, each `wl-copy` writes
+    /// `<root>/copies/<n>`, tmux has agent window `claude` (@7) and saves a loaded prompt to
+    /// `<root>/agent`, and `systemd-run` runs the stand-in after `--`.
+    fn stand_in_desktop(name: &str) -> (PathBuf, crate::StandIn) {
+        let root = std::env::temp_dir().join(format!("vibeconsole-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let _stand_in = crate::StandIn::set(&root);
+        let stand_in = crate::StandIn::set(&root);
         let r = root.display();
         let bin = root.join("bin");
         fs::create_dir_all(&bin).unwrap();
@@ -6338,6 +6348,19 @@ mod tests {
         ] {
             fs::write(bin.join(name), script).unwrap();
         }
+        fs::create_dir_all(root.join("copies")).unwrap();
+        (root, stand_in)
+    }
+
+    /// v7.9 ticket 255: each of the four prompt kinds (a saved prompt or a step's own text, to
+    /// an agent or the focused window) is fired as a pad fires it, through stand-in `wl-paste`,
+    /// `wl-copy`, `tmux` and `systemd-run`: `${SELECTION}` and `${CLIPBOARD}` are filled in
+    /// what reached the agent or the clipboard, the copied text is put back after a paste, and
+    /// an empty selection sends nothing.
+    #[test]
+    fn every_prompt_kind_fills_in_the_selection_and_clipboard() {
+        use evdev::KeyCode as K;
+        let (root, _stand_in) = stand_in_desktop("kinds");
         let config_path = crate::mappings::config_path().unwrap();
         assert!(config_path.starts_with(&root), "{config_path:?}");
         let mut config = crate::mappings::Config::default();
@@ -6428,6 +6451,55 @@ mod tests {
         assert!(runtime.starts_with(&root));
         assert_eq!(fs::read_dir(&runtime).map(|d| d.count()).unwrap_or(0), 0);
         drop(_stand_in);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// v7.9 ticket 256: every focused-window prompt, not only one that read `${CLIPBOARD}`,
+    /// puts the earlier clipboard text back after the paste; an empty or non-text clipboard is
+    /// left holding the prompt, with no error.
+    #[test]
+    fn a_focused_window_prompt_puts_the_earlier_clipboard_back() {
+        let (root, stand_in) = stand_in_desktop("every-paste");
+        let prompts = prompts_dir().unwrap();
+        fs::create_dir_all(&prompts).unwrap();
+        fs::write(prompts.join("hello"), "Hello there").unwrap();
+        let target = || Target::Focused { shift: false };
+        for action in [
+            Action::Prompt {
+                file: "hello".into(),
+                target: target(),
+                enter: false,
+            },
+            Action::PromptOwn {
+                file: "hello".into(),
+                target: target(),
+                enter: false,
+                text: "Hello there".into(),
+            },
+        ] {
+            for (earlier, copies) in [
+                ("my word", vec!["Hello there", "my word"]),
+                ("", vec!["Hello there"]),
+                ("\u{1b}[31mred", vec!["Hello there"]),
+            ] {
+                let _ = fs::remove_dir_all(root.join("copies"));
+                fs::create_dir_all(root.join("copies")).unwrap();
+                fs::write(root.join("clipboard"), earlier).unwrap();
+                let taps = std::cell::RefCell::new(0);
+                let done = perform(&action, None, &|| false, &|_| {
+                    *taps.borrow_mut() += 1;
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("{action:?} {earlier:?}: {e}"));
+                assert!(done.contains("pasted into the focused window"), "{done}");
+                assert_eq!(*taps.borrow(), 1, "the paste");
+                let got: Vec<String> = (0..fs::read_dir(root.join("copies")).unwrap().count())
+                    .map(|n| fs::read_to_string(root.join(format!("copies/{n}"))).unwrap())
+                    .collect();
+                assert_eq!(got, copies, "{action:?} {earlier:?}");
+            }
+        }
+        drop(stand_in);
         fs::remove_dir_all(root).unwrap();
     }
 
