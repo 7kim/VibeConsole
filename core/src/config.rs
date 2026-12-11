@@ -47,7 +47,8 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// files have none.
 /// v15 (v7.9 ticket 28) may hold a pad or key's hold and double-tap (a note with direction 2
 /// or 3); older files have none.
-pub const MAPPINGS_VERSION: u64 = 15;
+/// v16 adds two-button combo mappings; older files have none.
+pub const MAPPINGS_VERSION: u64 = 16;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -61,7 +62,8 @@ pub const MAPPINGS_VERSION: u64 = 15;
 /// have none (every device at 100).
 /// v10 (v7.9 ticket 112) allows an empty `layer_buttons` (no layers); older files never
 /// held one, and an empty list in them is refused.
-pub const DEVICES_VERSION: u64 = 10;
+/// v11 adds `combo_ms`; older files load 50 ms.
+pub const DEVICES_VERSION: u64 = 11;
 /// agents.json: v2 (v7.8 ticket 47) adds `agent_installer`; v1 files load Auto. v3 (v7.9
 /// ticket 141) adds host `app-server`; v2 files load unchanged.
 pub const AGENTS_VERSION: u64 = 3;
@@ -835,6 +837,7 @@ fn devices(config: &Config) -> Value {
             "rumble_ms": t.rumble_ms,
             "hold_ms": t.hold_ms,
             "double_ms": t.double_ms,
+            "combo_ms": t.combo_ms,
         },
     })
 }
@@ -903,6 +906,9 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
     ];
     if version >= 8 {
         keys.extend(["hold_ms", "double_ms"]);
+    }
+    if version >= 11 {
+        keys.push("combo_ms");
     }
     if version < 6 {
         keys.push("mouse");
@@ -973,6 +979,11 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
             300
         } else {
             t.int("double_ms")?
+        },
+        combo_ms: if version < 11 {
+            mappings::DEFAULT_COMBO_MS
+        } else {
+            t.int("combo_ms")?
         },
         // v7.8 ticket 23: v1 files have none: LB, as before. v7.9 ticket 11: v2–v6 files
         // have one, for layer 2.
@@ -1163,10 +1174,12 @@ fn mapping(
         fields.push(field);
     }
     let line = fields.join("\t");
-    mappings::parse_mapping_line(&line, 34, midi_devices, hold_old).map_err(|e| {
-        let at = at.at.trim_end_matches('.');
-        format!("field `{at}`: {e}").into()
-    })
+    mappings::parse_mapping_line(&line, mappings::CONFIG_VERSION, midi_devices, hold_old).map_err(
+        |e| {
+            let at = at.at.trim_end_matches('.');
+            format!("field `{at}`: {e}").into()
+        },
+    )
 }
 
 fn mappings_json(config: &Config) -> Result<Value> {
@@ -1253,6 +1266,7 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
     let allow_presses = at.int::<u64>("version")? >= 7;
     let allow_hard_notes = at.int::<u64>("version")? >= 10;
     let allow_note_presses = at.int::<u64>("version")? >= 15;
+    let allow_combos = at.int::<u64>("version")? >= 16;
     // v7.9 ticket 79: a file from before v9 loads newly held actions held.
     let hold_old = at.int::<u64>("version")? < 9;
     let read = |at: &Obj, key: &str| -> Result<Vec<mappings::Mapping>> {
@@ -1263,6 +1277,9 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
                 let m = mapping(&row, &config.midi_devices, allow_hard, hold_old)?;
                 if crate::gamepad::is_hard_trigger(m.control) {
                     return Err(row.err("direction", "hard presses belong in the hard field"));
+                }
+                if !allow_combos && crate::gamepad::combo_buttons(m.control).is_some() {
+                    return Err(row.err("direction", "a two-button combo needs version 16"));
                 }
                 if !allow_presses && crate::gamepad::press_of(m.control).is_some() {
                     return Err(row.err("direction", "a hold or double-tap needs version 7"));
@@ -1853,6 +1870,7 @@ mod tests {
         let tuning = devices["tuning"].as_object_mut().unwrap();
         tuning.remove("hold_ms");
         tuning.remove("double_ms");
+        tuning.remove("combo_ms");
     }
 
     fn folder(name: &str) -> PathBuf {
@@ -2338,6 +2356,7 @@ mod tests {
         let mut old: Value = serde_json::from_str(&devices).unwrap();
         old["version"] = json!(8);
         old.as_object_mut().unwrap().remove("hard_press");
+        old["tuning"].as_object_mut().unwrap().remove("combo_ms");
         fs::write(dir.join("devices.json"), old.to_string()).unwrap();
         assert!(mappings::load_config(&path).unwrap().hard_levels.is_empty());
         fs::write(dir.join("devices.json"), &devices).unwrap();
@@ -2586,27 +2605,68 @@ mod tests {
         let read =
             || -> Value { serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap() };
         let saved = read();
-        assert_eq!(saved["version"], json!(10));
+        assert_eq!(saved["version"], json!(DEVICES_VERSION));
         assert_eq!(saved["tuning"]["layer_buttons"], json!([]));
         assert_eq!(mappings::load_config(&path).unwrap(), config);
-        // A v9 file: its layer buttons load unchanged; saved again, it is v10.
+        // A v9 file: its layer buttons load unchanged; saved again, it is current.
         config.tuning.layers = vec![5, 6];
         config.mappings.clear();
         mappings::save_config(&path, &config).unwrap();
         let mut v9 = read();
         v9["version"] = json!(9);
+        v9["tuning"].as_object_mut().unwrap().remove("combo_ms");
         fs::write(&file, v9.to_string()).unwrap();
         super::forget(&file);
         let loaded = mappings::load_config(&path).unwrap();
         assert_eq!(loaded.tuning.layers, [5, 6]);
         mappings::save_config(&path, &loaded).unwrap();
-        assert_eq!(read()["version"], json!(10));
+        assert_eq!(read()["version"], json!(DEVICES_VERSION));
         // A v9 file never held an empty list: refused, naming the field.
         v9["tuning"]["layer_buttons"] = json!([]);
         fs::write(&file, v9.to_string()).unwrap();
         super::forget(&file);
         let error = mappings::load_config(&path).unwrap_err().to_string();
         assert!(error.contains("layer_buttons"), "{error}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_combos_and_windows_leave_the_last_config_on_disk() {
+        use crate::{Control, gamepad::button_combo};
+        let dir = folder("reserved-combos");
+        let path = dir.join("mappings.tsv");
+        let (x, y) = (Control::button(2), Control::button(3));
+        assert!(button_combo(x, x).is_none());
+        for reserved in [8, 9, 10] {
+            // View, Menu and Xbox
+            assert!(button_combo(x, Control::button(reserved)).is_none());
+        }
+        let mut config = Config::default();
+        let combo = button_combo(x, y).unwrap();
+        let mut mapping = mappings::Mapping::new(combo, "F6", "tap").unwrap();
+        mapping.context = mappings::GAMEPAD_CONTEXT;
+        config.mappings.push(mapping.clone());
+        mappings::save_config(&path, &config).unwrap();
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+        let devices = fs::read(dir.join("devices.json")).unwrap();
+        let mappings = fs::read(dir.join("mappings.json")).unwrap();
+
+        config.tuning.layers = vec![y.id];
+        let error = mappings::save_config(&path, &config)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Xbox Y is a layer button: it takes no combo"),
+            "{error}"
+        );
+        config.tuning.layers.clear();
+        config.tuning.combo_ms = 101;
+        let error = mappings::save_config(&path, &config)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("combo time must be 20–100 ms"), "{error}");
+        assert_eq!(fs::read(dir.join("devices.json")).unwrap(), devices);
+        assert_eq!(fs::read(dir.join("mappings.json")).unwrap(), mappings);
         fs::remove_dir_all(dir).unwrap();
     }
 

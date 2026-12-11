@@ -1651,9 +1651,16 @@ pub(crate) fn validate_profiles(profiles: &[Profile]) -> Result<()> {
 /// A profile file (v7 ticket 14): this header, the profile line, then its overrides.
 pub const PROFILE_HEADER: &str = "vibeconsole-profile-v1";
 const HARD_PROFILE_HEADER: &str = "vibeconsole-profile-v2";
+const COMBO_PROFILE_HEADER: &str = "vibeconsole-profile-v3";
 pub fn export_profile(profile: &Profile) -> Result<String> {
     validate_profiles(std::slice::from_ref(profile))?;
     let header = if profile
+        .mappings
+        .iter()
+        .any(|m| crate::gamepad::combo_buttons(m.control).is_some())
+    {
+        COMBO_PROFILE_HEADER
+    } else if profile
         .mappings
         .iter()
         .any(|m| crate::gamepad::is_hard_trigger(m.control))
@@ -1681,9 +1688,10 @@ pub fn export_profile(profile: &Profile) -> Result<String> {
 /// its devices, and conflicts with existing profiles) before anything can be saved.
 pub fn import_profile(text: &str, config: &Config) -> Result<Profile> {
     let mut lines = text.lines();
-    let hard = match lines.next() {
-        Some(PROFILE_HEADER) => false,
-        Some(HARD_PROFILE_HEADER) => true,
+    let version = match lines.next() {
+        Some(PROFILE_HEADER) => 1,
+        Some(HARD_PROFILE_HEADER) => 2,
+        Some(COMBO_PROFILE_HEADER) => 3,
         _ => return Err("not a VibeConsole profile file".into()),
     };
     let line = lines.next().ok_or("missing profile line")?;
@@ -1709,11 +1717,15 @@ pub fn import_profile(text: &str, config: &Config) -> Result<Profile> {
             .ok_or("fewer overrides than the profile line says")?;
         let mapping = parse_mapping_line(line, CONFIG_VERSION, &config.midi_devices, true)
             .map_err(|e| format!("override {}: {e}", n + 1))?;
-        if !hard && crate::gamepad::is_hard_trigger(mapping.control) {
+        if version < 2 && crate::gamepad::is_hard_trigger(mapping.control) {
             return Err(format!("override {}: a hard trigger needs a v2 profile", n + 1).into());
+        }
+        if version < 3 && crate::gamepad::combo_buttons(mapping.control).is_some() {
+            return Err(format!("override {}: a combo needs a v3 profile", n + 1).into());
         }
         profile.mappings.push(mapping);
     }
+    combos_fit(&profile.mappings, &config.tuning.layers)?;
     if lines.next().is_some() {
         return Err("more lines than the profile line says".into());
     }
@@ -1730,9 +1742,12 @@ pub fn import_profile(text: &str, config: &Config) -> Result<Profile> {
 /// `import_profile`, so nothing unchecked is ever saved.
 pub fn profile_text_from_reply(reply: &str) -> Option<String> {
     let lines = reply.lines().collect::<Vec<_>>();
-    let start = lines
-        .iter()
-        .position(|l| matches!(l.trim(), PROFILE_HEADER | HARD_PROFILE_HEADER))?;
+    let start = lines.iter().position(|l| {
+        matches!(
+            l.trim(),
+            PROFILE_HEADER | HARD_PROFILE_HEADER | COMBO_PROFILE_HEADER
+        )
+    })?;
     let mut text = String::new();
     for line in &lines[start..] {
         if line.trim_start().starts_with("```") {
@@ -2880,9 +2895,12 @@ pub struct Tuning {
     /// fires, and how long after a tap a second press is its double-tap. 400 and 300 ms.
     pub hold_ms: u16,
     pub double_ms: u16,
+    pub combo_ms: u16,
 }
 /// v7.9 ticket 27: the hold and double-tap times' ranges, in milliseconds.
 pub const HOLD_MS: std::ops::RangeInclusive<u16> = 200..=900;
+pub const DEFAULT_COMBO_MS: u16 = 50;
+pub const COMBO_MS: std::ops::RangeInclusive<u16> = 20..=100;
 pub const DOUBLE_MS: std::ops::RangeInclusive<u16> = 150..=500;
 /// v7.8 ticket 24: the strong motor's strength.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3040,6 +3058,7 @@ impl Tuning {
         for (ms, range, what) in [
             (self.hold_ms, HOLD_MS, "hold time"),
             (self.double_ms, DOUBLE_MS, "double-tap time"),
+            (self.combo_ms, COMBO_MS, "combo time"),
         ] {
             if !range.contains(&ms) {
                 return Err(format!(
@@ -3157,6 +3176,7 @@ impl Config {
                 rumble_ms: 300,
                 hold_ms: 400,
                 double_ms: 300,
+                combo_ms: crate::mappings::DEFAULT_COMBO_MS,
                 dead_zone: 0,
                 trigger: 0,
                 hard_point: Some(90),
@@ -3664,6 +3684,9 @@ pub(crate) fn parse_mapping_line(
             direction: fields[4].parse()?,
         };
         control.validate()?;
+        if version < 35 && crate::gamepad::combo_buttons(control).is_some() {
+            return Err("a two-button combo needs a v35 configuration".into());
+        }
         control
     } else {
         Control::from_note(channel.parse()?, note.parse()?)
@@ -4089,9 +4112,10 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         // v34 (v7.7 tickets 189 and 190): `speakers-rgb` and `mousepad-rgb`, the Razer
         // accessories, and `mouse-rgb`, the Logitech G502's logo.
         Some("34") => 34,
+        Some("35") => 35,
         _ => {
             return Err(
-                "invalid configuration header; expected vibeconsole-mappings-v1..v34".into(),
+                "invalid configuration header; expected vibeconsole-mappings-v1..v35".into(),
             );
         }
     };
@@ -4342,6 +4366,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
             rumble_ms: 300,
             hold_ms: 400,
             double_ms: 300,
+            combo_ms: crate::mappings::DEFAULT_COMBO_MS,
             dead_zone: dead_zone.parse()?,
             trigger,
             hard_point: Tuning::default_hard_point(trigger),
@@ -4385,6 +4410,14 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
     } else {
         Tuning::default()
     };
+    if version >= 35 {
+        tuning.combo_ms = lines
+            .next()
+            .and_then(|line| line.strip_prefix("combo-time\t"))
+            .ok_or("expected combo time")?
+            .parse()?;
+        tuning.clone().validate()?;
+    }
     let device_lights = if version >= 20 {
         parse_device_lights(&mut lines, version)?
     } else {
@@ -4918,6 +4951,27 @@ fn presses_fit(config: &Config) -> Result<()> {
     Ok(())
 }
 
+fn combos_fit(mappings: &[Mapping], layers: &[u8]) -> Result<()> {
+    for m in mappings {
+        let Some(buttons) = crate::gamepad::combo_buttons(m.control) else {
+            continue;
+        };
+        if !gamepad_context(m.context) {
+            return Err(format!("{} needs an Xbox program layer", m.control.label()).into());
+        }
+        if let Some(button) = buttons.into_iter().find(|b| layers.contains(&b.id)) {
+            return Err(format!(
+                "{} is a layer button: it takes no combo ({} in {})",
+                button.label(),
+                m.control.label(),
+                program_label(m.context)
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_favourites(favourites: &[String]) -> Result<()> {
     if favourites.len() > 1024 {
         return Err("too many favourites".into());
@@ -4968,12 +5022,17 @@ pub(crate) fn mapping_line(mapping: &Mapping) -> Result<String> {
 
 /// The configuration file's text, checked by parsing it back.
 /// The configuration version this build writes (and reads mapping lines as).
-const CONFIG_VERSION: u32 = 34;
+pub(crate) const CONFIG_VERSION: u32 = 35;
 pub fn serialize_config(config: &Config) -> Result<String> {
     config.idle.validate()?;
     flow_shortcut_valid(&config.flow_shortcut)?;
     layer_button_free(config)?;
     presses_fit(config)?;
+    combos_fit(&config.mappings, &config.tuning.layers)?;
+    for profile in &config.profiles {
+        combos_fit(&profile.mappings, &config.tuning.layers)
+            .map_err(|e| format!("profile {}: {e}", profile.name))?;
+    }
     step_sequences_fit(config)?;
     // v7.9 ticket 32: one level per known device, each 1–127.
     let mut named = HashSet::new();
@@ -5021,8 +5080,19 @@ pub fn serialize_config(config: &Config) -> Result<String> {
             return Err(format!("a second sound combo named {}", combo.name).into());
         }
     }
+    let version = if config.tuning.combo_ms != DEFAULT_COMBO_MS
+        || config
+            .mappings
+            .iter()
+            .chain(config.profiles.iter().flat_map(|p| &p.mappings))
+            .any(|m| crate::gamepad::combo_buttons(m.control).is_some())
+    {
+        CONFIG_VERSION
+    } else {
+        34
+    };
     let mut contents = format!(
-        "vibeconsole-mappings-v{CONFIG_VERSION}\nidle\t{}\t{}\t{}\n",
+        "vibeconsole-mappings-v{version}\nidle\t{}\t{}\t{}\n",
         opt_text(config.idle.octave),
         opt_text(config.idle.tempo),
         arp_text(config.idle.arp)
@@ -5116,6 +5186,9 @@ pub fn serialize_config(config: &Config) -> Result<String> {
         tuning.sticks[1].text(),
         if tuning.headset { "on" } else { "off" }
     ));
+    if version >= 35 {
+        contents.push_str(&format!("combo-time\t{}\n", tuning.combo_ms));
+    }
     config.device_lights.validate()?;
     contents.push_str(&device_lights_text(&config.device_lights));
     contents.push_str(&format!("midi-devices\t{}\n", config.midi_devices.len()));
@@ -6051,6 +6124,7 @@ mod tests {
                 rumble_ms: 300,
                 hold_ms: 400,
                 double_ms: 300,
+                combo_ms: crate::mappings::DEFAULT_COMBO_MS,
                 dead_zone: 15,
                 trigger: 30,
                 hard_point: Some(90),
@@ -6078,6 +6152,7 @@ mod tests {
             rumble_ms: 300,
             hold_ms: 400,
             double_ms: 300,
+            combo_ms: crate::mappings::DEFAULT_COMBO_MS,
             dead_zone: 20,
             trigger: 60,
             hard_point: Some(90),

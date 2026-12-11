@@ -173,6 +173,169 @@ pub fn with_press(button: Control, press: Press) -> Control {
         ..button
     }
 }
+/// Digital Xbox buttons that may form a combo. View and Menu have their own combo,
+/// Xbox has its own gestures, and triggers decide between normal and hard pulls.
+pub fn takes_combo(button: Control) -> bool {
+    button.message == crate::Message::Button
+        && button.channel == 1
+        && button.direction == 0
+        && matches!(button.id, 0..=5 | 11..=16 | SHARE)
+}
+
+// A combo is a button mapping with the lower id in `id` and the other in
+// `direction` starting at 4. Share uses the slot after the last digital button.
+const COMBO_DIRECTION: i8 = 4;
+pub fn button_combo(a: Control, b: Control) -> Option<Control> {
+    if !takes_combo(a) || !takes_combo(b) || a == b {
+        return None;
+    }
+    let (first, second) = if a < b { (a, b) } else { (b, a) };
+    let slot = if second.id == SHARE {
+        STICK_BASE
+    } else {
+        second.id
+    };
+    Some(Control {
+        direction: COMBO_DIRECTION + i8::try_from(slot).ok()?,
+        ..first
+    })
+}
+
+pub fn combo_buttons(combo: Control) -> Option<[Control; 2]> {
+    let slot = u8::try_from(combo.direction.checked_sub(COMBO_DIRECTION)?).ok()?;
+    if slot > STICK_BASE {
+        return None;
+    }
+    let first = Control::button(combo.id);
+    let second = Control::button(if slot == STICK_BASE { SHARE } else { slot });
+    (button_combo(first, second) == Some(combo)).then_some([first, second])
+}
+
+type TimedEvent = (Event, std::time::Instant);
+
+struct ComboWait {
+    since: std::time::Instant,
+    released: Option<TimedEvent>,
+}
+impl ComboWait {
+    fn into_events(self, button: Control) -> impl Iterator<Item = TimedEvent> {
+        std::iter::once((Event::Press(button), self.since)).chain(self.released)
+    }
+}
+
+/// Recognizes two physical presses before their individual gesture decisions. After
+/// recognition either release ends the combo, and both individual releases are swallowed.
+#[derive(Default)]
+pub struct ButtonCombos {
+    waiting: std::collections::BTreeMap<Control, ComboWait>,
+    matched: std::collections::BTreeMap<Control, Control>,
+    cleared_at: Option<std::time::Instant>,
+}
+impl ButtonCombos {
+    pub fn event(
+        &mut self,
+        event: Event,
+        now: std::time::Instant,
+        ms: u16,
+        pairs: &[Control],
+    ) -> Vec<TimedEvent> {
+        let window = std::time::Duration::from_millis(ms.into());
+        match event {
+            Event::Press(button) if takes_combo(button) => {
+                if self.matched.contains_key(&button) {
+                    return Vec::new();
+                }
+                let mut events = self
+                    .waiting
+                    .remove(&button)
+                    .into_iter()
+                    .flat_map(|wait| wait.into_events(button))
+                    .collect::<Vec<_>>();
+                let assigned = pairs.iter().any(|&pair| {
+                    combo_buttons(pair).is_some_and(|buttons| buttons.contains(&button))
+                });
+                if assigned && self.cleared_at.is_some_and(|cleared| now < cleared) {
+                    return events;
+                }
+                let partner = self
+                    .waiting
+                    .iter()
+                    .filter_map(|(&other, wait)| {
+                        if wait.released.is_some() || now.duration_since(wait.since) > window {
+                            return None;
+                        }
+                        let combo = button_combo(button, other)?;
+                        pairs.contains(&combo).then_some((wait.since, other, combo))
+                    })
+                    .min();
+                if let Some((_, other, combo)) = partner {
+                    self.waiting.remove(&other);
+                    self.matched.insert(button, combo);
+                    self.matched.insert(other, combo);
+                    events.push((Event::Press(combo), now));
+                } else if assigned {
+                    self.waiting.insert(
+                        button,
+                        ComboWait {
+                            since: now,
+                            released: None,
+                        },
+                    );
+                } else {
+                    events.push((event, now));
+                }
+                events
+            }
+            Event::Release(button, _) | Event::UnmatchedRelease(button) => {
+                if let Some(combo) = self.matched.remove(&button) {
+                    if self.matched.values().any(|&held| held == combo) {
+                        return vec![(Event::Release(combo, ReleaseType::ButtonUp), now)];
+                    }
+                    return Vec::new();
+                }
+                if let Some(wait) = self.waiting.get_mut(&button) {
+                    wait.released.get_or_insert((event, now));
+                    return Vec::new();
+                }
+                vec![(event, now)]
+            }
+            Event::DuplicatePress(button)
+                if self.waiting.contains_key(&button) || self.matched.contains_key(&button) =>
+            {
+                Vec::new()
+            }
+            _ => vec![(event, now)],
+        }
+    }
+
+    pub fn tick(&mut self, now: std::time::Instant, ms: u16) -> Vec<TimedEvent> {
+        let mut events = Vec::new();
+        for (button, wait) in std::mem::take(&mut self.waiting) {
+            if now.duration_since(wait.since) >= std::time::Duration::from_millis(ms.into()) {
+                events.extend(wait.into_events(button));
+            } else {
+                self.waiting.insert(button, wait);
+            }
+        }
+        events.sort_by_key(|(_, at)| *at);
+        events
+    }
+
+    pub fn cancel(&mut self) {
+        self.waiting.clear();
+        self.matched.clear();
+        self.cleared_at = Some(std::time::Instant::now());
+    }
+
+    pub fn deciding(&self, button: Control) -> bool {
+        self.waiting.contains_key(&button)
+    }
+
+    pub fn cleared_at(&self) -> Option<std::time::Instant> {
+        self.cleared_at
+    }
+}
+
 /// v7.9 ticket 27: where a button with a hold or double-tap mapped is in deciding.
 #[derive(Clone, Copy, Debug)]
 enum Deciding {
@@ -262,12 +425,19 @@ impl Taps {
         }
     }
     /// What the times decided by `now`: holds that went down, double-tap waits that ended (taps).
-    pub fn tick(&mut self, now: std::time::Instant, hold_ms: u16, double_ms: u16) -> Vec<Event> {
+    pub fn tick(
+        &mut self,
+        now: std::time::Instant,
+        hold_ms: u16,
+        double_ms: u16,
+        defer: impl Fn(Control) -> bool,
+    ) -> Vec<Event> {
         let after = |at: std::time::Instant, ms: u16| {
             now.duration_since(at) >= std::time::Duration::from_millis(ms.into())
         };
         let mut events = Vec::new();
         self.buttons.retain(|c, deciding| match *deciding {
+            _ if defer(*c) => true,
             Deciding::Down {
                 since, hold: true, ..
             } if after(since, hold_ms) => {
@@ -2388,9 +2558,9 @@ pub struct Pad {
     /// v7 ticket 76: stick gestures, timed from `clock`.
     gestures: Gestures,
     clock: std::time::Instant,
-    /// v7.8 ticket 26: the kernel's stamp on each button's last press `poll` turned into a
-    /// press (one per button, so it stays small; Detect takes them).
-    pub pressed_at: std::collections::HashMap<Control, std::time::SystemTime>,
+    /// The kernel report time for the last edge of each button. Detect takes press times,
+    /// and combo decisions also use release times when replaying a solo gesture.
+    pub button_reported_at: std::collections::HashMap<Control, std::time::SystemTime>,
     /// v7.8 ticket 26: while Detect's speed test runs (Some), each right-stick report's stamp,
     /// read before gilrs's filters drop small moves.
     pub reports: Option<Vec<std::time::SystemTime>>,
@@ -2426,7 +2596,7 @@ impl Pad {
             pending: Vec::new().into_iter(),
             gestures: Gestures::default(),
             clock: std::time::Instant::now(),
-            pressed_at: std::collections::HashMap::new(),
+            button_reported_at: std::collections::HashMap::new(),
             reports: None,
         }
     }
@@ -2706,8 +2876,8 @@ impl Pad {
                 self.cancel_trigger_pulls();
             }
             for made in &changes[before..] {
-                if let Change::Event(Event::Press(control)) = made {
-                    self.pressed_at.insert(*control, event.time);
+                if let Change::Event(Event::Press(control) | Event::Release(control, _)) = made {
+                    self.button_reported_at.insert(*control, event.time);
                 }
             }
         }
@@ -2737,7 +2907,7 @@ impl Pad {
                 analog(&mut self.down, &mut self.analog, motion, &self.tuning);
             }
         }
-        self.pressed_at.clear();
+        self.button_reported_at.clear();
         keep_held_analog(&mut self.down);
         self.gestures.cancel();
     }
@@ -3687,6 +3857,7 @@ mod tests {
             rumble_ms: 300,
             hold_ms: 400,
             double_ms: 300,
+            combo_ms: crate::mappings::DEFAULT_COMBO_MS,
             dead_zone: 15,
             trigger: 30,
             ..Default::default()
@@ -3719,6 +3890,7 @@ mod tests {
             rumble_ms: 300,
             hold_ms: 400,
             double_ms: 300,
+            combo_ms: crate::mappings::DEFAULT_COMBO_MS,
             trigger: 3,
             ..Default::default()
         };
@@ -4216,6 +4388,7 @@ mod tests {
             rumble_ms: 300,
             hold_ms: 400,
             double_ms: 300,
+            combo_ms: crate::mappings::DEFAULT_COMBO_MS,
             dead_zone: 15,
             mouse_speed: 10,
             mouse: crate::mappings::MouseStick::Left,
@@ -5215,6 +5388,71 @@ mod tests {
     /// double-tap 300 ms): each fires once at its moment; a button with only a tap fires on
     /// the press; a transition mid-decision fires nothing later.
     #[test]
+    fn button_combos_decide_once_and_drop_pending_presses_on_clear() {
+        use std::time::{Duration, Instant};
+        let a = Control::button(0);
+        let b = Control::button(1);
+        let combo = button_combo(a, b).unwrap();
+        assert_eq!(button_combo(b, a), Some(combo));
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let up = |c| Event::Release(c, ReleaseType::ButtonUp);
+        let mut combos = ButtonCombos::default();
+        let mapped = &[combo];
+        assert!(combos.event(Event::Press(b), at(0), 50, mapped).is_empty());
+        assert_eq!(
+            combos.event(Event::Press(a), at(49), 50, mapped),
+            [(Event::Press(combo), at(49))]
+        );
+        assert_eq!(
+            combos.event(up(a), at(60), 50, mapped),
+            [(up(combo), at(60))]
+        );
+        assert!(combos.event(up(b), at(61), 50, mapped).is_empty());
+
+        assert!(
+            combos
+                .event(Event::Press(a), at(100), 50, mapped)
+                .is_empty()
+        );
+        assert!(combos.event(up(a), at(110), 50, mapped).is_empty());
+        assert!(combos.tick(at(149), 50).is_empty());
+        assert_eq!(
+            combos.tick(at(150), 50),
+            [(Event::Press(a), at(100)), (up(a), at(110))]
+        );
+
+        assert!(
+            combos
+                .event(Event::Press(a), at(200), 50, mapped)
+                .is_empty()
+        );
+        combos.cancel();
+        let stale = combos.cleared_at().unwrap() - Duration::from_millis(1);
+        assert!(combos.event(Event::Press(a), stale, 50, mapped).is_empty());
+        assert!(combos.tick(at(300), 50).is_empty());
+        assert!(
+            combos
+                .event(Event::Press(b), at(301), 50, mapped)
+                .is_empty()
+        );
+        assert_eq!(combos.tick(at(351), 50), [(Event::Press(b), at(301))]);
+
+        assert!(
+            combos
+                .event(Event::Press(a), at(400), 50, mapped)
+                .is_empty()
+        );
+        assert!(
+            combos
+                .event(Event::Press(b), at(451), 50, mapped)
+                .is_empty()
+        );
+        assert_eq!(combos.tick(at(451), 50), [(Event::Press(a), at(400))]);
+        assert_eq!(combos.tick(at(501), 50), [(Event::Press(b), at(451))]);
+    }
+
+    #[test]
     fn tap_hold_and_double_tap_each_fire_once_at_their_moment() {
         use std::time::{Duration, Instant};
         let at = Instant::now();
@@ -5224,7 +5462,7 @@ mod tests {
         let up = |c| Event::Release(c, ReleaseType::ButtonUp);
         let both = |_| (true, true);
         let mut taps = Taps::default();
-        let tick = |taps: &mut Taps, n| taps.tick(ms(n), 400, 300);
+        let tick = |taps: &mut Taps, n| taps.tick(ms(n), 400, 300, |_| false);
         // Only a tap: fires on the press, as always.
         assert_eq!(
             taps.event(&Event::Press(a), ms(0), |_| (false, false)),
@@ -5306,7 +5544,7 @@ mod tests {
         let up = |c| Event::Release(c, ReleaseType::ButtonUp);
         let both = |_| (true, true);
         let mut taps = Taps::default();
-        let tick = |taps: &mut Taps, n| taps.tick(ms(n), 400, 300);
+        let tick = |taps: &mut Taps, n| taps.tick(ms(n), 400, 300, |_| false);
         // Only a tap: the note-on fires.
         let on = Event::Press(pad);
         assert_eq!(taps.event(&on, ms(0), |_| (false, false)), [on.clone()]);
@@ -5380,7 +5618,7 @@ mod tests {
         let up = |c| Event::Release(c, ReleaseType::ButtonUp);
         let hold_only = |_| (true, false);
         assert!(taps.event(&Event::Press(a), ms(0), hold_only).is_empty());
-        for event in taps.tick(ms(400), 400, 300) {
+        for event in taps.tick(ms(400), 400, 300, |_| false) {
             assert_eq!(
                 keyboard.observe_at(event, ms(400), &mut emit).unwrap(),
                 None,
@@ -5397,7 +5635,7 @@ mod tests {
         }
         // Let go after the hold was recognised but before its second: nothing, ever.
         taps.event(&Event::Press(a), ms(3000), hold_only);
-        for event in taps.tick(ms(3400), 400, 300) {
+        for event in taps.tick(ms(3400), 400, 300, |_| false) {
             keyboard.observe_at(event, ms(3400), &mut emit).unwrap();
         }
         for event in taps.event(&up(a), ms(3900), hold_only) {
@@ -5534,6 +5772,7 @@ mod tests {
                 rumble_ms: 1500,
                 hold_ms: 400,
                 double_ms: 300,
+                combo_ms: crate::mappings::DEFAULT_COMBO_MS,
                 ..tuning.clone()
             };
             assert_eq!(
@@ -5547,6 +5786,7 @@ mod tests {
                 rumble_ms: ms,
                 hold_ms: 400,
                 double_ms: 300,
+                combo_ms: crate::mappings::DEFAULT_COMBO_MS,
                 ..tuning.clone()
             };
             assert_eq!(tuned.validate().is_ok(), ok, "{ms} ms");
