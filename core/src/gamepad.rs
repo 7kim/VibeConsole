@@ -2198,13 +2198,48 @@ pub fn driver_helper_path() -> std::path::PathBuf {
 pub fn driver_helper_installed() -> bool {
     std::path::Path::new(HELPER_POLICY).exists() && driver_helper_path().exists()
 }
+/// v7.9 ticket 278: whether the helper's copy of VibeConsole in `dir` differs from `exe`, read
+/// by comparing their contents (never a version string). A running VibeConsole whose file was
+/// replaced since it started (Linux names it "… (deleted)") can't be compared or copied.
+pub fn driver_helper_stale(exe: &std::path::Path, dir: &std::path::Path) -> std::io::Result<bool> {
+    if exe.to_string_lossy().ends_with(" (deleted)") {
+        return Err(std::io::Error::other(
+            "this VibeConsole was replaced since it started; restart it, then come back",
+        ));
+    }
+    Ok(std::fs::read(exe)? != std::fs::read(dir.join("vibeconsole"))?)
+}
+/// v7.9 ticket 278: doctor's line for the password-free driver switch.
+pub fn driver_helper_line(
+    installed: bool,
+    stale: impl FnOnce() -> std::io::Result<bool>,
+) -> String {
+    if !installed {
+        return "Password-free Xbox driver switch: not set up (each switch asks for your password)"
+            .into();
+    }
+    match stale() {
+        Ok(false) => {
+            "Password-free Xbox driver switch: on (its copy matches this VibeConsole)".into()
+        }
+        Ok(true) => {
+            "Password-free Xbox driver switch: out of date: its copy of VibeConsole differs \
+                     from this one; refresh it in 7 Xbox › Xbox driver"
+                .into()
+        }
+        Err(e) => format!(
+            "Password-free Xbox driver switch: file I/O: its copy couldn't be compared with this \
+             VibeConsole: {e}"
+        ),
+    }
+}
 /// v7.9 ticket 244, run as root (`pkexec vibeconsole xbox-driver-helper <install|remove>`):
 /// install copies `exe` into `dir` with a helper that runs only that copy's `xbox-driver xpad`
 /// or `xbox-driver xone`, then writes `policy`: polkit lets an active local session run exactly
 /// that helper without a password (pkexec checks no arguments, so the helper checks them).
-/// The policy is written last; a failure removes whatever was written. Remove deletes all
-/// three. Errors name the stage.
-// ponytail: the copy is the VibeConsole installed at setup; setting up again refreshes it.
+/// The policy is written last; a failure removes whatever was written, except (ticket 278) on
+/// a refresh of a switch already set up: every file is replaced whole, so the old one keeps
+/// working. Remove deletes all three. Errors name the stage.
 pub fn driver_helper(
     action: &str,
     exe: &std::path::Path,
@@ -2236,14 +2271,15 @@ pub fn driver_helper(
         }
         _ => return Err("xbox-driver-helper: choose install or remove".into()),
     }
+    let refresh = policy.exists() && helper.exists() && copy.exists();
+    let mut staged = copy.as_os_str().to_owned();
+    staged.push(".vibeconsole-tmp");
     let executable = |path: &std::path::Path| {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
     };
     let written = (|| -> std::result::Result<(), (&str, std::io::Error)> {
         std::fs::create_dir_all(dir).map_err(|e| ("folder", e))?;
         executable(dir).map_err(|e| ("folder", e))?;
-        let mut staged = copy.as_os_str().to_owned();
-        staged.push(".vibeconsole-tmp");
         std::fs::copy(exe, &staged).map_err(|e| ("copy", e))?;
         executable(staged.as_ref()).map_err(|e| ("copy", e))?;
         std::fs::rename(&staged, &copy).map_err(|e| ("copy", e))?;
@@ -2274,10 +2310,21 @@ pub fn driver_helper(
             .map_err(|e| ("policy", std::io::Error::other(e.to_string())))
     })();
     if let Err((stage, e)) = written {
+        if refresh {
+            let _ = std::fs::remove_file(&staged);
+            return Err(format!(
+                "xbox-driver-helper: {stage}: {e}; the switch set up before still works"
+            )
+            .into());
+        }
         let _ = remove();
         return Err(format!("xbox-driver-helper: {stage}: {e}; nothing was set up").into());
     }
-    Ok("Password-free Xbox driver switch installed".into())
+    Ok(match refresh {
+        true => "Password-free Xbox driver switch refreshed",
+        false => "Password-free Xbox driver switch installed",
+    }
+    .into())
 }
 /// Whether xone's modules are installed for the running kernel (`modinfo` finds them).
 pub fn xone_installed(run: &mut dyn FnMut(&[&str]) -> crate::Result<String>) -> bool {
@@ -5318,6 +5365,66 @@ mod tests {
         );
         assert!(!dir.join("vibeconsole").exists() && !dir.join("xbox-driver").exists());
         assert!(driver_helper("chmod", &exe, &dir, &policy).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// v7.9 ticket 278: a helper copy that differs from the installed build is out of date (by
+    /// contents); an identical one isn't. A refresh replaces the copy; a failed one keeps the
+    /// switch set up before working and names its stage.
+    #[test]
+    fn a_helper_copy_unlike_this_build_is_out_of_date_and_refreshes() {
+        let root = std::env::temp_dir().join(format!("vibeconsole-278-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("actions")).unwrap();
+        let exe = root.join("vibeconsole");
+        std::fs::write(&exe, "#!/bin/sh\necho old\n").unwrap();
+        let dir = root.join("libexec/vibeconsole");
+        let policy = root.join("actions/org.vibeconsole.xbox-driver.policy");
+        driver_helper("install", &exe, &dir, &policy).unwrap();
+        let line =
+            |exe: &std::path::Path| driver_helper_line(true, || driver_helper_stale(exe, &dir));
+        assert!(!driver_helper_stale(&exe, &dir).unwrap());
+        assert!(
+            line(&exe).ends_with("on (its copy matches this VibeConsole)"),
+            "{}",
+            line(&exe)
+        );
+
+        // A new build of the same size is still told apart.
+        std::fs::write(&exe, "#!/bin/sh\necho new\n").unwrap();
+        assert!(driver_helper_stale(&exe, &dir).unwrap());
+        assert!(line(&exe).contains("out of date"), "{}", line(&exe));
+        assert!(driver_helper_line(false, || panic!("not read")).contains("not set up"),);
+        let gone = root.join("gone");
+        assert!(line(&gone).contains("file I/O:"), "{}", line(&gone));
+        let replaced = root.join("vibeconsole (deleted)");
+        std::fs::write(&replaced, "#!/bin/sh\necho old\n").unwrap();
+        assert!(
+            line(&replaced).ends_with("restart it, then come back"),
+            "{}",
+            line(&replaced)
+        );
+
+        // A failed refresh: the old switch is all still there.
+        let error = driver_helper("install", &gone, &dir, &policy).unwrap_err();
+        assert!(
+            error.to_string().starts_with("xbox-driver-helper: copy:")
+                && error
+                    .to_string()
+                    .ends_with("the switch set up before still works"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("vibeconsole")).unwrap(),
+            "#!/bin/sh\necho old\n"
+        );
+        assert!(dir.join("xbox-driver").exists() && policy.exists());
+        assert!(!dir.join("vibeconsole.vibeconsole-tmp").exists());
+
+        // Refresh: the copy is this build.
+        let done = driver_helper("install", &exe, &dir, &policy).unwrap();
+        assert_eq!(done, "Password-free Xbox driver switch refreshed");
+        assert!(!driver_helper_stale(&exe, &dir).unwrap());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

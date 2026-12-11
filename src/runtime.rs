@@ -1121,6 +1121,17 @@ fn checklist(
             out.push(row(mark, label, text.to_string()));
         }
     }
+    // v7.9 ticket 278: the password-free driver switch, once set up: 🟡 when its copy of
+    // VibeConsole isn't this one (or couldn't be compared).
+    let helper = first("Password-free Xbox driver switch");
+    if !helper.is_empty() && !helper.starts_with("not set up") {
+        let mark = if helper.starts_with("on ") {
+            "🟢"
+        } else {
+            "🟡"
+        };
+        out.push(row(mark, "Password-free switch", helper.into()));
+    }
     let dictation = first("Dictation app");
     if crate::mappings::Dictation::ALL
         .iter()
@@ -1393,6 +1404,16 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 controllers.as_ref().map(|_| ()).map_err(Clone::clone),
             ));
             out.push(format!("{}", crate::gamepad::headset()));
+            // v7.9 ticket 278: whether the password-free switch runs this VibeConsole.
+            out.push(crate::gamepad::driver_helper_line(
+                crate::gamepad::driver_helper_installed(),
+                || {
+                    crate::gamepad::driver_helper_stale(
+                        &std::env::current_exe()?,
+                        std::path::Path::new(crate::gamepad::HELPER_DIR),
+                    )
+                },
+            ));
             // v7.7 ticket 214: the login service's note that Flow can't hear its keyboard.
             let flow = crate::status::state_dir().and_then(|d| {
                 Ok(std::fs::read_to_string(
@@ -1903,6 +1924,44 @@ mod tests {
                 .join("\n")
                 .contains("installed build")
         );
+    }
+
+    /// v7.9 ticket 278: doctor says when the password-free switch's copy of VibeConsole differs
+    /// from the installed build (contents, temp folders); an identical one is on; not set up
+    /// says nothing in the checklist.
+    #[test]
+    fn doctor_names_an_out_of_date_driver_helper_copy() {
+        let root = std::env::temp_dir().join(format!("vibeconsole-278-doc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("libexec");
+        fs::create_dir_all(&dir).unwrap();
+        let exe = root.join("vibeconsole");
+        fs::write(&exe, "build 1").unwrap();
+        fs::write(dir.join("vibeconsole"), "build 1").unwrap();
+        let rows = |installed| {
+            let line = crate::gamepad::driver_helper_line(installed, || {
+                crate::gamepad::driver_helper_stale(&exe, &dir)
+            });
+            checklist(&[line], &None, Ok(&[]))
+                .into_iter()
+                .filter(|r| r.contains("Password-free switch"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows(true),
+            ["🟢 Password-free switch  on (its copy matches this VibeConsole)"]
+        );
+        fs::write(&exe, "build 2").unwrap();
+        let [row] = &rows(true)[..] else {
+            panic!("{:?}", rows(true))
+        };
+        assert!(
+            row.starts_with("🟡 Password-free switch  out of date:")
+                && row.ends_with("refresh it in 7 Xbox › Xbox driver"),
+            "{row}"
+        );
+        assert!(rows(false).is_empty());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     /// v7.9 ticket 106: doctor names the dictation app and whether it's running.
