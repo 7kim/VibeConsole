@@ -530,17 +530,26 @@ struct DetectXbox {
     lock: Option<String>,
 }
 
-/// v7.9 ticket 36: answer mode: the tmux agent being answered, its window's id (where the
-/// answer layer's keys go), and whether its app is known to be in front (A is then a tap).
+/// An answer goes only to the terminal resolved when Answer mode entered.
 struct Answering {
     agent: String,
-    id: String,
-    /// A tmux client shows session `vibe`; asked again each status refresh until one does.
-    attached: bool,
-    /// Settings' "My tmux agents are shown in", read when answering starts.
-    app: Option<String>,
+    target: AnswerTarget,
     in_front: bool,
 }
+
+enum AnswerTarget {
+    Tmux {
+        id: String,
+        attached: bool,
+        app: Option<String>,
+    },
+    Orca {
+        handle: String,
+        pane: crate::status::OrcaSession,
+        navigated: bool,
+    },
+}
+
 /// v7.9 ticket 36: held this long, B leaves answer mode.
 const ANSWER_LEAVE: Control = Control {
     message: crate::Message::Button,
@@ -4658,11 +4667,18 @@ impl Terminal {
                 (a.name, a.window, state)
             })
             .collect();
+        let tmux_states = self
+            .agent_states
+            .iter()
+            .zip(&self.agent_places)
+            .filter(|(_, (host, _))| *host == mappings::Host::Tmux)
+            .map(|(state, _)| state.clone())
+            .collect::<Vec<_>>();
         // A busy agent whose window is gone can never report again: back to idle.
         // ponytail: one blocking tmux call per refresh while an agent is busy (a few ms);
         // move it into the background probe if it ever stalls the loop.
-        if (self.agent_states.iter()).any(|(_, _, s)| crate::status::BUSY.contains(s)) {
-            let gone = crate::status::vanished(&self.agent_states, crate::actions::window_alive)
+        if (tmux_states.iter()).any(|(_, _, s)| crate::status::BUSY.contains(s)) {
+            let gone = crate::status::vanished(&tmux_states, crate::actions::window_alive)
                 .into_iter()
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
@@ -4676,12 +4692,11 @@ impl Terminal {
             }
         }
         // Only ask tmux when something could be cleared.
-        if self.agent_states.iter().any(|(_, _, s)| *s == "finished") {
-            let attended =
-                crate::status::attended(&self.agent_states, crate::status::tmux_active())
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>();
+        if tmux_states.iter().any(|(_, _, s)| *s == "finished") {
+            let attended = crate::status::attended(&tmux_states, crate::status::tmux_active())
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
             self.clear_finished(&attended);
         }
         // After the tmux checks: a hosted agent has no tmux window to clear it by.
@@ -6003,11 +6018,7 @@ impl Terminal {
                     && m.action == crate::actions::Action::Shortcut
             });
             for m in keys {
-                const MOVES: [&str; 9] = [
-                    "Up", "Down", "Left", "Right", "Escape", "Home", "End", "PageUp", "PageDown",
-                ];
-                let moves = matches!(m.keys.as_slice(), [k] if MOVES.contains(&k.as_str()));
-                m.risky |= !answer.in_front && !moves;
+                m.risky = answer_key_risky(m, answer.in_front);
                 m.action = crate::actions::Action::Nothing;
                 m.keys.clear();
                 m.behavior = mappings::Behavior::Trigger;
@@ -7252,12 +7263,18 @@ impl Terminal {
                     Event::Release(pad, _)
                         if *pad == ANSWER_LEAVE && self.holds.release(*pad, Instant::now()) =>
                     {
-                        let keys = (self.fired(*pad)?)
+                        if let Some(mapping) = self
+                            .fired(*pad)?
                             .filter(|m| m.context == mappings::ANSWER_CONTEXT)
                             .filter(|m| m.action == crate::actions::Action::Shortcut)
-                            .map(|m| m.keys);
-                        if let Some(keys) = keys {
-                            self.answer_keys(*pad, &keys);
+                        {
+                            if answer_key_risky(&mapping, self.answer_in_front()) {
+                                self.notice =
+                                    "B cannot send that key while it needs a one-second hold"
+                                        .into();
+                            } else {
+                                self.answer_keys(*pad, &mapping.keys);
+                            }
                         }
                     }
                     _ => {}
@@ -7488,23 +7505,39 @@ impl Terminal {
     }
     /// v7.9 ticket 36: the tmux agents waiting on the user, a decision before input, the
     /// longest wait first.
-    fn waiting_agents(&self) -> Vec<(String, String, &'static str)> {
+    fn waiting_agents(&self) -> Vec<(String, String, &'static str, mappings::Host)> {
         let now = Instant::now();
-        let mut waiting = (self.agent_states.iter().enumerate())
-            .filter(|(i, (_, _, state))| {
-                matches!(*state, "needs-decision" | "needs-input")
-                    && (self.agent_places.get(*i))
-                        .is_none_or(|(host, _)| *host == mappings::Host::Tmux)
+        let mut waiting = self
+            .agent_states
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (name, window, state))| {
+                let host = self
+                    .agent_places
+                    .get(i)
+                    .map_or(mappings::Host::Tmux, |p| p.0);
+                (matches!(*state, "needs-decision" | "needs-input")
+                    && matches!(host, mappings::Host::Tmux | mappings::Host::Orca))
+                .then(|| (name.clone(), window.clone(), *state, host))
             })
-            .map(|(_, (name, window, state))| (name.clone(), window.clone(), *state))
             .collect::<Vec<_>>();
-        waiting.sort_by_key(|(name, _, state)| {
+        waiting.sort_by_key(|(name, _, state, _)| {
             let since = (self.agent_since.get(name))
                 .filter(|(s, _)| s == state)
                 .map_or(now, |(_, at)| *at);
             (*state != "needs-decision", since)
         });
         waiting
+    }
+
+    fn waiting_herdr(&self) -> Option<&str> {
+        self.agent_states.iter().zip(&self.agent_places).find_map(
+            |((name, _, state), (host, _))| {
+                (*host == mappings::Host::Herdr
+                    && matches!(*state, "needs-input" | "needs-decision"))
+                .then_some(name.as_str())
+            },
+        )
     }
     /// v7.9 ticket 36: Answer the waiting agent: the one that needs the user most, or while
     /// answering, the next one waiting.
@@ -7526,7 +7559,10 @@ impl Terminal {
             None => match waiting.into_iter().next() {
                 Some(first) => first,
                 None => {
-                    self.notice = "No agent is waiting".into();
+                    self.notice = self.waiting_herdr().map_or_else(
+                        || "No agent is waiting".into(),
+                        |agent| format!("Answering {agent} is unavailable on herdr"),
+                    );
                     return Ok(());
                 }
             },
@@ -7534,38 +7570,86 @@ impl Terminal {
         self.answer_agent(next)?;
         Ok(())
     }
-    /// v7.9 ticket 36: go to `agent`'s tmux window (by its id, an identifier, one argument)
-    /// and answer it: a transition (held keys released), then the answer layer. A session no
-    /// client shows is opened in a terminal. False, with the reason said, when its window
-    /// isn't there. VibeConsole never reads the agent's question.
-    fn answer_agent(&mut self, (agent, window, state): (String, String, &str)) -> Result<bool> {
-        let mut tmux =
-            |args: &[&str]| Ui::run(self, &[&["tmux"][..], args].concat()).map(|out| (true, out));
-        let id = crate::actions::vibe_window(&window, &mut tmux)
-            .ok()
-            .flatten();
-        let Some(id) = id else {
-            self.notice = format!("tmux: agent {agent} isn't running (no window {window})");
-            return Ok(false);
-        };
-        if let Err(error) = Ui::run(self, &["tmux", "select-window", "-t", &id]) {
-            self.notice = format!("tmux: {error}");
-            return Ok(false);
-        }
-        let attached = self.tmux_attached();
-        let app = mappings::load_config(&self.path)?.tmux_app;
-        self.release_all()?;
-        if !attached {
-            let show = crate::actions::Action::TmuxJump(window);
-            if let Err(error) = self.actions.submit_own(show) {
-                self.error = format!("tmux: session vibe not shown: {error}");
+    /// Switch by exact terminal address, then enter the answer layer.
+    fn answer_agent(
+        &mut self,
+        (agent, window, state, host): (String, String, &str, mappings::Host),
+    ) -> Result<bool> {
+        let target = match host {
+            mappings::Host::Tmux => {
+                let mut tmux = |args: &[&str]| {
+                    Ui::run(self, &[&["tmux"][..], args].concat()).map(|out| (true, out))
+                };
+                let id = crate::actions::vibe_window(&window, &mut tmux)
+                    .ok()
+                    .flatten();
+                let Some(id) = id else {
+                    self.notice = format!("tmux: agent {agent} isn't running (no window {window})");
+                    return Ok(false);
+                };
+                let app = mappings::load_config(&self.path)?.tmux_app;
+                self.release_all()?;
+                if let Err(error) = Ui::run(self, &["tmux", "select-window", "-t", &id]) {
+                    self.notice = format!("tmux: {error}");
+                    return Ok(false);
+                }
+                let attached = self.tmux_attached();
+                if !attached {
+                    let show = crate::actions::Action::TmuxJump(window);
+                    if let Err(error) = self.actions.submit_own(show) {
+                        self.error = format!("tmux: session vibe not shown: {error}");
+                    }
+                }
+                AnswerTarget::Tmux { id, attached, app }
             }
-        }
+            mappings::Host::Orca => {
+                let Some(pane) = self
+                    .orca_places
+                    .get(&agent)
+                    .and_then(OrcaPlace::live)
+                    .map(|(pane, _)| pane.clone())
+                else {
+                    self.notice = format!("Orca: no unique live pane for {agent}");
+                    return Ok(false);
+                };
+                let worktree = format!("path:{}", pane.workspace);
+                let handle = orca_answer_command(self, &["list", "--worktree", &worktree])
+                    .and_then(|reply| {
+                        crate::actions::orca_terminal_handle(
+                            &reply,
+                            &pane.kind,
+                            &pane.workspace,
+                            Some(&pane.pane),
+                        )
+                    });
+                let handle = match handle {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        self.notice = format!("Orca terminal list: {}", stage("process")(error));
+                        return Ok(false);
+                    }
+                };
+                self.release_all()?;
+                match orca_answer_command(self, &["switch", "--terminal", &handle]) {
+                    Ok(reply) => AnswerTarget::Orca {
+                        handle,
+                        pane,
+                        navigated: reply["result"]["navigated"] == true,
+                    },
+                    Err(error) => {
+                        self.notice = format!("Orca terminal switch: {}", stage("process")(error));
+                        return Ok(false);
+                    }
+                }
+            }
+            _ => {
+                self.notice = format!("Answering {agent} is unavailable on {}", host.text());
+                return Ok(false);
+            }
+        };
         self.answer = Some(Answering {
             agent: agent.clone(),
-            id,
-            attached,
-            app,
+            target,
             in_front: false,
         });
         let in_front = self.answer_in_front();
@@ -7601,29 +7685,82 @@ impl Terminal {
         )
         .is_ok_and(|clients| !clients.trim().is_empty())
     }
-    /// v7.9 ticket 36: the agent's app is focused (the window extension's answer, never a
-    /// guess) and a tmux client shows the session.
+    /// The window extension must prove the agent's app is in front.
     fn answer_in_front(&self) -> bool {
-        self.answer
-            .as_ref()
-            .is_some_and(|a| a.attached && a.app.is_some() && self.last_focus == a.app)
+        self.answer.as_ref().is_some_and(|a| match &a.target {
+            AnswerTarget::Tmux { attached, app, .. } => {
+                *attached && app.is_some() && self.last_focus == *app
+            }
+            AnswerTarget::Orca { navigated, .. } => {
+                *navigated
+                    && crate::actions::orca_in_front(Ok(self.last_focus.clone())).unwrap_or(false)
+            }
+        })
     }
-    /// v7.9 ticket 36: an answer-layer key, sent to the agent's window as tmux names it.
+
     fn answer_keys(&mut self, pad: Control, keys: &[String]) {
-        let Some(id) = self.answer.as_ref().map(|a| a.id.clone()) else {
+        let Some(answer) = self.answer.as_ref() else {
             return;
         };
-        let Some(key) = tmux_key(keys) else {
-            self.notice = format!(
-                "{}: {} is unavailable on tmux",
-                self.name(pad),
-                keys.join("+")
-            );
-            return;
+        let result = match &answer.target {
+            AnswerTarget::Tmux { id, .. } => {
+                let Some(key) = tmux_key(keys) else {
+                    self.notice = format!(
+                        "{}: {} is unavailable on tmux",
+                        self.name(pad),
+                        keys.join("+")
+                    );
+                    return;
+                };
+                let id = id.clone();
+                Ui::run(self, &["tmux", "send-keys", "-t", &id, &key])
+                    .map(drop)
+                    .map_err(|e| format!("tmux: {e}"))
+            }
+            AnswerTarget::Orca { handle, pane, .. } => {
+                if !self.orca_answer_pane_matches(&answer.agent, pane) {
+                    self.notice = "Answer mode: the Orca pane changed".into();
+                    return;
+                }
+                let Some(key) = orca_answer_key(keys) else {
+                    self.notice = format!(
+                        "{}: {} is unavailable on Orca",
+                        self.name(pad),
+                        keys.join("+")
+                    );
+                    return;
+                };
+                let handle = handle.clone();
+                let mut args = vec!["send", "--terminal", &handle];
+                if let Some(text) = key.as_deref() {
+                    args.extend(["--text", text]);
+                } else {
+                    args.push("--enter");
+                }
+                orca_answer_command(self, &args)
+                    .and_then(|reply| {
+                        if reply["result"]["accepted"] == false {
+                            return Err("input refused".into());
+                        }
+                        Ok(())
+                    })
+                    .map_err(|e| format!("Orca terminal send: {}", stage("process")(e)))
+            }
         };
-        if let Err(error) = Ui::run(self, &["tmux", "send-keys", "-t", &id, &key]) {
-            self.notice = format!("tmux: {error}");
+        if let Err(error) = result {
+            self.notice = error;
         }
+    }
+
+    fn orca_answer_pane_matches(&self, agent: &str, pane: &crate::status::OrcaSession) -> bool {
+        self.orca_places
+            .get(agent)
+            .and_then(OrcaPlace::live)
+            .is_some_and(|(current, _)| {
+                current.pane == pane.pane
+                    && current.kind == pane.kind
+                    && current.workspace == pane.workspace
+            })
     }
     /// v7.9 ticket 36: the answered agent moved on: the next one waiting, or back to normal.
     /// Its app coming in front or leaving changes A (a transition).
@@ -7631,6 +7768,11 @@ impl Terminal {
         let Some(answer) = &self.answer else {
             return Ok(());
         };
+        if let AnswerTarget::Orca { pane, .. } = &answer.target
+            && !self.orca_answer_pane_matches(&answer.agent, pane)
+        {
+            return self.end_answer("Answer mode ended: the Orca pane changed");
+        }
         let waits = (self.agent_states.iter()).any(|(name, _, state)| {
             *name == answer.agent && matches!(*state, "needs-decision" | "needs-input")
         });
@@ -7643,8 +7785,11 @@ impl Terminal {
                 }
             }
             self.end_answer(match none {
+                true if self.waiting_herdr().is_some() => {
+                    "Answer mode ended: answering is unavailable on herdr"
+                }
                 true => "No agent waits any more: the controller is back",
-                false => "Answer mode ended: no waiting agent's tmux window can be reached",
+                false => "Answer mode ended: no waiting agent's terminal can be reached",
             })?;
             return Ok(());
         }
@@ -8750,10 +8895,16 @@ impl Terminal {
             self.refresh_agent_states();
             self.probe_status();
             // v7.9 ticket 36: whether a terminal still (or now) shows session `vibe`.
-            if self.answer.is_some() {
+            if matches!(
+                self.answer.as_ref().map(|a| &a.target),
+                Some(AnswerTarget::Tmux { .. })
+            ) {
                 let attached = self.tmux_attached();
-                if let Some(answer) = &mut self.answer {
-                    answer.attached = attached;
+                if let Some(AnswerTarget::Tmux {
+                    attached: known, ..
+                }) = self.answer.as_mut().map(|a| &mut a.target)
+                {
+                    *known = attached;
                 }
             }
             if self.follow_apps {
@@ -9883,6 +10034,14 @@ impl Ui for Terminal {
                 return Err(format!("{}: not started in tests", args[0]).into());
             };
             play.ran.push(args.join(" "));
+            if let ["timeout", "--kill-after=1", "2", "orca", "terminal", ..] = args {
+                play.orca_answer_calls.push(crate::actions::strings(args));
+                return play
+                    .orca_answer_replies
+                    .pop_front()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "no Orca answer reply scripted".into());
+            }
             if play.tmux_down && args[0] == "tmux" {
                 return Err(
                     "error connecting to /tmp/tmux-1000/default (No such file or directory)".into(),
@@ -12218,7 +12377,7 @@ fn check_orca_folders(
     if folders.is_empty() {
         return (refused, None);
     }
-    let program = match orca_workspace_program() {
+    let program = match orca_ui_program() {
         Ok(program) => program,
         Err(error) => return (refused, Some(error.to_string())),
     };
@@ -12267,13 +12426,13 @@ fn check_orca_folders(
 /// most, through the injected runner; the folder is one argument). Ok(false): Orca refused
 /// it; Err: Orca couldn't be asked.
 fn orca_workspace(ui: &mut impl Ui, folder: &str) -> Result<bool> {
-    let program = orca_workspace_program()?;
+    let program = orca_ui_program()?;
     let worktree = format!("path:{folder}");
     orca_workspace_answer(ui.run(&orca_workspace_args(&program, &worktree, "--kill-after=1")))
         .ok_or_else(|| ORCA_NO_ANSWER.into())
 }
 
-fn orca_workspace_program() -> Result<String> {
+fn orca_ui_program() -> Result<String> {
     #[cfg(test)]
     return Ok("orca".into()); // scripted runners never start it
     #[cfg(not(test))]
@@ -12840,6 +12999,77 @@ fn profile_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
     }
     Ok(())
 }
+fn answer_key_risky(mapping: &Mapping, in_front: bool) -> bool {
+    const MOVES: [&str; 9] = [
+        "Up", "Down", "Left", "Right", "Escape", "Home", "End", "PageUp", "PageDown",
+    ];
+    mapping.risky
+        || (!in_front && !matches!(mapping.keys.as_slice(), [k] if MOVES.contains(&k.as_str())))
+}
+
+/// Use only local, explicit terminal targets and bounded CLI calls.
+fn orca_answer_command(ui: &mut impl Ui, terminal_args: &[&str]) -> Result<serde_json::Value> {
+    let program = orca_ui_program()?;
+    let mut args = vec!["timeout", "--kill-after=1", "2", &program, "terminal"];
+    args.extend_from_slice(terminal_args);
+    args.extend(["--environment", "local", "--json"]);
+    let reply: serde_json::Value = match ui.run(&args) {
+        Ok(text) => serde_json::from_str(&text)?,
+        Err(error) => {
+            let text = error.to_string();
+            let Some(json) = text
+                .strip_prefix("timeout: ")
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .filter(|json| json["ok"] == false)
+            else {
+                return Err(error);
+            };
+            json
+        }
+    };
+    if reply["ok"] != true {
+        return Err(reply["error"]["message"]
+            .as_str()
+            .unwrap_or("Orca refused the request")
+            .to_owned()
+            .into());
+    }
+    Ok(reply)
+}
+
+/// None for an unsupported chord; Some(None) sends Orca's bare Enter.
+fn orca_answer_key(keys: &[String]) -> Option<Option<String>> {
+    match keys {
+        [key] => Some(Some(
+            match key.as_str() {
+                "Enter" => return Some(None),
+                "Up" => "\x1b[A",
+                "Down" => "\x1b[B",
+                "Right" => "\x1b[C",
+                "Left" => "\x1b[D",
+                "Escape" => "\x1b",
+                "Tab" => "\t",
+                "Space" => " ",
+                "Backspace" => "\x7f",
+                "Delete" => "\x1b[3~",
+                "Home" => "\x1b[H",
+                "End" => "\x1b[F",
+                "PageUp" => "\x1b[5~",
+                "PageDown" => "\x1b[6~",
+                key if key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric() => {
+                    return Some(Some(key.to_ascii_lowercase()));
+                }
+                _ => return None,
+            }
+            .into(),
+        )),
+        [shift, key] if matches!(shift.as_str(), "Shift" | "RightShift") && key == "Tab" => {
+            Some(Some("\x1b[Z".into()))
+        }
+        _ => None,
+    }
+}
+
 /// v7.9 ticket 36: a shortcut as one tmux key name for `send-keys` (C- Ctrl, M- Alt, S- Shift,
 /// BTab for Shift+Tab, tmux's names for the editing keys); None for what tmux can't send as
 /// one key (Meta, punctuation, a modifier alone).
@@ -41541,6 +41771,150 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn answer_mode_reports_waiting_herdr_agents_as_unavailable() {
+        let (dir, mut ui, _ran, _) = configure_session("answer-herdr");
+        ui.agent_states = vec![("herdr-claude".into(), "claude".into(), "needs-decision")];
+        ui.agent_places = vec![(mappings::Host::Herdr, None)];
+        ui.script = Some(Play::default());
+        ui.answer_next().unwrap();
+        assert!(ui.notice.contains("unavailable on herdr"), "{}", ui.notice);
+        assert!(ui.answer.is_none());
+        assert!(ui.script.as_ref().unwrap().ran.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn orca_answer_mode_targets_the_exact_local_pane_and_holds_when_focus_is_unknown() {
+        use crate::{actions::Action, status::orca_live_sessions};
+        let (dir, mut ui, _dispatched, _) = configure_session("answer-orca");
+        let [a, b, x, y, right, down] = [0, 1, 2, 3, 16, 14].map(Control::button);
+        let mut config = mappings::load_config(&ui.path).unwrap();
+        let mut activate = Mapping::new_action(y, mappings::Input::Pad, Action::Answer).unwrap();
+        activate.context = mappings::GAMEPAD_CONTEXT;
+        let mut unsupported = Mapping::new(right, "Super+F1", "tap").unwrap();
+        unsupported.context = mappings::ANSWER_CONTEXT;
+        config.mappings.extend([activate, unsupported]);
+        mappings::save_config(&ui.path, &config).unwrap();
+        stand_in(&mut ui);
+        ui.status_at = Instant::now() + Duration::from_secs(3600);
+
+        let live = orca_live_sessions(r#"{"ok":true,"result":{"hostScope":{"hostIds":["local"]},
+            "worktrees":[{"hostId":"local","path":"/workspace with spaces","repo":"work",
+                "agents":[{"agentType":"claude","paneKey":"tab0:pane2","state":"permission","hasLivePty":true}]}]}}"#)
+            .unwrap();
+        assert_eq!(live[0].state, "needs-decision");
+        ui.orca_places
+            .insert("orca-claude".into(), OrcaPlace::Live(live[0].clone(), None));
+        ui.agent_states = vec![("orca-claude".into(), "".into(), live[0].state)];
+        ui.agent_places = vec![(mappings::Host::Orca, None)];
+        let list = r#"{"ok":true,"result":{"terminals":[
+            {"agentIdentity":"claude","worktreePath":"/workspace with spaces","tabId":"tab0","leafId":"pane1","executionHostId":"local","handle":"wrong-pane"},
+            {"agentIdentity":"claude","worktreePath":"/workspace with spaces","tabId":"tab0","leafId":"pane2","executionHostId":"remote","handle":"wrong-host"},
+            {"agentIdentity":"claude","worktreePath":"/workspace with spaces","tabId":"tab0","leafId":"pane2","executionHostId":"local","handle":"term_exact"}
+        ]}}"#;
+        let switch = r#"{"ok":true,"result":{"navigated":true}}"#;
+        let sent = r#"{"ok":true,"result":{"accepted":true}}"#;
+        let refused = r#"{"ok":false,"error":{"message":"terminal closed"}}"#;
+        ui.script = Some(Play {
+            orca_answer_replies: [list, switch, sent, sent, sent, sent, sent, refused].into(),
+            ..Play::default()
+        });
+
+        let tap = |ui: &mut Terminal, button| {
+            xbox(ui, button, true);
+            xbox(ui, button, false);
+        };
+        let calls = |ui: &Terminal| ui.script.as_ref().unwrap().orca_answer_calls.clone();
+        let argv = |suffix: &[&str]| {
+            let mut args = vec!["timeout", "--kill-after=1", "2", "orca", "terminal"];
+            args.extend_from_slice(suffix);
+            args.extend(["--environment", "local", "--json"]);
+            crate::actions::strings(&args)
+        };
+        tap(&mut ui, y);
+        assert!(
+            ui.notice
+                .starts_with("Answering orca-claude (needs a decision)"),
+            "{}",
+            ui.notice
+        );
+        assert_eq!(
+            calls(&ui),
+            [
+                argv(&["list", "--worktree", "path:/workspace with spaces"]),
+                argv(&["switch", "--terminal", "term_exact"])
+            ]
+        );
+
+        tap(&mut ui, a);
+        tap(&mut ui, x);
+        assert_eq!(
+            calls(&ui).len(),
+            2,
+            "accept keys need a hold without proven focus"
+        );
+        tap(&mut ui, down);
+        tap(&mut ui, b);
+        assert_eq!(
+            calls(&ui)[2..],
+            [
+                argv(&["send", "--terminal", "term_exact", "--text", "\x1b[B"]),
+                argv(&["send", "--terminal", "term_exact", "--text", "\x1b"]),
+            ]
+        );
+        xbox(&mut ui, a, true);
+        std::thread::sleep(crate::keyboard::ARM);
+        ui.tick().unwrap();
+        xbox(&mut ui, a, false);
+        assert_eq!(
+            calls(&ui)[4],
+            argv(&["send", "--terminal", "term_exact", "--enter"])
+        );
+
+        ui.last_focus = Some("orca-ide.desktop".into());
+        ui.tick().unwrap();
+        tap(&mut ui, a);
+        tap(&mut ui, x);
+        assert_eq!(
+            calls(&ui)[5..],
+            [
+                argv(&["send", "--terminal", "term_exact", "--enter"]),
+                argv(&["send", "--terminal", "term_exact", "--text", "\x1b[Z"]),
+            ]
+        );
+        tap(&mut ui, right);
+        assert_eq!(calls(&ui).len(), 7);
+        assert!(
+            ui.notice.contains("Meta+F1 is unavailable on Orca"),
+            "{}",
+            ui.notice
+        );
+        tap(&mut ui, down);
+        assert_eq!(calls(&ui).len(), 8);
+        assert!(ui.notice.contains("terminal closed"), "{}", ui.notice);
+
+        let mut replacement = live[0].clone();
+        replacement.pane = "tab0:replacement".into();
+        ui.orca_places
+            .insert("orca-claude".into(), OrcaPlace::Live(replacement, None));
+        ui.tick().unwrap();
+        assert!(ui.answer.is_none(), "a changed pane must exit answer mode");
+        assert!(
+            ui.output.as_ref().unwrap().recorded.is_empty(),
+            "no desktop keys"
+        );
+        assert!(
+            ui.script
+                .as_ref()
+                .unwrap()
+                .ran
+                .iter()
+                .all(|line| line.starts_with("timeout "))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 36: Answer the waiting agent picks the tmux agent that needs the user most
     /// (a decision before input, the longest wait first), selects its window by id and sets
     /// the answer layer, whose keys go to that window through tmux, never the keyboard. A is a
@@ -45965,6 +46339,8 @@ mod tests {
         /// real reply; None: Orca doesn't answer.
         pub(super) orca_refuses: Option<Vec<String>>,
         pub(super) orca_delays: BTreeMap<String, Duration>,
+        pub(super) orca_answer_calls: Vec<Vec<String>>,
+        pub(super) orca_answer_replies: VecDeque<&'static str>,
         /// v7.9 ticket 210: opening MIDI input fails with this error.
         pub(super) midi: Option<fn() -> Box<dyn std::error::Error>>,
         /// v7.9 ticket 211: the MIDI input is gone (`Step::MidiLost`) until `Step::MidiBack`.
