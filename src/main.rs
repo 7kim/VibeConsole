@@ -360,15 +360,23 @@ fn main() -> Result<()> {
         return Ok(());
     }
     // v7.9 ticket 24: throwaway prototype, the listening window's focus.
-    if args == ["listen-probe"] {
+    // v7.9 ticket 250: `--expect "<phrase>"` reports only whether the words matched it.
+    if args.first().is_some_and(|s| s == "listen-probe") {
+        let expect = match &args[1..] {
+            [] => None,
+            [flag, phrase] if flag == "--expect" => Some(phrase.as_str()),
+            _ => return Err("listen-probe: usage: listen-probe [--expect \"<phrase>\"]".into()),
+        };
         plain_output();
-        println!("{}", vibeconsole_core::listen_probe::probe()?);
+        println!("{}", vibeconsole_core::listen_probe::probe(expect)?);
         return Ok(());
     }
-    if let [command, title, result] = &args[..]
+    if let [command, title, result, expect @ ..] = &args[..]
         && command == "listen-probe-window"
+        && expect.len() <= 1
     {
-        return vibeconsole_core::listen_probe::window(title, result);
+        let expect = expect.first().map(String::as_str);
+        return vibeconsole_core::listen_probe::window(title, result, expect);
     }
     // v7 ticket 129: run as root by Settings -> Xbox tuning through pkexec.
     if let [command, driver] = &args[..]

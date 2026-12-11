@@ -1,7 +1,8 @@
 //! v7.9 ticket 24: throwaway prototype. Does a small window VibeConsole opens take focus, get
 //! Wispr Flow's text and give focus back? `vibeconsole listen-probe` notes the focused window
 //! (window extension), opens the installed terminal running `listen-probe-window`, and reports
-//! what it saw. The dictated words are shown only in that window; only their count comes back.
+//! what it saw. The dictated words are shown only in that window; only their count comes back,
+//! or with `--expect "<phrase>"` (ticket 250) only whether they matched it.
 use std::path::Path;
 use std::time::Duration;
 
@@ -25,6 +26,46 @@ pub fn listen(
     Ok((!text.is_empty()).then(|| String::from_utf8_lossy(&text).into_owned()))
 }
 
+/// v7.9 ticket 250: the phrase `--expect` checks against: 1 to 200 characters on one line,
+/// with at least one word. Refused with the reason otherwise.
+pub fn expected(phrase: &str) -> crate::Result<&str> {
+    let why = if phrase.is_empty() {
+        "is empty"
+    } else if phrase.chars().count() > 200 {
+        "is over 200 characters"
+    } else if phrase.chars().any(char::is_control) {
+        "isn't one line of text"
+    } else if words(phrase).is_empty() {
+        "has no words"
+    } else {
+        return Ok(phrase);
+    };
+    Err(format!("listen-probe: the expected phrase {why}").into())
+}
+
+/// The words alone: lower case, apostrophes dropped, other punctuation a word break, one space
+/// between words (Flow adds capitals and full stops; "well-known" is "well known").
+fn words(text: &str) -> String {
+    let kept: String = text
+        .to_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '’'))
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What the window tells the opener: `nothing heard`, `heard <n>` characters, or with an
+/// expected phrase only `matched` or `didn't match`. The heard text itself never.
+pub fn answer(heard: Option<&str>, expect: Option<&str>) -> String {
+    match (heard, expect) {
+        (None, _) => "nothing heard".into(),
+        (Some(text), None) => format!("heard {}", text.chars().count()),
+        (Some(text), Some(phrase)) if words(text) == words(phrase) => "matched".into(),
+        (Some(_), Some(_)) => "didn't match".into(),
+    }
+}
+
 /// v7.9 ticket 249: the window extension's announcements (version 4 on): the next focused
 /// title (as `FocusedTitle` prints it) within the limit, or None when none came.
 pub type Announcements = Box<dyn FnMut(Duration) -> crate::Result<Option<String>>>;
@@ -33,17 +74,19 @@ const ANNOUNCES: u32 = 4;
 /// How long focus may take to move, either way.
 const FOCUS_WAIT: Duration = Duration::from_secs(3);
 
-/// The opener. `open(title, result)` opens the window; the listener writes `heard <n>` or
-/// `nothing heard` to `result`. `pause` waits one step (100 ms). `listen` starts hearing the
+/// The opener. `open(title, result, expect)` opens the window; the listener writes `answer`'s
+/// reply to `result`. `expect` is checked first: a bad phrase opens and asks nothing. `pause` waits one step (100 ms). `listen` starts hearing the
 /// extension's announcements; it is used only when the running extension makes them, else
 /// focus is asked every 100 ms. Errors name their stage.
 pub fn run(
-    open: impl FnOnce(&str, &Path) -> crate::Result<()>,
+    open: impl FnOnce(&str, &Path, Option<&str>) -> crate::Result<()>,
     mut gdbus: impl FnMut(&[String]) -> crate::Result<String>,
     result: &Path,
     mut pause: impl FnMut(Duration),
     listen: impl FnOnce() -> crate::Result<Announcements>,
+    expect: Option<&str>,
 ) -> crate::Result<String> {
+    let expect = expect.map(expected).transpose()?;
     let focused = |gdbus: &mut dyn FnMut(&[String]) -> crate::Result<String>| {
         crate::actions::focused_title(gdbus)
             .map_err(|e| format!("listen-probe: window extension: {e}"))
@@ -108,7 +151,7 @@ pub fn run(
     };
     let title = format!("VibeConsole listening {}", std::process::id());
     let _ = std::fs::remove_file(result);
-    open(&title, result).map_err(|e| format!("listen-probe: opening the window: {e}"))?;
+    open(&title, result, expect).map_err(|e| format!("listen-probe: opening the window: {e}"))?;
     let mut report = vec![
         format!("Before: {before:?}"),
         format!("Focus checks: {checks}"),
@@ -131,6 +174,9 @@ pub fn run(
     let _ = std::fs::remove_file(result);
     report.push(match answer.as_deref().map(str::trim) {
         Some("nothing heard") => "Heard: nothing within 10 s".into(),
+        Some(a @ ("matched" | "didn't match")) => {
+            format!("Heard: {a} the expected phrase (the words shown only in the window)")
+        }
         Some(a) => match a
             .strip_prefix("heard ")
             .and_then(|n| n.parse::<usize>().ok())
@@ -227,8 +273,8 @@ fn unescaped(printed: &str) -> String {
     out
 }
 
-/// `vibeconsole listen-probe`: the opener on the real desktop.
-pub fn probe() -> crate::Result<String> {
+/// `vibeconsole listen-probe [--expect "<phrase>"]`: the opener on the real desktop.
+pub fn probe(expect: Option<&str>) -> crate::Result<String> {
     let exe = std::env::current_exe()?;
     let exe = exe
         .to_str()
@@ -237,14 +283,17 @@ pub fn probe() -> crate::Result<String> {
         std::env::var_os("XDG_RUNTIME_DIR").ok_or("listen-probe: XDG_RUNTIME_DIR is not set")?;
     let result = Path::new(&dir).join(format!("vibeconsole-listen-probe-{}", std::process::id()));
     run(
-        |title, result| {
+        |title, result, expect| {
             let result = result.to_str().ok_or("the result path is not text")?;
-            crate::actions::open_terminal_running(&[exe, "listen-probe-window", title, result])
+            let mut argv = vec![exe, "listen-probe-window", title, result];
+            argv.extend(expect);
+            crate::actions::open_terminal_running(&argv)
         },
         crate::actions::gdbus_output,
         &result,
         std::thread::sleep,
         announcements,
+        expect,
     )
 }
 
@@ -316,9 +365,10 @@ fn announcements() -> crate::Result<Announcements> {
     }))
 }
 
-/// `vibeconsole listen-probe-window <title> <result>`: the listener inside the opened terminal.
-/// Only what `probe` passes is accepted.
-pub fn window(title: &str, result: &str) -> crate::Result<()> {
+/// `vibeconsole listen-probe-window <title> <result> [<phrase>]`: the listener inside the
+/// opened terminal. Only what `probe` passes is accepted.
+pub fn window(title: &str, result: &str, expect: Option<&str>) -> crate::Result<()> {
+    let expect = expect.map(expected).transpose()?;
     let ours = |name: &str, prefix: &str| {
         name.strip_prefix(prefix)
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -375,10 +425,7 @@ pub fn window(title: &str, result: &str) -> crate::Result<()> {
     if let Some(t) = saved {
         unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
     }
-    let answer = match heard? {
-        Some(text) => format!("heard {}", text.chars().count()),
-        None => "nothing heard".into(),
-    };
+    let answer = answer(heard?.as_deref(), expect);
     // Written whole, then renamed in: the opener never reads a half-written answer.
     let partial = path.with_extension("partial");
     std::fs::write(&partial, &answer)?;
@@ -535,13 +582,27 @@ mod tests {
         answer: &'static str,
         listen: impl FnOnce() -> crate::Result<Announcements>,
     ) -> String {
+        probe_expecting(name, opened, gdbus, answer, listen, None)
+    }
+    fn probe_expecting(
+        name: &str,
+        opened: Rc<RefCell<String>>,
+        gdbus: impl FnMut(&[String]) -> crate::Result<String>,
+        answer: &'static str,
+        listen: impl FnOnce() -> crate::Result<Announcements>,
+        expect: Option<&str>,
+    ) -> String {
         let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let result = dir.join("vibeconsole-listen-probe-1");
         let mut polls = 0;
         let report = run(
-            |title, path| {
+            |title, path, phrase| {
                 assert!(title.starts_with("VibeConsole listening"));
+                assert_eq!(
+                    phrase, expect,
+                    "the phrase reaches the window as it was given"
+                );
                 *opened.borrow_mut() = title.into();
                 std::fs::write(path, answer).unwrap();
                 Ok(())
@@ -558,6 +619,7 @@ mod tests {
                 }
             },
             listen,
+            expect,
         )
         .unwrap();
         assert!(!result.exists(), "the result file is removed");
@@ -750,17 +812,88 @@ mod tests {
     #[test]
     fn no_window_extension_stops_before_opening_anything() {
         let error = run(
-            |_, _| panic!("opened a window"),
+            |_, _, _| panic!("opened a window"),
             |_| Err("no such name".into()),
             Path::new("/nonexistent/vibeconsole-listen-probe-3"),
             |_| {},
             || panic!("listened"),
+            None,
         )
         .unwrap_err()
         .to_string();
         assert!(
             error.starts_with("listen-probe: window extension:"),
             "{error}"
+        );
+    }
+
+    /// v7.9 ticket 250: with `--expect`, the window answers only whether Flow's text matched
+    /// the phrase (case, punctuation and spacing aside); the heard words never leave it.
+    #[test]
+    fn an_expected_phrase_reports_only_whether_it_matched() {
+        let expect = Some("the quick brown fox");
+        let heard = "The  quick, brown fox.\n";
+        assert_eq!(answer(Some(heard), expect), "matched");
+        assert_eq!(answer(Some("The quick red fox."), expect), "didn't match");
+        assert_eq!(answer(None, expect), "nothing heard");
+        let flow = Some("Well known, don’t-stop.");
+        assert_eq!(answer(flow, Some("well-known dont stop")), "matched");
+        assert_eq!(
+            answer(Some(heard), None),
+            "heard 23",
+            "without --expect: the count"
+        );
+
+        for (said, says) in [
+            ("matched", "Heard: matched"),
+            ("didn't match", "Heard: didn't match"),
+        ] {
+            let (opened, _, gdbus) = desktop("Editor", Some(1), "Editor");
+            let report = probe_expecting(
+                "listen-probe-expect",
+                opened,
+                gdbus,
+                said,
+                || panic!("an older extension is never listened to"),
+                expect,
+            );
+            assert!(report.contains(says), "{report}");
+            for word in ["quick", "brown", "fox", "red"] {
+                assert!(!report.to_lowercase().contains(word), "{report}");
+            }
+        }
+    }
+
+    /// v7.9 ticket 250: an empty, over-200-character or not-text phrase is refused, with the
+    /// reason, before the desktop is asked anything or a window opens.
+    #[test]
+    fn a_bad_expected_phrase_is_refused_before_anything_opens() {
+        let long = "a".repeat(201);
+        for (phrase, why) in [
+            ("", "is empty"),
+            (long.as_str(), "is over 200 characters"),
+            ("two\nlines", "isn't one line of text"),
+            ("...", "has no words"),
+        ] {
+            let error = run(
+                |_, _, _| panic!("opened a window"),
+                |_| panic!("asked the desktop"),
+                Path::new("/nonexistent/vibeconsole-listen-probe-4"),
+                |_| {},
+                || panic!("listened"),
+                Some(phrase),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.starts_with("listen-probe: the expected phrase") && error.contains(why),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            expected(&"é".repeat(200)).unwrap(),
+            "é".repeat(200),
+            "200 characters, not bytes"
         );
     }
 }
