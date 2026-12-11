@@ -141,11 +141,15 @@ impl Press {
 /// v7.9 ticket 27: a button that takes a hold and a double-tap. Not the triggers (their second
 /// action is the hard press), View and Menu (held, they pick programs; they fire on release)
 /// or the Xbox button (its own gesture; ticket 31). Layer buttons are refused with the config.
-/// Ticket 28: an Akai pad or piano key (a note) too.
+/// Ticket 28: an Akai pad or piano key (a note) too. Ticket 272: a sustain pedal, a CC whose
+/// press is direction 1. A knob's or joystick's CC press is too, but only a pedal may save a
+/// hold or double-tap (`Mapping::validate`, `presses_fit`), so theirs pass through unchanged.
 pub fn takes_presses(button: Control) -> bool {
     use gilrs::Button::*;
-    if button.message == crate::Message::Note {
-        return button.direction == 0;
+    match button.message {
+        crate::Message::Note => return button.direction == 0,
+        crate::Message::Cc => return button.direction == 1,
+        _ => {}
     }
     button.message == crate::Message::Button
         && button.direction == 0
@@ -160,16 +164,16 @@ pub fn press_of(control: Control) -> Option<Press> {
         3 => Press::Double,
         _ => return None,
     };
-    takes_presses(Control {
-        direction: 0,
-        ..control
-    })
-    .then_some(press)
+    takes_presses(with_press(control, Press::Tap)).then_some(press)
 }
-/// `button`'s control for `press`.
+/// `button`'s control for `press` (ticket 272: a pedal's tap is direction 1, its press).
 pub fn with_press(button: Control, press: Press) -> Control {
+    let direction = match (press, button.message) {
+        (Press::Tap, crate::Message::Cc) => 1,
+        _ => press.direction(),
+    };
     Control {
-        direction: press.direction(),
+        direction,
         ..button
     }
 }

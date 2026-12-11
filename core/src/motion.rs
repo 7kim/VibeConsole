@@ -84,8 +84,22 @@ impl Motion {
                     | Input::Joystick { .. }
                     | Input::Pedal
             ) {
+                // v7.9 ticket 272: a pedal is watched once, as its press (its tap control),
+                // whichever of its tap, hold and double-tap are mapped.
+                let control = match mapping.input {
+                    Input::Pedal => {
+                        crate::gamepad::with_press(mapping.control, crate::gamepad::Press::Tap)
+                    }
+                    _ => mapping.control,
+                };
+                if mapping.input == Input::Pedal
+                    && (states.iter())
+                        .any(|s: &State| s.input == Input::Pedal && s.control == control)
+                {
+                    continue;
+                }
                 states.push(State {
-                    control: mapping.control,
+                    control,
                     input: mapping.input,
                     last: None,
                     remainder: 0,

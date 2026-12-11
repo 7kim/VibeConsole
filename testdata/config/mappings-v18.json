@@ -1,0 +1,29 @@
+{
+  "version": 18,
+  "vars": [],
+  "mappings": [
+    {
+      "context": 0,
+      "label": "Pedal (CC64 channel 1) hold",
+      "input": "pedal",
+      "message": "cc",
+      "channel": 1,
+      "id": 64,
+      "direction": 2,
+      "behavior": "tap",
+      "keys": "F6",
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "shortcut",
+      "risky": false,
+      "status": false
+    }
+  ],
+  "profiles": [],
+  "lock": null,
+  "favourites": [],
+  "single_use": [],
+  "sequences": [],
+  "step_sequences": []
+}

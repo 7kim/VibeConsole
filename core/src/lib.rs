@@ -229,7 +229,8 @@ impl Control {
                             || gamepad::combo_buttons(self).is_some())
                         || usize::from(self.id) >= gamepad::CONTROLS
                 }
-                Message::Cc => ![-1, 1].contains(&self.direction),
+                // 2, 3: a pedal's hold, double-tap (ticket 272)
+                Message::Cc => !(-1..=3).contains(&self.direction) || self.direction == 0,
                 Message::Bend => self.id != 0 || ![-1, 1].contains(&self.direction),
             }
         {
