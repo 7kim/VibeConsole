@@ -157,7 +157,10 @@ pub fn run(
         format!("Focus checks: {checks}"),
     ];
     // ponytail: the 2 min answer is still a 100 ms poll of the result file.
-    let (taken, now) = wait(&mut gdbus, &mut pause, &|now| now == title)?;
+    let (taken, now) = match wait(&mut gdbus, &mut pause, &|now| now == title) {
+        Ok(seen) => seen,
+        Err(e) => return Err(stopped(result, &mut pause, e)),
+    };
     report.push(match taken {
         Some(ms) => format!("Focus taken: yes, after about {ms} ms"),
         None => format!("Focus taken: no, still {now:?} after 3 s"),
@@ -252,6 +255,31 @@ pub fn run(
         });
     }
     Ok(report.join("\n"))
+}
+
+/// v7.9 ticket 251: an error while the window listens: the window is told to stop (it removes
+/// the `.stop` file and closes without answering), waited for up to 1 s, and the answer and
+/// stop files are removed. Returns the error, saying so when the window didn't confirm.
+fn stopped(
+    result: &Path,
+    pause: &mut dyn FnMut(Duration),
+    error: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    let stop = result.with_extension("stop");
+    let told = std::fs::write(&stop, "");
+    let confirmed = told.is_ok()
+        && (0..10).any(|_| {
+            pause(STEP);
+            !stop.exists()
+        });
+    let _ = std::fs::remove_file(&stop);
+    let _ = std::fs::remove_file(result);
+    if confirmed {
+        error
+    } else {
+        format!("{error} (the window didn't confirm it stopped; it closes after 10 s of quiet)")
+            .into()
+    }
 }
 
 /// v7.9 ticket 248: `text` as one GVariant string literal: gdbus parses each argument as
@@ -402,6 +430,9 @@ pub fn window(title: &str, result: &str, expect: Option<&str>) -> crate::Result<
             saved
         })
     };
+    // v7.9 ticket 251: the opener's stop file, checked every 100 ms while listening.
+    let stop = path.with_extension("stop");
+    let mut told = false;
     let heard = listen(
         |limit| {
             let mut fd = libc::pollfd {
@@ -409,10 +440,22 @@ pub fn window(title: &str, result: &str, expect: Option<&str>) -> crate::Result<
                 events: libc::POLLIN,
                 revents: 0,
             };
-            // SAFETY: one pollfd on stdin; a buffer we own for read.
-            if unsafe { libc::poll(&mut fd, 1, limit.as_millis() as i32) } <= 0 {
-                return Ok(None);
+            let until = std::time::Instant::now() + limit;
+            loop {
+                if std::fs::remove_file(&stop).is_ok() {
+                    told = true;
+                    return Ok(None);
+                }
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Ok(None);
+                }
+                // SAFETY: one pollfd on stdin.
+                if unsafe { libc::poll(&mut fd, 1, left.min(STEP).as_millis() as i32) } > 0 {
+                    break;
+                }
             }
+            // SAFETY: a buffer we own for read.
             let mut buf = [0u8; 4096];
             let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
             Ok((n > 0).then(|| buf[..n as usize].to_vec()))
@@ -425,7 +468,12 @@ pub fn window(title: &str, result: &str, expect: Option<&str>) -> crate::Result<
     if let Some(t) = saved {
         unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
     }
-    let answer = answer(heard?.as_deref(), expect);
+    let heard = heard?;
+    if told {
+        // The opener stopped with an error: nothing answered, nothing kept.
+        return Ok(());
+    }
+    let answer = answer(heard.as_deref(), expect);
     // Written whole, then renamed in: the opener never reads a half-written answer.
     let partial = path.with_extension("partial");
     std::fs::write(&partial, &answer)?;
@@ -895,5 +943,65 @@ mod tests {
             "é".repeat(200),
             "200 characters, not bytes"
         );
+    }
+
+    /// v7.9 ticket 251: the extension stops answering after the window opened: the window is
+    /// told to stop (a `.stop` file it removes within a second), the error names its stage,
+    /// and neither the answer file nor the stop file is left behind.
+    #[test]
+    fn an_error_after_opening_tells_the_window_to_stop() {
+        for window_listens in [true, false] {
+            let dir = std::env::temp_dir().join(format!(
+                "listen-probe-stop-{window_listens}-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let result = dir.join("vibeconsole-listen-probe-5");
+            let stop = dir.join("vibeconsole-listen-probe-5.stop");
+            let (opened, _, mut desktop) = desktop("Editor", None, "Editor");
+            let window = opened.clone();
+            let gdbus = move |argv: &[String]| -> crate::Result<String> {
+                if !window.borrow().is_empty() {
+                    return Err(
+                        "Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown".into(),
+                    );
+                }
+                desktop(argv)
+            };
+            let told = Rc::new(RefCell::new(false));
+            let heard = told.clone();
+            let error = run(
+                |title, path, _| {
+                    *opened.borrow_mut() = title.into();
+                    std::fs::write(path, "heard 3").unwrap(); // left by the window
+                    Ok(())
+                },
+                gdbus,
+                &result,
+                // The stand-in window checks for the stop file between steps.
+                |_| {
+                    if window_listens && std::fs::remove_file(&stop).is_ok() {
+                        *heard.borrow_mut() = true;
+                    }
+                },
+                || panic!("an older extension is never listened to"),
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.starts_with("listen-probe: window extension:"),
+                "{error}"
+            );
+            assert_eq!(*told.borrow(), window_listens);
+            assert_eq!(
+                error.contains("the window didn't confirm it stopped"),
+                !window_listens,
+                "{error}"
+            );
+            assert!(!result.exists(), "no answer file remains");
+            assert!(!stop.exists(), "no stop file remains");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 }
