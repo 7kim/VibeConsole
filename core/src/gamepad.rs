@@ -2198,16 +2198,35 @@ pub fn driver_helper_path() -> std::path::PathBuf {
 pub fn driver_helper_installed() -> bool {
     std::path::Path::new(HELPER_POLICY).exists() && driver_helper_path().exists()
 }
-/// v7.9 ticket 278: whether the helper's copy of VibeConsole in `dir` differs from `exe`, read
-/// by comparing their contents (never a version string). A running VibeConsole whose file was
-/// replaced since it started (Linux names it "… (deleted)") can't be compared or copied.
-pub fn driver_helper_stale(exe: &std::path::Path, dir: &std::path::Path) -> std::io::Result<bool> {
-    if exe.to_string_lossy().ends_with(" (deleted)") {
+/// v7.9 ticket 278: whether the helper's copy of VibeConsole in `dir` differs from the
+/// `installed` one, read by comparing their contents (never a version string).
+pub fn driver_helper_stale(
+    installed: &std::path::Path,
+    dir: &std::path::Path,
+) -> std::io::Result<bool> {
+    Ok(std::fs::read(installed)? != std::fs::read(dir.join("vibeconsole"))?)
+}
+/// v7.9 ticket 290: only the installed VibeConsole sets up, refreshes or removes the helper
+/// (each copies or names the running program). Paths are compared resolved (a symlinked home
+/// or install). A running file replaced since it started (Linux: "… (deleted)") is refused.
+pub fn installed_program(
+    running: &std::path::Path,
+    installed: &std::path::Path,
+) -> std::io::Result<()> {
+    if running.to_string_lossy().ends_with(" (deleted)") {
         return Err(std::io::Error::other(
             "this VibeConsole was replaced since it started; restart it, then come back",
         ));
     }
-    Ok(std::fs::read(exe)? != std::fs::read(dir.join("vibeconsole"))?)
+    let resolved = |path: &std::path::Path| std::fs::canonicalize(path).ok();
+    if resolved(running).is_none() || resolved(running) != resolved(installed) {
+        return Err(std::io::Error::other(format!(
+            "this is {}, not the installed {}; open the installed one",
+            running.display(),
+            installed.display()
+        )));
+    }
+    Ok(())
 }
 /// v7.9 ticket 278: doctor's line for the password-free driver switch.
 pub fn driver_helper_line(
@@ -2224,7 +2243,7 @@ pub fn driver_helper_line(
         }
         Ok(true) => {
             "Password-free Xbox driver switch: out of date: its copy of VibeConsole differs \
-                     from this one; refresh it in 7 Xbox › Xbox driver"
+                     from the installed one; refresh it in 7 Xbox › Xbox driver"
                 .into()
         }
         Err(e) => format!(
@@ -5397,13 +5416,6 @@ mod tests {
         assert!(driver_helper_line(false, || panic!("not read")).contains("not set up"),);
         let gone = root.join("gone");
         assert!(line(&gone).contains("file I/O:"), "{}", line(&gone));
-        let replaced = root.join("vibeconsole (deleted)");
-        std::fs::write(&replaced, "#!/bin/sh\necho old\n").unwrap();
-        assert!(
-            line(&replaced).ends_with("restart it, then come back"),
-            "{}",
-            line(&replaced)
-        );
 
         // A failed refresh: the old switch is all still there.
         let error = driver_helper("install", &gone, &dir, &policy).unwrap_err();
@@ -5425,6 +5437,40 @@ mod tests {
         let done = driver_helper("install", &exe, &dir, &policy).unwrap();
         assert_eq!(done, "Password-free Xbox driver switch refreshed");
         assert!(!driver_helper_stale(&exe, &dir).unwrap());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// v7.9 ticket 290: only the installed program may touch the helper. A symlinked install
+    /// (or home) is still the installed one; another build, a missing one and a replaced one
+    /// are refused with why.
+    #[test]
+    fn only_the_installed_vibeconsole_may_touch_the_helper() {
+        let root = std::env::temp_dir().join(format!("vibeconsole-290-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("var/home/bin")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        let real = root.join("var/home/bin/vibeconsole");
+        std::fs::write(&real, "build").unwrap();
+        std::os::unix::fs::symlink(root.join("var/home"), root.join("home")).unwrap();
+        let installed = root.join("home/bin/vibeconsole");
+        installed_program(&real, &installed).unwrap();
+        installed_program(&installed, &installed).unwrap();
+        let dev = root.join("target/debug/vibeconsole");
+        std::fs::write(&dev, "build").unwrap();
+        for running in [dev, root.join("missing")] {
+            let error = installed_program(&running, &installed)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&*running.to_string_lossy()) && error.contains("not the installed"),
+                "{error}"
+            );
+        }
+        let replaced = root.join("var/home/bin/vibeconsole (deleted)");
+        let error = installed_program(&replaced, &installed)
+            .unwrap_err()
+            .to_string();
+        assert!(error.ends_with("restart it, then come back"), "{error}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
