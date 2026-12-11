@@ -756,6 +756,14 @@ impl Dictation {
             Self::Vocalinux => "Vocalinux",
         }
     }
+    /// v7.9 ticket 277: the app's D-Bus facts; None: Flow (held keys) or Handy (its CLI).
+    pub fn bus(self) -> Option<crate::actions::BusApp> {
+        match self {
+            Self::Flow | Self::Handy => None,
+            Self::OpenWhispr => Some(crate::actions::OPENWHISPR),
+            Self::Vocalinux => Some(crate::actions::VOCALINUX),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
