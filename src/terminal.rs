@@ -9092,6 +9092,30 @@ impl Terminal {
         }
         Ok(self.taps.event(&event, at, |_| mapped))
     }
+    /// A MIDI Program Change from the Akai: a transition (held keys released, a pad still
+    /// deciding its tap, hold or double-tap dropped). Whether reading stops (followed programs
+    /// are read again from the device).
+    fn program_change(&mut self) -> Result<bool> {
+        if self.follow_programs {
+            self.abandon_program()?;
+            return Ok(true);
+        }
+        self.resolver = None; // no idle update under an unverified preset transition
+        self.suspend()?;
+        self.context_verified = false;
+        self.feedback_allowed = false;
+        self.program_snapshot = None;
+        self.retry = None;
+        self.connecting = false;
+        if let Some(mut controller) = self.controller.take() {
+            let restored = controller.abandon(); // never restore an old preset after an external switch
+            self.input = None;
+            self.reconnected = true;
+            self.error = restored.unwrap_or_else(|e| e.to_string());
+        }
+        self.error = "Program Change observed: preset transition unverified; select matching /prog-select to continue; no release inferred.".into();
+        Ok(false)
+    }
     /// One MIDI message from the Akai once program changes are dealt with: knobs, the
     /// joystick and a pedal (ticket 272: a pedal through its tap, hold and double-tap), then a
     /// note (through its tap, hold and double-tap, ticket 28).
@@ -9355,26 +9379,8 @@ impl Terminal {
                 }
                 _ => {}
             }
-            if message[0] & 0xf0 == 0xc0 && self.follow_programs {
-                self.abandon_program()?;
+            if message[0] & 0xf0 == 0xc0 && self.program_change()? {
                 break;
-            }
-            if message[0] & 0xf0 == 0xc0 {
-                self.resolver = None; // no idle update under an unverified preset transition
-                self.suspend()?;
-                self.context_verified = false;
-                self.feedback_allowed = false;
-                self.program_snapshot = None;
-                self.retry = None;
-                self.connecting = false;
-                self.feedback_allowed = false;
-                if let Some(mut controller) = self.controller.take() {
-                    let restored = controller.abandon(); // never restore an old preset after an external switch
-                    self.input = None;
-                    self.reconnected = true;
-                    self.error = restored.unwrap_or_else(|e| e.to_string());
-                }
-                self.error = "Program Change observed: preset transition unverified; select matching /prog-select to continue; no release inferred.".into();
             }
             self.midi_message(message)?;
         }
@@ -31058,6 +31064,84 @@ mod tests {
         assert_eq!(gesture(&mut ui, &[(hit, 500), (off, 0)]), [K::KEY_F6]);
         // A note-off with no note-on seen does nothing.
         assert!(gesture(&mut ui, &[(off, 0)]).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 274: an Akai pad still deciding (held, or let go and waiting for its
+    /// double-tap) when the session pauses or sees a MIDI Program Change fires nothing, also
+    /// after its note-off or once the hold or double-tap time has passed; nothing replays,
+    /// and the first press after the transition decides afresh.
+    #[test]
+    fn a_pad_deciding_during_a_transition_fires_nothing() {
+        use crate::gamepad::{Press, with_press};
+        use evdev::KeyCode as K;
+        let (dir, mut ui, _ran, _) = configure_session("pad-transition");
+        let path = dir.join("mappings.tsv");
+        let pad = Control::from_note(10, 40).unwrap();
+        let mut config = mappings::load_config(&path).unwrap();
+        for (press, key) in [
+            (Press::Tap, "F5"),
+            (Press::Hold, "F6"),
+            (Press::Double, "F7"),
+        ] {
+            config
+                .mappings
+                .push(Mapping::new(with_press(pad, press), key, "tap").unwrap());
+        }
+        mappings::save_config(&path, &config).unwrap();
+        ui.context_verified = true;
+        ui.run_mappings = ui.context_mappings(&config.mappings);
+        ui.reload_keyboard().unwrap();
+        assert!(!ui.follow_programs);
+        let (on, off) = ([0x99, 40, 60], [0x89, 40, 0]);
+        let downs = |ui: &Terminal, from: usize| {
+            (ui.output.as_ref().unwrap().recorded[from..].iter())
+                .filter(|(_, down)| *down)
+                .map(|(key, _)| *key)
+                .collect::<Vec<_>>()
+        };
+        let wait = |ui: &mut Terminal, ms: u64| {
+            std::thread::sleep(Duration::from_millis(ms));
+            ui.tick().unwrap();
+        };
+        let transitions: [(&str, fn(&mut Terminal)); 2] = [
+            ("pause", |ui| ui.pause("test").unwrap()),
+            ("program change", |ui| {
+                assert!(!ui.program_change().unwrap())
+            }),
+        ];
+        for (name, transition) in transitions {
+            for waiting in [false, true] {
+                let case = format!("{name}, {}", ["held", "waiting"][usize::from(waiting)]);
+                let before = ui.output.as_ref().unwrap().recorded.len();
+                ui.midi_message(on).unwrap();
+                if waiting {
+                    wait(&mut ui, 50);
+                    ui.midi_message(off).unwrap();
+                }
+                transition(&mut ui);
+                assert!(ui.suspended, "{case}");
+                ui.context_verified = true; // the program selected again
+                resume(&mut ui);
+                if !waiting {
+                    wait(&mut ui, 500); // past the hold time
+                    ui.midi_message(off).unwrap();
+                }
+                wait(&mut ui, 400); // past the double-tap time
+                assert!(
+                    downs(&ui, before).is_empty(),
+                    "{case}: {:?}",
+                    downs(&ui, before)
+                );
+                // The first press after it decides afresh: a tap is the tap.
+                let before = ui.output.as_ref().unwrap().recorded.len();
+                ui.midi_message(on).unwrap();
+                wait(&mut ui, 50);
+                ui.midi_message(off).unwrap();
+                wait(&mut ui, 400);
+                assert_eq!(downs(&ui, before), [K::KEY_F5], "{case}");
+            }
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
