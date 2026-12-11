@@ -99,21 +99,80 @@ pub fn run(
         report.push("Focus returned: no, the window is still open after 3 s".into());
     } else {
         report.push(format!("GNOME gave focus to {now:?}"));
-        let Some(app) = before_app else {
-            report.push("Focus returned: no, the earlier window's app is unknown".into());
-            return Ok(report.join("\n"));
+        // v7.9 ticket 248: the exact window, by its title; only an older extension falls back
+        // to the app's first window.
+        let exact = unescaped(&before);
+        let called = gdbus(&crate::actions::windows_call(
+            "ActivateTitle",
+            &[&gvariant_string(&exact)],
+        ));
+        let titled = match called {
+            Err(e) if e.to_string().contains("UnknownMethod") => None,
+            Err(e) => return Err(format!("listen-probe: bringing back {exact:?}: {e}").into()),
+            Ok(reply) => Some(
+                (reply.trim().strip_prefix("(uint32 "))
+                    .and_then(|r| r.strip_suffix(",)"))
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .ok_or_else(|| {
+                        format!("listen-probe: bringing back {exact:?}: unexpected reply {reply:?}")
+                    })?,
+            ),
         };
-        gdbus(&crate::actions::windows_call("Apply", &[&app, "restore"]))
-            .map_err(|e| format!("listen-probe: restoring {app}: {e}"))?;
+        let how = match titled {
+            Some(1) => format!("bringing back {exact:?} by its title"),
+            Some(0) => {
+                report.push(format!(
+                    "Focus returned: no, no window is titled {exact:?} now; nothing was activated"
+                ));
+                return Ok(report.join("\n"));
+            }
+            Some(n) => {
+                report.push(format!(
+                    "Focus returned: no, {n} windows are titled {exact:?}; nothing was activated"
+                ));
+                return Ok(report.join("\n"));
+            }
+            None => {
+                let Some(app) = before_app else {
+                    report.push("Focus returned: no, the earlier window's app is unknown".into());
+                    return Ok(report.join("\n"));
+                };
+                gdbus(&crate::actions::windows_call("Apply", &[&app, "restore"]))
+                    .map_err(|e| format!("listen-probe: restoring {app}: {e}"))?;
+                format!(
+                    "restoring {app} (the running window extension is older: no ActivateTitle; \
+                     log out and in to load the installed one)"
+                )
+            }
+        };
         pause(STEP);
         let now = focused(&mut gdbus)?;
         report.push(if now == before {
-            format!("Focus returned: yes, after restoring {app}")
+            format!("Focus returned: yes, after {how}")
         } else {
-            format!("Focus returned: no, {now:?} is in front after restoring {app}")
+            format!("Focus returned: no, {now:?} is in front after {how}")
         });
     }
     Ok(report.join("\n"))
+}
+
+/// v7.9 ticket 248: `text` as one GVariant string literal: gdbus parses each argument as
+/// GVariant text, so a bare `'a'` would lose its quotes and a `\` vanish (seen 11 Dec 2026).
+fn gvariant_string(text: &str) -> String {
+    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+/// A title as the window extension's reply printed it, with GVariant's escapes undone.
+// ponytail: `\x` → `x` only; a title holding a tab or newline won't match and is reported so.
+fn unescaped(printed: &str) -> String {
+    let mut out = String::new();
+    let mut chars = printed.chars();
+    while let Some(c) = chars.next() {
+        out.push(match c {
+            '\\' => chars.next().unwrap_or('\\'),
+            c => c,
+        });
+    }
+    out
 }
 
 /// `vibeconsole listen-probe`: the opener on the real desktop.
@@ -246,9 +305,22 @@ mod tests {
         assert_eq!(listen(reader(&[None], limits), |_| {}).unwrap(), None);
     }
 
+    /// A title as gdbus prints it: GVariant text, double-quoted when it holds a `'`.
+    fn printed(title: &str) -> String {
+        let escaped = title.replace('\\', "\\\\");
+        if title.contains('\'') && !title.contains('"') {
+            format!("(\"{escaped}\",)\n")
+        } else {
+            format!("('{}',)\n", escaped.replace('\'', "\\'"))
+        }
+    }
+
     /// The window extension's answers: `before` until the window opens, then the window's own
     /// title from the `taken`th ask on (never, when None), then `after` once it closed, or
-    /// `before` again once the earlier app (editor.desktop) was restored. Counts the restores.
+    /// `before` again once the earlier window was brought back (by `activate`'s answer to
+    /// ActivateTitle: how many windows have the title, or an error such as an older
+    /// extension's UnknownMethod) or its app (editor.desktop) restored. Counts the restores and
+    /// records ActivateTitle's argument.
     fn desktop(
         before: &'static str,
         taken: Option<usize>,
@@ -258,9 +330,26 @@ mod tests {
         Rc<RefCell<usize>>,
         impl FnMut(&[String]) -> crate::Result<String>,
     ) {
+        let (opened, restores, _, gdbus) = desktop_with(before, taken, after, Err(OLD));
+        (opened, restores, gdbus)
+    }
+    const OLD: &str =
+        "Error: GDBus.Error:org.freedesktop.DBus.Error.UnknownMethod: Unknown method ActivateTitle";
+    fn desktop_with(
+        before: &'static str,
+        taken: Option<usize>,
+        after: &'static str,
+        activate: Result<u32, &'static str>,
+    ) -> (
+        Rc<RefCell<String>>,
+        Rc<RefCell<usize>>,
+        Rc<RefCell<Vec<String>>>,
+        impl FnMut(&[String]) -> crate::Result<String>,
+    ) {
         let opened = Rc::new(RefCell::new(String::new()));
         let restores = Rc::new(RefCell::new(0));
-        let (title, restored) = (opened.clone(), restores.clone());
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let (title, restored, titles) = (opened.clone(), restores.clone(), asked.clone());
         let mut asks = 0;
         let gdbus = move |argv: &[String]| -> crate::Result<String> {
             let method = argv
@@ -272,6 +361,14 @@ mod tests {
                     assert!(argv.ends_with(&["editor.desktop".into(), "restore".into()]));
                     *restored.borrow_mut() += 1;
                     return Ok("(uint32 1,)\n".into());
+                }
+                "org.vibeconsole.Windows.ActivateTitle" => {
+                    titles.borrow_mut().push(argv.last().unwrap().clone());
+                    let count = activate.map_err(|e| e.to_string())?;
+                    if count == 1 {
+                        *restored.borrow_mut() += 1;
+                    }
+                    return Ok(format!("(uint32 {count},)\n"));
                 }
                 "org.vibeconsole.Windows.FocusedTitle" => {}
                 other => panic!("unexpected call {other}"),
@@ -288,13 +385,13 @@ mod tests {
             } else {
                 asks += 1;
                 if taken.is_some_and(|n| asks >= n) {
-                    return Ok(format!("('{window}',)\n"));
+                    return Ok(printed(&window));
                 }
                 before
             };
-            Ok(format!("('{now}',)\n"))
+            Ok(printed(now))
         };
-        (opened, restores, gdbus)
+        (opened, restores, asked, gdbus)
     }
 
     /// Runs the probe on `gdbus`: the window opens, answers `answer`, and closes itself
@@ -359,6 +456,8 @@ mod tests {
         );
     }
 
+    /// v7.9 ticket 248: an older running extension (no ActivateTitle) falls back to restoring
+    /// the earlier app, and the report says which was used.
     #[test]
     fn focus_landing_elsewhere_is_given_back_to_the_earlier_app() {
         let (opened, restores, gdbus) = desktop("Editor", Some(1), "Status");
@@ -368,10 +467,49 @@ mod tests {
             "{report}"
         );
         assert!(
-            report.contains("Focus returned: yes, after restoring editor.desktop"),
+            report.contains("Focus returned: yes, after restoring editor.desktop (the running window extension is older"),
             "{report}"
         );
         assert_eq!(*restores.borrow(), 1);
+    }
+
+    /// v7.9 ticket 248: focus lands elsewhere; the exact earlier window is brought back by its
+    /// title, passed as one quoted GVariant string, so a ' or \ in it arrives as it is.
+    #[test]
+    fn focus_landing_elsewhere_brings_back_the_exact_window_by_its_title() {
+        let before = "it's C:\\notes - Editor";
+        let (opened, restores, asked, gdbus) = desktop_with(before, Some(1), "Status", Ok(1));
+        let report = probe_with("listen-probe-title", opened, gdbus, "heard 3");
+        assert_eq!(*asked.borrow(), ["'it\\'s C:\\\\notes - Editor'"]);
+        assert!(
+            report.contains(&format!(
+                "Focus returned: yes, after bringing back {before:?} by its title"
+            )),
+            "{report}"
+        );
+        assert_eq!(*restores.borrow(), 1, "no app restore as well");
+
+        // No window with that title, or two: nothing is activated, no app restore as a guess.
+        for (count, says) in [
+            (0, "no window is titled \"Editor\" now"),
+            (2, "2 windows are titled \"Editor\""),
+        ] {
+            let (opened, restores, asked, gdbus) =
+                desktop_with("Editor", Some(1), "Status", Ok(count));
+            let report = probe_with("listen-probe-titles", opened, gdbus, "heard 3");
+            assert_eq!(asked.borrow().len(), 1);
+            assert!(
+                report.contains(&format!(
+                    "Focus returned: no, {says}; nothing was activated"
+                )),
+                "{report}"
+            );
+            assert_eq!(
+                *restores.borrow(),
+                0,
+                "the app restore isn't used as a guess"
+            );
+        }
     }
 
     #[test]
