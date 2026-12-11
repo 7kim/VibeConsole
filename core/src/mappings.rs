@@ -4817,60 +4817,58 @@ pub fn remove_layer(config: &mut Config, layer: u8, to: Option<u8>) -> Result<()
     Ok(())
 }
 
-/// v7.8 ticket 23: nothing is assigned to a layer button in any Xbox program or profile
-/// (it switches layers; the old one is mappable). Names where it is, so they can be moved.
-/// v7.9 ticket 11: and no layer without a layer button holds assignments.
-fn layer_button_free(config: &Config) -> Result<()> {
-    let layers = &config.tuning.layers;
-    let all = || {
-        (config.mappings.iter().map(|m| (m, None))).chain(
-            (config.profiles.iter())
-                .flat_map(|p| p.mappings.iter().map(move |m| (m, Some(&p.name)))),
-        )
-    };
-    if let Some((m, _)) = all().find(|(m, _)| {
-        xbox_program(m.context).is_some_and(|(_, layer)| usize::from(layer) > layers.len() + 1)
-    }) {
-        return Err(format!(
-            "{} {} has an assignment, but that layer has no layer button",
-            program_label(m.context),
-            m.control.label()
-        )
-        .into());
-    }
-    let Some(layer) = all()
-        .filter(|(m, _)| gamepad_context(m.context))
-        .find_map(|(m, _)| crate::gamepad::layer_of(m.control, layers))
-    else {
+/// A layer button can keep one tap in its program's normal layer. The checks for
+/// hold, double-tap and combo assignments name those gestures separately.
+pub fn check_layer_tap(mapping: &Mapping, layers: &[u8]) -> Result<()> {
+    let Some(layer) = crate::gamepad::layer_of(mapping.control, layers) else {
         return Ok(());
     };
-    let button = Control::button(layers[usize::from(layer) - 2]);
-    let mut used = config
-        .mappings
-        .iter()
-        .map(|m| (m, None))
-        .chain(
-            config
-                .profiles
-                .iter()
-                .flat_map(|p| p.mappings.iter().map(move |m| (m, Some(&p.name)))),
-        )
-        .filter(|(m, _)| gamepad_context(m.context) && m.control == button)
-        .map(|(m, profile)| match profile {
-            Some(name) => format!("{} (profile {name})", program_label(m.context)),
-            None => program_label(m.context),
-        })
-        .collect::<Vec<_>>();
-    used.dedup();
-    if used.is_empty() {
+    if crate::gamepad::press_of(mapping.control).is_some()
+        || crate::gamepad::combo_buttons(mapping.control).is_some()
+    {
+        return Ok(());
+    }
+    if xbox_program(mapping.context).is_some_and(|(_, layer)| layer == 1)
+        && mapping.control.direction == 0
+        && matches!(mapping.behavior, Behavior::Tap | Behavior::Trigger)
+        && !mapping.risky
+    {
         return Ok(());
     }
     Err(format!(
-        "{} is the layer {layer} button, but it is assigned in {}: move or remove those first",
-        button.label(),
-        used.join(", ")
+        "{} is the layer {layer} button, but it is assigned in {}: choose a Layer 1 tap that doesn't require a hold",
+        Control::button(mapping.control.id).label(),
+        program_label(mapping.context),
     )
     .into())
+}
+
+/// Assignments must belong to layers that exist and leave the layer buttons usable.
+fn layer_button_free(config: &Config) -> Result<()> {
+    let layers = &config.tuning.layers;
+    let all = config.mappings.iter().map(|m| (m, None)).chain(
+        config
+            .profiles
+            .iter()
+            .flat_map(|p| p.mappings.iter().map(move |m| (m, Some(&p.name)))),
+    );
+    for (mapping, profile) in all {
+        if xbox_program(mapping.context)
+            .is_some_and(|(_, layer)| usize::from(layer) > layers.len() + 1)
+        {
+            return Err(format!(
+                "{} {} has an assignment, but that layer has no layer button",
+                program_label(mapping.context),
+                mapping.control.label()
+            )
+            .into());
+        }
+        check_layer_tap(mapping, layers).map_err(|error| match profile {
+            Some(name) => format!("{error} (profile {name})").into(),
+            None => error,
+        })?;
+    }
+    Ok(())
 }
 
 /// v7.9 ticket 33: Flow's push-to-talk shortcut is none, or keys as a shortcut saves them
