@@ -12851,6 +12851,7 @@ fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         Some(1) => Vec::new(),
         _ => return Ok(()),
     };
+    mappings::flow_rules(&config.flow_shortcut).map_err(stage("validation"))?;
     mappings::save_config(path, &config).map_err(stage("file I/O"))
 }
 /// v7.9 ticket 106: 8 System › Wispr Flow › Dictation app: what Hold to talk drives. Wispr
@@ -43242,6 +43243,54 @@ mod tests {
                 .flow_shortcut
                 .is_empty()
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 252: a recorded shortcut Flow can't use (no modifier, four keys, both
+    /// sides of one modifier) is refused with Flow's reason and the validation stage; the
+    /// shortcut saved before stays.
+    #[test]
+    fn a_flow_shortcut_flow_cant_use_is_refused() {
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-ptt-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::load_config(&path).unwrap();
+        config.flow_shortcut = vec!["Ctrl".into(), "Shift".into()];
+        mappings::save_config(&path, &config).unwrap();
+        let saved = std::fs::read(dir.join("settings.json")).unwrap();
+        for (keys, why) in [
+            (vec!["F9"], "Flow needs a modifier"),
+            (
+                vec!["Ctrl", "Shift", "Alt", "A"],
+                "Flow takes at most three keys",
+            ),
+            (vec!["Shift", "RightShift"], "left and right"),
+        ] {
+            let mut ui = Script {
+                // Record or select → Record shortcut → Use → Back from the refusal.
+                keys: [Enter, Down, Enter, Enter, Enter].into(),
+                recordings: [Ok(vec![crate::actions::Step::Keys(
+                    keys.iter().map(|k| k.to_string()).collect(),
+                )])]
+                .into(),
+                ..Default::default()
+            };
+            setting(&mut ui, &path, 16).unwrap();
+            let refusal = ui.screens.last().unwrap();
+            assert!(
+                refusal.contains("Not saved: validation: Wispr Flow push-to-talk shortcut")
+                    && refusal.contains(why),
+                "{keys:?}: {refusal}"
+            );
+            assert_eq!(
+                std::fs::read(dir.join("settings.json")).unwrap(),
+                saved,
+                "nothing saved"
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

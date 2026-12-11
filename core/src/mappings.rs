@@ -4898,6 +4898,34 @@ pub fn flow_shortcut_valid(keys: &[String]) -> Result<()> {
     }
     Ok(())
 }
+/// v7.9 ticket 252: Wispr Flow's own rules for a shortcut (docs.wisprflow.ai "Supported &
+/// unsupported keyboard hotkey shortcuts", 11 Dec 2026): "Shortcut must include a modifier key
+/// or a valid mouse button", "Shortcut must contain 3 or fewer keys", "Shortcut cannot contain
+/// both left and right version of the same key"; Caps Lock alone "is accepted only for Push to
+/// talk". Mouse buttons are already refused here (the shortcut is held on the keyboard).
+pub fn flow_rules(keys: &[String]) -> Result<()> {
+    let modifiers = &NAMED_KEYS[..8];
+    let why = if keys.len() > 3 {
+        "Flow takes at most three keys"
+    } else if !keys.is_empty()
+        && keys != ["CapsLock"]
+        && !keys.iter().any(|k| modifiers.contains(&k.as_str()))
+    {
+        "Flow needs a modifier (Ctrl, Shift, Alt or Super), or Caps Lock alone"
+    } else if (modifiers[..4].iter())
+        .any(|m| keys.iter().any(|k| k == m) && keys.contains(&format!("Right{m}")))
+    {
+        "Flow can't take the left and right version of one key"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "Wispr Flow push-to-talk shortcut {:?}: {why}",
+        keys.join("+")
+    )
+    .into())
+}
+
 /// v7.9 ticket 27: a button's hold and double-tap fit its tap. Not on a layer button. The
 /// tap of a button with either is sent as one quick press after the decision, so a saved tap
 /// that holds its keys or needs the one-second hold (risky) is refused, naming the button.
@@ -5043,6 +5071,7 @@ pub(crate) const CONFIG_VERSION: u32 = 36;
 pub fn serialize_config(config: &Config) -> Result<String> {
     config.idle.validate()?;
     flow_shortcut_valid(&config.flow_shortcut)?;
+    flow_rules(&config.flow_shortcut)?;
     layer_button_free(config)?;
     presses_fit(config)?;
     combos_fit(&config.mappings, &config.tuning.layers)?;

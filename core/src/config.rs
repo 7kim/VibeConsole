@@ -747,6 +747,16 @@ fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
         "flow_shortcut",
         mappings::flow_shortcut_valid(&config.flow_shortcut),
     )?;
+    // v7.9 ticket 252: one Flow can't use loads as none recorded, with a notice; Hold to talk
+    // then says to record it again.
+    if let Err(e) = mappings::flow_rules(&config.flow_shortcut) {
+        config.flow_shortcut.clear();
+        let dropped = format!("settings.json: {e}; none recorded (record it again)");
+        look.notice = Some(match look.notice.take() {
+            Some(notice) => format!("{notice}; {dropped}"),
+            None => dropped,
+        });
+    }
     // v7.9 ticket 36: older files name no app for tmux agents (A then always needs the hold).
     config.tmux_app = match at.int::<u64>("version")? >= 4 {
         true => match at.get("tmux_app")? {
@@ -3018,6 +3028,48 @@ mod tests {
         mappings::save_config(&path, &changed()).unwrap();
         assert_eq!(mappings::load_config(&path).unwrap().look.theme, "Nord");
         assert!(!dir.join("settings.json.tmp").exists());
+    }
+
+    /// v7.9 ticket 252: a settings.json whose Flow shortcut breaks Flow's own rules (no
+    /// modifier, over three keys, both sides of one modifier) loads with no shortcut recorded
+    /// and a notice naming it and why; the file stays as it was until the next save.
+    #[test]
+    fn a_flow_shortcut_flow_cant_use_loads_as_none_with_a_notice() {
+        let dir = folder("flow-rules");
+        let path = dir.join("mappings.tsv");
+        mappings::save_config(&path, &changed()).unwrap();
+        let file = dir.join("settings.json");
+        let good = fs::read_to_string(&file).unwrap();
+        for (keys, why) in [
+            ("[\"A\"]", "needs a modifier"),
+            (
+                "[\"Ctrl\", \"Shift\", \"Alt\", \"A\"]",
+                "at most three keys",
+            ),
+            ("[\"Ctrl\", \"RightCtrl\"]", "left and right"),
+        ] {
+            let bad = good.replace(
+                "\"flow_shortcut\": []",
+                &format!("\"flow_shortcut\": {keys}"),
+            );
+            assert_ne!(bad, good);
+            fs::write(&file, &bad).unwrap();
+            let loaded = mappings::load_config(&path).unwrap();
+            assert!(loaded.flow_shortcut.is_empty(), "{keys}");
+            let notice = loaded.look.notice.unwrap_or_default();
+            assert!(
+                notice.contains("settings.json") && notice.contains("Flow") && notice.contains(why),
+                "{keys}: {notice}"
+            );
+            assert_eq!(fs::read_to_string(&file).unwrap(), bad, "nothing rewritten");
+        }
+        // Caps Lock alone is one Flow takes for push to talk.
+        let caps = good.replace("\"flow_shortcut\": []", "\"flow_shortcut\": [\"CapsLock\"]");
+        fs::write(&file, &caps).unwrap();
+        let loaded = mappings::load_config(&path).unwrap();
+        assert_eq!(loaded.flow_shortcut, ["CapsLock"]);
+        assert!(loaded.look.notice.is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Ticket 194: an invalid settings.json is refused naming the file and the field, and
