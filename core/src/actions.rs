@@ -2172,6 +2172,52 @@ pub fn vibe_window(
         .map(str::to_owned))
 }
 
+/// v7.9 ticket 36 (moved to core in ticket 262): a shortcut as one tmux key name for `send-keys` (C- Ctrl, M- Alt, S- Shift,
+/// BTab for Shift+Tab, tmux's names for the editing keys); None for what tmux can't send as
+/// one key (Meta, punctuation, a modifier alone).
+pub fn tmux_key(keys: &[String]) -> Option<String> {
+    let (key, mods) = keys.split_last()?;
+    let (mut prefix, mut shift) = (String::new(), false);
+    for m in mods {
+        match m.as_str() {
+            "Ctrl" | "RightCtrl" => prefix += "C-",
+            "Alt" | "RightAlt" => prefix += "M-",
+            "Shift" | "RightShift" => shift = true,
+            _ => return None,
+        }
+    }
+    let name = match key.as_str() {
+        "Tab" if shift => {
+            shift = false;
+            "BTab".to_owned()
+        }
+        k @ ("Up" | "Down" | "Left" | "Right" | "Enter" | "Escape" | "Tab" | "Space" | "Home"
+        | "End") => k.to_owned(),
+        "Backspace" => "BSpace".into(),
+        "Delete" => "DC".into(),
+        "Insert" => "IC".into(),
+        "PageUp" => "PPage".into(),
+        "PageDown" => "NPage".into(),
+        k if k.len() == 1 && k.chars().all(|c| c.is_ascii_alphabetic()) => match shift {
+            true => {
+                shift = false;
+                k.to_owned()
+            }
+            false => k.to_ascii_lowercase(),
+        },
+        k if k.len() == 1 && k.chars().all(|c| c.is_ascii_digit()) => k.to_owned(),
+        k if k
+            .strip_prefix('F')
+            .and_then(|n| n.parse::<u8>().ok())
+            .is_some_and(|n| (1..=12).contains(&n)) =>
+        {
+            k.to_owned()
+        }
+        _ => return None,
+    };
+    Some(format!("{prefix}{}{name}", if shift { "S-" } else { "" }))
+}
+
 /// Whether `vibe` window `name` has a live pane; None when tmux cannot be asked.
 pub fn window_alive(name: &str) -> Option<bool> {
     let Some(id) = vibe_window(name, &mut tmux_status).ok()? else {
@@ -4442,6 +4488,69 @@ impl Action {
 
 #[cfg(test)]
 mod tests {
+    /// v7.9 ticket 262: every key name answer mode can send through tmux, and every shortcut
+    /// it refuses because tmux can't send it as one key.
+    #[test]
+    fn tmux_key_names_every_key_and_refuses_the_rest() {
+        let key = |keys: &[&str]| super::tmux_key(&super::strings(keys));
+        for (keys, name) in [
+            (&["Up"][..], "Up"),
+            (&["Down"], "Down"),
+            (&["Left"], "Left"),
+            (&["Right"], "Right"),
+            (&["Enter"], "Enter"),
+            (&["Escape"], "Escape"),
+            (&["Tab"], "Tab"),
+            (&["Shift", "Tab"], "BTab"),
+            (&["RightShift", "Tab"], "BTab"),
+            (&["Backspace"], "BSpace"),
+            (&["Delete"], "DC"),
+            (&["Insert"], "IC"),
+            (&["PageUp"], "PPage"),
+            (&["PageDown"], "NPage"),
+            (&["Home"], "Home"),
+            (&["End"], "End"),
+            (&["Space"], "Space"),
+            (&["Shift", "Space"], "S-Space"),
+            (&["A"], "a"),
+            (&["Z"], "z"),
+            (&["Shift", "A"], "A"),
+            (&["0"], "0"),
+            (&["9"], "9"),
+            (&["F1"], "F1"),
+            (&["F12"], "F12"),
+            (&["Shift", "Up"], "S-Up"),
+            (&["Ctrl", "C"], "C-c"),
+            (&["RightCtrl", "C"], "C-c"),
+            (&["Alt", "X"], "M-x"),
+            (&["RightAlt", "X"], "M-x"),
+            (&["Ctrl", "Alt", "Delete"], "C-M-DC"),
+            (&["Ctrl", "Shift", "A"], "C-A"),
+            (&["Ctrl", "Shift", "Tab"], "C-BTab"),
+            (&["Ctrl", "Shift", "F5"], "C-S-F5"),
+        ] {
+            assert_eq!(key(keys).as_deref(), Some(name), "{keys:?}");
+        }
+        for keys in [
+            &[][..],
+            &["Meta", "A"],
+            &["Super", "A"],
+            &["Ctrl"],
+            &["Shift"],
+            &["Alt"],
+            &["Ctrl", "Shift"],
+            &["Comma"],
+            &[","],
+            &["Minus"],
+            &["F0"],
+            &["F13"],
+            &["Ctrl", "Comma"],
+            &["AB"],
+        ] {
+            assert_eq!(key(keys), None, "{keys:?}");
+        }
+    }
+
     /// v7.9 ticket 80: a Value knob writes only inside the home folder; `..`, a symlinked
     /// folder and a symlinked file that lead out are refused, naming the rule.
     #[test]
