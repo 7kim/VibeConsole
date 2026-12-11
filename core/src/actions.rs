@@ -2477,6 +2477,19 @@ impl Positions {
             self.0.insert(place, (at + 1, Self::steps_id(steps)));
         }
     }
+    /// Review of v7.9 tickets 15 and 269: steps `gone` left a saved prompt sequence (`old`
+    /// became `new`, a single-use prompt used up). Each place in it keeps its next step,
+    /// moved back past the steps that went, instead of starting over and replaying.
+    pub fn carry(&mut self, old: &[Action], new: &[Action], gone: &dyn Fn(&Action) -> bool) {
+        let (was, now) = (Self::steps_id(old), Self::steps_id(new));
+        for (at, id) in self.0.values_mut().filter(|(_, id)| *id == was) {
+            *at -= old[..(*at).min(old.len())]
+                .iter()
+                .filter(|a| gone(a))
+                .count();
+            *id = now;
+        }
+    }
     /// A one-second hold on a finished sequence: the next tap sends step 1.
     pub fn restart(&mut self, place: impl Into<Place>) {
         self.0.remove(&place.into());
@@ -4759,6 +4772,40 @@ mod tests {
         assert_eq!(positions.current(pad, &reordered), Some(0));
         assert_eq!(positions.current(pad, &steps[..1]), Some(0));
         assert_eq!(Positions::default().label(pad, &steps), "1/3");
+    }
+
+    /// Review of v7.9 tickets 15 and 269: a single-use prompt used up leaves its saved prompt
+    /// sequence; each place in that sequence keeps its next step instead of starting over (no
+    /// replay), whether it was before or after the prompt that went.
+    #[test]
+    fn a_used_up_prompt_leaving_a_sequence_keeps_each_place() {
+        let prompt = |file: &str| Action::Prompt {
+            file: file.into(),
+            target: Target::Agent("claude".into()),
+            enter: true,
+        };
+        let old = vec![prompt("a"), prompt("b"), prompt("c")];
+        let new = vec![prompt("a"), prompt("c")];
+        let [early, late, other] = [36, 37, 38].map(|n| crate::Control::from_note(10, n).unwrap());
+        let mut positions = Positions::default();
+        positions.sent(early, &old); // next: b
+        for _ in 0..2 {
+            positions.sent(late, &old); // next: c
+        }
+        let elsewhere = [prompt("x"), prompt("y")];
+        positions.sent(other, &elsewhere);
+        positions.carry(&old, &new, &|a| a.prompt_files() == ["b"]);
+        assert_eq!(positions.current(early, &new), Some(1), "b went: c is next");
+        assert_eq!(
+            positions.current(late, &new),
+            Some(1),
+            "c is still next, never a again"
+        );
+        assert_eq!(
+            positions.current(other, &elsewhere),
+            Some(1),
+            "another sequence untouched"
+        );
     }
 
     /// v7 ticket 102: Orca actions find Orca IDE's command, never GNOME's screen reader (also

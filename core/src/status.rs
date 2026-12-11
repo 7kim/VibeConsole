@@ -194,6 +194,10 @@ pub fn orca_last_session_in(dir: &Path, pane: &str, kind: &str) -> Option<String
             let text = std::fs::read_to_string(entry.path()).ok()?;
             let fields = text.trim_end_matches('\n').split('\t').collect::<Vec<_>>();
             (fields.len() == 5 && fields[2] == kind && fields[4] == pane).then_some(())?;
+            // Review of ticket 268: a session whose process is gone (a crash left its file)
+            // is never named; no process found (pid 0) is kept, as `sessions_in` keeps it.
+            let pid = fields[1].parse::<u32>().ok()?;
+            (pid == 0 || Path::new(&format!("/proc/{pid}")).exists()).then_some(())?;
             Some((entry.metadata().ok()?.modified().ok()?, id.to_owned()))
         })
         .max()
@@ -2417,6 +2421,12 @@ mod tests {
         report("codex-3", "codex", Some(pane));
         report("other-4", "claude", Some("2e1aac90-8d65:ffff"));
         report("bare-5", "claude", None);
+        // Newest, but its process is gone (beyond any pid the kernel hands out).
+        std::fs::write(
+            dir.join("session-crashed-6"),
+            format!("finished\t4294967295\tclaude\t/work/api\t{pane}\n"),
+        )
+        .unwrap();
         assert_eq!(
             orca_last_session_in(&dir, pane, "claude").as_deref(),
             Some("new-2")
