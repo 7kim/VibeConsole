@@ -2554,9 +2554,8 @@ fn share_device(name: &str, ids: (u16, u16), pads: &[(String, u16, u16)], emulat
 #[derive(Default)]
 struct ShareKeys(Vec<(evdev::Device, evdev::KeyCode)>);
 impl ShareKeys {
-    /// The devices of `gilrs`'s controllers (ours only) that have a Share key.
-    /// ponytail: scanned at open and on each connect or disconnect; a Keyboard device that
-    /// appears later than its controller is missed until the next one.
+    /// The devices of `gilrs`'s controllers (ours only) that have a Share key. Scanned at open,
+    /// on each connect or disconnect and, while none is found, as [`ShareLook`] says.
     fn open(gilrs: &gilrs::Gilrs) -> Self {
         let pads = (gilrs.gamepads())
             .filter(|(_, pad)| crate::ours(pad.os_name()))
@@ -2617,6 +2616,37 @@ impl ShareKeys {
     }
 }
 
+/// v7.9 ticket 247: how often, and how long after a connect, Share's devices are looked for
+/// again while a controller is connected and none was found (xpadneo's "… Keyboard" device can
+/// appear a moment after its controller; one without a Share key isn't looked for forever).
+const SHARE_LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+const SHARE_LOOK_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+/// v7.9 ticket 247: when to look for Share's devices again. A look is not a transition.
+struct ShareLook {
+    opened: std::time::Instant,
+    last: std::time::Instant,
+}
+impl ShareLook {
+    /// Just scanned (at open, connect or disconnect).
+    fn opened(now: std::time::Instant) -> Self {
+        Self {
+            opened: now,
+            last: now,
+        }
+    }
+    /// Whether to look again now; when yes, it counts as the latest look.
+    fn again(&mut self, now: std::time::Instant, connected: bool, found: bool) -> bool {
+        let due = connected
+            && !found
+            && now.saturating_duration_since(self.opened) < SHARE_LOOK_FOR
+            && now.saturating_duration_since(self.last) >= SHARE_LOOK_EVERY;
+        if due {
+            self.last = now;
+        }
+        due
+    }
+}
+
 pub struct Pad {
     /// None only for a stand-in ([`Pad::stand_in`]): no controller is opened.
     gilrs: Option<gilrs::Gilrs>,
@@ -2628,6 +2658,7 @@ pub struct Pad {
     /// v7.9 ticket 18: where Share is read, and its reads not yet returned.
     share: ShareKeys,
     share_read: std::collections::VecDeque<Input>,
+    share_look: ShareLook,
     /// Buttons whose press was seen since the last transition.
     pub down: HashSet<Control>,
     /// Counts fresh presses, including a trigger crossing its fire point before its
@@ -2671,6 +2702,7 @@ impl Pad {
             effect: None,
             share: ShareKeys::default(),
             share_read: Default::default(),
+            share_look: ShareLook::opened(std::time::Instant::now()),
             down: HashSet::new(),
             press_serial: 0,
             analog: Analog::default(),
@@ -2864,6 +2896,17 @@ impl Pad {
                 return Some(input);
             }
             let Some(event) = self.next_event() else {
+                // v7.9 ticket 247: a Share device that appeared after its controller.
+                if let Some(gilrs) = &self.gilrs {
+                    let connected = (gilrs.gamepads()).any(|(_, pad)| crate::ours(pad.os_name()));
+                    let found = !self.share.0.is_empty();
+                    if self
+                        .share_look
+                        .again(std::time::Instant::now(), connected, found)
+                    {
+                        self.share = ShareKeys::open(gilrs);
+                    }
+                }
                 self.share.read(&mut self.share_read);
                 return self.share_read.pop_front();
             };
@@ -2892,6 +2935,7 @@ impl Pad {
             };
             if let Raw::Kind(Kind::Connected | Kind::Disconnected) = raw {
                 self.share = ShareKeys::open(gilrs);
+                self.share_look = ShareLook::opened(std::time::Instant::now());
             }
             return Some(Input {
                 raw,
@@ -3728,6 +3772,68 @@ mod tests {
             &both,
             true
         ));
+    }
+
+    /// v7.9 ticket 247: over Bluetooth xpadneo's "… Keyboard" device can appear a moment after
+    /// its controller connects. While a controller is connected and no Share device was found,
+    /// the device list is looked at again, at most once per [`SHARE_LOOK_EVERY`], until one is
+    /// found or [`SHARE_LOOK_FOR`] after the connect; never with no controller.
+    #[test]
+    fn a_share_device_that_appears_after_its_controller_is_found_on_a_later_look() {
+        let pads = [("Xbox Wireless Controller".to_string(), 0x045e, 0x0b13)];
+        let keyboard = ("Xbox Wireless Controller Keyboard", (0x045e, 0x0b13));
+        let gamepad_only = ("Xbox Wireless Controller", (0x045e, 0x0b12)); // no Share key
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        // The stand-in device list: the Keyboard device appears 2.5 s after the connect.
+        let devices = |ms: u64| {
+            let mut list = vec![gamepad_only];
+            if ms >= 2_500 {
+                list.push(keyboard);
+            }
+            list
+        };
+        let mut look = ShareLook::opened(at(0));
+        let mut found = false;
+        let mut looks = Vec::new();
+        for ms in (0..10_000).step_by(16) {
+            if look.again(at(ms), true, found) {
+                looks.push(ms);
+                found =
+                    (devices(ms).iter()).any(|(name, ids)| share_device(name, *ids, &pads, false));
+            }
+        }
+        let every = SHARE_LOOK_EVERY.as_millis() as u64;
+        assert!(found, "looks at {looks:?}");
+        assert!(looks.windows(2).all(|w| w[1] - w[0] >= every), "{looks:?}");
+        assert!(
+            *looks.last().unwrap() < 2_500 + every + 16,
+            "found on the next look: {looks:?}"
+        );
+
+        // Never found: looking stops SHARE_LOOK_FOR after the connect.
+        let mut look = ShareLook::opened(at(0));
+        let looks = (0..120_000)
+            .step_by(16)
+            .filter(|ms| look.again(at(*ms), true, false))
+            .collect::<Vec<_>>();
+        let limit = SHARE_LOOK_FOR.as_millis() as u64;
+        assert!(
+            !looks.is_empty() && looks.iter().all(|ms| *ms < limit),
+            "{looks:?}"
+        );
+        // No controller connected, or a Share device already found: no look at all.
+        let mut look = ShareLook::opened(at(0));
+        assert!(
+            (0..10_000)
+                .step_by(16)
+                .all(|ms| !look.again(at(ms), false, false))
+        );
+        assert!(
+            (0..10_000)
+                .step_by(16)
+                .all(|ms| !look.again(at(ms), true, true))
+        );
     }
 
     /// A held button drives its key; a transition (unplug, replug, layer or profile change)
