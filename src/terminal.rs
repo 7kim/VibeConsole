@@ -43093,8 +43093,8 @@ mod tests {
     /// v7.9 ticket 106: with Handy as the dictation app, holding Hold to talk sends one
     /// `handy --toggle-transcription` on the press and one on the release, through the
     /// injected runner; nothing is typed. A release whose press wasn't seen sends nothing, a
-    /// pause while held sends `handy --cancel` once, and Handy not running is refused naming
-    /// the stage, with nothing sent.
+    /// pause while held sends `handy --cancel` once (ticket 264: so do a layer change and a
+    /// reconnect), and Handy not running is refused naming the stage, with nothing sent.
     #[test]
     fn hold_to_talk_with_handy_toggles_its_recording_and_cancels_on_pause() {
         use crate::actions::Action;
@@ -43168,13 +43168,36 @@ mod tests {
 
         // Handy not running: refused naming the stage, nothing sent.
         start(&mut ui);
-        ui.handle_events(vec![press, release]).unwrap();
+        ui.handle_events(vec![press.clone(), release.clone()])
+            .unwrap();
         assert_eq!(ran(&ui).len(), 7);
         assert!(
             ui.notice
                 .contains("Hold to talk: process: unavailable: Handy isn't running"),
             "{}",
             ui.notice
+        );
+
+        // v7.9 ticket 264: held through a layer change (LB), then through a reconnect (the
+        // MIDI input lost, then the connection prepared again): each cancels once, and the
+        // release after it sends nothing.
+        ui.handy_running = || Ok(true);
+        start(&mut ui);
+        ui.handle_events(vec![press.clone()]).unwrap();
+        ui.set_layer(2).unwrap(); // LB held
+        ui.handle_events(vec![release.clone()]).unwrap();
+        ui.set_layer(1).unwrap(); // LB let go: nothing left to cancel
+        assert_eq!(ran(&ui)[7..], [toggle, "handy --cancel"]);
+        assert!(!ui.notice.contains("Listening"), "{}", ui.notice);
+        ui.handle_events(vec![press.clone()]).unwrap();
+        ui.input_lost("MIDI input: device disconnected".into());
+        ui.prepare_connection().unwrap();
+        start(&mut ui);
+        ui.handle_events(vec![release]).unwrap();
+        assert_eq!(ran(&ui)[9..], [toggle, "handy --cancel"]);
+        assert!(
+            ui.output.as_ref().unwrap().recorded.is_empty(),
+            "nothing typed"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
