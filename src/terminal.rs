@@ -14906,6 +14906,13 @@ fn write_new_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Re
     if !dir.join(name).is_file() {
         return Ok(());
     }
+    set_single_use(path, name, single).inspect_err(|_| {
+        let _ = std::fs::remove_file(dir.join(name));
+    })
+}
+/// v7.9 tickets 15, 271: prompt `name` single use or not, in one save of the config as it is
+/// now; nothing saved when it already is.
+fn set_single_use(path: &Path, name: &str, single: bool) -> Result<()> {
     let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
     if config.single_use.iter().any(|n| n == name) == single {
         return Ok(());
@@ -14914,11 +14921,7 @@ fn write_new_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Re
     if single {
         config.single_use.push(name.to_owned());
     }
-    if let Err(error) = mappings::save_config(path, &config) {
-        let _ = std::fs::remove_file(dir.join(name));
-        return Err(stage("config save")(error));
-    }
-    Ok(())
+    mappings::save_config(path, &config).map_err(stage("config save"))
 }
 /// v7.7 ticket 169: Ask for a prompt sequence. Only the installed skills' names and
 /// one-line descriptions (`~/.claude/skills`, the working folder's `.claude/skills`) and the
@@ -17791,11 +17794,15 @@ fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 .map_err(stage("file I/O"))?
                 .single_use
                 .contains(name);
-            let title = match single {
-                true => format!("Prompt {name} (single use: moves to Done once sent)"),
-                false => format!("Prompt {name}"),
+            let (title, switch) = match single {
+                true => (
+                    format!("Prompt {name} (single use: moves to Done once sent)"),
+                    "Single use · on",
+                ),
+                false => (format!("Prompt {name}"), "Single use · off"),
             };
-            match choose(ui, &title, &strings(&["Read", "Edit", "Delete", "Back"]))? {
+            let rows = strings(&["Read", "Edit", "Delete", switch, "Back"]);
+            match choose(ui, &title, &rows)? {
                 Some(0) => {
                     let text = std::fs::read_to_string(dir.join(name))
                         .unwrap_or_else(|e| format!("(unreadable: {e})"));
@@ -17809,6 +17816,17 @@ fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                     Ok(false) => {}
                     done => break done.map(|_| ()),
                 },
+                // v7.9 ticket 271: switch Single use on the config as it is now (a send or
+                // another instance may have saved since the menu was drawn); a failed save
+                // keeps the flag as it was; a prompt gone meanwhile is never flagged.
+                Some(3) if !dir.join(name).is_file() => {
+                    break Err("file I/O: that prompt is gone; reopen Prompts".into());
+                }
+                Some(3) => {
+                    if let Err(error) = set_single_use(path, name, !single) {
+                        not_saved(ui, &error)?;
+                    }
+                }
                 _ => break Ok(()),
             }
         }
@@ -46579,6 +46597,63 @@ mod tests {
             ui.screens.last().unwrap()
         );
         assert!(prompts.join("done").is_dir());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 271: a prompt's menu switches Single use on and off, saving each time;
+    /// the title follows; a failed save keeps the file and the flag as they were.
+    #[test]
+    fn single_use_switches_on_and_off_from_a_prompts_menu() {
+        use Key::*;
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-once-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("prompts")).unwrap();
+        std::fs::write(dir.join("prompts/plan"), "Plan it.\n").unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let switch = [Down, Down, Down, Enter]; // Read, Edit, Delete, Single use
+        let mut ui = Script {
+            keys: [&[Enter][..], &switch, &[Escape, Escape]].concat().into(),
+            ..Default::default()
+        };
+        prompts_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert_eq!(mappings::load_config(&path).unwrap().single_use, ["plan"]);
+        let last =
+            |ui: &Script, title: &str| ui.screens.iter().rev().find(|s| s.contains(title)).cloned();
+        let shown = last(&ui, "Prompt plan").unwrap();
+        assert!(shown.contains("single use: moves to Done"), "{shown}");
+        assert!(shown.contains("Single use · on"), "{shown}");
+        // Off again: saved, title back to plain.
+        ui.keys = [&[Enter][..], &switch, &[Escape, Escape]].concat().into();
+        prompts_menu(&mut ui, &path).unwrap();
+        assert!(mappings::load_config(&path).unwrap().single_use.is_empty());
+        let shown = last(&ui, "Prompt plan").unwrap();
+        assert!(!shown.contains("moves to Done"), "{shown}");
+        assert!(shown.contains("Single use · off"), "{shown}");
+        // A failed save (read-only folder) keeps the file and the flag off, and says so.
+        let before = config_bytes(&path);
+        ui.keys = [&[Enter][..], &switch, &[Enter, Escape, Escape]]
+            .concat()
+            .into();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let ran = prompts_menu(&mut ui, &path);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ran.unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert_eq!(config_bytes(&path), before);
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.contains("Not saved") && s.contains("saved config unchanged"))
+        );
+        assert!(
+            last(&ui, "Prompt plan")
+                .unwrap()
+                .contains("Single use · off")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
