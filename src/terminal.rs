@@ -5931,7 +5931,16 @@ impl Terminal {
             Dictation::Flow => {} // the keyboard holds Flow's recorded shortcut
             Dictation::Handy => {
                 if let Err(error) = handy(self, "--toggle-transcription") {
-                    self.notice = format!("{}: Hold to talk: process: {error}", self.name(pad));
+                    // Review of ticket 265: a late toggle may still have reached Handy and
+                    // started it recording. A second call to a Handy that just hung would stall
+                    // the session again (and could cancel the user's own recording), so the
+                    // user is told to look instead.
+                    let late = match error.to_string() == HANDY_LATE {
+                        true => "; check Handy's recording indicator",
+                        false => "",
+                    };
+                    self.notice =
+                        format!("{}: Hold to talk: process: {error}{late}", self.name(pad));
                     return Ok(());
                 }
                 self.dictation_capture = Some((pad, DictationCapture::Handy));
@@ -6779,76 +6788,132 @@ impl Terminal {
         }
         self.reload_keyboard()
     }
-    /// v7.9 ticket 15: single-use prompt `file` was just sent to `target`. Its note (the
-    /// agent, the time, the session id of the agent's latest hook event) is written into
-    /// `done/notes/`, every assignment of it cleared in one config save, then the file moves
-    /// to `done/` last; any failure undoes what was done and changes nothing. The cleared
-    /// controls leave the keyboard (a transition). The agent's reply is never read.
-    fn use_up(&mut self, file: &str, target: &crate::actions::Target) -> Result<String> {
+    /// v7.9 ticket 15: single-use prompts were just sent, each to its target (one pad's send,
+    /// or every prompt step of a step sequence, ticket 269). Each one's note (the agent, the
+    /// time, the session id of the agent's latest hook event) is written into `done/notes/`,
+    /// every assignment of them cleared in one config save, then the files move to `done/`
+    /// last; any failure undoes all of it and changes nothing. The cleared controls leave the
+    /// keyboard (a transition). The agent's reply is never read.
+    fn use_up(&mut self, sent: &[(&str, &crate::actions::Target)]) -> Result<String> {
         let mut config = mappings::load_config(&self.path).map_err(stage("file I/O"))?;
-        if !config.single_use.iter().any(|n| n == file) {
+        let mut used: Vec<(&str, &crate::actions::Target)> = Vec::new();
+        for &(file, target) in sent {
+            if config.single_use.iter().any(|n| n == file) && used.iter().all(|(f, _)| *f != file) {
+                used.push((file, target));
+            }
+        }
+        if used.is_empty() {
             return Ok(String::new());
         }
         let old = config.clone();
         let dir = crate::actions::prompts_dir_for(&self.path).map_err(stage("file I/O"))?;
         let (done, notes) = (dir.join(DONE), dir.join(DONE).join("notes"));
         std::fs::create_dir_all(&notes).map_err(stage("file I/O"))?;
-        // An earlier prompt of the same name may be in Done: this one gets -2, -3, ….
-        let mut name = file.to_owned();
-        for n in 2.. {
-            if !done.join(&name).exists() && !notes.join(&name).exists() {
-                break;
-            }
-            name = format!("{file}-{n}");
-        }
         #[cfg(test)]
         let state = (self.lookup_home.as_ref())
             .map_or_else(crate::status::state_dir, |h| Ok(h.join("run")));
         #[cfg(not(test))]
         let state = crate::status::state_dir();
-        let (agent, session) = match target {
-            crate::actions::Target::Agent(agent) => (
-                agent.clone(),
-                (state.ok()).and_then(|d| {
-                    // v7.9 ticket 268: an Orca agent's, by its one live pane.
-                    crate::status::last_session_in(&d, agent).or_else(|| {
-                        let (pane, _) = self.orca_places.get(agent)?.live()?;
-                        crate::status::orca_last_session_in(&d, &pane.pane, &pane.kind)
-                    })
-                }),
-            ),
-            focused => (focused.description(), None),
+        let state = state.ok();
+        // (file, its name in Done, its note), in the order sent.
+        let mut moves: Vec<(&str, String, PathBuf)> = Vec::new();
+        let forget = |moves: &[(&str, String, PathBuf)]| {
+            for (_, _, note) in moves {
+                let _ = std::fs::remove_file(note);
+            }
         };
-        let note = format!(
-            "Prompt: {file}\nSent to: {agent}\nSent at: {}\nSession: {}\n\nResult (yours to write):\n",
-            sent_at(),
-            session
-                .as_deref()
-                .unwrap_or("none (no hook event gave one)")
-        );
-        let note_file = notes.join(&name);
-        crate::actions::write_atomic(&note_file, &note).map_err(stage("file I/O"))?;
-        let names = |a: &crate::actions::Action| a.prompt_files().contains(&file);
+        for &(file, target) in &used {
+            // An earlier prompt of the same name may be in Done: this one gets -2, -3, ….
+            let mut name = file.to_owned();
+            for n in 2.. {
+                let taken = moves.iter().any(|(_, m, _)| *m == name);
+                if !taken && !done.join(&name).exists() && !notes.join(&name).exists() {
+                    break;
+                }
+                name = format!("{file}-{n}");
+            }
+            let (agent, session) = match target {
+                crate::actions::Target::Agent(agent) => {
+                    // Review of ticket 268: by the agent's host, so an old tmux session of the
+                    // same name never stands in for an Orca agent's.
+                    let orca = (config.agents.iter())
+                        .any(|a| a.name == *agent && a.host == mappings::Host::Orca);
+                    let session = state.as_deref().and_then(|d| match orca {
+                        true => {
+                            let (pane, _) = self.orca_places.get(agent)?.live()?;
+                            crate::status::orca_last_session_in(d, &pane.pane, &pane.kind)
+                        }
+                        false => crate::status::last_session_in(d, agent),
+                    });
+                    (agent.clone(), session)
+                }
+                focused => (focused.description(), None),
+            };
+            let note = format!(
+                "Prompt: {file}\nSent to: {agent}\nSent at: {}\nSession: {}\n\nResult (yours to write):\n",
+                sent_at(),
+                session
+                    .as_deref()
+                    .unwrap_or("none (no hook event gave one)")
+            );
+            let note_file = notes.join(&name);
+            if let Err(error) = crate::actions::write_atomic(&note_file, &note) {
+                forget(&moves);
+                return Err(stage("file I/O")(error));
+            }
+            moves.push((file, name, note_file));
+        }
+        let names = |a: &crate::actions::Action| {
+            (a.prompt_files().iter()).any(|f| used.iter().any(|(u, _)| u == f))
+        };
         let cleared = mappings::uses_of(&config, &names).len();
-        config.single_use.retain(|n| n != file);
+        config
+            .single_use
+            .retain(|n| used.iter().all(|(u, _)| u != n));
         let saved = mappings::clear_uses(&mut config, &names)
             .map_err(stage("validation"))
             .and_then(|()| {
                 mappings::save_config(&self.path, &config).map_err(stage("config save"))
             });
         if let Err(error) = saved {
-            let _ = std::fs::remove_file(&note_file);
+            forget(&moves);
             return Err(format!("stays where it was: {error}").into());
         }
-        if let Err(error) = std::fs::rename(dir.join(file), done.join(&name)) {
-            let _ = std::fs::remove_file(&note_file);
-            return Err(match mappings::save_config(&self.path, &old) {
-                Ok(()) => format!("stays where it was: file I/O: {error}").into(),
-                Err(undo) => format!(
-                    "file I/O: it couldn't move to Done ({error}), and config save: its {cleared} cleared assignment(s) couldn't be put back ({undo})"
-                )
-                .into(),
-            });
+        for (i, (file, name, _)) in moves.iter().enumerate() {
+            if let Err(error) = std::fs::rename(dir.join(file), done.join(name)) {
+                // Review: a file that can't come back is named, never reported as unchanged.
+                let stuck = (moves[..i].iter())
+                    .filter(|(file, name, _)| {
+                        std::fs::rename(done.join(name), dir.join(file)).is_err()
+                    })
+                    .map(|(file, name, _)| format!("{file} (still in Done as {name})"))
+                    .collect::<Vec<_>>();
+                forget(&moves);
+                let back = mappings::save_config(&self.path, &old);
+                if !stuck.is_empty() {
+                    return Err(format!(
+                        "file I/O: {file} couldn't move to Done ({error}), and {} couldn't be moved back",
+                        stuck.join(", ")
+                    )
+                    .into());
+                }
+                return Err(match back {
+                    Ok(()) => format!("stays where it was: file I/O: {file}: {error}").into(),
+                    Err(undo) => format!(
+                        "file I/O: {file} couldn't move to Done ({error}), and config save: the {cleared} cleared assignment(s) couldn't be put back ({undo})"
+                    )
+                    .into(),
+                });
+            }
+        }
+        // Review of tickets 15 and 269: a saved prompt sequence that lost a prompt goes on
+        // from where each place was, never from its first prompt again (no replay).
+        for (name, steps) in &old.sequences {
+            if let Some((_, now)) = config.sequences.iter().find(|(n, _)| n == name) {
+                if now != steps {
+                    self.positions.carry(steps, now, &names);
+                }
+            }
         }
         // The cleared controls leave the keyboard; held keys go first. Other queued sends
         // aren't cancelled (`release_all` would).
@@ -6857,7 +6922,11 @@ impl Terminal {
             None => Ok(()),
         }
         .and_then(|()| self.take_saved_mappings().map_err(stage("keyboard output")));
-        let moved = format!("moved to Prompts › Done as {name}, {cleared} assignment(s) cleared");
+        let names = moves.iter().map(|(_, n, _)| n.as_str()).collect::<Vec<_>>();
+        let moved = format!(
+            "moved to Prompts › Done as {}, {cleared} assignment(s) cleared",
+            names.join(", ")
+        );
         match applied {
             Ok(()) => Ok(format!("; single use: {moved}")),
             Err(error) => Err(format!("{moved}, but {error}").into()),
@@ -8748,12 +8817,19 @@ impl Terminal {
                     .collect(),
                 (true, prompt) => vec![prompt],
             };
-            for sent in sent {
-                if let crate::actions::Action::Prompt { file, target, .. } = sent {
-                    match self.use_up(file, target) {
-                        Ok(moved) => self.notice.push_str(&moved),
-                        Err(error) => self.error = format!("single-use prompt {file}: {error}"),
+            let sent = (sent.into_iter())
+                .filter_map(|action| match action {
+                    crate::actions::Action::Prompt { file, target, .. } => {
+                        Some((file.as_str(), target))
                     }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if !sent.is_empty() {
+                let files = sent.iter().map(|(f, _)| *f).collect::<Vec<_>>().join(", ");
+                match self.use_up(&sent) {
+                    Ok(moved) => self.notice.push_str(&moved),
+                    Err(error) => self.error = format!("single-use prompt {files}: {error}"),
                 }
             }
             // v7.9 ticket 143: Go to's Ensure agent step for an app-server agent is done; a
@@ -13332,9 +13408,11 @@ fn orca_answer_key(keys: &[String]) -> Option<Option<String>> {
 }
 
 /// v7.9 ticket 265: how long a Handy call may take. Its remote flags hand over to the running
-/// Handy and exit; a hung one is stopped here, so the event loop, quit and held-key cleanup
-/// (keys are let go before Handy is called) never wait on it.
+/// Handy and exit; a hung one is stopped then (killed a second later if it ignores that), so
+/// the event loop, quit and held-key cleanup (keys are let go before Handy is called) wait
+/// three seconds at most on one call, never indefinitely.
 const HANDY_LIMIT: Duration = Duration::from_secs(2);
+const HANDY_LATE: &str = "Handy didn't answer in time";
 /// One time-limited Handy call with a fixed flag, no shell. `timeout` stops it at the limit,
 /// so a failure that took the whole limit is Handy not answering in time.
 fn handy(ui: &mut impl Ui, flag: &str) -> Result<()> {
@@ -13342,7 +13420,7 @@ fn handy(ui: &mut impl Ui, flag: &str) -> Result<()> {
     let asked = Instant::now();
     match ui.run(&["timeout", "--kill-after=1", &limit, "handy", flag]) {
         Ok(_) => Ok(()),
-        Err(_) if asked.elapsed() >= HANDY_LIMIT => Err("Handy didn't answer in time".into()),
+        Err(_) if asked.elapsed() >= HANDY_LIMIT => Err(HANDY_LATE.into()),
         Err(error) => Err(format!(
             "Handy didn't answer: {}",
             vibeconsole_core::unstaged(&error)
@@ -43298,17 +43376,23 @@ mod tests {
         );
 
         // v7.9 ticket 265: a hung Handy is stopped at the limit: the press says so naming the
-        // stage, records nothing, and the session goes on handling events.
+        // stage and to check Handy's indicator (review of 265: the late toggle may have reached
+        // it), records nothing, and the session goes on handling events.
         ui.context_verified = true; // the program confirmed again after the reconnect
         start(&mut ui);
         ui.script.as_mut().unwrap().handy_hangs = true;
         let asked = Instant::now();
         ui.handle_events(vec![press.clone()]).unwrap();
         assert!(asked.elapsed() < HANDY_LIMIT + Duration::from_secs(1));
-        assert_eq!(ran(&ui)[11..], [toggle]);
+        assert_eq!(
+            ran(&ui)[11..],
+            [toggle],
+            "nothing more sent to a hung Handy"
+        );
         assert!(
-            ui.notice
-                .ends_with("Hold to talk: process: Handy didn't answer in time"),
+            ui.notice.ends_with(
+                "Hold to talk: process: Handy didn't answer in time; check Handy's recording indicator"
+            ),
             "{}",
             ui.notice
         );
@@ -46081,6 +46165,11 @@ mod tests {
         std::fs::write(prompts.join("fix-bug"), "Fix the bug.\n").unwrap();
         std::fs::write(dir.join("run/last-session-claude"), "4f2a-9b\n").unwrap();
         let [seq, own] = [36, 37].map(|n| Control::from_note(10, n).unwrap());
+        let plan = Action::Prompt {
+            file: "plan".into(),
+            target: Target::Agent("claude".into()),
+            enter: true,
+        };
         let prompt = Action::Prompt {
             file: "fix-bug".into(),
             target: Target::Agent("claude".into()),
@@ -46090,6 +46179,7 @@ mod tests {
             Step::Agent("claude".into()),
             Step::Do(prompt.clone()),
             Step::Wait(100),
+            Step::Do(plan),
         ]);
         let mut config = mappings::Config::default();
         config.agents = vec![mappings::Agent::new("claude", "claude", "claude").unwrap()];
@@ -46097,7 +46187,7 @@ mod tests {
             Mapping::new_action(seq, mappings::Input::Pad, sequence).unwrap(),
             Mapping::new_action(own, mappings::Input::Pad, prompt).unwrap(),
         ];
-        config.single_use = vec!["fix-bug".into()];
+        config.single_use = vec!["fix-bug".into(), "plan".into()];
         mappings::save_config(&path, &config).unwrap();
         let mut ui = Terminal::open_mode(&path, true).unwrap();
         ui.lookup_home = Some(dir.clone());
@@ -46136,22 +46226,43 @@ mod tests {
         send(&mut ui);
         assert!(prompts.join("fix-bug").is_file() && !prompts.join("done").exists());
         let saved = mappings::load_config(&path).unwrap();
-        assert_eq!((saved.mappings.len(), saved.single_use.len()), (2, 1));
+        assert_eq!((saved.mappings.len(), saved.single_use.len()), (2, 2));
 
-        // Succeeded: used up as a pad's send is.
+        // Review of ticket 269: sent, but plan can't move to Done (its file is gone): neither
+        // is used up, nothing partial is left.
+        send(&mut ui);
+        assert!(
+            ui.error.contains("single-use prompt fix-bug, plan"),
+            "{}",
+            ui.error
+        );
+        assert!(ui.error.contains("stays where it was"), "{}", ui.error);
+        assert!(prompts.join("fix-bug").is_file());
+        let done = (std::fs::read_dir(prompts.join("done")).unwrap())
+            .chain(std::fs::read_dir(prompts.join("done/notes")).unwrap())
+            .filter(|e| e.as_ref().unwrap().path().is_file())
+            .count();
+        assert_eq!(done, 0, "no file or note left in Done");
+        let saved = mappings::load_config(&path).unwrap();
+        assert_eq!((saved.mappings.len(), saved.single_use.len()), (2, 2));
+
+        // Succeeded: both used up together, as a pad's send uses one up.
+        std::fs::write(prompts.join("plan"), "Plan it.\n").unwrap();
         send(&mut ui);
         assert!(
             ui.notice.contains("moved to Prompts › Done"),
             "{}",
             ui.notice
         );
-        assert!(!prompts.join("fix-bug").exists());
-        assert!(prompts.join("done/fix-bug").is_file());
-        let note = std::fs::read_to_string(prompts.join("done/notes/fix-bug")).unwrap();
-        assert!(
-            note.contains("Sent to: claude") && note.contains("Session: 4f2a-9b"),
-            "{note}"
-        );
+        for file in ["fix-bug", "plan"] {
+            assert!(!prompts.join(file).exists());
+            assert!(prompts.join("done").join(file).is_file());
+            let note = std::fs::read_to_string(prompts.join("done/notes").join(file)).unwrap();
+            assert!(
+                note.contains("Sent to: claude") && note.contains("Session: 4f2a-9b"),
+                "{note}"
+            );
+        }
         let saved = mappings::load_config(&path).unwrap();
         assert!(
             saved.single_use.is_empty() && saved.mappings.is_empty(),
@@ -46183,6 +46294,8 @@ mod tests {
             let line = format!("finished\t0\t{kind}\t/work/api\t{at}\n");
             std::fs::write(dir.join(format!("run/session-{id}")), line).unwrap();
         }
+        // Review of ticket 268: left from a tmux agent of the same name; never an Orca agent's.
+        std::fs::write(dir.join("run/last-session-orca-claude"), "stale-tmux\n").unwrap();
         let pads = [36, 37].map(|n| Control::from_note(10, n).unwrap());
         let mut config = mappings::Config::default();
         let mut agent = mappings::Agent::new("orca-claude", "claude", "claude").unwrap();
