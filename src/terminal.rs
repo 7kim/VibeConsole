@@ -408,6 +408,10 @@ trait Ui {
     fn driver_helper(&self) -> bool {
         false
     }
+    /// v7.9 ticket 278: whether its copy of VibeConsole differs from this one (contents).
+    fn driver_helper_stale(&self) -> std::io::Result<bool> {
+        Ok(false)
+    }
     fn learn_knob(&mut self) -> Result<Option<Learned>> {
         Err("knob learning unavailable".into())
     }
@@ -10422,6 +10426,12 @@ impl Ui for Terminal {
     fn driver_helper(&self) -> bool {
         crate::gamepad::driver_helper_installed()
     }
+    fn driver_helper_stale(&self) -> std::io::Result<bool> {
+        crate::gamepad::driver_helper_stale(
+            &std::env::current_exe()?,
+            Path::new(crate::gamepad::HELPER_DIR),
+        )
+    }
     fn test_rumble(&mut self, tuning: &mappings::Tuning) -> Result<String> {
         let Some(pad) = self.gamepad.as_mut().filter(|p| !p.connected().is_empty()) else {
             return Ok("No controller connected: nothing played".into());
@@ -15388,10 +15398,14 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
             &strings(&[
                 "xpad",
                 "xone",
-                if ui.driver_helper() {
-                    "Password-free switching: on (Remove…)"
-                } else {
+                if !ui.driver_helper() {
                     "Switch without a password (set up once…)"
+                } else {
+                    match ui.driver_helper_stale() {
+                        Ok(false) => "Password-free switching: on (Remove…)",
+                        Ok(true) => "Password-free switching: out of date (Refresh…)",
+                        Err(_) => "Password-free switching: not checked (Why…)",
+                    }
                 },
                 "Back",
             ]),
@@ -15715,45 +15729,69 @@ fn light_rule_menu(ui: &mut impl Ui) -> Result<()> {
 }
 /// v7.9 ticket 244: set up (or remove) the password-free driver switch, after a question
 /// naming what it installs, as root through pkexec (`vibeconsole xbox-driver-helper`), which
-/// asks for the password this once.
+/// asks for the password this once. Ticket 278: when its copy of VibeConsole differs from this
+/// one (or can't be compared), the question offers to refresh it first.
 fn driver_helper_menu(ui: &mut impl Ui) -> Result<()> {
     use crate::gamepad::{HELPER_DIR, HELPER_POLICY};
-    let (action, what, yes) = if ui.driver_helper() {
-        (
-            "remove",
-            format!(
-                "Ask for your password on every Xbox driver switch again? It removes {HELPER_DIR} \
-                 and {HELPER_POLICY}. You're asked for your password."
-            ),
-            "Yes, remove",
-        )
-    } else {
-        (
-            "install",
+    const BACK: (&str, &str) = ("Back (discard: nothing changes)", "");
+    let stale = ui.driver_helper().then(|| ui.driver_helper_stale());
+    // Review of ticket 278: unread, neither a refresh nor a remove of this program could run.
+    if let Some(Err(e)) = &stale {
+        let why = format!(
+            "Password-free switch: file I/O: its copy couldn't be compared with this VibeConsole: \
+             {e}. Nothing was changed."
+        );
+        choose(ui, &why, &strings(&["Back"]))?;
+        return Ok(());
+    }
+    let (what, options) = match &stale {
+        None => (
             format!(
                 "Switch the Xbox driver without a password from now on? It installs, as root: a \
                  copy of this VibeConsole and a helper that runs only its driver switch (xpad or \
                  xone) in {HELPER_DIR}, and {HELPER_POLICY}, which lets your active session run \
-                 that helper without a password. You're asked for your password once. Set up \
-                 again after updating VibeConsole to refresh the copy."
+                 that helper without a password. You're asked for your password once. After an \
+                 update, this page offers to refresh the copy."
             ),
-            "Yes, set up",
-        )
+            vec![("Yes, set up", "install"), BACK],
+        ),
+        Some(Ok(false)) => (
+            format!(
+                "Ask for your password on every Xbox driver switch again? It removes {HELPER_DIR} \
+                 and {HELPER_POLICY}. You're asked for your password."
+            ),
+            vec![("Yes, remove", "remove"), BACK],
+        ),
+        Some(_) => (
+            format!(
+                "Refresh the password-free switch? Its copy of VibeConsole in {HELPER_DIR} \
+                 differs from this one, so a switch runs that older build. Refreshing copies \
+                 this VibeConsole there again, as root; if that fails, the switch set up before \
+                 still works. You're asked for your password once."
+            ),
+            vec![
+                ("Yes, refresh", "install"),
+                ("Remove it (switches ask for your password again)", "remove"),
+                BACK,
+            ],
+        ),
     };
-    if question(
-        ui,
-        &what,
-        &strings(&[yes, "Back (discard: nothing changes)"]),
-    )? != Some(0)
-    {
+    let labels = options.iter().map(|(label, _)| *label).collect::<Vec<_>>();
+    let Some(action) = question(ui, &what, &strings(&labels))?
+        .map(|row| options[row].1)
+        .filter(|action| !action.is_empty())
+    else {
         return Ok(());
-    }
+    };
     let exe = std::env::current_exe()?;
     let exe = exe
         .to_str()
         .ok_or("this program's path isn't text")?
         .to_owned();
     let message = match ui.run(&["pkexec", &exe, "xbox-driver-helper", action]) {
+        Ok(_) if action == "install" && stale.is_some() => {
+            "Refreshed: password-free Xbox driver switches now run this VibeConsole.".to_owned()
+        }
         Ok(_) if action == "install" => {
             "Set up: Xbox driver switches now ask only here, with no password.".to_owned()
         }
@@ -23786,6 +23824,10 @@ mod tests {
         rule: bool,
         /// v7.9 ticket 244: password-free switching is set up.
         helper: bool,
+        /// v7.9 ticket 278: its copy differs from this VibeConsole.
+        helper_stale: bool,
+        /// Review of ticket 278: the compare failed with this.
+        helper_unread: Option<&'static str>,
         /// v7.8 ticket 20: transitions run after a save (the session releases held keys).
         applied: usize,
         /// v7.8 ticket 24: each Test rumble asked for (strength, length).
@@ -23800,6 +23842,12 @@ mod tests {
         }
         fn driver_helper(&self) -> bool {
             self.helper
+        }
+        fn driver_helper_stale(&self) -> std::io::Result<bool> {
+            match self.helper_unread {
+                Some(e) => Err(std::io::Error::other(e)),
+                None => Ok(self.helper_stale),
+            }
         }
         fn xbox_audio(&self) -> (Option<&'static str>, String) {
             (self.driver, self.cards.clone())
@@ -34439,6 +34487,101 @@ mod tests {
         };
         settings_menu(&mut ui, &path).unwrap();
         assert!(ui.ran.is_empty(), "{:?}", ui.ran);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 278: a helper whose copy differs from this VibeConsole is out of date on the
+    /// driver page; its row asks first, then Refresh runs exactly `pkexec <this program>
+    /// xbox-driver-helper install`, Remove still removes, and Back runs nothing.
+    #[test]
+    fn an_out_of_date_driver_helper_is_offered_a_refresh() {
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-278-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let session = |then: &[Key]| {
+            let mut keys = vec![Down; 8];
+            keys.push(Enter); // Xbox tuning
+            keys.extend(vec![Down; 8]);
+            keys.push(Enter); // Xbox driver
+            keys.extend(then);
+            keys.push(Escape);
+            let mut ui = Script {
+                keys: keys.into(),
+                driver: Some("xpad"),
+                helper: true,
+                helper_stale: true,
+                ..Default::default()
+            };
+            settings_menu(&mut ui, &path).unwrap();
+            assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+            ui
+        };
+        // Refresh: the row says out of date; the question asks first and names why.
+        let ui = session(&[Down, Down, Enter, Up, Up, Enter, Enter, Escape]);
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.contains("Password-free switching: out of date (Refresh…)"))
+        );
+        let asked = (ui.screens.iter())
+            .find(|s| s.contains("Refresh the password-free switch?"))
+            .unwrap();
+        assert!(
+            asked.contains("differs from this one") && asked.contains("password once"),
+            "{asked}"
+        );
+        assert_eq!(
+            ui.ran,
+            [format!(
+                "pkexec {} xbox-driver-helper install",
+                exe.display()
+            )]
+        );
+        assert!(ui.screens.iter().any(|s| {
+            s.contains("Refreshed: password-free Xbox driver switches now run this VibeConsole.")
+        }));
+        // Remove is still offered.
+        let ui = session(&[Down, Down, Enter, Up, Enter, Enter, Escape]);
+        assert_eq!(
+            ui.ran,
+            [format!(
+                "pkexec {} xbox-driver-helper remove",
+                exe.display()
+            )]
+        );
+        // Back at the question: nothing runs.
+        let ui = session(&[Down, Down, Enter, Enter, Escape]);
+        assert!(ui.ran.is_empty(), "{:?}", ui.ran);
+        // Review of ticket 278: the compare failed (this program was replaced): told why,
+        // nothing offered, nothing runs.
+        let mut keys = vec![Down; 8];
+        keys.push(Enter);
+        keys.extend(vec![Down; 8]);
+        keys.extend([Enter, Down, Down, Enter, Enter, Escape, Escape]);
+        let mut ui = Script {
+            keys: keys.into(),
+            driver: Some("xpad"),
+            helper: true,
+            helper_unread: Some("this VibeConsole was replaced since it started; restart it"),
+            ..Default::default()
+        };
+        settings_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(ui.ran.is_empty(), "{:?}", ui.ran);
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.contains("Password-free switching: not checked (Why…)"))
+        );
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.contains("restart it") && s.contains("Nothing was changed.")),
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
