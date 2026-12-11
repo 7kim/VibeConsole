@@ -2548,6 +2548,9 @@ pub struct Pad {
     share_read: std::collections::VecDeque<Input>,
     /// Buttons whose press was seen since the last transition.
     pub down: HashSet<Control>,
+    /// Counts fresh presses, including a trigger crossing its fire point before its
+    /// normal/hard action has been decided.
+    pub press_serial: u64,
     pub analog: Analog,
     pub tuning: crate::mappings::Tuning,
     hard_triggers: [bool; 2],
@@ -2587,6 +2590,7 @@ impl Pad {
             share: ShareKeys::default(),
             share_read: Default::default(),
             down: HashSet::new(),
+            press_serial: 0,
             analog: Analog::default(),
             tuning: crate::mappings::Tuning::default(),
             hard_triggers: [false; 2],
@@ -2814,6 +2818,12 @@ impl Pad {
                 Raw::Kind(kind) => kind,
                 Raw::Motion(motion) => {
                     let physical = analog(&mut self.down, &mut self.analog, motion, &self.tuning);
+                    if physical
+                        .iter()
+                        .any(|c| matches!(c, Change::Event(Event::Press(_))))
+                    {
+                        self.press_serial = self.press_serial.wrapping_add(1);
+                    }
                     if let Motion::Trigger(button, value) = motion {
                         let control = control(button).expect("known trigger");
                         let side = trigger_side(control).expect("known trigger");
@@ -2876,6 +2886,9 @@ impl Pad {
                 self.cancel_trigger_pulls();
             }
             for made in &changes[before..] {
+                if matches!(made, Change::Event(Event::Press(_))) {
+                    self.press_serial = self.press_serial.wrapping_add(1);
+                }
                 if let Change::Event(Event::Press(control) | Event::Release(control, _)) = made {
                     self.button_reported_at.insert(*control, event.time);
                 }
