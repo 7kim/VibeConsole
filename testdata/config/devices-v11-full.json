@@ -1,0 +1,108 @@
+{
+  "version": 11,
+  "midi_devices": [
+    "Launchkey"
+  ],
+  "midi_active": "Launchkey",
+  "hard_press": {
+    "Akai": 90,
+    "Launchkey": 120
+  },
+  "idle": {
+    "octave": null,
+    "tempo": 90,
+    "arp": null
+  },
+  "program_idle": {
+    "1": {
+      "octave": null,
+      "tempo": null,
+      "arp": null
+    },
+    "2": {
+      "octave": null,
+      "tempo": null,
+      "arp": null
+    },
+    "3": {
+      "octave": -2,
+      "tempo": null,
+      "arp": null
+    },
+    "4": {
+      "octave": null,
+      "tempo": null,
+      "arp": null
+    },
+    "5": {
+      "octave": null,
+      "tempo": null,
+      "arp": null
+    },
+    "6": {
+      "octave": null,
+      "tempo": null,
+      "arp": null
+    },
+    "7": {
+      "octave": null,
+      "tempo": null,
+      "arp": null
+    }
+  },
+  "xbox_programs": [
+    "",
+    "Browser",
+    "",
+    "",
+    "",
+    "",
+    "",
+    ""
+  ],
+  "xbox_mouse": [
+    "right",
+    "off",
+    "right",
+    "right",
+    "right",
+    "right",
+    "right",
+    "right"
+  ],
+  "sound_combos": [
+    {
+      "name": "desk",
+      "speaker": {
+        "name": "alsa_output.speakers",
+        "label": "Desk speakers"
+      },
+      "mic": {
+        "name": "alsa_input.webcam",
+        "label": "Webcam mic"
+      },
+      "mode": null
+    }
+  ],
+  "tuning": {
+    "dead_zone": 20,
+    "trigger": 30,
+    "hard_point": 95,
+    "mouse_speed": 10,
+    "rumble": false,
+    "sticks": [
+      "angle:50-80,330-30",
+      "linear"
+    ],
+    "headset": true,
+    "layer_buttons": [
+      "LB",
+      "RB"
+    ],
+    "rumble_strength": "medium",
+    "rumble_ms": 300,
+    "hold_ms": 550,
+    "double_ms": 250,
+    "combo_ms": 70
+  }
+}

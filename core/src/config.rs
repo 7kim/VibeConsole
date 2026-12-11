@@ -3910,6 +3910,11 @@ mod tests {
             ("devices.json".into(), "devices-v9-full.json".into()),
             ("mappings.json".into(), "mappings-v10-full.json".into()),
         ]);
+        // v7.9 ticket 258: a full setup at the current versions, written for the repo.
+        sets.push(vec![
+            ("devices.json".into(), "devices-v11-full.json".into()),
+            ("mappings.json".into(), "mappings-v17-full.json".into()),
+        ]);
         for (i, set) in sets.iter().enumerate() {
             let dir = folder(&format!("fixture-{i}"));
             let path = dir.join("mappings.tsv");
@@ -3928,13 +3933,72 @@ mod tests {
                 assert_eq!(saved["version"], json!(version), "{set:?}: {file}");
             }
             assert_eq!(mappings::load_config(&path).unwrap(), loaded, "{set:?}");
-            if i == sets.len() - 1 {
-                let contexts = (loaded.mappings.iter())
-                    .map(|m| m.context)
-                    .collect::<std::collections::BTreeSet<_>>();
+            let contexts = (loaded.mappings.iter())
+                .map(|m| m.context)
+                .collect::<std::collections::BTreeSet<_>>();
+            if set.iter().any(|(_, f)| f == "mappings-v10-full.json") {
                 assert_eq!(contexts, [0, 1, 7, 223, 237, 239, 240].into());
                 assert_eq!((loaded.mappings.len(), loaded.profiles.len()), (15, 2));
                 assert_eq!(loaded.midi_devices, ["Launchkey"]);
+            }
+            if set.iter().any(|(_, f)| f == "mappings-v17-full.json") {
+                use crate::{actions::Action, gamepad, mappings::Input};
+                let controls = || loaded.mappings.iter().map(|m| m.control);
+                let has = |a: &Action| loaded.mappings.iter().any(|m| m.action == *a);
+                let note_press = |p| {
+                    controls().any(|c| {
+                        c.message == crate::Message::Note && gamepad::press_of(c) == Some(p)
+                    })
+                };
+                let button_press = |p| {
+                    controls().any(|c| {
+                        c.message == crate::Message::Button && gamepad::press_of(c) == Some(p)
+                    })
+                };
+                for press in [gamepad::Press::Hold, gamepad::Press::Double] {
+                    assert!(note_press(press) && button_press(press), "{press:?}");
+                }
+                assert!(
+                    controls().any(|c| gamepad::combo_buttons(c).is_some()),
+                    "a combo"
+                );
+                assert!(
+                    contexts
+                        .iter()
+                        .filter_map(|&c| mappings::xbox_program(c))
+                        .any(|(program, layer)| program > 1 && layer >= 3),
+                    "a layer 3–8 mapping in program 2"
+                );
+                assert!(
+                    contexts.contains(&mappings::ANSWER_CONTEXT),
+                    "the answer layer"
+                );
+                assert!(
+                    contexts.contains(&mappings::DEVICE_CONTEXT),
+                    "another MIDI device"
+                );
+                assert!(controls().any(|c| c.message == crate::Message::Note && c.direction == 1));
+                assert!(loaded.mappings.iter().any(|m| m.input == Input::Pedal));
+                for action in [
+                    Action::HoldToTalk,
+                    Action::Answer,
+                    Action::OpenVibeConsole,
+                    Action::OpenWhisprAssistant,
+                ] {
+                    assert!(has(&action), "{action:?}");
+                }
+                assert!(
+                    loaded
+                        .mappings
+                        .iter()
+                        .any(|m| matches!(m.action, Action::AgentKnob { .. }))
+                );
+                assert!(!loaded.single_use.is_empty() && loaded.step_sequences.len() >= 2);
+                assert!(!loaded.profiles.is_empty() && !loaded.sequences.is_empty());
+                assert_eq!(
+                    (loaded.tuning.layers.len(), loaded.tuning.combo_ms),
+                    (2, 70)
+                );
             }
         }
     }
