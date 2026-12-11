@@ -3072,6 +3072,59 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 260: a settings.json at version 3 (before `tmux_app`) loads with no app for
+    /// tmux agents and saves back at today's version with `"tmux_app": null`; a version 4 file
+    /// without `tmux_app` is refused naming it and stays as it was.
+    #[test]
+    fn a_v3_settings_file_loads_with_no_tmux_app_and_v4_needs_it() {
+        let dir = folder("settings-v3");
+        let path = dir.join("mappings.tsv");
+        let mut config = changed();
+        config.flow_shortcut = vec!["CapsLock".into()];
+        config.tmux_app = Some("org.gnome.Ptyxis.desktop".into());
+        mappings::save_config(&path, &config).unwrap();
+        let file = dir.join("settings.json");
+        let older = |version: u64| {
+            let mut value: Value =
+                serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+            let map = value.as_object_mut().unwrap();
+            map.insert("version".into(), version.into());
+            map.remove("tmux_app");
+            map.remove("dictation"); // v5
+            serde_json::to_string_pretty(&value).unwrap()
+        };
+        let (v3, v4) = (older(3), older(4));
+
+        fs::write(&file, &v4).unwrap();
+        let error = mappings::load_config(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("settings.json") && error.contains("`tmux_app`"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), v4, "nothing rewritten");
+
+        fs::write(&file, &v3).unwrap();
+        // Edited outside VibeConsole, so taken in as the user's Reload does before a save.
+        let loaded = reload(&path).unwrap();
+        assert_eq!(loaded.tmux_app, None);
+        assert_eq!(
+            loaded.flow_shortcut,
+            ["CapsLock"],
+            "v3 keeps Flow's shortcut"
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            v3,
+            "loading writes nothing"
+        );
+        mappings::save_config(&path, &loaded).unwrap();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["version"], SETTINGS_VERSION);
+        assert_eq!(saved["tmux_app"], Value::Null);
+        assert_eq!(mappings::load_config(&path).unwrap().tmux_app, None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 259: a save whose rename fails after devices.json and mappings.json were
     /// already replaced puts both back byte for byte (and every other file stays as it was),
     /// names the stage and leaves no temporary file. `save`'s own check reads every file
