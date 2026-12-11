@@ -1,0 +1,29 @@
+{
+  "version": 17,
+  "vars": [],
+  "mappings": [
+    {
+      "context": 0,
+      "label": "Bank A Pad 1",
+      "input": "pad",
+      "message": "note",
+      "channel": 10,
+      "id": 36,
+      "direction": 0,
+      "behavior": "hold",
+      "keys": null,
+      "octave": null,
+      "tempo": null,
+      "arp": null,
+      "action": "openwhispr-assistant",
+      "risky": false,
+      "status": false
+    }
+  ],
+  "profiles": [],
+  "lock": null,
+  "favourites": [],
+  "single_use": [],
+  "sequences": [],
+  "step_sequences": []
+}

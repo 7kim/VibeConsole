@@ -558,6 +558,15 @@ const ANSWER_LEAVE: Control = Control {
     direction: 0,
 };
 
+/// Capture started by one held control. A release or transition consumes it once.
+enum DictationCapture {
+    Handy,
+    OpenWhispr(
+        crate::actions::OpenWhisprOwner,
+        crate::actions::OpenWhisprMode,
+    ),
+}
+
 struct Terminal {
     context: u8,
     /// v7.9 ticket 36: Answer the waiting agent's answer mode, while it lasts.
@@ -746,10 +755,7 @@ struct Terminal {
     flow_running: fn() -> Result<bool>,
     /// v7.9 ticket 106: whether Handy is running (`actions::handy_running`; tests fake it).
     handy_running: fn() -> Result<bool>,
-    /// v7.9 ticket 106: the control whose press toggled Handy's recording on: only its
-    /// release toggles it off (another control's press meanwhile sends nothing), and a
-    /// transition cancels it.
-    handy_on: Option<Control>,
+    dictation_capture: Option<(Control, DictationCapture)>,
     /// Tests: act as a terminal run, though opened headless.
     #[cfg(test)]
     terminal_run: bool,
@@ -2231,7 +2237,7 @@ impl Terminal {
             handy_running: crate::actions::handy_running,
             #[cfg(test)]
             handy_running: || Ok(false),
-            handy_on: None,
+            dictation_capture: None,
             #[cfg(test)]
             terminal_run: false,
             agent_places: Vec::new(),
@@ -5496,19 +5502,23 @@ impl Terminal {
         if let Some(pad) = &mut self.gamepad {
             pad.cancel_trigger_pulls();
         }
-        self.motion = crate::motion::Motion::new(&self.run_mappings)?;
-        if let Some(output) = &mut self.output {
-            output.clear()?;
-            #[cfg(test)]
-            if self
+        let released = self
+            .output
+            .as_mut()
+            .map(|output| output.clear())
+            .transpose();
+        self.cancel_dictation();
+        released?;
+        #[cfg(test)]
+        if self.output.is_some()
+            && self
                 .script
                 .as_mut()
                 .is_some_and(|play| std::mem::take(&mut play.release_fails))
-            {
-                return Err("keyboard output: test device disconnected during release".into());
-            }
+        {
+            return Err("keyboard output: test device disconnected during release".into());
         }
-        self.cancel_dictation(); // v7.9 ticket 106: after the held keys are let go
+        self.motion = crate::motion::Motion::new(&self.run_mappings)?;
         if let Some(resolver) = &mut self.resolver {
             if let Some(settings) = resolver.clear()? {
                 if let Some(controller) = &mut self.controller {
@@ -5727,54 +5737,11 @@ impl Terminal {
             return Ok(());
         }
         if let Some(action) = fired.map(|m| m.action.clone()) {
-            // v7.9 ticket 33: the keyboard holds Flow's shortcut; the session only says so.
-            if action == crate::actions::Action::HoldToTalk {
-                let app = mappings::load_config(&self.path)
-                    .map_err(stage("file I/O"))?
-                    .dictation;
-                // v7.9 ticket 106: Handy has only a toggle: one on the press, one on the
-                // release, the latter only when VibeConsole sent the first.
-                if app == mappings::Dictation::Handy && active {
-                    if self.handy_on.is_some() {
-                        return Ok(()); // already recording for another control
-                    }
-                    if let Err(error) = Ui::run(self, &["handy", "--toggle-transcription"]) {
-                        self.notice = format!(
-                            "{}: Hold to talk: process: Handy didn't answer: {}",
-                            self.name(pad),
-                            vibeconsole_core::unstaged(&error)
-                        );
-                        return Ok(());
-                    }
-                    self.handy_on = Some(pad);
-                } else if !active
-                    && self.handy_on == Some(pad)
-                    && self.handy_on.take().is_some()
-                    && let Err(error) = Ui::run(self, &["handy", "--toggle-transcription"])
-                {
-                    // Said, never retried: a second toggle could start a new recording.
-                    self.notice = format!(
-                        "{}: Hold to talk: process: Handy didn't stop recording ({}); stop it in Handy",
-                        self.name(pad),
-                        vibeconsole_core::unstaged(&error)
-                    );
-                    return Ok(());
-                }
-                if active {
-                    self.notice = format!(
-                        "{}: Listening… {} types what you say; let go to stop.",
-                        self.name(pad),
-                        app.name()
-                    );
-                    if let Some(gamepad) = &mut self.gamepad
-                        && let Err(error) = gamepad.rumble(crate::status::Rumble::Short)
-                    {
-                        self.notice = stage("controller I/O")(error).to_string();
-                    }
-                } else if self.notice.contains("Listening…") {
-                    self.notice.clear();
-                }
-                return Ok(());
+            if matches!(
+                action,
+                crate::actions::Action::HoldToTalk | crate::actions::Action::OpenWhisprAssistant
+            ) {
+                return self.dictation_transition(pad, active, action);
             }
             if action != crate::actions::Action::Shortcut {
                 if active {
@@ -5913,24 +5880,148 @@ impl Terminal {
         Ok(())
     }
 
-    /// v7.9 ticket 106: a transition while Handy records for a held Hold to talk cancels it,
-    /// like a held key is let go; its release then sends nothing.
-    /// Handy no longer running has nothing to cancel, and `handy --cancel` would start it.
-    fn cancel_dictation(&mut self) {
-        if self.handy_on.take().is_none() {
-            return;
+    fn dictation_transition(
+        &mut self,
+        pad: Control,
+        active: bool,
+        action: crate::actions::Action,
+    ) -> Result<()> {
+        use crate::actions::{Action, OpenWhisprMode};
+        use mappings::Dictation;
+
+        if !active {
+            if self
+                .dictation_capture
+                .as_ref()
+                .is_some_and(|(control, _)| *control == pad)
+            {
+                self.stop_dictation(false);
+            } else if self.dictation_capture.is_none() && self.notice.contains("Listening…") {
+                self.notice.clear();
+            }
+            return Ok(());
         }
-        let cancelled = match (self.handy_running)() {
-            Ok(false) => Ok(String::new()),
-            _ => Ui::run(self, &["handy", "--cancel"]),
+        if self.dictation_capture.is_some() {
+            return Ok(());
+        }
+        let app = mappings::load_config(&self.path)
+            .map_err(stage("file I/O"))?
+            .dictation;
+        let assistant = action == Action::OpenWhisprAssistant;
+        let label = if assistant {
+            "Tell an agent"
+        } else {
+            "Hold to talk"
         };
-        if let Err(error) = cancelled {
+        if assistant && app != Dictation::OpenWhispr {
+            self.notice = format!(
+                "{}: {label}: select OpenWhispr as the Dictation app",
+                self.name(pad)
+            );
+            return Ok(());
+        }
+        match app {
+            Dictation::Flow => {} // the keyboard holds Flow's recorded shortcut
+            Dictation::Handy => {
+                if let Err(error) = Ui::run(self, &["handy", "--toggle-transcription"]) {
+                    self.notice = format!(
+                        "{}: Hold to talk: process: Handy didn't answer: {}",
+                        self.name(pad),
+                        vibeconsole_core::unstaged(&error)
+                    );
+                    return Ok(());
+                }
+                self.dictation_capture = Some((pad, DictationCapture::Handy));
+            }
+            Dictation::OpenWhispr => {
+                let owner = match crate::actions::openwhispr_owner(|argv| Ui::run(self, argv)) {
+                    Ok(Some(owner)) => owner,
+                    Ok(None) => {
+                        self.notice = format!(
+                            "{}: {label}: process: unavailable: OpenWhispr isn't running",
+                            self.name(pad)
+                        );
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        self.notice = format!(
+                            "{}: {label}: process: OpenWhispr's D-Bus owner couldn't be checked: {}",
+                            self.name(pad),
+                            vibeconsole_core::unstaged(&error)
+                        );
+                        return Ok(());
+                    }
+                };
+                let mode = if assistant {
+                    OpenWhisprMode::Assistant
+                } else {
+                    OpenWhisprMode::Dictation
+                };
+                if let Err(error) =
+                    crate::actions::openwhispr_toggle(&owner, mode, |argv| Ui::run(self, argv))
+                {
+                    self.notice = format!(
+                        "{}: {label}: process: OpenWhispr didn't confirm the toggle ({}); check its recording indicator",
+                        self.name(pad),
+                        vibeconsole_core::unstaged(&error)
+                    );
+                    return Ok(());
+                }
+                self.dictation_capture = Some((pad, DictationCapture::OpenWhispr(owner, mode)));
+            }
+        }
+        self.notice = format!(
+            "{}: Listening… {}. Let go to stop.",
+            self.name(pad),
+            if assistant {
+                "OpenWhispr Voice Assistant"
+            } else {
+                app.name()
+            }
+        );
+        if let Some(gamepad) = &mut self.gamepad
+            && let Err(error) = gamepad.rumble(crate::status::Rumble::Short)
+        {
+            self.notice = stage("controller I/O")(error).to_string();
+        }
+        Ok(())
+    }
+
+    fn cancel_dictation(&mut self) {
+        self.stop_dictation(true);
+    }
+
+    fn stop_dictation(&mut self, interrupted: bool) {
+        let Some((_, capture)) = self.dictation_capture.take() else {
+            return;
+        };
+        let (result, description) = match capture {
+            DictationCapture::Handy => {
+                let command = if interrupted {
+                    "--cancel"
+                } else {
+                    "--toggle-transcription"
+                };
+                let result = match (self.handy_running)() {
+                    Ok(false) => Ok(()),
+                    _ => Ui::run(self, &["handy", command]).map(drop),
+                };
+                (result, "Handy didn't confirm the end of recording")
+            }
+            DictationCapture::OpenWhispr(owner, mode) => (
+                crate::actions::openwhispr_toggle(&owner, mode, |argv| Ui::run(self, argv)),
+                "OpenWhispr didn't confirm the stop toggle",
+            ),
+        };
+        if let Err(error) = result {
             let line = format!(
-                "process: Handy's recording wasn't cancelled: {}",
+                "process: {description} ({}); check the app's recording indicator",
                 vibeconsole_core::unstaged(&error)
             );
             self.journal(&format!("Terminal run | {line}"));
             self.notice = line;
+        } else if self.notice.contains("Listening…") {
+            self.notice.clear();
         }
     }
     /// v7.9 ticket 33: why Hold to talk can't hold Flow's shortcut now, if it can't.
@@ -5951,6 +6042,7 @@ impl Terminal {
                     )),
                 };
             }
+            Ok(c) if c.dictation == mappings::Dictation::OpenWhispr => return None,
             Ok(c) if c.flow_shortcut.is_empty() => {
                 return Some("no Wispr Flow push-to-talk shortcut recorded; record it in 8 System › Wispr Flow › Push-to-talk shortcut".into());
             }
@@ -5999,7 +6091,7 @@ impl Terminal {
             let config = mappings::load_config(&self.path)?;
             let keys = match config.dictation {
                 mappings::Dictation::Flow => config.flow_shortcut,
-                mappings::Dictation::Handy => Vec::new(),
+                mappings::Dictation::Handy | mappings::Dictation::OpenWhispr => Vec::new(),
             };
             for m in all.iter_mut() {
                 if m.action == crate::actions::Action::HoldToTalk && !keys.is_empty() {
@@ -6504,8 +6596,14 @@ impl Terminal {
         let all = self.with_gamepad(&self.run_mappings)?;
         // Unverified, `all` holds the Xbox layout only (ticket 40), so it may run.
         let resume = self.wanted_run && !self.suspended;
+        let paused = self
+            .output
+            .as_mut()
+            .map(|output| output.pause())
+            .transpose();
+        self.cancel_dictation();
+        paused?;
         if let Some(output) = &mut self.output {
-            output.pause()?;
             output
                 .keyboard
                 .prepare_connection(&all, &self.detector.down, &mut false)?;
@@ -7172,8 +7270,11 @@ impl Terminal {
             return Err("control has no action assigned".into());
         }
         // v7.9 ticket 33: a tap can't hold Flow's shortcut while someone speaks.
-        if mapping.action == Action::HoldToTalk {
-            return Err("Hold to talk needs a control held down, not a tap".into());
+        if matches!(
+            mapping.action,
+            Action::HoldToTalk | Action::OpenWhisprAssistant
+        ) {
+            return Err("dictation needs a control held down, not a tap".into());
         }
         let control = mapping.control;
         let physical = Control {
@@ -10034,6 +10135,21 @@ impl Ui for Terminal {
                 return Err(format!("{}: not started in tests", args[0]).into());
             };
             play.ran.push(args.join(" "));
+            if args.contains(&"org.freedesktop.DBus.GetNameOwner")
+                && args.last() == Some(&"com.openwhispr.App")
+            {
+                return play.openwhispr_owner.map(str::to_owned).ok_or_else(|| {
+                    "gdbus: Error: GDBus.Error:org.freedesktop.DBus.Error.NameHasNoOwner: The name does not have an owner".into()
+                });
+            }
+            if args.last().is_some_and(|method| {
+                matches!(
+                    *method,
+                    "com.openwhispr.App.Toggle" | "com.openwhispr.App.ToggleVoiceAgent"
+                )
+            }) {
+                return Ok("()".into());
+            }
             if let ["timeout", "--kill-after=1", "2", "orca", "terminal", ..] = args {
                 play.orca_answer_calls.push(crate::actions::strings(args));
                 return play
@@ -12679,7 +12795,7 @@ fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
 fn dictation_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
     let title = format!(
-        "Dictation app: {}\nWhat Hold to talk drives. Wispr Flow: its push-to-talk shortcut is held while the control is. Handy: its recording starts on the press and stops on the release (handy --toggle-transcription); Handy must be running.",
+        "Dictation app: {}\nWispr Flow uses its recorded push-to-talk shortcut. Handy and OpenWhispr toggle recording on press and release. OpenWhispr is toggle only. VibeConsole can't tell if you started OpenWhispr by hand, so leave it idle before pressing the control.",
         config.dictation.name()
     );
     let mut rows: Vec<String> = mappings::Dictation::ALL
@@ -19667,7 +19783,7 @@ fn action_family(mapping: &Mapping) -> usize {
         Action::Media(_) | Action::SoundCombo(_) => 2,
         Action::System(_) => 17,
         Action::Browser { .. } | Action::Playwright(_) => 18,
-        Action::HoldToTalk => 20,
+        Action::HoldToTalk | Action::OpenWhisprAssistant => 20,
         Action::Answer => 21,
         action if action.audio() => 2,
         _ => 1, // launchers, hold to quit, Wispr Flow
@@ -19695,7 +19811,7 @@ const FAMILIES: [&str; 22] = [
     "Fedora System (updates, lock, suspend, Wi-Fi, Bluetooth, …)", // v7.8 ticket 12
     "Browser (Firefox, Google Chrome: tabs, open a URL)", // v7.8 ticket 14
     "Agent knob (/effort or /model per zone, typed while the agent waits)", // v7.9 ticket 107
-    "Voice (Hold to talk: Wispr Flow or Handy types while it's held)", // v7.9 ticket 33
+    "Voice (Hold to talk and OpenWhispr Voice Assistant)", // v7.9 ticket 33
     "Agents (Answer the waiting agent: the controller becomes its answer pad)", // v7.9 ticket 36
 ];
 
@@ -21272,9 +21388,27 @@ fn assignment_action(
         };
         Mapping::new(pad, mappings::MOUSE_KEYS[row].0, behavior).map_err(stage("validation"))?
     } else if family == 20 {
-        // v7.9 ticket 33: Hold to talk, the one voice action so far.
-        Mapping::new_action(pad, input, crate::actions::Action::HoldToTalk)
-            .map_err(stage("validation"))?
+        use crate::actions::Action;
+        let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+        let action = if config.dictation == mappings::Dictation::OpenWhispr
+            || saved.is_some_and(|m| m.action == Action::OpenWhisprAssistant)
+        {
+            let selected =
+                usize::from(saved.is_some_and(|m| m.action == Action::OpenWhisprAssistant));
+            let Some(choice) = choose_at(
+                ui,
+                "Voice",
+                &strings(&["Hold to talk", "Tell an agent (OpenWhispr Voice Assistant)"]),
+                selected,
+            )?
+            else {
+                return Ok(None);
+            };
+            [Action::HoldToTalk, Action::OpenWhisprAssistant][choice].clone()
+        } else {
+            Action::HoldToTalk
+        };
+        Mapping::new_action(pad, input, action).map_err(stage("validation"))?
     } else if family == 21 {
         // v7.9 ticket 36: Answer the waiting agent, the one agents action so far.
         Mapping::new_action(pad, input, crate::actions::Action::Answer)
@@ -22406,7 +22540,7 @@ const TABS: [(&str, TabRows); 10] = [
                 "Dictation app",
                 Some((
                     SETTING + 18,
-                    "What Hold to talk drives: Wispr Flow (its shortcut held) or Handy (its recording toggled on the press and the release).",
+                    "Choose Wispr Flow, Handy or OpenWhispr for Hold to talk.",
                 )),
             ),
             ("Sound", None),
@@ -22947,6 +23081,8 @@ fn dispatch_menu(
     let result = result.and(followed).and_then(|()| {
         if ui.context_verified && was_running && resumes {
             ui.run_mode(&ui.context_mappings(current), false)?;
+        } else if command == SETTING + 18 && was_running {
+            ui.reload_keyboard()?;
         } else if refresh_idle_after_menu(command, was_running, ui.context_verified) {
             // Menus may restore the original hardware baseline; paused mode still owns its idle setup.
             ui.selected_idle()?;
@@ -42249,6 +42385,95 @@ mod tests {
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn openwhispr_holds_dictation_and_voice_assistant_on_the_pinned_bus_owner() {
+        use crate::actions::Action;
+        let (dir, mut ui, _ran, pads) = configure_session("openwhispr");
+        let path = dir.join("mappings.tsv");
+        let [talk, assistant, ..] = pads;
+        let mut config = mappings::load_config(&path).unwrap();
+        config.dictation = mappings::Dictation::OpenWhispr;
+        config.mappings = vec![
+            Mapping::new_action(talk, mappings::Input::Pad, Action::HoldToTalk).unwrap(),
+            Mapping::new_action(assistant, mappings::Input::Pad, Action::OpenWhisprAssistant)
+                .unwrap(),
+        ];
+        mappings::save_config(&path, &config).unwrap();
+        ui.run_mappings = config.mappings.clone();
+        ui.script = Some(Play {
+            openwhispr_owner: Some("(':1.42',)"),
+            ..Play::default()
+        });
+        ui.reload_keyboard().unwrap();
+
+        let probe = "gdbus call --session --timeout 2 --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.GetNameOwner com.openwhispr.App";
+        let toggle = "gdbus call --session --timeout 2 --dest :1.42 --object-path /com/openwhispr/App --method com.openwhispr.App.Toggle";
+        let voice = "gdbus call --session --timeout 2 --dest :1.42 --object-path /com/openwhispr/App --method com.openwhispr.App.ToggleVoiceAgent";
+        let ran = |ui: &Terminal| ui.script.as_ref().unwrap().ran.clone();
+        let up = |pad| Event::Release(pad, crate::ReleaseType::NoteOff);
+
+        ui.handle_events(vec![up(talk)]).unwrap();
+        assert!(ran(&ui).is_empty());
+        ui.handle_events(vec![
+            Event::Press(talk),
+            Event::Press(assistant),
+            up(assistant),
+        ])
+        .unwrap();
+        assert_eq!(ran(&ui), [probe, toggle]);
+        ui.handle_events(vec![up(talk)]).unwrap();
+        assert_eq!(ran(&ui), [probe, toggle, toggle]);
+
+        ui.handle_events(vec![Event::Press(assistant)]).unwrap();
+        assert_eq!(ran(&ui)[3..], [probe, voice]);
+        ui.handle_events(vec![up(assistant)]).unwrap();
+        assert_eq!(ran(&ui)[3..], [probe, voice, voice]);
+
+        ui.handle_events(vec![Event::Press(talk)]).unwrap();
+        // Config and bus ownership are independent of the capture already started.
+        ui.script.as_mut().unwrap().openwhispr_owner = Some("(':1.99',)");
+        config.dictation = mappings::Dictation::Handy;
+        mappings::save_config(&path, &config).unwrap();
+        ui.reload_keyboard().unwrap();
+        ui.handle_events(vec![up(talk)]).unwrap();
+        assert_eq!(ran(&ui)[6..], [probe, toggle, toggle]);
+
+        config.dictation = mappings::Dictation::OpenWhispr;
+        mappings::save_config(&path, &config).unwrap();
+        ui.reload_keyboard().unwrap();
+        ui.script.as_mut().unwrap().openwhispr_owner = None;
+        ui.handle_events(vec![Event::Press(talk), up(talk)])
+            .unwrap();
+        assert_eq!(ran(&ui)[9..], [probe]);
+        assert!(
+            ui.notice
+                .contains("process: unavailable: OpenWhispr isn't running"),
+            "{}",
+            ui.notice
+        );
+        assert!(ui.output.as_ref().unwrap().recorded.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn openwhispr_voice_family_selects_tell_an_agent() {
+        let (dir, _ui, _ran, pads) = configure_session("openwhispr-voice-menu");
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::load_config(&path).unwrap();
+        config.dictation = mappings::Dictation::OpenWhispr;
+        mappings::save_config(&path, &config).unwrap();
+        let mut script = Script {
+            keys: [Key::Down, Key::Enter].into(),
+            ..Script::default()
+        };
+        let action = assignment_action(&mut script, &path, pads[0], mappings::Input::Pad, 20, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(action.action, crate::actions::Action::OpenWhisprAssistant);
+        assert_eq!(action.behavior, mappings::Behavior::Hold);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 106: 8 System › Wispr Flow › Dictation app picks Wispr Flow or Handy and
     /// saves it; reopening shows the choice.
     #[test]
@@ -42276,6 +42501,12 @@ mod tests {
         assert!(ui.screens.last().unwrap().contains("Dictation app: Handy"));
         let saved = mappings::load_config(&path).unwrap().dictation;
         assert_eq!(saved, mappings::Dictation::Flow);
+        ui.keys = [Down, Down, Enter].into();
+        setting(&mut ui, &path, 18).unwrap();
+        assert_eq!(
+            mappings::load_config(&path).unwrap().dictation.name(),
+            "OpenWhispr"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// v7.9 ticket 33: 8 System › Wispr Flow › Push-to-talk shortcut records Flow's shortcut
@@ -46340,6 +46571,7 @@ mod tests {
         pub(super) orca_refuses: Option<Vec<String>>,
         pub(super) orca_delays: BTreeMap<String, Duration>,
         pub(super) orca_answer_calls: Vec<Vec<String>>,
+        pub(super) openwhispr_owner: Option<&'static str>,
         pub(super) orca_answer_replies: VecDeque<&'static str>,
         /// v7.9 ticket 210: opening MIDI input fails with this error.
         pub(super) midi: Option<fn() -> Box<dyn std::error::Error>>,

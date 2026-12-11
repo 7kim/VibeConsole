@@ -160,7 +160,7 @@ mindmap
         n154["`Firefox`"]
         n155["`Google Chrome`"]
       n156["`Agent knob (/effort or /model per zone, typed while the agent waits)`"]
-      n157["`Voice (Hold to talk: Wispr Flow or Handy types while it's held)`"]
+      n157["`Voice (Hold to talk and OpenWhispr Voice Assistant)`"]
       n158["`Agents (Answer the waiting agent: the controller becomes its answer pad)`"]
     n159["`Gaps`"]
       n160["`Sequence of steps: a terminal command step doesn't make the sequence held`"]

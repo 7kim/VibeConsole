@@ -719,27 +719,29 @@ pub fn config_path() -> Result<PathBuf> {
     Ok(path)
 }
 
-/// v7.9 ticket 106: the dictation app Hold to talk drives: Wispr Flow (holds its recorded
-/// shortcut) or Handy (`handy --toggle-transcription` on the press and on the release).
+/// The dictation app Hold to talk drives. Older configurations default to Wispr Flow.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Dictation {
     #[default]
     Flow,
     Handy,
+    OpenWhispr,
 }
 impl Dictation {
-    pub const ALL: [Self; 2] = [Self::Flow, Self::Handy];
+    pub const ALL: [Self; 3] = [Self::Flow, Self::Handy, Self::OpenWhispr];
     /// The word settings.json saves.
     pub fn word(self) -> &'static str {
         match self {
             Self::Flow => "wispr-flow",
             Self::Handy => "handy",
+            Self::OpenWhispr => "openwhispr",
         }
     }
     pub fn name(self) -> &'static str {
         match self {
             Self::Flow => "Wispr Flow",
             Self::Handy => "Handy",
+            Self::OpenWhispr => "OpenWhispr",
         }
     }
 }
@@ -3702,6 +3704,9 @@ pub(crate) fn parse_mapping_line(
         if version < 25 && fields[10].starts_with("saved-sequence:") {
             return Err("a saved sequence needs a v25 configuration".into());
         }
+        if version < 36 && fields[10] == "openwhispr-assistant" {
+            return Err("the OpenWhispr Voice Assistant needs a v36 configuration".into());
+        }
         crate::actions::Action::parse(fields[10])?
     } else {
         crate::actions::Action::Shortcut
@@ -4113,9 +4118,10 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         // accessories, and `mouse-rgb`, the Logitech G502's logo.
         Some("34") => 34,
         Some("35") => 35,
+        Some("36") => 36,
         _ => {
             return Err(
-                "invalid configuration header; expected vibeconsole-mappings-v1..v35".into(),
+                "invalid configuration header; expected vibeconsole-mappings-v1..v36".into(),
             );
         }
     };
@@ -4919,6 +4925,15 @@ fn presses_fit(config: &Config) -> Result<()> {
                 )
                 .into());
             }
+            if press == crate::gamepad::Press::Double
+                && m.action == crate::actions::Action::OpenWhisprAssistant
+            {
+                return Err(format!(
+                    "{}: Tell an agent needs a held control ({place})",
+                    button.label()
+                )
+                .into());
+            }
             if crate::gamepad::is_layer_key(button, &config.tuning.layers) {
                 return Err(format!(
                     "{} is a layer button: it takes no {what} ({place})",
@@ -5020,7 +5035,7 @@ pub(crate) fn mapping_line(mapping: &Mapping) -> Result<String> {
 
 /// The configuration file's text, checked by parsing it back.
 /// The configuration version this build writes (and reads mapping lines as).
-pub(crate) const CONFIG_VERSION: u32 = 35;
+pub(crate) const CONFIG_VERSION: u32 = 36;
 pub fn serialize_config(config: &Config) -> Result<String> {
     config.idle.validate()?;
     flow_shortcut_valid(&config.flow_shortcut)?;
@@ -5078,14 +5093,19 @@ pub fn serialize_config(config: &Config) -> Result<String> {
             return Err(format!("a second sound combo named {}", combo.name).into());
         }
     }
-    let version = if config.tuning.combo_ms != DEFAULT_COMBO_MS
-        || config
+    let all_mappings = || {
+        config
             .mappings
             .iter()
             .chain(config.profiles.iter().flat_map(|p| &p.mappings))
-            .any(|m| crate::gamepad::combo_buttons(m.control).is_some())
+    };
+    let version = if all_mappings().any(|m| m.action == crate::actions::Action::OpenWhisprAssistant)
     {
         CONFIG_VERSION
+    } else if config.tuning.combo_ms != DEFAULT_COMBO_MS
+        || all_mappings().any(|m| crate::gamepad::combo_buttons(m.control).is_some())
+    {
+        35
     } else {
         34
     };

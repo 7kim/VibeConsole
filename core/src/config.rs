@@ -16,7 +16,8 @@ pub const VERSION: u64 = 1;
 /// `flow_shortcut`, Wispr Flow's push-to-talk shortcut; older files have none recorded. v4
 /// (v7.9 ticket 36) adds `tmux_app`, the app tmux agents are shown in; older files have none.
 /// v5 (v7.9 ticket 106) adds `dictation`, the app Hold to talk drives; older files: Wispr Flow.
-pub const SETTINGS_VERSION: u64 = 5;
+/// v6 (v7.9 ticket 108) adds OpenWhispr to the dictation app choices.
+pub const SETTINGS_VERSION: u64 = 6;
 /// v7.7 ticket 209: lights.json's own version: 2 holds the keyboard RGB brightness per
 /// state; a version 1 file's single brightness loads into all four. Ticket 212: 3 holds
 /// `rgb_in_step`; older files load it on (the shipped default). Ticket 237: 4 holds
@@ -48,7 +49,8 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// v15 (v7.9 ticket 28) may hold a pad or key's hold and double-tap (a note with direction 2
 /// or 3); older files have none.
 /// v16 adds two-button combo mappings; older files have none.
-pub const MAPPINGS_VERSION: u64 = 16;
+/// v17 (v7.9 ticket 108) adds the held OpenWhispr Voice Assistant action.
+pub const MAPPINGS_VERSION: u64 = 17;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -762,10 +764,12 @@ fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
         )?;
     }
     // v7.9 ticket 106: older files drive Wispr Flow, as before.
+    let version = at.int::<u64>("version")?;
     let dictations = mappings::Dictation::ALL.map(|d| (d.word(), d));
-    config.dictation = match at.int::<u64>("version")? >= 5 {
-        true => at.pick("dictation", &dictations)?,
-        false => mappings::Dictation::Flow,
+    config.dictation = match version {
+        6.. => at.pick("dictation", &dictations)?,
+        5 => at.pick("dictation", &dictations[..2])?,
+        _ => mappings::Dictation::Flow,
     };
     config.env = env;
     Ok(())
@@ -1267,6 +1271,7 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
     let allow_hard_notes = at.int::<u64>("version")? >= 10;
     let allow_note_presses = at.int::<u64>("version")? >= 15;
     let allow_combos = at.int::<u64>("version")? >= 16;
+    let allow_assistant = at.int::<u64>("version")? >= 17;
     // v7.9 ticket 79: a file from before v9 loads newly held actions held.
     let hold_old = at.int::<u64>("version")? < 9;
     let read = |at: &Obj, key: &str| -> Result<Vec<mappings::Mapping>> {
@@ -1275,6 +1280,11 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
             let mut soft = None;
             if !allow_hard || row.map.len() != 1 || !row.map.contains_key("hard") {
                 let m = mapping(&row, &config.midi_devices, allow_hard, hold_old)?;
+                if !allow_assistant && m.action == crate::actions::Action::OpenWhisprAssistant {
+                    return Err(
+                        row.err("action", "the OpenWhispr Voice Assistant needs version 17")
+                    );
+                }
                 if crate::gamepad::is_hard_trigger(m.control) {
                     return Err(row.err("direction", "hard presses belong in the hard field"));
                 }
@@ -1303,7 +1313,13 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
                 list.push(m);
             }
             if allow_hard && row.map.contains_key("hard") {
-                let hard = mapping(&row.obj("hard")?, &config.midi_devices, false, hold_old)?;
+                let hard_row = row.obj("hard")?;
+                let hard = mapping(&hard_row, &config.midi_devices, false, hold_old)?;
+                if !allow_assistant && hard.action == crate::actions::Action::OpenWhisprAssistant {
+                    return Err(
+                        hard_row.err("action", "the OpenWhispr Voice Assistant needs version 17")
+                    );
+                }
                 if !crate::gamepad::is_hard_trigger(hard.control)
                     || soft.is_some_and(|(context, control)| {
                         context != hard.context
@@ -3020,7 +3036,20 @@ mod tests {
             ),
             (good.replace("\"EDITOR\"", "\"1BAD\""), "env"),
             (good.replace("\"seen_7_7\"", "\"seen_77\""), "seen_77"),
-            (good.replace("\"version\": 5", "\"version\": 6"), "version"),
+            (
+                good.replace(
+                    &format!("\"version\": {SETTINGS_VERSION}"),
+                    &format!("\"version\": {}", SETTINGS_VERSION + 1),
+                ),
+                "version",
+            ),
+            (
+                good.replace("\"version\": 6", "\"version\": 5").replace(
+                    "\"dictation\": \"wispr-flow\"",
+                    "\"dictation\": \"openwhispr\"",
+                ),
+                "dictation",
+            ),
             // v7.9 ticket 106: the dictation app is one of the known words.
             (
                 good.replace("\"dictation\": \"wispr-flow\"", "\"dictation\": \"sh\""),
