@@ -2069,7 +2069,65 @@ pub fn switch_driver(
             usb.join(to).display()
         ));
     }
+    // v7.9 ticket 245: xone bound the interfaces but the controller may not announce itself
+    // (no GIP client, seen 10 Dec 2026). Re-enumerate its own USB device, as a replug would.
+    if driver == "xone" && !gip_client(usb, to, &held) {
+        let devices = usb.parent().unwrap_or(usb).join("devices");
+        let mut ports = (held.iter())
+            .filter_map(|i| i.split(':').next())
+            .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit() || "-.".contains(c)))
+            .collect::<Vec<_>>();
+        ports.dedup();
+        let missing = format!(
+            "{to} holds {} but no controller announced itself; replug the controller{note}",
+            held.join(", ")
+        );
+        for port in ports {
+            let authorized = devices.join(port).join("authorized");
+            let off = std::fs::write(&authorized, "0");
+            let _ = run(&["udevadm", "settle", "--timeout=5"]);
+            // Always authorized again, even when switching off failed.
+            let on = std::fs::write(&authorized, "1");
+            if let Err(e) = off.and(on) {
+                return Err(format!("xbox-driver: re-enumerate: {e}; {missing}").into());
+            }
+            let _ = run(&["udevadm", "settle", "--timeout=5"]);
+        }
+        if !gip_client(usb, to, &held) {
+            return Ok(format!(
+                "Asked for {driver} (saved), re-enumerated the controller, but {missing}"
+            ));
+        }
+        return Ok(format!(
+            "Xbox driver switched to {driver} (the controller was re-enumerated so {driver} picked it up){note}"
+        ));
+    }
     Ok(format!("Xbox driver switched to {driver}{note}"))
+}
+/// v7.9 ticket 245: whether a GIP client (`gip0/gip0.0`) sits under any of these interfaces of
+/// `driver` in `usb` (/sys/bus/usb/drivers), waiting up to 2 s for the controller to announce.
+fn gip_client(usb: &std::path::Path, driver: &str, interfaces: &[String]) -> bool {
+    let gip = |dir: &std::path::Path| {
+        (std::fs::read_dir(dir).into_iter().flatten().flatten())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("gip"))
+            .map(|e| e.path())
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..20 {
+        let found = interfaces.iter().any(|i| {
+            gip(&usb.join(driver).join(i)).iter().any(|adapter| {
+                (gip(adapter).iter()).any(|c| {
+                    c.file_name()
+                        .is_some_and(|n| n.to_string_lossy().contains('.'))
+                })
+            })
+        });
+        if found {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
 }
 /// v7 ticket 130: VibeConsole's udev rule that lets the `input` group (the user is in it to
 /// read controllers) write xone's controller light. udev runs `RUN+=` programs with the
@@ -4894,7 +4952,8 @@ mod tests {
         let mut run = |args: &[&str]| -> crate::Result<String> {
             ran.push(args.join(" "));
             if args == ["modprobe", "xone_wired"] {
-                std::fs::write(usb.join("xone-wired/1-1:1.0"), "").unwrap();
+                // v7.9 ticket 245: the controller announces itself (a GIP client).
+                std::fs::create_dir_all(usb.join("xone-wired/1-1:1.0/gip0/gip0.0")).unwrap();
             }
             Ok(String::new())
         };
@@ -4904,6 +4963,93 @@ mod tests {
         let unbound = std::fs::read_to_string(usb.join("xpad/unbind")).unwrap();
         assert_eq!(unbound, "1-1:1.0");
         assert!(!etc.join(DRIVER_FILE).exists() && etc.join(XONE_FILE).exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// v7.9 ticket 245: xone bound both interfaces but no GIP client appeared (seen 10 Dec
+    /// 2026): the controller's own USB device is re-enumerated (`authorized` 0, then 1) and
+    /// xone is reported holding it once the client is there. With a client already there,
+    /// nothing is written.
+    #[test]
+    fn xone_without_a_gip_client_re_enumerates_the_controller() {
+        let root = std::env::temp_dir().join(format!("vibeconsole-245-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (etc, usb) = (root.join("etc"), root.join("usb"));
+        let device = root.join("devices/3-4.1");
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::write(device.join("authorized"), "1\n").unwrap();
+        let other = root.join("devices/3-5");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("authorized"), "1\n").unwrap();
+        let interfaces = ["3-4.1:1.0", "3-4.1:1.1"];
+        let fresh = || {
+            let _ = std::fs::remove_dir_all(&usb);
+            for dir in ["xone-wired", "xpad"] {
+                std::fs::create_dir_all(usb.join(dir)).unwrap();
+            }
+            for interface in interfaces {
+                std::fs::write(usb.join("xpad").join(interface), "").unwrap();
+            }
+        };
+        // The stand-in kernel: xone_wired takes both interfaces and makes adapter gip0; the
+        // controller announces itself (gip0.0) only after it was re-enumerated.
+        let run = |client_at_once: bool, ran: &mut Vec<String>| {
+            let kernel = usb.clone();
+            let authorized = device.join("authorized");
+            let mut seen_off = false;
+            let mut ran_here = Vec::new();
+            let mut stub = move |args: &[&str]| -> crate::Result<String> {
+                let now = std::fs::read_to_string(&authorized).unwrap();
+                ran_here.push(format!("{} (authorized {})", args.join(" "), now.trim()));
+                if args == ["modprobe", "xone_wired"] {
+                    for interface in interfaces {
+                        std::fs::create_dir_all(kernel.join("xone-wired").join(interface)).unwrap();
+                    }
+                    std::fs::create_dir_all(kernel.join("xone-wired/3-4.1:1.0/gip0")).unwrap();
+                    if client_at_once {
+                        std::fs::create_dir_all(kernel.join("xone-wired/3-4.1:1.0/gip0/gip0.0"))
+                            .unwrap();
+                    }
+                }
+                if args[0] == "udevadm" {
+                    seen_off |= now.trim() == "0";
+                    if seen_off && now.trim() == "1" {
+                        std::fs::create_dir_all(kernel.join("xone-wired/3-4.1:1.0/gip0/gip0.0"))
+                            .unwrap();
+                    }
+                }
+                *ran = ran_here.clone();
+                Ok(String::new())
+            };
+            let done = switch_driver("xone", &etc, &usb, "xpad 1 0 - Live\n", true, &mut stub);
+            done.unwrap()
+        };
+
+        fresh();
+        let mut ran = Vec::new();
+        let done = run(false, &mut ran);
+        assert!(done.starts_with("Xbox driver switched to xone"), "{done}");
+        assert!(done.contains("re-enumerated"), "{done}");
+        assert_eq!(
+            ran,
+            [
+                "modprobe xone_wired (authorized 1)",
+                "modprobe -r -a xpad (authorized 1)",
+                "udevadm settle --timeout=5 (authorized 0)",
+                "udevadm settle --timeout=5 (authorized 1)",
+            ]
+        );
+        let other_now = std::fs::read_to_string(other.join("authorized")).unwrap();
+        assert_eq!(other_now, "1\n", "only the controller's own device");
+
+        // A client already there: nothing is written to authorized.
+        fresh();
+        std::fs::write(device.join("authorized"), "untouched").unwrap();
+        let done = run(true, &mut ran);
+        assert_eq!(done, "Xbox driver switched to xone");
+        let now = std::fs::read_to_string(device.join("authorized")).unwrap();
+        assert_eq!(now, "untouched");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

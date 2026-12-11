@@ -15257,25 +15257,7 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
         let (link, now) = ui.xbox_link();
         // v7.9 tickets 70, 134: Bluetooth and the dongle (xone only) have nothing to switch.
         if let Some(fixed @ (Link::Bluetooth | Link::UsbDongle)) = link {
-            let driver = now.as_deref().unwrap_or("an unknown driver");
-            let text = match fixed {
-                Link::Bluetooth => {
-                    let only = if driver == "xpadneo" {
-                        ", the only Bluetooth driver installed"
-                    } else {
-                        ""
-                    };
-                    format!(
-                        "Xbox driver on Bluetooth: {driver} in use{only}. Nothing to switch on \
-                         Bluetooth; plug in the USB cable to choose xpad or xone."
-                    )
-                }
-                _ => format!(
-                    "Xbox driver on the USB dongle: {driver} in use. The dongle works only with \
-                     xone, so there is nothing to switch; plug in the USB cable to choose xpad or \
-                     xone."
-                ),
-            };
+            let text = fixed_link_text(fixed, now.as_deref());
             choose(ui, &text, &strings(&["Back"]))?;
             return Ok(());
         }
@@ -15364,6 +15346,38 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
         }
         break driver;
     };
+    let message = switch_and_read_back(ui, driver)?;
+    choose(ui, &message, &strings(&["Back"]))?;
+    Ok(())
+}
+/// v7.9 tickets 16, 70, 134: what the driver page and `xbox-driver-switch` say on Bluetooth and
+/// the dongle, where there is nothing to switch.
+fn fixed_link_text(fixed: crate::gamepad::Link, driver: Option<&str>) -> String {
+    use crate::gamepad::Link;
+    let driver = driver.unwrap_or("an unknown driver");
+    match fixed {
+        Link::Bluetooth => {
+            let only = if driver == "xpadneo" {
+                ", the only Bluetooth driver installed"
+            } else {
+                ""
+            };
+            format!(
+                "Xbox driver on Bluetooth: {driver} in use{only}. Nothing to switch on \
+                 Bluetooth; plug in the USB cable to choose xpad or xone."
+            )
+        }
+        _ => format!(
+            "Xbox driver on the USB dongle: {driver} in use. The dongle works only with \
+             xone, so there is nothing to switch; plug in the USB cable to choose xpad or \
+             xone."
+        ),
+    }
+}
+/// v7 ticket 129, v7.9 tickets 243, 244: run the switch (the helper once set up, else
+/// `pkexec <exe> xbox-driver <driver>`), then wait up to [`SWITCH_WAIT`] for the new driver,
+/// drawing and reading keys, and say which driver holds the controller, read back.
+fn switch_and_read_back(ui: &mut impl Ui, driver: &str) -> Result<String> {
     let exe = std::env::current_exe()?;
     let exe = exe
         .to_str()
@@ -15411,14 +15425,9 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
             };
             let holds = match found {
                 Some(found) if found == driver => {
-                    return choose(
-                        ui,
-                        &format!(
-                            "Switched: {driver} holds the controller (read back from the system)."
-                        ),
-                        &strings(&["Back"]),
-                    )
-                    .map(drop);
+                    return Ok(format!(
+                        "Switched: {driver} holds the controller (read back from the system)."
+                    ));
                 }
                 Some(found) => format!("{found} still holds"),
                 None => "no driver holds".into(),
@@ -15430,8 +15439,107 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
             )
         }
     };
-    choose(ui, &message, &strings(&["Back"]))?;
-    Ok(())
+    Ok(message)
+}
+/// v7.9 ticket 245: `vibeconsole xbox-driver-switch <xpad|xone>`, the driver page's switch from
+/// the command line: the same checks, a `[y/N]` confirm in the terminal (`ask` gets the
+/// question and returns the answer), the same switch and the same read-back. Anything but y or
+/// yes changes nothing; so does stdin not being a terminal.
+fn switch_command(
+    ui: &mut impl Ui,
+    driver: &str,
+    terminal: bool,
+    ask: &mut dyn FnMut(&str) -> Result<String>,
+) -> Result<String> {
+    use crate::gamepad::Link;
+    if !matches!(driver, "xpad" | "xone") {
+        return Err("xbox-driver-switch: choose xpad or xone; nothing changed".into());
+    }
+    if !terminal {
+        return Err(
+            "xbox-driver-switch: confirm: not a terminal, so it can't ask; nothing changed".into(),
+        );
+    }
+    let (link, now) = ui.xbox_link();
+    if let Some(fixed @ (Link::Bluetooth | Link::UsbDongle)) = link {
+        return Ok(fixed_link_text(fixed, now.as_deref()));
+    }
+    if now.as_deref() == Some(driver) {
+        return Ok(format!(
+            "{driver} already holds the controller. Nothing to switch."
+        ));
+    }
+    if driver == "xone" && !crate::gamepad::xone_installed(&mut |args| ui.run(args)) {
+        return Err("xbox-driver-switch: unavailable: xone isn't installed (github.com/dlundqvist/xone, its README); nothing changed".into());
+    }
+    let asks = if ui.driver_helper() {
+        "no password"
+    } else {
+        "you're asked for your password"
+    };
+    let question = format!(
+        "Xbox driver on {} (now: {}). Switch the Xbox driver to {driver}? The controller \
+         disconnects; {asks}; the choice stays after a reboot. [y/N] ",
+        link.unwrap_or(Link::Usb),
+        now.as_deref().unwrap_or("no controller connected")
+    );
+    let answer = ask(&question)?;
+    if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+        return Ok("Not switched: nothing changed.".into());
+    }
+    // Recheck right before the real switch: the controller may have moved or changed.
+    let (link_now, held) = ui.xbox_link();
+    if (link_now, held.as_deref()) != (link, now.as_deref()) {
+        return Err(format!(
+            "xbox-driver-switch: link: the controller changed since the question (now: {} on {}); nothing changed",
+            held.as_deref().unwrap_or("no driver"),
+            link_now.map_or("no link", Link::text)
+        )
+        .into());
+    }
+    switch_and_read_back(ui, driver)
+}
+/// The command line as a [`Ui`] for [`switch_command`]: lines on stderr, no keys (Ctrl+C stops).
+struct Cli(String);
+impl Ui for Cli {
+    fn draw(&mut self, text: &str) -> Result<()> {
+        let line = text.lines().next().unwrap_or_default();
+        if line != self.0 {
+            eprintln!("{line}");
+            self.0 = line.to_owned();
+        }
+        Ok(())
+    }
+    fn key(&mut self) -> Result<Option<Key>> {
+        std::thread::sleep(Duration::from_millis(250));
+        Ok(None)
+    }
+    fn learn(&mut self) -> Result<Option<Control>> {
+        Err("unavailable here".into())
+    }
+    fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
+        crate::gamepad::xbox_link(Path::new("/sys"))
+    }
+    fn run(&mut self, args: &[&str]) -> Result<String> {
+        crate::gamepad::run_program()(args)
+    }
+    fn driver_helper(&self) -> bool {
+        crate::gamepad::driver_helper_installed()
+    }
+}
+/// v7.9 ticket 245: `vibeconsole xbox-driver-switch <xpad|xone>`; refused unless stdin is a
+/// terminal.
+pub fn driver_switch_command(driver: &str) -> Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let mut ask = |question: &str| -> Result<String> {
+        print!("{question}");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().lock().read_line(&mut answer)?;
+        Ok(answer)
+    };
+    let terminal = std::io::stdin().is_terminal();
+    switch_command(&mut Cli(String::new()), driver, terminal, &mut ask)
 }
 /// v7 ticket 130: install or remove the udev rule that lets the user write xone's Xbox
 /// button light, after a confirm, as root through pkexec (`vibeconsole xbox-light-rule`).
@@ -33649,6 +33757,110 @@ mod tests {
         settings_menu(&mut ui, &path).unwrap();
         assert!(ui.ran.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 245: `vibeconsole xbox-driver-switch` asks `[y/N]` and only a y or yes runs
+    /// the page's pkexec line (the helper once set up), then prints the driver read back; no,
+    /// an empty answer, a bad driver name or no terminal run no switch; Bluetooth has nothing
+    /// to switch and runs nothing.
+    #[test]
+    fn xbox_driver_switch_command_asks_then_switches_like_the_page() {
+        let exe = std::env::current_exe().unwrap();
+        let command = |helper: bool, driver: &str, terminal: bool, answer: &str| {
+            let mut asked = Vec::new();
+            let mut ui = Script {
+                driver: Some("xpad"),
+                switch_works: true,
+                helper,
+                ..Default::default()
+            };
+            let mut ask = |question: &str| -> Result<String> {
+                asked.push(question.to_owned());
+                Ok(answer.to_owned())
+            };
+            let out =
+                switch_command(&mut ui, driver, terminal, &mut ask).map_err(|e| e.to_string());
+            (out, ui.ran, asked)
+        };
+        let (out, ran, _) = command(false, "xone", true, "y\n");
+        assert_eq!(
+            out.as_deref(),
+            Ok("Switched: xone holds the controller (read back from the system).")
+        );
+        assert_eq!(
+            ran,
+            [
+                "modinfo -n xone_wired".to_owned(),
+                format!("pkexec {} xbox-driver xone", exe.display())
+            ]
+        );
+        let (out, ran, _) = command(true, "xone", true, "yes\n");
+        assert!(out.unwrap().starts_with("Switched: xone"));
+        assert_eq!(
+            ran[1],
+            format!(
+                "pkexec {} xone",
+                crate::gamepad::driver_helper_path().display()
+            )
+        );
+        for answer in ["n\n", "\n", "maybe\n"] {
+            let (out, ran, asked) = command(false, "xone", true, answer);
+            assert_eq!(out.as_deref(), Ok("Not switched: nothing changed."));
+            assert!(!ran.iter().any(|r| r.starts_with("pkexec")), "{ran:?}");
+            let [question] = &asked[..] else {
+                panic!("{asked:?}")
+            };
+            assert!(
+                question.contains("Switch the Xbox driver to xone?")
+                    && question.contains("now: xpad")
+                    && question.ends_with("[y/N] "),
+                "{question}"
+            );
+        }
+        let (out, ran, asked) = command(false, "rm -rf", true, "y\n");
+        assert!(out.unwrap_err().contains("choose xpad or xone"));
+        assert!(ran.is_empty() && asked.is_empty());
+        let (out, ran, asked) = command(false, "xone", false, "y\n");
+        let error = out.unwrap_err();
+        assert!(
+            error.starts_with("xbox-driver-switch: confirm: not a terminal"),
+            "{error}"
+        );
+        assert!(ran.is_empty() && asked.is_empty());
+        let (out, ran, asked) = command(false, "xpad", true, "y\n");
+        assert_eq!(
+            out.as_deref(),
+            Ok("xpad already holds the controller. Nothing to switch.")
+        );
+        assert!(ran.is_empty() && asked.is_empty());
+
+        // Bluetooth: xpadneo, nothing to switch, nothing runs, nothing asked.
+        let root = std::env::temp_dir().join(format!("vibeconsole-245-bt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let device = root.join("devices/virtual/misc/uhid/0005:045E:0B13.000D");
+        let input = device.join("input/input55");
+        std::fs::create_dir_all(input.join("id")).unwrap();
+        std::fs::write(input.join("name"), "Xbox Wireless Controller\n").unwrap();
+        std::fs::write(input.join("id/bustype"), "0005").unwrap();
+        std::fs::write(input.join("id/vendor"), "045e").unwrap();
+        std::fs::write(input.join("id/product"), "0b13").unwrap();
+        std::fs::create_dir_all(root.join("bus/drivers/xpadneo")).unwrap();
+        std::os::unix::fs::symlink(root.join("bus/drivers/xpadneo"), device.join("driver"))
+            .unwrap();
+        std::fs::create_dir_all(root.join("class/input")).unwrap();
+        std::os::unix::fs::symlink(&input, root.join("class/input/input55")).unwrap();
+        let mut ui = Script {
+            sys: Some(root.clone()),
+            ..Default::default()
+        };
+        let mut never = |_: &str| -> Result<String> { panic!("nothing to ask") };
+        let out = switch_command(&mut ui, "xone", true, &mut never).unwrap();
+        assert!(
+            out.contains("xpadneo in use") && out.contains("Nothing to switch"),
+            "{out}"
+        );
+        assert!(ui.ran.is_empty(), "{:?}", ui.ran);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// v7.9 ticket 244: with password-free switching set up, a switch runs `pkexec <helper>

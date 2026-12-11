@@ -158,6 +158,10 @@ fn help(color: bool) -> String {
                     "<xpad|xone>  Switch the Xbox controller's driver (as root; Settings runs it through pkexec)".into(),
                 ),
                 (
+                    "xbox-driver-switch",
+                    "<xpad|xone>  Switch the Xbox driver here, after a yes, as 7 Xbox does; says which driver holds it".into(),
+                ),
+                (
                     "xbox-light-rule",
                     "<install|remove>  The udev rule that lets you write xone's Xbox button light (as root)".into(),
                 ),
@@ -385,6 +389,14 @@ fn main() -> Result<()> {
         println!("{done}");
         return Ok(());
     }
+    // v7.9 ticket 245: the 7 Xbox page's switch from the command line, after a terminal yes.
+    if let [command, driver] = &args[..]
+        && command == "xbox-driver-switch"
+    {
+        plain_output();
+        println!("{}", terminal::driver_switch_command(driver)?);
+        return Ok(());
+    }
     // v7 ticket 130: run as root by Settings -> Xbox tuning through pkexec.
     if let [command, action] = &args[..]
         && command == "xbox-light-rule"
@@ -610,6 +622,7 @@ mod tests {
                 "statusline",
                 "daemon",
                 "xbox-driver",
+                "xbox-driver-switch",
                 "xbox-driver-helper",
                 "--help",
                 "--version",

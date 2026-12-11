@@ -240,7 +240,7 @@ Plug an Xbox controller in over USB. `gilrs` reads it (evdev underneath); MIDI a
 |---|---|
 | Rumble when an agent finishes or needs you | Rumble only while VibeConsole owns the controller; stopped on exit |
 | Use the controller headset as speaker and mic | Makes the controller's PipeWire sink and source the defaults; restores the old ones on unplug, option off and quit |
-| Xbox driver (xpad is the default) | After a confirm, switches between the **installed** `xpad` and `xone` drivers as root through pkexec (`vibeconsole xbox-driver <xpad\|xone>`). It unbinds the controller, binds the new driver, writes only `/etc/modprobe.d/vibeconsole-xbox-driver.conf`, and rolls back on a failed load. On Bluetooth (xpadneo) and on the USB dongle (xone only) there is nothing to switch; `xbox-driver xpad` refuses on the dongle and changes nothing. VibeConsole never installs, builds or signs a driver |
+| Xbox driver (xpad is the default) | After a confirm, switches between the **installed** `xpad` and `xone` drivers as root through pkexec (`vibeconsole xbox-driver <xpad\|xone>`). It unbinds the controller, binds the new driver, writes only `/etc/modprobe.d/vibeconsole-xbox-driver.conf`, and rolls back on a failed load. On Bluetooth (xpadneo) and on the USB dongle (xone only) there is nothing to switch; `xbox-driver xpad` refuses on the dongle and changes nothing. When xone binds the controller but it doesn't announce itself, the switch re-enumerates its own USB device (`authorized` 0, then 1), as a replug would. `vibeconsole xbox-driver-switch <xpad\|xone>` does the same switch from a terminal after a `[y/N]` yes. VibeConsole never installs, builds or signs a driver |
 | Test speaker / Test mic | Plays a test sound, or records 5 s and plays it back, through the headset (xone only) |
 | Xbox button light rule | Installs or removes the udev rule that makes xone's Xbox button light writable (`vibeconsole xbox-light-rule <install\|remove>`) |
 | Layer buttons | One button per layer 2–8, held for that layer: LB for layer 2 by default, any but the Xbox button, View and Menu; a button with assignments or already a layer button is refused, and any layer can be removed, its assignments moved to a layer you pick or cleared, the layers above moving down one |
@@ -388,6 +388,7 @@ Use `./target/debug/vibeconsole` for the current local build. After installation
 | `vibeconsole startup-disable` | Disable and stop the service |
 | `vibeconsole daemon` | Headless program-following runtime used by the optional service; old flags are accepted and ignored |
 | `vibeconsole xbox-driver <xpad\|xone>` | Switch the Xbox controller's driver (as root; Settings runs it through pkexec) |
+| `vibeconsole xbox-driver-switch <xpad\|xone>` | The 7 Xbox page's switch from a terminal: asks `[y/N]`, then says which driver holds the controller |
 | `vibeconsole xbox-light-rule <install\|remove>` | The udev rule that makes xone's Xbox button light writable (as root) |
 | `vibeconsole --help` / `-h` / `help` | Show grouped CLI help (colored in a terminal; plain when piped or with `NO_COLOR`) |
 | `vibeconsole --version` / `-V` / `-v` / `version` | Show the version, spec version, last ticket and commit |
