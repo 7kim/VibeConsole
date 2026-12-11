@@ -221,6 +221,8 @@ pub enum Action {
     /// v7.9 ticket 33: hold Flow's recorded push-to-talk shortcut while the control is held.
     /// The session holds it on the keyboard; the worker never runs it.
     HoldToTalk,
+    /// The held control drives OpenWhispr's Voice Assistant through the session bus.
+    OpenWhisprAssistant,
     /// v7.9 ticket 36: answer the tmux agent that needs the user most: the session selects its
     /// window and sets the answer layer, whose keys go to that window; pressed while
     /// answering, it goes to the next waiting agent. The worker never runs it.
@@ -846,7 +848,7 @@ impl Action {
     /// its control is; every other action fires on the press (Trigger).
     pub fn behavior(&self) -> crate::mappings::Behavior {
         match self {
-            Self::HoldToTalk => crate::mappings::Behavior::Hold,
+            Self::HoldToTalk | Self::OpenWhisprAssistant => crate::mappings::Behavior::Hold,
             _ => crate::mappings::Behavior::Trigger,
         }
     }
@@ -1181,6 +1183,7 @@ impl Action {
             Self::TmuxJump(window) => format!("tmux-jump:{window}"),
             Self::Flow => "flow".into(),
             Self::HoldToTalk => "hold-to-talk".into(),
+            Self::OpenWhisprAssistant => "openwhispr-assistant".into(),
             Self::Answer => "answer".into(),
             Self::OpenVibeConsole => "open-vibeconsole".into(),
         }
@@ -1349,6 +1352,7 @@ impl Action {
             // Mappings saved before the merge used separate start and repair actions.
             "flow" | "flow-start" | "flow-repair" => Self::Flow,
             "hold-to-talk" => Self::HoldToTalk,
+            "openwhispr-assistant" => Self::OpenWhisprAssistant,
             "answer" => Self::Answer,
             "open-vibeconsole" => Self::OpenVibeConsole,
             _ if value.starts_with("app:") => Self::Application(value[4..].into()),
@@ -1531,7 +1535,8 @@ impl Action {
             Self::HerdrFocus(name) => format!("herdr: focus agent {name}"),
             Self::TmuxJump(window) => format!("tmux: go to agent {window}"),
             Self::Flow => "Start or repair Wispr Flow".into(),
-            Self::HoldToTalk => "Hold to talk (Wispr Flow or Handy)".into(),
+            Self::HoldToTalk => "Hold to talk (dictation app)".into(),
+            Self::OpenWhisprAssistant => "Tell an agent (OpenWhispr Voice Assistant)".into(),
             Self::Answer => "Answer the waiting agent".into(),
             Self::OpenVibeConsole => "Open VibeConsole".into(),
             Self::Shortcut => "Keyboard shortcut".into(),
@@ -1668,6 +1673,88 @@ pub fn handy_running() -> Result<bool> {
     }
     Ok(false)
 }
+pub struct OpenWhisprOwner(String);
+
+/// OpenWhispr's registered name can be checked without starting it.
+pub fn openwhispr_owner(
+    mut run: impl FnMut(&[&str]) -> Result<String>,
+) -> Result<Option<OpenWhisprOwner>> {
+    let reply = match run(&[
+        "gdbus",
+        "call",
+        "--session",
+        "--timeout",
+        "2",
+        "--dest",
+        "org.freedesktop.DBus",
+        "--object-path",
+        "/org/freedesktop/DBus",
+        "--method",
+        "org.freedesktop.DBus.GetNameOwner",
+        "com.openwhispr.App",
+    ]) {
+        Ok(reply) => reply,
+        Err(error)
+            if error
+                .to_string()
+                .contains("org.freedesktop.DBus.Error.NameHasNoOwner:") =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let owner = reply
+        .trim()
+        .strip_prefix("('")
+        .and_then(|reply| reply.strip_suffix("',)"))
+        .filter(|owner| {
+            owner.strip_prefix(':').is_some_and(|name| {
+                name.contains('.')
+                    && name.split('.').all(|part| {
+                        !part.is_empty()
+                            && part
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                    })
+            })
+        })
+        .ok_or("unexpected D-Bus GetNameOwner reply")?;
+    Ok(Some(OpenWhisprOwner(owner.into())))
+}
+
+#[derive(Clone, Copy)]
+pub enum OpenWhisprMode {
+    Dictation,
+    Assistant,
+}
+
+/// Address the unique owner of com.openwhispr.App so a release cannot start the
+/// app or toggle a replacement process after OpenWhispr restarts.
+pub fn openwhispr_toggle(
+    owner: &OpenWhisprOwner,
+    mode: OpenWhisprMode,
+    mut run: impl FnMut(&[&str]) -> Result<String>,
+) -> Result<()> {
+    let method = match mode {
+        OpenWhisprMode::Dictation => "com.openwhispr.App.Toggle",
+        OpenWhisprMode::Assistant => "com.openwhispr.App.ToggleVoiceAgent",
+    };
+    run(&[
+        "gdbus",
+        "call",
+        "--session",
+        "--timeout",
+        "2",
+        "--dest",
+        &owner.0,
+        "--object-path",
+        "/com/openwhispr/App",
+        "--method",
+        method,
+    ])
+    .map(drop)
+}
+
 pub fn flow_installed() -> Result<bool> {
     Ok(flow_launcher()?.is_some())
 }
@@ -4142,7 +4229,7 @@ pub const UPDATES: [(&str, &str); 2] = [
 /// v7 ticket 141: every action as it is saved, with one example and what it does, for
 /// `vibeconsole describe` and the VibeConsole skills. `<US>` stands for the unit separator
 /// that joins steps. A test parses every example and checks the skills list each family.
-pub const ACTION_FORMS: [(&str, &str); 28] = [
+pub const ACTION_FORMS: [(&str, &str); 29] = [
     (
         "shortcut",
         "Press the keys in the keys field (a pad's default)",
@@ -4214,7 +4301,11 @@ pub const ACTION_FORMS: [(&str, &str); 28] = [
     ("flow", "Start or repair Wispr Flow"),
     (
         "hold-to-talk",
-        "Hold to talk: holds Wispr Flow's push-to-talk shortcut, or toggles Handy's recording, while held (Settings › Dictation app)",
+        "Use the selected Dictation app (Wispr Flow, Handy or OpenWhispr) while held",
+    ),
+    (
+        "openwhispr-assistant",
+        "Tell an agent: use OpenWhispr's Voice Assistant while held",
     ),
     (
         "answer",
@@ -4263,6 +4354,7 @@ impl Action {
             Self::Playwright(_) => "playwright",
             Self::Flow => "flow",
             Self::HoldToTalk => "hold-to-talk",
+            Self::OpenWhisprAssistant => "openwhispr-assistant",
             Self::Answer => "answer",
             Self::OpenVibeConsole => "open-vibeconsole",
             Self::OrcaJump { .. } => "orca-jump",
@@ -6612,8 +6704,7 @@ mod forms_tests {
             assert_eq!(action.encode(), saved, "{example}");
             families.insert(action.family());
         }
-        // ponytail: 26 families (v7.9 ticket 36 added answer); a new Action breaks `family()`, then this count.
-        assert_eq!(families.len(), 26, "{families:?}");
+        assert_eq!(families.len(), 27, "{families:?}");
     }
 }
 

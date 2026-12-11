@@ -23,7 +23,8 @@ Generated from the code (`UPDATE_SKILLS=1 cargo test vibeconsole_skills`). `<US>
 - `output-mute`: Toggle the default output mute
 - `microphone-mute`: Toggle the microphone mute
 - `flow`: Start or repair Wispr Flow
-- `hold-to-talk`: Hold to talk: holds Wispr Flow's push-to-talk shortcut, or toggles Handy's recording, while held (Settings › Dictation app)
+- `hold-to-talk`: Use the selected Dictation app (Wispr Flow, Handy or OpenWhispr) while held
+- `openwhispr-assistant`: Tell an agent: use OpenWhispr's Voice Assistant while held
 - `answer`: Answer the waiting agent: the Xbox controller answers the tmux agent that needs you most (arrows, A Enter, B Escape, X Shift+Tab, Y next), in its window only
 - `open-vibeconsole`: Open VibeConsole: from the login service, the terminal session in a visible terminal
 - `orca-jump:claude:/tmp`: Jump to an agent in Orca IDE for a folder

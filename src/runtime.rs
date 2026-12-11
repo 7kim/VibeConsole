@@ -1121,6 +1121,17 @@ fn checklist(
             out.push(row(mark, label, text.to_string()));
         }
     }
+    let dictation = first("Dictation app");
+    if dictation.starts_with(crate::mappings::Dictation::OpenWhispr.name()) {
+        let mark = if dictation.ends_with("(running)") {
+            "🟢"
+        } else if dictation.contains("unavailable:") {
+            "🔴"
+        } else {
+            "🟡"
+        };
+        out.push(row(mark, "Dictation app", dictation.into()));
+    }
     // Keyboard lights and RGB: what is available, by name.
     let group = |prefixes: &[&str]| -> Vec<(String, bool, String)> {
         lines
@@ -1393,6 +1404,10 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 let running = match config.dictation {
                     crate::mappings::Dictation::Flow => crate::actions::flow_running(),
                     crate::mappings::Dictation::Handy => crate::actions::handy_running(),
+                    crate::mappings::Dictation::OpenWhispr => {
+                        crate::actions::openwhispr_owner(crate::gamepad::run_program())
+                            .map(|owner| owner.is_some())
+                    }
                 };
                 out.push(dictation_line(config.dictation, running));
             }
@@ -1690,6 +1705,9 @@ fn dictation_line(app: crate::mappings::Dictation, running: Result<bool>) -> Str
     let name = app.name();
     match running {
         Ok(true) => format!("Dictation app: {name} (running)"),
+        Ok(false) if app == crate::mappings::Dictation::OpenWhispr => {
+            format!("Dictation app: {name} · process: unavailable: {name} isn't running")
+        }
         Ok(false) => {
             format!("Dictation app: {name} isn't running; Hold to talk is refused until it is")
         }
@@ -1895,6 +1913,14 @@ mod tests {
             dictation_line(Flow, Ok(false)).starts_with("Dictation app: Wispr Flow isn't running")
         );
         assert!(dictation_line(Handy, Err("no /proc".into())).contains("process: "));
+        let unowned = crate::actions::openwhispr_owner(|args| {
+            assert_eq!(args.last(), Some(&"com.openwhispr.App"));
+            Err("gdbus: Error: GDBus.Error:org.freedesktop.DBus.Error.NameHasNoOwner: The name does not have an owner".into())
+        }).map(|owner| owner.is_some());
+        assert_eq!(
+            dictation_line(crate::mappings::Dictation::OpenWhispr, unowned),
+            "Dictation app: OpenWhispr · process: unavailable: OpenWhispr isn't running"
+        );
     }
     /// v7.9 ticket 86: `doctor --all` keeps every tool's hooks line and says when its program
     /// isn't on PATH (looked up, never run).
