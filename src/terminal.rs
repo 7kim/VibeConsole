@@ -31145,6 +31145,81 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 275: a risky action on an Akai pad's hold fires one second after the hold
+    /// is recognised (hold time, 400 ms by default), once; let go or paused before then, nothing
+    /// fires, and nothing replays after the pause.
+    #[test]
+    fn a_pads_risky_hold_waits_one_second() {
+        use crate::gamepad::{Press, with_press};
+        use evdev::KeyCode as K;
+        let (dir, mut ui, _ran, _) = configure_session("pad-risky-hold");
+        let path = dir.join("mappings.tsv");
+        let pad = Control::from_note(10, 40).unwrap();
+        let mut config = mappings::load_config(&path).unwrap();
+        config
+            .mappings
+            .push(Mapping::new(pad, "F5", "tap").unwrap());
+        let mut hold = Mapping::new(with_press(pad, Press::Hold), "F6", "tap").unwrap();
+        hold.risky = true;
+        config.mappings.push(hold);
+        mappings::save_config(&path, &config).unwrap();
+        assert_eq!(config.tuning.hold_ms, 400);
+        ui.context_verified = true;
+        ui.run_mappings = ui.context_mappings(&config.mappings);
+        ui.reload_keyboard().unwrap();
+        let (on, off) = ([0x99, 40, 60], [0x89, 40, 0]);
+        let recorded =
+            |ui: &Terminal, from: usize| ui.output.as_ref().unwrap().recorded[from..].to_vec();
+        let wait = |ui: &mut Terminal, ms: u64| {
+            std::thread::sleep(Duration::from_millis(ms));
+            ui.tick().unwrap();
+        };
+        // Held: nothing at the hold time or half a second after; F6 one second after it.
+        let before = ui.output.as_ref().unwrap().recorded.len();
+        ui.midi_message(on).unwrap();
+        wait(&mut ui, 450);
+        wait(&mut ui, 500);
+        assert!(
+            recorded(&ui, before).is_empty(),
+            "{:?}",
+            recorded(&ui, before)
+        );
+        wait(&mut ui, 550);
+        let f6 = [(K::KEY_F6, true), (K::KEY_F6, false)]; // a tap shortcut: once
+        assert_eq!(recorded(&ui, before), f6);
+        ui.midi_message(off).unwrap();
+        wait(&mut ui, 50);
+        assert_eq!(recorded(&ui, before), f6, "letting go adds nothing");
+        // Let go after the hold time but within the second: nothing (no tap either).
+        let before = ui.output.as_ref().unwrap().recorded.len();
+        ui.midi_message(on).unwrap();
+        wait(&mut ui, 450);
+        wait(&mut ui, 300);
+        ui.midi_message(off).unwrap();
+        wait(&mut ui, 1200);
+        assert!(
+            recorded(&ui, before).is_empty(),
+            "released: {:?}",
+            recorded(&ui, before)
+        );
+        // Paused within the second: nothing, also once resumed and let go.
+        let before = ui.output.as_ref().unwrap().recorded.len();
+        ui.midi_message(on).unwrap();
+        wait(&mut ui, 450);
+        wait(&mut ui, 300);
+        ui.pause("test").unwrap();
+        resume(&mut ui);
+        wait(&mut ui, 1200);
+        ui.midi_message(off).unwrap();
+        wait(&mut ui, 400);
+        assert!(
+            recorded(&ui, before).is_empty(),
+            "paused: {:?}",
+            recorded(&ui, before)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 272: a sustain pedal (CC64, pressed at 64 or above) with a tap, hold and
     /// double-tap fires each once and only its own, with the pad's rules and times; a pedal
     /// with one action still fires on the press, before any tick.
