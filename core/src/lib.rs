@@ -190,7 +190,8 @@ impl Control {
                     self.channel != 1
                         || !(self.direction == 0
                             || gamepad::is_hard_trigger(self)
-                            || gamepad::press_of(self).is_some())
+                            || gamepad::press_of(self).is_some()
+                            || gamepad::combo_buttons(self).is_some())
                         || usize::from(self.id) >= gamepad::CONTROLS
                 }
                 Message::Cc => ![-1, 1].contains(&self.direction),
@@ -203,6 +204,13 @@ impl Control {
     }
     pub fn label(self) -> String {
         if self.message == Message::Button {
+            if let Some([first, second]) = gamepad::combo_buttons(self) {
+                return format!(
+                    "Xbox {} + {}",
+                    gamepad::button_name(first.id),
+                    gamepad::button_name(second.id)
+                );
+            }
             let press = if gamepad::is_hard_trigger(self) {
                 " hard press"
             } else {

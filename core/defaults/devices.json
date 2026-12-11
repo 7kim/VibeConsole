@@ -1,5 +1,5 @@
 {
-  "version": 10,
+  "version": 11,
   "midi_devices": [],
   "midi_active": null,
   "hard_press": {},
@@ -83,6 +83,7 @@
     "rumble_strength": "medium",
     "rumble_ms": 300,
     "hold_ms": 400,
-    "double_ms": 300
+    "double_ms": 300,
+    "combo_ms": 50
   }
 }

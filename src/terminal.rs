@@ -139,6 +139,9 @@ enum Learned {
 /// Menu, D-pad (any direction), LS and RS; others (stick directions) by their label.
 /// v7.9 ticket 94: a View or Menu tap fires on release (`gamepad::ProgramKeys`): said so.
 fn xbox_hint_name(control: Control) -> String {
+    if let Some([first, second]) = crate::gamepad::combo_buttons(control) {
+        return format!("{} + {}", xbox_hint_name(first), xbox_hint_name(second));
+    }
     if crate::gamepad::is_hard_trigger(control) {
         return format!("{} hard press", crate::gamepad::button_name(control.id));
     }
@@ -629,6 +632,8 @@ struct Terminal {
     guide: crate::gamepad::Guide,
     /// v7.9 ticket 27: buttons with a hold or double-tap deciding which.
     taps: crate::gamepad::Taps,
+    button_combos: crate::gamepad::ButtonCombos,
+    gamepad_read_through: Option<Instant>,
     /// v7.9 ticket 28: the hold and double-tap times with no controller (read on a pad press).
     tap_times: (u16, u16),
     /// v7.9 ticket 44: spoken feedback: the switches on (from the config), the queue, the
@@ -1664,7 +1669,7 @@ impl Terminal {
         // any test, so nothing is measured while Run sends keys.
         self.speed = Some(self.speed_devices());
         if let Some(pad) = &mut self.gamepad {
-            pad.pressed_at.clear();
+            pad.button_reported_at.clear();
         }
         let result = self.detect_loop();
         self.detect_xbox = None;
@@ -2138,6 +2143,8 @@ impl Terminal {
             last_focus: None,
             guide: crate::gamepad::Guide::default(),
             taps: crate::gamepad::Taps::default(),
+            button_combos: crate::gamepad::ButtonCombos::default(),
+            gamepad_read_through: None,
             tap_times: (400, 300),
             spoken: Vec::new(),
             speech: crate::status::Speech::default(),
@@ -3905,6 +3912,7 @@ impl Terminal {
                         row(17), // Restore Xbox button defaults (v7.9 ticket 19)
                         row(18), // Hold and double-tap times (v7.9 ticket 27)
                         row(19),
+                        row(20), // Two-button combo time
                         head("Feedback"),
                         row(2),
                         row(13), // Rumble strength, length, Test rumble (v7.8 ticket 24)
@@ -4512,17 +4520,22 @@ impl Terminal {
             pad.tuning.trigger != config.tuning.trigger
                 || pad.tuning.hard_point != config.tuning.hard_point
         });
+        let combo_time = self
+            .gamepad
+            .as_ref()
+            .is_some_and(|pad| pad.tuning.combo_ms != config.tuning.combo_ms);
         let modes = (self.gamepad.as_mut()).is_some_and(|pad| {
             pad.set_gestures(&config.mappings); // v7 ticket 76
             pad.set_tuning(config.tuning_in(self.xbox_program)) // v7.9 ticket 10
         });
-        if modes || layer || trigger_points {
+        if modes || layer || trigger_points || combo_time {
             let notice = match layer {
                 true => format!(
                     "Layer buttons are now {}: held keys released",
                     layer_names(&config.tuning.layers)
                 ),
                 false if trigger_points => "Trigger tuning changed: held keys released".into(),
+                false if combo_time => "Combo time changed: held keys released".into(),
                 false => "Stick mode changed: held keys released".into(),
             };
             if let Err(error) = self.gamepad_transition(notice) {
@@ -5288,6 +5301,7 @@ impl Terminal {
         }
         self.guide.cancel();
         self.taps.cancel();
+        self.button_combos.cancel();
         self.program_keys.cancel();
         if let Some(lights) = &mut self.lock_lights {
             lights.restore(); // v7 ticket 113: paused, the keyboard LED shows its own state
@@ -5459,6 +5473,7 @@ impl Terminal {
         self.holds.clear();
         self.guide.cancel();
         self.taps.cancel();
+        self.button_combos.cancel();
         if let Some(pad) = &mut self.gamepad {
             pad.cancel_trigger_pulls();
         }
@@ -6450,6 +6465,7 @@ impl Terminal {
     /// The keyboard takes a new mapping set (layer or profile change): a transition. Held
     /// keys are released, held pads and buttons wait for a fresh press.
     fn reload_keyboard(&mut self) -> Result<()> {
+        self.button_combos.cancel();
         self.refuse_control_socket("session is transitioning");
         self.refresh_xbox_status();
         if let Some(pad) = &mut self.gamepad {
@@ -8350,7 +8366,8 @@ impl Terminal {
         if let (Some(_), crate::gamepad::Change::Event(Event::Press(control))) =
             (&self.speed, &change)
         {
-            if let Some(stamp) = (self.gamepad.as_mut()).and_then(|p| p.pressed_at.remove(control))
+            if let Some(stamp) =
+                (self.gamepad.as_mut()).and_then(|p| p.button_reported_at.remove(control))
             {
                 let us = |t: std::time::SystemTime| {
                     t.duration_since(std::time::UNIX_EPOCH)
@@ -8431,12 +8448,7 @@ impl Terminal {
                 .gamepad
                 .as_ref()
                 .is_some_and(|p| p.is_layer_key(control)) => {}
-            // v7.9 ticket 27: a button with a hold or double-tap decides after the press;
-            // Detect and Learn see every press as it is.
-            crate::gamepad::Change::Event(event) => {
-                let events = self.gestures(event)?;
-                self.handle_events(events)?
-            }
+            crate::gamepad::Change::Event(event) => self.xbox_gesture(event)?,
             crate::gamepad::Change::TriggerAction(event) => self.handle_events(vec![event])?,
             crate::gamepad::Change::Connected(name) => {
                 self.xbox_link =
@@ -8455,9 +8467,101 @@ impl Terminal {
         }
         Ok(())
     }
-    /// v7.9 ticket 27 (28: Akai pads and keys too): a button or note with a hold or
-    /// double-tap mapped decides after the press; Detect and Learn see every press as it is.
-    fn gestures(&mut self, event: Event) -> Result<Vec<Event>> {
+    /// Give a mapped combo first use of its buttons, then decide any individual gestures.
+    fn xbox_gesture(&mut self, event: Event) -> Result<()> {
+        let wall = std::time::SystemTime::now();
+        let now = Instant::now();
+        if self.detecting
+            || self.speed.is_some()
+            || self.prompt_page
+            || self.answer.is_some()
+            || self.suspended
+            || !self.wanted_run
+        {
+            return self.handle_gestures(vec![(event, now)]);
+        }
+        let combos = if matches!(&event, Event::Press(button) if crate::gamepad::takes_combo(*button))
+        {
+            self.xbox_layout()?
+                .into_iter()
+                .map(|m| m.control)
+                .filter(|&control| crate::gamepad::combo_buttons(control).is_some())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Compare report times even if the press and release edges were buffered.
+        let at = match &event {
+            Event::Press(button) | Event::Release(button, _)
+                if crate::gamepad::takes_combo(*button) =>
+            {
+                self.gamepad
+                    .as_mut()
+                    .and_then(|pad| pad.button_reported_at.remove(button))
+                    .and_then(|stamp| wall.duration_since(stamp).ok())
+                    .and_then(|age| now.checked_sub(age))
+                    .unwrap_or(now)
+            }
+            _ => now,
+        };
+        // Drivers can report an edge with a timestamp older than a drain that saw no
+        // such edge. Keep buffered reports in order without backdating a newly seen one.
+        let at = if self
+            .button_combos
+            .cleared_at()
+            .is_none_or(|cleared| at >= cleared)
+        {
+            self.gamepad_read_through
+                .map_or(at, |drained| at.max(drained))
+        } else {
+            at
+        };
+        let events = self
+            .button_combos
+            .event(event, at, self.combo_time(), &combos);
+        self.handle_gestures(events)
+    }
+
+    fn combo_time(&self) -> u16 {
+        self.gamepad
+            .as_ref()
+            .map_or(mappings::DEFAULT_COMBO_MS, |p| p.tuning.combo_ms)
+    }
+
+    fn gesture_times(&self) -> (u16, u16) {
+        self.gamepad
+            .as_ref()
+            .map_or(self.tap_times, |p| (p.tuning.hold_ms, p.tuning.double_ms))
+    }
+
+    fn handle_gestures(&mut self, events: Vec<(Event, Instant)>) -> Result<()> {
+        let cleared_at = self.button_combos.cleared_at();
+        let (hold, double) = self.gesture_times();
+        for (event, at) in events {
+            if let Event::Press(button) = &event
+                && crate::gamepad::takes_combo(*button)
+            {
+                // Resolve an earlier tap against this press's original time. The combo
+                // window may have kept the second press past the double-tap deadline.
+                let expired = self
+                    .taps
+                    .tick(at, hold, double, |control| control != *button);
+                self.handle_events(expired)?;
+                if self.button_combos.cleared_at() != cleared_at {
+                    break;
+                }
+            }
+            let decided = self.gestures(event, at)?;
+            self.handle_events(decided)?;
+            if self.button_combos.cleared_at() != cleared_at {
+                break; // an action transitioned, so the rest of the old batch is dropped
+            }
+        }
+        Ok(())
+    }
+
+    /// A mapped hold or double-tap decides after the press. Detect and Learn see it as is.
+    fn gestures(&mut self, event: Event, at: Instant) -> Result<Vec<Event>> {
         if self.detecting || self.speed.is_some() {
             return Ok(vec![event]);
         }
@@ -8478,7 +8582,7 @@ impl Terminal {
                 .tuning;
             self.tap_times = (tuning.hold_ms, tuning.double_ms);
         }
-        Ok(self.taps.event(&event, Instant::now(), |_| mapped))
+        Ok(self.taps.event(&event, at, |_| mapped))
     }
     /// One MIDI message from the Akai once program changes are dealt with: knobs and the
     /// joystick, then a note (through its tap, hold and double-tap, ticket 28).
@@ -8496,7 +8600,7 @@ impl Terminal {
         };
         if let Some(event) = self.note_event(message) {
             self.akai_used(&event);
-            events.extend(self.gestures(event)?);
+            events.extend(self.gestures(event, Instant::now())?);
         }
         self.handle_events(events)
     }
@@ -8745,6 +8849,9 @@ impl Terminal {
             }
             self.midi_message(message)?;
         }
+        // Use the time before draining reports to settle gesture windows. A report that
+        // arrives just after the drain can still be within the window on the next tick.
+        let gamepad_polled_at = Instant::now();
         // Xbox controllers (v7 ticket 07): buttons take the same path as MIDI events.
         while let Some(change) = self
             .gamepad
@@ -8753,6 +8860,7 @@ impl Terminal {
         {
             self.xbox_change(change)?;
         }
+        self.gamepad_read_through = Some(gamepad_polled_at);
         let connected = self
             .gamepad
             .as_ref()
@@ -8778,9 +8886,14 @@ impl Terminal {
         self.speak_next();
         // v7.9 ticket 27: holds reached and double-tap waits over. Ticket 28: without a
         // controller (an Akai pad deciding), the saved times.
-        let (hold, double) = (self.gamepad.as_ref())
-            .map_or(self.tap_times, |p| (p.tuning.hold_ms, p.tuning.double_ms));
-        let decided = self.taps.tick(Instant::now(), hold, double);
+        let (hold, double) = self.gesture_times();
+        let solos = self
+            .button_combos
+            .tick(gamepad_polled_at, self.combo_time());
+        self.handle_gestures(solos)?;
+        let decided = self.taps.tick(gamepad_polled_at, hold, double, |button| {
+            self.button_combos.deciding(button)
+        });
         if !decided.is_empty() {
             self.handle_events(decided)?;
         }
@@ -15162,6 +15275,10 @@ fn tuning_items(ui: &impl Ui, config: &mappings::Config) -> Vec<String> {
             "Double-tap time: {} ms (a second press within it is the double-tap)",
             tuning.double_ms
         ),
+        format!(
+            "Combo time: {} ms (how close together two buttons must be pressed)",
+            tuning.combo_ms
+        ),
     ]
 }
 
@@ -15491,6 +15608,19 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
             } else {
                 config.tuning.double_ms = value;
             }
+        }
+        Some(20) => {
+            let Some(value) = number(
+                ui,
+                "Combo time in milliseconds (20–100)",
+                i32::from(tuning.combo_ms),
+                i32::from(*mappings::COMBO_MS.start()),
+                i32::from(*mappings::COMBO_MS.end()),
+            )?
+            else {
+                return Ok(());
+            };
+            config.tuning.combo_ms = u16::try_from(value)?;
         }
         // v7.9 ticket 19: clear every Xbox-button assignment, after a confirm, in one save.
         Some(17) => {
@@ -20349,7 +20479,8 @@ fn learn_target(
             "Layer 1 (normal): {}",
             now(control, mappings::xbox_context(program, 1))
         )];
-        layers.extend((2..).zip(ui.layer_buttons()).map(|(n, button)| {
+        let layer_buttons = ui.layer_buttons();
+        layers.extend((2..).zip(layer_buttons.iter().copied()).map(|(n, button)| {
             format!(
                 "Layer {n} (while {} is held): {}",
                 layer_label(button),
@@ -20360,7 +20491,7 @@ fn learn_target(
         use crate::gamepad::{Press, with_press};
         let count = layers.len();
         let mut presses = Vec::new();
-        if crate::gamepad::takes_presses(control) && !ui.layer_buttons().contains(&control.id) {
+        if crate::gamepad::takes_presses(control) && !layer_buttons.contains(&control.id) {
             for n in 1..=count {
                 for (press, name) in [(Press::Hold, "hold"), (Press::Double, "double-tap")] {
                     let context = mappings::xbox_context(program, u8::try_from(n)?);
@@ -20384,6 +20515,15 @@ fn learn_target(
             })
             .unwrap_or_else(|| "free".into());
         layers.push(format!("Answer layer (while answering an agent): {answer}"));
+        let pairs = (0..crate::gamepad::STICK_BASE)
+            .chain([crate::gamepad::SHARE])
+            .filter(|id| !layer_buttons.contains(id) && !layer_buttons.contains(&control.id))
+            .filter_map(|id| crate::gamepad::button_combo(control, Control::button(id)))
+            .collect::<Vec<_>>();
+        let combo_row = layers.len();
+        if !pairs.is_empty() {
+            layers.push("Two-button combo".into());
+        }
         let title = if presses.is_empty() {
             format!("Which layer is {} on?", control.label())
         } else {
@@ -20393,6 +20533,28 @@ fn learn_target(
             )
         };
         match choose(ui, &title, &layers)? {
+            Some(i) if i == combo_row => {
+                let names = pairs.iter().map(|pair| pair.label()).collect::<Vec<_>>();
+                let Some(pair) = choose(ui, "Which two-button combo?", &names)? else {
+                    return Ok(None);
+                };
+                control = pairs[pair];
+                let rows = (1..=count)
+                    .map(|n| {
+                        let context = mappings::xbox_context(program, n as u8);
+                        format!("Layer {n}: {}", now(control, context))
+                    })
+                    .collect::<Vec<_>>();
+                let Some(layer) = choose(
+                    ui,
+                    &format!("Which layer is {} on?", control.label()),
+                    &rows,
+                )?
+                else {
+                    return Ok(None);
+                };
+                mappings::xbox_context(program, u8::try_from(layer + 1)?)
+            }
             Some(i) if i == answer_row => mappings::ANSWER_CONTEXT,
             Some(i) if i < count => mappings::xbox_context(program, u8::try_from(i + 1)?),
             Some(i) => {
@@ -29597,6 +29759,191 @@ mod tests {
         // A tap and a hold still work.
         assert_eq!(gesture(&mut ui, &[(true, 50), (false, 0)]), [KEY_F5]);
         assert_eq!(gesture(&mut ui, &[(true, 500), (false, 0)]), [KEY_F6]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn learning_an_xbox_combo_saves_its_pair_layer_and_window() {
+        use Key::*;
+        let (dir, _terminal, _ran, _) = configure_session("learn-button-combo");
+        let path = dir.join("mappings.tsv");
+        let x = Control::button(2);
+        let y = Control::button(3);
+        let combo = crate::gamepad::button_combo(x, y).unwrap();
+        let mut ui = Script::default();
+        // X: seven existing choices, then Two-button combo. Y is the third partner.
+        // Layer 1, then the same shortcut wizard path as the hold and double-tap test.
+        let mut keys = vec![Enter];
+        keys.extend([Down; 7]);
+        keys.extend([
+            Enter, Down, Down, Enter, Enter, Enter, Enter, Enter, Space, Enter,
+        ]);
+        keys.extend([Down; 7]);
+        keys.extend([Enter, Enter, Enter, Enter, Tab, Tab, Enter]);
+        ui.keys = keys.into();
+        ui.pads = [x].into();
+        let mut current = Vec::new();
+        let result = configure(&mut ui, &path, &mut current);
+        let screens = ui.screens.join("\n");
+        assert!(
+            result.is_ok() && ui.keys.is_empty(),
+            "{result:?}\n{screens}"
+        );
+        assert!(screens.contains("Which two-button combo?"), "{screens}");
+        let config = mappings::load_config(&path).unwrap();
+        assert!(
+            config.mappings.iter().any(|m| {
+                m.control == combo && m.context == mappings::GAMEPAD_CONTEXT && m.keys == ["Ctrl"]
+            }),
+            "{:?}",
+            config.mappings
+        );
+
+        let row = tuning_items(&ui, &config)
+            .iter()
+            .position(|r| r.starts_with("Combo time"))
+            .unwrap();
+        ui.keys = [Right, Enter].into();
+        tuning_choice(&mut ui, &path, row).unwrap();
+        assert_eq!(mappings::load_config(&path).unwrap().tuning.combo_ms, 60);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn xbox_combo_keyboard_output_waits_cancels_and_releases() {
+        use evdev::KeyCode as K;
+        let (dir, mut ui, _ran, _) = configure_session("button-combo-output");
+        let path = dir.join("mappings.tsv");
+        let (a, b) = (Control::button(0), Control::button(1));
+        let combo = crate::gamepad::button_combo(a, b).unwrap();
+        let mut config = mappings::load_config(&path).unwrap();
+        // A long window keeps scheduling jitter out of this integration test. The core
+        // test checks the default 50 ms boundary without relying on real time.
+        config.tuning.combo_ms = 100;
+        for (button, key, behavior) in [(a, "F5", "tap"), (b, "F6", "tap"), (combo, "F7", "hold")] {
+            let mut mapping = Mapping::new(button, key, behavior).unwrap();
+            mapping.context = mappings::GAMEPAD_CONTEXT;
+            config.mappings.push(mapping);
+        }
+        mappings::save_config(&path, &config).unwrap();
+        stand_in(&mut ui);
+        let keys = |ui: &Terminal| {
+            ui.output
+                .as_ref()
+                .unwrap()
+                .recorded
+                .iter()
+                .copied()
+                .filter(|(key, _)| [K::KEY_F5, K::KEY_F6, K::KEY_F7].contains(key))
+                .collect::<Vec<_>>()
+        };
+        let both = |ui: &mut Terminal| {
+            for button in [a, b] {
+                ui.gamepad.as_mut().unwrap().stand_in_button(button, true);
+            }
+            ui.tick().unwrap();
+        };
+        both(&mut ui);
+        assert_eq!(keys(&ui), [(K::KEY_F7, true)]);
+        xbox(&mut ui, b, false);
+        xbox(&mut ui, a, false);
+        assert_eq!(keys(&ui), [(K::KEY_F7, true), (K::KEY_F7, false)]);
+
+        xbox(&mut ui, a, true);
+        xbox(&mut ui, a, false);
+        assert_eq!(keys(&ui).len(), 2);
+        std::thread::sleep(Duration::from_millis(120));
+        ui.tick().unwrap();
+        assert_eq!(keys(&ui)[2..], [(K::KEY_F5, true), (K::KEY_F5, false)]);
+
+        xbox(&mut ui, a, true);
+        ui.reload_keyboard().unwrap();
+        xbox(&mut ui, a, false);
+        std::thread::sleep(Duration::from_millis(120));
+        ui.tick().unwrap();
+        assert_eq!(
+            keys(&ui).len(),
+            4,
+            "a pending press survived the transition"
+        );
+
+        config
+            .mappings
+            .iter_mut()
+            .find(|m| m.control == combo)
+            .unwrap()
+            .risky = true;
+        mappings::save_config(&path, &config).unwrap();
+        ui.reload_keyboard().unwrap();
+        both(&mut ui);
+        assert_eq!(keys(&ui).len(), 4);
+        xbox(&mut ui, b, false);
+        std::thread::sleep(Duration::from_millis(1050));
+        ui.tick().unwrap();
+        assert_eq!(
+            keys(&ui).len(),
+            4,
+            "releasing either button cancels the risk hold"
+        );
+        xbox(&mut ui, a, false);
+
+        both(&mut ui);
+        std::thread::sleep(Duration::from_millis(1050));
+        ui.tick().unwrap();
+        assert_eq!(keys(&ui)[4..], [(K::KEY_F7, true)]);
+        ui.suspend().unwrap();
+        assert_eq!(keys(&ui)[4..], [(K::KEY_F7, true), (K::KEY_F7, false)]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_combo_window_preserves_a_solo_double_tap_near_its_deadline() {
+        use crate::gamepad::{Press, button_combo, with_press};
+        use evdev::KeyCode as K;
+        let (dir, mut ui, _ran, _) = configure_session("double-tap-in-combo");
+        let path = dir.join("mappings.tsv");
+        let (x, y) = (Control::button(2), Control::button(3));
+        let combo = button_combo(x, y).unwrap();
+        let mut config = mappings::load_config(&path).unwrap();
+        for (control, key) in [
+            (x, "F5"),
+            (with_press(x, Press::Double), "F6"),
+            (combo, "F7"),
+        ] {
+            let mut m = Mapping::new(control, key, "tap").unwrap();
+            m.context = mappings::GAMEPAD_CONTEXT;
+            config.mappings.push(m);
+        }
+        mappings::save_config(&path, &config).unwrap();
+        stand_in(&mut ui);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let route = |ui: &mut Terminal, event, ms| {
+            let events = ui.button_combos.event(event, at(ms), 50, &[combo]);
+            ui.handle_gestures(events).unwrap();
+        };
+        let settle = |ui: &mut Terminal, ms| {
+            let events = ui.button_combos.tick(at(ms), 50);
+            ui.handle_gestures(events).unwrap();
+            let events = ui
+                .taps
+                .tick(at(ms), 400, 300, |button| ui.button_combos.deciding(button));
+            ui.handle_events(events).unwrap();
+        };
+        let up = Event::Release(x, crate::ReleaseType::ButtonUp);
+        route(&mut ui, Event::Press(x), 0);
+        route(&mut ui, up.clone(), 30);
+        settle(&mut ui, 60);
+
+        route(&mut ui, Event::Press(x), 320);
+        settle(&mut ui, 340); // First tap would normally be due at 330 ms.
+        assert!(ui.output.as_ref().unwrap().recorded.is_empty());
+        settle(&mut ui, 370);
+        route(&mut ui, up, 380);
+        assert_eq!(
+            ui.output.as_ref().unwrap().recorded,
+            [(K::KEY_F6, true), (K::KEY_F6, false)]
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
