@@ -198,7 +198,7 @@ fn systemctl(args: &[&str]) -> Result<()> {
     }
     Ok(())
 }
-fn binary() -> Result<PathBuf> {
+pub(crate) fn binary() -> Result<PathBuf> {
     Ok(home()?.join(".local/bin/vibeconsole"))
 }
 /// Write (or refresh) the managed user unit; it needs the installed binary.
@@ -1404,12 +1404,13 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 controllers.as_ref().map(|_| ()).map_err(Clone::clone),
             ));
             out.push(format!("{}", crate::gamepad::headset()));
-            // v7.9 ticket 278: whether the password-free switch runs this VibeConsole.
+            // v7.9 tickets 278, 290: whether the password-free switch runs the installed
+            // VibeConsole, whichever build asks.
             out.push(crate::gamepad::driver_helper_line(
                 crate::gamepad::driver_helper_installed(),
                 || {
                     crate::gamepad::driver_helper_stale(
-                        &std::env::current_exe()?,
+                        &binary,
                         std::path::Path::new(crate::gamepad::HELPER_DIR),
                     )
                 },

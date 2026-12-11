@@ -408,9 +408,13 @@ trait Ui {
     fn driver_helper(&self) -> bool {
         false
     }
-    /// v7.9 ticket 278: whether its copy of VibeConsole differs from this one (contents).
+    /// v7.9 ticket 278: whether its copy of VibeConsole differs from the installed one.
     fn driver_helper_stale(&self) -> std::io::Result<bool> {
         Ok(false)
+    }
+    /// v7.9 ticket 290: why this program may not set up, refresh or remove the helper, if not.
+    fn installed_program(&self) -> std::io::Result<()> {
+        Ok(())
     }
     fn learn_knob(&mut self) -> Result<Option<Learned>> {
         Err("knob learning unavailable".into())
@@ -10428,8 +10432,14 @@ impl Ui for Terminal {
     }
     fn driver_helper_stale(&self) -> std::io::Result<bool> {
         crate::gamepad::driver_helper_stale(
-            &std::env::current_exe()?,
+            &crate::runtime::binary().map_err(|e| std::io::Error::other(e.to_string()))?,
             Path::new(crate::gamepad::HELPER_DIR),
+        )
+    }
+    fn installed_program(&self) -> std::io::Result<()> {
+        crate::gamepad::installed_program(
+            &std::env::current_exe()?,
+            &crate::runtime::binary().map_err(|e| std::io::Error::other(e.to_string()))?,
         )
     }
     fn test_rumble(&mut self, tuning: &mappings::Tuning) -> Result<String> {
@@ -15734,6 +15744,12 @@ fn light_rule_menu(ui: &mut impl Ui) -> Result<()> {
 fn driver_helper_menu(ui: &mut impl Ui) -> Result<()> {
     use crate::gamepad::{HELPER_DIR, HELPER_POLICY};
     const BACK: (&str, &str) = ("Back (discard: nothing changes)", "");
+    // v7.9 ticket 290: each action copies or names this program, so only the installed one.
+    if let Err(e) = ui.installed_program() {
+        let why = format!("Password-free switch: unavailable: {e}. Nothing was changed.");
+        choose(ui, &why, &strings(&["Back"]))?;
+        return Ok(());
+    }
     let stale = ui.driver_helper().then(|| ui.driver_helper_stale());
     // Review of ticket 278: unread, neither a refresh nor a remove of this program could run.
     if let Some(Err(e)) = &stale {
@@ -23828,6 +23844,8 @@ mod tests {
         helper_stale: bool,
         /// Review of ticket 278: the compare failed with this.
         helper_unread: Option<&'static str>,
+        /// v7.9 ticket 290: this isn't the installed VibeConsole, for this reason.
+        not_installed: Option<&'static str>,
         /// v7.8 ticket 20: transitions run after a save (the session releases held keys).
         applied: usize,
         /// v7.8 ticket 24: each Test rumble asked for (strength, length).
@@ -23842,6 +23860,10 @@ mod tests {
         }
         fn driver_helper(&self) -> bool {
             self.helper
+        }
+        fn installed_program(&self) -> std::io::Result<()> {
+            self.not_installed
+                .map_or(Ok(()), |e| Err(std::io::Error::other(e)))
         }
         fn driver_helper_stale(&self) -> std::io::Result<bool> {
             match self.helper_unread {
@@ -34582,6 +34604,45 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("restart it") && s.contains("Nothing was changed.")),
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 290: a VibeConsole that isn't the installed one (a development build) is told
+    /// why on the password-free row, whether the switch is set up, out of date or on, and
+    /// nothing runs: no setup, refresh or remove copies or names it.
+    #[test]
+    fn only_the_installed_vibeconsole_touches_the_driver_helper() {
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-290-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        for (helper, helper_stale) in [(false, false), (true, true), (true, false)] {
+            let mut keys = vec![Down; 8];
+            keys.push(Enter); // Xbox tuning
+            keys.extend(vec![Down; 8]);
+            keys.extend([Enter, Down, Down, Enter, Enter, Escape, Escape]);
+            let mut ui = Script {
+                keys: keys.into(),
+                driver: Some("xpad"),
+                helper,
+                helper_stale,
+                not_installed: Some(
+                    "this is /src/target/debug/vibeconsole, not the installed /h/.local/bin/vibeconsole; open the installed one",
+                ),
+                ..Default::default()
+            };
+            settings_menu(&mut ui, &path).unwrap();
+            assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+            assert!(ui.ran.is_empty(), "{:?}", ui.ran);
+            assert!(
+                ui.screens.iter().any(|s| s.contains(
+                    "Password-free switch: unavailable: this is /src/target/debug/vibeconsole"
+                ) && s.contains("Nothing was changed.")),
+                "helper {helper}, stale {helper_stale}"
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
