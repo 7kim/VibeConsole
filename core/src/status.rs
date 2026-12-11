@@ -551,10 +551,10 @@ pub fn orca_live_sessions(text: &str) -> Option<Vec<OrcaSession>> {
 fn orca_state(state: &str) -> Option<&'static str> {
     Some(match state {
         "working" | "thinking" | "running" => "thinking",
-        "waiting" | "blocked" | "needs-input" | "permission" => "needs-input",
+        "waiting" | "blocked" | "needs-input" => "needs-input",
         "done" | "finished" | "completed" => "finished",
         "idle" => "idle",
-        "needs-decision" => "needs-decision",
+        "needs-decision" | "permission" => "needs-decision",
         _ => return None,
     })
 }

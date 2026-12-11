@@ -2350,14 +2350,13 @@ fn is_orca_ide(path: &Path) -> bool {
 /// Orca's terminals as (agent, folder, handle), from `orca terminal list --json`. Only
 /// those three fields are read; previews and titles (which hold your text) are not.
 pub fn orca_terminals(json: &str) -> Result<Vec<(String, String, String)>> {
-    orca_terminals_for_pane(json, None)
+    orca_terminals_for_pane(&serde_json::from_str(json)?, None)
 }
 
 fn orca_terminals_for_pane(
-    json: &str,
+    value: &serde_json::Value,
     pane: Option<&str>,
 ) -> Result<Vec<(String, String, String)>> {
-    let value: serde_json::Value = serde_json::from_str(json)?;
     let list = value["result"]["terminals"]
         .as_array()
         .ok_or("Orca terminal list: unexpected reply")?;
@@ -2388,7 +2387,19 @@ fn orca_jump(
 ) -> Result<String> {
     let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     let reply = orca_reply(orca(&args(&["terminal", "list", "--json"])))?;
-    let terminals = orca_terminals_for_pane(&reply, pane)?;
+    let handle = orca_terminal_handle(&serde_json::from_str(&reply)?, agent, folder, pane)?;
+    orca(&args(&["terminal", "switch", "--terminal", &handle]))?;
+    Ok(format!("Orca: switched to {agent} in {folder}"))
+}
+
+/// Resolves a unique terminal, optionally requiring an exact local pane.
+pub fn orca_terminal_handle(
+    reply: &serde_json::Value,
+    agent: &str,
+    folder: &str,
+    pane: Option<&str>,
+) -> Result<String> {
+    let terminals = orca_terminals_for_pane(reply, pane)?;
     let mut matches = terminals
         .iter()
         .filter(|(a, f, _)| a == agent && f == folder);
@@ -2398,8 +2409,10 @@ fn orca_jump(
     if matches.next().is_some() {
         return Err(format!("Orca: more than one {agent} terminal in {folder}").into());
     }
-    orca(&args(&["terminal", "switch", "--terminal", handle]))?;
-    Ok(format!("Orca: switched to {agent} in {folder}"))
+    if handle.is_empty() || handle.starts_with('-') || handle.chars().any(char::is_control) {
+        return Err("Orca terminal list: invalid terminal handle".into());
+    }
+    Ok(handle.clone())
 }
 
 /// Orca writes its JSON refusal to stdout even when it exits unsuccessfully.
