@@ -755,6 +755,9 @@ struct Terminal {
     /// v7.9 ticket 106: whether Handy is running (`actions::handy_running`; tests fake it).
     handy_running: fn() -> Result<bool>,
     dictation_capture: Option<(Control, DictationCapture)>,
+    /// v7.9 ticket 253: the Listening notice Hold to talk showed, while it's held; cleared
+    /// on release and on every transition, and only when it is still the notice shown.
+    listening: Option<String>,
     /// Tests: act as a terminal run, though opened headless.
     #[cfg(test)]
     terminal_run: bool,
@@ -2237,6 +2240,7 @@ impl Terminal {
             #[cfg(test)]
             handy_running: || Ok(false),
             dictation_capture: None,
+            listening: None,
             #[cfg(test)]
             terminal_run: false,
             agent_places: Vec::new(),
@@ -5895,8 +5899,8 @@ impl Terminal {
                 .is_some_and(|(control, _)| *control == pad)
             {
                 self.stop_dictation(false);
-            } else if self.dictation_capture.is_none() && self.notice.contains("Listening…") {
-                self.notice.clear();
+            } else if self.dictation_capture.is_none() {
+                self.end_listening();
             }
             return Ok(());
         }
@@ -6015,6 +6019,7 @@ impl Terminal {
                 app.name()
             }
         );
+        self.listening = Some(self.notice.clone());
         if let Some(gamepad) = &mut self.gamepad
             && let Err(error) = gamepad.rumble(crate::status::Rumble::Short)
         {
@@ -6023,8 +6028,21 @@ impl Terminal {
         Ok(())
     }
 
+    /// v7.9 ticket 253: Hold to talk let go: its Listening notice goes, unless another
+    /// notice took its place.
+    fn end_listening(&mut self) {
+        if self
+            .listening
+            .take()
+            .is_some_and(|shown| shown == self.notice)
+        {
+            self.notice.clear();
+        }
+    }
+
     fn cancel_dictation(&mut self) {
         self.stop_dictation(true);
+        self.end_listening();
     }
 
     fn stop_dictation(&mut self, interrupted: bool) {
@@ -6060,9 +6078,8 @@ impl Terminal {
             );
             self.journal(&format!("Terminal run | {line}"));
             self.notice = line;
-        } else if self.notice.contains("Listening…") {
-            self.notice.clear();
         }
+        self.end_listening();
     }
     /// v7.9 ticket 33: why Hold to talk can't hold Flow's shortcut now, if it can't.
     fn talk_refused(&self) -> Option<String> {
@@ -42423,6 +42440,65 @@ mod tests {
         ui.tick().unwrap();
         assert_eq!(said(&ui)[2], "claude needs input");
         assert_eq!(said(&ui).len(), 3, "{:?}", said(&ui));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 253: the Listening notice is the session's own state, not found by its
+    /// text: it shows while Flow's shortcut is held, and is gone after release and after a
+    /// pause; a notice set by something else while held (even one that also says
+    /// "Listening…") stays after release.
+    #[test]
+    fn the_listening_notice_is_cleared_by_state_not_by_its_text() {
+        use crate::actions::Action;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-listening-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let pad = Control::from_note(10, 36).unwrap();
+        let talk = Mapping::new_action(pad, mappings::Input::Pad, Action::HoldToTalk).unwrap();
+        let mut config = mappings::Config::default();
+        config.mappings = vec![talk];
+        config.flow_shortcut = vec!["Ctrl".into(), "Shift".into()];
+        mappings::save_config(&path, &config).unwrap();
+        let mut ui = Terminal::open_mode(&path, true).unwrap();
+        ui.actions = crate::actions::Dispatcher::with(|action, _, _| {
+            panic!("Hold to talk runs no action: {action:?}")
+        });
+        ui.flow_running = || Ok(true);
+        ui.context_verified = true;
+        let start = |ui: &mut Terminal| {
+            ui.wanted_run = true;
+            ui.suspended = false;
+            ui.run_mappings = ui.context_mappings(&mappings::load_config(&path).unwrap().mappings);
+            ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
+            ui.reload_keyboard().unwrap();
+        };
+        let press = Event::Press(pad);
+        let release = Event::Release(pad, crate::ReleaseType::NoteOff);
+
+        // Held, then let go: shown, then gone.
+        start(&mut ui);
+        ui.handle_events(vec![press.clone()]).unwrap();
+        assert!(ui.notice.contains("Listening"), "{}", ui.notice);
+        ui.handle_events(vec![release.clone()]).unwrap();
+        assert_eq!(ui.notice, "");
+
+        // Held through a pause: gone after it, and not brought back by the late release.
+        ui.handle_events(vec![press.clone()]).unwrap();
+        ui.pause("test").unwrap();
+        assert!(!ui.notice.contains("Listening"), "{}", ui.notice);
+        ui.handle_events(vec![release.clone()]).unwrap();
+        assert!(!ui.notice.contains("Listening"), "{}", ui.notice);
+
+        // Another notice while held stays after release, whatever it says.
+        for other in ["Agent claude finished", "Listening… another notice"] {
+            start(&mut ui);
+            ui.handle_events(vec![press.clone()]).unwrap();
+            ui.notice = other.into();
+            ui.handle_events(vec![release.clone()]).unwrap();
+            assert_eq!(ui.notice, other);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
