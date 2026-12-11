@@ -7698,14 +7698,20 @@ impl Terminal {
         waiting
     }
 
-    fn waiting_herdr(&self) -> Option<&str> {
-        self.agent_states.iter().zip(&self.agent_places).find_map(
-            |((name, _, state), (host, _))| {
-                (*host == mappings::Host::Herdr
-                    && matches!(*state, "needs-input" | "needs-decision"))
-                .then_some(name.as_str())
-            },
-        )
+    /// v7.9 ticket 263: the agents waiting where answer mode can't reach them, by host, e.g.
+    /// "answering is unavailable on herdr (a, b) and app-server (c)"; None when none waits.
+    fn waiting_elsewhere(&self) -> Option<String> {
+        let hosts = [mappings::Host::Herdr, mappings::Host::AppServer].map(|host| {
+            let names = (self.agent_states.iter().zip(&self.agent_places))
+                .filter(|((_, _, state), (h, _))| {
+                    *h == host && matches!(*state, "needs-input" | "needs-decision")
+                })
+                .map(|((name, ..), _)| name.as_str())
+                .collect::<Vec<_>>();
+            (!names.is_empty()).then(|| format!("{} ({})", host.text(), names.join(", ")))
+        });
+        let hosts = hosts.into_iter().flatten().collect::<Vec<_>>();
+        (!hosts.is_empty()).then(|| format!("answering is unavailable on {}", hosts.join(" and ")))
     }
     /// v7.9 ticket 36: Answer the waiting agent: the one that needs the user most, or while
     /// answering, the next one waiting.
@@ -7727,9 +7733,9 @@ impl Terminal {
             None => match waiting.into_iter().next() {
                 Some(first) => first,
                 None => {
-                    self.notice = self.waiting_herdr().map_or_else(
+                    self.notice = self.waiting_elsewhere().map_or_else(
                         || "No agent is waiting".into(),
-                        |agent| format!("Answering {agent} is unavailable on herdr"),
+                        |elsewhere| format!("No tmux or Orca agent is waiting; {elsewhere}"),
                     );
                     return Ok(());
                 }
@@ -7984,13 +7990,14 @@ impl Terminal {
                     return Ok(());
                 }
             }
-            self.end_answer(match none {
-                true if self.waiting_herdr().is_some() => {
-                    "Answer mode ended: answering is unavailable on herdr"
+            let ended = match (none, self.waiting_elsewhere()) {
+                (true, Some(elsewhere)) => format!("Answer mode ended: {elsewhere}"),
+                (true, None) => "No agent waits any more: the controller is back".into(),
+                (false, _) => {
+                    "Answer mode ended: no waiting agent's terminal can be reached".into()
                 }
-                true => "No agent waits any more: the controller is back",
-                false => "Answer mode ended: no waiting agent's terminal can be reached",
-            })?;
+            };
+            self.end_answer(&ended)?;
             return Ok(());
         }
         let in_front = self.answer_in_front();
@@ -42601,6 +42608,41 @@ mod tests {
         assert!(ui.notice.contains("unavailable on herdr"), "{}", ui.notice);
         assert!(ui.answer.is_none());
         assert!(ui.script.as_ref().unwrap().ran.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 263: with no tmux or Orca agent waiting, Answer names each agent that waits
+    /// where answer mode can't reach it, by host; an agent that doesn't wait is never named.
+    /// With none waiting anywhere: "No agent is waiting".
+    #[test]
+    fn answer_mode_names_agents_waiting_where_it_cant_answer() {
+        let (dir, mut ui, _ran, _) = configure_session("answer-elsewhere");
+        ui.agent_states = vec![
+            ("codex".into(), "codex".into(), "needs-input"),
+            ("herdr-claude".into(), "claude".into(), "needs-decision"),
+            ("quiet".into(), "quiet".into(), "thinking"),
+            ("herdr-codex".into(), "codex2".into(), "needs-input"),
+        ];
+        ui.agent_places = vec![
+            (mappings::Host::AppServer, None),
+            (mappings::Host::Herdr, None),
+            (mappings::Host::AppServer, None),
+            (mappings::Host::Herdr, None),
+        ];
+        ui.script = Some(Play::default());
+        ui.answer_next().unwrap();
+        assert_eq!(
+            ui.notice,
+            "No tmux or Orca agent is waiting; answering is unavailable on herdr \
+             (herdr-claude, herdr-codex) and app-server (codex)"
+        );
+        assert!(ui.answer.is_none());
+        assert!(ui.script.as_ref().unwrap().ran.is_empty());
+        for (_, _, state) in &mut ui.agent_states {
+            *state = "idle";
+        }
+        ui.answer_next().unwrap();
+        assert_eq!(ui.notice, "No agent is waiting");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
