@@ -1122,7 +1122,13 @@ fn checklist(
         }
     }
     let dictation = first("Dictation app");
-    if dictation.starts_with(crate::mappings::Dictation::OpenWhispr.name()) {
+    if [
+        crate::mappings::Dictation::OpenWhispr,
+        crate::mappings::Dictation::Vocalinux,
+    ]
+    .iter()
+    .any(|app| dictation.starts_with(app.name()))
+    {
         let mark = if dictation.ends_with("(running)") {
             "🟢"
         } else if dictation.contains("unavailable:") {
@@ -1404,10 +1410,17 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 let running = match config.dictation {
                     crate::mappings::Dictation::Flow => crate::actions::flow_running(),
                     crate::mappings::Dictation::Handy => crate::actions::handy_running(),
-                    crate::mappings::Dictation::OpenWhispr => {
-                        crate::actions::openwhispr_owner(crate::gamepad::run_program())
-                            .map(|owner| owner.is_some())
-                    }
+                    crate::mappings::Dictation::OpenWhispr => crate::actions::bus_owner(
+                        crate::actions::OPENWHISPR_BUS,
+                        crate::gamepad::run_program(),
+                    )
+                    .map(|owner| owner.is_some()),
+                    // v7.9 ticket 109: running with External Activation on owns its bus name.
+                    crate::mappings::Dictation::Vocalinux => crate::actions::bus_owner(
+                        crate::actions::VOCALINUX_BUS,
+                        crate::gamepad::run_program(),
+                    )
+                    .map(|owner| owner.is_some()),
                 };
                 out.push(dictation_line(config.dictation, running));
             }
@@ -1700,6 +1713,9 @@ fn controllers_line(controllers: std::result::Result<&[ControllerConnection], &S
     format!("Xbox controllers: {report}")
 }
 
+/// v7.9 ticket 109: Vocalinux's bus name unowned: External Activation is off (or it isn't running).
+pub(crate) const VOCALINUX_OFF: &str =
+    "unavailable: turn on External Activation in Vocalinux (Settings → Shortcuts)";
 /// v7.9 ticket 106: doctor's line for the app Hold to talk drives.
 fn dictation_line(app: crate::mappings::Dictation, running: Result<bool>) -> String {
     let name = app.name();
@@ -1707,6 +1723,9 @@ fn dictation_line(app: crate::mappings::Dictation, running: Result<bool>) -> Str
         Ok(true) => format!("Dictation app: {name} (running)"),
         Ok(false) if app == crate::mappings::Dictation::OpenWhispr => {
             format!("Dictation app: {name} · process: unavailable: {name} isn't running")
+        }
+        Ok(false) if app == crate::mappings::Dictation::Vocalinux => {
+            format!("Dictation app: {name} · process: {VOCALINUX_OFF}")
         }
         Ok(false) => {
             format!("Dictation app: {name} isn't running; Hold to talk is refused until it is")
@@ -1913,13 +1932,18 @@ mod tests {
             dictation_line(Flow, Ok(false)).starts_with("Dictation app: Wispr Flow isn't running")
         );
         assert!(dictation_line(Handy, Err("no /proc".into())).contains("process: "));
-        let unowned = crate::actions::openwhispr_owner(|args| {
+        let unowned = crate::actions::bus_owner(crate::actions::OPENWHISPR_BUS, |args| {
             assert_eq!(args.last(), Some(&"com.openwhispr.App"));
             Err("gdbus: Error: GDBus.Error:org.freedesktop.DBus.Error.NameHasNoOwner: The name does not have an owner".into())
         }).map(|owner| owner.is_some());
         assert_eq!(
             dictation_line(crate::mappings::Dictation::OpenWhispr, unowned),
             "Dictation app: OpenWhispr · process: unavailable: OpenWhispr isn't running"
+        );
+        // v7.9 ticket 109: Vocalinux's bus name unowned: External Activation is off.
+        assert_eq!(
+            dictation_line(crate::mappings::Dictation::Vocalinux, Ok(false)),
+            "Dictation app: Vocalinux · process: unavailable: turn on External Activation in Vocalinux (Settings → Shortcuts)"
         );
     }
     /// v7.9 ticket 86: `doctor --all` keeps every tool's hooks line and says when its program

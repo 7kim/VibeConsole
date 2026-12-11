@@ -16,8 +16,8 @@ pub const VERSION: u64 = 1;
 /// `flow_shortcut`, Wispr Flow's push-to-talk shortcut; older files have none recorded. v4
 /// (v7.9 ticket 36) adds `tmux_app`, the app tmux agents are shown in; older files have none.
 /// v5 (v7.9 ticket 106) adds `dictation`, the app Hold to talk drives; older files: Wispr Flow.
-/// v6 (v7.9 ticket 108) adds OpenWhispr to the dictation app choices.
-pub const SETTINGS_VERSION: u64 = 6;
+/// v6 (v7.9 ticket 108) adds OpenWhispr to the dictation app choices; v7 (ticket 109) Vocalinux.
+pub const SETTINGS_VERSION: u64 = 7;
 /// v7.7 ticket 209: lights.json's own version: 2 holds the keyboard RGB brightness per
 /// state; a version 1 file's single brightness loads into all four. Ticket 212: 3 holds
 /// `rgb_in_step`; older files load it on (the shipped default). Ticket 237: 4 holds
@@ -767,7 +767,8 @@ fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
     let version = at.int::<u64>("version")?;
     let dictations = mappings::Dictation::ALL.map(|d| (d.word(), d));
     config.dictation = match version {
-        6.. => at.pick("dictation", &dictations)?,
+        7.. => at.pick("dictation", &dictations)?,
+        6 => at.pick("dictation", &dictations[..3])?,
         5 => at.pick("dictation", &dictations[..2])?,
         _ => mappings::Dictation::Flow,
     };
@@ -3044,9 +3045,25 @@ mod tests {
                 "version",
             ),
             (
-                good.replace("\"version\": 6", "\"version\": 5").replace(
+                good.replace(
+                    &format!("\"version\": {SETTINGS_VERSION}"),
+                    "\"version\": 5",
+                )
+                .replace(
                     "\"dictation\": \"wispr-flow\"",
                     "\"dictation\": \"openwhispr\"",
+                ),
+                "dictation",
+            ),
+            // v7.9 ticket 109: Vocalinux needs settings v7.
+            (
+                good.replace(
+                    &format!("\"version\": {SETTINGS_VERSION}"),
+                    "\"version\": 6",
+                )
+                .replace(
+                    "\"dictation\": \"wispr-flow\"",
+                    "\"dictation\": \"vocalinux\"",
                 ),
                 "dictation",
             ),
