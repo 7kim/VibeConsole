@@ -19524,7 +19524,7 @@ fn fedora_system(
         ui,
         stars,
         17,
-        "Fedora System. Each runs one fixed command; updates and suspend fire after a one-second hold.",
+        "Fedora System. Each runs one fixed command; updates, suspend, shut down, restart and log out fire after a one-second hold, and the last three then ask GNOME to confirm.",
         rows,
         at,
     )?
@@ -35854,12 +35854,39 @@ mod tests {
             matches!(&m.action, Action::Command { line, .. } if line == "sudo dnf upgrade --refresh")
         });
         assert!(update.is_some_and(|m| m.risky), "System update is held");
-        // v7.9 ticket 79: Empty trash (row 15: two updates, 13 fixed) is held, never asked.
-        let mut keys = family(15);
+        // v7.9 ticket 241: Shut down, Restart and Log out (rows 4–6) are held, never asked,
+        // and survive a reload.
+        for (row, (pad, action)) in [
+            (46, System::ShutDown),
+            (47, System::Restart),
+            (48, System::LogOut),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut keys = family(4 + row);
+            keys.extend([Down, Enter]); // save and finish
+            let mut ui = Script {
+                keys: keys.into(),
+                pads: [Control::from_note(10, pad).unwrap()].into(),
+                ..Default::default()
+            };
+            let mut current = mappings::load(&path).unwrap();
+            configure(&mut ui, &path, &mut current).unwrap();
+            assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
+            assert!(!ui.screens.iter().any(|s| s.starts_with("Fire when")));
+            let saved = mappings::load(&path)
+                .unwrap()
+                .into_iter()
+                .find(|m| m.action == Action::System(action.clone()));
+            assert!(saved.is_some_and(|m| m.risky), "{action:?} is held");
+        }
+        // v7.9 ticket 79: Empty trash (row 18: two updates, 16 fixed) is held, never asked.
+        let mut keys = family(18);
         keys.extend([Down, Enter]); // save and finish
         let mut ui = Script {
             keys: keys.into(),
-            pads: [Control::from_note(10, 46).unwrap()].into(),
+            pads: [Control::from_note(10, 49).unwrap()].into(),
             ..Default::default()
         };
         let mut current = mappings::load(&path).unwrap();
@@ -36332,7 +36359,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mappings.tsv");
         mappings::save(&path, &[]).unwrap();
-        let rows = 2 + 14 + 1; // updates, fixed actions, Settings panel
+        let rows = 2 + 17 + 1; // updates, fixed actions (and Empty trash), Settings panel
         let pick = |row: usize, after: &[Key]| {
             let mut keys = vec![Enter];
             keys.extend(vec![Down; 13]); // Fedora System
@@ -38556,6 +38583,113 @@ mod tests {
             &ran.recv_timeout(Duration::from_secs(2)).unwrap(),
             &steps[0]
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 241: Shut down, Restart, Log out and a saved sequence holding Shut down:
+    /// taps and early releases ask for nothing; a full one-second hold asks once each.
+    #[test]
+    fn ending_the_session_is_asked_only_after_a_one_second_hold() {
+        use crate::actions::{Action, Step, System};
+        let dir = std::env::temp_dir().join(format!("vibeconsole-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let pads = [36, 37, 38, 39].map(|n| Control::from_note(10, n).unwrap());
+        let mut config = mappings::Config::default();
+        config.step_sequences = vec![(
+            "bye".into(),
+            vec![Step::Do(Action::System(System::ShutDown))],
+        )];
+        let actions = [
+            Action::System(System::ShutDown),
+            Action::System(System::Restart),
+            Action::System(System::LogOut),
+            Action::Sequence(vec![Step::Run("bye".into())]),
+        ];
+        config.mappings = pads
+            .iter()
+            .zip(&actions)
+            .map(|(pad, action)| {
+                let mut m =
+                    Mapping::new_action(*pad, mappings::Input::Pad, action.clone()).unwrap();
+                m.risky = true;
+                m
+            })
+            .collect();
+        mappings::save_config(&path, &config).unwrap();
+        let mut ui = Terminal::open_mode(&path, true).unwrap();
+        let (sent, ran) = std::sync::mpsc::channel();
+        ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
+            sent.send(action.clone()).unwrap();
+            Ok("done".into())
+        });
+        ui.run_mappings = ui.context_mappings(&mappings::load_config(&path).unwrap().mappings);
+        let mut output = crate::keyboard::Output::recording(&ui.run_mappings).unwrap();
+        output.keyboard.resume();
+        ui.output = Some(output);
+        ui.wanted_run = true;
+        ui.suspended = false;
+        let nothing = |ran: &std::sync::mpsc::Receiver<Action>| {
+            assert!(
+                ran.recv_timeout(Duration::from_millis(200)).is_err(),
+                "nothing asked"
+            );
+        };
+        let press = |ui: &mut Terminal| {
+            ui.handle_events(pads.iter().map(|p| Event::Press(*p)).collect())
+                .unwrap()
+        };
+        let release = |ui: &mut Terminal| {
+            ui.handle_events(
+                pads.iter()
+                    .map(|p| Event::Release(*p, crate::ReleaseType::NoteOff))
+                    .collect(),
+            )
+            .unwrap()
+        };
+        // The session's own tick: holds that reached a second fire.
+        let tick = |ui: &mut Terminal| {
+            let due = ui.output.as_mut().unwrap().fire_due().unwrap();
+            for (pad, active) in due {
+                ui.transition(pad, active).unwrap();
+            }
+        };
+        // Taps: nothing, and each says to hold it.
+        for pad in pads {
+            ui.handle_events(vec![
+                Event::Press(pad),
+                Event::Release(pad, crate::ReleaseType::NoteOff),
+            ])
+            .unwrap();
+            assert!(ui.notice.contains(": hold 1 s to run "), "{}", ui.notice);
+        }
+        tick(&mut ui);
+        nothing(&ran);
+        // Let go at half a second: nothing, even once a second has passed.
+        press(&mut ui);
+        std::thread::sleep(Duration::from_millis(500));
+        tick(&mut ui);
+        release(&mut ui);
+        std::thread::sleep(Duration::from_millis(600));
+        tick(&mut ui);
+        nothing(&ran);
+        // Held a full second: each asks once, and letting go asks nothing more.
+        press(&mut ui);
+        std::thread::sleep(Duration::from_millis(1100));
+        tick(&mut ui);
+        tick(&mut ui);
+        release(&mut ui);
+        let mut asked: Vec<Action> = (0..4)
+            .map(|_| ran.recv_timeout(Duration::from_secs(2)).unwrap())
+            .collect();
+        nothing(&ran);
+        // The saved sequence reaches the worker with its steps filled in.
+        let mut want = actions.to_vec();
+        want[3] = Action::Sequence(vec![Step::Do(Action::System(System::ShutDown))]);
+        asked.sort_by_key(|a| a.encode());
+        want.sort_by_key(|a| a.encode());
+        assert_eq!(asked, want);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

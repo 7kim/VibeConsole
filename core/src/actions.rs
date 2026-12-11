@@ -562,6 +562,10 @@ pub const SETTINGS_PANELS: [&str; 27] = [
 pub enum System {
     Lock,
     Suspend,
+    /// v7.9 ticket 241: GNOME's own power-off, restart and log-out confirmations.
+    ShutDown,
+    Restart,
+    LogOut,
     Screenshot,
     DoNotDisturb(bool),
     NightLight(bool),
@@ -617,9 +621,12 @@ pub fn controller_address(sys: &Path) -> Result<String> {
 }
 impl System {
     /// Every action but the panel (its rows follow these in Configure).
-    pub const FIXED: [System; 13] = [
+    pub const FIXED: [System; 16] = [
         Self::Lock,
         Self::Suspend,
+        Self::ShutDown,
+        Self::Restart,
+        Self::LogOut,
         Self::Screenshot,
         Self::DoNotDisturb(true),
         Self::DoNotDisturb(false),
@@ -640,6 +647,9 @@ impl System {
         match self {
             Self::Lock => "lock".into(),
             Self::Suspend => "suspend".into(),
+            Self::ShutDown => "shut-down".into(),
+            Self::Restart => "restart".into(),
+            Self::LogOut => "log-out".into(),
             Self::Screenshot => "screenshot".into(),
             Self::DoNotDisturb(on) => format!("do-not-disturb-{}", Self::on(*on)),
             Self::NightLight(on) => format!("night-light-{}", Self::on(*on)),
@@ -693,6 +703,9 @@ impl System {
         match self {
             Self::Lock => "Lock screen".into(),
             Self::Suspend => "Suspend (hold 1 second)".into(),
+            Self::ShutDown => "Shut down (hold 1 second, then confirm)".into(),
+            Self::Restart => "Restart (hold 1 second, then confirm)".into(),
+            Self::LogOut => "Log out (hold 1 second, then confirm)".into(),
             Self::Screenshot => "Screenshot (the Print key)".into(),
             Self::DoNotDisturb(o) => format!("Do Not Disturb {}", on(*o)),
             Self::NightLight(o) => format!("Night light {}", on(*o)),
@@ -713,7 +726,15 @@ impl System {
     /// Risky: fires only after a one-second hold (suspend).
     pub fn risky(&self) -> bool {
         // v7.9 ticket 79: Empty trash too (the user's choice).
-        matches!(self, Self::Suspend | Self::ControllerOff | Self::EmptyTrash)
+        matches!(
+            self,
+            Self::Suspend
+                | Self::ShutDown
+                | Self::Restart
+                | Self::LogOut
+                | Self::ControllerOff
+                | Self::EmptyTrash
+        )
     }
     /// The program and its single arguments; None for the screenshot (a key, not a program).
     pub fn command(&self) -> Option<(&'static str, Vec<String>)> {
@@ -738,6 +759,11 @@ impl System {
                 ]),
             ),
             Self::Suspend => ("systemctl", strings(&["suspend"])),
+            // v7.9 ticket 241: GNOME asks the user and honours inhibitors and authorization;
+            // never --force or --no-prompt, and no fallback to systemctl.
+            Self::ShutDown => ("gnome-session-quit", strings(&["--power-off"])),
+            Self::Restart => ("gnome-session-quit", strings(&["--reboot"])),
+            Self::LogOut => ("gnome-session-quit", strings(&["--logout"])),
             Self::Screenshot => return None,
             // Banners off is Do Not Disturb on.
             Self::DoNotDisturb(on) => {
@@ -797,7 +823,7 @@ pub fn system_at(
     if !installed(program) {
         return Err(format!("{}: unavailable: {program} isn't installed", action.label()).into());
     }
-    run(program, &args).map_err(|e| format!("{}: {e}", action.label()))?;
+    run(program, &args).map_err(|e| format!("{}: process: {e}", action.label()))?;
     Ok(format!("{}: done", action.label()))
 }
 /// A program found on PATH (an absolute PATH entry holding an executable file of that name).
@@ -832,7 +858,8 @@ impl Action {
             action => action.holds_sequence(),
         }
     }
-    /// A step that makes its sequence held too: Suspend, Controller off, Empty trash and the
+    /// A step that makes its sequence held too: Suspend, Shut down, Restart, Log out,
+    /// Controller off, Empty trash and the
     /// two ready-made updates (v7.9 ticket 82). Other commands as steps stay opt-in (ticket 79).
     pub fn holds_sequence(&self) -> bool {
         match self {
@@ -5845,6 +5872,10 @@ mod tests {
             let expect = |p: &str, a: &[&str]| (p.to_owned(), strings(a));
             let want = match &action {
                 System::Suspend => Some(expect("systemctl", &["suspend"])),
+                // v7.9 ticket 241: GNOME's own confirmation, inhibitors honoured (no --force).
+                System::ShutDown => Some(expect("gnome-session-quit", &["--power-off"])),
+                System::Restart => Some(expect("gnome-session-quit", &["--reboot"])),
+                System::LogOut => Some(expect("gnome-session-quit", &["--logout"])),
                 System::DoNotDisturb(true) => Some(expect(
                     "gsettings",
                     &[
@@ -5908,6 +5939,50 @@ mod tests {
         assert!(Action::parse("system:settings-../../etc").is_err());
         assert!(Action::parse("system:reboot").is_err());
         assert!(System::Suspend.risky() && !System::Lock.risky());
+    }
+
+    /// v7.9 ticket 241: Shut down, Restart and Log out are risky (one-second hold, also as a
+    /// sequence step) and only ask GNOME to confirm; a failed or missing confirmation names
+    /// the stage and never falls back to an immediate command.
+    #[test]
+    fn ending_the_session_asks_gnome_to_confirm_and_never_falls_back() {
+        for action in [System::ShutDown, System::Restart, System::LogOut] {
+            assert!(action.risky(), "{action:?}");
+            assert!(Action::System(action.clone()).must_hold(), "{action:?}");
+            assert!(
+                Action::Sequence(vec![Step::Do(Action::System(action.clone()))]).must_hold(),
+                "{action:?}"
+            );
+            let ran = std::cell::RefCell::new(Vec::new());
+            let error = system(
+                &action,
+                |_| true,
+                |p, a| {
+                    ran.borrow_mut().push((p.to_owned(), a.to_vec()));
+                    Err("exit status 1".into())
+                },
+                &|_| panic!("no keys"),
+            )
+            .unwrap_err()
+            .to_string();
+            assert_eq!(ran.borrow().len(), 1, "no fallback: {:?}", ran.borrow());
+            assert!(
+                error.starts_with(&format!("{}: process: ", action.label())),
+                "{error}"
+            );
+            let error = system(&action, |_| false, |_, _| panic!("must not run"), &|_| {
+                Ok(())
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("unavailable: gnome-session-quit isn't installed"),
+                "{error}"
+            );
+        }
+        assert_eq!(System::parse("shut-down").unwrap(), System::ShutDown);
+        assert_eq!(System::parse("restart").unwrap(), System::Restart);
+        assert_eq!(System::parse("log-out").unwrap(), System::LogOut);
     }
 
     /// v7.8 ticket 14: a browser's keys go only to that browser when it is focused; another
