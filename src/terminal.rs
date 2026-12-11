@@ -6809,7 +6809,13 @@ impl Terminal {
         let (agent, session) = match target {
             crate::actions::Target::Agent(agent) => (
                 agent.clone(),
-                (state.ok()).and_then(|d| crate::status::last_session_in(&d, agent)),
+                (state.ok()).and_then(|d| {
+                    // v7.9 ticket 268: an Orca agent's, by its one live pane.
+                    crate::status::last_session_in(&d, agent).or_else(|| {
+                        let (pane, _) = self.orca_places.get(agent)?.live()?;
+                        crate::status::orca_last_session_in(&d, &pane.pane, &pane.kind)
+                    })
+                }),
             ),
             focused => (focused.description(), None),
         };
@@ -46043,6 +46049,99 @@ mod tests {
         );
         assert!(ui.run_mappings.iter().all(|m| m.control != once));
         assert!(prompts.join("review").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 268: a single-use prompt sent to an Orca agent gets a note naming the
+    /// session its hook last reported from the agent's one live pane; with its pane not
+    /// resolved to one live pane, the note says none.
+    #[test]
+    fn a_single_use_prompt_to_an_orca_agent_notes_its_session() {
+        use crate::actions::{Action, Target};
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-once-orca-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("mappings.tsv");
+        let prompts = dir.join("prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::create_dir_all(dir.join("run")).unwrap();
+        let pane = "2e1aac90-8d65:50c453b6-04fe";
+        // Hook session files as `agent-event` writes them: state, pid, kind, cwd, pane.
+        for (id, kind, at) in [
+            ("c7e1-orca", "claude", pane),
+            ("other", "claude", "1111:2222"),
+        ] {
+            let line = format!("finished\t0\t{kind}\t/work/api\t{at}\n");
+            std::fs::write(dir.join(format!("run/session-{id}")), line).unwrap();
+        }
+        let pads = [36, 37].map(|n| Control::from_note(10, n).unwrap());
+        let mut config = mappings::Config::default();
+        let mut agent = mappings::Agent::new("orca-claude", "claude", "claude").unwrap();
+        agent.host = mappings::Host::Orca;
+        config.agents = vec![agent];
+        for (pad, file) in pads.iter().zip(["fix-bug", "plan"]) {
+            std::fs::write(prompts.join(file), "Do it.\n").unwrap();
+            let action = Action::Prompt {
+                file: file.into(),
+                target: Target::Agent("orca-claude".into()),
+                enter: true,
+            };
+            config
+                .mappings
+                .push(Mapping::new_action(*pad, mappings::Input::Pad, action).unwrap());
+        }
+        config.single_use = vec!["fix-bug".into(), "plan".into()];
+        mappings::save_config(&path, &config).unwrap();
+        let mut ui = Terminal::open_mode(&path, true).unwrap();
+        ui.lookup_home = Some(dir.clone());
+        ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the places set here
+        let live = crate::status::OrcaSession {
+            kind: "claude".into(),
+            workspace: "/work/api".into(),
+            project: "api".into(),
+            pane: pane.into(),
+            state: "finished",
+        };
+        ui.orca_places
+            .insert("orca-claude".into(), OrcaPlace::Live(live, None));
+        let (sent, ran) = std::sync::mpsc::channel();
+        ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
+            sent.send(action.clone()).unwrap();
+            Ok("Prompt sent to orca-claude".into())
+        });
+        ui.context_verified = true;
+        ui.wanted_run = true;
+        ui.suspended = false;
+        ui.run_mappings = ui.context_mappings(&mappings::load_config(&path).unwrap().mappings);
+        ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
+        ui.reload_keyboard().unwrap();
+        let send = |ui: &mut Terminal, pad: Control, file: &str| {
+            ui.handle_events(vec![
+                Event::Press(pad),
+                Event::Release(pad, crate::ReleaseType::NoteOff),
+            ])
+            .unwrap();
+            ran.recv_timeout(Duration::from_secs(2)).expect("sent");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while ui.actions.busy() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            ui.take_results();
+            std::fs::read_to_string(prompts.join("done/notes").join(file)).unwrap()
+        };
+        let note = send(&mut ui, pads[0], "fix-bug");
+        assert!(
+            note.contains("Sent to: orca-claude") && note.contains("Session: c7e1-orca"),
+            "{note}"
+        );
+        // Two live panes matched: which is its can't be told, so no session is named.
+        ui.orca_places.insert(
+            "orca-claude".into(),
+            OrcaPlace::Several(vec!["/a".into(), "/b".into()]),
+        );
+        let note = send(&mut ui, pads[1], "plan");
+        assert!(note.contains("Session: none"), "{note}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

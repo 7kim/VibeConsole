@@ -179,6 +179,27 @@ pub fn last_session_in(dir: &Path, agent: &str) -> Option<String> {
     Some(text.trim_end().to_owned()).filter(|id| valid_session_id(id))
 }
 
+/// v7.9 ticket 268: the session id an Orca-hosted agent's hook last reported from `pane` (its
+/// one live Orca pane, resolved by the caller) as program `kind`: the newest session file
+/// naming both. Orca agents carry no `VIBECONSOLE_AGENT`, so nothing is kept by their name;
+/// their hook's session file already holds the pane. None when no event names that pane.
+pub fn orca_last_session_in(dir: &Path, pane: &str, kind: &str) -> Option<String> {
+    if !valid_pane(pane) {
+        return None;
+    }
+    (std::fs::read_dir(dir).ok()?.flatten())
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let id = (name.strip_prefix("session-")).filter(|id| valid_session_id(id))?;
+            let text = std::fs::read_to_string(entry.path()).ok()?;
+            let fields = text.trim_end_matches('\n').split('\t').collect::<Vec<_>>();
+            (fields.len() == 5 && fields[2] == kind && fields[4] == pane).then_some(())?;
+            Some((entry.metadata().ok()?.modified().ok()?, id.to_owned()))
+        })
+        .max()
+        .map(|(_, id)| id)
+}
+
 /// v7.9 ticket 261: the tmux pane (`%N`) a named agent's own hook last ran in, kept so
 /// answer mode sends keys to it even after the user split the agent's window.
 fn keep_pane(dir: &Path, agent: &str, pane: &str) -> Result<()> {
@@ -2368,6 +2389,52 @@ mod tests {
         assert!(keep_last_session(&dir, "claude", "a/b").is_err());
         assert!(keep_last_session(&dir, "../x", "ok").is_err());
         assert_eq!(last_session_in(&dir, "../x"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// v7.9 ticket 268: an Orca agent's hook event (its pane in ORCA_AGENT_PANE) leaves its
+    /// session id findable by that pane and program, the latest event's when several; an
+    /// event from another pane or program, or with no pane, is never found for it.
+    #[test]
+    fn an_orca_agents_last_session_is_found_by_its_pane() {
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-orca-last-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pane = "2e1aac90-8d65:50c453b6-04fe";
+        let event = |id: &str| format!(r#"{{"session_id": "{id}", "cwd": "/work/api"}}"#);
+        let report = |id: &str, kind: &str, pane: Option<&str>| {
+            session_report_at(&dir, &event(id), "thinking", 0, kind, pane).unwrap()
+        };
+        assert_eq!(orca_last_session_in(&dir, pane, "claude"), None);
+        report("old-1", "claude", Some(pane));
+        // Older on disk than the next event, whatever the clock's resolution.
+        let old = std::fs::File::options()
+            .write(true)
+            .open(dir.join("session-old-1"))
+            .unwrap();
+        old.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+            .unwrap();
+        report("new-2", "claude", Some(pane));
+        report("codex-3", "codex", Some(pane));
+        report("other-4", "claude", Some("2e1aac90-8d65:ffff"));
+        report("bare-5", "claude", None);
+        assert_eq!(
+            orca_last_session_in(&dir, pane, "claude").as_deref(),
+            Some("new-2")
+        );
+        assert_eq!(
+            orca_last_session_in(&dir, pane, "codex").as_deref(),
+            Some("codex-3")
+        );
+        assert_eq!(
+            orca_last_session_in(&dir, "1111:2222", "claude"),
+            None,
+            "no event there"
+        );
+        assert_eq!(
+            orca_last_session_in(&dir, "", "claude"),
+            None,
+            "no pane: never the bare one"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// v7.9 ticket 261: the pane a named agent's own hook ran in is kept and read back; a
