@@ -31001,7 +31001,7 @@ mod tests {
     /// (MIDI note-on and note-off bytes, as the Akai sends them) fires each once and only its
     /// own; a pad with one action still fires on the note-on, before any tick; hit hard, its
     /// tap is the hard press and its hold the hold; no Xbox controller is open, so the saved
-    /// times decide.
+    /// times decide. Ticket 276: the same when the release is a note-on at velocity 0.
     #[test]
     fn an_akai_pads_tap_hold_and_double_tap_fire_in_a_running_session() {
         use crate::gamepad::{Press, with_press};
@@ -31050,20 +31050,23 @@ mod tests {
         let recorded = &ui.output.as_ref().unwrap().recorded[before..];
         assert_eq!(recorded.first(), Some(&(K::KEY_DOWN, true)));
         ui.midi_message([0x89, down.id, 0]).unwrap();
-        assert_eq!(gesture(&mut ui, &[(on, 50), (off, 0)]), [K::KEY_F5]);
-        assert_eq!(gesture(&mut ui, &[(on, 500), (off, 0)]), [K::KEY_F6]);
-        let double = [(on, 50), (off, 100), (on, 50), (off, 0)];
-        assert_eq!(
-            gesture(&mut ui, &double),
-            [K::KEY_F7],
-            "the double-tap, not the tap"
-        );
-        // Hit hard: its tap is the hard press; held, the hold; no hard press then.
-        let hit = [0x99, 40, 127];
-        assert_eq!(gesture(&mut ui, &[(hit, 50), (off, 0)]), [K::KEY_F8]);
-        assert_eq!(gesture(&mut ui, &[(hit, 500), (off, 0)]), [K::KEY_F6]);
-        // A note-off with no note-on seen does nothing.
-        assert!(gesture(&mut ui, &[(off, 0)]).is_empty());
+        // Ticket 276: the same with the release as a note-on at velocity 0.
+        for off in [off, [0x99, 40, 0]] {
+            assert_eq!(gesture(&mut ui, &[(on, 50), (off, 0)]), [K::KEY_F5]);
+            assert_eq!(gesture(&mut ui, &[(on, 500), (off, 0)]), [K::KEY_F6]);
+            let double = [(on, 50), (off, 100), (on, 50), (off, 0)];
+            assert_eq!(
+                gesture(&mut ui, &double),
+                [K::KEY_F7],
+                "the double-tap, not the tap ({off:x?})"
+            );
+            // Hit hard: its tap is the hard press; held, the hold; no hard press then.
+            let hit = [0x99, 40, 127];
+            assert_eq!(gesture(&mut ui, &[(hit, 50), (off, 0)]), [K::KEY_F8]);
+            assert_eq!(gesture(&mut ui, &[(hit, 500), (off, 0)]), [K::KEY_F6]);
+            // A release with no note-on seen does nothing.
+            assert!(gesture(&mut ui, &[(off, 0)]).is_empty());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
