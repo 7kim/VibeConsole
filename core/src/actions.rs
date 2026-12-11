@@ -6297,6 +6297,140 @@ mod tests {
         assert!(System::ControllerOff.risky());
         std::fs::remove_dir_all(root).unwrap();
     }
+    /// v7.9 ticket 255: each of the four prompt kinds (a saved prompt or a step's own text, to
+    /// an agent or the focused window) is fired as a pad fires it, through stand-in `wl-paste`,
+    /// `wl-copy`, `tmux` and `systemd-run`: `${SELECTION}` and `${CLIPBOARD}` are filled in
+    /// what reached the agent or the clipboard, the copied text is put back after a paste, and
+    /// an empty selection sends nothing.
+    #[test]
+    fn every_prompt_kind_fills_in_the_selection_and_clipboard() {
+        use evdev::KeyCode as K;
+        let root = std::env::temp_dir().join(format!("vibeconsole-kinds-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _stand_in = crate::StandIn::set(&root);
+        let r = root.display();
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for (name, script) in [
+            (
+                "wl-paste",
+                format!(
+                    "case \"$*\" in *--primary*) cat '{r}/primary';; *) cat '{r}/clipboard';; esac"
+                ),
+            ),
+            (
+                "wl-copy",
+                format!("n=$(ls '{r}/copies' | wc -l); cat > '{r}/copies/'$n"),
+            ),
+            (
+                "tmux",
+                format!(
+                    "case \"$1\" in has-session) ;; list-windows) printf '@7\\tclaude\\n';; \
+                     load-buffer) cat \"$4\" > '{r}/agent';; *) echo \"$*\" >> '{r}/tmux.log';; esac"
+                ),
+            ),
+            (
+                "systemd-run",
+                format!(
+                    "while [ \"$1\" != -- ]; do shift; done; shift; p=$1; shift; exec sh '{r}/bin/'$p \"$@\""
+                ),
+            ),
+        ] {
+            fs::write(bin.join(name), script).unwrap();
+        }
+        let config_path = crate::mappings::config_path().unwrap();
+        assert!(config_path.starts_with(&root), "{config_path:?}");
+        let mut config = crate::mappings::Config::default();
+        config.agents = vec![crate::mappings::Agent::new("claude", "claude", "claude").unwrap()];
+        crate::mappings::save_config(&config_path, &config).unwrap();
+        let prompts = prompts_dir().unwrap();
+        fs::create_dir_all(&prompts).unwrap();
+        fs::write(
+            prompts.join("ask"),
+            "Explain ${SELECTION} like ${CLIPBOARD}",
+        )
+        .unwrap();
+        fs::write(root.join("clipboard"), "a pirate").unwrap();
+        let own = "Own: ${SELECTION} like ${CLIPBOARD}".to_owned();
+        let saved = |target| Action::Prompt {
+            file: "ask".into(),
+            target,
+            enter: true,
+        };
+        let edited = |target| Action::PromptOwn {
+            file: "ask".into(),
+            target,
+            enter: true,
+            text: own.clone(),
+        };
+        let agent = || Target::Agent("claude".into());
+        let focused = || Target::Focused { shift: false };
+        for (action, says) in [
+            (saved(agent()), "Explain"),
+            (edited(agent()), "Own:"),
+            (saved(focused()), "Explain"),
+            (edited(focused()), "Own:"),
+        ] {
+            for primary in ["this regex", ""] {
+                for out in ["agent", "copies", "tmux.log"] {
+                    let _ = fs::remove_file(root.join(out));
+                    let _ = fs::remove_dir_all(root.join(out));
+                }
+                fs::create_dir_all(root.join("copies")).unwrap();
+                fs::write(root.join("primary"), primary).unwrap();
+                let taps = std::cell::RefCell::new(Vec::new());
+                let done = perform(&action, None, &|| false, &|keys| {
+                    taps.borrow_mut().push(keys);
+                    Ok(())
+                });
+                let copies: Vec<String> = (0..fs::read_dir(root.join("copies")).unwrap().count())
+                    .map(|n| fs::read_to_string(root.join(format!("copies/{n}"))).unwrap())
+                    .collect();
+                let to_agent = fs::read_to_string(root.join("agent")).ok();
+                if primary.is_empty() {
+                    let error = done.unwrap_err().to_string();
+                    assert!(
+                        error.contains("the selection is empty; nothing sent"),
+                        "{action:?}: {error}"
+                    );
+                    assert_eq!((to_agent, copies.len(), taps.borrow().len()), (None, 0, 0));
+                    continue;
+                }
+                let filled = format!("{says} this regex like a pirate");
+                done.unwrap_or_else(|e| panic!("{action:?}: {e}"));
+                if matches!(
+                    action,
+                    Action::Prompt {
+                        target: Target::Agent(_),
+                        ..
+                    } | Action::PromptOwn {
+                        target: Target::Agent(_),
+                        ..
+                    }
+                ) {
+                    assert_eq!(to_agent.as_deref(), Some(filled.as_str()), "{action:?}");
+                    let log = fs::read_to_string(root.join("tmux.log")).unwrap();
+                    assert!(log.contains("paste-buffer") && log.contains("@7"), "{log}");
+                    assert!(copies.is_empty() && taps.borrow().is_empty());
+                } else {
+                    // The filled prompt to paste, then the copied text put back.
+                    assert_eq!(copies, [filled, "a pirate".into()], "{action:?}");
+                    assert_eq!(
+                        *taps.borrow(),
+                        [vec![K::KEY_LEFTCTRL, K::KEY_V], vec![K::KEY_ENTER]]
+                    );
+                    assert_eq!(to_agent, None);
+                }
+            }
+        }
+        // The filled prompt's own file is gone once sent.
+        let runtime = crate::status::state_dir().unwrap();
+        assert!(runtime.starts_with(&root));
+        assert_eq!(fs::read_dir(&runtime).map(|d| d.count()).unwrap_or(0), 0);
+        drop(_stand_in);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn typed_sequence_releases_each_chord_before_the_next() {
         use evdev::KeyCode;

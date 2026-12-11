@@ -699,6 +699,10 @@ pub fn symbol_keys(layout: Option<&str>) -> (Vec<(String, String)>, Option<Strin
 }
 
 pub fn config_path() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = crate::stand_in() {
+        return Ok(root.join("config/vibeconsole/mappings.tsv"));
+    }
     let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
         Some(value) => PathBuf::from(value),
         None => {
