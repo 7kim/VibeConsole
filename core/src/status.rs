@@ -15,6 +15,10 @@ pub const AGENT_ENV: &str = "VIBECONSOLE_AGENT";
 
 /// Where agent state and context files live (`$XDG_RUNTIME_DIR/vibeconsole`).
 pub fn state_dir() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = crate::stand_in() {
+        return Ok(root.join("runtime/vibeconsole"));
+    }
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
         .ok_or("XDG_RUNTIME_DIR is not set")?;

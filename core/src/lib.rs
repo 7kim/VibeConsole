@@ -20,6 +20,34 @@ pub mod status;
 pub mod usage;
 pub mod wake;
 
+// v7.9 ticket 255: tests only: a stand-in desktop for this thread. While set, every
+// `program` is the script `<root>/bin/<name>` run by sh, the configuration is under
+// `<root>/config` and the runtime directory is `<root>/runtime`. Cleared on drop.
+#[cfg(test)]
+thread_local! {
+    static STAND_IN: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn stand_in() -> Option<std::path::PathBuf> {
+    STAND_IN.with(|root| root.borrow().clone())
+}
+#[cfg(test)]
+pub(crate) struct StandIn;
+#[cfg(test)]
+impl StandIn {
+    pub(crate) fn set(root: &std::path::Path) -> Self {
+        STAND_IN.with(|r| *r.borrow_mut() = Some(root.to_owned()));
+        StandIn
+    }
+}
+#[cfg(test)]
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        STAND_IN.with(|r| *r.borrow_mut() = None);
+    }
+}
+
 /// v7.8 ticket 01: the folder of an emulated run (`vibeconsole --emulated <dir>`), set once
 /// at startup. While set, only emulator devices are picked, keys, clicks and scrolls go to
 /// `<dir>/output.log`, external programs are recorded in `<dir>/tools.log` instead of run,
@@ -44,6 +72,13 @@ pub fn ours(name: &str) -> bool {
 /// binary's own recorder (`emulated-tool`), which writes the call to `<dir>/tools.log` and
 /// runs nothing.
 pub fn program(name: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg(test)]
+    if let Some(root) = stand_in() {
+        // A script read by sh (never exec'd itself: no "text file busy" while tests fork).
+        let mut command = Command::new("/bin/sh");
+        command.arg(root.join("bin").join(name.as_ref()));
+        return command;
+    }
     match emulated() {
         None => Command::new(name),
         Some(dir) => {
