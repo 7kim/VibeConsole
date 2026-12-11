@@ -8735,11 +8735,25 @@ impl Terminal {
             } else {
                 self.error = notice;
             }
-            // v7.9 ticket 15: a single-use prompt is used up by its first successful send.
-            if let (true, crate::actions::Action::Prompt { file, target, .. }) = (ok, &action) {
-                match self.use_up(file, target) {
-                    Ok(moved) => self.notice.push_str(&moved),
-                    Err(error) => self.error = format!("single-use prompt {file}: {error}"),
+            // v7.9 ticket 15: a single-use prompt is used up by its first successful send;
+            // ticket 269: so is each one a step sequence sent (its run: and next-prompt: steps
+            // were expanded to these before it was sent).
+            let sent = match (ok, &action) {
+                (false, _) => Vec::new(),
+                (true, crate::actions::Action::Sequence(steps)) => (steps.iter())
+                    .filter_map(|step| match step {
+                        crate::actions::Step::Do(prompt) => Some(prompt),
+                        _ => None,
+                    })
+                    .collect(),
+                (true, prompt) => vec![prompt],
+            };
+            for sent in sent {
+                if let crate::actions::Action::Prompt { file, target, .. } = sent {
+                    match self.use_up(file, target) {
+                        Ok(moved) => self.notice.push_str(&moved),
+                        Err(error) => self.error = format!("single-use prompt {file}: {error}"),
+                    }
                 }
             }
             // v7.9 ticket 143: Go to's Ensure agent step for an app-server agent is done; a
@@ -46049,6 +46063,101 @@ mod tests {
         );
         assert!(ui.run_mappings.iter().all(|m| m.control != once));
         assert!(prompts.join("review").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 269: a step sequence that sends a single-use prompt uses it up once the
+    /// sequence succeeds: its note, every assignment cleared (the sequence's pad included,
+    /// as Delete clears it) and the file in Done. A failed sequence changes nothing.
+    #[test]
+    fn a_step_sequence_uses_up_its_single_use_prompt() {
+        use crate::actions::{Action, Step, Target};
+        let dir = std::env::temp_dir().join(format!("vibeconsole-once-seq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("mappings.tsv");
+        let prompts = dir.join("prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::create_dir_all(dir.join("run")).unwrap();
+        std::fs::write(prompts.join("fix-bug"), "Fix the bug.\n").unwrap();
+        std::fs::write(dir.join("run/last-session-claude"), "4f2a-9b\n").unwrap();
+        let [seq, own] = [36, 37].map(|n| Control::from_note(10, n).unwrap());
+        let prompt = Action::Prompt {
+            file: "fix-bug".into(),
+            target: Target::Agent("claude".into()),
+            enter: true,
+        };
+        let sequence = Action::Sequence(vec![
+            Step::Agent("claude".into()),
+            Step::Do(prompt.clone()),
+            Step::Wait(100),
+        ]);
+        let mut config = mappings::Config::default();
+        config.agents = vec![mappings::Agent::new("claude", "claude", "claude").unwrap()];
+        config.mappings = vec![
+            Mapping::new_action(seq, mappings::Input::Pad, sequence).unwrap(),
+            Mapping::new_action(own, mappings::Input::Pad, prompt).unwrap(),
+        ];
+        config.single_use = vec!["fix-bug".into()];
+        mappings::save_config(&path, &config).unwrap();
+        let mut ui = Terminal::open_mode(&path, true).unwrap();
+        ui.lookup_home = Some(dir.clone());
+        let (sent, ran) = std::sync::mpsc::channel();
+        let mut first = true;
+        ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
+            sent.send(action.clone()).unwrap();
+            match std::mem::take(&mut first) {
+                true => Err("tmux: can't find window claude".into()),
+                false => Ok("Sequence done".into()),
+            }
+        });
+        ui.context_verified = true;
+        ui.wanted_run = true;
+        ui.suspended = false;
+        ui.run_mappings = ui.context_mappings(&mappings::load_config(&path).unwrap().mappings);
+        ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
+        ui.reload_keyboard().unwrap();
+        let send = |ui: &mut Terminal| {
+            ui.handle_events(vec![
+                Event::Press(seq),
+                Event::Release(seq, crate::ReleaseType::NoteOff),
+            ])
+            .unwrap();
+            let action = ran.recv_timeout(Duration::from_secs(2)).expect("sent");
+            assert!(matches!(action, Action::Sequence(_)), "{action:?}");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while ui.actions.busy() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            ui.take_results();
+        };
+
+        // Failed: nothing moves, nothing is cleared.
+        send(&mut ui);
+        assert!(prompts.join("fix-bug").is_file() && !prompts.join("done").exists());
+        let saved = mappings::load_config(&path).unwrap();
+        assert_eq!((saved.mappings.len(), saved.single_use.len()), (2, 1));
+
+        // Succeeded: used up as a pad's send is.
+        send(&mut ui);
+        assert!(
+            ui.notice.contains("moved to Prompts › Done"),
+            "{}",
+            ui.notice
+        );
+        assert!(!prompts.join("fix-bug").exists());
+        assert!(prompts.join("done/fix-bug").is_file());
+        let note = std::fs::read_to_string(prompts.join("done/notes/fix-bug")).unwrap();
+        assert!(
+            note.contains("Sent to: claude") && note.contains("Session: 4f2a-9b"),
+            "{note}"
+        );
+        let saved = mappings::load_config(&path).unwrap();
+        assert!(
+            saved.single_use.is_empty() && saved.mappings.is_empty(),
+            "{saved:?}"
+        );
+        assert!(ui.run_mappings.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
