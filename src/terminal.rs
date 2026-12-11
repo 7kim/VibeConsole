@@ -7904,7 +7904,7 @@ impl Terminal {
         };
         let result = match &answer.target {
             AnswerTarget::Tmux { pane, .. } => {
-                let Some(key) = tmux_key(keys) else {
+                let Some(key) = crate::actions::tmux_key(keys) else {
                     self.notice = format!(
                         "{}: {} is unavailable on tmux",
                         self.name(pad),
@@ -13301,51 +13301,6 @@ fn orca_answer_key(keys: &[String]) -> Option<Option<String>> {
     }
 }
 
-/// v7.9 ticket 36: a shortcut as one tmux key name for `send-keys` (C- Ctrl, M- Alt, S- Shift,
-/// BTab for Shift+Tab, tmux's names for the editing keys); None for what tmux can't send as
-/// one key (Meta, punctuation, a modifier alone).
-fn tmux_key(keys: &[String]) -> Option<String> {
-    let (key, mods) = keys.split_last()?;
-    let (mut prefix, mut shift) = (String::new(), false);
-    for m in mods {
-        match m.as_str() {
-            "Ctrl" | "RightCtrl" => prefix += "C-",
-            "Alt" | "RightAlt" => prefix += "M-",
-            "Shift" | "RightShift" => shift = true,
-            _ => return None,
-        }
-    }
-    let name = match key.as_str() {
-        "Tab" if shift => {
-            shift = false;
-            "BTab".to_owned()
-        }
-        k @ ("Up" | "Down" | "Left" | "Right" | "Enter" | "Escape" | "Tab" | "Space" | "Home"
-        | "End") => k.to_owned(),
-        "Backspace" => "BSpace".into(),
-        "Delete" => "DC".into(),
-        "Insert" => "IC".into(),
-        "PageUp" => "PPage".into(),
-        "PageDown" => "NPage".into(),
-        k if k.len() == 1 && k.chars().all(|c| c.is_ascii_alphabetic()) => match shift {
-            true => {
-                shift = false;
-                k.to_owned()
-            }
-            false => k.to_ascii_lowercase(),
-        },
-        k if k.len() == 1 && k.chars().all(|c| c.is_ascii_digit()) => k.to_owned(),
-        k if k
-            .strip_prefix('F')
-            .and_then(|n| n.parse::<u8>().ok())
-            .is_some_and(|n| (1..=12).contains(&n)) =>
-        {
-            k.to_owned()
-        }
-        _ => return None,
-    };
-    Some(format!("{prefix}{}{name}", if shift { "S-" } else { "" }))
-}
 /// An installed app's desktop ID, picked from the app list.
 fn pick_app(ui: &mut impl Ui) -> Result<Option<String>> {
     let apps = ui.applications()?;
