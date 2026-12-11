@@ -15242,12 +15242,15 @@ fn profile_menu(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
     }
 }
 
+/// v7.9 ticket 243: how long the driver page waits for the new driver to hold the controller.
+const SWITCH_WAIT: Duration = Duration::from_secs(10);
 /// v7 ticket 129: switch the Xbox driver. Confirm first; the switch itself runs as root
 /// through pkexec (`vibeconsole xbox-driver <xpad|xone>`), which asks for the password.
 /// Afterwards it says which driver holds the controller now.
 /// v7.9 ticket 16: by link. USB offers xpad and xone; Bluetooth shows the driver in use
 /// (xpadneo) with nothing to switch; v7.9 ticket 70: so does the USB dongle (xone only).
 /// The link and driver are read again just before the switch and after it, never assumed.
+/// v7.9 ticket 243: after it, the page waits up to [`SWITCH_WAIT`], drawing and reading keys.
 fn driver_menu(ui: &mut impl Ui) -> Result<()> {
     use crate::gamepad::Link;
     let driver = loop {
@@ -15366,6 +15369,9 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
         .to_str()
         .ok_or("this program's path isn't text")?
         .to_owned();
+    ui.draw(&format!(
+        "Switching the Xbox driver to {driver}… The controller disconnects; held keys are released."
+    ))?;
     // v7.9 ticket 244: once set up, pkexec runs the root-owned helper with no password.
     let result = if ui.driver_helper() {
         let helper = crate::gamepad::driver_helper_path();
@@ -15382,19 +15388,47 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
                 error.to_string()
             }
         ),
-        Ok(_) => match ui.xbox_link().1 {
-            Some(found) if found == driver => {
-                format!("Switched: {driver} holds the controller (read back from the system).")
-            }
-            Some(found) => format!(
-                "Asked for {driver}, but {found} still holds the controller (read back from the system). \
-                 Replug the controller so {driver} picks it up."
-            ),
-            None => format!(
-                "Switched to {driver}, but no controller is found now (read back from the system). \
-                 Replug the controller so {driver} picks it up."
-            ),
-        },
+        Ok(_) => {
+            // v7.9 ticket 243: the controller leaves and may come back on the new driver; the
+            // page keeps drawing and reading keys (the session's tick runs in `key`) meanwhile.
+            let start = ui.clock();
+            let (found, waited) = loop {
+                let found = ui.xbox_link().1;
+                let waited = ui.clock().saturating_sub(start);
+                if found.as_deref() == Some(driver) || waited >= SWITCH_WAIT {
+                    break (found, waited);
+                }
+                ui.draw(&format!(
+                    "Switching to {driver}: waiting for {driver} to pick up the controller \
+                     ({} s of {} s; now: {}).\nEscape stops waiting; the switch itself is done.",
+                    waited.as_secs(),
+                    SWITCH_WAIT.as_secs(),
+                    found.as_deref().unwrap_or("no controller"),
+                ))?;
+                if ui.key()? == Some(Key::Escape) {
+                    break (ui.xbox_link().1, ui.clock().saturating_sub(start));
+                }
+            };
+            let holds = match found {
+                Some(found) if found == driver => {
+                    return choose(
+                        ui,
+                        &format!(
+                            "Switched: {driver} holds the controller (read back from the system)."
+                        ),
+                        &strings(&["Back"]),
+                    )
+                    .map(drop);
+                }
+                Some(found) => format!("{found} still holds"),
+                None => "no driver holds".into(),
+            };
+            format!(
+                "Asked for {driver}, but {holds} the controller after {} s (read back from the \
+                 system). Replug the controller so {driver} picks it up.",
+                waited.as_secs()
+            )
+        }
     };
     choose(ui, &message, &strings(&["Back"]))?;
     Ok(())
@@ -23440,6 +23474,10 @@ mod tests {
         /// `driver`. `switch_works`: a pkexec driver switch makes `driver` the one asked for.
         sys: Option<PathBuf>,
         switch_works: bool,
+        /// v7.9 ticket 243: a working switch leaves the controller gone this long before the
+        /// new driver holds it (the script's clock: one second per key).
+        switch_after: Option<Duration>,
+        arrives: Option<(Duration, &'static str)>,
         /// v7.9 ticket 32: the learning press was hard: (velocity, level).
         hard_hit: Option<(u8, u8)>,
         /// v7.9 ticket 32: the meter's hits, given all at once.
@@ -23476,10 +23514,16 @@ mod tests {
         fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
             match &self.sys {
                 Some(sys) => crate::gamepad::xbox_link(sys),
-                None => (
-                    self.driver.map(|_| crate::gamepad::Link::Usb),
-                    self.driver.map(Into::into),
-                ),
+                None => {
+                    let driver = match self.arrives {
+                        Some((at, to)) if self.clock >= at => Some(to),
+                        _ => self.driver,
+                    };
+                    (
+                        driver.map(|_| crate::gamepad::Link::Usb),
+                        driver.map(Into::into),
+                    )
+                }
             }
         }
         fn run(&mut self, args: &[&str]) -> Result<String> {
@@ -23492,6 +23536,9 @@ mod tests {
                     "xone" => Some("xone"),
                     _ => None,
                 };
+                if let Some(after) = self.switch_after {
+                    self.arrives = self.driver.take().map(|to| (self.clock + after, to));
+                }
             }
             self.argv.push(args.iter().map(|a| a.to_string()).collect());
             if let (Some(answer), ["gsettings", "get", schema, key]) = (self.gsettings, args) {
@@ -33455,7 +33502,8 @@ mod tests {
             keys
         };
         let mut ui = Script {
-            keys: tuning(8, &[Down, Enter, Up, Enter, Enter]).into(), // xone, up to Switch (ticket 229: it opens on Back), Back
+            // xone, up to Switch (ticket 229: it opens on Back), Escape stops the wait (243), Back
+            keys: tuning(8, &[Down, Enter, Up, Enter, Escape, Enter]).into(),
             driver: Some("xpad"),
             ..Default::default()
         };
@@ -33713,6 +33761,96 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 243: after a switch the controller is gone for a while. The page keeps
+    /// drawing and answering keys while it waits (bounded), then shows what it read back: the
+    /// driver once it holds the controller, else "no driver" after the wait, never "Switched".
+    /// Escape stops waiting early and says what holds the controller then.
+    #[test]
+    fn a_driver_switch_waits_drawing_and_answering_keys_then_names_what_it_read_back() {
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-243-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let switch = |wait: &[Key]| {
+            let mut keys = vec![Down; 8];
+            keys.push(Enter); // Xbox tuning
+            keys.extend(vec![Down; 8]);
+            keys.push(Enter); // Xbox driver
+            keys.extend([Down, Enter, Up, Enter]); // xone, Yes
+            keys.extend(wait);
+            keys.extend([Enter, Escape]); // Back from the result, then out of Xbox tuning
+            keys
+        };
+        let waiting = |ui: &Script| {
+            (ui.screens.iter())
+                .filter(|s| s.contains("waiting for xone to pick up the controller"))
+                .count()
+        };
+
+        // Gone for 3 s, then on xone: waiting screens while keys are read, then Switched.
+        let mut ui = Script {
+            keys: switch(&[Down, Down, Down]).into(),
+            driver: Some("xpad"),
+            switch_works: true,
+            switch_after: Some(Duration::from_secs(3)),
+            ..Default::default()
+        };
+        settings_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert_eq!(waiting(&ui), 3, "{:?}", ui.screens);
+        assert!(
+            ui.screens.iter().any(|s| s.contains("now: no controller")),
+            "{:?}",
+            ui.screens
+        );
+        assert!(
+            (ui.screens.iter()).any(|s| s.contains("Switched: xone holds the controller")),
+            "{:?}",
+            ui.screens
+        );
+
+        // Never comes back: after the bounded wait, names what it read back; no "Switched".
+        let mut ui = Script {
+            keys: switch(&[Down; 10]).into(),
+            driver: Some("xpad"),
+            switch_works: true,
+            switch_after: Some(Duration::from_secs(600)),
+            ..Default::default()
+        };
+        settings_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert_eq!(waiting(&ui), 10, "a bounded wait");
+        let result = (ui.screens.iter())
+            .find(|s| s.contains("Asked for xone, but no driver holds the controller after 10 s"))
+            .unwrap_or_else(|| panic!("{:?}", ui.screens));
+        assert!(result.contains("Replug the controller"), "{result}");
+        assert!(
+            !ui.screens.iter().any(|s| s.contains("Switched")),
+            "{:?}",
+            ui.screens
+        );
+
+        // Escape stops waiting at once and names what holds the controller then.
+        let mut ui = Script {
+            keys: switch(&[Escape]).into(),
+            driver: Some("xpad"),
+            switch_works: true,
+            switch_after: Some(Duration::from_secs(600)),
+            ..Default::default()
+        };
+        settings_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(
+            (ui.screens.iter())
+                .any(|s| s.contains("Asked for xone, but no driver holds the controller after 1 s")),
+            "{:?}",
+            ui.screens
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 16: the driver page reads the link from stand-in /sys trees shaped like the
     /// real ones: on USB it offers xpad and xone; on Bluetooth it shows xpadneo in use with
     /// nothing to switch, and runs nothing. After a switch it reports the driver it read back,
@@ -33873,18 +34011,18 @@ mod tests {
             ui.screens
         );
 
-        // A switch that didn't take: still names the driver it read back.
+        // A switch that didn't take: still names the driver it read back (ticket 243: Escape
+        // stops the wait).
         let mut ui = Script {
-            keys: tuning(&switch).into(),
+            keys: tuning(&[Down, Enter, Up, Enter, Escape, Enter]).into(),
             driver: Some("xpad"),
             ..Default::default()
         };
         settings_menu(&mut ui, &path).unwrap();
         assert!(
-            ui.screens
-                .iter()
-                .any(|s| s
-                    .contains("Asked for xone, but xpad still holds the controller (read back")),
+            ui.screens.iter().any(|s| s.contains(
+                "Asked for xone, but xpad still holds the controller after 1 s (read back"
+            )),
             "{:?}",
             ui.screens
         );
@@ -38987,6 +39125,77 @@ mod tests {
             ui.notice,
             "Waiting to detect controller program: no MIDI port"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 243: the controller drops while Y is held (a driver switch unbinds it). The
+    /// held key is released once; what the reconnecting controller queued behind the drop
+    /// (its connect, Y, and the D-pad bursts seen in the 10 Dec journal) fires nothing; the
+    /// next fresh press fires once.
+    #[test]
+    fn a_disconnect_mid_press_releases_once_and_queued_presses_after_it_fire_nothing() {
+        use evdev::KeyCode;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-243-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let y = Control::button(3);
+        let up = Control::button(13); // D-pad up
+        mappings::save(
+            &path,
+            &[
+                Mapping::new(y, "Left", "hold").unwrap(),
+                Mapping::new(up, "Up", "tap").unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut ui = Terminal::open_mode(&path, true).unwrap();
+        let saved = mappings::load_config(&path).unwrap().mappings;
+        ui.run_mappings = ui.context_mappings(&saved);
+        ui.context_verified = false;
+        ui.wanted_run = true;
+        ui.at_menu = true;
+        ui.suspended = true;
+        ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
+        ui.use_gamepad(crate::gamepad::Pad::stand_in());
+        ui.tick().unwrap();
+        assert!(!ui.suspended && ui.error.is_empty(), "{}", ui.error);
+        fn pad(ui: &mut Terminal) -> &mut crate::gamepad::Pad {
+            ui.gamepad.as_mut().unwrap()
+        }
+        pad(&mut ui).stand_in_button(y, true);
+        ui.tick().unwrap();
+        let recorded = |ui: &Terminal| ui.output.as_ref().unwrap().recorded.clone();
+        assert_eq!(recorded(&ui), [(KeyCode::KEY_LEFT, true)]);
+
+        pad(&mut ui).stand_in_link(false);
+        pad(&mut ui).stand_in_link(true);
+        pad(&mut ui).stand_in_button(y, false);
+        pad(&mut ui).stand_in_button(y, true);
+        for _ in 0..15 {
+            pad(&mut ui).stand_in_button(up, true);
+            pad(&mut ui).stand_in_button(up, false);
+        }
+        for _ in 0..5 {
+            ui.tick().unwrap();
+        }
+        assert_eq!(
+            recorded(&ui),
+            [(KeyCode::KEY_LEFT, true), (KeyCode::KEY_LEFT, false)],
+            "released once; nothing queued behind the drop fired"
+        );
+        assert!(
+            ui.notice.contains("Xbox controller disconnected"),
+            "{}",
+            ui.notice
+        );
+
+        // A fresh press after the transition fires once.
+        pad(&mut ui).stand_in_button(up, true);
+        pad(&mut ui).stand_in_button(up, false);
+        ui.tick().unwrap();
+        let after = recorded(&ui).split_off(2);
+        assert_eq!(after, [(KeyCode::KEY_UP, true), (KeyCode::KEY_UP, false)]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
