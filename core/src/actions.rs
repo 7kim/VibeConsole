@@ -1688,17 +1688,9 @@ pub fn flow_running() -> Result<bool> {
 }
 /// v7.9 ticket 106: whether Handy runs as this user (a process named `handy`).
 pub fn handy_running() -> Result<bool> {
-    let me = unsafe { libc::geteuid() };
-    for entry in fs::read_dir("/proc")? {
-        let p = entry?.path();
-        // The process may exit while we look; that is not an error.
-        if fs::metadata(&p).is_ok_and(|m| m.uid() == me)
-            && fs::read_to_string(p.join("comm")).is_ok_and(|c| c.trim_end() == "handy")
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(my_processes()?
+        .iter()
+        .any(|p| fs::read_to_string(p.join("comm")).is_ok_and(|c| c.trim_end() == "handy")))
 }
 /// The unique name owning a well-known session-bus name when it was checked.
 pub struct BusOwner(String);
@@ -4185,23 +4177,25 @@ fn owners(candidates: Vec<(PathBuf, String)>) -> Vec<PathBuf> {
         .map(|(p, _)| p)
         .collect()
 }
+/// v7.9 ticket 267: this user's processes, as their `/proc/<pid>` folders. A process may exit
+/// while it's looked at; that is not an error, it's just not listed.
+fn my_processes() -> Result<Vec<PathBuf>> {
+    let me = unsafe { libc::geteuid() };
+    let mut mine = Vec::new();
+    for entry in fs::read_dir("/proc")? {
+        let p = entry?.path();
+        let pid = p.file_name().unwrap().to_string_lossy();
+        if pid.chars().all(|c| c.is_ascii_digit()) && fs::metadata(&p).is_ok_and(|m| m.uid() == me)
+        {
+            mine.push(p);
+        }
+    }
+    Ok(mine)
+}
 fn flow_processes() -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut main = Vec::new();
     let mut helper = Vec::new();
-    for entry in fs::read_dir("/proc")? {
-        let p = entry?.path();
-        if !p
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .chars()
-            .all(|c| c.is_ascii_digit())
-        {
-            continue;
-        }
-        if !fs::metadata(&p).is_ok_and(|m| m.uid() == unsafe { libc::geteuid() }) {
-            continue;
-        }
+    for p in my_processes()? {
         let Ok(exe) = fs::read_link(p.join("exe")) else {
             continue;
         };
