@@ -2628,7 +2628,9 @@ fn orca_reach(
     })
 }
 /// v7 ticket 49: type `text` into an Orca terminal; with `enter`, Orca bracket-pastes it to
-/// a recognized agent and submits.
+/// a recognized agent and submits. v7.9 ticket 254: the text is an argument because `orca
+/// terminal send` (1.4.305, 11 Dec 2026) takes it only as `--text`; its help documents no stdin
+/// or file. (`orchestration send --body-file` exists but is agent mail, not a typed prompt.)
 fn orca_send(
     handle: &str,
     text: &str,
