@@ -159,9 +159,11 @@ def tmux_agent_rumble():
     tuning = {"rumble": True, "rumble_strength": "light", "rumble_ms": 200}
     with Drive(xbox=True, tuning=tuning) as d:
         d.run.xbox_ready(d.xbox)
-        alive = json.dumps(["tmux", "list-panes", "-t", "=vibe:=claude", "-F", "#{pane_dead}"])
+        # v7.9 ticket 246: since ticket 201 the window is found by its id first, then its panes.
+        windows = json.dumps(["tmux", "list-windows", "-t", "=vibe", "-F", "#{window_id}\t#{window_name}"])
+        alive = json.dumps(["tmux", "list-panes", "-t", "@1", "-F", "#{pane_dead}"])
         answers = d.run.dir / "answers.tsv"
-        answers.write_text(f"{alive}\t0\n")
+        answers.write_text(f"{windows}\t@1\tclaude\n{alive}\t0\n")
         env = without_bus(HOME=str(d.run.dir), XDG_RUNTIME_DIR=str(d.run.dir / "run"))
         subprocess.run([BINARY, "agent-status", "claude", "needs-decision"], env=env, check=True)
         assert rumbles(d, 1)[0][:2] == (20_000, 0) and abs(rumbles(d, 1)[0][2] - 200) <= 60, rumbles(d, 1)
