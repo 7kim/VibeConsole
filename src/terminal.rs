@@ -6867,6 +6867,15 @@ impl Terminal {
             (a.prompt_files().iter()).any(|f| used.iter().any(|(u, _)| u == f))
         };
         let cleared = mappings::uses_of(&config, &names).len();
+        // Review of ticket 270: a use-up undone leaves no undo step for what never happened.
+        let history = mappings::history(&self.path);
+        let unrecord = || {
+            for (entry, _) in mappings::history(&self.path) {
+                if history.iter().all(|(kept, _)| *kept != entry) {
+                    let _ = std::fs::remove_file(entry);
+                }
+            }
+        };
         config
             .single_use
             .retain(|n| used.iter().all(|(u, _)| u != n));
@@ -6890,6 +6899,11 @@ impl Terminal {
                     .collect::<Vec<_>>();
                 forget(&moves);
                 let back = mappings::save_config(&self.path, &old);
+                if back.is_ok() {
+                    // ponytail: a full history (10) already dropped its oldest step for this
+                    // save; that step isn't brought back.
+                    unrecord();
+                }
                 if !stuck.is_empty() {
                     return Err(format!(
                         "file I/O: {file} couldn't move to Done ({error}), and {} couldn't be moved back",
@@ -46147,6 +46161,129 @@ mod tests {
         );
         assert!(ui.run_mappings.iter().all(|m| m.control != once));
         assert!(prompts.join("review").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 270: a single-use prompt whose use-up fails, at the config save (a
+    /// read-only config folder) or at the move into Done (a read-only Done folder), leaves the
+    /// prompt, its pad, its single-use flag and Done exactly as they were, with no note, and
+    /// the error names the stage. The failures come from the file system only.
+    #[test]
+    fn a_failed_use_up_leaves_everything_as_it_was() {
+        use crate::actions::{Action, Target};
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid only reads this process's effective user id.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root writes through a read-only folder: the failures can't be forced
+        }
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-once-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("mappings.tsv");
+        let prompts = dir.join("prompts");
+        std::fs::create_dir_all(prompts.join("done/notes")).unwrap();
+        std::fs::write(prompts.join("fix-bug"), "Fix the bug.\n").unwrap();
+        let pad = Control::from_note(10, 36).unwrap();
+        let mut config = mappings::Config::default();
+        config.agents = vec![mappings::Agent::new("claude", "claude", "claude").unwrap()];
+        let action = Action::Prompt {
+            file: "fix-bug".into(),
+            target: Target::Agent("claude".into()),
+            enter: true,
+        };
+        config.mappings = vec![Mapping::new_action(pad, mappings::Input::Pad, action).unwrap()];
+        config.single_use = vec!["fix-bug".into()];
+        mappings::save_config(&path, &config).unwrap();
+        let mut ui = Terminal::open_mode(&path, true).unwrap();
+        ui.lookup_home = Some(dir.clone());
+        let (sent, ran) = std::sync::mpsc::channel();
+        ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
+            sent.send(action.clone()).unwrap();
+            Ok("Prompt fix-bug sent to claude".into())
+        });
+        ui.context_verified = true;
+        ui.wanted_run = true;
+        ui.suspended = false;
+        ui.run_mappings = ui.context_mappings(&mappings::load_config(&path).unwrap().mappings);
+        ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
+        ui.reload_keyboard().unwrap();
+        let send = |ui: &mut Terminal| {
+            ui.handle_events(vec![
+                Event::Press(pad),
+                Event::Release(pad, crate::ReleaseType::NoteOff),
+            ])
+            .unwrap();
+            ran.recv_timeout(Duration::from_secs(2)).expect("sent");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while ui.actions.busy() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            ui.take_results();
+        };
+        // Everything a use-up touches: the prompt, the saved config's files, Done's tree.
+        let snapshot = || {
+            let mut done = Vec::new();
+            let mut stack = vec![prompts.join("done")];
+            while let Some(at) = stack.pop() {
+                for entry in std::fs::read_dir(&at).unwrap() {
+                    let entry = entry.unwrap().path();
+                    if entry.is_dir() {
+                        stack.push(entry.clone());
+                    }
+                    done.push(entry);
+                }
+            }
+            done.sort();
+            let files = vibeconsole_core::config::FILES.map(|f| std::fs::read(dir.join(f)).ok());
+            // Undo steps too: a failure leaves none for what never happened.
+            let mut history = (std::fs::read_dir(dir.join("history")).into_iter().flatten())
+                .map(|e| e.unwrap().path())
+                .collect::<Vec<_>>();
+            history.sort();
+            let prompt = std::fs::read(prompts.join("fix-bug")).ok();
+            (prompt, files, done, history)
+        };
+        let before = snapshot();
+        let mode = |at: &Path, mode| {
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        // Unlocked again even if a step panics, so the temporary folder can be removed.
+        struct Unlock(PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        // The save's own writer names its stage; the move is file I/O on the prompt.
+        let cases = [
+            (dir.clone(), "file I/O: cannot save"),
+            (prompts.join("done"), "file I/O: fix-bug: "),
+        ];
+        for (locked, stage) in cases {
+            mode(&locked, 0o555);
+            let unlock = Unlock(locked);
+            send(&mut ui);
+            drop(unlock);
+            assert!(
+                ui.error
+                    .starts_with("single-use prompt fix-bug: stays where it was: ")
+                    && ui.error.contains(stage),
+                "{stage}: {}",
+                ui.error
+            );
+            assert!(before == snapshot(), "{stage}: everything as it was");
+            let saved = mappings::load_config(&path).unwrap();
+            assert_eq!(saved.single_use, ["fix-bug"], "{stage}");
+            assert_eq!(saved.mappings.len(), 1, "{stage}: its pad stays");
+        }
+        // Nothing locked: the same pad still sends it, and now it is used up.
+        send(&mut ui);
+        assert!(
+            ui.notice.contains("moved to Prompts › Done"),
+            "{}",
+            ui.notice
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
