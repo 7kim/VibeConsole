@@ -145,6 +145,12 @@ fn report_named(
         return outside();
     }
     write(agent, state)?;
+    // v7.9 ticket 261: best effort; answer mode then can't tell the pane of a split window.
+    // ponytail: pane ids are per tmux server; a second server with its own `vibe` session and
+    // a same-named window could keep a foreign id. Keep $TMUX's socket with it if that's seen.
+    if let (true, Ok(pane), Ok(dir)) = (hook, std::env::var("TMUX_PANE"), state_dir()) {
+        let _ = keep_pane(&dir, agent, &pane);
+    }
     // v7.9 ticket 15: best effort; only a single-use prompt's note loses its session id.
     if let (Some(id), Ok(dir)) = (session_id, state_dir()) {
         let _ = keep_last_session(&dir, agent, id);
@@ -171,6 +177,28 @@ pub fn last_session_in(dir: &Path, agent: &str) -> Option<String> {
     }
     let text = std::fs::read_to_string(dir.join(format!("last-session-{agent}"))).ok()?;
     Some(text.trim_end().to_owned()).filter(|id| valid_session_id(id))
+}
+
+/// v7.9 ticket 261: the tmux pane (`%N`) a named agent's own hook last ran in, kept so
+/// answer mode sends keys to it even after the user split the agent's window.
+fn keep_pane(dir: &Path, agent: &str, pane: &str) -> Result<()> {
+    if !crate::mappings::simple_name(agent) || !valid_pane_id(pane) {
+        return Err("invalid agent name or tmux pane id".into());
+    }
+    std::fs::create_dir_all(dir)?;
+    crate::actions::write_atomic(&dir.join(format!("pane-{agent}")), &format!("{pane}\n"))
+}
+/// The pane `keep_pane` kept for `agent`, if any and still a valid pane id.
+pub fn agent_pane_in(dir: &Path, agent: &str) -> Option<String> {
+    if !crate::mappings::simple_name(agent) {
+        return None;
+    }
+    let text = std::fs::read_to_string(dir.join(format!("pane-{agent}"))).ok()?;
+    Some(text.trim_end().to_owned()).filter(|pane| valid_pane_id(pane))
+}
+fn valid_pane_id(pane: &str) -> bool {
+    (pane.strip_prefix('%'))
+        .is_some_and(|n| !n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// v7.9 ticket 03: the most a hook may send; PostToolUse carries the tool's output.
@@ -2340,6 +2368,28 @@ mod tests {
         assert!(keep_last_session(&dir, "claude", "a/b").is_err());
         assert!(keep_last_session(&dir, "../x", "ok").is_err());
         assert_eq!(last_session_in(&dir, "../x"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// v7.9 ticket 261: the pane a named agent's own hook ran in is kept and read back; a
+    /// value that isn't a tmux pane id, or a name that could leave the folder, is neither.
+    #[test]
+    fn a_named_agents_pane_is_kept() {
+        let dir = std::env::temp_dir().join(format!("vibeconsole-pane-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(agent_pane_in(&dir, "claude"), None);
+        keep_pane(&dir, "claude", "%12").unwrap();
+        assert_eq!(agent_pane_in(&dir, "claude").as_deref(), Some("%12"));
+        for bad in ["", "%", "12", "%1a", "@3", "%1;x"] {
+            assert!(keep_pane(&dir, "codex", bad).is_err(), "{bad}");
+        }
+        assert!(keep_pane(&dir, "../x", "%1").is_err());
+        assert_eq!(agent_pane_in(&dir, "../x"), None);
+        std::fs::write(dir.join("pane-codex"), "-t\n").unwrap();
+        assert_eq!(
+            agent_pane_in(&dir, "codex"),
+            None,
+            "a hand-written value isn't trusted"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// v7.8 ticket 50: a tool's last report keeps its state and its time; a file that isn't

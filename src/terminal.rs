@@ -539,7 +539,8 @@ struct Answering {
 
 enum AnswerTarget {
     Tmux {
-        id: String,
+        /// The agent's own pane (`%N`), where every answer key goes (ticket 261).
+        pane: String,
         attached: bool,
         app: Option<String>,
     },
@@ -7754,6 +7755,34 @@ impl Terminal {
                     self.notice = format!("tmux: agent {agent} isn't running (no window {window})");
                     return Ok(false);
                 };
+                // v7.9 ticket 261: keys go to the pane the agent's own hook ran in, so a window
+                // the user split never gets them in its other pane. A lone pane needs no proof.
+                let panes =
+                    match Ui::run(self, &["tmux", "list-panes", "-t", &id, "-F", "#{pane_id}"]) {
+                        Ok(panes) => panes,
+                        Err(error) => {
+                            self.notice = format!("tmux: {error}");
+                            return Ok(false);
+                        }
+                    };
+                #[cfg(test)]
+                let state = (self.lookup_home.as_ref())
+                    .map_or_else(crate::status::state_dir, |h| Ok(h.join("run")));
+                #[cfg(not(test))]
+                let state = crate::status::state_dir();
+                let kept = (state.ok()).and_then(|d| crate::status::agent_pane_in(&d, &agent));
+                let panes = panes.lines().map(str::trim).collect::<Vec<_>>();
+                let pane = match (kept, panes.as_slice()) {
+                    (Some(kept), _) => panes.contains(&kept.as_str()).then_some(kept),
+                    (None, [lone]) if lone.starts_with('%') => Some((*lone).to_owned()),
+                    (None, _) => None,
+                };
+                let Some(pane) = pane else {
+                    self.notice = format!(
+                        "Answering {agent} is unavailable: its own pane in tmux window {window} can't be told"
+                    );
+                    return Ok(false);
+                };
                 let app = mappings::load_config(&self.path)?.tmux_app;
                 self.release_all()?;
                 if let Err(error) = Ui::run(self, &["tmux", "select-window", "-t", &id]) {
@@ -7767,7 +7796,11 @@ impl Terminal {
                         self.error = format!("tmux: session vibe not shown: {error}");
                     }
                 }
-                AnswerTarget::Tmux { id, attached, app }
+                AnswerTarget::Tmux {
+                    pane,
+                    attached,
+                    app,
+                }
             }
             mappings::Host::Orca => {
                 let Some(pane) = self
@@ -7870,7 +7903,7 @@ impl Terminal {
             return;
         };
         let result = match &answer.target {
-            AnswerTarget::Tmux { id, .. } => {
+            AnswerTarget::Tmux { pane, .. } => {
                 let Some(key) = tmux_key(keys) else {
                     self.notice = format!(
                         "{}: {} is unavailable on tmux",
@@ -7879,8 +7912,8 @@ impl Terminal {
                     );
                     return;
                 };
-                let id = id.clone();
-                Ui::run(self, &["tmux", "send-keys", "-t", &id, &key])
+                let pane = pane.clone();
+                Ui::run(self, &["tmux", "send-keys", "-t", &pane, &key])
                     .map(drop)
                     .map_err(|e| format!("tmux: {e}"))
             }
@@ -42799,6 +42832,7 @@ mod tests {
         }
         ui.script = Some(Play {
             tmux_windows: "@1\tw1\n@2\tw2\n@3\tw3\n",
+            tmux_panes: "%7\n",
             tmux_clients: "/dev/pts/3\n",
             ..Play::default()
         });
@@ -42807,7 +42841,12 @@ mod tests {
         let clients = "tmux list-clients -t =vibe -F #{client_name}";
         assert_eq!(
             ran(&ui),
-            [list, "tmux select-window -t @3", clients],
+            [
+                list,
+                "tmux list-panes -t @3 -F #{pane_id}",
+                "tmux select-window -t @3",
+                clients
+            ],
             "{}",
             ui.notice
         );
@@ -42817,13 +42856,14 @@ mod tests {
             ui.notice
         );
 
-        // The answer pad: keys by the window's id, nothing typed on the keyboard.
+        // The answer pad: keys by the agent's pane id (ticket 261), nothing typed on the
+        // keyboard.
         let before = typed(&ui);
         for (button, key) in [(down, "Down"), (b, "Escape")] {
             tap(&mut ui, button);
             assert_eq!(
                 ran(&ui).last().unwrap(),
-                &format!("tmux send-keys -t @3 {key}")
+                &format!("tmux send-keys -t %7 {key}")
             );
         }
         assert_eq!(typed(&ui), before, "nothing reaches the keyboard");
@@ -42839,21 +42879,22 @@ mod tests {
         xbox(&mut ui, a, true);
         std::thread::sleep(crate::keyboard::ARM);
         ui.tick().unwrap();
-        assert_eq!(ran(&ui).last().unwrap(), "tmux send-keys -t @3 Enter");
+        assert_eq!(ran(&ui).last().unwrap(), "tmux send-keys -t %7 Enter");
         xbox(&mut ui, a, false);
         // In front (focused, a client attached): A and X are taps.
         ui.last_focus = Some(app.into());
         ui.tick().unwrap();
         tap(&mut ui, a);
-        assert_eq!(ran(&ui).last().unwrap(), "tmux send-keys -t @3 Enter");
+        assert_eq!(ran(&ui).last().unwrap(), "tmux send-keys -t %7 Enter");
         tap(&mut ui, x);
-        assert_eq!(ran(&ui).last().unwrap(), "tmux send-keys -t @3 BTab");
+        assert_eq!(ran(&ui).last().unwrap(), "tmux send-keys -t %7 BTab");
 
         // Y: the next waiting agent; with no client attached its session is shown.
         ui.script.as_mut().unwrap().tmux_clients = "";
         tap(&mut ui, y);
         assert!(ran(&ui).ends_with(&[
             list.into(),
+            "tmux list-panes -t @2 -F #{pane_id}".into(),
             "tmux select-window -t @2".into(),
             clients.into()
         ]));
@@ -42913,6 +42954,65 @@ mod tests {
             dispatched.try_recv().is_err(),
             "the worker never runs Answer"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 261: in a window the user split, answer keys go to the pane the agent's own
+    /// hook ran in, by its pane id, whichever pane is active. A split window whose agent pane
+    /// can't be told (none kept, or the kept one is gone) is unavailable: nothing is selected
+    /// or sent, and the notice says why.
+    #[test]
+    fn answer_keys_go_to_the_agents_own_pane_in_a_split_window() {
+        let (dir, mut ui, _dispatched, _) = configure_session("answer-pane");
+        let [y, down] = [3, 14].map(Control::button);
+        let mut config = mappings::load_config(&ui.path).unwrap();
+        let mut answer =
+            Mapping::new_action(y, mappings::Input::Pad, crate::actions::Action::Answer).unwrap();
+        answer.context = mappings::xbox_context(1, 1);
+        config.mappings.push(answer);
+        mappings::save_config(&ui.path, &config).unwrap();
+        stand_in(&mut ui);
+        ui.lookup_home = Some(dir.clone()); // the state folder is <dir>/run
+        ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
+        let tap = |ui: &mut Terminal, button| {
+            xbox(ui, button, true);
+            xbox(ui, button, false);
+        };
+        let ran = |ui: &Terminal| ui.script.as_ref().unwrap().ran.clone();
+        let folder = Some(dir.to_string_lossy().into_owned());
+        ui.agent_places = vec![(mappings::Host::Tmux, folder)];
+        ui.agent_states = vec![("claude".into(), "w1".into(), "needs-input")];
+        let list = "tmux list-windows -t =vibe -F #{window_id}\t#{window_name}";
+        let panes = "tmux list-panes -t @4 -F #{pane_id}";
+        let kept = dir.join("run/pane-claude");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        for pane in [None, Some("%2\n")] {
+            if let Some(pane) = pane {
+                std::fs::write(&kept, pane).unwrap();
+            }
+            ui.script = Some(Play {
+                tmux_windows: "@4\tw1\n",
+                tmux_panes: "%5\n%9\n",
+                tmux_clients: "/dev/pts/3\n",
+                ..Play::default()
+            });
+            tap(&mut ui, y);
+            assert_eq!(ran(&ui), [list, panes], "{pane:?}: nothing selected");
+            assert_eq!(
+                ui.notice,
+                "Answering claude is unavailable: its own pane in tmux window w1 can't be told",
+                "{pane:?}"
+            );
+            tap(&mut ui, down);
+            assert_eq!(ran(&ui), [list, panes], "{pane:?}: nothing sent");
+        }
+
+        // Its hook ran in %9: the keys go there, not to the window's active pane.
+        std::fs::write(&kept, "%9\n").unwrap();
+        tap(&mut ui, y);
+        assert!(ui.notice.starts_with("Answering claude"), "{}", ui.notice);
+        tap(&mut ui, down);
+        assert_eq!(ran(&ui).last().unwrap(), "tmux send-keys -t %9 Down");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
