@@ -3196,6 +3196,64 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 282: a settings.json at version 2 (before `flow_shortcut`) loads with no
+    /// Flow shortcut recorded and no notice, and saves back at today's version with
+    /// `"flow_shortcut": []`; a version 3 file without `flow_shortcut` is refused naming it.
+    #[test]
+    fn a_v2_settings_file_loads_with_no_flow_shortcut_and_v3_needs_it() {
+        let dir = folder("settings-v2");
+        let path = dir.join("mappings.tsv");
+        let mut config = changed();
+        config.flow_shortcut = vec!["CapsLock".into()];
+        mappings::save_config(&path, &config).unwrap();
+        let file = dir.join("settings.json");
+        let older = |version: u64| {
+            let mut value: Value =
+                serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+            let map = value.as_object_mut().unwrap();
+            map.insert("version".into(), version.into());
+            for later in ["flow_shortcut", "tmux_app", "dictation"] {
+                map.remove(later); // v3, v4, v5
+            }
+            serde_json::to_string_pretty(&value).unwrap()
+        };
+        let (v2, v3) = (older(2), older(3));
+
+        fs::write(&file, &v3).unwrap();
+        let error = mappings::load_config(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("settings.json") && error.contains("`flow_shortcut`"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), v3, "nothing rewritten");
+
+        fs::write(&file, &v2).unwrap();
+        // Edited outside VibeConsole, so taken in as the user's Reload does before a save.
+        let loaded = reload(&path).unwrap();
+        assert!(
+            loaded.flow_shortcut.is_empty(),
+            "{:?}",
+            loaded.flow_shortcut
+        );
+        assert_eq!(loaded.look.notice, None, "no notice for an older file");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            v2,
+            "loading writes nothing"
+        );
+        mappings::save_config(&path, &loaded).unwrap();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["version"], SETTINGS_VERSION);
+        assert_eq!(saved["flow_shortcut"], json!([]));
+        assert!(
+            mappings::load_config(&path)
+                .unwrap()
+                .flow_shortcut
+                .is_empty()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 259: a save whose rename fails after devices.json and mappings.json were
     /// already replaced puts both back byte for byte (and every other file stays as it was),
     /// names the stage and leaves no temporary file. `save`'s own check reads every file
