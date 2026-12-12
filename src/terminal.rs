@@ -22601,6 +22601,18 @@ fn configure_steps(
             Some(_) => Vec::new(),
         };
         let mut picked = None; // the tap and its rows, while a free press is picked
+        // Ticket 293: a pedal by its learned label (a CC alone reads "cc channel …").
+        let named = |control: Control| match (&motion, input) {
+            (Some((_, _, label)), mappings::Input::Pedal) => {
+                let press = match crate::gamepad::press_of(control) {
+                    Some(crate::gamepad::Press::Hold) => " hold",
+                    Some(crate::gamepad::Press::Double) => " double-tap",
+                    _ => "",
+                };
+                format!("{label}{press}")
+            }
+            _ => control.label(),
+        };
         let mut selected_family = saved.as_ref().map(action_family);
         let mut browsing_favourites = false;
         loop {
@@ -22647,11 +22659,9 @@ fn configure_steps(
             } else {
                 // Ticket 273: a hold or double-tap picked here says so.
                 // Ticket 287: a tap names its assigned hold and double-tap (a press waits).
-                let name = (motion.as_ref())
-                    .filter(|_| input == mappings::Input::Pedal)
-                    .map_or_else(|| pad.label(), |(_, _, label)| label.clone());
+                let name = named(pad);
                 let title = match crate::gamepad::press_of(pad) {
-                    Some(_) => format!("Action family for {}", pad.label()),
+                    Some(_) => format!("Action family for {name}"),
                     None => {
                         use crate::gamepad::{Press, with_press};
                         let presses = [(Press::Hold, "hold"), (Press::Double, "double-tap")]
@@ -22691,7 +22701,7 @@ fn configure_steps(
                     if let Some(m) = &existing {
                         let title = format!(
                             "Already assigned: {}: {}\nReplace it? Nothing changes until you save.",
-                            control.label(),
+                            named(control),
                             m.action_label()
                         );
                         if question(ui, &title, &strings(&["Cancel", "Replace"]))? != Some(1) {
@@ -36785,6 +36795,81 @@ mod tests {
             .find(|s| s.starts_with("Action family"))
             .unwrap_or_else(|| panic!("{}", ui.screens.join("\n---\n")));
         assert!(families.starts_with("Action family\n"), "{families}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 293: Learn names a pedal's hold by the pedal's label, never its raw CC: in
+    /// the family title once the hold is picked, and in the "Already assigned" question for
+    /// an assigned hold of a pedal whose tap is free. Nothing is saved.
+    #[test]
+    fn learn_names_a_pedals_hold_by_its_label() {
+        use crate::gamepad::{Press, with_press};
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-pedal-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let pedal = Control {
+            message: crate::Message::Cc,
+            channel: 1,
+            id: 64,
+            direction: 1,
+        };
+        let label = "Pedal (CC64 channel 1)";
+        let mut tap = Mapping::new(pedal, "F5", "tap").unwrap();
+        tap.input = mappings::Input::Pedal;
+        tap.label = label.into();
+        let mut hold = Mapping::new(with_press(pedal, Press::Hold), "F6", "tap").unwrap();
+        hold.input = mappings::Input::Pedal;
+        hold.label = format!("{label} hold");
+        let run = |saved: Vec<Mapping>, keys: Vec<Key>| {
+            let mut config = mappings::Config::default();
+            config.mappings = saved;
+            mappings::save_config(&path, &config).unwrap();
+            let mut current = config.mappings.clone();
+            let mut ui = Script {
+                keys: keys.into(),
+                motions: [(pedal, mappings::Input::Pedal, label.into())].into(),
+                ..Default::default()
+            };
+            configure(&mut ui, &path, &mut current).unwrap();
+            assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
+            assert_eq!(
+                mappings::load_config(&path).unwrap().mappings,
+                config.mappings
+            );
+            assert!(
+                !ui.screens.iter().any(|s| s.contains("cc channel")),
+                "{}",
+                ui.screens.join("\n---\n")
+            );
+            ui.screens
+        };
+        // Assigned pedal: Learn a pedal › Give it a hold › leave.
+        let screens = run(
+            vec![tap],
+            vec![Down, Down, Enter, Down, Down, Enter, Escape, Escape],
+        );
+        assert!(
+            screens
+                .iter()
+                .any(|s| s.starts_with("Action family for Pedal (CC64 channel 1) hold\n")),
+            "{}",
+            screens.join("\n---\n")
+        );
+        // Free tap, assigned hold: Learn › the hold row › Cancel › leave.
+        let screens = run(
+            vec![hold],
+            vec![Down, Down, Enter, Up, Up, Enter, Enter, Escape, Escape],
+        );
+        assert!(
+            screens
+                .iter()
+                .any(|s| s.starts_with("Already assigned: Pedal (CC64 channel 1) hold: F6")),
+            "{}",
+            screens.join("\n---\n")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
