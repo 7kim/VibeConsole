@@ -10437,10 +10437,7 @@ impl Ui for Terminal {
         crate::gamepad::driver_helper_installed()
     }
     fn driver_helper_stale(&self) -> std::io::Result<bool> {
-        crate::gamepad::driver_helper_stale(
-            &crate::runtime::binary().map_err(|e| std::io::Error::other(e.to_string()))?,
-            Path::new(crate::gamepad::HELPER_DIR),
-        )
+        installed_helper_stale()
     }
     fn installed_program(&self) -> std::io::Result<()> {
         crate::gamepad::installed_program(
@@ -15484,13 +15481,15 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
         } else {
             "The controller headset stops working, and this controller has no Xbox button light on xpad."
         };
-        let asks = if ui.driver_helper() {
+        let skipped = helper_skipped(ui);
+        let asks = if ui.driver_helper() && skipped.is_none() {
             "This confirm is the only check"
         } else {
             "You're asked for your password"
         };
+        let why = skipped.map(|why| format!("\n{why}")).unwrap_or_default();
         let confirm = format!(
-            "Switch the Xbox driver to {driver}? {warning} {asks}; the choice stays after a reboot."
+            "Switch the Xbox driver to {driver}? {warning} {asks}; the choice stays after a reboot.{why}"
         );
         let yes = format!("Yes, switch to {driver}");
         if question(
@@ -15520,6 +15519,25 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
     let message = switch_and_read_back(ui, driver)?;
     choose(ui, &message, &strings(&["Back"]))?;
     Ok(())
+}
+/// v7.9 ticket 291: why a set-up password-free helper isn't used for a switch: its copy isn't
+/// this VibeConsole, or can't be compared (never guess). None when it runs or isn't set up.
+fn helper_skipped(ui: &impl Ui) -> Option<String> {
+    if !ui.driver_helper() {
+        return None;
+    }
+    match ui.driver_helper_stale() {
+        Ok(false) => None,
+        Ok(true) => Some(
+            "Password-free switching is out of date (it runs an older VibeConsole); asking for \
+             your password instead. Refresh it on the Xbox driver page."
+                .into(),
+        ),
+        Err(e) => Some(format!(
+            "Password-free switching couldn't be checked against this VibeConsole ({e}); asking \
+             for your password instead. Why… on the Xbox driver page says more."
+        )),
+    }
 }
 /// v7.9 tickets 16, 70, 134: what the driver page and `xbox-driver-switch` say on Bluetooth and
 /// the dongle, where there is nothing to switch.
@@ -15567,16 +15585,19 @@ fn run_and_read_back(ui: &mut impl Ui, driver: &str) -> Result<String> {
     ui.draw(&format!(
         "Switching the Xbox driver to {driver}… The controller disconnects; held keys are released."
     ))?;
+    // v7.9 ticket 291: the helper only while its copy is this VibeConsole.
+    let helper = ui.driver_helper() && helper_skipped(ui).is_none();
     // v7.9 ticket 279: before pkexec, so a freeze during it still shows the switch started.
-    let how = match ui.driver_helper() {
-        true => " (password-free helper)",
-        false => "",
+    let how = match (helper, ui.driver_helper()) {
+        (true, _) => " (password-free helper)",
+        (false, true) => " (password: the password-free helper is out of date or unchecked)",
+        (false, false) => "",
     };
     ui.journal_line(&format!(
         "Xbox driver switch to {driver}: starting pkexec{how}"
     ));
     // v7.9 ticket 244: once set up, pkexec runs the root-owned helper with no password.
-    let result = if ui.driver_helper() {
+    let result = if helper {
         let helper = crate::gamepad::driver_helper_path();
         ui.run(&["pkexec", &helper.to_string_lossy(), driver])
     } else {
@@ -15662,14 +15683,16 @@ fn switch_command(
     if driver == "xone" && !crate::gamepad::xone_installed(&mut |args| ui.run(args)) {
         return Err("xbox-driver-switch: unavailable: xone isn't installed (github.com/dlundqvist/xone, its README); nothing changed".into());
     }
-    let asks = if ui.driver_helper() {
+    let skipped = helper_skipped(ui);
+    let asks = if ui.driver_helper() && skipped.is_none() {
         "no password"
     } else {
         "you're asked for your password"
     };
+    let why = skipped.map(|why| format!("{why} ")).unwrap_or_default();
     let question = format!(
         "Xbox driver on {} (now: {}). Switch the Xbox driver to {driver}? The controller \
-         disconnects; {asks}; the choice stays after a reboot. [y/N] ",
+         disconnects; {asks}; the choice stays after a reboot. {why}[y/N] ",
         link.unwrap_or(Link::Usb),
         now.as_deref().unwrap_or("no controller connected")
     );
@@ -15716,9 +15739,20 @@ impl Ui for Cli {
     fn driver_helper(&self) -> bool {
         crate::gamepad::driver_helper_installed()
     }
+    // Review of ticket 291: the command checks the copy too, never the trait's Ok(false).
+    fn driver_helper_stale(&self) -> std::io::Result<bool> {
+        installed_helper_stale()
+    }
     fn journal_line(&mut self, line: &str) {
         crate::runtime::journal(line);
     }
+}
+/// v7.9 ticket 278: whether the helper's copy differs from the installed VibeConsole.
+fn installed_helper_stale() -> std::io::Result<bool> {
+    crate::gamepad::driver_helper_stale(
+        &crate::runtime::binary().map_err(|e| std::io::Error::other(e.to_string()))?,
+        Path::new(crate::gamepad::HELPER_DIR),
+    )
 }
 /// v7.9 ticket 245: `vibeconsole xbox-driver-switch <xpad|xone>`; refused unless stdin is a
 /// terminal.
@@ -34819,6 +34853,97 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("restart it") && s.contains("Nothing was changed.")),
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 291: a switch never runs an out-of-date helper copy. Out of date, or not
+    /// comparable, the page and `xbox-driver-switch` run `pkexec <this program> xbox-driver
+    /// xone` (the password path), and their confirm names the password and why; up to date,
+    /// the helper runs as today.
+    #[test]
+    fn a_switch_never_runs_an_out_of_date_driver_helper() {
+        use Key::*;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-291-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let password = vec![
+            "modinfo -n xone_wired".to_owned(),
+            format!("pkexec {} xbox-driver xone", exe.display()),
+        ];
+        let script = |stale: bool, unread: Option<&'static str>| Script {
+            driver: Some("xpad"),
+            switch_works: true,
+            helper: true,
+            helper_stale: stale,
+            helper_unread: unread,
+            ..Default::default()
+        };
+        let unchecked = "this VibeConsole was replaced since it started; restart it";
+        // The page: xone, Yes, Back from the result.
+        for (stale, unread, why) in [
+            (
+                true,
+                None,
+                "Password-free switching is out of date (it runs an older VibeConsole)",
+            ),
+            (
+                false,
+                Some(unchecked),
+                "Password-free switching couldn't be checked",
+            ),
+        ] {
+            let mut keys = vec![Down; 8];
+            keys.push(Enter); // Xbox tuning
+            keys.extend(vec![Down; 8]);
+            keys.extend([Enter, Down, Enter, Up, Enter, Enter, Escape]); // Xbox driver › xone › Yes
+            let mut ui = Script {
+                keys: keys.into(),
+                ..script(stale, unread)
+            };
+            settings_menu(&mut ui, &path).unwrap();
+            assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+            assert_eq!(ui.ran, password, "{why}");
+            let confirm = (ui.screens.iter())
+                .find(|s| s.contains("Switch the Xbox driver to xone?"))
+                .unwrap();
+            assert!(
+                confirm.contains(why) && confirm.contains("asked for your password"),
+                "{confirm}"
+            );
+        }
+        // The command: out of date or unchecked, the password path; up to date, the helper.
+        let command = |ui: &mut Script| {
+            let mut asked = Vec::new();
+            let mut ask = |question: &str| -> Result<String> {
+                asked.push(question.to_owned());
+                Ok("y\n".to_owned())
+            };
+            switch_command(ui, "xone", true, &mut ask).unwrap();
+            asked
+        };
+        for (stale, unread) in [(true, None), (false, Some(unchecked))] {
+            let mut ui = script(stale, unread);
+            let asked = command(&mut ui);
+            assert_eq!(ui.ran, password);
+            assert!(
+                asked[0].contains("Password-free switching")
+                    && asked[0].contains("asked for your password"),
+                "{asked:?}"
+            );
+        }
+        let mut ui = script(false, None);
+        let asked = command(&mut ui);
+        assert_eq!(
+            ui.ran[1],
+            format!(
+                "pkexec {} xone",
+                crate::gamepad::driver_helper_path().display()
+            )
+        );
+        assert!(asked[0].contains("no password"), "{asked:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
