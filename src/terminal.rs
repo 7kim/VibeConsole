@@ -11557,7 +11557,7 @@ fn step_editor(
 /// valid file stays.
 fn save_step_sequence(ui: &mut impl Ui, path: &Path, steps: &[crate::actions::Step]) -> Result<()> {
     if steps.is_empty() {
-        return Err("add at least one step".into());
+        return Err("validation: add at least one step".into());
     }
     let Some(name) = text_entry(ui, "Name for these steps (letters, digits, - and _)", "")? else {
         return Ok(());
@@ -11608,13 +11608,18 @@ fn store_step_sequence(
     // held: list them and ask to hold them all, in the same save.
     let library = config.step_sequences.clone();
     let unheld = |m: &Mapping| !m.risky && mappings::held_run(&library, &m.action).is_some();
+    let program = ui.program();
+    let runner_name = |m: &Mapping| {
+        m.learned_name(program.as_ref())
+            .unwrap_or_else(|| m.control.label())
+    };
     let mut runners = (config.mappings.iter().filter(|m| unheld(m)))
-        .map(|m| m.control.label())
+        .map(runner_name)
         .collect::<Vec<_>>();
     for profile in &config.profiles {
         runners.extend(
             (profile.mappings.iter().filter(|m| unheld(m)))
-                .map(|m| format!("{} in profile {}", m.control.label(), profile.name)),
+                .map(|m| format!("{} in profile {}", runner_name(m), profile.name)),
         );
     }
     if !runners.is_empty() {
@@ -11673,9 +11678,10 @@ fn saved_step_sequences(
             return Ok(());
         }
         // v7.9 ticket 131: a row counts its uses, so it fits 80 columns; the opened one names them.
+        let program = ui.program();
         let line = |index: usize, full: bool| {
             let (name, steps) = &config.step_sequences[index];
-            let users = mappings::step_sequence_users(&config, name);
+            let users = mappings::step_sequence_users(&config, name, program.as_ref());
             let used = match (users.len(), full) {
                 (0, _) => "not used".to_owned(),
                 (_, true) => format!("used by: {}", users.join(", ")),
@@ -11715,8 +11721,11 @@ fn saved_step_sequences(
             })(),
             Some(2) => (|| {
                 let runs = |s: &Step| matches!(s, Step::Run(n) if *n == name);
-                let users =
-                    mappings::drop_steps(&mut config, &runs).map_err(stage("validation"))?;
+                let users = mappings::drop_steps(&mut config, &runs, |m| {
+                    m.learned_name(program.as_ref())
+                        .unwrap_or_else(|| m.name(None))
+                })
+                .map_err(stage("validation"))?;
                 let warning = match users.is_empty() {
                     true => "Nothing runs it.".to_owned(),
                     false => format!(
@@ -20594,7 +20603,9 @@ fn preview_prompt_sequence_delete(
     let mut next = config.clone();
     mappings::clear_uses(&mut next, &names).map_err(stage("validation"))?;
     let sends = |step: &Step| matches!(step, Step::NextPrompt(n) if n == name);
-    users.extend(mappings::drop_steps(&mut next, &sends).map_err(stage("validation"))?);
+    users.extend(
+        mappings::drop_steps(&mut next, &sends, |m| m.name(None)).map_err(stage("validation"))?,
+    );
     next.sequences.retain(|(n, _)| n != name);
     Ok((next, users))
 }
@@ -22602,6 +22613,7 @@ fn configure_steps(
         };
         let mut picked = None; // the tap and its rows, while a free press is picked
         // Ticket 293: a pedal by its learned label (a CC alone reads "cc channel …").
+        let program = ui.program();
         let named = |control: Control| match (&motion, input) {
             (Some((_, _, label)), mappings::Input::Pedal) => {
                 let press = match crate::gamepad::press_of(control) {
@@ -22610,6 +22622,31 @@ fn configure_steps(
                     _ => "",
                 };
                 format!("{label}{press}")
+            }
+            (_, mappings::Input::Pad) => {
+                let saved = current.iter().filter(|m| {
+                    m.input == input
+                        && m.context == pad_context
+                        && m.control.message == control.message
+                        && m.control.channel == control.channel
+                        && m.control.id == control.id
+                });
+                mappings::pad_display_name(control, pad_context, None, program.as_ref())
+                    .or_else(|| {
+                        saved
+                            .clone()
+                            .filter(|m| m.control == control)
+                            .chain(saved.filter(|m| m.control != control))
+                            .find_map(|m| {
+                                mappings::pad_display_name(
+                                    control,
+                                    pad_context,
+                                    Some(&m.label),
+                                    None,
+                                )
+                            })
+                    })
+                    .unwrap_or_else(|| control.label())
             }
             _ => control.label(),
         };
@@ -36666,6 +36703,16 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    // The user's Program 1 sends notes 5–8, then 1–4, from Bank A on channel 2.
+    fn channel_two_program() -> (u8, crate::feedback::Payload) {
+        let mut payload = [0; 245];
+        payload[0x10] = 1;
+        for (i, note) in (5..=8).chain(1..=4).chain(9..=16).enumerate() {
+            payload[0x24 + 3 * i] = note;
+        }
+        (0, payload)
+    }
+
     /// v7.9 ticket 273: learning a free pad offers its hold and double-tap at the end of the
     /// family list; a chosen hold is saved alone (no tap), and a pad with only a hold fires
     /// nothing on a quick press.
@@ -36680,7 +36727,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mappings.tsv");
         mappings::save(&path, &[]).unwrap();
-        let pad = Control::from_note(10, 40).unwrap();
+        let pad = Control::note(2, 1).unwrap();
         let mut current = Vec::new();
         // Learn › Give it a hold (last-but-one family row) › Esc: the tap's list and rows
         // again › Give it a hold › Fedora System › Lock.
@@ -36692,6 +36739,7 @@ mod tests {
         let mut ui = Script {
             keys: keys.into(),
             pads: [pad].into(),
+            program: Some(channel_two_program()),
             ..Default::default()
         };
         configure(&mut ui, &path, &mut current).unwrap();
@@ -36717,6 +36765,7 @@ mod tests {
         let mut ui = Script {
             keys: [Enter, Up, Up, Enter, Enter, Escape, Escape].into(), // hold (Lock) › Cancel › leave
             pads: [pad].into(),
+            program: Some(channel_two_program()),
             ..Default::default()
         };
         configure(&mut ui, &path, &mut current).unwrap();
@@ -36763,8 +36812,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mappings.tsv");
-        let pad = Control::from_note(10, 40).unwrap();
-        let tap = Mapping::new(pad, "F5", "tap").unwrap();
+        let pad = Control::note(2, 1).unwrap();
+        let mut tap = Mapping::new(pad, "F5", "tap").unwrap();
+        tap.label = "Bank A Pad 5".into();
         let mut hold = Mapping::new(with_press(pad, Press::Hold), "F6", "tap").unwrap();
         hold.action = Action::System(System::Lock);
         hold.keys.clear();
@@ -37220,10 +37270,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mappings.tsv");
-        let (a, b) = (
-            Control::from_note(10, 36).unwrap(),
-            Control::from_note(10, 37).unwrap(),
-        );
+        let (a, b) = (Control::note(2, 5).unwrap(), Control::note(2, 6).unwrap());
         let run = || Action::Sequence(vec![Step::Run("off".into())]);
         let mut config = mappings::Config::default();
         config.step_sequences = vec![("off".into(), vec![Step::Keys(vec!["F1".into()])])];
@@ -37270,6 +37317,7 @@ mod tests {
 
         // Yes: both listed, the sequence and both pads saved held, keys released.
         let mut ui = Script {
+            program: Some(channel_two_program()),
             keys: name(&[Down, Enter, Down, Enter, Enter]).into(), // Replace, Hold, Back
             ..Default::default()
         };
@@ -37281,8 +37329,9 @@ mod tests {
             .find(|s| s.contains("Hold every pad that runs it"))
             .unwrap();
         assert!(
-            asked.contains(&a.label())
-                && asked.contains(&format!("{} in profile Firefox", b.label())),
+            asked.contains("Bank A Pad 1")
+                && asked.contains("Bank A Pad 2 in profile Firefox")
+                && !asked.contains("Note channel"),
             "{asked}"
         );
         assert_eq!(ui.applied, 1, "held keys released after the save");
@@ -48127,7 +48176,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mappings.tsv");
-        mappings::save_config(&path, &step_sequence_config()).unwrap();
+        let mut config = step_sequence_config();
+        config.mappings[0].control = Control::note(2, 5).unwrap();
+        config.mappings[0].label = "Bank A Pad 1".into();
+        config.profiles[0].mappings[0].control = Control::note(2, 7).unwrap();
+        config.profiles[0].mappings[0].label = config.profiles[0].mappings[0].control.label();
+        mappings::save_config(&path, &config).unwrap();
         let mut keys = vec![Down; 4]; // Saved step sequences (3)
         keys.extend([Enter, Enter, Down, Enter]); // greet › Rename
         keys.extend(vec![Backspace; 5]);
@@ -48135,6 +48189,7 @@ mod tests {
         keys.extend([Enter, Escape, Escape]);
         let mut ui = Script {
             keys: keys.into(),
+            program: Some(channel_two_program()),
             ..Default::default()
         };
         assert_eq!(sequence_menu(&mut ui, &path, Vec::new()).unwrap(), None);
@@ -48148,7 +48203,7 @@ mod tests {
         );
         assert!(
             screens.contains(
-                "Saved step sequence greet (1 steps) · used by: step sequence only, step sequence morning, Program 1 Note ch10 #36 (Program 1 unverified), profile browser: Program 1 Note ch10 #38 (Program 1 unverified)"
+                "Saved step sequence greet (1 steps) · used by: step sequence only, step sequence morning, Program 1 Bank A Pad 1, profile browser: Program 1 Bank A Pad 3"
             ),
             "{screens}"
         );
@@ -48331,9 +48386,9 @@ mod tests {
         for used in [
             "step sequence only (left with no steps, deleted)",
             "step sequence morning step 1",
-            "Program 1 Note ch10 #36 (Program 1 unverified) step 1",
-            "Program 1 Note ch10 #37 (Program 1 unverified) step 1 (left with no steps, cleared)",
-            "profile browser: Program 1 Note ch10 #38 (Program 1 unverified) step 1 (left with no steps, cleared)",
+            "Program 1 Bank A Pad 1 step 1",
+            "Program 1 Bank A Pad 2 step 1 (left with no steps, cleared)",
+            "profile browser: Program 1 Bank A Pad 3 step 1 (left with no steps, cleared)",
         ] {
             assert!(warning.contains(used), "{used}: {warning}");
         }
