@@ -4959,9 +4959,12 @@ fn presses_fit(config: &Config) -> Result<()> {
                 crate::gamepad::Press::Hold => "hold",
                 _ => "double-tap",
             };
-            let tap = list
-                .iter()
-                .find(|t| t.context == m.context && t.control == button);
+            // Ticket 292: a CC's tap is the pedal's only (a knob turning up is direction 1 too).
+            let tap = list.iter().find(|t| {
+                t.context == m.context
+                    && t.control == button
+                    && (t.control.message != crate::Message::Cc || t.input == Input::Pedal)
+            });
             // v7.9 ticket 286: a CC alone can't tell a pedal from a knob, so a pedal is named
             // by its tap's saved label, or its press's label without the press.
             let name = match (button.message, tap) {
@@ -4992,8 +4995,8 @@ fn presses_fit(config: &Config) -> Result<()> {
                 })
             {
                 return Err(format!(
-                    "{} is a pedal's {what}, but {} uses that CC ({place}): remove the {what} first",
-                    m.label,
+                    "{name}'s {what} is on CC{}, but {} uses that CC ({place}): remove the {what} first",
+                    m.control.id,
                     other.label
                 )
                 .into());
