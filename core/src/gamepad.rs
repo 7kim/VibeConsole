@@ -1951,6 +1951,9 @@ const XONE_OFF: &str = "xone-blacklist.conf.vibeconsole-off";
 /// /etc/modprobe.d, `usb` /sys/bus/usb/drivers, `loaded` the text of /proc/modules. Never
 /// installs, builds or signs a driver. Errors name their stage. v7.9 ticket 70: xpad is
 /// refused while the xone dongle holds an interface (the dongle works only with xone).
+/// v7.9 ticket 279: `log` gets one line per stage before it runs, then the result or error,
+/// so after a freeze the journal shows the last stage reached. Lines name the stage and the
+/// driver only; `log` can't fail the switch.
 pub fn switch_driver(
     driver: &str,
     etc: &std::path::Path,
@@ -1958,10 +1961,28 @@ pub fn switch_driver(
     loaded: &str,
     xone_installed: bool,
     run: &mut dyn FnMut(&[&str]) -> crate::Result<String>,
+    log: &mut dyn FnMut(&str),
 ) -> crate::Result<String> {
     if !matches!(driver, "xpad" | "xone") {
         return Err("xbox-driver: choose xpad or xone".into());
     }
+    let mut stage = |line: &str| log(&format!("Xbox driver switch to {driver}: {line}"));
+    let result = switch_stages(driver, etc, usb, loaded, xone_installed, run, &mut stage);
+    match &result {
+        Ok(done) => stage(&format!("read back: {done}")),
+        Err(error) => stage(&format!("failed: {error}")),
+    }
+    result
+}
+fn switch_stages(
+    driver: &str,
+    etc: &std::path::Path,
+    usb: &std::path::Path,
+    loaded: &str,
+    xone_installed: bool,
+    run: &mut dyn FnMut(&[&str]) -> crate::Result<String>,
+    stage: &mut dyn FnMut(&str),
+) -> crate::Result<String> {
     if driver == "xone" && !xone_installed {
         return Err("xbox-driver: unavailable: xone isn't installed (github.com/dlundqvist/xone; install it yourself)".into());
     }
@@ -1998,8 +2019,12 @@ pub fn switch_driver(
         }
         std::io::Result::Ok(())
     };
+    let names = interfaces.join(", ");
+    stage(&format!("unbind {names} from {from}"));
     attach(from, "unbind").map_err(|e| format!("xbox-driver: unbind: {e}"))?;
+    stage(&format!("load {module}"));
     if let Err(e) = run(&["modprobe", module]) {
+        stage(&format!("rebind {names} to {from}"));
         let back = match attach(from, "bind") {
             Ok(()) => format!("the controller is back on {old}"),
             Err(_) => "replug the controller".to_owned(),
@@ -2007,6 +2032,7 @@ pub fn switch_driver(
         return Err(format!("xbox-driver: load: {e}; {back}").into());
     }
     // Loading binds a free controller; an already loaded driver needs telling.
+    stage(&format!("bind {names} to {to}"));
     for interface in &interfaces {
         if !usb.join(to).join(interface).exists() {
             let _ = std::fs::write(usb.join(to).join("bind"), interface);
@@ -2022,12 +2048,16 @@ pub fn switch_driver(
     } else if loaded.contains(&"xpad") {
         unload.push("xpad");
     }
+    if unload.len() > 3 {
+        stage(&format!("unload {}", unload[3..].join(" ")));
+    }
     let note = if unload.len() > 3 && run(&unload).is_err() {
         format!("; some {old} modules stay loaded until a reboot (they hold nothing)")
     } else {
         String::new()
     };
     let save = |e: std::io::Error| format!("xbox-driver: save: {e}");
+    stage(&format!("save in {}", etc.display()));
     if driver == "xpad" {
         if xone_installed {
             crate::actions::write_atomic(
@@ -2087,6 +2117,7 @@ pub fn switch_driver(
             held.join(", ")
         );
         for port in ports {
+            stage(&format!("re-enumerate USB device {port}"));
             let authorized = devices.join(port).join("authorized");
             let off = std::fs::write(&authorized, "0");
             let _ = run(&["udevadm", "settle", "--timeout=5"]);
@@ -4930,6 +4961,97 @@ mod tests {
         ));
     }
 
+    /// v7.9 ticket 279: a switch writes one journal line per stage, each before the stage
+    /// runs (unbind, load, bind, unload, save), then what it read back; a failed load writes
+    /// the load stage, the rebind and the error. Lines name the stage and driver only.
+    #[test]
+    fn a_driver_switch_journals_each_stage_before_it_runs() {
+        let root = std::env::temp_dir().join(format!("vibeconsole-stages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (etc, usb) = (root.join("etc"), root.join("usb"));
+        std::fs::create_dir_all(&etc).unwrap();
+        for dir in ["xone-wired", "xpad"] {
+            std::fs::create_dir_all(usb.join(dir)).unwrap();
+        }
+        for interface in ["1-1:1.0", "1-1:1.1"] {
+            std::fs::write(usb.join("xone-wired").join(interface), "").unwrap();
+        }
+        let loaded = "xone_wired 24576 0 - Live\nxone_gip 81920 3 - Live\n";
+        let seen = std::cell::RefCell::new(Vec::<String>::new());
+        let mut run = |args: &[&str]| -> crate::Result<String> {
+            seen.borrow_mut().push(format!("ran {}", args.join(" ")));
+            if args == ["modprobe", "xpad"] {
+                for interface in ["1-1:1.0", "1-1:1.1"] {
+                    std::fs::write(usb.join("xpad").join(interface), "").unwrap();
+                }
+            }
+            Ok(String::new())
+        };
+        let mut log = |line: &str| seen.borrow_mut().push(line.to_owned());
+        switch_driver("xpad", &etc, &usb, loaded, true, &mut run, &mut log).unwrap();
+        let to = "Xbox driver switch to xpad:";
+        assert_eq!(
+            *seen.borrow(),
+            [
+                format!("{to} unbind 1-1:1.0, 1-1:1.1 from xone-wired"),
+                format!("{to} load xpad"),
+                "ran modprobe xpad".into(),
+                format!("{to} bind 1-1:1.0, 1-1:1.1 to xpad"),
+                format!("{to} unload xone_wired xone_gip"),
+                "ran modprobe -r -a xone_wired xone_gip".into(),
+                format!("{to} save in {}", etc.display()),
+                format!("{to} read back: Xbox driver switched to xpad"),
+            ]
+        );
+
+        // A failed load: the load stage, the rebind, then the error naming its stage.
+        seen.borrow_mut().clear();
+        let mut failing = |args: &[&str]| -> crate::Result<String> {
+            seen.borrow_mut().push(format!("ran {}", args.join(" ")));
+            Err("modprobe: FATAL: Module xone_wired not found".into())
+        };
+        let mut log = |line: &str| seen.borrow_mut().push(line.to_owned());
+        let error = switch_driver(
+            "xone",
+            &etc,
+            &usb,
+            "xpad 1 0 - Live\n",
+            true,
+            &mut failing,
+            &mut log,
+        )
+        .unwrap_err()
+        .to_string();
+        let to = "Xbox driver switch to xone:";
+        assert_eq!(
+            *seen.borrow(),
+            [
+                format!("{to} unbind 1-1:1.0, 1-1:1.1 from xpad"),
+                format!("{to} load xone_wired"),
+                "ran modprobe xone_wired".into(),
+                format!("{to} rebind 1-1:1.0, 1-1:1.1 to xpad"),
+                format!("{to} failed: {error}"),
+            ]
+        );
+        // Another word is refused before any line: only xpad and xone reach the journal.
+        seen.borrow_mut().clear();
+        let mut log = |line: &str| seen.borrow_mut().push(line.to_owned());
+        assert!(
+            switch_driver(
+                "rm -rf",
+                &etc,
+                &usb,
+                "",
+                true,
+                &mut |_| Ok(String::new()),
+                &mut log
+            )
+            .is_err()
+        );
+        assert!(seen.borrow().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// v7 ticket 129: switching to xpad unloads xone, loads xpad, then writes our blacklist
     /// of xone and sets xone's blacklist of xpad aside; back to xone undoes both. A failed load
     /// leaves every file as it was; xone not installed, or another word, runs nothing.
@@ -4960,7 +5082,7 @@ mod tests {
             }
             Ok(String::new())
         };
-        let done = switch_driver("xpad", &etc, &usb, loaded, true, &mut run).unwrap();
+        let done = switch_driver("xpad", &etc, &usb, loaded, true, &mut run, &mut |_| {}).unwrap();
         assert_eq!(done, "Xbox driver switched to xpad");
         // Unbound from xone first, then xpad loaded (binding it), then xone unloaded.
         assert_eq!(wrote("xone-wired", "unbind").as_deref(), Some("1-1:1.1"));
@@ -4987,7 +5109,7 @@ mod tests {
                 Ok(String::new())
             }
         };
-        let done = switch_driver("xpad", &etc, &usb, loaded, true, &mut busy).unwrap();
+        let done = switch_driver("xpad", &etc, &usb, loaded, true, &mut busy, &mut |_| {}).unwrap();
         assert!(done.contains("stay loaded until a reboot"), "{done}");
 
         // Back to xone undoes both files.
@@ -5001,7 +5123,16 @@ mod tests {
             ran.push(args.join(" "));
             Ok(String::new())
         };
-        switch_driver("xone", &etc, &usb, "xpad 61440 0 - Live\n", true, &mut run).unwrap();
+        switch_driver(
+            "xone",
+            &etc,
+            &usb,
+            "xpad 61440 0 - Live\n",
+            true,
+            &mut run,
+            &mut |_| {},
+        )
+        .unwrap();
         assert_eq!(ran, ["modprobe xone_wired", "modprobe -r -a xpad"]);
         assert_eq!(wrote("xone-wired", "bind").as_deref(), Some("1-1:1.1"));
         assert!(!etc.join(DRIVER_FILE).exists());
@@ -5017,9 +5148,17 @@ mod tests {
         };
         std::fs::remove_file(usb.join("xpad/bind")).ok();
         std::fs::write(etc.join(DRIVER_FILE), "kept\n").unwrap();
-        let error = switch_driver("xone", &etc, &usb, "xpad 1 0 - Live\n", true, &mut failing)
-            .unwrap_err()
-            .to_string();
+        let error = switch_driver(
+            "xone",
+            &etc,
+            &usb,
+            "xpad 1 0 - Live\n",
+            true,
+            &mut failing,
+            &mut |_| {},
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             error.starts_with("xbox-driver: load:")
                 && error.ends_with("the controller is back on xpad"),
@@ -5033,12 +5172,12 @@ mod tests {
 
         let mut never = |_: &[&str]| -> crate::Result<String> { panic!("nothing may run") };
         assert!(
-            switch_driver("xone", &etc, &usb, "", false, &mut never)
+            switch_driver("xone", &etc, &usb, "", false, &mut never, &mut |_| {})
                 .unwrap_err()
                 .to_string()
                 .contains("xone isn't installed")
         );
-        assert!(switch_driver("rm -rf", &etc, &usb, "", true, &mut never).is_err());
+        assert!(switch_driver("rm -rf", &etc, &usb, "", true, &mut never, &mut |_| {}).is_err());
 
         // v7.9 ticket 70: on the USB dongle xpad is refused before anything is unbound, run
         // or written; the dongle works only with xone.
@@ -5056,7 +5195,7 @@ mod tests {
                 .collect::<std::collections::BTreeMap<_, _>>()
         };
         let etc_before = snapshot();
-        let error = switch_driver("xpad", &etc, &usb, loaded, true, &mut never)
+        let error = switch_driver("xpad", &etc, &usb, loaded, true, &mut never, &mut |_| {})
             .unwrap_err()
             .to_string();
         assert!(error.starts_with("xbox-driver: link:"), "{error}");
@@ -5109,9 +5248,17 @@ mod tests {
         };
         let before = snapshot();
         let mut never = |_: &[&str]| -> crate::Result<String> { panic!("nothing may run") };
-        let error = switch_driver("xone", &etc, &usb, "xpad 1 0 - Live\n", true, &mut never)
-            .unwrap_err()
-            .to_string();
+        let error = switch_driver(
+            "xone",
+            &etc,
+            &usb,
+            "xpad 1 0 - Live\n",
+            true,
+            &mut never,
+            &mut |_| {},
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.starts_with("xbox-driver: link:"), "{error}");
         assert!(
             error.contains("already runs on xone") && error.contains("nothing changed"),
@@ -5133,7 +5280,16 @@ mod tests {
             }
             Ok(String::new())
         };
-        let done = switch_driver("xone", &etc, &usb, "xpad 1 0 - Live\n", true, &mut run).unwrap();
+        let done = switch_driver(
+            "xone",
+            &etc,
+            &usb,
+            "xpad 1 0 - Live\n",
+            true,
+            &mut run,
+            &mut |_| {},
+        )
+        .unwrap();
         assert_eq!(done, "Xbox driver switched to xone");
         assert_eq!(ran, ["modprobe xone_wired", "modprobe -r -a xpad"]);
         let unbound = std::fs::read_to_string(usb.join("xpad/unbind")).unwrap();
@@ -5198,7 +5354,15 @@ mod tests {
                 *ran = ran_here.clone();
                 Ok(String::new())
             };
-            let done = switch_driver("xone", &etc, &usb, "xpad 1 0 - Live\n", true, &mut stub);
+            let done = switch_driver(
+                "xone",
+                &etc,
+                &usb,
+                "xpad 1 0 - Live\n",
+                true,
+                &mut stub,
+                &mut |_| {},
+            );
             done.unwrap()
         };
 
@@ -5246,7 +5410,16 @@ mod tests {
         }
         let mut run = |_: &[&str]| -> crate::Result<String> { Ok(String::new()) };
         // xone_wired loads, but neither interface turns up under it.
-        let done = switch_driver("xone", &etc, &usb, "xpad 1 0 - Live\n", true, &mut run).unwrap();
+        let done = switch_driver(
+            "xone",
+            &etc,
+            &usb,
+            "xpad 1 0 - Live\n",
+            true,
+            &mut run,
+            &mut |_| {},
+        )
+        .unwrap();
         assert!(!done.to_lowercase().contains("switched"), "{done}");
         assert!(done.contains("xone-wired holds nothing"), "{done}");
         assert!(done.contains("3-4.1:1.0, 3-4.1:1.1"), "{done}");
@@ -5255,7 +5428,7 @@ mod tests {
 
         // Only one of two interfaces taken: named, still not "switched".
         std::fs::write(usb.join("xone-wired/3-4.1:1.0"), "").unwrap();
-        let done = switch_driver("xone", &etc, &usb, "", true, &mut run).unwrap();
+        let done = switch_driver("xone", &etc, &usb, "", true, &mut run, &mut |_| {}).unwrap();
         assert!(!done.to_lowercase().contains("switched"), "{done}");
         assert!(
             done.contains("xone-wired holds 3-4.1:1.0, not 3-4.1:1.1"),
