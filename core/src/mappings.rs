@@ -4959,6 +4959,24 @@ fn presses_fit(config: &Config) -> Result<()> {
                 crate::gamepad::Press::Hold => "hold",
                 _ => "double-tap",
             };
+            let tap = list
+                .iter()
+                .find(|t| t.context == m.context && t.control == button);
+            // v7.9 ticket 286: a CC alone can't tell a pedal from a knob, so a pedal is named
+            // by its tap's saved label, or its press's label without the press.
+            let name = match (button.message, tap) {
+                (crate::Message::Cc, Some(tap)) => tap.label.clone(),
+                (crate::Message::Cc, None) => (m.label.strip_suffix(&format!(" {what}")))
+                    .unwrap_or(&m.label)
+                    .to_owned(),
+                _ => String::new(),
+            };
+            // Labels are validated after this check: never name nothing.
+            let name = if name.is_empty() {
+                button.label()
+            } else {
+                name
+            };
             let place = match profile {
                 Some(name) => format!("{} (profile {name})", program_label(m.context)),
                 None => program_label(m.context),
@@ -4986,33 +5004,26 @@ fn presses_fit(config: &Config) -> Result<()> {
             {
                 return Err(format!(
                     "{}: Hold to talk can't be a double-tap: Wispr Flow takes a double press as hands-free ({place})",
-                    button.label()
+                    name
                 )
                 .into());
             }
             if press == crate::gamepad::Press::Double
                 && m.action == crate::actions::Action::OpenWhisprAssistant
             {
-                return Err(format!(
-                    "{}: Tell an agent needs a held control ({place})",
-                    button.label()
-                )
-                .into());
+                return Err(
+                    format!("{}: Tell an agent needs a held control ({place})", name).into(),
+                );
             }
             if crate::gamepad::is_layer_key(button, &config.tuning.layers) {
-                return Err(format!(
-                    "{} is a layer button: it takes no {what} ({place})",
-                    button.label()
-                )
-                .into());
+                return Err(
+                    format!("{} is a layer button: it takes no {what} ({place})", name).into(),
+                );
             }
-            let tap = list
-                .iter()
-                .find(|t| t.context == m.context && t.control == button);
             if let Some(tap) = tap.filter(|t| t.behavior == Behavior::Hold) {
                 return Err(format!(
                     "{} holds its keys while pressed ({}), so it can't also have a {what} ({place}): change its press to tap or remove the {what}",
-                    button.label(),
+                    name,
                     tap.action_label()
                 )
                 .into());
@@ -5020,7 +5031,7 @@ fn presses_fit(config: &Config) -> Result<()> {
             if tap.is_some_and(|t| t.risky) {
                 return Err(format!(
                     "{}'s press needs the one-second hold, so it can't also have a {what} ({place}): put the risky action on the hold",
-                    button.label()
+                    name
                 )
                 .into());
             }

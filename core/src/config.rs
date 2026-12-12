@@ -3016,6 +3016,43 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 286: a pedal whose tap holds its keys and that has a hold is refused naming
+    /// the pedal by its saved label, as lists do, never by its raw CC identity; the file stays.
+    #[test]
+    fn a_pedal_error_names_the_pedal_by_its_label() {
+        use crate::gamepad::{Press, with_press};
+        let dir = folder("pedal-error-name");
+        let path = dir.join("mappings.tsv");
+        let pedal = crate::Control {
+            message: crate::Message::Cc,
+            channel: 1,
+            id: 64,
+            direction: 1,
+        };
+        let mut tap = mappings::Mapping::new(pedal, "Shift", "hold").unwrap();
+        tap.input = mappings::Input::Pedal;
+        tap.label = "Pedal (CC64 channel 1)".into();
+        let mut hold = mappings::Mapping::new(with_press(pedal, Press::Hold), "F6", "tap").unwrap();
+        hold.input = mappings::Input::Pedal;
+        hold.label = "Pedal (CC64 channel 1) hold".into();
+        mappings::save_config(&path, &Config::default()).unwrap();
+        let before = fs::read(dir.join("mappings.json")).unwrap();
+        let config = Config {
+            mappings: vec![tap, hold],
+            ..Config::default()
+        };
+        let error = mappings::save_config(&path, &config)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("validation: Pedal (CC64 channel 1) holds its keys")
+                && !error.contains("cc channel"),
+            "{error}"
+        );
+        assert_eq!(fs::read(dir.join("mappings.json")).unwrap(), before);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.8 ticket 47: agents.json v2 keeps the agent installer; a v1 file (none saved)
     /// loads Auto; an unknown method is refused by name and the last valid file stays.
     #[test]
