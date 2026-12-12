@@ -3016,6 +3016,54 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 292: a knob on a pedal's CC is refused naming the pedal once, by its
+    /// tap's label (or its hold's without " hold"), and the knob; a knob turning up (also
+    /// direction 1) is never taken for the pedal's tap. The file stays.
+    #[test]
+    fn a_knob_on_a_pedals_cc_names_the_pedal_once() {
+        use crate::gamepad::{Press, with_press};
+        let dir = folder("pedal-cc-share-name");
+        let path = dir.join("mappings.tsv");
+        let pedal = crate::Control {
+            message: crate::Message::Cc,
+            channel: 1,
+            id: 64,
+            direction: 1,
+        };
+        let mut tap = mappings::Mapping::new(pedal, "F5", "tap").unwrap();
+        tap.input = mappings::Input::Pedal;
+        tap.label = "Pedal (CC64 channel 1)".into();
+        let mut hold = mappings::Mapping::new(with_press(pedal, Press::Hold), "F6", "tap").unwrap();
+        hold.input = mappings::Input::Pedal;
+        hold.label = "Pedal (CC64 channel 1) hold".into();
+        let knob = |direction| {
+            let control = crate::Control { direction, ..pedal };
+            let mut knob = mappings::Mapping::new(control, "Ctrl+Z", "pulse").unwrap();
+            knob.input = mappings::Input::Knob { step: 4 };
+            knob.label = "Knob 4".into();
+            knob
+        };
+        mappings::save_config(&path, &Config::default()).unwrap();
+        let before = fs::read(dir.join("mappings.json")).unwrap();
+        for list in [vec![tap, hold.clone(), knob(-1)], vec![hold, knob(1)]] {
+            let config = Config {
+                mappings: list,
+                ..Config::default()
+            };
+            let error = mappings::save_config(&path, &config)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with(
+                    "validation: Pedal (CC64 channel 1)'s hold is on CC64, but Knob 4 uses that CC"
+                ) && error.matches("Pedal (CC64").count() == 1,
+                "{error}"
+            );
+            assert_eq!(fs::read(dir.join("mappings.json")).unwrap(), before);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 286: a pedal whose tap holds its keys and that has a hold is refused naming
     /// the pedal by its saved label, as lists do, never by its raw CC identity; the file stays.
     #[test]
