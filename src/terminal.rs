@@ -23878,6 +23878,10 @@ mod tests {
         applied: usize,
         /// v7.8 ticket 24: each Test rumble asked for (strength, length).
         rumbles: Vec<(mappings::RumbleStrength, u16)>,
+        /// v7.9 ticket 283: a change to files on disk, run just before key number N (from 0)
+        /// is read, so while that menu is open; and how many keys were read.
+        change: Option<(usize, Box<dyn FnOnce()>)>,
+        keys_read: usize,
     }
     impl Ui for Script {
         fn height(&self) -> usize {
@@ -24104,6 +24108,14 @@ mod tests {
             if let Some(names) = self.late_names.take() {
                 self.names = names;
             }
+            if self
+                .change
+                .as_ref()
+                .is_some_and(|(at, _)| *at == self.keys_read)
+            {
+                (self.change.take().unwrap().1)();
+            }
+            self.keys_read += 1;
             Ok(Some(self.keys.pop_front().unwrap_or_else(|| {
                 panic!(
                     "script exhausted at:\n{}",
@@ -47420,6 +47432,67 @@ mod tests {
             last(&ui, "Prompt plan")
                 .unwrap()
                 .contains("Single use · off")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 283: a prompt removed while its menu is open is refused by Single use with
+    /// "that prompt is gone; reopen Prompts", and the config is unchanged; the config saved by
+    /// another writer while the menu is open keeps that writer's change when Single use saves.
+    #[test]
+    fn single_use_refuses_a_gone_prompt_and_keeps_another_writers_save() {
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-once-change-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("prompts")).unwrap();
+        let prompt = dir.join("prompts/plan");
+        std::fs::write(&prompt, "Plan it.\n").unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        // Enter opens plan; Read, Edit, Delete; the change runs before key 4, Single use's Enter.
+        let switch = [Enter, Down, Down, Down, Enter];
+
+        let gone = prompt.clone();
+        let before = config_bytes(&path);
+        let mut ui = Script {
+            keys: [&switch[..], &[Enter, Escape]].concat().into(),
+            change: Some((4, Box::new(move || std::fs::remove_file(gone).unwrap()))),
+            ..Default::default()
+        };
+        prompts_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(ui.change.is_none(), "the change ran");
+        assert!(
+            (ui.screens.iter()).any(|s| s.contains("that prompt is gone; reopen Prompts")),
+            "{:?}",
+            ui.screens.last()
+        );
+        assert_eq!(config_bytes(&path), before, "config unchanged");
+
+        std::fs::write(&prompt, "Plan it.\n").unwrap();
+        let other = path.clone();
+        let mut ui = Script {
+            keys: [&switch[..], &[Escape, Escape]].concat().into(),
+            change: Some((
+                4,
+                Box::new(move || {
+                    let mut config = mappings::load_config(&other).unwrap();
+                    config.start_flow = !config.start_flow;
+                    mappings::save_config(&other, &config).unwrap();
+                }),
+            )),
+            ..Default::default()
+        };
+        let start_flow = mappings::load_config(&path).unwrap().start_flow;
+        prompts_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(ui.change.is_none(), "the change ran");
+        let saved = mappings::load_config(&path).unwrap();
+        assert_eq!(saved.single_use, ["plan"]);
+        assert_eq!(
+            saved.start_flow, !start_flow,
+            "the other writer's change kept"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
