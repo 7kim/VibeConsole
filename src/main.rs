@@ -393,6 +393,17 @@ fn main() -> Result<()> {
             &loaded,
             installed,
             &mut run,
+            // v7.9 ticket 279: each stage is on disk before it runs (`journalctl --sync` returns
+            // once everything sent is stored; 2 s at most, and a failed sync changes nothing).
+            &mut |line| {
+                runtime::journal(line);
+                let _ = vibeconsole_core::gamepad::run_program()(&[
+                    "timeout",
+                    "2",
+                    "journalctl",
+                    "--sync",
+                ]);
+            },
         )?;
         println!("{done}");
         return Ok(());

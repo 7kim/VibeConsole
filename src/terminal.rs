@@ -446,6 +446,9 @@ trait Ui {
     /// v7.7 ticket 255: what Quit did about the login service, and why: to the journal now,
     /// and on the terminal once its screen is restored.
     fn quit_note(&mut self, _line: &str) {}
+    /// v7.9 ticket 279: one line to the journal now (the driver switch's stages); a failed
+    /// write changes nothing.
+    fn journal_line(&mut self, _line: &str) {}
     /// v7 ticket 26: the user's own `claude -p` (their login, no key stored), 3 minutes at
     /// most. Tests answer with a fake reply.
     /// v7.7 ticket 146: where the usage log lives (None: nothing counted).
@@ -10503,6 +10506,9 @@ impl Ui for Terminal {
         self.journal(line);
         self.quit_note = line.to_owned();
     }
+    fn journal_line(&mut self, line: &str) {
+        self.journal(line);
+    }
     fn edit_file(&mut self, path: &Path) -> Result<()> {
         self.suspend()?;
         let original = self
@@ -15518,7 +15524,17 @@ fn fixed_link_text(fixed: crate::gamepad::Link, driver: Option<&str>) -> String 
 /// v7 ticket 129, v7.9 tickets 243, 244: run the switch (the helper once set up, else
 /// `pkexec <exe> xbox-driver <driver>`), then wait up to [`SWITCH_WAIT`] for the new driver,
 /// drawing and reading keys, and say which driver holds the controller, read back.
+/// v7.9 ticket 279: the outcome always reaches the journal, an error too.
 fn switch_and_read_back(ui: &mut impl Ui, driver: &str) -> Result<String> {
+    let result = run_and_read_back(ui, driver);
+    let outcome = match &result {
+        Ok(message) => message.clone(),
+        Err(error) => format!("failed: {error}"),
+    };
+    ui.journal_line(&format!("Xbox driver switch to {driver}: {outcome}"));
+    result
+}
+fn run_and_read_back(ui: &mut impl Ui, driver: &str) -> Result<String> {
     let exe = std::env::current_exe()?;
     let exe = exe
         .to_str()
@@ -15527,6 +15543,14 @@ fn switch_and_read_back(ui: &mut impl Ui, driver: &str) -> Result<String> {
     ui.draw(&format!(
         "Switching the Xbox driver to {driver}… The controller disconnects; held keys are released."
     ))?;
+    // v7.9 ticket 279: before pkexec, so a freeze during it still shows the switch started.
+    let how = match ui.driver_helper() {
+        true => " (password-free helper)",
+        false => "",
+    };
+    ui.journal_line(&format!(
+        "Xbox driver switch to {driver}: starting pkexec{how}"
+    ));
     // v7.9 ticket 244: once set up, pkexec runs the root-owned helper with no password.
     let result = if ui.driver_helper() {
         let helper = crate::gamepad::driver_helper_path();
@@ -15565,19 +15589,20 @@ fn switch_and_read_back(ui: &mut impl Ui, driver: &str) -> Result<String> {
                 }
             };
             let holds = match found {
-                Some(found) if found == driver => {
-                    return Ok(format!(
-                        "Switched: {driver} holds the controller (read back from the system)."
-                    ));
-                }
-                Some(found) => format!("{found} still holds"),
-                None => "no driver holds".into(),
+                Some(found) if found == driver => None,
+                Some(found) => Some(format!("{found} still holds")),
+                None => Some("no driver holds".into()),
             };
-            format!(
-                "Asked for {driver}, but {holds} the controller after {} s (read back from the \
-                 system). Replug the controller so {driver} picks it up.",
-                waited.as_secs()
-            )
+            match holds {
+                None => {
+                    format!("Switched: {driver} holds the controller (read back from the system).")
+                }
+                Some(holds) => format!(
+                    "Asked for {driver}, but {holds} the controller after {} s (read back from \
+                     the system). Replug the controller so {driver} picks it up.",
+                    waited.as_secs()
+                ),
+            }
         }
     };
     Ok(message)
@@ -15666,6 +15691,9 @@ impl Ui for Cli {
     }
     fn driver_helper(&self) -> bool {
         crate::gamepad::driver_helper_installed()
+    }
+    fn journal_line(&mut self, line: &str) {
+        crate::runtime::journal(line);
     }
 }
 /// v7.9 ticket 245: `vibeconsole xbox-driver-switch <xpad|xone>`; refused unless stdin is a
@@ -24037,6 +24065,11 @@ mod tests {
         }
         fn quit_note(&mut self, line: &str) {
             self.journal.push(line.into());
+        }
+        /// Each line with the number of programs run before it, so a test sees the order.
+        fn journal_line(&mut self, line: &str) {
+            self.journal
+                .push(format!("after {} runs: {line}", self.ran.len()));
         }
         fn applications(&self) -> Result<Vec<(String, String)>> {
             if !self.apps.is_empty() {
@@ -34296,6 +34329,79 @@ mod tests {
         settings_menu(&mut ui, &path).unwrap();
         assert!(ui.ran.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 279: the switch journals "starting pkexec" before pkexec runs and the
+    /// read-back result after it, also when the password prompt is cancelled.
+    #[test]
+    fn a_driver_switch_journals_pkexec_start_then_its_result() {
+        let switch = |run_error: Option<&str>| {
+            let mut ui = Script {
+                driver: Some("xpad"),
+                switch_works: true,
+                run_error: run_error.map(Into::into),
+                ..Default::default()
+            };
+            switch_command(&mut ui, "xone", true, &mut |_| Ok("y\n".into())).unwrap();
+            (ui.ran, ui.journal)
+        };
+        let (ran, journal) = switch(None);
+        assert!(ran[1].starts_with("pkexec "), "{ran:?}");
+        assert_eq!(
+            journal,
+            [
+                "after 1 runs: Xbox driver switch to xone: starting pkexec",
+                "after 2 runs: Xbox driver switch to xone: Switched: xone holds the controller \
+                 (read back from the system).",
+            ]
+        );
+        let (_, journal) = switch(Some(
+            "pkexec: Error executing command as another user: Request dismissed",
+        ));
+        assert_eq!(
+            journal,
+            [
+                "after 1 runs: Xbox driver switch to xone: starting pkexec",
+                "after 2 runs: Xbox driver switch to xone: Not switched: polkit: the password \
+                 prompt was cancelled; nothing changed",
+            ]
+        );
+        // Review of ticket 279: a failure while waiting still journals its outcome, so the
+        // journal never ends at "starting pkexec" without a freeze.
+        struct Broken(usize, Vec<String>);
+        impl Ui for Broken {
+            fn draw(&mut self, _: &str) -> Result<()> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Ok(()),
+                    _ => Err("draw: the terminal closed".into()),
+                }
+            }
+            fn key(&mut self) -> Result<Option<Key>> {
+                Ok(None)
+            }
+            fn learn(&mut self) -> Result<Option<Control>> {
+                Ok(None)
+            }
+            fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
+                (Some(crate::gamepad::Link::Usb), Some("xpad".into()))
+            }
+            fn run(&mut self, _: &[&str]) -> Result<String> {
+                Ok(String::new())
+            }
+            fn journal_line(&mut self, line: &str) {
+                self.1.push(line.into());
+            }
+        }
+        let mut ui = Broken(0, Vec::new());
+        assert!(switch_and_read_back(&mut ui, "xone").is_err());
+        assert_eq!(
+            ui.1,
+            [
+                "Xbox driver switch to xone: starting pkexec",
+                "Xbox driver switch to xone: failed: draw: the terminal closed",
+            ]
+        );
     }
 
     /// v7.9 ticket 245: `vibeconsole xbox-driver-switch` asks `[y/N]` and only a y or yes runs
