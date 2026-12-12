@@ -307,6 +307,41 @@ pub fn control_name(
     physical_name(control, input, context, program).unwrap_or_else(|raw| raw)
 }
 
+/// The pad's physical position, with its gesture restored after naming the base note.
+/// A saved physical label is usable even when that program is not currently verified.
+pub fn pad_display_name(
+    control: Control,
+    context: u8,
+    saved_label: Option<&str>,
+    program: Option<&(u8, crate::feedback::Payload)>,
+) -> Option<String> {
+    use crate::gamepad::{Press, press_of};
+    if control.message != crate::Message::Note {
+        return None;
+    }
+    let suffix = match (control.direction, press_of(control)) {
+        (1, _) => " hard press",
+        (_, Some(Press::Hold)) => " hold",
+        (_, Some(Press::Double)) => " double-tap",
+        _ => "",
+    };
+    let base = Control {
+        direction: 0,
+        ..control
+    };
+    if let Ok(label) = physical_name(base, Some(Input::Pad), context, program) {
+        return Some(format!("{label}{suffix}"));
+    }
+    let label = saved_label?
+        .trim_end_matches(" hard press")
+        .trim_end_matches(" hold")
+        .trim_end_matches(" double-tap");
+    let number = label
+        .strip_prefix("Bank A Pad ")
+        .or_else(|| label.strip_prefix("Bank B Pad "))?;
+    matches!(number.as_bytes(), [b'1'..=b'8']).then(|| format!("{label}{suffix}"))
+}
+
 impl Mapping {
     /// Joysticks keep their observed axis/side label; other controls are named by position.
     pub fn name(&self, program: Option<&(u8, crate::feedback::Payload)>) -> String {
@@ -314,6 +349,15 @@ impl Mapping {
             return self.label.clone();
         }
         control_name(self.control, Some(self.input), self.context, program)
+    }
+
+    /// The learned pad or pedal name, when known.
+    pub fn learned_name(&self, program: Option<&(u8, crate::feedback::Payload)>) -> Option<String> {
+        match self.input {
+            Input::Pad => pad_display_name(self.control, self.context, Some(&self.label), program),
+            Input::Pedal => Some(self.label.clone()),
+            _ => None,
+        }
     }
 
     pub fn new(pad: Control, shortcut: &str, behavior: &str) -> Result<Self> {
@@ -1410,7 +1454,10 @@ pub fn uses_of(config: &Config, names: &dyn Fn(&crate::actions::Action) -> bool)
     rest.mappings.retain(|m| !gone(&m.action));
     (rest.profiles.iter_mut()).for_each(|p| p.mappings.retain(|m| !gone(&m.action)));
     // A dry run fails only where clear_uses' own save would; that names the stage.
-    let next_gone = drop_steps(&mut rest, &|s| step_goes(s, &gone, &emptied)).unwrap_or_default();
+    let next_gone = drop_steps(&mut rest, &|s| step_goes(s, &gone, &emptied), |m| {
+        m.name(None)
+    })
+    .unwrap_or_default();
     for profile in &config.profiles {
         uses.extend(
             (profile.mappings.iter())
@@ -1445,7 +1492,7 @@ pub fn clear_uses(
     config.sequences.retain(|(_, steps)| !steps.is_empty());
     // v7.9 ticket 68: and the next-prompt: steps of an emptied prompt sequence; ticket 129:
     // and steps that do what goes.
-    drop_steps(config, &|s| step_goes(s, &gone, &emptied))?;
+    drop_steps(config, &|s| step_goes(s, &gone, &emptied), |m| m.name(None))?;
     Ok(())
 }
 /// A step that sends the next prompt of an emptied prompt sequence, or does what goes.
@@ -1482,9 +1529,12 @@ fn clear_controls(
 }
 /// v7.9 ticket 68: every step list by owner: saved step sequences, then Default and app
 /// profile controls whose action is a sequence of steps.
-fn step_lists(config: &mut Config) -> Vec<(String, &mut Vec<crate::actions::Step>)> {
+fn step_lists(
+    config: &mut Config,
+    name_control: impl Fn(&Mapping) -> String,
+) -> Vec<(String, &mut Vec<crate::actions::Step>)> {
     use crate::actions::Action;
-    let label = |m: &Mapping| format!("{} {}", program_label(m.context), m.name(None));
+    let label = |m: &Mapping| format!("{} {}", program_label(m.context), name_control(m));
     let mut lists = Vec::new();
     for (name, steps) in &mut config.step_sequences {
         lists.push((format!("step sequence {name}"), steps));
@@ -1506,9 +1556,14 @@ fn step_lists(config: &mut Config) -> Vec<(String, &mut Vec<crate::actions::Step
     lists
 }
 /// v7.9 ticket 68: where saved step sequence `name` is run (one entry per owner).
-pub fn step_sequence_users(config: &Config, name: &str) -> Vec<String> {
+pub fn step_sequence_users(
+    config: &Config,
+    name: &str,
+    program: Option<&(u8, crate::feedback::Payload)>,
+) -> Vec<String> {
     let runs = |s: &crate::actions::Step| matches!(s, crate::actions::Step::Run(n) if n == name);
-    (step_lists(&mut config.clone()).into_iter())
+    let name_control = |m: &Mapping| m.learned_name(program).unwrap_or_else(|| m.name(None));
+    (step_lists(&mut config.clone(), name_control).into_iter())
         .filter(|(_, steps)| steps.iter().any(runs))
         .map(|(owner, _)| owner)
         .collect()
@@ -1519,6 +1574,7 @@ pub fn step_sequence_users(config: &Config, name: &str) -> Vec<String> {
 pub fn drop_steps(
     config: &mut Config,
     drop: &dyn Fn(&crate::actions::Step) -> bool,
+    name_control: impl Fn(&Mapping) -> String,
 ) -> Result<Vec<String>> {
     use crate::actions::{Action, Step};
     let mut emptied: Vec<String> = Vec::new();
@@ -1538,7 +1594,7 @@ pub fn drop_steps(
         .map(|n| format!("step sequence {n} (left with no steps, deleted)"))
         .collect::<Vec<_>>();
     config.step_sequences.retain(|(n, _)| !emptied.contains(n));
-    for (owner, steps) in step_lists(config) {
+    for (owner, steps) in step_lists(config, name_control) {
         let at = (steps.iter().enumerate())
             .filter(|(_, s)| hit(s))
             .map(|(i, _)| (i + 1).to_string())
@@ -1567,7 +1623,7 @@ pub fn rename_step_sequence(config: &mut Config, old: &str, new: &str) -> Result
     let at = (config.step_sequences.iter().position(|(n, _)| n == old))
         .ok_or_else(|| format!("file I/O: saved step sequence {old} is gone; nothing changed"))?;
     config.step_sequences[at].0 = new.to_owned();
-    for (_, steps) in step_lists(config) {
+    for (_, steps) in step_lists(config, |m| m.name(None)) {
         for step in steps.iter_mut() {
             if matches!(step, crate::actions::Step::Run(n) if n == old) {
                 *step = crate::actions::Step::Run(new.to_owned());
@@ -1578,7 +1634,7 @@ pub fn rename_step_sequence(config: &mut Config, old: &str, new: &str) -> Result
 }
 /// v7.9 ticket 128: every next-prompt: step naming saved prompt sequence `old` names `new`.
 pub fn rename_next_prompt_steps(config: &mut Config, old: &str, new: &str) {
-    for (_, steps) in step_lists(config) {
+    for (_, steps) in step_lists(config, |m| m.name(None)) {
         for step in steps.iter_mut() {
             if matches!(step, crate::actions::Step::NextPrompt(n) if n == old) {
                 *step = crate::actions::Step::NextPrompt(new.to_owned());
