@@ -31214,7 +31214,9 @@ mod tests {
     /// v7.9 ticket 274: an Akai pad still deciding (held, or let go and waiting for its
     /// double-tap) when the session pauses or sees a MIDI Program Change fires nothing, also
     /// after its note-off or once the hold or double-tap time has passed; nothing replays,
-    /// and the first press after the transition decides afresh.
+    /// and the first press after the transition decides afresh. Ticket 288: every message
+    /// comes through the session's real read loop from a stand-in input, and the Program
+    /// Change is tried with follow programs off and on.
     #[test]
     fn a_pad_deciding_during_a_transition_fires_nothing() {
         use crate::gamepad::{Press, with_press};
@@ -31236,8 +31238,7 @@ mod tests {
         ui.context_verified = true;
         ui.run_mappings = ui.context_mappings(&config.mappings);
         ui.reload_keyboard().unwrap();
-        assert!(!ui.follow_programs);
-        let (on, off) = ([0x99, 40, 60], [0x89, 40, 0]);
+        let (on, off, program) = ([0x99, 40, 60], [0x89, 40, 0], [0xC0, 1, 0]);
         let downs = |ui: &Terminal, from: usize| {
             (ui.output.as_ref().unwrap().recorded[from..].iter())
                 .filter(|(_, down)| *down)
@@ -31248,28 +31249,47 @@ mod tests {
             std::thread::sleep(Duration::from_millis(ms));
             ui.tick().unwrap();
         };
-        let transitions: [(&str, fn(&mut Terminal)); 2] = [
-            ("pause", |ui| ui.pause("test").unwrap()),
-            ("program change", |ui| {
-                assert!(!ui.program_change().unwrap())
-            }),
-        ];
-        for (name, transition) in transitions {
+        let send = |ui: &mut Terminal, midi: &midi::FakeMidi, message| {
+            midi.send(message);
+            ui.tick().unwrap();
+        };
+        for (name, follow) in [
+            ("pause", false),
+            ("program change", false),
+            ("followed program change", true),
+        ] {
+            ui.follow_programs = follow;
             for waiting in [false, true] {
                 let case = format!("{name}, {}", ["held", "waiting"][usize::from(waiting)]);
+                let (input, midi) = midi::Input::fake();
+                ui.input = Some(input);
                 let before = ui.output.as_ref().unwrap().recorded.len();
-                ui.midi_message(on).unwrap();
+                send(&mut ui, &midi, on);
                 if waiting {
                     wait(&mut ui, 50);
-                    ui.midi_message(off).unwrap();
+                    send(&mut ui, &midi, off);
                 }
-                transition(&mut ui);
+                match name {
+                    "pause" => ui.pause("test").unwrap(),
+                    _ => send(&mut ui, &midi, program),
+                }
                 assert!(ui.suspended, "{case}");
-                ui.context_verified = true; // the program selected again
+                assert_eq!(
+                    ui.input.is_none(),
+                    follow,
+                    "{case}: a followed program reads again"
+                );
+                // The program selected again (a followed one through a new input).
+                let (input, midi) = match follow {
+                    true => midi::Input::fake(),
+                    false => (ui.input.take().unwrap(), midi),
+                };
+                ui.input = Some(input);
+                ui.context_verified = true;
                 resume(&mut ui);
                 if !waiting {
                     wait(&mut ui, 500); // past the hold time
-                    ui.midi_message(off).unwrap();
+                    send(&mut ui, &midi, off);
                 }
                 wait(&mut ui, 400); // past the double-tap time
                 assert!(
@@ -31279,9 +31299,9 @@ mod tests {
                 );
                 // The first press after it decides afresh: a tap is the tap.
                 let before = ui.output.as_ref().unwrap().recorded.len();
-                ui.midi_message(on).unwrap();
+                send(&mut ui, &midi, on);
                 wait(&mut ui, 50);
-                ui.midi_message(off).unwrap();
+                send(&mut ui, &midi, off);
                 wait(&mut ui, 400);
                 assert_eq!(downs(&ui, before), [K::KEY_F5], "{case}");
             }

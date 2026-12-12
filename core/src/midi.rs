@@ -544,13 +544,10 @@ type Senders = Option<(
 
 pub struct Input {
     // Field order: the connection closes before the queues it feeds.
-    _connection: midir::MidiInputConnection<Senders>,
+    /// The ALSA side; None only for the test stand-in (ticket 288).
+    real: Option<Real>,
     receiver: std::sync::mpsc::Receiver<TimedMessage>,
     timing: std::cell::Cell<Option<Timing>>,
-    /// Lists ports for the disconnect check; never connected.
-    probe: midir::MidiInput,
-    /// The sequencer `client:port` id; a replugged device gets a new one.
-    id: String,
     checked: std::cell::Cell<std::time::Instant>,
     pub port: String,
     /// Only the Akai receives device-specific messages (`output`).
@@ -558,7 +555,44 @@ pub struct Input {
     pub sysex: Option<std::sync::mpsc::Receiver<std::result::Result<Vec<u8>, String>>>,
 }
 
+struct Real {
+    _connection: midir::MidiInputConnection<Senders>,
+    /// Lists ports for the disconnect check; never connected.
+    probe: midir::MidiInput,
+    /// The sequencer `client:port` id; a replugged device gets a new one.
+    id: String,
+}
+
+/// v7.9 ticket 288: queues messages on a stand-in `Input`, read by the session's real loop.
+#[cfg(any(test, feature = "fakes"))]
+pub struct FakeMidi(std::sync::mpsc::SyncSender<TimedMessage>);
+#[cfg(any(test, feature = "fakes"))]
+impl FakeMidi {
+    pub fn send(&self, message: [u8; 3]) {
+        let timing = Timing {
+            received: std::time::Instant::now(),
+            stamp_us: 0,
+        };
+        self.0.send(Ok((message, timing))).unwrap();
+    }
+}
+
 impl Input {
+    /// v7.9 ticket 288: an Akai input that never opens ALSA; messages come from `FakeMidi`.
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn fake() -> (Self, FakeMidi) {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1024);
+        let input = Self {
+            real: None,
+            receiver,
+            timing: std::cell::Cell::new(None),
+            checked: std::cell::Cell::new(std::time::Instant::now()),
+            port: "MPK mini (stand-in)".into(),
+            akai: true,
+            sysex: None,
+        };
+        (input, FakeMidi(sender))
+    }
     pub fn open() -> crate::Result<Self> {
         Self::open_device(None)
     }
@@ -615,11 +649,13 @@ impl Input {
             )
             .map_err(|e| format!("MIDI input: cannot open {name}: {e}"))?;
         Ok(Self {
-            _connection: connection,
+            real: Some(Real {
+                _connection: connection,
+                probe: midir::MidiInput::new("VibeConsole probe")
+                    .map_err(|e| format!("MIDI input: unavailable: {e}"))?,
+                id,
+            }),
             receiver,
-            probe: midir::MidiInput::new("VibeConsole probe")
-                .map_err(|e| format!("MIDI input: unavailable: {e}"))?,
-            id,
             checked: std::cell::Cell::new(std::time::Instant::now()),
             timing: std::cell::Cell::new(None),
             akai: device.is_none(),
@@ -632,10 +668,11 @@ impl Input {
     /// a stale restoration.
     pub fn output(&self) -> crate::Result<Output> {
         akai_only(self.akai)?;
+        let real = (self.real.as_ref()).ok_or("controller I/O: no MIDI output on a stand-in")?;
         let midi = midir::MidiOutput::new("VibeConsole")
             .map_err(|e| format!("controller I/O: MIDI output unavailable: {e}"))?;
         let port = midi
-            .find_port_by_id(&self.id)
+            .find_port_by_id(&real.id)
             .ok_or("controller I/O: MIDI device changed while opening output")?;
         Ok(Output(midi.connect(&port, "VibeConsole output").map_err(
             |e| format!("controller I/O: cannot open MIDI output {}: {e}", self.port),
@@ -649,9 +686,11 @@ impl Input {
     pub fn next(&self) -> crate::Result<Option<[u8; 3]>> {
         // ponytail: re-enumerating ports every 250 ms; an ALSA announce subscription would
         // report unplugging at once if that delay ever matters.
-        if self.checked.get().elapsed() >= std::time::Duration::from_millis(250) {
+        if let Some(real) = &self.real
+            && self.checked.get().elapsed() >= std::time::Duration::from_millis(250)
+        {
             self.checked.set(std::time::Instant::now());
-            if self.probe.find_port_by_id(&self.id).is_none() {
+            if real.probe.find_port_by_id(&real.id).is_none() {
                 return Err("MIDI input: device disconnected".into());
             }
         }
