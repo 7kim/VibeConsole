@@ -37,6 +37,8 @@ enum Key {
     /// v7.8 ticket 49: Ctrl+S (save the prompt box) and Ctrl+E (open it in the editor).
     CtrlS,
     CtrlE,
+    /// v7.9 ticket 284: Ctrl+U switches a saved prompt's Single use on its Edit page.
+    CtrlU,
     Backspace,
     InvalidInput,
     /// v7.9 ticket 26: Page Up and Page Down (`ESC [ 5 ~`, `ESC [ 6 ~`), and LB and RB while
@@ -6570,6 +6572,7 @@ impl Terminal {
                 Key::Backspace => ctrl_byte == Some(8),
                 Key::CtrlS => ctrl_byte == Some(0x13),
                 Key::CtrlE => ctrl_byte == Some(0x05),
+                Key::CtrlU => ctrl_byte == Some(0x15),
                 Key::InvalidInput => ctrl_byte.is_some_and(|b| ![8, 9, 10, 13].contains(&b)),
                 _ => false,
             };
@@ -10628,6 +10631,7 @@ impl Ui for Terminal {
             Some(byte @ 33..=126) => Some(Key::Character(byte)),
             Some(0x13) => Some(Key::CtrlS),
             Some(0x05) => Some(Key::CtrlE),
+            Some(0x15) => Some(Key::CtrlU),
             // v7.8 ticket 49: a UTF-8 lead byte and its continuation bytes are one character.
             Some(lead @ 0xC2..=0xF4) => {
                 let mut bytes = vec![lead];
@@ -10908,7 +10912,7 @@ fn program_name_prompt(ui: &mut impl Ui, label: &str) -> Result<Option<String>> 
             }
             Some(Key::Character(b)) => name.push(char::from(b)),
             Some(Key::Space) => name.push(' '),
-            Some(Key::InvalidInput | Key::Unicode(_) | Key::CtrlS | Key::CtrlE) => {
+            Some(Key::InvalidInput | Key::Unicode(_) | Key::CtrlS | Key::CtrlE | Key::CtrlU) => {
                 return Err(
                     "Unsupported name character; use printable ASCII; nothing written".into(),
                 );
@@ -10960,19 +10964,34 @@ fn text_entry(ui: &mut impl Ui, title: &str, initial: &str) -> Result<Option<Str
 /// opens the configured editor on the current draft and comes back with what it saved.
 /// v7.9 ticket 07: a controller press saved as one of those keys does the same; other
 /// presses do nothing on the page.
-fn prompt_box(ui: &mut impl Ui, title: &str, scratch: &Path) -> Result<bool> {
+/// v7.9 ticket 284: with `single`, the page shows Single use · on/off and Ctrl+U switches it.
+fn prompt_box(
+    ui: &mut impl Ui,
+    title: &str,
+    scratch: &Path,
+    single: Option<&mut bool>,
+) -> Result<bool> {
     // An open that fails (its tick can) still closes the page, so capture never outlives it.
-    let saved = (ui.prompt_page(true)).and_then(|()| prompt_box_keys(ui, title, scratch));
+    let saved = (ui.prompt_page(true)).and_then(|()| prompt_box_keys(ui, title, scratch, single));
     let left = ui.prompt_page(false);
     let saved = saved?;
     left?;
     Ok(saved)
 }
-fn prompt_box_keys(ui: &mut impl Ui, title: &str, scratch: &Path) -> Result<bool> {
+fn prompt_box_keys(
+    ui: &mut impl Ui,
+    title: &str,
+    scratch: &Path,
+    mut single: Option<&mut bool>,
+) -> Result<bool> {
     let mut text: Vec<char> = std::fs::read_to_string(scratch)?.chars().collect();
     let mut at = text.len();
     loop {
         let mut head = format!("{title}\n{PROMPT_KEYS}");
+        if let Some(on) = single.as_deref() {
+            let word = if *on { "on" } else { "off" };
+            head.push_str(&format!("\nSingle use · {word} | Ctrl+U: switch"));
+        }
         let devices = ui.page_hints();
         for line in &devices {
             head.push('\n');
@@ -11005,6 +11024,11 @@ fn prompt_box_keys(ui: &mut impl Ui, title: &str, scratch: &Path) -> Result<bool
                     .chars()
                     .collect();
                 at = text.len();
+            }
+            Some(Key::CtrlU) => {
+                if let Some(on) = single.as_deref_mut() {
+                    *on = !*on;
+                }
             }
             Some(Key::Left) => at = at.saturating_sub(1),
             Some(Key::Right) => at = (at + 1).min(text.len()),
@@ -14787,7 +14811,7 @@ fn ask_prompt(ui: &mut impl Ui, path: &Path) -> Result<()> {
     if prompt_files(&dir)?.iter().any(|f| f == name.trim()) {
         return Err(format!("prompt {} already exists; nothing saved", name.trim()).into());
     }
-    edit_prompt_from(ui, &dir, name.trim(), Some(&body))
+    edit_prompt_from(ui, &dir, name.trim(), Some(&body), None)
 }
 /// An agent's prompt reply as prompt text: code fence lines dropped, trimmed.
 fn prompt_from_reply(reply: &str) -> String {
@@ -14831,7 +14855,7 @@ fn draft_with_ai(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Resul
         std::fs::create_dir_all(dir).map_err(&io)?;
         std::fs::write(&scratch, "").map_err(&io)?;
         let title = format!("{name}: a rough idea or a draft · Ctrl+S sends it to {agent}");
-        if !prompt_box(ui, &title, &scratch)? {
+        if !prompt_box(ui, &title, &scratch, None)? {
             return Ok(None); // nothing sent
         }
         let draft = std::fs::read_to_string(&scratch).map_err(&io)?;
@@ -14866,7 +14890,7 @@ fn draft_with_ai(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Resul
             }
         };
         std::fs::write(&scratch, start).map_err(&io)?;
-        if !prompt_box(ui, &title, &scratch)? {
+        if !prompt_box(ui, &title, &scratch, None)? {
             return Ok(None);
         }
         let text = std::fs::read_to_string(&scratch).map_err(&io)?;
@@ -17761,16 +17785,35 @@ fn prompt_name(name: &str) -> bool {
 /// Edit (or create) prompt `name` on a hidden copy, then rename it into place: a failed or
 /// empty edit keeps the old prompt.
 fn edit_prompt(ui: &mut impl Ui, dir: &Path, name: &str) -> Result<()> {
-    edit_prompt_from(ui, dir, name, None)
+    edit_prompt_from(ui, dir, name, None, None)
 }
 /// `start` (v7.7 ticket 169): the text a new prompt opens with, e.g. one an agent wrote.
-fn edit_prompt_from(ui: &mut impl Ui, dir: &Path, name: &str, start: Option<&str>) -> Result<()> {
+/// `config` (v7.9 ticket 284): a saved prompt's config, so the page switches its Single use,
+/// saved before the text so a failed config save keeps both; never for Done notes.
+fn edit_prompt_from(
+    ui: &mut impl Ui,
+    dir: &Path,
+    name: &str,
+    start: Option<&str>,
+    config: Option<&Path>,
+) -> Result<()> {
     if !prompt_name(name) {
         return Err(PROMPT_NAME_RULE.into());
     }
     let target = dir.join(name);
     let scratch = dir.join(format!(".{name}.edit"));
     let result = (|| -> Result<()> {
+        let was = match config {
+            Some(path) => Some(
+                (mappings::load_config(path)
+                    .map_err(stage("file I/O"))?
+                    .single_use)
+                    .iter()
+                    .any(|n| n == name),
+            ),
+            None => None,
+        };
+        let mut single = was;
         // A new prompt starts empty; an existing one that cannot be read is never replaced.
         let old = match std::fs::read(&target) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => start
@@ -17779,13 +17822,22 @@ fn edit_prompt_from(ui: &mut impl Ui, dir: &Path, name: &str, start: Option<&str
             other => other?,
         };
         std::fs::write(&scratch, old)?;
-        if !prompt_box(ui, &format!("Prompt {name}"), &scratch)? {
+        if !prompt_box(ui, &format!("Prompt {name}"), &scratch, single.as_mut())? {
             return Ok(()); // Esc: the saved prompt (or none) stays
         }
         if std::fs::read(&scratch)?.iter().all(u8::is_ascii_whitespace) {
             return Err("validation: prompt is empty; nothing saved".into());
         }
-        std::fs::rename(&scratch, &target)?;
+        if let (Some(path), Some(single)) = (config, single) {
+            set_single_use(path, name, single)?;
+        }
+        if let Err(error) = std::fs::rename(&scratch, &target) {
+            // The text failed after the flag was saved: put the flag back.
+            if let (Some(path), Some(was)) = (config, was) {
+                let _ = set_single_use(path, name, was);
+            }
+            return Err(error.into());
+        }
         Ok(())
     })();
     let _ = std::fs::remove_file(&scratch);
@@ -17857,7 +17909,7 @@ fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                         .unwrap_or_else(|e| format!("(unreadable: {e})"));
                     choose(ui, &format!("{name}\n\n{text}"), &strings(&["Back"]))?;
                 }
-                Some(1) => match edit_prompt(ui, &dir, name) {
+                Some(1) => match edit_prompt_from(ui, &dir, name, None, Some(path)) {
                     Ok(()) => break Ok(()),
                     Err(error) => not_saved(ui, &error)?,
                 },
@@ -18076,7 +18128,7 @@ fn prompt_action(
             )? {
                 Some(0) => {}
                 Some(1) => {
-                    if let Err(error) = edit_prompt(ui, &dir, name) {
+                    if let Err(error) = edit_prompt_from(ui, &dir, name, None, Some(path)) {
                         not_saved(ui, &error)?;
                         continue;
                     }
@@ -20952,7 +21004,12 @@ fn edit_step(
         };
         std::fs::create_dir_all(&dir)?;
         std::fs::write(&scratch, &start)?;
-        if !prompt_box(ui, &format!("Step {file}: this sequence's text"), &scratch)? {
+        if !prompt_box(
+            ui,
+            &format!("Step {file}: this sequence's text"),
+            &scratch,
+            None,
+        )? {
             return Ok(String::new()); // Esc: the step stays as it was
         }
         let text = std::fs::read_to_string(&scratch)?;
@@ -30603,7 +30660,7 @@ mod tests {
             .into(),
             ..Play::default()
         });
-        edit_prompt_from(&mut ui, &prompts, "review", None).unwrap();
+        edit_prompt_from(&mut ui, &prompts, "review", None, None).unwrap();
         assert_eq!(
             std::fs::read_to_string(prompts.join("review")).unwrap(),
             "hi\ny\no"
@@ -30614,7 +30671,7 @@ mod tests {
         assert!(!ui.prompt_page && !ui.detecting, "the page closed");
         // Ⓑ (Escape) cancels: the saved prompt stays as it was.
         ui.script.as_mut().unwrap().steps = [typed(b'z'), xtap(b)].into();
-        edit_prompt_from(&mut ui, &prompts, "review", None).unwrap();
+        edit_prompt_from(&mut ui, &prompts, "review", None, None).unwrap();
         assert_eq!(
             std::fs::read_to_string(prompts.join("review")).unwrap(),
             "hi\ny\no"
@@ -30632,7 +30689,7 @@ mod tests {
         ui.script = Some(Play::default()); // no key is read
         let prompts = dir.join("prompts");
         std::fs::create_dir_all(&prompts).unwrap();
-        let error = edit_prompt_from(&mut ui, &prompts, "review", None).unwrap_err();
+        let error = edit_prompt_from(&mut ui, &prompts, "review", None, None).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -46668,11 +46725,11 @@ mod tests {
             keys: [Key::CtrlE, Key::CtrlS].into(),
             ..Script::default()
         };
-        edit_prompt_from(&mut ui, &dir, "review", None).unwrap();
+        edit_prompt_from(&mut ui, &dir, "review", None, None).unwrap();
         assert_eq!(ui.pages, [true, true, false]);
         ui.pages.clear();
         ui.page_fails = true;
-        let error = edit_prompt_from(&mut ui, &dir, "review", None).unwrap_err();
+        let error = edit_prompt_from(&mut ui, &dir, "review", None, None).unwrap_err();
         assert!(
             error.to_string().contains("MIDI program follow failed"),
             "{error}"
@@ -47493,6 +47550,117 @@ mod tests {
         assert_eq!(
             saved.start_flow, !start_flow,
             "the other writer's change kept"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 284: a saved prompt's Edit page shows Single use · on/off and Ctrl+U
+    /// switches it; Ctrl+S saves text and flag together, Esc neither, and a failed config save
+    /// keeps both, naming its stage.
+    #[test]
+    fn single_use_switches_on_a_prompts_edit_page() {
+        use Key::*;
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-once-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("prompts")).unwrap();
+        let prompt = dir.join("prompts/plan");
+        std::fs::write(&prompt, "Plan it.\n").unwrap();
+        let path = dir.join("mappings.tsv");
+        mappings::save(&path, &[]).unwrap();
+        let edit = [Enter, Down, Enter]; // plan, Edit
+        let text = || std::fs::read_to_string(&prompt).unwrap();
+        let once = || mappings::load_config(&path).unwrap().single_use;
+        let page = |ui: &Script, n: usize| {
+            let pages: Vec<_> = (ui.screens.iter())
+                .filter(|s| s.starts_with("Prompt plan\n") && s.contains(PROMPT_KEYS))
+                .collect();
+            pages[pages.len() - n].clone()
+        };
+
+        let mut ui = Script {
+            keys: [&edit[..], &[Character(b'!'), CtrlU, CtrlS, Escape]]
+                .concat()
+                .into(),
+            ..Default::default()
+        };
+        prompts_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(
+            page(&ui, 3).contains("Single use · off"),
+            "{}",
+            page(&ui, 3)
+        );
+        assert!(page(&ui, 1).contains("Single use · on"), "{}", page(&ui, 1));
+        assert!(page(&ui, 1).contains("Ctrl+U"), "{}", page(&ui, 1));
+        assert_eq!(text(), "Plan it.\n!");
+        assert_eq!(once(), ["plan"]);
+
+        // Esc: neither the text nor the flag changes.
+        ui.keys = [&edit[..], &[Character(b'?'), CtrlU, Escape, Escape]]
+            .concat()
+            .into();
+        prompts_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(
+            page(&ui, 1).contains("Single use · off"),
+            "switched on screen"
+        );
+        assert_eq!(text(), "Plan it.\n!");
+        assert_eq!(once(), ["plan"]);
+
+        // A failed config save (read-only folder) keeps the text and the flag, and says so.
+        let before = config_bytes(&path);
+        ui.keys = [
+            &edit[..],
+            &[Character(b'?'), CtrlU, CtrlS, Enter, Escape, Escape],
+        ]
+        .concat()
+        .into();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let ran = prompts_menu(&mut ui, &path);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ran.unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert!(
+            (ui.screens.iter())
+                .any(|s| s.contains("Not saved: file I/O") && s.contains("saved config unchanged")),
+            "{:?}",
+            ui.screens.last()
+        );
+        assert_eq!(config_bytes(&path), before);
+        assert_eq!(text(), "Plan it.\n!");
+        assert!(!dir.join("prompts/.plan.edit").exists(), "no scratch left");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 284: a Done note's edit page has no Single use switch; Ctrl+U does nothing.
+    #[test]
+    fn a_done_notes_edit_page_has_no_single_use_switch() {
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-once-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("done/notes")).unwrap();
+        std::fs::write(dir.join("done/plan"), "Plan it.\n").unwrap();
+        std::fs::write(dir.join("done/notes/plan"), "agent: claude\n").unwrap();
+        let mut ui = Script {
+            keys: [Enter, Down, Enter, CtrlU, Character(b'!'), CtrlS, Escape].into(),
+            ..Default::default()
+        };
+        done_menu(&mut ui, &dir).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        let note = (ui.screens.iter())
+            .find(|s| s.starts_with("Prompt plan\n") && s.contains(PROMPT_KEYS))
+            .unwrap();
+        assert!(
+            !note.contains("Single use") && !note.contains("Ctrl+U"),
+            "{note}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("done/notes/plan")).unwrap(),
+            "agent: claude\n!"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
