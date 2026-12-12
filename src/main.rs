@@ -242,6 +242,18 @@ fn emulate(dir: &str) -> Result<()> {
     Ok(())
 }
 
+/// v7.9 ticket 280: an Xbox driver command given no word, or more than one, gets its own
+/// "choose …" error (the same text its one-word check gives) instead of "unknown command".
+fn choose_error(args: &[String]) -> Option<String> {
+    let (command, rest) = args.split_first()?;
+    let choose = match command.as_str() {
+        "xbox-driver" => "choose xpad or xone",
+        "xbox-driver-switch" => "choose xpad or xone; nothing changed",
+        "xbox-light-rule" | "xbox-driver-helper" => "choose install or remove",
+        _ => return None,
+    };
+    (rest.len() != 1).then(|| format!("{command}: {choose}"))
+}
 fn main() -> Result<()> {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
     // v7.8 ticket 01: an emulated run's stand-in for every external program: records the
@@ -377,6 +389,10 @@ fn main() -> Result<()> {
     {
         let expect = expect.first().map(String::as_str);
         return vibeconsole_core::listen_probe::window(title, result, expect);
+    }
+    // v7.9 ticket 280: no word or more than one: the command's own "choose …", nothing runs.
+    if let Some(error) = choose_error(&args) {
+        return Err(error.into());
     }
     // v7 ticket 129: run as root by Settings -> Xbox tuning through pkexec.
     if let [command, driver] = &args[..]
@@ -626,6 +642,38 @@ mod tests {
             }
             event => panic!("expected Bank B Pad 1 press, got {event:?}"),
         }
+    }
+
+    /// v7.9 ticket 280: the Xbox driver commands with no word, or more than one, say their
+    /// own "choose …" (nothing runs); one word goes on to the command's own check.
+    #[test]
+    fn xbox_driver_commands_without_one_word_say_choose() {
+        let error = |args: &[&str]| {
+            super::choose_error(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+        };
+        for extra in [&[][..], &["xone", "now"][..]] {
+            for (command, says) in [
+                ("xbox-driver", "xbox-driver: choose xpad or xone"),
+                (
+                    "xbox-driver-switch",
+                    "xbox-driver-switch: choose xpad or xone; nothing changed",
+                ),
+                (
+                    "xbox-light-rule",
+                    "xbox-light-rule: choose install or remove",
+                ),
+                (
+                    "xbox-driver-helper",
+                    "xbox-driver-helper: choose install or remove",
+                ),
+            ] {
+                let args = [&[command][..], extra].concat();
+                assert_eq!(error(&args).as_deref(), Some(says), "{args:?}");
+            }
+        }
+        assert_eq!(error(&["xbox-driver-switch", "xone"]), None);
+        assert_eq!(error(&["list", "a", "b"]), None);
+        assert_eq!(error(&[]), None);
     }
 
     /// Ticket 22/23: help lists every accepted command; piped help is plain; version has no I/O.
