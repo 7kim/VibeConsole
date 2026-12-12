@@ -22612,9 +22612,29 @@ fn configure_steps(
                 }
             } else {
                 // Ticket 273: a hold or double-tap picked here says so.
+                // Ticket 287: a tap names its assigned hold and double-tap (a press waits).
+                let name = (motion.as_ref())
+                    .filter(|_| input == mappings::Input::Pedal)
+                    .map_or_else(|| pad.label(), |(_, _, label)| label.clone());
                 let title = match crate::gamepad::press_of(pad) {
                     Some(_) => format!("Action family for {}", pad.label()),
-                    None => "Action family".into(),
+                    None => {
+                        use crate::gamepad::{Press, with_press};
+                        let presses = [(Press::Hold, "hold"), (Press::Double, "double-tap")]
+                            .into_iter()
+                            .filter(|_| crate::gamepad::takes_presses(pad))
+                            .filter_map(|(press, what)| {
+                                let control = with_press(pad, press);
+                                (current.iter())
+                                    .find(|m| m.context == pad_context && m.control == control)
+                                    .map(|m| format!(" · {what}: {}", m.action_label()))
+                            })
+                            .collect::<String>();
+                        match presses.is_empty() {
+                            true => "Action family".into(),
+                            false => format!("Action family for {name}{presses}"),
+                        }
+                    }
                 };
                 let Some(row) = choose_starred(ui, path, &title, &rows, at, saved_row)? else {
                     // Back from a free pad's hold or double-tap: its tap and rows again.
@@ -36567,6 +36587,59 @@ mod tests {
             [crate::Event::Press(pad), up(pad)],
             "the tap, which has no mapping: nothing fires"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 287: replacing an assigned pad's tap, the family list's title names its
+    /// hold, so the user knows a quick press waits; a pad with neither keeps "Action family".
+    #[test]
+    fn replacing_a_pads_tap_names_its_hold_in_the_family_title() {
+        use crate::actions::{Action, System};
+        use crate::gamepad::{Press, with_press};
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-family-title-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let pad = Control::from_note(10, 40).unwrap();
+        let tap = Mapping::new(pad, "F5", "tap").unwrap();
+        let mut hold = Mapping::new(with_press(pad, Press::Hold), "F6", "tap").unwrap();
+        hold.action = Action::System(System::Lock);
+        hold.keys.clear();
+        hold.behavior = mappings::Behavior::Trigger;
+        mappings::save(&path, &[tap, hold]).unwrap();
+        let mut current = mappings::load(&path).unwrap();
+        let saved = current.clone();
+        // Learn › Replace › leave the family list and Learn.
+        let mut ui = Script {
+            keys: [Enter, Down, Enter, Escape, Escape].into(),
+            pads: [pad].into(),
+            ..Default::default()
+        };
+        configure(&mut ui, &path, &mut current).unwrap();
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
+        assert!(
+            (ui.screens.iter())
+                .any(|s| s.starts_with("Action family for Bank A Pad 5 · hold: Lock screen\n")),
+            "{}",
+            ui.screens.join("\n---\n")
+        );
+        assert_eq!(mappings::load(&path).unwrap(), saved, "nothing saved");
+        // A pad with neither: "Action family" as today.
+        mappings::save(&path, &[]).unwrap();
+        let mut current = Vec::new();
+        let mut ui = Script {
+            keys: [Enter, Escape, Escape].into(),
+            pads: [pad].into(),
+            ..Default::default()
+        };
+        configure(&mut ui, &path, &mut current).unwrap();
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
+        let families = (ui.screens.iter())
+            .find(|s| s.starts_with("Action family"))
+            .unwrap_or_else(|| panic!("{}", ui.screens.join("\n---\n")));
+        assert!(families.starts_with("Action family\n"), "{families}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
