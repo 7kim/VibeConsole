@@ -2966,6 +2966,56 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 285: a pedal's hold in the Default set with a knob on the same CC in an app
+    /// profile, or the other way round, never runs: profiles hold Akai pads and Xbox buttons
+    /// only, so both are refused on save naming the profile, and the saved file stays as it
+    /// was. Fails if profiles ever hold knobs or pedals: then check the Default set and each
+    /// profile together (`overlay`), as ticket 272 checks one set.
+    #[test]
+    fn a_pedal_press_and_a_profile_knob_on_one_cc_are_refused() {
+        use crate::gamepad::{Press, with_press};
+        let dir = folder("pedal-profile-cc");
+        let path = dir.join("mappings.tsv");
+        let pedal = crate::Control {
+            message: crate::Message::Cc,
+            channel: 1,
+            id: 64,
+            direction: 1,
+        };
+        let mut hold = mappings::Mapping::new(with_press(pedal, Press::Hold), "F6", "tap").unwrap();
+        hold.input = mappings::Input::Pedal;
+        hold.label = "Pedal hold".into();
+        let knob_control = crate::Control {
+            direction: -1,
+            ..pedal
+        };
+        let mut knob = mappings::Mapping::new(knob_control, "Ctrl+Z", "pulse").unwrap();
+        knob.input = mappings::Input::Knob { step: 4 };
+        knob.label = "Knob 4".into();
+        mappings::save_config(&path, &Config::default()).unwrap();
+        let before = fs::read(dir.join("mappings.json")).unwrap();
+        for (default, profiled) in [(hold.clone(), knob.clone()), (knob, hold)] {
+            let config = Config {
+                mappings: vec![default],
+                profiles: vec![mappings::Profile {
+                    name: "Writing".into(),
+                    apps: vec!["org.gnome.TextEditor.desktop".into()],
+                    mappings: vec![profiled],
+                }],
+                ..Config::default()
+            };
+            let error = mappings::save_config(&path, &config)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with("validation: ") && error.contains("profile Writing"),
+                "{error}"
+            );
+            assert_eq!(fs::read(dir.join("mappings.json")).unwrap(), before);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.8 ticket 47: agents.json v2 keeps the agent installer; a v1 file (none saved)
     /// loads Auto; an unknown method is refused by name and the last valid file stays.
     #[test]
