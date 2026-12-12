@@ -15481,7 +15481,7 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
         } else {
             "The controller headset stops working, and this controller has no Xbox button light on xpad."
         };
-        let skipped = helper_skipped(ui);
+        let skipped = helper_skipped(ui, "this page");
         let asks = if ui.driver_helper() && skipped.is_none() {
             "This confirm is the only check"
         } else {
@@ -15522,20 +15522,20 @@ fn driver_menu(ui: &mut impl Ui) -> Result<()> {
 }
 /// v7.9 ticket 291: why a set-up password-free helper isn't used for a switch: its copy isn't
 /// this VibeConsole, or can't be compared (never guess). None when it runs or isn't set up.
-fn helper_skipped(ui: &impl Ui) -> Option<String> {
+/// Ticket 294: `page` is where to go: "this page" on the page itself.
+fn helper_skipped(ui: &impl Ui, page: &str) -> Option<String> {
     if !ui.driver_helper() {
         return None;
     }
     match ui.driver_helper_stale() {
         Ok(false) => None,
-        Ok(true) => Some(
+        Ok(true) => Some(format!(
             "Password-free switching is out of date (it runs an older VibeConsole); asking for \
-             your password instead. Refresh it on the Xbox driver page."
-                .into(),
-        ),
+             your password instead. Refresh it on {page}."
+        )),
         Err(e) => Some(format!(
             "Password-free switching couldn't be checked against this VibeConsole ({e}); asking \
-             for your password instead. Why… on the Xbox driver page says more."
+             for your password instead. Why… on {page} says more."
         )),
     }
 }
@@ -15586,7 +15586,7 @@ fn run_and_read_back(ui: &mut impl Ui, driver: &str) -> Result<String> {
         "Switching the Xbox driver to {driver}… The controller disconnects; held keys are released."
     ))?;
     // v7.9 ticket 291: the helper only while its copy is this VibeConsole.
-    let helper = ui.driver_helper() && helper_skipped(ui).is_none();
+    let helper = ui.driver_helper() && helper_skipped(ui, "").is_none();
     // v7.9 ticket 279: before pkexec, so a freeze during it still shows the switch started.
     let how = match (helper, ui.driver_helper()) {
         (true, _) => " (password-free helper)",
@@ -15683,7 +15683,7 @@ fn switch_command(
     if driver == "xone" && !crate::gamepad::xone_installed(&mut |args| ui.run(args)) {
         return Err("xbox-driver-switch: unavailable: xone isn't installed (github.com/dlundqvist/xone, its README); nothing changed".into());
     }
-    let skipped = helper_skipped(ui);
+    let skipped = helper_skipped(ui, "the Xbox driver page");
     let asks = if ui.driver_helper() && skipped.is_none() {
         "no password"
     } else {
@@ -34923,6 +34923,11 @@ mod tests {
                 confirm.contains(why) && confirm.contains("asked for your password"),
                 "{confirm}"
             );
+            // Ticket 294: on the page, the note points at this page.
+            assert!(
+                confirm.contains(" on this page") && !confirm.contains("Xbox driver page"),
+                "{confirm}"
+            );
         }
         // The command: out of date or unchecked, the password path; up to date, the helper.
         let command = |ui: &mut Script| {
@@ -34940,7 +34945,8 @@ mod tests {
             assert_eq!(ui.ran, password);
             assert!(
                 asked[0].contains("Password-free switching")
-                    && asked[0].contains("asked for your password"),
+                    && asked[0].contains("asked for your password")
+                    && asked[0].contains(" on the Xbox driver page"),
                 "{asked:?}"
             );
         }
