@@ -37,8 +37,8 @@ enum Key {
     /// v7.8 ticket 49: Ctrl+S (save the prompt box) and Ctrl+E (open it in the editor).
     CtrlS,
     CtrlE,
-    /// v7.9 ticket 284: Ctrl+U switches a saved prompt's Single use on its Edit page.
-    CtrlU,
+    /// v7.9 ticket 284: Ctrl+T switches a saved prompt's Single use on its Edit page.
+    CtrlT,
     Backspace,
     InvalidInput,
     /// v7.9 ticket 26: Page Up and Page Down (`ESC [ 5 ~`, `ESC [ 6 ~`), and LB and RB while
@@ -6572,7 +6572,7 @@ impl Terminal {
                 Key::Backspace => ctrl_byte == Some(8),
                 Key::CtrlS => ctrl_byte == Some(0x13),
                 Key::CtrlE => ctrl_byte == Some(0x05),
-                Key::CtrlU => ctrl_byte == Some(0x15),
+                Key::CtrlT => ctrl_byte == Some(0x14),
                 Key::InvalidInput => ctrl_byte.is_some_and(|b| ![8, 9, 10, 13].contains(&b)),
                 _ => false,
             };
@@ -10631,7 +10631,7 @@ impl Ui for Terminal {
             Some(byte @ 33..=126) => Some(Key::Character(byte)),
             Some(0x13) => Some(Key::CtrlS),
             Some(0x05) => Some(Key::CtrlE),
-            Some(0x15) => Some(Key::CtrlU),
+            Some(0x14) => Some(Key::CtrlT),
             // v7.8 ticket 49: a UTF-8 lead byte and its continuation bytes are one character.
             Some(lead @ 0xC2..=0xF4) => {
                 let mut bytes = vec![lead];
@@ -10912,7 +10912,7 @@ fn program_name_prompt(ui: &mut impl Ui, label: &str) -> Result<Option<String>> 
             }
             Some(Key::Character(b)) => name.push(char::from(b)),
             Some(Key::Space) => name.push(' '),
-            Some(Key::InvalidInput | Key::Unicode(_) | Key::CtrlS | Key::CtrlE | Key::CtrlU) => {
+            Some(Key::InvalidInput | Key::Unicode(_) | Key::CtrlS | Key::CtrlE | Key::CtrlT) => {
                 return Err(
                     "Unsupported name character; use printable ASCII; nothing written".into(),
                 );
@@ -10964,7 +10964,7 @@ fn text_entry(ui: &mut impl Ui, title: &str, initial: &str) -> Result<Option<Str
 /// opens the configured editor on the current draft and comes back with what it saved.
 /// v7.9 ticket 07: a controller press saved as one of those keys does the same; other
 /// presses do nothing on the page.
-/// v7.9 ticket 284: with `single`, the page shows Single use · on/off and Ctrl+U switches it.
+/// v7.9 ticket 284: with `single`, the page shows Single use · on/off and Ctrl+T switches it.
 fn prompt_box(
     ui: &mut impl Ui,
     title: &str,
@@ -10990,7 +10990,7 @@ fn prompt_box_keys(
         let mut head = format!("{title}\n{PROMPT_KEYS}");
         if let Some(on) = single.as_deref() {
             let word = if *on { "on" } else { "off" };
-            head.push_str(&format!("\nSingle use · {word} | Ctrl+U: switch"));
+            head.push_str(&format!("\nSingle use · {word} | Ctrl+T: switch"));
         }
         let devices = ui.page_hints();
         for line in &devices {
@@ -11025,7 +11025,7 @@ fn prompt_box_keys(
                     .collect();
                 at = text.len();
             }
-            Some(Key::CtrlU) => {
+            Some(Key::CtrlT) => {
                 if let Some(on) = single.as_deref_mut() {
                     *on = !*on;
                 }
@@ -47554,7 +47554,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// v7.9 ticket 284: a saved prompt's Edit page shows Single use · on/off and Ctrl+U
+    /// v7.9 ticket 284: a saved prompt's Edit page shows Single use · on/off and Ctrl+T
     /// switches it; Ctrl+S saves text and flag together, Esc neither, and a failed config save
     /// keeps both, naming its stage.
     #[test]
@@ -47580,7 +47580,7 @@ mod tests {
         };
 
         let mut ui = Script {
-            keys: [&edit[..], &[Character(b'!'), CtrlU, CtrlS, Escape]]
+            keys: [&edit[..], &[Character(b'!'), CtrlT, CtrlS, Escape]]
                 .concat()
                 .into(),
             ..Default::default()
@@ -47593,12 +47593,12 @@ mod tests {
             page(&ui, 3)
         );
         assert!(page(&ui, 1).contains("Single use · on"), "{}", page(&ui, 1));
-        assert!(page(&ui, 1).contains("Ctrl+U"), "{}", page(&ui, 1));
+        assert!(page(&ui, 1).contains("Ctrl+T"), "{}", page(&ui, 1));
         assert_eq!(text(), "Plan it.\n!");
         assert_eq!(once(), ["plan"]);
 
         // Esc: neither the text nor the flag changes.
-        ui.keys = [&edit[..], &[Character(b'?'), CtrlU, Escape, Escape]]
+        ui.keys = [&edit[..], &[Character(b'?'), CtrlT, Escape, Escape]]
             .concat()
             .into();
         prompts_menu(&mut ui, &path).unwrap();
@@ -47614,7 +47614,7 @@ mod tests {
         let before = config_bytes(&path);
         ui.keys = [
             &edit[..],
-            &[Character(b'?'), CtrlU, CtrlS, Enter, Escape, Escape],
+            &[Character(b'?'), CtrlT, CtrlS, Enter, Escape, Escape],
         ]
         .concat()
         .into();
@@ -47635,7 +47635,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// v7.9 ticket 284: a Done note's edit page has no Single use switch; Ctrl+U does nothing.
+    /// v7.9 ticket 284: a Done note's edit page has no Single use switch; Ctrl+T does nothing.
     #[test]
     fn a_done_notes_edit_page_has_no_single_use_switch() {
         use Key::*;
@@ -47646,7 +47646,7 @@ mod tests {
         std::fs::write(dir.join("done/plan"), "Plan it.\n").unwrap();
         std::fs::write(dir.join("done/notes/plan"), "agent: claude\n").unwrap();
         let mut ui = Script {
-            keys: [Enter, Down, Enter, CtrlU, Character(b'!'), CtrlS, Escape].into(),
+            keys: [Enter, Down, Enter, CtrlT, Character(b'!'), CtrlS, Escape].into(),
             ..Default::default()
         };
         done_menu(&mut ui, &dir).unwrap();
@@ -47655,7 +47655,7 @@ mod tests {
             .find(|s| s.starts_with("Prompt plan\n") && s.contains(PROMPT_KEYS))
             .unwrap();
         assert!(
-            !note.contains("Single use") && !note.contains("Ctrl+U"),
+            !note.contains("Single use") && !note.contains("Ctrl+T"),
             "{note}"
         );
         assert_eq!(
