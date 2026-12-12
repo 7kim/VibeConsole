@@ -20,6 +20,14 @@ xpadneo 0.10.2 (v7.8 ticket 04), as its source and the kernel log read it: bus 0
 version 0x1130 (xpadneo's ids, so gilrs picks SDL's "Xbox One Elite 2" line), no Share key,
 sticks fuzz 32 flat 3072, triggers fuzz 4, and ABS_PROFILE 0..3.
 
+`Xbox("bluetooth", share_after=3, on_share=…)` (v7.9 ticket 281) also makes xpadneo's second
+device for Share, `<NAME> Keyboard` with the Bluetooth ids and KEY_F12, as xpadneo's can appear a
+moment after its controller: 3 s after `start_share()` (a check calls it once its run reads the
+controller, so the run's start can't race it); `on_share(node)` runs once it's ready, and Share
+presses go to it. A KEY_F12 device is a keyboard to the desktop, so it's made only while RULE (udev:
+LIBINPUT_IGNORE_DEVICE on every emulator device) is installed, and kept only once udev shows that
+on it; anything else destroys it before any press.
+
 Force feedback (v7.8 ticket 79) as the real controller reports it (B: FF=, 26 Nov 2026): rumble,
 periodic, square, triangle, sine, gain; 16 effect slots, as ff-memless. A thread answers every
 upload and erase (the uploader waits up to 30 s for the answer: the kernel's uinput.c), and every
@@ -81,6 +89,9 @@ UI_BEGIN_FF_ERASE, UI_END_FF_ERASE = (3 << 30) | _iow(202, ERASE), _iow(203, ERA
 # name() is the SDL mapping's for these ids, which ticket 01's filter read).
 SKIPS_EMULATORS = "d5f55aa"  # v7.9 ticket 18: Share's evdev read (was 7d505be)
 REPO = Path(__file__).resolve().parents[2]
+KEY_F12 = 88
+RULE_FILE = Path("/etc/udev/rules.d/70-vibeconsole-emulator.rules")
+RULE = 'SUBSYSTEM=="input", ATTRS{name}=="VibeConsole emulator*", ENV{LIBINPUT_IGNORE_DEVICE}="1"'
 
 
 def running_builds():
@@ -121,12 +132,22 @@ def refuse_unless_safe(running=None):
 
 
 class Xbox:
-    def __init__(self, link="usb", running=None, log=None):
+    def __init__(self, link="usb", running=None, log=None, share_after=None, on_share=None):
         """`link`: "usb" (xone, the default) or "bluetooth" (xpadneo); `running`: see
-        refuse_unless_safe; `log`: the file each rumble played is appended to."""
+        refuse_unless_safe; `log`: the file each rumble played is appended to; `share_after`,
+        `on_share`: Bluetooth's late Share device (see the module text)."""
         bluetooth = link == "bluetooth"
         refuse_unless_safe(running)
+        if share_after is not None:
+            if not bluetooth:
+                raise ValueError("share_after: only xpadneo (Bluetooth) has a separate Share device")
+            if RULE not in (RULE_FILE.read_text() if RULE_FILE.exists() else ""):
+                raise SystemExit(f"{RULE_FILE} lacks {RULE}: the desktop would read the emulated Share "
+                                 f"as a real F12. Install it as root (one line), then udevadm control "
+                                 f"--reload-rules. Nothing was created.")
         self.log = log
+        self.share_after, self.share_fd, self.share_node, self.share_error = share_after, None, None, None
+        self._share_timer, self._on_share = None, on_share
         self.fd = os.open("/dev/uinput", os.O_RDWR | os.O_NONBLOCK)
         try:
             for ev in (EV_KEY, EV_ABS, EV_FF):
@@ -180,6 +201,60 @@ class Xbox:
         self.close()
         raise TimeoutError(f"udev didn't finish with the emulator's {self.node} within 3 s")
 
+    def start_share(self):
+        """Make the Share device `share_after` seconds from now (Bluetooth with share_after only)."""
+        if self.share_after is None or self._share_timer:
+            raise RuntimeError("start_share: needs Xbox('bluetooth', share_after=…), once")
+        self._share_ready = threading.Event()
+        self._share_timer = threading.Timer(self.share_after, self._make_share, (self._on_share,))
+        self._share_timer.start()
+
+    def _make_share(self, on_share):
+        """xpadneo's Share device: made, then kept only once udev marks it LIBINPUT_IGNORE_DEVICE."""
+        fd = os.open("/dev/uinput", os.O_RDWR | os.O_NONBLOCK)
+        try:
+            fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+            fcntl.ioctl(fd, UI_SET_KEYBIT, KEY_F12)
+            name = f"{NAME} Keyboard".encode()
+            fcntl.ioctl(fd, UI_DEV_SETUP, struct.pack("4H80sI", *BLUETOOTH, name, 0))
+            fcntl.ioctl(fd, UI_DEV_CREATE)
+            sysname = bytearray(64)
+            fcntl.ioctl(fd, UI_GET_SYSNAME, sysname)
+            input_dir = Path("/sys/devices/virtual/input") / sysname.split(b"\0")[0].decode()
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                event = next(input_dir.glob("event*"), None)
+                try:  # the event folder comes a moment before its dev file
+                    record = event and Path("/run/udev/data") / f"c{(event / 'dev').read_text().strip()}"
+                    if record and "E:LIBINPUT_IGNORE_DEVICE=1" in record.read_text().splitlines():
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.01)
+            else:
+                raise RuntimeError("udev didn't mark the Share device LIBINPUT_IGNORE_DEVICE within 3 s; destroyed "
+                                   "before any press")
+            self.share_fd, self.share_node = fd, Path("/dev/input") / event.name
+            if on_share:
+                on_share(self.share_node)
+        except BaseException as error:
+            try:
+                fcntl.ioctl(fd, UI_DEV_DESTROY)
+            except OSError:
+                pass  # never created
+            os.close(fd)
+            self.share_fd, self.share_error = None, error
+        finally:
+            self._share_ready.set()
+
+    def wait_share(self, seconds=10):
+        """The late Share device's node, once made (raises what went wrong)."""
+        if not self._share_ready.wait(seconds):
+            raise TimeoutError(f"no Share device within {seconds} s")
+        if self.share_error:
+            raise self.share_error
+        return self.share_node
+
     def __enter__(self):
         return self
 
@@ -187,6 +262,14 @@ class Xbox:
         self.close()
 
     def close(self):
+        if self._share_timer:
+            self._share_timer.cancel()
+            self._share_timer.join()
+            self._share_timer = None
+        if self.share_fd is not None:
+            fcntl.ioctl(self.share_fd, UI_DEV_DESTROY)
+            os.close(self.share_fd)
+            self.share_fd = None
         if self.fd is not None:
             self._stop = True
             self._feedback.join()
@@ -239,18 +322,26 @@ class Xbox:
                     elif code not in playing:
                         playing[code] = (time.monotonic(), strong, weak)
 
-    def _emit(self, *events):
+    def _emit(self, *events, fd=None):
         now = time.time()
         sec, usec = int(now), int((now % 1) * 1_000_000)
         data = b"".join(struct.pack("llHHi", sec, usec, t, c, v) for t, c, v in events)
-        os.write(self.fd, data + struct.pack("llHHi", sec, usec, EV_SYN, 0, 0))
+        os.write(fd or self.fd, data + struct.pack("llHHi", sec, usec, EV_SYN, 0, 0))
+
+    def _button(self, button, value):
+        if button == "Share" and self.share_after is not None:  # Bluetooth: KEY_F12 on the Share device
+            if self.share_fd is None:
+                raise RuntimeError("Share pressed before its device was made (wait_share first)")
+            self._emit((EV_KEY, KEY_F12, value), fd=self.share_fd)
+        else:
+            self._emit((EV_KEY, BUTTONS[button], value))
 
     def press(self, button):
         """Hold a button: A B X Y LB RB View Menu Xbox LS RS Share."""
-        self._emit((EV_KEY, BUTTONS[button], 1))
+        self._button(button, 1)
 
     def release(self, button):
-        self._emit((EV_KEY, BUTTONS[button], 0))
+        self._button(button, 0)
 
     def tap(self, button, hold=0.05):
         self.press(button)

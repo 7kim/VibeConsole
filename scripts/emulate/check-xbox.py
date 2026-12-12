@@ -10,7 +10,9 @@ straight to full fires once and lets go on release; Share mapped to F3 fires it 
 ticket 18: read from the emulator's own event node, KEY_RECORD as xone and xpad send it); a normal run beside the
 emulator never lists it; 7 Xbox's Test rumble reaches the emulator with its strength and length
 (ticket 79), and so do agent rumbles, short and long (ticket 94), tmux agents' too (ticket 95); Detect drops a controller that leaves mid-test (ticket 97); with the Xbox alone (no
-verified MIDI program) View + Menu pauses and resumes it, and A fires after (v7.9 ticket 169). The run sees only the emulator's own event node (bwrap hides the rest).
+verified MIDI program) View + Menu pauses and resumes it, and A fires after (v7.9 ticket 169); over
+Bluetooth, Share's late "… Keyboard" device is found by the look-again and fires once, no reconnect
+(v7.9 ticket 281; needs xbox.py's RULE installed, so the desktop never reads its F12). The run sees only the emulator's own event node (bwrap hides the rest).
 The emulator refuses to start while a VibeConsole older than ticket 01 runs (see xbox.py).
 """
 import json
@@ -23,7 +25,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from drive import Drive  # noqa: E402
-from run import BINARY, Run, describe, hide, mapping, screen, without_bus  # noqa: E402
+from run import BINARY, Run, describe, expose, hide, mapping, screen, without_bus  # noqa: E402
 from xbox import Xbox  # noqa: E402
 
 if not shutil.which("bwrap"):
@@ -332,6 +334,42 @@ def bluetooth():
             run.wait_recorded("key KEY_F2 up")
             assert run.recorded().count("key KEY_F2 down") == 1, run.recorded()
     print("ok: over Bluetooth a mapping on RT fires once and lets go on release")
+    late_share()
+
+
+def late_share():
+    """v7.9 ticket 281: over Bluetooth xpadneo's "… Keyboard" device (Share, KEY_F12) can appear
+    a moment after the controller. The run starts with the controller alone; the Keyboard device
+    appears 3 s later; VibeConsole's look-again (ticket 247: every 2 s while none is found) finds
+    it, and Share mapped to F3 fires once, with no reconnect. The device is made only once udev
+    marks it LIBINPUT_IGNORE_DEVICE (xbox.py), so the desktop never reads its F12."""
+    with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as late:
+        share = mapping(GAMEPAD, "Xbox Share", "button", 1, SHARE, "F3")
+        with Xbox("bluetooth", share_after=3, on_share=lambda node: expose(late, node)) as xbox:
+            with Run(directory, [share], hide(xbox.node, late=late)) as run:
+                run.xbox_ready(xbox)
+                xbox.start_share()  # after the run read the controller: only the look-again finds it
+                node = xbox.wait_share()
+                sys_dir = Path("/sys/class/input") / node.name / "device"
+                ids = tuple((sys_dir / f"id/{part}").read_text().strip() for part in ("bustype", "vendor", "product"))
+                assert ids == ("0005", "045e", "028e"), ids
+                assert (sys_dir / "name").read_text().strip() == "VibeConsole emulator · Xbox Controller Keyboard"
+                print(f"ok: the Share device ({node.name}, Bluetooth ids, F12) appeared after the controller")
+                mark = run.mark()
+                deadline = time.monotonic() + 8  # the look-again runs every 2 s
+                while "key KEY_F3 up" not in run.recorded():
+                    assert time.monotonic() < deadline, ("Share never fired", run.recorded())
+                    xbox.tap("Share")
+                    time.sleep(1)
+                time.sleep(0.5)
+                f3 = [line for line in run.recorded() if line.startswith("key KEY_F3 ")]
+                assert f3 == ["key KEY_F3 down", "key KEY_F3 up"], f3
+                shown = " ".join(screen(run.data[mark:]).split())
+                for notice in ("Xbox controller connected", "Xbox controller disconnected"):
+                    assert notice not in shown, (notice, shown[-1500:])
+                print("ok: Share over Bluetooth fires F3 once after its late device appears, no reconnect")
+        assert not node.exists(), f"{node} still there after close"
+    print("ok: the Share device goes with the emulator")
 
 
 if __name__ == "__main__":

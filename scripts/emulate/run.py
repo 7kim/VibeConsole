@@ -23,14 +23,25 @@ if subprocess.run([ROOT / "scripts/build-debug.sh"]).returncode:
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][A-Z0-9]")
 
 
-def hide(*nodes):
+def hide(*nodes, late=None):
     """bwrap: no input device but `nodes` (an emulator's own), no journal, and no system or
     session bus: the emulated run records every program instead of running it, and should one
-    ever slip through (systemctl suspend, gsettings), it reaches nothing (v7.8 ticket 12)."""
+    ever slip through (systemctl suspend, gsettings), it reaches nothing (v7.8 ticket 12).
+    v7.9 ticket 281: `late`, an empty folder, is the run's /dev/input instead, so a node made
+    after the start can be shown with `expose(late, node)`; the real /dev/input sits at
+    /dev/input/host, where nothing looks (scans read only /dev/input/event*)."""
     binds = [arg for node in nodes for arg in ("--dev-bind", str(node), str(node))]
     bus = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}") + "/bus"
-    return ["bwrap", "--dev-bind", "/", "/", "--tmpfs", "/dev/input", *binds, "--tmpfs", "/run/systemd/journal",
+    inputs = ["--bind", str(late), "/dev/input", "--dev-bind", "/dev/input", "/dev/input/host"] if late \
+        else ["--tmpfs", "/dev/input"]
+    return ["bwrap", "--dev-bind", "/", "/", *inputs, *binds, "--tmpfs", "/run/systemd/journal",
             "--tmpfs", "/run/dbus", "--ro-bind", "/dev/null", bus]
+
+
+def expose(late, node):
+    """v7.9 ticket 281: show `node` (an emulator's, made after the run started) in a run hidden
+    with `hide(…, late=late)`: a link to the real node under /dev/input/host."""
+    (Path(late) / Path(node).name).symlink_to(f"host/{Path(node).name}")
 
 
 def mapping(context, label, message, channel, id, keys, behavior="hold", action="shortcut"):
