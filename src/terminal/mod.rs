@@ -2695,7 +2695,7 @@ impl Terminal {
             .filter(|(k, _)| k.starts_with("Xbox"))
             .map(|(_, n)| n)
             .sum::<u64>();
-        let percent = |n: u64| if total == 0 { 0 } else { n * 100 / total };
+        let percent = |n: u64| (n * 100).checked_div(total).unwrap_or(0);
         let mut waits = all
             .of("answered")
             .flat_map(|(k, n)| std::iter::repeat_n(k.parse::<u64>().unwrap_or(0), n as usize))
@@ -4434,7 +4434,7 @@ impl Terminal {
             let layer = format!("View: {} · in use: {in_use}", layer.join("  "));
             let mut map = vec![
                 one(bank.into(), Some(Open::MapBank)),
-                one(layer.into(), Some(Open::MapLayer)),
+                one(layer, Some(Open::MapLayer)),
             ];
             map.extend(
                 self.map_rows(config, width)
@@ -4654,9 +4654,9 @@ impl Terminal {
         let folders = self.agent_places.iter().filter_map(|(_, f)| f.clone());
         let outside = self.lights.sessions().iter().map(|(f, _, _)| f.clone());
         for folder in folders.chain(outside).collect::<Vec<_>>() {
-            if !self.projects.contains_key(&folder) {
-                let project = project_of(&folder);
-                self.projects.insert(folder, project);
+            if let std::collections::btree_map::Entry::Vacant(entry) = self.projects.entry(folder) {
+                let project = project_of(entry.key());
+                entry.insert(project);
             }
         }
         let state_dir = crate::status::state_dir().ok();
@@ -4835,10 +4835,10 @@ impl Terminal {
                 )
             },
         );
-        if let Some(pad) = &mut self.gamepad {
-            if let Err(error) = pad.rumble(rumble) {
-                self.notice = error.to_string();
-            }
+        if let Some(pad) = &mut self.gamepad
+            && let Err(error) = pad.rumble(rumble)
+        {
+            self.notice = error.to_string();
         }
     }
     /// v7.7 ticket 211: each light that won't show Test the lights, and why. Never guessed:
@@ -5029,11 +5029,11 @@ impl Terminal {
                 }
                 // v7.9 ticket 184: idle is also an agent that isn't running; the send would
                 // start it.
-                if state == Some(AgentState::Idle) {
-                    if let Some(why) = self.not_running(&agent) {
-                        self.notice = format!("{what} not sent: {why}");
-                        return;
-                    }
+                if state == Some(AgentState::Idle)
+                    && let Some(why) = self.not_running(&agent)
+                {
+                    self.notice = format!("{what} not sent: {why}");
+                    return;
                 }
                 self.notice = format!("{what} {}/{count}: {line} → {agent}", zone + 1);
                 let action = crate::actions::Action::PromptOwn {
@@ -5269,10 +5269,11 @@ impl Terminal {
             lights.restore(); // v7 ticket 113: paused, the keyboard LED shows its own state
         }
         // v7 ticket 128, v7.7 ticket 189: paused, the resting effects.
-        for rgb in std::iter::once(&mut self.rgb).chain(&mut self.accessories) {
-            if let Some(rgb) = rgb {
-                rgb.restore();
-            }
+        for rgb in std::iter::once(&mut self.rgb)
+            .chain(&mut self.accessories)
+            .flatten()
+        {
+            rgb.restore();
         }
         if let Some(mouse) = &mut self.mouse {
             // v7.7 ticket 190: paused, the mouse's own stored lighting.
@@ -5287,11 +5288,11 @@ impl Terminal {
         // Every step runs even after one fails, so owned feedback is always restored; the
         // first error is returned.
         let mut first: Result<()> = Ok(());
-        if let Some(output) = &mut self.output {
-            if let Err(error) = output.pause() {
-                self.output = None;
-                first = Err(error);
-            }
+        if let Some(output) = &mut self.output
+            && let Err(error) = output.pause()
+        {
+            self.output = None;
+            first = Err(error);
         }
         self.cancel_dictation(); // v7.9 ticket 106: after the held keys are let go
         self.button_devices.clear();
@@ -5459,12 +5460,11 @@ impl Terminal {
             return Err("keyboard output: test device disconnected during release".into());
         }
         self.motion = crate::motion::Motion::new(&self.run_mappings)?;
-        if let Some(resolver) = &mut self.resolver {
-            if let Some(settings) = resolver.clear()? {
-                if let Some(controller) = &mut self.controller {
-                    controller.set(settings)?;
-                }
-            }
+        if let Some(resolver) = &mut self.resolver
+            && let Some(settings) = resolver.clear()?
+            && let Some(controller) = &mut self.controller
+        {
+            controller.set(settings)?;
         }
         Ok(())
     }
@@ -5819,12 +5819,11 @@ impl Terminal {
                 return Ok(());
             }
         }
-        if let Some(resolver) = &mut self.resolver {
-            if let Some(settings) = resolver.transition(pad, active)? {
-                if let Some(controller) = &mut self.controller {
-                    controller.set(settings)?;
-                }
-            }
+        if let Some(resolver) = &mut self.resolver
+            && let Some(settings) = resolver.transition(pad, active)?
+            && let Some(controller) = &mut self.controller
+        {
+            controller.set(settings)?;
         }
         Ok(())
     }
@@ -6771,12 +6770,12 @@ impl Terminal {
         if *event == Event::Press(Control::button(crate::gamepad::SHARE)) {
             self.share_echo = Some(Instant::now());
         }
-        if let Event::Press(control) = event {
-            if let Ok(Some(m)) = self.fired(*control) {
-                if m.action == crate::actions::Action::Shortcut && !m.keys.is_empty() {
-                    self.sent = Some((m.keys, Instant::now()));
-                }
-            }
+        if let Event::Press(control) = event
+            && let Ok(Some(m)) = self.fired(*control)
+            && m.action == crate::actions::Action::Shortcut
+            && !m.keys.is_empty()
+        {
+            self.sent = Some((m.keys, Instant::now()));
         }
     }
     /// v7.9 ticket 51: an Akai event: its hints on every screen; a press remembers the key
@@ -6786,10 +6785,11 @@ impl Terminal {
         self.midi_used = true;
         if let Event::Press(control) = event {
             self.akai_last = true;
-            if let Ok(Some(m)) = self.fired(*control) {
-                if m.action == crate::actions::Action::Shortcut && !m.keys.is_empty() {
-                    self.sent = Some((m.keys, Instant::now()));
-                }
+            if let Ok(Some(m)) = self.fired(*control)
+                && m.action == crate::actions::Action::Shortcut
+                && !m.keys.is_empty()
+            {
+                self.sent = Some((m.keys, Instant::now()));
             }
         }
     }
@@ -7013,12 +7013,11 @@ impl Terminal {
     fn take_saved_mappings(&mut self) -> Result<()> {
         let config = mappings::load_config(&self.path)?;
         self.run_mappings = self.context_mappings(&config.mappings);
-        if let Some(resolver) = &mut self.resolver {
-            if let Some(settings) = resolver.replace(&self.run_mappings)? {
-                if let Some(controller) = &mut self.controller {
-                    controller.set(settings)?;
-                }
-            }
+        if let Some(resolver) = &mut self.resolver
+            && let Some(settings) = resolver.replace(&self.run_mappings)?
+            && let Some(controller) = &mut self.controller
+        {
+            controller.set(settings)?;
         }
         self.reload_keyboard()
     }
@@ -7157,10 +7156,10 @@ impl Terminal {
         // Review of tickets 15 and 269: a saved prompt sequence that lost a prompt goes on
         // from where each place was, never from its first prompt again (no replay).
         for (name, steps) in &old.sequences {
-            if let Some((_, now)) = config.sequences.iter().find(|(n, _)| n == name) {
-                if now != steps {
-                    self.positions.carry(steps, now, &names);
-                }
+            if let Some((_, now)) = config.sequences.iter().find(|(n, _)| n == name)
+                && now != steps
+            {
+                self.positions.carry(steps, now, &names);
             }
         }
         // The cleared controls leave the keyboard; held keys go first. Other queued sends
@@ -8994,13 +8993,15 @@ impl Terminal {
         if !self.follow_programs {
             return Ok(());
         }
-        if self.at_menu && self.controller.is_none() && Instant::now() >= self.follow_retry {
-            if let Err(error) = self.controller() {
-                self.follow_retry = Instant::now() + Duration::from_secs(1);
-                self.waiting = format!("Waiting to detect controller program: {error}");
-                self.status_notice(self.waiting.clone());
-                return Ok(());
-            }
+        if self.at_menu
+            && self.controller.is_none()
+            && Instant::now() >= self.follow_retry
+            && let Err(error) = self.controller()
+        {
+            self.follow_retry = Instant::now() + Duration::from_secs(1);
+            self.waiting = format!("Waiting to detect controller program: {error}");
+            self.status_notice(self.waiting.clone());
+            return Ok(());
         }
         let Some(controller) = &mut self.controller else {
             return Ok(());
@@ -9235,10 +9236,10 @@ impl Terminal {
                 },
                 _ => None,
             };
-            if let Some(name) = ensured {
-                if let Err(error) = ok.then(|| self.open_codex_terminal(&name)).transpose() {
-                    self.error = format!("go to agent {name}: {error}");
-                }
+            if let Some(name) = ensured
+                && let Err(error) = ok.then(|| self.open_codex_terminal(&name)).transpose()
+            {
+                self.error = format!("go to agent {name}: {error}");
             }
         }
     }
@@ -9249,17 +9250,15 @@ impl Terminal {
         // the realtime clock; a jump shows as not measured).
         if let (Some(_), crate::gamepad::Change::Event(Event::Press(control))) =
             (&self.speed, &change)
-        {
-            if let Some(stamp) =
+            && let Some(stamp) =
                 (self.gamepad.as_mut()).and_then(|p| p.button_reported_at.remove(control))
-            {
-                let us = |t: std::time::SystemTime| {
-                    t.duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_micros() as u64)
-                };
-                let delay = crate::speed::delay_ms(us(std::time::SystemTime::now()), us(stamp));
-                self.speed_press(true, control.label(), delay);
-            }
+        {
+            let us = |t: std::time::SystemTime| {
+                t.duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_micros() as u64)
+            };
+            let delay = crate::speed::delay_ms(us(std::time::SystemTime::now()), us(stamp));
+            self.speed_press(true, control.label(), delay);
         }
         if let crate::gamepad::Change::Event(event) | crate::gamepad::Change::TriggerAction(event) =
             &change
@@ -9315,10 +9314,10 @@ impl Terminal {
             } else {
                 self.guide.event(event, Instant::now(), builtin)
             };
-            if let Some(action) = action {
-                if let Err(error) = self.guide_action(action) {
-                    self.error = format!("Profile switch failed: {error}");
-                }
+            if let Some(action) = action
+                && let Err(error) = self.guide_action(action)
+            {
+                self.error = format!("Profile switch failed: {error}");
             }
             if gesture {
                 return Ok(());
@@ -9645,10 +9644,10 @@ impl Terminal {
         if self.status_at.elapsed() >= STATUS_EVERY {
             self.status_at = Instant::now();
             // v7.8 ticket 09: the battery and profile change while it runs; read while shown.
-            if self.last_xbox {
-                if let Some(pad) = &self.gamepad {
-                    self.xbox_link = link_text(&pad.details());
-                }
+            if self.last_xbox
+                && let Some(pad) = &self.gamepad
+            {
+                self.xbox_link = link_text(&pad.details());
             }
             self.refresh_agent_states();
             self.probe_status();
@@ -9665,13 +9664,13 @@ impl Terminal {
                     *known = attached;
                 }
             }
-            if self.follow_apps && self.voice.is_none() {
-                if let Ok(config) = mappings::load_config(&self.path) {
-                    if let Err(error) = self.follow_focus(&config) {
-                        self.pause("app profile change failed")?;
-                        self.error = format!("Profile change failed: {error}; paused");
-                    }
-                }
+            if self.follow_apps
+                && self.voice.is_none()
+                && let Ok(config) = mappings::load_config(&self.path)
+                && let Err(error) = self.follow_focus(&config)
+            {
+                self.pause("app profile change failed")?;
+                self.error = format!("Profile change failed: {error}; paused");
             }
         }
         if let Err(error) = self.follow_answer() {
@@ -9815,10 +9814,10 @@ impl Terminal {
         self.show_button_light();
         self.show_lock_light();
         self.show_rgb();
-        if let Some(action) = self.guide.tick(Instant::now()) {
-            if let Err(error) = self.guide_action(action) {
-                self.error = format!("Profile lock failed: {error}");
-            }
+        if let Some(action) = self.guide.tick(Instant::now())
+            && let Err(error) = self.guide_action(action)
+        {
+            self.error = format!("Profile lock failed: {error}");
         }
         if self.program_keys.tick(Instant::now()) {
             self.combo_panic()?;
@@ -9860,35 +9859,35 @@ impl Terminal {
             }
             None => {}
         }
-        if let Some(controller) = &mut self.controller {
-            if let Err(error) = controller.poll() {
-                self.context_verified = false;
-                self.feedback_allowed = false;
-                self.program_snapshot = None;
-                self.resolver = None;
-                self.program_lost()?;
-                self.error = error.to_string();
-                if let Some(mut controller) = self.controller.take() {
-                    match controller.finish() {
-                        Ok(text) => self.error.push_str(&format!("; {text}")),
-                        Err(error) => self.error.push_str(&format!("; {error}")),
-                    }
+        if let Some(controller) = &mut self.controller
+            && let Err(error) = controller.poll()
+        {
+            self.context_verified = false;
+            self.feedback_allowed = false;
+            self.program_snapshot = None;
+            self.resolver = None;
+            self.program_lost()?;
+            self.error = error.to_string();
+            if let Some(mut controller) = self.controller.take() {
+                match controller.finish() {
+                    Ok(text) => self.error.push_str(&format!("; {text}")),
+                    Err(error) => self.error.push_str(&format!("; {error}")),
                 }
-                self.input = None;
-                self.reconnected = self.output.is_some();
-                self.resolver = None;
-                self.retry = None;
-                self.connecting = false;
-                self.reset_input_lights();
             }
+            self.input = None;
+            self.reconnected = self.output.is_some();
+            self.resolver = None;
+            self.retry = None;
+            self.connecting = false;
+            self.reset_input_lights();
         }
-        if self.connecting {
-            if let Err(error) = self.prepare_connection() {
-                self.pause("MIDI connection failed")?;
-                self.retry = None;
-                self.connecting = false;
-                self.error = format!("Connection remains paused: {error}");
-            }
+        if self.connecting
+            && let Err(error) = self.prepare_connection()
+        {
+            self.pause("MIDI connection failed")?;
+            self.retry = None;
+            self.connecting = false;
+            self.error = format!("Connection remains paused: {error}");
         }
         self.poll_voice().or_else(|error| {
             self.pause("listening keyboard output failed")?;
@@ -10328,11 +10327,10 @@ Changing musical settings while running is unsupported.",
             cc,
             true,
         )
-        .map_err(|error| {
+        .inspect_err(|_| {
             self.context_verified = false;
             self.feedback_allowed = false;
             self.program_snapshot = None;
-            error
         })?;
         self.program_snapshot = Some(next);
         while self
@@ -10927,14 +10925,10 @@ impl Devices for Terminal {
             Some(mappings::Input::Pad),
             self.context,
             program.as_ref(),
-        ) {
-            if !current.iter().any(|mapping| {
-                mapping.context == self.context
-                    && mapping.control != control
-                    && mapping.label == name
-            }) {
-                return Ok(Some(name));
-            }
+        ) && !current.iter().any(|mapping| {
+            mapping.context == self.context && mapping.control != control && mapping.label == name
+        }) {
+            return Ok(Some(name));
         }
         let labels = pad_labels(control, current, self.context);
         Ok(choose(
@@ -13598,7 +13592,7 @@ fn hard_level_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     if let Some(s) = suggested {
         rows.push(format!("Use {s} (suggested)"));
     }
-    rows.extend([format!("Type a level"), format!("Keep {level}")]);
+    rows.extend(["Type a level".to_string(), format!("Keep {level}")]);
     let chosen = match choose(ui, &format!("Hard-press level for {device}"), &rows)? {
         Some(0) if suggested.is_some() => suggested,
         Some(i) if rows[i] == "Type a level" => {
@@ -15092,14 +15086,14 @@ fn ask_mappings(ui: &mut impl Ui, path: &Path, kind: AskKind) -> Result<()> {
     };
     let mut words = merge_default(ui, &mut config, new, preset.is_none())?;
     for (name, octave) in octaves {
-        if let Some(agent) = config.agents.iter_mut().find(|a| a.name == name) {
-            if agent.octave != octave {
-                words.push(format!(
-                    "Agent {name}: octave light {} → {octave}",
-                    agent.octave
-                ));
-                agent.octave = octave;
-            }
+        if let Some(agent) = config.agents.iter_mut().find(|a| a.name == name)
+            && agent.octave != octave
+        {
+            words.push(format!(
+                "Agent {name}: octave light {} → {octave}",
+                agent.octave
+            ));
+            agent.octave = octave;
         }
     }
     if words.is_empty() {
@@ -18905,15 +18899,14 @@ fn pick_inner<U: Screen>(
         .flatten();
     let initial = match left {
         Some((at, text)) => {
-            let row = if options.get(at) == Some(&text) {
+            if options.get(at) == Some(&text) {
                 at
             } else {
                 options
                     .iter()
                     .position(|o| *o == text)
                     .unwrap_or(at.min(options.len() - 1))
-            };
-            row
+            }
         }
         None => initial,
     };
@@ -20569,21 +20562,21 @@ fn commit_all(
     };
     for (pad, context, replacement) in changes {
         next.retain(|mapping| mapping.context != context || mapping.control != pad);
-        if let Some(mapping) = &replacement {
-            if matches!(
+        if let Some(mapping) = &replacement
+            && matches!(
                 mapping.input,
                 mappings::Input::Knob { .. }
                     | mappings::Input::RelativeKnob { .. }
                     | mappings::Input::Joystick { .. }
-            ) {
-                for other in &mut next {
-                    if other.context == context
-                        && other.control.message == pad.message
-                        && other.control.channel == pad.channel
-                        && other.control.id == pad.id
-                    {
-                        other.input = mapping.input;
-                    }
+            )
+        {
+            for other in &mut next {
+                if other.context == context
+                    && other.control.message == pad.message
+                    && other.control.channel == pad.channel
+                    && other.control.id == pad.id
+                {
+                    other.input = mapping.input;
                 }
             }
         }
@@ -23075,12 +23068,12 @@ fn configure_steps(
         {
             return Err("validation: pad/piano source collision; this emitted note is already assigned as another control family".into());
         }
-        if input == mappings::Input::Piano {
-            if let Some(refused) = piano_refusal(path, current, ui.context())? {
-                // Refused before any change: a note, not an operation failure that pauses.
-                choose(ui, &format!("Not saved: {refused}"), &strings(&["Back"]))?;
-                continue;
-            }
+        if input == mappings::Input::Piano
+            && let Some(refused) = piano_refusal(path, current, ui.context())?
+        {
+            // Refused before any change: a note, not an operation failure that pauses.
+            choose(ui, &format!("Not saved: {refused}"), &strings(&["Back"]))?;
+            continue;
         }
         // v7.9 ticket 28: Learn may give a pad or key a hold or a double-tap. Ticket 272: a
         // pedal too, only when the saved control is a pedal (not a knob there).
@@ -23376,10 +23369,10 @@ pub fn daemon(path: &Path, current: Vec<Mapping>) -> Result<()> {
         }
         let state = ui.run_state();
         if state != stated {
-            if let Ok(file) = &state_file {
-                if let Err(error) = write_run_state(file, &state) {
-                    eprintln!("run state not written for startup-status: {error}");
-                }
+            if let Ok(file) = &state_file
+                && let Err(error) = write_run_state(file, &state)
+            {
+                eprintln!("run state not written for startup-status: {error}");
             }
             stated = state;
         }
@@ -23898,10 +23891,10 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
                 match targets[ui.menu] {
                     Some(Open::Command(command)) => return Ok(Some(command)),
                     Some(Open::Agent(number)) => {
-                        if let Some(row) = agents.get(number) {
-                            if let Err(error) = ui.go_to_agent(row) {
-                                ui.notice = format!("go to agent {}: {error}", row.name);
-                            }
+                        if let Some(row) = agents.get(number)
+                            && let Err(error) = ui.go_to_agent(row)
+                        {
+                            ui.notice = format!("go to agent {}: {error}", row.name);
                         }
                     }
                     Some(Open::AgentsView) => {
@@ -24205,7 +24198,7 @@ fn dispatch_menu(
         19 => ui.pick_xbox_program(),
         // v7.7 ticket 163: a restore is a mapping change: reapplied at once below, held
         // keys released by that transition.
-        23 | 24 => (|| {
+        23 | 24 => {
             let note = ui.menu_fires(false, |ui| match command {
                 23 => undo_last(ui, path),
                 _ => history_menu(ui, path),
@@ -24216,7 +24209,7 @@ fn dispatch_menu(
                 Err(error) => ui.notice = stage("validation")(error).to_string(),
             }
             Ok(())
-        })(),
+        },
         20 => ui.menu_fires(false, |ui| rename_xbox_program(ui, path)),
         25 => ui.reload_config(path, current),
         15 => (|| {
