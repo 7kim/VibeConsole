@@ -235,9 +235,9 @@ fn fallback(devices: &[Device], target: &Device, saved: &[Identity]) -> bool {
         || devices.iter().any(|keyboard| {
             keyboard.physical != target.physical
                 && keyboard.keyboard
-                && !devices.iter().any(|d| {
-                    d.physical == keyboard.physical && saved.iter().any(|id| *id == d.identity)
-                })
+                && !devices
+                    .iter()
+                    .any(|d| d.physical == keyboard.physical && saved.contains(&d.identity))
         })
 }
 

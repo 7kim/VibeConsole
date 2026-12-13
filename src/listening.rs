@@ -263,7 +263,7 @@ pub fn window(title: &str, path: &str, agent: &str, previous: &str, mode: &str) 
         let mut command = [0];
         stream.set_read_timeout(Some(FOCUS_WAIT * 2))?;
         stream.read_exact(&mut command)?;
-        if command != [b's'] {
+        if command != *b"s" {
             return Ok(());
         }
         stream.set_read_timeout(None)?;
@@ -333,7 +333,7 @@ pub fn window(title: &str, path: &str, agent: &str, previous: &str, mode: &str) 
                         }
                         return Ok(());
                     }
-                    _ if command == [b'r'] => capture.released = Some(Instant::now()),
+                    _ if command == *b"r" => capture.released = Some(Instant::now()),
                     _ => return Ok(()),
                 }
             }
