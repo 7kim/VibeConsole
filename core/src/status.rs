@@ -3,13 +3,119 @@ use crate::Result;
 use crate::feedback::Settings;
 use std::path::{Path, PathBuf};
 
-pub const STATES: [&str; 5] = [
-    "idle",
-    "thinking",
-    "needs-input",
-    "finished",
-    "needs-decision",
+/// An agent's state. Files, hook JSON and the command line carry it as its word (`as_str`,
+/// read back with `FromStr`); code passes the enum, so every `match` on it is checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AgentState {
+    Idle,
+    Thinking,
+    NeedsInput,
+    Finished,
+    NeedsDecision,
+    /// v7.9 ticket 02: no state file since boot. Read only, never written; lights treat it
+    /// as idle.
+    NotRunning,
+    /// An Orca-hosted agent whose live pane is in another folder.
+    OtherFolder,
+    /// An Orca-hosted agent whose state Orca didn't give in a word VibeConsole knows.
+    StatusUnknown,
+}
+
+impl AgentState {
+    /// Every state, in declaration order.
+    pub const ALL: [AgentState; 8] = [
+        Self::Idle,
+        Self::Thinking,
+        Self::NeedsInput,
+        Self::Finished,
+        Self::NeedsDecision,
+        Self::NotRunning,
+        Self::OtherFolder,
+        Self::StatusUnknown,
+    ];
+
+    /// The word saved in state files and session files, and taken by `agent-status`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Thinking => "thinking",
+            Self::NeedsInput => "needs-input",
+            Self::Finished => "finished",
+            Self::NeedsDecision => "needs-decision",
+            Self::NotRunning => "not-running",
+            Self::OtherFolder => "other-folder",
+            Self::StatusUnknown => "status-unknown",
+        }
+    }
+
+    /// The state as a word on screen, never colour alone (v7.7 spec, 1 Live).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NeedsInput => "NEEDS INPUT",
+            Self::NeedsDecision => "DECISION",
+            Self::Thinking => "WORKING",
+            Self::Finished => "FINISHED",
+            Self::NotRunning => "NOT RUNNING",
+            Self::OtherFolder => "OTHER FOLDER",
+            Self::StatusUnknown => "STATUS UNKNOWN",
+            Self::Idle => "IDLE",
+        }
+    }
+
+    /// Its place in `BUSY` (lower is more urgent); None for a state that isn't busy.
+    pub fn urgency(self) -> Option<usize> {
+        BUSY.iter().position(|s| *s == self)
+    }
+
+    /// One of the four busy states the status lights show.
+    pub fn is_busy(self) -> bool {
+        self.urgency().is_some()
+    }
+
+    /// The agent waits on the user: it needs input or a decision.
+    pub const fn asks(self) -> bool {
+        matches!(self, Self::NeedsInput | Self::NeedsDecision)
+    }
+}
+
+impl std::fmt::Display for AgentState {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The inverse of `as_str`: exactly the eight words, nothing else.
+impl std::str::FromStr for AgentState {
+    type Err = String;
+    fn from_str(word: &str) -> std::result::Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|state| state.as_str() == word)
+            .ok_or_else(|| format!("unknown agent state {word:?}"))
+    }
+}
+
+/// The states an agent may report and a state file may hold.
+pub const STATES: [AgentState; 5] = [
+    AgentState::Idle,
+    AgentState::Thinking,
+    AgentState::NeedsInput,
+    AgentState::Finished,
+    AgentState::NeedsDecision,
 ];
+
+/// A reported state word (`agent-status`, a session hook): one of `STATES`, with the hooks'
+/// `ended` (SessionEnd: nothing waits on the agent any more) read as idle.
+pub fn reported(word: &str) -> Result<AgentState> {
+    let word = if word == "ended" { "idle" } else { word };
+    (word.parse().ok())
+        .filter(|state| STATES.contains(state))
+        .ok_or_else(|| unknown_state(word).into())
+}
+fn unknown_state(word: &str) -> String {
+    let words = STATES.map(AgentState::as_str);
+    format!("unknown agent state {word:?}; use {}", words.join(", "))
+}
 /// Set in every tmux window VibeConsole launches, so hooks from other sessions are ignored.
 pub const AGENT_ENV: &str = "VIBECONSOLE_AGENT";
 
@@ -26,11 +132,11 @@ pub fn state_dir() -> Result<PathBuf> {
 }
 
 /// Write a validated state for a caller that already checked the configured agent.
-pub fn write_in(dir: &Path, agent: &str, state: &str) -> Result<()> {
-    let state = if state == "ended" { "idle" } else { state };
+pub fn write_in(dir: &Path, agent: &str, state: AgentState) -> Result<()> {
     if !crate::mappings::simple_name(agent) || !STATES.contains(&state) {
-        return Err(format!("unknown agent state {state:?}; use {}", STATES.join(", ")).into());
+        return Err(unknown_state(state.as_str()).into());
     }
+
     std::fs::create_dir_all(dir)?;
     crate::actions::write_atomic(&dir.join(format!("agent-{agent}")), &format!("{state}\n"))
 }
@@ -55,19 +161,18 @@ pub fn named_agent<'a>(
 /// v7.9 ticket 02: an agent with no state file, or only one from before `boot`, never reported
 /// since boot: "not-running" (read only, never written; lights treat it as idle). A file
 /// that can't be read as a state still means it reported: idle.
-fn read_in(dir: &Path, agent: &str, boot: Option<std::time::SystemTime>) -> &'static str {
+fn read_in(dir: &Path, agent: &str, boot: Option<std::time::SystemTime>) -> AgentState {
     let path = dir.join(format!("agent-{agent}"));
     let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
-        return "not-running";
+        return AgentState::NotRunning;
     };
     if boot.is_some_and(|boot| modified < boot) {
-        return "not-running";
+        return AgentState::NotRunning;
     }
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    STATES
-        .into_iter()
-        .find(|s| *s == text.trim())
-        .unwrap_or("idle")
+    (text.trim().parse().ok())
+        .filter(|state| STATES.contains(state))
+        .unwrap_or(AgentState::Idle)
 }
 
 /// When the machine booted (`btime` in /proc/stat), None when it can't be read.
@@ -82,29 +187,29 @@ fn boot_time() -> Option<std::time::SystemTime> {
     Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
 }
 
-pub fn write(agent: &str, state: &str) -> Result<()> {
+pub fn write(agent: &str, state: AgentState) -> Result<()> {
     write_in(&state_dir()?, agent, state)
 }
 
-pub fn read(agent: &str) -> &'static str {
-    state_dir().map_or("not-running", |d| read_in(&d, agent, boot_time()))
+pub fn read(agent: &str) -> AgentState {
+    state_dir().map_or(AgentState::NotRunning, |d| read_in(&d, agent, boot_time()))
 }
 
 /// `agent-status <agent|-> <state> [ignored]`. `-` means "the agent in $VIBECONSOLE_AGENT", and
 /// does nothing outside VibeConsole's windows. The optional extra argument is the JSON Codex
 /// `notify` appends. Prints nothing: Claude Code adds UserPromptSubmit hook output to the prompt.
 pub fn command(args: &[String]) -> Result<()> {
-    let (agent, state) = match args {
+    let (agent, word) = match args {
         [agent, state] | [agent, state, _] => (agent.clone(), state.as_str()),
         _ => return Err("usage: vibeconsole agent-status <agent|-> <state>".into()),
     };
-    // SessionEnd: the agent is gone; nothing waits on it any more.
-    let state = if state == "ended" { "idle" } else { state };
+    // The command line is the edge: the word becomes an `AgentState` here, once.
+    let state = reported(word)?;
     let hook = agent == "-";
     let reported = report(agent, state, hook);
     // v7.8 ticket 50: a hook's report is filed under the program it ran under (Agents shows
     // each tool's last one); a report no tool can be named for isn't.
-    if hook && reported.is_ok() && STATES.contains(&state) {
+    if hook && reported.is_ok() {
         let (_, kind) = agent_process();
         // Best effort: the report itself was written; failing to file it under its tool
         // only leaves Agents' "last report" older.
@@ -115,7 +220,7 @@ pub fn command(args: &[String]) -> Result<()> {
     reported
 }
 
-fn report(agent: String, state: &str, hook: bool) -> Result<()> {
+fn report(agent: String, state: AgentState, hook: bool) -> Result<()> {
     let agent = if hook {
         match std::env::var(AGENT_ENV) {
             Ok(name) if !name.is_empty() => name,
@@ -130,7 +235,7 @@ fn report(agent: String, state: &str, hook: bool) -> Result<()> {
 /// `outside` reports a hook from a pane that is not the agent's own window as a session.
 fn report_named(
     agent: &str,
-    state: &str,
+    state: AgentState,
     hook: bool,
     session_id: Option<&str>,
     outside: impl FnOnce() -> Result<()>,
@@ -325,7 +430,7 @@ impl<'de> serde::Deserialize<'de> for StringOrSkip {
 /// transcript path are dropped on arrival, never saved, logged or opened.
 #[derive(Debug, PartialEq)]
 struct HookEvent {
-    state: &'static str,
+    state: AgentState,
     session_id: String,
     cwd: String,
 }
@@ -370,7 +475,7 @@ fn read_bounded(input: impl std::io::Read, events: &Events, limit: u64) -> Resul
     let state = events
         .iter()
         .find(|(event, _, _)| *event == name)
-        .map(|(_, _, state)| if *state == "ended" { "idle" } else { *state })
+        .map(|(_, _, state)| *state)
         .ok_or(format!(
             "{checking}: hook_event_name is missing or not a hook VibeConsole installs"
         ))?;
@@ -426,7 +531,7 @@ pub fn event_command(args: &[String]) -> Result<()> {
 /// Ticket 16: a hook from a session VibeConsole did not start reports by `session_id` and
 /// `cwd` from the hook's stdin JSON. Which folder source it lights is decided when read, so
 /// Settings changes apply at once. Without hook input (a terminal) nothing is recorded.
-fn session_hook(state: &str) -> Result<()> {
+fn session_hook(state: AgentState) -> Result<()> {
     // SAFETY: isatty only inspects descriptor 0.
     if unsafe { libc::isatty(0) } == 1 {
         return Ok(());
@@ -443,20 +548,20 @@ fn session_hook(state: &str) -> Result<()> {
 
 /// `kind` is the agent program (`claude`, `codex`) or "" when unknown (v7 ticket 59).
 #[cfg(test)]
-fn session_report(dir: &Path, input: &str, state: &str, pid: u32, kind: &str) -> Result<()> {
+fn session_report(dir: &Path, input: &str, state: AgentState, pid: u32, kind: &str) -> Result<()> {
     session_report_at(dir, input, state, pid, kind, None)
 }
 
 fn session_report_at(
     dir: &Path,
     input: &str,
-    state: &str,
+    state: AgentState,
     pid: u32,
     kind: &str,
     pane: Option<&str>,
 ) -> Result<()> {
     if !STATES.contains(&state) {
-        return Err(format!("unknown agent state {state:?}; use {}", STATES.join(", ")).into());
+        return Err(unknown_state(state.as_str()).into());
     }
     if input.trim().is_empty() {
         return Ok(()); // no hook payload: nothing to attribute
@@ -469,7 +574,7 @@ fn session_report_at(
         return Err("invalid session_id or cwd in hook input".into());
     }
     let event = HookEvent {
-        state: STATES.into_iter().find(|s| *s == state).unwrap_or("idle"),
+        state,
         session_id: id.into(),
         cwd: cwd.into(),
     };
@@ -486,7 +591,7 @@ fn write_session(
 ) -> Result<()> {
     let (state, cwd) = (event.state, &event.cwd);
     let file = dir.join(format!("session-{}", event.session_id));
-    if state == "idle" {
+    if state == AgentState::Idle {
         return match std::fs::remove_file(&file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
@@ -528,7 +633,7 @@ fn agent_process() -> (u32, &'static str) {
 /// A session outside VibeConsole's tmux: its state and working folder.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Session {
-    pub state: &'static str,
+    pub state: AgentState,
     pub cwd: String,
     /// The agent program that reported it (`claude`, `codex`); "" when not known (v7 ticket 59).
     pub kind: &'static str,
@@ -541,7 +646,7 @@ pub struct OrcaSession {
     pub workspace: String,
     pub project: String,
     pub pane: String,
-    pub state: &'static str,
+    pub state: AgentState,
 }
 
 pub(crate) fn valid_pane(pane: &str) -> bool {
@@ -598,20 +703,21 @@ pub fn orca_live_sessions(text: &str) -> Option<Vec<OrcaSession>> {
                 project: project.into(),
                 pane: pane.into(),
                 state: orca_state(agent["state"].as_str().unwrap_or_default())
-                    .unwrap_or("status-unknown"),
+                    .unwrap_or(AgentState::StatusUnknown),
             });
         }
     }
     Some(sessions)
 }
 
-fn orca_state(state: &str) -> Option<&'static str> {
+/// Orca's own words (and ours) for a state; None for one it adds later.
+fn orca_state(state: &str) -> Option<AgentState> {
     Some(match state {
-        "working" | "thinking" | "running" => "thinking",
-        "waiting" | "blocked" | "needs-input" => "needs-input",
-        "done" | "finished" | "completed" => "finished",
-        "idle" => "idle",
-        "needs-decision" | "permission" => "needs-decision",
+        "working" | "thinking" | "running" => AgentState::Thinking,
+        "waiting" | "blocked" | "needs-input" => AgentState::NeedsInput,
+        "done" | "finished" | "completed" => AgentState::Finished,
+        "idle" => AgentState::Idle,
+        "needs-decision" | "permission" => AgentState::NeedsDecision,
         _ => return None,
     })
 }
@@ -669,10 +775,10 @@ pub fn herdr_sessions(json: &str) -> Vec<Session> {
         .into_iter()
         .filter_map(|(_, state, folder)| {
             let state = match state.as_str() {
-                "working" => "thinking",
-                "blocked" => "needs-input",
-                "done" => "finished",
-                "idle" => "idle",
+                "working" => AgentState::Thinking,
+                "blocked" => AgentState::NeedsInput,
+                "done" => AgentState::Finished,
+                "idle" => AgentState::Idle,
                 _ => return None,
             };
             folder.map(|cwd| Session {
@@ -774,7 +880,7 @@ fn sessions_in(dir: &Path, alive: impl Fn(u32) -> bool) -> Vec<Session> {
             Some(cwd) => (programs().find(|k| *k == third).unwrap_or(""), cwd),
             None => ("", third),
         };
-        let state = STATES.into_iter().find(|s| *s == state);
+        let state = (state.parse().ok()).filter(|state| STATES.contains(state));
         let pid = pid.parse::<u32>().ok();
         // ponytail: no process found (pid 0) relies on SessionEnd; a crash then leaves the
         // state until the next prompt in that session. Add an age limit if that bites.
@@ -803,11 +909,9 @@ fn sessions_in(dir: &Path, alive: impl Fn(u32) -> bool) -> Vec<Session> {
 pub fn hosted_states(
     sessions: Vec<Session>,
     hosted: &[(String, String, String)],
-) -> (Vec<(String, &'static str)>, Vec<Session>) {
-    let urgency = |state: &str| {
-        std::cmp::Reverse(BUSY.iter().position(|s| *s == state).unwrap_or(BUSY.len()))
-    };
-    let mut states: Vec<(String, &'static str)> = Vec::new();
+) -> (Vec<(String, AgentState)>, Vec<Session>) {
+    let urgency = |state: AgentState| std::cmp::Reverse(state.urgency().unwrap_or(BUSY.len()));
+    let mut states: Vec<(String, AgentState)> = Vec::new();
     let mut rest = Vec::new();
     for session in sessions {
         let candidates = hosted
@@ -852,7 +956,7 @@ pub fn source_kinds(
         .into_iter()
         .filter_map(|(name, _, _)| {
             let mut kinds = (sessions.iter())
-                .filter(|s| s.state != "idle" && !s.kind.is_empty())
+                .filter(|s| s.state != AgentState::Idle && !s.kind.is_empty())
                 .filter(|s| source_of(&s.cwd, folders, other).as_deref() == Some(name.as_str()))
                 .map(|s| s.kind)
                 .collect::<Vec<_>>();
@@ -878,13 +982,11 @@ pub fn source_states(
     sessions: &[Session],
     folders: &[(String, i8)],
     other: Option<i8>,
-) -> Vec<(String, &'static str, i8)> {
+) -> Vec<(String, AgentState, i8)> {
     // `BUSY` order, matching `lights`: lower index is more urgent.
-    let urgency = |state: &str| {
-        std::cmp::Reverse(BUSY.iter().position(|s| *s == state).unwrap_or(BUSY.len()))
-    };
-    let mut busy: Vec<(String, &'static str, i8)> = Vec::new();
-    for session in sessions.iter().filter(|s| s.state != "idle") {
+    let urgency = |state: AgentState| std::cmp::Reverse(state.urgency().unwrap_or(BUSY.len()));
+    let mut busy: Vec<(String, AgentState, i8)> = Vec::new();
+    for session in sessions.iter().filter(|s| s.state != AgentState::Idle) {
         let folder = folders
             .iter()
             .filter(|(folder, _)| within(&session.cwd, folder))
@@ -937,16 +1039,16 @@ fn own_window(pane: Option<&str>, window: &str) -> bool {
 
 /// Finished agents to clear: the attached `vibe` session shows that agent's window.
 /// `active` is (session attached, active window name) from tmux, None when unavailable.
-pub fn attended<'a>(
-    agents: &'a [(String, String, &'static str)],
+pub fn attended(
+    agents: &[(String, String, AgentState)],
     active: Option<(bool, String)>,
-) -> Vec<&'a str> {
+) -> Vec<&str> {
     let Some((true, window)) = active else {
         return Vec::new();
     };
     agents
         .iter()
-        .filter(|(_, w, state)| *state == "finished" && *w == window)
+        .filter(|(_, w, state)| *state == AgentState::Finished && *w == window)
         .map(|(name, _, _)| name.as_str())
         .collect()
 }
@@ -954,13 +1056,13 @@ pub fn attended<'a>(
 /// Busy agents whose tmux window is gone (the agent exited, or `tmux kill-server`). Their hooks
 /// can no longer report, so the state would stick, and so would the status lights.
 /// `alive` answers per window, None when tmux cannot be asked (then nothing is cleared).
-pub fn vanished<'a>(
-    agents: &'a [(String, String, &'static str)],
+pub fn vanished(
+    agents: &[(String, String, AgentState)],
     alive: impl Fn(&str) -> Option<bool>,
-) -> Vec<&'a str> {
+) -> Vec<&str> {
     agents
         .iter()
-        .filter(|(_, window, state)| BUSY.contains(state) && alive(window) == Some(false))
+        .filter(|(_, window, state)| state.is_busy() && alive(window) == Some(false))
         .map(|(name, _, _)| name.as_str())
         .collect()
 }
@@ -1018,7 +1120,12 @@ pub fn octave_word(value: Octave) -> &'static str {
     word(&OCTAVES, value)
 }
 /// Busy states, most urgent first: the order that decides the shared tempo light.
-pub const BUSY: [&str; 4] = ["needs-decision", "needs-input", "thinking", "finished"];
+pub const BUSY: [AgentState; 4] = [
+    AgentState::NeedsDecision,
+    AgentState::NeedsInput,
+    AgentState::Thinking,
+    AgentState::Finished,
+];
 
 /// v7 ticket 86: what a controller's own light shows for a state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1587,11 +1694,11 @@ pub fn rgb_bytes(colour: &str) -> [u8; 3] {
 }
 /// v7 ticket 128: the RGB effect for these source states: the most urgent busy state's.
 /// None when nothing is busy (the resting effect then shows).
-pub fn rgb_for(states: &[&str], set: &RgbSet) -> Option<Rgb> {
+pub fn rgb_for(states: &[AgentState], set: &RgbSet) -> Option<Rgb> {
     Some(set.states[busy_index(states)?])
 }
 /// The most urgent busy state among `states`, as its place in `BUSY`; None when all idle.
-pub fn busy_index(states: &[&str]) -> Option<usize> {
+pub fn busy_index(states: &[AgentState]) -> Option<usize> {
     BUSY.iter().position(|s| states.contains(s))
 }
 /// The keyboard lights a pattern can use (v7 ticket 128): lock-key LEDs, then a Razer
@@ -1655,7 +1762,7 @@ impl DevicePatterns {
 /// v7 ticket 113: the keyboard LED's pattern for these source states: the most urgent busy
 /// state's, as on the MPK and the Xbox button. None when nothing is busy (the LED then
 /// shows the real lock state).
-pub fn keyboard_light(states: &[&str], patterns: &DevicePatterns) -> Option<Light> {
+pub fn keyboard_light(states: &[AgentState], patterns: &DevicePatterns) -> Option<Light> {
     let busy = BUSY.iter().position(|s| states.contains(s))?;
     Some(patterns.keyboard[busy])
 }
@@ -1699,14 +1806,14 @@ pub fn at_tempo(light: Light, ms: u64, patterns: &Patterns) -> Light {
 /// urgent busy state, in `BUSY` order as on the MPK; "off" turns it off. None when no source
 /// is busy: the plain running light shows.
 /// With its brightness (v7 ticket 132).
-pub fn xbox_light(states: &[&str], patterns: &DevicePatterns) -> Option<(Light, u8)> {
+pub fn xbox_light(states: &[AgentState], patterns: &DevicePatterns) -> Option<(Light, u8)> {
     let busy = BUSY.iter().position(|s| states.contains(s))?;
     Some((patterns.xbox[busy].0, patterns.xbox_brightness[busy]))
 }
 /// The rumble due now: the longest of the states that sources newly entered.
 pub fn rumble_for(
-    before: &[(String, &str)],
-    now: &[(String, &str)],
+    before: &[(String, AgentState)],
+    now: &[(String, AgentState)],
     patterns: &DevicePatterns,
 ) -> Rumble {
     now.iter()
@@ -1716,7 +1823,7 @@ pub fn rumble_for(
                 .find(|(n, _)| n == name)
                 .is_none_or(|(_, was)| was != state)
         })
-        .filter_map(|(_, state)| BUSY.iter().position(|s| s == state))
+        .filter_map(|(_, state)| state.urgency())
         .map(|i| patterns.xbox[i].1)
         .max()
         .unwrap_or(Rumble::Off)
@@ -1760,11 +1867,11 @@ pub fn valid_octave(octave: i8) -> Result<i8> {
 ///   octave's sign twice a second.
 // ponytail: one-second turns and the half-second flip are not yet checked on hardware
 // (archive/tests/v5/07 gate unrecorded); retune from its measured limit.
-pub fn lights(sources: &[(&str, i8)], patterns: &Patterns, millis: u128) -> Option<Settings> {
+pub fn lights(sources: &[(AgentState, i8)], patterns: &Patterns, millis: u128) -> Option<Settings> {
     let busy = sources
         .iter()
         .filter_map(|(state, octave)| {
-            let index = BUSY.iter().position(|s| s == state)?;
+            let index = state.urgency()?;
             Some((patterns.states[index], *octave))
         })
         .collect::<Vec<_>>();
@@ -1811,39 +1918,45 @@ pub fn lights(sources: &[(&str, i8)], patterns: &Patterns, millis: u128) -> Opti
 }
 
 /// (event, matcher, state) per agent tool; both the shown hooks and the installer use them.
-type Events = [(&'static str, Option<&'static str>, &'static str)];
+/// SessionEnd and Oh My Pi's session_shutdown report idle: the agent is gone and nothing
+/// waits on it any more.
+type Events = [(&'static str, Option<&'static str>, AgentState)];
 const CLAUDE: &Events = &[
-    ("UserPromptSubmit", None, "thinking"),
+    ("UserPromptSubmit", None, AgentState::Thinking),
     // Ticket 17: a multiple-choice question is a decision; a tool approval reports at once
     // (Notification's permission_prompt waits about six seconds); any finished tool means
     // the agent works again.
-    ("PreToolUse", Some("AskUserQuestion"), "needs-decision"),
-    ("PermissionRequest", None, "needs-input"),
-    ("PostToolUse", None, "thinking"),
+    (
+        "PreToolUse",
+        Some("AskUserQuestion"),
+        AgentState::NeedsDecision,
+    ),
+    ("PermissionRequest", None, AgentState::NeedsInput),
+    ("PostToolUse", None, AgentState::Thinking),
     (
         "Notification",
         Some("elicitation_dialog|elicitation_url_dialog"),
-        "needs-input",
+        AgentState::NeedsInput,
     ),
-    ("Stop", None, "finished"),
-    ("SessionEnd", None, "ended"),
+    ("Stop", None, AgentState::Finished),
+    ("SessionEnd", None, AgentState::Idle),
 ];
 const CODEX: &Events = &[
-    ("UserPromptSubmit", None, "thinking"),
-    ("PermissionRequest", None, "needs-input"),
-    ("PostToolUse", None, "thinking"),
-    ("Stop", None, "finished"),
-    ("SessionEnd", None, "ended"),
+    ("UserPromptSubmit", None, AgentState::Thinking),
+    ("PermissionRequest", None, AgentState::NeedsInput),
+    ("PostToolUse", None, AgentState::Thinking),
+    ("Stop", None, AgentState::Finished),
+    ("SessionEnd", None, AgentState::Idle),
 ];
 /// Oh My Pi has no JSON hooks: its extension ([`OMP_EXTENSION`]) sends these event names,
 /// `tool_call` only for its `ask` tool (the matcher).
 const OMP: &Events = &[
-    ("agent_start", None, "thinking"),
-    ("tool_call", Some("ask"), "needs-decision"),
-    ("tool_approval_requested", None, "needs-input"),
-    ("tool_result", None, "thinking"),
-    ("agent_end", None, "finished"),
-    ("session_shutdown", None, "ended"),
+    ("agent_start", None, AgentState::Thinking),
+    ("tool_call", Some("ask"), AgentState::NeedsDecision),
+    ("tool_approval_requested", None, AgentState::NeedsInput),
+    ("tool_result", None, AgentState::Thinking),
+    ("agent_end", None, AgentState::Finished),
+    ("session_shutdown", None, AgentState::Idle),
 ];
 /// The extension VibeConsole installs for Oh My Pi: its hooks and its status line.
 pub const OMP_EXTENSION: &str = include_str!("../agents/omp.ts");
@@ -2113,15 +2226,15 @@ fn merge(text: Option<&str>, tool: Tool) -> Result<Option<String>> {
 
 /// v7.8 ticket 50: the last hook report from `kind` (`claude`, `codex`): its state, and its
 /// time from the file's.
-fn note_report(dir: &Path, kind: &str, state: &str) -> Result<()> {
+fn note_report(dir: &Path, kind: &str, state: AgentState) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     crate::actions::write_atomic(&dir.join(format!("report-{kind}")), &format!("{state}\n"))
 }
-pub fn last_report(dir: &Path, kind: &str) -> Option<(std::time::SystemTime, &'static str)> {
+pub fn last_report(dir: &Path, kind: &str) -> Option<(std::time::SystemTime, AgentState)> {
     let path = dir.join(format!("report-{kind}"));
     let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
     let text = std::fs::read_to_string(&path).ok()?;
-    let state = STATES.into_iter().find(|s| *s == text.trim())?;
+    let state = (text.trim().parse().ok()).filter(|state| STATES.contains(state))?;
     Some((modified, state))
 }
 
@@ -2381,6 +2494,34 @@ fn hooks(tool: Tool) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::AgentState::{Finished, Idle, NeedsDecision, NeedsInput, NotRunning, Thinking};
+    /// Every state and spoken switch reads back from its own word and from no other; a
+    /// reported word must be one of `STATES`, with the hooks' `ended` read as idle.
+    #[test]
+    fn state_and_spoken_words_round_trip() {
+        for state in AgentState::ALL {
+            assert_eq!(state.as_str().parse(), Ok(state));
+        }
+        for switch in Spoken::ALL {
+            assert_eq!(switch.as_str().parse(), Ok(switch));
+        }
+        assert!(
+            "needs_input".parse::<AgentState>().is_err(),
+            "a typo is an error, not idle"
+        );
+        assert!(
+            "working".parse::<AgentState>().is_err(),
+            "source words stay at their source"
+        );
+        assert!("prompts".parse::<Spoken>().is_err());
+        assert_eq!(reported("ended").unwrap(), Idle);
+        assert_eq!(reported("needs-decision").unwrap(), NeedsDecision);
+        let error = reported("other-folder").unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "unknown agent state \"other-folder\"; use idle, thinking, needs-input, finished, needs-decision"
+        );
+    }
     /// v7.9 ticket 15: a named agent's last session id is kept and read back; a bad id or
     /// a name that could leave the folder is neither written nor read.
     #[test]
@@ -2406,7 +2547,7 @@ mod tests {
         let pane = "2e1aac90-8d65:50c453b6-04fe";
         let event = |id: &str| format!(r#"{{"session_id": "{id}", "cwd": "/work/api"}}"#);
         let report = |id: &str, kind: &str, pane: Option<&str>| {
-            session_report_at(&dir, &event(id), "thinking", 0, kind, pane).unwrap()
+            session_report_at(&dir, &event(id), Thinking, 0, kind, pane).unwrap()
         };
         assert_eq!(orca_last_session_in(&dir, pane, "claude"), None);
         report("old-1", "claude", Some(pane));
@@ -2477,9 +2618,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vibeconsole-report-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(last_report(&dir, "claude"), None);
-        note_report(&dir, "claude", "finished").unwrap();
+        note_report(&dir, "claude", Finished).unwrap();
         let (at, state) = last_report(&dir, "claude").unwrap();
-        assert_eq!(state, "finished");
+        assert_eq!(state, Finished);
         assert!(at.elapsed().unwrap() < std::time::Duration::from_secs(5));
         assert_eq!(last_report(&dir, "codex"), None);
         std::fs::write(dir.join("report-codex"), "rm -rf\n").unwrap();
@@ -2703,76 +2844,76 @@ mod tests {
         );
         assert_eq!(p.ps5[0], ("red", Light::FastBlink, Rumble::Short));
         assert_eq!(
-            xbox_light(&["idle"], &p),
+            xbox_light(&[Idle], &p),
             None,
             "nothing busy: the running light"
         );
         assert_eq!(
-            xbox_light(&["thinking", "idle"], &p),
+            xbox_light(&[Thinking, Idle], &p),
             Some((Light::SlowPulse, 20))
         );
         assert_eq!(
-            xbox_light(&["finished", "thinking"], &p),
+            xbox_light(&[Finished, Thinking], &p),
             Some((Light::SlowPulse, 20)),
             "BUSY order, as the MPK"
         );
         let mut bright = p.clone();
         bright.xbox_brightness = [50, 35, 5, 20]; // v7 ticket 132: each state's own brightness
         assert_eq!(
-            xbox_light(&["finished", "needs-decision"], &bright),
+            xbox_light(&[Finished, NeedsDecision], &bright),
             Some((Light::FastBlink, 50))
         );
         assert_eq!(
-            xbox_light(&["thinking"], &bright),
+            xbox_light(&[Thinking], &bright),
             Some((Light::SlowPulse, 5))
         );
         let mut quiet = p.clone();
         quiet.xbox[0].0 = Light::Off;
         assert_eq!(
-            xbox_light(&["needs-decision", "thinking"], &quiet),
+            xbox_light(&[NeedsDecision, Thinking], &quiet),
             Some((Light::Off, 20)),
             "a state set to off turns the light off"
         );
-        let src = |s: &'static str| ("claude".to_string(), s);
-        let codex = |s: &'static str| ("codex".to_string(), s);
+        let src = |s: AgentState| ("claude".to_string(), s);
+        let codex = |s: AgentState| ("codex".to_string(), s);
         assert_eq!(
-            rumble_for(&[src("thinking")], &[src("finished")], &p),
+            rumble_for(&[src(Thinking)], &[src(Finished)], &p),
             Rumble::Short
         );
         assert_eq!(
-            rumble_for(&[src("finished")], &[src("finished")], &p),
+            rumble_for(&[src(Finished)], &[src(Finished)], &p),
             Rumble::Off,
             "once"
         );
         assert_eq!(
-            rumble_for(&[src("thinking")], &[src("needs-input")], &p),
+            rumble_for(&[src(Thinking)], &[src(NeedsInput)], &p),
             Rumble::Off
         );
-        assert_eq!(rumble_for(&[], &[src("idle")], &p), Rumble::Off);
+        assert_eq!(rumble_for(&[], &[src(Idle)], &p), Rumble::Off);
         // One source staying put while another changes: only the change counts.
-        let before = [src("finished"), codex("thinking")];
+        let before = [src(Finished), codex(Thinking)];
         assert_eq!(
-            rumble_for(&before, &[src("finished"), codex("needs-input")], &p),
+            rumble_for(&before, &[src(Finished), codex(NeedsInput)], &p),
             Rumble::Off
         );
         assert_eq!(
-            rumble_for(&before, &[src("finished"), codex("needs-decision")], &p),
+            rumble_for(&before, &[src(Finished), codex(NeedsDecision)], &p),
             Rumble::Short
         );
         // Going busy again rumbles only if that state's pattern says so; the longest wins.
         let mut busy = p.clone();
         busy.xbox[2].1 = Rumble::Short;
         assert_eq!(
-            rumble_for(&[src("finished")], &[src("thinking")], &p),
+            rumble_for(&[src(Finished)], &[src(Thinking)], &p),
             Rumble::Off
         );
         assert_eq!(
-            rumble_for(&[src("finished")], &[src("thinking")], &busy),
+            rumble_for(&[src(Finished)], &[src(Thinking)], &busy),
             Rumble::Short
         );
         let mut long = p.clone();
         long.xbox[3].1 = Rumble::Long;
-        let both = [src("finished"), codex("needs-decision")];
+        let both = [src(Finished), codex(NeedsDecision)];
         assert_eq!(
             rumble_for(&[], &both, &long),
             Rumble::Long,
@@ -2799,30 +2940,30 @@ mod tests {
         )
         .unwrap();
         let now = std::time::SystemTime::now();
-        assert_eq!(read_in(&dir, "codex", Some(now)), "not-running");
+        assert_eq!(read_in(&dir, "codex", Some(now)), NotRunning);
         let found = sessions_in(&dir, |_| true);
         let claude = found.iter().find(|s| s.kind == "claude").unwrap();
-        assert_eq!(claude.state, "thinking", "Claude shows by its own state");
+        assert_eq!(claude.state, Thinking, "Claude shows by its own state");
         // A file from before boot doesn't count; one written since does.
-        write_in(&dir, "codex", "thinking").unwrap();
+        write_in(&dir, "codex", Thinking).unwrap();
         let later = now + std::time::Duration::from_secs(3600);
-        assert_eq!(read_in(&dir, "codex", Some(later)), "not-running");
+        assert_eq!(read_in(&dir, "codex", Some(later)), NotRunning);
         assert_eq!(
             read_in(
                 &dir,
                 "codex",
                 Some(now - std::time::Duration::from_secs(60))
             ),
-            "thinking"
+            Thinking
         );
         assert_eq!(
             read_in(&dir, "codex", None),
-            "thinking",
+            Thinking,
             "boot time unknown: the file counts"
         );
         // Not running is never busy: no light, no tmux check, no busy time.
-        assert_eq!(busy_index(&["not-running", "idle"]), None);
-        let agents = vec![("codex".to_string(), "codex".to_string(), "not-running")];
+        assert_eq!(busy_index(&[NotRunning, Idle]), None);
+        let agents = vec![("codex".to_string(), "codex".to_string(), NotRunning)];
         assert!(vanished(&agents, |_| Some(false)).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2831,26 +2972,29 @@ mod tests {
     fn state_files_validate_and_finished_clears_only_for_the_attended_window() {
         let dir = std::env::temp_dir().join(format!("vibeconsole-status-{}", std::process::id()));
         let read_in = |dir: &Path, agent: &str| read_in(dir, agent, None);
-        assert_eq!(read_in(&dir, "claude"), "not-running"); // nothing written yet
-        write_in(&dir, "claude", "thinking").unwrap();
-        assert_eq!(read_in(&dir, "claude"), "thinking");
-        write_in(&dir, "claude", "finished").unwrap();
+        assert_eq!(read_in(&dir, "claude"), NotRunning); // nothing written yet
+        write_in(&dir, "claude", Thinking).unwrap();
+        assert_eq!(read_in(&dir, "claude"), Thinking);
+        write_in(&dir, "claude", Finished).unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.join("agent-claude")).unwrap(),
             "finished\n"
         );
-        for (agent, state) in [("claude", "busy"), ("../x", "idle"), ("", "idle")] {
+        // A word that isn't a state is refused where it's read; a state no agent reports
+        // (not-running is only ever read) and a bad name are refused here.
+        assert!(reported("busy").is_err());
+        for (agent, state) in [("claude", NotRunning), ("../x", Idle), ("", Idle)] {
             assert!(write_in(&dir, agent, state).is_err());
         }
-        assert_eq!(read_in(&dir, "claude"), "finished"); // rejected writes changed nothing
+        assert_eq!(read_in(&dir, "claude"), Finished); // rejected writes changed nothing
         std::fs::write(dir.join("agent-codex"), "garbage").unwrap();
-        assert_eq!(read_in(&dir, "codex"), "idle");
+        assert_eq!(read_in(&dir, "codex"), Idle);
         std::fs::remove_dir_all(&dir).unwrap();
 
         let agents = vec![
-            ("claude".to_string(), "claude".to_string(), "finished"),
-            ("codex".to_string(), "codex".to_string(), "finished"),
-            ("yolo".to_string(), "yolo".to_string(), "thinking"),
+            ("claude".to_string(), "claude".to_string(), Finished),
+            ("codex".to_string(), "codex".to_string(), Finished),
+            ("yolo".to_string(), "yolo".to_string(), Thinking),
         ];
         // Fake tmux answers.
         assert_eq!(attended(&agents, Some((true, "claude".into()))), ["claude"]);
@@ -2869,7 +3013,7 @@ mod tests {
         assert!(!own_window(Some("vibe\tclaude"), "codex")); // another agent's window
         assert!(!own_window(Some("work\tcodex"), "codex")); // another tmux session
         assert!(!own_window(None, "codex")); // pane or tmux server gone (leaked daemon)
-        let idle = vec![("claude".to_string(), "claude".to_string(), "idle")];
+        let idle = vec![("claude".to_string(), "claude".to_string(), Idle)];
         assert!(vanished(&idle, alive).is_empty());
         assert!(command(&["claude".into()]).is_err());
         assert!(command(&["a".into(), "b".into(), "c".into(), "d".into()]).is_err());
@@ -3097,7 +3241,7 @@ mod tests {
         let event = read_event(big.as_bytes(), tool.events).unwrap();
         assert_eq!(
             (event.state, event.session_id.as_str(), event.cwd.as_str()),
-            ("thinking", "big-1", "/work/big")
+            (Thinking, "big-1", "/work/big")
         );
         write_session(&dir, &event, 0, tool.program, None).unwrap();
         for entry in std::fs::read_dir(&dir).unwrap() {
@@ -3152,26 +3296,26 @@ mod tests {
                 .into_iter()
                 .map(|s| (s.kind, s.cwd, s.state))
                 .collect::<Vec<_>>();
-            found.sort();
+            found.sort_by_key(|(kind, cwd, state)| (*kind, cwd.clone(), state.as_str()));
             found
         };
         let (claude, codex, omp) = (TOOLS[0], TOOLS[1], TOOLS[2]);
         for (tool, event, state) in [
-            (claude, "UserPromptSubmit", "thinking"),
-            (claude, "PreToolUse", "needs-decision"),
-            (claude, "PermissionRequest", "needs-input"),
-            (claude, "PostToolUse", "thinking"),
-            (claude, "Notification", "needs-input"),
-            (claude, "Stop", "finished"),
-            (codex, "UserPromptSubmit", "thinking"),
-            (codex, "PermissionRequest", "needs-input"),
-            (codex, "PostToolUse", "thinking"),
-            (codex, "Stop", "finished"),
-            (omp, "agent_start", "thinking"),
-            (omp, "tool_call", "needs-decision"),
-            (omp, "tool_approval_requested", "needs-input"),
-            (omp, "tool_result", "thinking"),
-            (omp, "agent_end", "finished"),
+            (claude, "UserPromptSubmit", Thinking),
+            (claude, "PreToolUse", NeedsDecision),
+            (claude, "PermissionRequest", NeedsInput),
+            (claude, "PostToolUse", Thinking),
+            (claude, "Notification", NeedsInput),
+            (claude, "Stop", Finished),
+            (codex, "UserPromptSubmit", Thinking),
+            (codex, "PermissionRequest", NeedsInput),
+            (codex, "PostToolUse", Thinking),
+            (codex, "Stop", Finished),
+            (omp, "agent_start", Thinking),
+            (omp, "tool_call", NeedsDecision),
+            (omp, "tool_approval_requested", NeedsInput),
+            (omp, "tool_result", Thinking),
+            (omp, "agent_end", Finished),
         ] {
             let id = format!("{}-1", tool.program);
             let cwd = format!("/work/{}", tool.program);
@@ -3192,7 +3336,7 @@ mod tests {
         // doesn't install is refused.
         send(codex, &fixture("SessionEnd", "codex-1", "/work/codex")).unwrap();
         send(omp, &fixture("session_shutdown", "omp-1", "/work/omp")).unwrap();
-        assert_eq!(states(), [("claude", "/work/claude".into(), "finished")]);
+        assert_eq!(states(), [("claude", "/work/claude".into(), Finished)]);
         let before = std::fs::read_dir(&dir).unwrap().count();
         // (A large body is read as a stream since v7.9 ticket 50: large_hook_bodies_…)
         for (json, stage) in [
@@ -3231,18 +3375,18 @@ mod tests {
             assert!(!error.contains(SECRET), "{error}");
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before); // nothing written
-        assert_eq!(states(), [("claude", "/work/claude".into(), "finished")]);
+        assert_eq!(states(), [("claude", "/work/claude".into(), Finished)]);
         assert!(event_command(&[]).is_err() && event_command(&["cursor".into()]).is_err());
         // Old `agent-status - <state>` hooks still set a session's state.
         session_report(
             &dir,
             r#"{"session_id": "old", "cwd": "/old", "hook_event_name": "Stop"}"#,
-            "needs-input",
+            NeedsInput,
             0,
             "claude",
         )
         .unwrap();
-        assert!(states().contains(&("claude", "/old".into(), "needs-input")));
+        assert!(states().contains(&("claude", "/old".into(), NeedsInput)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3261,13 +3405,13 @@ mod tests {
             orca,
             [
                 Session {
-                    state: "thinking",
+                    state: Thinking,
                     cwd: "/work/app".into(),
                     kind: "",
                     pane: None,
                 },
                 Session {
-                    state: "needs-input",
+                    state: NeedsInput,
                     cwd: "/work/lib".into(),
                     kind: "",
                     pane: None,
@@ -3279,7 +3423,7 @@ mod tests {
         assert!(orca_sessions(r#"{"entries":[]}"#).is_empty());
         // Our hook says /work/app finished: it wins over Orca's "working".
         let hooks = vec![Session {
-            state: "finished",
+            state: Finished,
             cwd: "/work/app".into(),
             kind: "",
             pane: None,
@@ -3288,7 +3432,7 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(
             all.iter().find(|s| s.cwd == "/work/app").unwrap().state,
-            "finished"
+            Finished
         );
     }
 
@@ -3306,19 +3450,19 @@ mod tests {
             found,
             [
                 Session {
-                    state: "thinking",
+                    state: Thinking,
                     cwd: "/work/api".into(),
                     kind: "",
                     pane: None,
                 },
                 Session {
-                    state: "needs-input",
+                    state: NeedsInput,
                     cwd: "/work/docs".into(),
                     kind: "",
                     pane: None,
                 },
                 Session {
-                    state: "finished",
+                    state: Finished,
                     cwd: "/work/old".into(),
                     kind: "",
                     pane: None,
@@ -3332,7 +3476,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(names, ["api", "docs", "old", "odd"]);
         let hooks = vec![Session {
-            state: "idle",
+            state: Idle,
             cwd: "/work/api".into(),
             kind: "",
             pane: None,
@@ -3348,25 +3492,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vibeconsole-hosted-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let hook = |id: &str, cwd: &str| format!(r#"{{"session_id": "{id}", "cwd": "{cwd}"}}"#);
-        session_report(
-            &dir,
-            &hook("a1", "/work/app/src"),
-            "needs-input",
-            0,
-            "claude",
-        )
-        .unwrap();
-        session_report(&dir, &hook("b2", "/work/app"), "thinking", 0, "claude").unwrap();
+        session_report(&dir, &hook("a1", "/work/app/src"), NeedsInput, 0, "claude").unwrap();
+        session_report(&dir, &hook("b2", "/work/app"), Thinking, 0, "claude").unwrap();
         session_report_at(
             &dir,
             &hook("c3", "/work/app"),
-            "finished",
+            Finished,
             0,
             "codex",
             Some("tab:pane"),
         )
         .unwrap();
-        session_report(&dir, &hook("d4", "/work/both"), "thinking", 0, "claude").unwrap();
+        session_report(&dir, &hook("d4", "/work/both"), Thinking, 0, "claude").unwrap();
         std::fs::write(dir.join("session-e5"), "thinking\t0\t/work/old\n").unwrap();
         let mut sessions = sessions_in(&dir, |_| true);
         assert_eq!(
@@ -3397,7 +3534,7 @@ mod tests {
             ),
         ];
         let (states, rest) = hosted_states(sessions, &hosted);
-        assert_eq!(states, [("orca-claude".to_owned(), "needs-input")]);
+        assert_eq!(states, [("orca-claude".to_owned(), NeedsInput)]);
         let rest = rest
             .iter()
             .map(|s| (s.cwd.as_str(), s.kind, s.state))
@@ -3405,9 +3542,9 @@ mod tests {
         assert_eq!(
             rest,
             [
-                ("/work/app", "codex", "finished"),
-                ("/work/both", "claude", "thinking"),
-                ("/work/old", "", "thinking"),
+                ("/work/app", "codex", Finished),
+                ("/work/both", "claude", Thinking),
+                ("/work/old", "", Thinking),
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -3422,14 +3559,14 @@ mod tests {
         let hook = |id: &str, cwd: &str| {
             format!(r#"{{"session_id": "{id}", "cwd": "{cwd}", "hook_event_name": "Stop"}}"#)
         };
-        session_report(&dir, &hook("a1", "/work/app/src"), "thinking", 0, "").unwrap();
-        session_report(&dir, &hook("b2", "/work/app"), "needs-input", 4242, "").unwrap();
-        session_report(&dir, &hook("c3", "/work/apple"), "finished", 7, "").unwrap(); // not in /work/app
-        session_report(&dir, &hook("d4", "/home/me"), "thinking", 0, "").unwrap();
-        assert!(session_report(&dir, &hook("../x", "/w"), "thinking", 0, "").is_err());
-        assert!(session_report(&dir, &hook("e5", "/w"), "busy", 0, "").is_err());
-        session_report(&dir, "{}", "thinking", 0, "").unwrap(); // not a hook payload: ignored
-        session_report(&dir, "", "thinking", 0, "").unwrap();
+        session_report(&dir, &hook("a1", "/work/app/src"), Thinking, 0, "").unwrap();
+        session_report(&dir, &hook("b2", "/work/app"), NeedsInput, 4242, "").unwrap();
+        session_report(&dir, &hook("c3", "/work/apple"), Finished, 7, "").unwrap(); // not in /work/app
+        session_report(&dir, &hook("d4", "/home/me"), Thinking, 0, "").unwrap();
+        assert!(session_report(&dir, &hook("../x", "/w"), Thinking, 0, "").is_err());
+        assert!(session_report(&dir, &hook("e5", "/w"), NotRunning, 0, "").is_err());
+        session_report(&dir, "{}", Thinking, 0, "").unwrap(); // not a hook payload: ignored
+        session_report(&dir, "", Thinking, 0, "").unwrap();
         // The process of b2 is gone: dropped (and its file removed).
         let alive = |pid: u32| pid != 4242;
         let mut found = sessions_in(&dir, alive);
@@ -3438,7 +3575,7 @@ mod tests {
         assert_eq!(cwds, ["/home/me", "/work/app/src", "/work/apple"]);
         assert!(!dir.join("session-b2").exists());
         // SessionEnd ("ended" reaches here as idle) removes a session.
-        session_report(&dir, &hook("d4", "/home/me"), "idle", 0, "").unwrap();
+        session_report(&dir, &hook("d4", "/home/me"), Idle, 0, "").unwrap();
         assert_eq!(sessions_in(&dir, alive).len(), 2);
         let light = |octave: i8| octave;
         let folders = vec![
@@ -3447,31 +3584,31 @@ mod tests {
         ];
         let sessions = vec![
             Session {
-                state: "thinking",
+                state: Thinking,
                 cwd: "/work/app/src".into(),
                 kind: "",
                 pane: None,
             },
             Session {
-                state: "needs-input",
+                state: NeedsInput,
                 cwd: "/work/app".into(),
                 kind: "",
                 pane: None,
             },
             Session {
-                state: "finished",
+                state: Finished,
                 cwd: "/work/apple".into(),
                 kind: "",
                 pane: None,
             },
             Session {
-                state: "thinking",
+                state: Thinking,
                 cwd: "/home/me".into(),
                 kind: "",
                 pane: None,
             },
             Session {
-                state: "idle",
+                state: Idle,
                 cwd: "/work".into(),
                 kind: "",
                 pane: None,
@@ -3481,13 +3618,13 @@ mod tests {
         assert_eq!(
             source_states(&sessions, &folders, None),
             [
-                ("/work/app/".to_owned(), "needs-input", light(3)),
-                ("/work".to_owned(), "finished", light(2)),
+                ("/work/app/".to_owned(), NeedsInput, light(3)),
+                ("/work".to_owned(), Finished, light(2)),
             ]
         );
         // Every other session catches what no folder matched, only when on.
         let other = source_states(&sessions, &folders, Some(light(-2)));
-        assert_eq!(other[2], ("/home/me".to_owned(), "thinking", light(-2)));
+        assert_eq!(other[2], ("/home/me".to_owned(), Thinking, light(-2)));
         assert!(source_states(&sessions, &[], None).is_empty());
         // v7.9 ticket 47: each entry's reporting programs, from the sessions' kinds; an entry
         // with none known is left out, never guessed.
@@ -3527,81 +3664,69 @@ mod tests {
             tempo,
             arp: Some(arp),
         };
-        assert_eq!(light("idle", "idle", 0), None); // program feedback shows
-        assert_eq!(light("thinking", "idle", 0), Some(set(0, Some(50), true)));
+        assert_eq!(light(Idle, Idle, 0), None); // program feedback shows
+        assert_eq!(light(Thinking, Idle, 0), Some(set(0, Some(50), true)));
+        assert_eq!(light(NeedsInput, Idle, 0), Some(set(1, Some(240), true)));
         assert_eq!(
-            light("needs-input", "idle", 0),
-            Some(set(1, Some(240), true))
-        );
-        assert_eq!(
-            light("idle", "needs-input", 1000),
+            light(Idle, NeedsInput, 1000),
             Some(set(-1, Some(240), true))
         );
         // Needs input beats thinking for the tempo; the steady octave beats a finished blink.
         assert_eq!(
-            light("thinking", "needs-input", 0),
+            light(Thinking, NeedsInput, 0),
             Some(set(-1, Some(240), true))
         );
         assert_eq!(
-            light("finished", "needs-input", 0),
+            light(Finished, NeedsInput, 0),
             Some(set(-1, Some(240), true))
         );
         // One finished agent blinks its octave against 0; arpeggiator off, tempo untouched.
-        assert_eq!(light("finished", "idle", 0), Some(set(1, None, false)));
-        assert_eq!(light("finished", "idle", 1000), Some(set(0, None, false)));
-        assert_eq!(light("finished", "idle", 2000), Some(set(1, None, false)));
+        assert_eq!(light(Finished, Idle, 0), Some(set(1, None, false)));
+        assert_eq!(light(Finished, Idle, 1000), Some(set(0, None, false)));
+        assert_eq!(light(Finished, Idle, 2000), Some(set(1, None, false)));
         // Two finished, or two needing input: their own octaves take turns once a second.
-        for both in ["finished", "needs-input"] {
+        for both in [Finished, NeedsInput] {
             assert_eq!(light(both, both, 0).unwrap().octave, Some(1));
             assert_eq!(light(both, both, 1000).unwrap().octave, Some(-1));
         }
         // Thinking plus a finished agent: slow blink and the finished octave blinking.
+        assert_eq!(light(Thinking, Finished, 0), Some(set(-1, Some(50), true)));
         assert_eq!(
-            light("thinking", "finished", 0),
-            Some(set(-1, Some(50), true))
-        );
-        assert_eq!(
-            light("thinking", "finished", 1000),
+            light(Thinking, Finished, 1000),
             Some(set(0, Some(50), true))
         );
         // Ticket 17: a decision flips the agent's octave twice a second and beats needs input.
+        assert_eq!(light(NeedsDecision, Idle, 0), Some(set(1, Some(240), true)));
         assert_eq!(
-            light("needs-decision", "idle", 0),
-            Some(set(1, Some(240), true))
-        );
-        assert_eq!(
-            light("needs-decision", "idle", 500),
+            light(NeedsDecision, Idle, 500),
             Some(set(-1, Some(240), true))
         );
         assert_eq!(
-            light("needs-decision", "idle", 1000),
+            light(NeedsDecision, Idle, 1000),
             Some(set(1, Some(240), true))
         );
         assert_eq!(
-            light("needs-decision", "needs-input", 500).unwrap().octave,
+            light(NeedsDecision, NeedsInput, 500).unwrap().octave,
             Some(-1)
         );
-        assert_eq!(light("idle", "needs-decision", 0).unwrap().octave, Some(-1));
-        assert_eq!(
-            light("idle", "needs-decision", 500).unwrap().octave,
-            Some(1)
-        );
+        assert_eq!(light(Idle, NeedsDecision, 0).unwrap().octave, Some(-1));
+        assert_eq!(light(Idle, NeedsDecision, 500).unwrap().octave, Some(1));
         // Edited patterns: thinking names its agent, finished blinks the tempo fast.
         let mut edited = Patterns::default();
         edited.states[2] = (Tempo::Slow, Octave::Steady);
         edited.states[3] = (Tempo::Fast, Octave::Off);
         edited.slow = 90;
         assert_eq!(
-            lights(&[("thinking", 4)], &edited, 0),
+            lights(&[(Thinking, 4)], &edited, 0),
             Some(set(4, Some(90), true))
         );
         assert_eq!(
-            lights(&[("finished", 4)], &edited, 0),
+            lights(&[(Finished, 4)], &edited, 0),
             Some(set(0, Some(240), true))
         );
         // The most urgent state with a tempo sets it: finished (fast) loses to thinking (slow).
         assert_eq!(
-            lights(&[("thinking", 1), ("finished", 2)], &edited, 0)
+            lights(&[(Thinking, 1), (Finished, 2)], &edited, 0)
                 .unwrap()
                 .tempo,
             Some(90)
@@ -3624,11 +3749,11 @@ mod tests {
         assert!(!patterns.keyboard_on, "off until turned on");
         patterns.keyboard = [Light::Steady, Light::FastBlink, Light::Off, Light::Blink];
         assert_eq!(
-            keyboard_light(&["thinking", "needs-decision"], &patterns),
+            keyboard_light(&[Thinking, NeedsDecision], &patterns),
             Some(Light::Steady)
         );
-        assert_eq!(keyboard_light(&["finished"], &patterns), Some(Light::Blink));
-        assert_eq!(keyboard_light(&["idle"], &patterns), None);
+        assert_eq!(keyboard_light(&[Finished], &patterns), Some(Light::Blink));
+        assert_eq!(keyboard_light(&[Idle], &patterns), None);
         assert!(light_on(Light::Steady, 123) && !light_on(Light::Off, 0));
         assert!(light_on(Light::Blink, 100) && !light_on(Light::Blink, 600));
         assert!(light_on(Light::FastBlink, 10) && !light_on(Light::FastBlink, 200));
@@ -3636,24 +3761,70 @@ mod tests {
     }
 }
 
-/// v7.9 ticket 44: what spoken feedback may say (its settings.json word, and its row), each
-/// switched on by the user; all off by default. Only these fixed phrases with an agent's name,
-/// a program's name, a layer number or an error's stage: never prompt text.
-pub const SPOKEN: [(&str, &str); 7] = [
-    ("decision", "<Agent> needs a decision"),
-    ("input", "<Agent> needs input"),
-    ("finished", "<Agent> finished"),
-    ("pause", "Paused / Running"),
-    ("program", "Program <name>"),
-    ("layer", "Layer <n>"),
-    ("error", "Error: <stage>"),
-];
-/// v7.9 ticket 44: an agent's new state as a spoken phrase, with its `SPOKEN` switch.
-pub fn agent_phrase(name: &str, state: &str) -> Option<(&'static str, String)> {
+/// v7.9 ticket 44: what spoken feedback may say, each switched on by the user; all off by
+/// default. Only these fixed phrases with an agent's name, a program's name, a layer number
+/// or an error's stage: never prompt text. settings.json keeps each as its word (`as_str`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spoken {
+    Decision,
+    Input,
+    Finished,
+    Pause,
+    Program,
+    Layer,
+    Error,
+}
+impl Spoken {
+    /// Every switch, in the order the menu lists them and settings.json saves them.
+    pub const ALL: [Spoken; 7] = [
+        Self::Decision,
+        Self::Input,
+        Self::Finished,
+        Self::Pause,
+        Self::Program,
+        Self::Layer,
+        Self::Error,
+    ];
+    /// Its settings.json word.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Decision => "decision",
+            Self::Input => "input",
+            Self::Finished => "finished",
+            Self::Pause => "pause",
+            Self::Program => "program",
+            Self::Layer => "layer",
+            Self::Error => "error",
+        }
+    }
+    /// Its row in the Spoken feedback menu.
+    pub const fn row(self) -> &'static str {
+        match self {
+            Self::Decision => "<Agent> needs a decision",
+            Self::Input => "<Agent> needs input",
+            Self::Finished => "<Agent> finished",
+            Self::Pause => "Paused / Running",
+            Self::Program => "Program <name>",
+            Self::Layer => "Layer <n>",
+            Self::Error => "Error: <stage>",
+        }
+    }
+}
+impl std::str::FromStr for Spoken {
+    type Err = String;
+    fn from_str(word: &str) -> std::result::Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|switch| switch.as_str() == word)
+            .ok_or_else(|| format!("unknown spoken feedback {word:?}"))
+    }
+}
+/// v7.9 ticket 44: an agent's new state as a spoken phrase, with its switch.
+pub fn agent_phrase(name: &str, state: AgentState) -> Option<(Spoken, String)> {
     match state {
-        "needs-decision" => Some(("decision", format!("{name} needs a decision"))),
-        "needs-input" => Some(("input", format!("{name} needs input"))),
-        "finished" => Some(("finished", format!("{name} finished"))),
+        AgentState::NeedsDecision => Some((Spoken::Decision, format!("{name} needs a decision"))),
+        AgentState::NeedsInput => Some((Spoken::Input, format!("{name} needs input"))),
+        AgentState::Finished => Some((Spoken::Finished, format!("{name} finished"))),
         _ => None,
     }
 }
@@ -3717,9 +3888,9 @@ mod speech_tests {
         speech.done(ms(2600));
         assert_eq!(speech.next(ms(9000)), None, "said once");
         assert_eq!(
-            agent_phrase("Claude", "needs-input"),
-            Some(("input", "Claude needs input".into()))
+            agent_phrase("Claude", AgentState::NeedsInput),
+            Some((Spoken::Input, "Claude needs input".into()))
         );
-        assert_eq!(agent_phrase("Claude", "working"), None);
+        assert_eq!(agent_phrase("Claude", AgentState::Thinking), None);
     }
 }

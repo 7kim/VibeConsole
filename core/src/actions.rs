@@ -4118,7 +4118,10 @@ fn perform(
             enter,
         } => send_prompt(file, agent, *enter, cancelled),
         Action::DictatedPrompt { agent, text } => {
-            if matches!(crate::status::read(agent), "needs-input" | "needs-decision") {
+            if matches!(
+                crate::status::read(agent),
+                crate::status::AgentState::NeedsInput | crate::status::AgentState::NeedsDecision
+            ) {
                 return Err("agent is waiting; use Answer mode".into());
             }
             deliver_prompt(None, text.as_bytes(), "dictation", agent, true, cancelled)

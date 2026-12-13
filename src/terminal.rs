@@ -1,4 +1,5 @@
 use crate::actions::strings;
+use crate::status::{AgentState, Spoken};
 use crate::{
     Control, Detector, Event, Result,
     mappings::{self, Mapping},
@@ -292,7 +293,7 @@ trait Ui {
     }
     /// v7.7 ticket 211: every light shows `state` as an agent in it would (None: the agents'
     /// own states again). Returns what can't show it, or None once a transition stopped it.
-    fn light_test(&mut self, _state: Option<&'static str>) -> Result<Option<Vec<String>>> {
+    fn light_test(&mut self, _state: Option<AgentState>) -> Result<Option<Vec<String>>> {
         Ok(Some(vec!["No lights are driven from this screen.".into()]))
     }
     /// v7.7 ticket 236: output is paused (Run would start it).
@@ -688,7 +689,7 @@ struct Terminal {
     tap_times: (u16, u16),
     /// v7.9 ticket 44: spoken feedback: the switches on (from the config), the queue, the
     /// `spd-say` in flight, and what was last heard of each thing it speaks about.
-    spoken: Vec<String>,
+    spoken: Vec<Spoken>,
     speech: crate::status::Speech,
     speaker: Option<std::process::Child>,
     said_run: Option<bool>,
@@ -742,13 +743,13 @@ struct Terminal {
     /// v7.9 ticket 25: View + Menu asked to resume; done on the main screen, as Flow's.
     combo_resume: bool,
     /// (agent, tmux window, state), refreshed every `STATUS_EVERY`.
-    agent_states: Vec<(String, String, &'static str)>,
+    agent_states: Vec<(String, String, AgentState)>,
     /// v7.9 tickets 151, 153: each app-server agent's last turn (duration, thread tokens,
     /// failed) as Live shows it, "cx: last turn 2.1 s · thread 9025 tokens"; refreshed with
     /// the states.
     turn_notes: Vec<String>,
     /// v7.7 ticket 211: Test the lights: the state every light shows instead of the agents'.
-    light_test: Option<&'static str>,
+    light_test: Option<AgentState>,
     /// A transition stopped the test; its screen ends at its next step.
     light_test_stopped: bool,
     /// v7.7 ticket 212: the busy state the RGB lights show and when it began: in-step frames
@@ -850,7 +851,7 @@ struct Terminal {
     map_layer: u8,
     /// v7.7 ticket 161: per agent (or outside session), its state and since when; seconds
     /// busy (not idle) per 7½-minute slot, the last eight kept; in memory only.
-    agent_since: BTreeMap<String, (&'static str, Instant)>,
+    agent_since: BTreeMap<String, (AgentState, Instant)>,
     busy: BTreeMap<String, std::collections::VecDeque<(u64, u32)>>,
     tracked_at: Instant,
     started: Instant,
@@ -878,7 +879,7 @@ struct Terminal {
     light_agents: Option<Vec<mappings::Agent>>,
     /// Ticket 16: busy folder sources from sessions VibeConsole did not start
     /// (folder, state, light); empty while Status lights is Off.
-    light_sessions: Vec<(String, &'static str, i8)>,
+    light_sessions: Vec<(String, AgentState, i8)>,
     /// v7.9 ticket 47: each light session entry's reporting programs ("codex"), when known.
     light_kinds: std::collections::HashMap<String, String>,
     /// Ticket 17: what each busy state shows, from Settings.
@@ -1308,7 +1309,7 @@ impl Terminal {
         };
         // v7.7 ticket 156: badges while their state lasts.
         let waiting = (self.agent_rows().iter())
-            .filter(|row| matches!(row.state, "needs-input" | "needs-decision"))
+            .filter(|row| row.state.asks())
             .count();
         let unplugged = self.input.is_none()
             || (self.xbox_seen
@@ -2542,8 +2543,8 @@ impl Terminal {
     }
     /// v7.7 ticket 161: what was tracked, seen at `now`: the wait and the last hour.
     fn agent_rows_at(&self, now: Instant) -> Vec<AgentRow> {
-        let waiting = |name: &str, state: &str| {
-            matches!(state, "needs-input" | "needs-decision" | "finished")
+        let waiting = |name: &str, state: AgentState| {
+            (state.asks() || state == AgentState::Finished)
                 .then(|| self.agent_since.get(name))
                 .flatten()
                 .filter(|(since, _)| *since == state)
@@ -2586,11 +2587,11 @@ impl Terminal {
                 let place = self.orca_places.get(name);
                 let orca = place.and_then(OrcaPlace::live).map(|(session, _)| session);
                 let state = match place {
-                    Some(OrcaPlace::NotRunning) => "not-running",
-                    Some(OrcaPlace::OtherFolder(_)) => "other-folder",
+                    Some(OrcaPlace::NotRunning) => AgentState::NotRunning,
+                    Some(OrcaPlace::OtherFolder(_)) => AgentState::OtherFolder,
                     Some(OrcaPlace::Live(session, _)) => session.state,
-                    _ if host == mappings::Host::Orca => "status-unknown",
-                    _ => state,
+                    _ if host == mappings::Host::Orca => AgentState::StatusUnknown,
+                    _ => *state,
                 };
                 AgentRow {
                     name: name.clone(),
@@ -2621,9 +2622,9 @@ impl Terminal {
                     window: String::new(),
                     folder,
                     workspace: None,
-                    state,
+                    state: *state,
                     host: None,
-                    wait: waiting(&key, state),
+                    wait: waiting(&key, *state),
                     hour: hour(&key),
                     context: None,
                     name,
@@ -2632,12 +2633,16 @@ impl Terminal {
             .collect::<Vec<_>>();
         // Most urgent first; within a state, the longest wait on top.
         rows.sort_by_key(|row| {
+            // Every state is listed, so a new one won't compile until it has a rank.
             let rank = match row.state {
-                "needs-input" => 0,
-                "needs-decision" => 1,
-                "thinking" => 2,
-                "finished" => 4,
-                _ => 3,
+                AgentState::NeedsInput => 0,
+                AgentState::NeedsDecision => 1,
+                AgentState::Thinking => 2,
+                AgentState::Idle
+                | AgentState::NotRunning
+                | AgentState::OtherFolder
+                | AgentState::StatusUnknown => 3,
+                AgentState::Finished => 4,
             };
             (rank, std::cmp::Reverse(row.wait))
         });
@@ -2883,13 +2888,13 @@ impl Terminal {
             let since = self.agent_since.entry(name.clone()).or_insert((state, now));
             if since.0 != state {
                 // v7.7 ticket 164: needs you → anything else is an answer, with its wait.
-                if matches!(since.0, "needs-input" | "needs-decision") {
+                if since.0.asks() {
                     let wait = now.saturating_duration_since(since.1).as_secs();
                     self.usage_pending.add("answered", &wait.to_string(), 1);
                 }
                 *since = (state, now);
             }
-            if crate::status::BUSY.contains(&state) {
+            if state.is_busy() {
                 let busy = self.busy.entry(name).or_default();
                 match busy.back_mut() {
                     Some((at, secs)) if *at == slot => *secs += elapsed.as_secs() as u32,
@@ -3566,7 +3571,7 @@ impl Terminal {
                 Some((at, state)) => format!(
                     "last report{} ago: {}",
                     wait_text(Some(now.duration_since(at).unwrap_or_default()), false),
-                    state_word(state)
+                    state.label()
                 ),
                 None => "no report received yet".into(),
             };
@@ -3635,7 +3640,7 @@ impl Terminal {
                     };
                     let state = (self.agent_states.iter())
                         .find(|(name, _, _)| *name == agent.name)
-                        .map_or("idle", |(_, _, state)| state);
+                        .map_or(AgentState::Idle, |(_, _, state)| *state);
                     let directory = config.agent_directory(agent).ok().flatten();
                     let mark = self
                         .orca_check
@@ -3658,7 +3663,7 @@ impl Terminal {
                         format!(
                             "{} · {host} · {folder}{mark} · {}",
                             agent.name,
-                            state_word(state)
+                            state.label()
                         ),
                         Some(AGENT + index),
                     ));
@@ -3766,7 +3771,7 @@ impl Terminal {
                             if config.look.spoken.is_empty() {
                                 "off".to_owned()
                             } else {
-                                format!("{} of {} on", config.look.spoken.len(), crate::status::SPOKEN.len())
+                                format!("{} of {} on", config.look.spoken.len(), Spoken::ALL.len())
                             }
                         ),
                         Some(SETTING + 14),
@@ -4279,7 +4284,7 @@ impl Terminal {
         let rows = self.agent_rows();
         let mut entries = Vec::new();
         for (number, row) in rows.iter().enumerate() {
-            if !matches!(row.state, "needs-input" | "needs-decision") {
+            if !row.state.asks() {
                 continue;
             }
             let open = row.host.is_some().then_some(Open::Agent(number));
@@ -4292,7 +4297,7 @@ impl Terminal {
                 "{mark}● {}   {}   {}{}",
                 row.name,
                 row.project,
-                state_word(row.state),
+                row.state.label(),
                 wait_text(row.wait, false)
             );
             entries.push((vec![line], open));
@@ -4300,12 +4305,12 @@ impl Terminal {
         if entries.is_empty() {
             entries.push((vec!["  Nobody needs you right now.".into()], None));
         }
-        let count = |state: &str| rows.iter().filter(|r| r.state == state).count();
+        let count = |state: AgentState| rows.iter().filter(|r| r.state == state).count();
         let rest = format!(
             "  {} more working · {} idle · {} finished",
-            count("thinking"),
-            count("idle"),
-            count("finished")
+            count(AgentState::Thinking),
+            count(AgentState::Idle),
+            count(AgentState::Finished)
         );
         entries.push((vec![String::new()], None));
         entries.push((vec![rest], None));
@@ -4347,7 +4352,7 @@ impl Terminal {
                 let chosen = buttons.len() + agents.len() == selected && open.is_some();
                 let mut lines = vec![format!(
                     "● {}{}  {}",
-                    state_word(row.state),
+                    row.state.label(),
                     wait_text(row.wait, false),
                     row.hour
                 )];
@@ -4396,7 +4401,7 @@ impl Terminal {
                     };
                     text += &fit(&format!("{place}{suffix}"), 28);
                 }
-                let status = format!("{}{}", state_word(row.state), wait_text(row.wait, true));
+                let status = format!("{}{}", row.state.label(), wait_text(row.wait, true));
                 let (used, tokens) = row.context.map_or((None, None), |(u, _, t)| (u, t));
                 match (context, hour) {
                     (false, _) => text + &status,
@@ -4737,22 +4742,25 @@ impl Terminal {
         // A busy agent whose window is gone can never report again: back to idle.
         // ponytail: one blocking tmux call per refresh while an agent is busy (a few ms);
         // move it into the background probe if it ever stalls the loop.
-        if (tmux_states.iter()).any(|(_, _, s)| crate::status::BUSY.contains(s)) {
+        if (tmux_states.iter()).any(|(_, _, s)| s.is_busy()) {
             let gone = crate::status::vanished(&tmux_states, crate::actions::window_alive)
                 .into_iter()
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
             for (name, _, state) in &mut self.agent_states {
                 if gone.contains(name) {
-                    match crate::status::write(name, "idle") {
-                        Ok(()) => *state = "idle",
+                    match crate::status::write(name, AgentState::Idle) {
+                        Ok(()) => *state = AgentState::Idle,
                         Err(error) => self.error = format!("Agent status not cleared: {error}"),
                     }
                 }
             }
         }
         // Only ask tmux when something could be cleared.
-        if tmux_states.iter().any(|(_, _, s)| *s == "finished") {
+        if tmux_states
+            .iter()
+            .any(|(_, _, s)| *s == AgentState::Finished)
+        {
             let attended = crate::status::attended(&tmux_states, crate::status::tmux_active())
                 .into_iter()
                 .map(str::to_owned)
@@ -4768,15 +4776,15 @@ impl Terminal {
         self.read_contexts();
         self.rumble_since(&before);
     }
-    /// v7.9 ticket 44: queue `phrase` when its `status::SPOKEN` switch is on.
-    fn speak(&mut self, switch: &str, phrase: String) {
-        if self.spoken.iter().any(|s| s == switch) {
+    /// v7.9 ticket 44: queue `phrase` when its switch is on.
+    fn speak(&mut self, switch: Spoken, phrase: String) {
+        if self.spoken.contains(&switch) {
             self.speech.say(phrase);
         }
     }
     /// v7.9 ticket 44: a named agent that moved into needs-decision, needs-input or finished.
     /// The first reading after start only records (no stale "finished").
-    fn speak_agents(&mut self, before: &[(String, &'static str)]) {
+    fn speak_agents(&mut self, before: &[(String, AgentState)]) {
         if self.light_test.is_some() {
             return;
         }
@@ -4785,7 +4793,7 @@ impl Terminal {
         }
         let changed = (self.agent_states.iter())
             .filter(|(name, _, state)| !before.iter().any(|(n, s)| n == name && s == state))
-            .filter_map(|(name, _, state)| crate::status::agent_phrase(name, state))
+            .filter_map(|(name, _, state)| crate::status::agent_phrase(name, *state))
             .collect::<Vec<_>>();
         for (switch, phrase) in changed {
             self.speak(switch, phrase);
@@ -4796,7 +4804,7 @@ impl Terminal {
     fn speak_changes(&mut self) {
         let run = self.wanted_run;
         if self.said_run.replace(run).is_some_and(|was| was != run) {
-            self.speak("pause", if run { "Running" } else { "Paused" }.into());
+            self.speak(Spoken::Pause, if run { "Running" } else { "Paused" }.into());
         }
         let programs = (self.context, self.xbox_program);
         match self.said_programs.replace(programs) {
@@ -4809,10 +4817,10 @@ impl Terminal {
                 } else {
                     format!("Program {name}")
                 };
-                self.speak("program", phrase);
+                self.speak(Spoken::Program, phrase);
             }
             Some((akai, _)) if akai != programs.0 && self.context_verified => {
-                self.speak("program", mappings::program_label(programs.0));
+                self.speak(Spoken::Program, mappings::program_label(programs.0));
             }
             _ => {}
         }
@@ -4821,7 +4829,7 @@ impl Terminal {
             .replace(self.layer)
             .is_some_and(|was| was != self.layer)
         {
-            self.speak("layer", format!("Layer {}", self.layer));
+            self.speak(Spoken::Layer, format!("Layer {}", self.layer));
         }
         if self.error != self.said_error {
             self.said_error = self.error.clone();
@@ -4829,7 +4837,7 @@ impl Terminal {
             let stage = self.error.split(':').next().unwrap_or("").trim();
             if !stage.is_empty() {
                 let stage = stage.chars().take(60).collect::<String>();
-                self.speak("error", format!("Error: {stage}"));
+                self.speak(Spoken::Error, format!("Error: {stage}"));
             }
         }
     }
@@ -4879,16 +4887,18 @@ impl Terminal {
             })
     }
     /// Orca agents take their light state from their place, else from the hooks.
-    fn apply_orca_places(&mut self, hosted: &[(String, &'static str)]) {
+    fn apply_orca_places(&mut self, hosted: &[(String, AgentState)]) {
         for (name, _, state) in &mut self.agent_states {
             match self.orca_places.get(name) {
-                Some(OrcaPlace::NotRunning | OrcaPlace::OtherFolder(_)) => *state = "idle",
-                Some(OrcaPlace::Live(live, _)) if live.state != "status-unknown" => {
+                Some(OrcaPlace::NotRunning | OrcaPlace::OtherFolder(_)) => {
+                    *state = AgentState::Idle
+                }
+                Some(OrcaPlace::Live(live, _)) if live.state != AgentState::StatusUnknown => {
                     *state = live.state;
                 }
                 _ => {
                     if let Some((_, hosted)) = hosted.iter().find(|(n, _)| n == name) {
-                        *state = hosted;
+                        *state = *hosted;
                     }
                 }
             }
@@ -4896,7 +4906,7 @@ impl Terminal {
     }
     /// v7 tickets 11 and 86: rumble as a source newly enters a state whose Xbox pattern
     /// rumbles, under the Status lights and Xbox switches.
-    fn rumble_since(&mut self, before: &[(String, &'static str)]) {
+    fn rumble_since(&mut self, before: &[(String, AgentState)]) {
         self.speak_agents(before);
         let rumble = self.device_lights.as_ref().filter(|p| p.on[1]).map_or(
             crate::status::Rumble::Off,
@@ -4965,7 +4975,7 @@ impl Terminal {
         notes
     }
     /// Every agent and outside-folder source with its state, for rumble alerts.
-    fn alert_states(&self) -> Vec<(String, &'static str)> {
+    fn alert_states(&self) -> Vec<(String, AgentState)> {
         if let Some(state) = self.light_test {
             return vec![("light test".into(), state)]; // v7.7 ticket 211
         }
@@ -4990,17 +5000,13 @@ impl Terminal {
     /// v7.8 ticket 28: of `all` (source, state), what device `device` shows: its agent's
     /// alone (none while that agent has no session: the device rests), or every source's.
     /// Test the lights reaches every device.
-    fn states_for(
-        &self,
-        device: usize,
-        all: &[(String, &'static str)],
-    ) -> Vec<(String, &'static str)> {
+    fn states_for(&self, device: usize, all: &[(String, AgentState)]) -> Vec<(String, AgentState)> {
         match self.follows(device).filter(|_| self.light_test.is_none()) {
             Some(name) => all.iter().filter(|(s, _)| s == name).cloned().collect(),
             None => all.to_vec(),
         }
     }
-    fn device_states(&self, device: usize) -> Vec<&'static str> {
+    fn device_states(&self, device: usize) -> Vec<AgentState> {
         (self.states_for(device, &self.alert_states()).into_iter())
             .map(|(_, state)| state)
             .collect()
@@ -5008,9 +5014,9 @@ impl Terminal {
     /// Attending to an agent (its tmux window, or a mapping sent to it) clears its finished state.
     fn clear_finished(&mut self, agents: &[String]) {
         for (name, _, state) in &mut self.agent_states {
-            if *state == "finished" && agents.contains(name) {
-                match crate::status::write(name, "idle") {
-                    Ok(()) => *state = "idle",
+            if *state == AgentState::Finished && agents.contains(name) {
+                match crate::status::write(name, AgentState::Idle) {
+                    Ok(()) => *state = AgentState::Idle,
                     Err(error) => self.error = format!("Agent status not cleared: {error}"),
                 }
             }
@@ -5100,9 +5106,11 @@ impl Terminal {
                     .find(|(name, _, _)| *name == agent)
                     .map(|(_, _, state)| *state);
                 let why = match state {
-                    Some("finished" | "idle") => None,
-                    Some("thinking") => Some("is working"),
-                    Some("needs-input" | "needs-decision") => Some("is asking you something"),
+                    Some(AgentState::Finished | AgentState::Idle) => None,
+                    Some(AgentState::Thinking) => Some("is working"),
+                    Some(AgentState::NeedsInput | AgentState::NeedsDecision) => {
+                        Some("is asking you something")
+                    }
                     _ => Some("has no known state"),
                 };
                 if let Some(why) = why {
@@ -5111,7 +5119,7 @@ impl Terminal {
                 }
                 // v7.9 ticket 184: idle is also an agent that isn't running; the send would
                 // start it.
-                if state == Some("idle") {
+                if state == Some(AgentState::Idle) {
                     if let Some(why) = self.not_running(&agent) {
                         self.notice = format!("{what} not sent: {why}");
                         return;
@@ -5966,7 +5974,7 @@ impl Terminal {
     }
 
     fn voice_waiting(&mut self, agent: &str) -> bool {
-        let waiting = |state| matches!(state, "needs-decision" | "needs-input");
+        let waiting = |state| matches!(state, AgentState::NeedsDecision | AgentState::NeedsInput);
         if self
             .agent_states
             .iter()
@@ -7560,7 +7568,7 @@ impl Terminal {
     /// a logirgb preview; idle, paused or switched off, the mouse's own stored lighting goes
     /// back. A missing logirgb is named once, and asked again after the switch goes off and on.
     /// Ticket 191: logirgb runs on the worker's thread; this only hands over the latest want.
-    fn show_mouse(&mut self, states: &[&str], running: bool) {
+    fn show_mouse(&mut self, states: &[AgentState], running: bool) {
         use crate::keyboard::MouseWant;
         let switched = self.device_lights.as_ref().filter(|p| p.rgb_devices[3].on);
         let want = match switched {
@@ -7872,6 +7880,8 @@ impl Terminal {
             };
             let config = mappings::read_config(&self.path)?;
             crate::status::named_agent(&config.agents, name)?;
+            // The socket line is an edge: its word becomes an `AgentState` here.
+            let state = crate::status::reported(state).map_err(|e| format!("agent state: {e}"))?;
             crate::status::write_in(dir, name, state).map_err(|e| format!("agent state: {e}"))?;
         } else if let Some(name) = line.strip_prefix("press ") {
             self.press_from_socket(name)?;
@@ -8266,7 +8276,7 @@ impl Terminal {
     }
     /// v7.9 ticket 36: the tmux agents waiting on the user, a decision before input, the
     /// longest wait first.
-    fn waiting_agents(&self) -> Vec<(String, String, &'static str, mappings::Host)> {
+    fn waiting_agents(&self) -> Vec<(String, String, AgentState, mappings::Host)> {
         let now = Instant::now();
         let mut waiting = self
             .agent_states
@@ -8277,16 +8287,15 @@ impl Terminal {
                     .agent_places
                     .get(i)
                     .map_or(mappings::Host::Tmux, |p| p.0);
-                (matches!(*state, "needs-decision" | "needs-input")
-                    && matches!(host, mappings::Host::Tmux | mappings::Host::Orca))
-                .then(|| (name.clone(), window.clone(), *state, host))
+                (state.asks() && matches!(host, mappings::Host::Tmux | mappings::Host::Orca))
+                    .then(|| (name.clone(), window.clone(), *state, host))
             })
             .collect::<Vec<_>>();
         waiting.sort_by_key(|(name, _, state, _)| {
             let since = (self.agent_since.get(name))
                 .filter(|(s, _)| s == state)
                 .map_or(now, |(_, at)| *at);
-            (*state != "needs-decision", since)
+            (*state != AgentState::NeedsDecision, since)
         });
         waiting
     }
@@ -8296,9 +8305,7 @@ impl Terminal {
     fn waiting_elsewhere(&self) -> Option<String> {
         let hosts = [mappings::Host::Herdr, mappings::Host::AppServer].map(|host| {
             let names = (self.agent_states.iter().zip(&self.agent_places))
-                .filter(|((_, _, state), (h, _))| {
-                    *h == host && matches!(*state, "needs-input" | "needs-decision")
-                })
+                .filter(|((_, _, state), (h, _))| *h == host && state.asks())
                 .map(|((name, ..), _)| name.as_str())
                 .collect::<Vec<_>>();
             (!names.is_empty()).then(|| format!("{} ({})", host.text(), names.join(", ")))
@@ -8340,7 +8347,7 @@ impl Terminal {
     /// Switch by exact terminal address, then enter the answer layer.
     fn answer_agent(
         &mut self,
-        (agent, window, state, host): (String, String, &str, mappings::Host),
+        (agent, window, state, host): (String, String, AgentState, mappings::Host),
     ) -> Result<bool> {
         let target = match host {
             mappings::Host::Tmux => {
@@ -8457,7 +8464,7 @@ impl Terminal {
         }
         self.reload_keyboard()?;
         let what = match state {
-            "needs-decision" => "needs a decision",
+            AgentState::NeedsDecision => "needs a decision",
             _ => "needs input",
         };
         let accept = match in_front {
@@ -8572,9 +8579,8 @@ impl Terminal {
         {
             return self.end_answer("Answer mode ended: the Orca pane changed");
         }
-        let waits = (self.agent_states.iter()).any(|(name, _, state)| {
-            *name == answer.agent && matches!(*state, "needs-decision" | "needs-input")
-        });
+        let waits = (self.agent_states.iter())
+            .any(|(name, _, state)| *name == answer.agent && state.asks());
         if !waits {
             let waiting = self.waiting_agents();
             let none = waiting.is_empty();
@@ -10787,7 +10793,7 @@ impl Ui for Terminal {
         let mappings = self.context_mappings(&saved);
         self.run(&mappings)
     }
-    fn light_test(&mut self, state: Option<&'static str>) -> Result<Option<Vec<String>>> {
+    fn light_test(&mut self, state: Option<AgentState>) -> Result<Option<Vec<String>>> {
         if state.is_some() && self.light_test_stopped {
             return Ok(None);
         }
@@ -12605,7 +12611,7 @@ struct AgentRow {
     folder: Option<String>,
     workspace: Option<String>,
     window: String,
-    state: &'static str,
+    state: AgentState,
     host: Option<mappings::Host>,
     /// v7.7 ticket 161: how long it has waited for you (needs input, decision, finished).
     wait: Option<Duration>,
@@ -12675,32 +12681,19 @@ impl AgentRow {
 }
 /// v7.9 ticket 02: an agent's own state file. Only a tmux agent's hooks write it, so only
 /// there does no file mean not running; Orca and herdr places decide the rest.
-fn agent_state(agent: &mappings::Agent) -> &'static str {
+fn agent_state(agent: &mappings::Agent) -> AgentState {
     // v7.9 ticket 149: an app-server agent runs only while this process holds its server;
     // while a start or prompt is under way, what its turns last reported (no file: not-running).
     if agent.host == mappings::Host::AppServer {
         match crate::app_server::running(&agent.name) {
-            Some(false) => return "not-running",
+            Some(false) => return AgentState::NotRunning,
             None => return crate::status::read(&agent.name),
             Some(true) => {}
         }
     }
     match crate::status::read(&agent.name) {
-        "not-running" if agent.host != mappings::Host::Tmux => "idle",
+        AgentState::NotRunning if agent.host != mappings::Host::Tmux => AgentState::Idle,
         state => state,
-    }
-}
-/// A state as a word, never colour alone (v7.7 spec, 1 Live).
-pub(crate) fn state_word(state: &str) -> &'static str {
-    match state {
-        "needs-input" => "NEEDS INPUT",
-        "needs-decision" => "DECISION",
-        "thinking" => "WORKING",
-        "finished" => "FINISHED",
-        "not-running" => "NOT RUNNING",
-        "other-folder" => "OTHER FOLDER",
-        "status-unknown" => "STATUS UNKNOWN",
-        _ => "IDLE",
     }
 }
 fn folder_name(folder: &str) -> &str {
@@ -13518,10 +13511,10 @@ fn spoken_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let mut at = 0;
     loop {
         let mut config = mappings::load_config(path)?;
-        let mut rows = (crate::status::SPOKEN.iter())
-            .map(|(word, what)| {
-                let on = config.look.spoken.iter().any(|s| s == word);
-                format!("[{}] {what}", if on { "x" } else { " " })
+        let mut rows = (Spoken::ALL.iter())
+            .map(|switch| {
+                let on = config.look.spoken.contains(switch);
+                format!("[{}] {}", if on { "x" } else { " " }, switch.row())
             })
             .collect::<Vec<_>>();
         rows.push("Back".into());
@@ -13535,21 +13528,21 @@ fn spoken_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         else {
             return Ok(());
         };
-        let Some((word, _)) = crate::status::SPOKEN.get(row) else {
+        let Some(&switch) = Spoken::ALL.get(row) else {
             return Ok(());
         };
         at = row;
         let spoken = &mut config.look.spoken;
-        if let Some(i) = spoken.iter().position(|s| s == word) {
+        if let Some(i) = spoken.iter().position(|s| *s == switch) {
             spoken.remove(i);
         } else {
             let (path_var, _, _) = ui.lookup_env();
             if !mappings::executable_on_path(&path_var, "spd-say") {
                 return Err(format!("validation: unavailable: {SPD_SAY_MISSING}").into());
             }
-            // In SPOKEN's order, so the file reads the same way each time.
-            spoken.push((*word).into());
-            spoken.sort_by_key(|w| crate::status::SPOKEN.iter().position(|(s, _)| s == w));
+            // In `Spoken::ALL` order, so the file reads the same way each time.
+            spoken.push(switch);
+            spoken.sort_by_key(|s| Spoken::ALL.iter().position(|a| a == s));
         }
         mappings::save_config(path, &config).map_err(stage("file I/O"))?;
     }
@@ -17862,12 +17855,12 @@ fn pick_colour(
 /// agents. The line names the state, the seconds left, the shared effect in words, and
 /// each light that can't show it.
 fn test_lights(ui: &mut impl Ui, d: &crate::status::DevicePatterns) -> Result<()> {
-    const STEPS: [(&str, &str); 5] = [
-        ("needs-decision", "Needs a decision"),
-        ("needs-input", "Needs input"),
-        ("thinking", "Thinking"),
-        ("finished", "Finished"),
-        ("idle", "Idle (no agents running)"),
+    const STEPS: [(AgentState, &str); 5] = [
+        (AgentState::NeedsDecision, "Needs a decision"),
+        (AgentState::NeedsInput, "Needs input"),
+        (AgentState::Thinking, "Thinking"),
+        (AgentState::Finished, "Finished"),
+        (AgentState::Idle, "Idle (no agents running)"),
     ];
     // v7.7 ticket 236: paused, the lights show nothing: offer Run first (its own gates).
     if ui.paused() {
@@ -17888,10 +17881,7 @@ fn test_lights(ui: &mut impl Ui, d: &crate::status::DevicePatterns) -> Result<()
             else {
                 return Ok(());
             };
-            let effect = crate::status::BUSY
-                .iter()
-                .position(|s| *s == state)
-                .map_or(d.rgb_shared.rest, |i| d.rgb_shared.states[i]);
+            let effect = (state.urgency()).map_or(d.rgb_shared.rest, |i| d.rgb_shared.states[i]);
             let Some(notes) = ui.light_test(Some(state))? else {
                 return Ok(()); // a transition stopped it
             };
@@ -24669,7 +24659,7 @@ mod tests {
         /// v7.7 ticket 211: a fake clock, one second on per key read.
         clock: Duration,
         /// Each state Test the lights asked for, in order (None: back to the agents).
-        light_tests: Vec<Option<&'static str>>,
+        light_tests: Vec<Option<AgentState>>,
         /// v7.7 ticket 236: output paused, and how many times Run was asked for.
         paused: bool,
         runs: usize,
@@ -24930,7 +24920,7 @@ mod tests {
         fn clock(&mut self) -> Duration {
             self.clock
         }
-        fn light_test(&mut self, state: Option<&'static str>) -> Result<Option<Vec<String>>> {
+        fn light_test(&mut self, state: Option<AgentState>) -> Result<Option<Vec<String>>> {
             self.light_tests.push(state);
             Ok(Some(Vec::new()))
         }
@@ -30873,8 +30863,8 @@ mod tests {
         let (dir, mut ui, _ran, _) = configure_session("context");
         ui.status_at = Instant::now() + Duration::from_secs(3600);
         ui.agent_states = vec![
-            ("claude".into(), "w1".into(), "thinking"),
-            ("codex".into(), "w2".into(), "idle"),
+            ("claude".into(), "w1".into(), AgentState::Thinking),
+            ("codex".into(), "w2".into(), AgentState::Idle),
         ];
         ui.contexts
             .insert("claude".into(), (Some(62), Some(200_000), Some(1_400_000)));
@@ -30916,18 +30906,18 @@ mod tests {
         ui.status_at = Instant::now() + Duration::from_secs(3600);
         let t0 = ui.started;
         ui.agent_states = vec![
-            ("newer".into(), "w1".into(), "thinking"),
-            ("older".into(), "w2".into(), "thinking"),
-            ("worker".into(), "w3".into(), "thinking"),
-            ("rester".into(), "w4".into(), "idle"),
+            ("newer".into(), "w1".into(), AgentState::Thinking),
+            ("older".into(), "w2".into(), AgentState::Thinking),
+            ("worker".into(), "w3".into(), AgentState::Thinking),
+            ("rester".into(), "w4".into(), AgentState::Idle),
         ];
         // All working for 20 minutes, sampled every 5 s.
         for tick in 0..240 {
             ui.track_agents(t0 + Duration::from_secs(5 * tick));
         }
-        ui.agent_states[1].2 = "needs-input"; // older asks first
+        ui.agent_states[1].2 = AgentState::NeedsInput; // older asks first
         ui.track_agents(t0 + Duration::from_secs(1200));
-        ui.agent_states[0].2 = "needs-input"; // newer a minute later
+        ui.agent_states[0].2 = AgentState::NeedsInput; // newer a minute later
         ui.track_agents(t0 + Duration::from_secs(1260));
         let now = t0 + Duration::from_secs(1200 + 240);
         let rows = ui.agent_rows_at(now);
@@ -31300,10 +31290,10 @@ mod tests {
         // (The Xbox's own lines: v7.8 ticket 19's test.)
 
         ui.status_at = Instant::now() + Duration::from_secs(3600);
-        ui.agent_states = vec![("claude".into(), "w".into(), "needs-input")];
+        ui.agent_states = vec![("claude".into(), "w".into(), AgentState::NeedsInput)];
         assert_eq!(ui.screen("").tabs[2], "3 Agents ●1");
         assert_eq!(ui.screen("").tabs[4], "5 Devices !", "no MIDI device open");
-        ui.agent_states[0].2 = "thinking";
+        ui.agent_states[0].2 = AgentState::Thinking;
         assert_eq!(ui.screen("").tabs[2], "3 Agents", "gone when it clears");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -33087,13 +33077,13 @@ mod tests {
         assert_eq!(live.len(), 2);
         let hooks = [
             Session {
-                state: "thinking",
+                state: AgentState::Thinking,
                 cwd: "/work/VibeConsole/core".into(),
                 kind: "codex",
                 pane: Some("tab:codex".into()),
             },
             Session {
-                state: "thinking",
+                state: AgentState::Thinking,
                 cwd: "/another/project".into(),
                 kind: "codex",
                 pane: Some("tab:unrelated".into()),
@@ -33112,7 +33102,7 @@ mod tests {
         assert_eq!(rows[0].place_suffix(), "");
         assert_eq!(rows[1].place(), "/work/VibeConsole");
         assert_eq!(rows[1].place_suffix(), " (workspace)");
-        assert_eq!(rows[1].state, "finished");
+        assert_eq!(rows[1].state, AgentState::Finished);
         let panes = ui.live_panes(140, usize::MAX);
         assert!(
             panes[1]
@@ -33122,15 +33112,13 @@ mod tests {
         );
 
         let omp_status = |ui: &Terminal| {
-            state_word(
-                ui.agent_rows()
-                    .into_iter()
-                    .find(|r| r.name == "orca-omp")
-                    .unwrap()
-                    .state,
-            )
+            (ui.agent_rows().into_iter())
+                .find(|r| r.name == "orca-omp")
+                .unwrap()
+                .state
+                .label()
         };
-        ui.agent_states[1].2 = "idle";
+        ui.agent_states[1].2 = AgentState::Idle;
         ui.orca_places = orca_places(&config, Some(&live[..1]), &hooks);
         assert_eq!(omp_status(&ui), "NOT RUNNING");
         assert!(
@@ -33172,7 +33160,7 @@ mod tests {
         agent.host = mappings::Host::Orca;
         agent.dir = Some("/x/Documents".into());
         config.agents = vec![agent];
-        ui.agent_states = vec![("orca-claude".into(), "orca-claude".into(), "idle")];
+        ui.agent_states = vec![("orca-claude".into(), "orca-claude".into(), AgentState::Idle)];
         ui.agent_places = vec![(mappings::Host::Orca, None)];
         let reply = |paths: &[&str]| {
             let worktrees = paths
@@ -33193,15 +33181,15 @@ mod tests {
         };
         let word = |ui: &mut Terminal, paths: &[&str]| {
             ui.orca_places = orca_places(&config, Some(&reply(paths)), &[]);
-            state_word(ui.agent_rows()[0].state)
+            ui.agent_rows()[0].state.label()
         };
         assert_eq!(word(&mut ui, &["/x/Documents/VibeConsole"]), "WORKING");
         assert_eq!(word(&mut ui, &["/x/Documents"]), "WORKING");
         // v7.8 ticket 70: live, but only outside the folder.
         assert_eq!(word(&mut ui, &["/x/Documents-old"]), "OTHER FOLDER");
-        ui.agent_states[0].2 = "thinking";
+        ui.agent_states[0].2 = AgentState::Thinking;
         ui.apply_orca_places(&[]);
-        assert_eq!(ui.agent_states[0].2, "idle", "its light is idle");
+        assert_eq!(ui.agent_states[0].2, AgentState::Idle, "its light is idle");
         assert_eq!(word(&mut ui, &[]), "NOT RUNNING");
         assert_eq!(
             word(
@@ -33219,9 +33207,9 @@ mod tests {
         let (_dir, mut ui, _ran, _) = configure_session("live-not-running");
         ui.status_at = Instant::now() + Duration::from_secs(3600); // keep these agents
         ui.agent_states = vec![
-            ("codex".into(), "codex".into(), "not-running"),
-            ("claude".into(), "claude".into(), "thinking"),
-            ("helper".into(), "helper".into(), "idle"),
+            ("codex".into(), "codex".into(), AgentState::NotRunning),
+            ("claude".into(), "claude".into(), AgentState::Thinking),
+            ("helper".into(), "helper".into(), AgentState::Idle),
         ];
         ui.agent_places = vec![(mappings::Host::Tmux, None); 3];
         let wide = ui.live_panes(120, usize::MAX);
@@ -33257,12 +33245,16 @@ mod tests {
         let docs = repo.join("docs").to_string_lossy().into_owned();
         ui.status_at = Instant::now() + Duration::from_secs(3600); // keep these fake agents
         ui.agent_states = vec![
-            ("idler".into(), "w1".into(), "idle"),
-            ("done".into(), "w2".into(), "finished"),
-            ("busy".into(), "w3".into(), "thinking"),
-            ("orca-claude".into(), String::new(), "needs-decision"),
-            ("asker".into(), "w5".into(), "needs-input"),
-            ("herdr-one".into(), String::new(), "idle"),
+            ("idler".into(), "w1".into(), AgentState::Idle),
+            ("done".into(), "w2".into(), AgentState::Finished),
+            ("busy".into(), "w3".into(), AgentState::Thinking),
+            (
+                "orca-claude".into(),
+                String::new(),
+                AgentState::NeedsDecision,
+            ),
+            ("asker".into(), "w5".into(), AgentState::NeedsInput),
+            ("herdr-one".into(), String::new(), AgentState::Idle),
         ];
         let tmux = (mappings::Host::Tmux, Some(docs.clone()));
         ui.agent_places = vec![
@@ -33281,12 +33273,12 @@ mod tests {
                     workspace: repo.display().to_string(),
                     project: "VibeConsole".into(),
                     pane: "tab:leaf".into(),
-                    state: "needs-decision",
+                    state: AgentState::NeedsDecision,
                 },
                 Some(docs.clone()),
             ),
         );
-        ui.light_sessions = vec![("/srv/outside".into(), "thinking", 0)];
+        ui.light_sessions = vec![("/srv/outside".into(), AgentState::Thinking, 0)];
         ui.projects.insert(docs.clone(), project_of(&docs));
         ui.projects
             .insert("/srv/outside".into(), project_of("/srv/outside"));
@@ -37263,8 +37255,12 @@ mod tests {
     fn live_rows_name_the_program_that_reported_them() {
         let (dir, mut ui, _, _) = configure_session("live-kinds");
         ui.light_sessions = vec![
-            ("/work/customer-service-agent".into(), "thinking", 0),
-            ("/work/plain".into(), "finished", 0),
+            (
+                "/work/customer-service-agent".into(),
+                AgentState::Thinking,
+                0,
+            ),
+            ("/work/plain".into(), AgentState::Finished, 0),
         ];
         ui.light_kinds = [(
             "/work/customer-service-agent".to_owned(),
@@ -39751,9 +39747,9 @@ mod tests {
         };
         let nothing = || ran.recv_timeout(Duration::from_millis(200)).is_err();
         for (state, says) in [
-            ("thinking", "Effort not sent: claude is working"),
+            (AgentState::Thinking, "Effort not sent: claude is working"),
             (
-                "needs-input",
+                AgentState::NeedsInput,
                 "Effort not sent: claude is asking you something",
             ),
         ] {
@@ -39766,7 +39762,7 @@ mod tests {
             ui.motion = crate::motion::Motion::new(&ui.run_mappings).unwrap();
         }
         // Claude waits at its prompt: sweeping sends nothing, settling on high sends once.
-        ui.agent_states = vec![("claude".into(), "w".into(), "finished")];
+        ui.agent_states = vec![("claude".into(), "w".into(), AgentState::Finished)];
         for (i, value) in [0, 40, 127, 70].into_iter().enumerate() {
             turn(&mut ui, value, i as u64 * 100);
         }
@@ -39887,8 +39883,8 @@ mod tests {
         };
         // Finished: the line goes, and its notice says what was typed, to whom.
         ui.agent_states = vec![
-            ("claude".into(), "w".into(), "finished"),
-            ("oc".into(), "w".into(), "finished"),
+            ("claude".into(), "w".into(), AgentState::Finished),
+            ("oc".into(), "w".into(), AgentState::Finished),
         ];
         settle(&mut ui, 70, 0);
         finished(&mut ui);
@@ -39912,8 +39908,8 @@ mod tests {
         );
         // Idle, its window gone: nothing typed (it would have been started), and said.
         ui.agent_states = vec![
-            ("claude".into(), "w".into(), "idle"),
-            ("oc".into(), "w".into(), "idle"),
+            ("claude".into(), "w".into(), AgentState::Idle),
+            ("oc".into(), "w".into(), AgentState::Idle),
         ];
         ui.script = Some(play("@1\twclaude-2\n", ""));
         settle(&mut ui, 70, 2000);
@@ -40072,7 +40068,7 @@ mod tests {
         patterns.keyboard_on = true;
         patterns.keyboard[1] = crate::status::Light::Steady; // needs input
         ui.device_lights = Some(patterns);
-        ui.agent_states = vec![("claude".into(), "claude".into(), "needs-input")];
+        ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
         ui.suspended = false;
         ui.show_lock_light();
@@ -40193,7 +40189,7 @@ mod tests {
         patterns.rgb_brightness = [120; 4];
         patterns.rgb_in_step = false; // each device's firmware breath (ticket 212)
         ui.device_lights = Some(patterns);
-        ui.agent_states = vec![("claude".into(), "claude".into(), "needs-input")];
+        ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
         ui.suspended = false;
         ui.show_rgb();
@@ -40203,7 +40199,7 @@ mod tests {
             "needs input: orange"
         );
         assert_eq!(read("matrix_brightness"), b"120");
-        ui.agent_states[0].2 = "idle";
+        ui.agent_states[0].2 = AgentState::Idle;
         ui.show_rgb();
         assert_eq!(
             read("matrix_effect_spectrum"),
@@ -40216,7 +40212,7 @@ mod tests {
             "idle: the brightness from before"
         );
         clear();
-        ui.agent_states[0].2 = "thinking";
+        ui.agent_states[0].2 = AgentState::Thinking;
         ui.show_rgb();
         assert_eq!(
             read("matrix_effect_breath"),
@@ -40278,23 +40274,23 @@ mod tests {
         ui.device_lights = Some(patterns);
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
         ui.suspended = false;
-        ui.agent_states = vec![("claude".into(), "claude".into(), "idle")];
+        ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Idle)];
         for (state, want) in crate::status::BUSY.iter().zip(["200", "120", "60", "20"]) {
-            ui.agent_states[0].2 = state;
+            ui.agent_states[0].2 = *state;
             ui.show_rgb();
             assert_eq!(level(), want, "{state}");
         }
-        ui.agent_states[0].2 = "idle";
+        ui.agent_states[0].2 = AgentState::Idle;
         ui.show_rgb();
         assert_eq!(level(), "90", "every agent idle: your own brightness");
         // The report: claude idle, an outside session still finished.
-        ui.light_sessions = vec![("/home/me/other".into(), "finished", 0)];
+        ui.light_sessions = vec![("/home/me/other".into(), AgentState::Finished, 0)];
         ui.show_rgb();
         assert_eq!(level(), "20", "a session still finished keeps finished's");
-        ui.light_sessions[0].1 = "idle";
+        ui.light_sessions[0].1 = AgentState::Idle;
         ui.show_rgb();
         assert_eq!(level(), "90", "all idle again: yours");
-        ui.agent_states[0].2 = "thinking";
+        ui.agent_states[0].2 = AgentState::Thinking;
         ui.show_rgb();
         assert_eq!(level(), "60");
         ui.suspend().unwrap();
@@ -40335,7 +40331,7 @@ mod tests {
         patterns.rgb_brightness = [120; 4];
         patterns.rgb_shared.rest = Rgb::Static([255, 255, 255]);
         ui.device_lights = Some(patterns.clone());
-        ui.agent_states = vec![("claude".into(), "claude".into(), "idle")];
+        ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Idle)];
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
         ui.suspended = false;
         ui.show_rgb();
@@ -40393,7 +40389,7 @@ mod tests {
         ui.device_lights = Some(patterns);
         ui.light_patterns.slow = 60;
         ui.light_patterns.fast = 120;
-        ui.agent_states = vec![("claude".into(), "claude".into(), "thinking")];
+        ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Thinking)];
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
         ui.suspended = false;
         let seen = |ui: &mut Terminal, from: u64, to: u64| {
@@ -40413,7 +40409,7 @@ mod tests {
         );
         assert_eq!(changes(&slow), 3, "on, off, on, off over two seconds");
         // The fast tempo (120 BPM): twice a second.
-        ui.agent_states[0].2 = "needs-decision";
+        ui.agent_states[0].2 = AgentState::NeedsDecision;
         let fast = seen(&mut ui, 2000, 3000);
         assert_eq!(
             (&fast[0][..], &fast[25][..], &fast[50][..]),
@@ -40471,7 +40467,7 @@ mod tests {
         patterns.keyboard_on = true;
         patterns.keyboard[1] = crate::status::Light::Steady; // needs input
         ui.device_lights = Some(patterns);
-        ui.agent_states = vec![("claude".into(), "claude".into(), "needs-input")];
+        ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
         ui.suspended = false;
         ui.show_button_light();
@@ -40495,9 +40491,9 @@ mod tests {
         ui.show_button_light();
         assert_eq!(mode("gip0.0").unwrap(), "2");
         assert!(ui.button_light.is_some(), "{}", ui.notice);
-        ui.agent_states[0].2 = "idle";
+        ui.agent_states[0].2 = AgentState::Idle;
         ui.show_lock_light();
-        ui.agent_states[0].2 = "needs-input";
+        ui.agent_states[0].2 = AgentState::NeedsInput;
         ui.show_lock_light();
         assert!(ui.lock_lights.is_some(), "{}", ui.notice);
         assert_eq!(writes.lock().unwrap().last(), Some(&("one", true)));
@@ -42350,7 +42346,7 @@ mod tests {
     #[test]
     fn a_failed_app_server_turn_shows_on_live_naming_its_stage() {
         let (dir, mut ui, _ran, _) = configure_session("failed-turn");
-        ui.agent_states = vec![("cx".into(), "cx".into(), "idle")];
+        ui.agent_states = vec![("cx".into(), "cx".into(), AgentState::Idle)];
         ui.agent_places = vec![(mappings::Host::AppServer, None)];
         ui.turn_notes = vec![
             "cx: last turn 2.1 s · thread 9025 tokens".into(),
@@ -42364,7 +42360,7 @@ mod tests {
             text.contains("cx: turn/completed: the turn failed")
                 && text.contains("cx: last turn 2.1 s · thread 9025 tokens")
         };
-        assert_eq!(state_word(ui.agent_rows()[0].state), "IDLE");
+        assert_eq!(ui.agent_rows()[0].state.label(), "IDLE");
         assert!(shown(&ui), "table view");
         ui.agent_cards = true;
         assert!(shown(&ui), "gallery view");
@@ -43391,7 +43387,7 @@ mod tests {
         own.states[2] = Rgb::Reactive([255, 0, 0], None);
         patterns.rgb_devices[1].own = Some(own);
         ui.device_lights = Some(patterns);
-        ui.agent_states = vec![("claude".into(), "claude".into(), "needs-input")];
+        ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
         ui.suspended = false;
         ui.show_rgb();
@@ -43404,7 +43400,7 @@ mod tests {
             read(&firefly, "matrix_effect_static").is_empty(),
             "mousepad switched off"
         );
-        ui.agent_states[0].2 = "thinking";
+        ui.agent_states[0].2 = AgentState::Thinking;
         ui.show_rgb();
         assert!(
             ui.notice
@@ -43413,7 +43409,7 @@ mod tests {
             ui.notice
         );
         assert!(!nommo.join("matrix_effect_reactive").exists());
-        ui.agent_states[0].2 = "idle";
+        ui.agent_states[0].2 = AgentState::Idle;
         ui.show_rgb();
         assert_eq!(
             read(&nommo, "matrix_effect_static"),
@@ -43453,7 +43449,7 @@ mod tests {
         let mut ui = Terminal::open_mode(&path, true).unwrap();
         let mut patterns = crate::status::DevicePatterns::default();
         ui.device_lights = Some(patterns.clone());
-        ui.agent_states = vec![("claude".into(), "claude".into(), "needs-input")];
+        ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
         ui.suspended = false;
         ui.show_rgb();
@@ -43467,12 +43463,12 @@ mod tests {
         ui.show_rgb();
         until(|| calls.lock().unwrap().len() == 2);
         ui.show_rgb();
-        ui.agent_states[0].2 = "thinking";
+        ui.agent_states[0].2 = AgentState::Thinking;
         until(|| {
             ui.show_rgb();
             ui.notice.contains("Wave unavailable on the G502 logo")
         });
-        ui.agent_states[0].2 = "idle";
+        ui.agent_states[0].2 = AgentState::Idle;
         ui.show_rgb();
         until(|| calls.lock().unwrap().len() == 5);
         ui.suspend().unwrap();
@@ -43527,7 +43523,7 @@ mod tests {
         // One agent: Enter goes to it; then up to Pause, and Enter pauses.
         let (dir, mut ui, _ran, _) = configure_session("live-start-agent");
         ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
-        ui.agent_states = vec![("asker".into(), "w5".into(), "needs-input")];
+        ui.agent_states = vec![("asker".into(), "w5".into(), AgentState::NeedsInput)];
         let folder = dir.to_string_lossy().into_owned();
         ui.agent_places = vec![(mappings::Host::Tmux, Some(folder))];
         ui.at_menu = true;
@@ -43561,7 +43557,7 @@ mod tests {
     fn going_to_a_tmux_agent_selects_its_window_by_exact_name() {
         let (dir, mut ui, _ran, _) = configure_session("exact-tmux-go-to");
         ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
-        ui.agent_states = vec![("2".into(), "2".into(), "needs-input")];
+        ui.agent_states = vec![("2".into(), "2".into(), AgentState::NeedsInput)];
         let folder = dir.to_string_lossy().into_owned();
         ui.agent_places = vec![(mappings::Host::Tmux, Some(folder))];
         ui.at_menu = true;
@@ -43590,7 +43586,7 @@ mod tests {
         let (dir, mut ui, _, _) = configure_session("exact-app-server-go-to");
         ui.actions = crate::actions::Dispatcher::with(|_, _, _| Ok("started 2".into()));
         ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
-        ui.agent_states = vec![("2".into(), "2".into(), "idle")];
+        ui.agent_states = vec![("2".into(), "2".into(), AgentState::Idle)];
         let folder = dir.to_string_lossy().into_owned();
         ui.agent_places = vec![(mappings::Host::AppServer, Some(folder))];
         ui.lookup_home = Some(dir.clone()); // the state folder is <dir>/run
@@ -43951,7 +43947,7 @@ mod tests {
         use crate::actions::Action;
         let (dir, mut ui, ran, _) = configure_session("agent-not-in-tmux");
         ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
-        ui.agent_states = vec![("asker".into(), "w5".into(), "needs-input")];
+        ui.agent_states = vec![("asker".into(), "w5".into(), AgentState::NeedsInput)];
         let folder = dir.to_string_lossy().into_owned();
         ui.agent_places = vec![(mappings::Host::Tmux, Some(folder))];
         ui.at_menu = true;
@@ -44010,7 +44006,7 @@ mod tests {
             }
         });
         ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
-        ui.agent_states = vec![("cx".into(), "cx".into(), "idle")];
+        ui.agent_states = vec![("cx".into(), "cx".into(), AgentState::Idle)];
         let folder = dir.to_string_lossy().into_owned();
         ui.agent_places = vec![(mappings::Host::AppServer, Some(folder))];
         ui.lookup_home = Some(dir.clone()); // the state folder is <dir>/run
@@ -44514,7 +44510,7 @@ mod tests {
         let (dir, mut ui, _ran, _) = configure_session("spoken");
         let path = dir.join("mappings.tsv");
         let mut config = mappings::load_config(&path).unwrap();
-        config.look.spoken = vec!["input".into(), "pause".into(), "error".into()];
+        config.look.spoken = vec![Spoken::Input, Spoken::Pause, Spoken::Error];
         mappings::save_config(&path, &config).unwrap();
         ui.script = Some(Play::default());
         ui.refresh_agent_states(); // reads the switches; the first agent reading only records
@@ -44537,7 +44533,7 @@ mod tests {
         assert_eq!(said(&ui)[1], "Error: keyboard output");
         ui.speech = crate::status::Speech::default();
         let before = ui.alert_states();
-        ui.agent_states = vec![("claude".into(), "w".into(), "needs-input")];
+        ui.agent_states = vec![("claude".into(), "w".into(), AgentState::NeedsInput)];
         ui.rumble_since(&before);
         ui.tick().unwrap();
         assert_eq!(said(&ui)[2], "claude needs input");
@@ -44730,7 +44726,7 @@ mod tests {
         let release = Event::Release(pad, crate::ReleaseType::NoteOff);
 
         ui.agent_states
-            .push((agent.clone(), "test".into(), "needs-input"));
+            .push((agent.clone(), "test".into(), AgentState::NeedsInput));
         ui.handle_events(vec![press.clone()]).unwrap();
         assert!(ui.notice.contains("use Answer mode"));
         assert!(ui.output.as_ref().unwrap().recorded.is_empty());
@@ -44933,7 +44929,11 @@ mod tests {
     #[test]
     fn answer_mode_reports_waiting_herdr_agents_as_unavailable() {
         let (dir, mut ui, _ran, _) = configure_session("answer-herdr");
-        ui.agent_states = vec![("herdr-claude".into(), "claude".into(), "needs-decision")];
+        ui.agent_states = vec![(
+            "herdr-claude".into(),
+            "claude".into(),
+            AgentState::NeedsDecision,
+        )];
         ui.agent_places = vec![(mappings::Host::Herdr, None)];
         ui.script = Some(Play::default());
         ui.answer_next().unwrap();
@@ -44950,10 +44950,18 @@ mod tests {
     fn answer_mode_names_agents_waiting_where_it_cant_answer() {
         let (dir, mut ui, _ran, _) = configure_session("answer-elsewhere");
         ui.agent_states = vec![
-            ("codex".into(), "codex".into(), "needs-input"),
-            ("herdr-claude".into(), "claude".into(), "needs-decision"),
-            ("quiet".into(), "quiet".into(), "thinking"),
-            ("herdr-codex".into(), "codex2".into(), "needs-input"),
+            ("codex".into(), "codex".into(), AgentState::NeedsInput),
+            (
+                "herdr-claude".into(),
+                "claude".into(),
+                AgentState::NeedsDecision,
+            ),
+            ("quiet".into(), "quiet".into(), AgentState::Thinking),
+            (
+                "herdr-codex".into(),
+                "codex2".into(),
+                AgentState::NeedsInput,
+            ),
         ];
         ui.agent_places = vec![
             (mappings::Host::AppServer, None),
@@ -44971,7 +44979,7 @@ mod tests {
         assert!(ui.answer.is_none());
         assert!(ui.script.as_ref().unwrap().ran.is_empty());
         for (_, _, state) in &mut ui.agent_states {
-            *state = "idle";
+            *state = AgentState::Idle;
         }
         ui.answer_next().unwrap();
         assert_eq!(ui.notice, "No agent is waiting");
@@ -44997,7 +45005,7 @@ mod tests {
             "worktrees":[{"hostId":"local","path":"/workspace with spaces","repo":"work",
                 "agents":[{"agentType":"claude","paneKey":"tab0:pane2","state":"permission","hasLivePty":true}]}]}}"#)
             .unwrap();
-        assert_eq!(live[0].state, "needs-decision");
+        assert_eq!(live[0].state, AgentState::NeedsDecision);
         ui.orca_places
             .insert("orca-claude".into(), OrcaPlace::Live(live[0].clone(), None));
         ui.agent_states = vec![("orca-claude".into(), "".into(), live[0].state)];
@@ -45147,15 +45155,15 @@ mod tests {
         let folder = Some(dir.to_string_lossy().into_owned());
         ui.agent_places = vec![(mappings::Host::Tmux, folder); 3];
         ui.agent_states = vec![
-            ("asker".into(), "w1".into(), "needs-input"),
-            ("newer".into(), "w2".into(), "needs-decision"),
-            ("older".into(), "w3".into(), "needs-decision"),
+            ("asker".into(), "w1".into(), AgentState::NeedsInput),
+            ("newer".into(), "w2".into(), AgentState::NeedsDecision),
+            ("older".into(), "w3".into(), AgentState::NeedsDecision),
         ];
         let ago = |s| Instant::now().checked_sub(Duration::from_secs(s)).unwrap();
         for (name, state, wait) in [
-            ("asker", "needs-input", 300),
-            ("newer", "needs-decision", 10),
-            ("older", "needs-decision", 60),
+            ("asker", AgentState::NeedsInput, 300),
+            ("newer", AgentState::NeedsDecision, 10),
+            ("older", AgentState::NeedsDecision, 60),
         ] {
             ui.agent_since.insert(name.into(), (state, ago(wait)));
         }
@@ -45239,11 +45247,11 @@ mod tests {
         ui.script.as_mut().unwrap().tmux_clients = "/dev/pts/3\n";
 
         // newer has its answer: on to one still waiting; once none waits, back to normal.
-        ui.agent_states[1].2 = "thinking";
+        ui.agent_states[1].2 = AgentState::Thinking;
         ui.tick().unwrap();
         assert!(ui.notice.starts_with("Answering older"), "{}", ui.notice);
-        ui.agent_states[0].2 = "idle";
-        ui.agent_states[2].2 = "finished";
+        ui.agent_states[0].2 = AgentState::Idle;
+        ui.agent_states[2].2 = AgentState::Finished;
         ui.tick().unwrap();
         assert_eq!(ui.notice, "No agent waits any more: the controller is back");
         let sent = ran(&ui).len();
@@ -45256,7 +45264,7 @@ mod tests {
         );
 
         // B held one second leaves without answering (no Escape); so does a pause.
-        ui.agent_states[0].2 = "needs-input";
+        ui.agent_states[0].2 = AgentState::NeedsInput;
         tap(&mut ui, y);
         assert!(
             ui.notice.starts_with("Answering asker (needs input)"),
@@ -45310,7 +45318,7 @@ mod tests {
         let ran = |ui: &Terminal| ui.script.as_ref().unwrap().ran.clone();
         let folder = Some(dir.to_string_lossy().into_owned());
         ui.agent_places = vec![(mappings::Host::Tmux, folder)];
-        ui.agent_states = vec![("claude".into(), "w1".into(), "needs-input")];
+        ui.agent_states = vec![("claude".into(), "w1".into(), AgentState::NeedsInput)];
         let list = "tmux list-windows -t =vibe -F #{window_id}\t#{window_name}";
         let panes = "tmux list-panes -t @4 -F #{pane_id}";
         let kept = dir.join("run/pane-claude");
@@ -46021,7 +46029,7 @@ mod tests {
         setting(&mut ui, &path, 14).unwrap();
         assert_eq!(
             mappings::load_config(&path).unwrap().look.spoken,
-            ["input", "pause"]
+            [Spoken::Input, Spoken::Pause]
         );
         assert!(
             ui.screens
@@ -46030,7 +46038,10 @@ mod tests {
         );
         ui.keys = [Down, Enter, Escape].into(); // input off again
         setting(&mut ui, &path, 14).unwrap();
-        assert_eq!(mappings::load_config(&path).unwrap().look.spoken, ["pause"]);
+        assert_eq!(
+            mappings::load_config(&path).unwrap().look.spoken,
+            [Spoken::Pause]
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -46628,7 +46639,7 @@ mod tests {
         let mut patterns = crate::status::DevicePatterns::default();
         patterns.rgb_devices[3].on = true;
         ui.device_lights = Some(patterns.clone());
-        ui.agent_states = vec![("claude".into(), "claude".into(), "needs-input")];
+        ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
         ui.suspended = false;
         ui.show_rgb();
@@ -46679,7 +46690,7 @@ mod tests {
         ui.device_lights = Some(patterns);
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
         ui.suspended = false;
-        ui.agent_states = vec![("claude".into(), "claude".into(), "needs-input")];
+        ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
         let pass = |ui: &mut Terminal| {
             let at = Instant::now();
             ui.show_rgb();
@@ -46687,7 +46698,7 @@ mod tests {
         };
         assert!(pass(&mut ui) < Duration::from_millis(50));
         until(|| calls.lock().unwrap().len() == 1); // the open; the set now takes 300 ms
-        for state in ["thinking", "finished"] {
+        for state in [AgentState::Thinking, AgentState::Finished] {
             ui.agent_states[0].2 = state;
             assert!(pass(&mut ui) < Duration::from_millis(50), "{state}");
         }
@@ -46701,7 +46712,7 @@ mod tests {
             ],
             "thinking came and went while a change was pending: never sent"
         );
-        ui.agent_states[0].2 = "needs-decision";
+        ui.agent_states[0].2 = AgentState::NeedsDecision;
         ui.show_rgb();
         drop(ui); // quit while that change is pending
         let calls = calls.lock().unwrap();
@@ -46815,22 +46826,26 @@ mod tests {
         let mut steps = ui.light_tests.clone();
         steps.dedup();
         let order = [
-            Some("needs-decision"),
-            Some("needs-input"),
-            Some("thinking"),
-            Some("finished"),
-            Some("idle"),
+            Some(AgentState::NeedsDecision),
+            Some(AgentState::NeedsInput),
+            Some(AgentState::Thinking),
+            Some(AgentState::Finished),
+            Some(AgentState::Idle),
             None,
         ];
         assert_eq!(steps[..6], order, "{steps:?}");
         assert_eq!(
             steps[6..],
-            [Some("needs-decision"), Some("needs-input"), None]
+            [
+                Some(AgentState::NeedsDecision),
+                Some(AgentState::NeedsInput),
+                None
+            ]
         );
         assert_eq!(
             ui.light_tests
                 .iter()
-                .filter(|s| **s == Some("thinking"))
+                .filter(|s| **s == Some(AgentState::Thinking))
                 .count(),
             10
         );
@@ -46885,21 +46900,21 @@ mod tests {
                 .find(|t| t.starts_with("Agents"))
                 .unwrap()
         };
-        ui.agent_states = vec![("claude".into(), "claude".into(), "idle")];
-        ui.light_sessions = vec![("/home/me/other".into(), "finished", 0)];
+        ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Idle)];
+        ui.light_sessions = vec![("/home/me/other".into(), AgentState::Finished, 0)];
         assert!(
             title(&ui).ends_with("Lights: finished · session /home/me/other"),
             "{}",
             title(&ui)
         );
-        ui.agent_states[0].2 = "thinking"; // thinking is more urgent than finished
+        ui.agent_states[0].2 = AgentState::Thinking; // thinking is more urgent than finished
         assert!(
             title(&ui).ends_with("Lights: thinking · agent claude"),
             "{}",
             title(&ui)
         );
-        ui.agent_states[0].2 = "idle";
-        ui.light_sessions[0].1 = "idle";
+        ui.agent_states[0].2 = AgentState::Idle;
+        ui.light_sessions[0].1 = AgentState::Idle;
         assert!(
             title(&ui).ends_with("Lights: resting (every agent and session idle)"),
             "{}",
@@ -46981,7 +46996,7 @@ mod tests {
         assert_eq!(ui.runs, 1, "Cancel resumed nothing; Run ran once");
         assert_eq!(
             ui.light_tests.first(),
-            Some(&Some("needs-decision")),
+            Some(&Some(AgentState::NeedsDecision)),
             "the test after Run"
         );
         assert_eq!(ui.light_tests.last(), Some(&None));
@@ -47070,28 +47085,30 @@ mod tests {
         patterns.rgb_shared.states = [red, orange, blue, green].map(Rgb::Static);
         patterns.rgb_shared.rest = Rgb::Static(white);
         ui.device_lights = Some(patterns);
-        ui.agent_states = vec![("claude".into(), "claude".into(), "thinking")];
+        ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Thinking)];
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
         ui.suspended = false;
         ui.show_rgb();
         assert_eq!(shown(), blue, "the agent: thinking");
         clear();
-        ui.light_test(Some("needs-decision")).unwrap().unwrap();
+        ui.light_test(Some(AgentState::NeedsDecision))
+            .unwrap()
+            .unwrap();
         assert_eq!(shown(), red, "the test step, at once");
         clear();
-        ui.agent_states[0].2 = "needs-input";
+        ui.agent_states[0].2 = AgentState::NeedsInput;
         ui.show_rgb();
         assert!(
             shown().is_empty(),
             "a real change doesn't interrupt the test"
         );
-        ui.light_test(Some("idle")).unwrap().unwrap();
+        ui.light_test(Some(AgentState::Idle)).unwrap().unwrap();
         assert_eq!(shown(), white, "idle: the resting effect");
         ui.light_test(None).unwrap();
         assert_eq!(shown(), orange, "ended: the agent's own needs input shows");
-        ui.agent_states[0].2 = "idle";
+        ui.agent_states[0].2 = AgentState::Idle;
         ui.show_rgb();
-        ui.light_test(Some("thinking")).unwrap().unwrap();
+        ui.light_test(Some(AgentState::Thinking)).unwrap().unwrap();
         assert_eq!(shown(), blue);
         ui.light_test(None).unwrap(); // Esc
         assert_eq!(shown(), white, "stopped: the resting effect back");
@@ -47111,7 +47128,10 @@ mod tests {
         ]);
         ui.device_lights.as_mut().unwrap().on[0] = true;
         ui.context_verified = false;
-        let notes = ui.light_test(Some("needs-input")).unwrap().unwrap();
+        let notes = ui
+            .light_test(Some(AgentState::NeedsInput))
+            .unwrap()
+            .unwrap();
         assert!(
             notes
                 .iter()
@@ -47121,10 +47141,10 @@ mod tests {
         assert_eq!(*writes.lock().unwrap(), 0, "nothing written to the Akai");
         // A transition ends the test: its next step is refused, the agents show again.
         ui.suspend().unwrap();
-        assert_eq!(ui.light_test(Some("thinking")).unwrap(), None);
+        assert_eq!(ui.light_test(Some(AgentState::Thinking)).unwrap(), None);
         ui.light_test(None).unwrap();
         assert!(
-            ui.light_test(Some("thinking")).unwrap().is_some(),
+            ui.light_test(Some(AgentState::Thinking)).unwrap().is_some(),
             "a new test runs"
         );
         ui.light_test(None).unwrap();
@@ -47544,7 +47564,7 @@ mod tests {
         );
         patterns.rgb_shared.states[2] = thinking;
         ui.device_lights = Some(patterns);
-        ui.agent_states = vec![("claude".into(), "claude".into(), "thinking")];
+        ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Thinking)];
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
         ui.suspended = false;
         let start = Instant::now();
@@ -47636,7 +47656,7 @@ mod tests {
             let thinking = Rgb::Breath([0, 0, 255], period);
             patterns.rgb_shared.states[2] = thinking;
             ui.device_lights = Some(patterns);
-            ui.agent_states = vec![("claude".into(), "claude".into(), "thinking")];
+            ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Thinking)];
             ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
             ui.suspended = false;
             let start = Instant::now();
@@ -47723,7 +47743,7 @@ mod tests {
         }
         patterns.rgb_shared.states[2] = Rgb::Breath([0, 0, 255], Default::default());
         ui.device_lights = Some(patterns);
-        ui.agent_states = vec![("claude".into(), "claude".into(), "thinking")];
+        ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Thinking)];
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
         ui.suspended = false;
         let start = Instant::now();
@@ -47794,7 +47814,7 @@ mod tests {
         patterns.rgb_devices[2].own = Some(own);
         patterns.rgb_in_step = false; // each device's firmware breath (ticket 212)
         ui.device_lights = Some(patterns);
-        ui.agent_states = vec![("claude".into(), "claude".into(), "needs-input")];
+        ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
         ui.suspended = false;
         ui.show_rgb();
@@ -47809,7 +47829,7 @@ mod tests {
             (calls.lock().unwrap().iter())
                 .any(|c| c == "logirgb set -d g502 -z 1 static --color #123456 --preview")
         });
-        ui.agent_states[0].2 = "thinking";
+        ui.agent_states[0].2 = AgentState::Thinking;
         ui.show_rgb();
         for d in [&kbd, &nommo, &firefly] {
             assert_eq!(
@@ -47840,13 +47860,13 @@ mod tests {
         ui.suspended = false;
         ui.device_lights = Some(crate::status::DevicePatterns::default());
         ui.agent_states = vec![
-            ("claude".into(), "claude".into(), "thinking"),
-            ("codex".into(), "codex".into(), "needs-decision"),
+            ("claude".into(), "claude".into(), AgentState::Thinking),
+            ("codex".into(), "codex".into(), AgentState::NeedsDecision),
         ];
         let mode = || std::fs::read_to_string(gip.join("mode")).unwrap();
         ui.show_button_light();
         assert_eq!(mode(), "2", "needs a decision: fast blink");
-        ui.agent_states[1].2 = "idle";
+        ui.agent_states[1].2 = AgentState::Idle;
         ui.show_button_light();
         assert_eq!(mode(), "8", "thinking: slow pulse");
         ui.device_lights.as_mut().unwrap().on[1] = false;
@@ -47878,8 +47898,8 @@ mod tests {
         ui.light_agents = Some(mappings::Config::default().agents);
         ui.device_lights = Some(crate::status::DevicePatterns::default());
         ui.agent_states = vec![
-            ("claude".into(), "claude".into(), "needs-input"),
-            ("codex".into(), "codex".into(), "idle"),
+            ("claude".into(), "claude".into(), AgentState::NeedsInput),
+            ("codex".into(), "codex".into(), AgentState::Idle),
         ];
         (ui.wanted_run, ui.suspended) = (true, false);
         (ui.context_verified, ui.feedback_allowed) = (true, true);
@@ -47906,9 +47926,9 @@ mod tests {
         ui.run_mappings = vec![piano];
         assert_eq!(ui.wanted_lights(), None); // octave/arpeggiator would change the notes
         ui.run_mappings.clear();
-        ui.agent_states[0].2 = "idle";
+        ui.agent_states[0].2 = AgentState::Idle;
         assert_eq!(ui.wanted_lights(), None); // all idle: program feedback
-        ui.agent_states[0].2 = "thinking";
+        ui.agent_states[0].2 = AgentState::Thinking;
         assert!(ui.wanted_lights().is_some());
         // Agents -> Status lights (just above Prompts, the last row) toggles and saves Off.
         let mut menu = Script {
@@ -47922,9 +47942,9 @@ mod tests {
         assert_eq!(ui.wanted_lights(), None);
         // Ticket 16: a busy folder source lights the controller next to idle agents.
         ui.light_agents = Some(mappings::Config::default().agents);
-        ui.agent_states[0].2 = "idle";
+        ui.agent_states[0].2 = AgentState::Idle;
         let folder = -3;
-        ui.light_sessions = vec![("/work/app".into(), "needs-input", folder)];
+        ui.light_sessions = vec![("/work/app".into(), AgentState::NeedsInput, folder)];
         let shown = ui.wanted_lights().unwrap();
         assert_eq!((shown.octave, shown.tempo), (Some(-3), Some(240)));
         // Folders, Every other session and edited patterns survive a save in config v15.
@@ -48689,7 +48709,7 @@ mod tests {
             workspace: "/work/api".into(),
             project: "api".into(),
             pane: pane.into(),
-            state: "finished",
+            state: AgentState::Finished,
         };
         ui.orca_places
             .insert("orca-claude".into(), OrcaPlace::Live(live, None));
@@ -52082,8 +52102,8 @@ mod tests {
         let agent = |name: &str| mappings::Agent::new(name, name, name).unwrap();
         ui.light_agents = Some(vec![agent("claude"), agent("codex"), agent("orca-claude")]);
         ui.agent_states = vec![
-            ("claude".into(), "claude".into(), "thinking"),
-            ("codex".into(), "codex".into(), "needs-input"),
+            ("claude".into(), "claude".into(), AgentState::Thinking),
+            ("codex".into(), "codex".into(), AgentState::NeedsInput),
         ];
         let mut lights = mappings::Config::default().device_lights;
         lights.follows[1] = Some("codex".into()); // Xbox
@@ -52091,11 +52111,11 @@ mod tests {
         lights.follows[4] = Some("orca-claude".into()); // speakers: no session
         lights.follows[5] = Some("gone".into()); // mousepad: not an agent
         ui.device_lights = Some(lights.clone());
-        assert_eq!(ui.device_states(2), ["thinking"]);
-        assert_eq!(ui.device_states(1), ["needs-input"]);
+        assert_eq!(ui.device_states(2), [AgentState::Thinking]);
+        assert_eq!(ui.device_states(1), [AgentState::NeedsInput]);
         assert_eq!(
             ui.device_states(4),
-            Vec::<&str>::new(),
+            Vec::<AgentState>::new(),
             "no session: it rests"
         );
         assert_eq!(
@@ -52104,30 +52124,34 @@ mod tests {
         );
         for every in [0, 3, 5] {
             let states = ui.device_states(every);
-            assert_eq!(states, ["thinking", "needs-input"], "device {every}");
+            assert_eq!(
+                states,
+                [AgentState::Thinking, AgentState::NeedsInput],
+                "device {every}"
+            );
             assert_eq!(
                 crate::status::busy_index(&states),
-                crate::status::busy_index(&["needs-input"]),
+                crate::status::busy_index(&[AgentState::NeedsInput]),
                 "the most urgent"
             );
         }
-        ui.light_test = Some("finished");
+        ui.light_test = Some(AgentState::Finished);
         assert_eq!(
             ui.device_states(2),
-            ["finished"],
+            [AgentState::Finished],
             "Test the lights reaches it"
         );
         ui.light_test = None;
         // The Akai following claude lights only claude's octave (+1), with codex and a
         // folder session (−3) needing input too.
-        ui.agent_states[0].2 = "needs-input";
-        ui.light_sessions = vec![("/work/app".into(), "needs-input", -3)];
+        ui.agent_states[0].2 = AgentState::NeedsInput;
+        ui.light_sessions = vec![("/work/app".into(), AgentState::NeedsInput, -3)];
         (ui.context_verified, ui.feedback_allowed) = (true, true);
         ui.device_lights.as_mut().unwrap().follows[0] = Some("claude".into());
         for _ in 0..3 {
             assert_eq!(ui.wanted_lights().map(|s| s.octave), Some(Some(1)));
         }
-        ui.agent_states[0].2 = "idle";
+        ui.agent_states[0].2 = AgentState::Idle;
         assert_eq!(
             ui.wanted_lights(),
             None,
