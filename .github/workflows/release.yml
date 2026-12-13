@@ -1,0 +1,242 @@
+# VibeConsole release: push a v* tag and this builds the x86-64 Linux packages the way v0.6.0
+# was built, then opens a DRAFT GitHub release with them and notes from the commits since the
+# previous tag. Nothing is published: review the draft on GitHub and press Publish yourself.
+#
+#   Tag v0.7.0          -> draft release "VibeConsole 0.7.0"
+#   Tag v0.7.0-preview.1 -> draft pre-release, AppImage labelled preview.1
+#   The tag must match Cargo.toml's version (v0.7.0 needs version = "0.7.0"), so a binary
+#   that says 0.6.0 is never shipped under a 0.7.0 tag. Bump Cargo.toml first, then tag.
+#
+# Assets, named as on the v0.6.0 release:
+#   vibeconsole_<version>-1_amd64.deb   built in a Debian 12 container (scripts/packages.sh),
+#   vibeconsole-<version>-1.x86_64.rpm  then installed and run in Ubuntu 24.04 and Fedora 44
+#   VibeConsole-<tag>-x86_64.AppImage   built on Ubuntu 22.04 (glibc 2.35), run in Arch
+#   SHA256SUMS
+#
+# Linux only: evdev, uinput, udev (gilrs), ALSA (midir), gdbus and tmux are Linux pieces, so
+# there is no Windows or macOS build to make yet.
+#
+# Dry run: a push to any branch that changes this file, the notes script, the packaging
+# scripts or packaging/ (or "Run workflow" in the Actions tab) builds and checks everything and
+# keeps the files and draft notes as workflow artifacts for 7 days, with no release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+    # Path filters apply to branch pushes only; a tag push always runs.
+    branches: ["**"]
+    paths:
+      - .github/workflows/release.yml
+      - .github/scripts/release-notes.sh
+      - scripts/packages.sh
+      - scripts/appimage.sh
+      - packaging/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run per tag or branch; a release run is never cancelled halfway through.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Check the tag and version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.meta.outputs.release }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      label: ${{ steps.meta.outputs.label }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      appimage: ${{ steps.meta.outputs.appimage }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: meta
+        name: Read the version and tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -1)
+          [ -n "$version" ] || { echo "::error file=Cargo.toml::Couldn't read the version"; exit 1; }
+          if [ "$REF_TYPE" = tag ]; then
+            tag=$REF_NAME
+            if [ "$tag" = "v$version" ]; then
+              label=$tag prerelease=false
+            elif [[ $tag == "v$version-"* ]]; then
+              label=${tag#"v$version-"} prerelease=true
+            else
+              echo "::error::Tag $tag doesn't match Cargo.toml version $version. Use v$version (or v$version-preview.N), or bump Cargo.toml and tag again."
+              exit 1
+            fi
+            # appimage.sh accepts letters, digits and . _ - in a label; so does a file name here.
+            [[ $label =~ ^[A-Za-z0-9._-]{1,40}$ ]] || { echo "::error::Tag label '$label' may use only letters, digits, . _ -"; exit 1; }
+            release=true
+          else
+            tag="v$version-dryrun" label=dryrun prerelease=true release=false
+          fi
+          {
+            echo "release=$release"
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "label=$label"
+            echo "prerelease=$prerelease"
+            echo "appimage=VibeConsole-${tag#v}-x86_64.AppImage"
+          } >>"$GITHUB_OUTPUT"
+          echo "Version $version, tag $tag, release $release, pre-release $prerelease"
+
+  packages:
+    name: .deb and .rpm (Debian 12 build, Ubuntu and Fedora install checks)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain from mise.toml
+        run: |
+          toolchain=$(sed -n 's/^rust = { *version = "\([^"]*\)".*/\1/p' mise.toml)
+          [ -n "$toolchain" ] || { echo "::error file=mise.toml::Couldn't read the pinned Rust version"; exit 1; }
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+          rustc --version
+      - name: Packaging tools (rpmbuild; podman comes with the runner)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends rpm
+          podman --version
+          rpmbuild --version
+      # Builds only the committed tree (git archive HEAD) and runs each package's --version in
+      # disposable Ubuntu 24.04 and Fedora 44 containers. No controller, keys or desktop.
+      - name: Build and check the packages
+        run: scripts/packages.sh 1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: |
+            target/packages/*.deb
+            target/packages/*.rpm
+          if-no-files-found: error
+          retention-days: 7
+
+  appimage:
+    name: AppImage (Ubuntu 22.04 build, Arch check)
+    needs: prepare
+    # 22.04 keeps the AppImage's glibc floor at 2.35, as on the v0.6.0 release.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    outputs:
+      glibc: ${{ steps.pack.outputs.glibc }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain from mise.toml
+        run: |
+          toolchain=$(sed -n 's/^rust = { *version = "\([^"]*\)".*/\1/p' mise.toml)
+          [ -n "$toolchain" ] || { echo "::error file=mise.toml::Couldn't read the pinned Rust version"; exit 1; }
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+          rustc --version
+      - name: Linux libraries (ALSA, udev)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libasound2-dev libudev-dev pkg-config
+          podman --version
+      # appimage.sh pins appimagetool and its runtime by SHA-256, builds the committed tree, then
+      # runs --version and --help in a disposable Arch container.
+      - id: pack
+        name: Build and check the AppImage
+        env:
+          LABEL: ${{ needs.prepare.outputs.label }}
+          WANT: ${{ needs.prepare.outputs.appimage }}
+        run: |
+          scripts/appimage.sh "$LABEL"
+          out=target/appimage
+          made=$(cd "$out" && ls VibeConsole-*-x86_64.AppImage)
+          [ "$(printf '%s\n' "$made" | wc -l)" = 1 ] || { echo "::error::Expected one AppImage, found: $made"; exit 1; }
+          mkdir -p dist
+          cp "$out/$made" "dist/$WANT"
+          glibc=$(readelf --version-info "$out/VibeConsole.AppDir/usr/bin/vibeconsole" \
+            | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+          glibc=${glibc#GLIBC_}
+          [ -n "$glibc" ] || { echo "::error::Couldn't read the AppImage's glibc floor"; exit 1; }
+          echo "glibc=$glibc" >>"$GITHUB_OUTPUT"
+          echo "dist/$WANT needs glibc $glibc or newer"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: appimage
+          path: dist/*.AppImage
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Draft the GitHub release
+    needs: [prepare, packages, appimage]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # only this job, and only to create or update a draft release
+    env:
+      RELEASE: ${{ needs.prepare.outputs.release }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      APPIMAGE: ${{ needs.prepare.outputs.appimage }}
+      GLIBC: ${{ needs.appimage.outputs.glibc }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # every tag and commit, for the notes
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          ls -l
+          sha256sum -- *.deb *.rpm *.AppImage >SHA256SUMS
+          cat SHA256SUMS
+      - name: Release notes
+        run: |
+          # A dry run has no tag: name the commit locally (never pushed) so the notes cover it.
+          if [ "$RELEASE" != true ]; then git tag "$TAG" HEAD; fi
+          deb=$(cd dist && ls -- *.deb) rpm=$(cd dist && ls -- *.rpm)
+          .github/scripts/release-notes.sh "$TAG" "$VERSION" "$deb" "$rpm" "$APPIMAGE" "$GLIBC" >notes.md
+          cat notes.md >>"$GITHUB_STEP_SUMMARY"
+      - name: Keep the dry-run files
+        if: needs.prepare.outputs.release != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: dry-run-release
+          path: |
+            dist/*
+            notes.md
+          retention-days: 7
+      # Draft only: a draft is visible to people with push access, and nobody gets it until
+      # it's published by hand. Re-running updates the draft; a published release is left alone.
+      - name: Create or update the draft release
+        if: needs.prepare.outputs.release == 'true'
+        run: |
+          if state=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [ "$state" != true ]; then
+              echo "::error::Release $TAG is already published; this run changes nothing. Delete it or tag a new version."
+              exit 1
+            fi
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --notes-file notes.md --title "VibeConsole ${TAG#v}" --prerelease="$PRERELEASE"
+            echo "Updated the draft release $TAG"
+          else
+            args=(--draft --verify-tag --title "VibeConsole ${TAG#v}" --notes-file notes.md)
+            [ "$PRERELEASE" = true ] && args+=(--prerelease)
+            gh release create "$TAG" "${args[@]}" dist/*
+            echo "Created the draft release $TAG"
+          fi
+          echo "Draft: $(gh release view "$TAG" --json url --jq .url)" >>"$GITHUB_STEP_SUMMARY"
