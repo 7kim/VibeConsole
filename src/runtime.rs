@@ -1085,7 +1085,7 @@ fn checklist(
                 .split_once('(')
                 .map(|(_, p)| p.trim_end_matches(')'))
                 .filter(|p| p.starts_with("Program"))
-                .map(|p| format!(" · {}", p.to_lowercase().replace("program", "program")))
+                .map(|p| format!(" · {}", p.to_lowercase()))
                 .unwrap_or_default();
             out.push(row("🟢", "Akai MPK mini 3", format!("connected{program}")));
         }
