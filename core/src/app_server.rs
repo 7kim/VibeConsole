@@ -145,9 +145,11 @@ pub fn kept(text: &str) -> Option<Value> {
     put(
         "error",
         // An error's text could quote the thread: only its code is kept.
-        (m["error"].is_object())
-            .then(|| json!({"message": format!("codex error {}", m["error"]["code"])}))
-            .unwrap_or(Value::Null),
+        if m["error"].is_object() {
+            json!({"message": format!("codex error {}", m["error"]["code"])})
+        } else {
+            Value::Null
+        },
     );
     let turn = |t: &Value| {
         json!({"id": t["id"], "status": t["status"], "durationMs": t["durationMs"]}).filter_null()

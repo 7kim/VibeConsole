@@ -2948,10 +2948,10 @@ pub fn apply_preset(config: &Config, preset: &Config) -> Config {
     {
         next.midi_active = None;
     }
-    if let Some(Lock::Profile(name)) = &next.lock {
-        if next.profile(name).is_none() {
-            next.lock = None;
-        }
+    if let Some(Lock::Profile(name)) = &next.lock
+        && next.profile(name).is_none()
+    {
+        next.lock = None;
     }
     next
 }
@@ -3655,16 +3655,16 @@ impl Config {
         // v7.8 ticket 25: a control's sound combo exists (so a used one can't be deleted).
         let profiles = self.profiles.iter().flat_map(|p| &p.mappings);
         for mapping in self.mappings.iter().chain(profiles) {
-            if let crate::actions::Action::SoundCombo(name) = &mapping.action {
-                if !self.sound_combos.iter().any(|c| c.name == *name) {
-                    // The name the user sees ("Bank A Pad 5"), never a raw note number.
-                    let control = Some(mapping.label.clone())
-                        .filter(|l| !l.is_empty())
-                        .unwrap_or_else(|| mapping.control.label());
-                    return Err(
-                        format!("{control} uses sound combo {name}, which doesn't exist").into(),
-                    );
-                }
+            if let crate::actions::Action::SoundCombo(name) = &mapping.action
+                && !self.sound_combos.iter().any(|c| c.name == *name)
+            {
+                // The name the user sees ("Bank A Pad 5"), never a raw note number.
+                let control = Some(mapping.label.clone())
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| mapping.control.label());
+                return Err(
+                    format!("{control} uses sound combo {name}, which doesn't exist").into(),
+                );
             }
         }
         Ok(())
@@ -4745,14 +4745,14 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         .iter()
         .chain(profiles.iter().flat_map(|p| p.mappings.iter()))
     {
-        if let crate::actions::Action::SavedSequence(name) = &mapping.action {
-            if !sequences.iter().any(|(n, _)| n == name) {
-                return Err(format!(
-                    "{} uses saved sequence {name}, which doesn't exist",
-                    mapping.control.label()
-                )
-                .into());
-            }
+        if let crate::actions::Action::SavedSequence(name) = &mapping.action
+            && !sequences.iter().any(|(n, _)| n == name)
+        {
+            return Err(format!(
+                "{} uses saved sequence {name}, which doesn't exist",
+                mapping.control.label()
+            )
+            .into());
         }
     }
     // v7.9 ticket 10: the old global mouse stick, in every program.
