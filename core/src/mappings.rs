@@ -1446,12 +1446,18 @@ fn emptied_by(config: &Config, names: &dyn Fn(&crate::actions::Action) -> bool) 
 /// v7.9 ticket 08 (ticket 09 reuses it): every assignment that names what `names` matches (a
 /// prompt, a sound combo): Default mappings in every program, app profiles' overrides and
 /// saved sequences' steps, including the controls of a sequence that would be left empty.
-pub fn uses_of(config: &Config, names: &dyn Fn(&crate::actions::Action) -> bool) -> Vec<String> {
+/// v7.9 ticket 55: `program` is the verified program (as Configure uses it), so Akai pads are
+/// named by their own name; `None` keeps the honest "unverified" label.
+pub fn uses_of(
+    config: &Config,
+    program: Option<&(u8, crate::feedback::Payload)>,
+    names: &dyn Fn(&crate::actions::Action) -> bool,
+) -> Vec<String> {
     let emptied = emptied_by(config, names);
     let gone = |a: &crate::actions::Action| {
         names(a) || matches!(a, crate::actions::Action::SavedSequence(n) if emptied.contains(n))
     };
-    let label = |m: &Mapping| format!("{} {}", program_label(m.context), m.name(None));
+    let label = |m: &Mapping| format!("{} {}", program_label(m.context), m.name(program));
     let mut uses = (config.mappings.iter())
         .filter(|m| gone(&m.action))
         .map(label)
@@ -1463,7 +1469,7 @@ pub fn uses_of(config: &Config, names: &dyn Fn(&crate::actions::Action) -> bool)
     (rest.profiles.iter_mut()).for_each(|p| p.mappings.retain(|m| !gone(&m.action)));
     // A dry run fails only where clear_uses' own save would; that names the stage.
     let next_gone = drop_steps(&mut rest, &|s| step_goes(s, &gone, &emptied), |m| {
-        m.name(None)
+        m.name(program)
     })
     .unwrap_or_default();
     for profile in &config.profiles {
@@ -5555,7 +5561,7 @@ mod tests {
         save_config(&path, &config).unwrap();
         let names = |a: &Action| a.prompt_files().contains(&"review");
         assert_eq!(
-            uses_of(&config, &names),
+            uses_of(&config, None, &names),
             [
                 "Program 1 Note ch10 #36 (Program 1 unverified)",
                 "sequence solo step 1"
@@ -5572,7 +5578,7 @@ mod tests {
             loaded.mappings.is_empty() && loaded.sequences.is_empty(),
             "{loaded:?}"
         );
-        assert!(uses_of(&loaded, &names).is_empty());
+        assert!(uses_of(&loaded, None, &names).is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 

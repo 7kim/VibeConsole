@@ -3832,7 +3832,7 @@ impl Terminal {
                         .iter()
                         .take(m)
                         .map(|(name, _)| {
-                            preview_prompt_sequence_delete(config, name)
+                            preview_prompt_sequence_delete(config, None, name)
                                 .ok()
                                 .map(|(_, uses)| uses.len())
                         })
@@ -7214,7 +7214,7 @@ impl Terminal {
         let names = |a: &crate::actions::Action| {
             (a.prompt_files().iter()).any(|f| used.iter().any(|(u, _)| u == f))
         };
-        let cleared = mappings::uses_of(&config, &names).len();
+        let cleared = mappings::uses_of(&config, None, &names).len();
         // Review of ticket 270: a use-up undone leaves no undo step for what never happened.
         let history = mappings::history(&self.path);
         let unrecord = || {
@@ -13936,7 +13936,7 @@ fn delete_combo(
 ) -> Result<()> {
     let gone = crate::actions::Action::SoundCombo(name.into());
     let names = |a: &crate::actions::Action| *a == gone;
-    let users = mappings::uses_of(&config, &names);
+    let users = mappings::uses_of(&config, ui.program().as_ref(), &names);
     if !confirm_delete(ui, path, &config, &names, "sound combo", name, &users)? {
         return Ok(());
     }
@@ -14107,7 +14107,7 @@ fn preset_uses(
     let mut main = config.clone();
     main.mappings.clear();
     main.profiles.clear();
-    let own = mappings::uses_of(&main, names);
+    let own = mappings::uses_of(&main, None, names);
     let mut found = Vec::new();
     for file in preset_files(&dir) {
         let name = file.trim_end_matches(PROGRAM).trim_end_matches(".preset");
@@ -14115,7 +14115,7 @@ fn preset_uses(
             Ok(mut preset) => {
                 preset.sequences = config.sequences.clone();
                 preset.step_sequences = config.step_sequences.clone();
-                let mut uses = mappings::uses_of(&preset, names);
+                let mut uses = mappings::uses_of(&preset, None, names);
                 uses.retain(|used| !own.contains(used));
                 if !uses.is_empty() {
                     found.push(format!("preset {name}: {}", uses.join(", ")));
@@ -18678,7 +18678,7 @@ fn confirm_delete(
 fn delete_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Result<bool> {
     let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
     let names = |a: &crate::actions::Action| a.prompt_files().contains(&name);
-    let users = mappings::uses_of(&config, &names);
+    let users = mappings::uses_of(&config, ui.program().as_ref(), &names);
     if !confirm_delete(ui, path, &config, &names, "prompt", name, &users)? {
         return Ok(false);
     }
@@ -21187,11 +21187,12 @@ fn saved_sequences_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
 /// Build Delete's exact list of affected controls and steps along with its proposed config.
 fn preview_prompt_sequence_delete(
     config: &mappings::Config,
+    program: Option<&(u8, crate::feedback::Payload)>,
     name: &str,
 ) -> Result<(mappings::Config, Vec<String>)> {
     use crate::actions::{Action, Step};
     let names = |action: &Action| matches!(action, Action::SavedSequence(n) if n == name);
-    let mut users = mappings::uses_of(config, &names);
+    let mut users = mappings::uses_of(config, program, &names);
     let mut next = config.clone();
     mappings::clear_uses(&mut next, &names).map_err(stage("validation"))?;
     let sends = |step: &Step| matches!(step, Step::NextPrompt(n) if n == name);
@@ -21302,7 +21303,8 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 // sequence in one atomic save.
                 let gone = Action::SavedSequence(name.clone());
                 let names = |a: &Action| *a == gone;
-                let (next, users) = preview_prompt_sequence_delete(&config, &name)?;
+                let (next, users) =
+                    preview_prompt_sequence_delete(&config, ui.program().as_ref(), &name)?;
                 if !confirm_delete(ui, path, &config, &names, "sequence", &name, &users)? {
                     return Ok(());
                 }
@@ -40720,6 +40722,52 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 55: with the program verified, Delete's list names an Akai pad by its own
+    /// name, as Configure does; without it, the list keeps the honest unverified label (above).
+    #[test]
+    fn delete_lists_akai_pads_by_name_on_a_verified_program() {
+        use crate::actions::{Action, Target};
+        use Key::*;
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-uses-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mappings.tsv");
+        let (context, program) = recorded_program();
+        let send = Action::Prompt {
+            file: "plan".into(),
+            target: Target::Agent("claude".into()),
+            enter: true,
+        };
+        let pad = mappings::pad_controls(&program)[0].unwrap(); // Bank A Pad 1
+        let mut config = mappings::Config::default();
+        config.sequences = vec![("notes".into(), vec![send])];
+        let mut m = Mapping::new_action(
+            pad,
+            mappings::Input::Pad,
+            Action::SavedSequence("notes".into()),
+        )
+        .unwrap();
+        m.context = context;
+        config.mappings = vec![m];
+        mappings::save_config(&path, &config).unwrap();
+        let before = config_bytes(&path);
+        // notes -> Delete -> Cancel -> Back.
+        let mut ui = Script {
+            keys: [Enter, Down, Down, Enter, Enter, Escape].into(),
+            context,
+            program: Some((context, program)),
+            ..Default::default()
+        };
+        saved_sequences_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        let used = ui.screens.iter().find(|s| s.contains("Used by")).unwrap();
+        assert!(used.contains("Used by: Program 2 Bank A Pad 1."), "{used}");
+        assert!(!used.contains("unverified"), "{used}");
+        assert_eq!(config_bytes(&path), before, "Cancel changes nothing");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7 ticket 103: an action's result ("Restored …") is a notice, never "Error:"; only a
     /// failure is the error, and the next success or a profile switch replaces it.
     #[test]
@@ -49775,7 +49823,7 @@ mod tests {
         });
         mappings::save_config(&path, &config).unwrap();
         let config = mappings::load_config(&path).unwrap();
-        let uses = mappings::uses_of(&config, &|a: &Action| *a == review);
+        let uses = mappings::uses_of(&config, None, &|a: &Action| *a == review);
         assert_eq!(uses.len(), 12);
         let before = config_bytes(&path);
         // review › Delete › See every use (12), scrolled to its end › Back › Cancel › leave.
@@ -49833,9 +49881,11 @@ mod tests {
             mappings: on_pads(36..48),
         });
         mappings::save_config(&path, &config).unwrap();
-        let uses = mappings::uses_of(&mappings::load_config(&path).unwrap(), &|a: &Action| {
-            *a == review
-        });
+        let uses = mappings::uses_of(
+            &mappings::load_config(&path).unwrap(),
+            None,
+            &|a: &Action| *a == review,
+        );
         assert_eq!(uses.len(), 12);
         let files = |dir: &Path| {
             let mut files = (std::fs::read_dir(dir).into_iter().flatten())
@@ -50008,7 +50058,7 @@ mod tests {
         ];
         mappings::save_config(&path, &config).unwrap();
         let config = mappings::load_config(&path).unwrap();
-        let uses = mappings::uses_of(&config, &|a: &Action| *a == headset);
+        let uses = mappings::uses_of(&config, None, &|a: &Action| *a == headset);
         assert_eq!(uses.len(), 2);
         let before = config_bytes(&path);
         // headset › Delete › Cancel › Back.
