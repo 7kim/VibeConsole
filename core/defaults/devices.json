@@ -1,6 +1,7 @@
 {
-  "version": 11,
+  "version": 12,
   "midi_devices": [],
+  "button_devices": [],
   "midi_active": null,
   "hard_press": {},
   "idle": {
