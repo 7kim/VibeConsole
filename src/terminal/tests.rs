@@ -35,6 +35,20 @@ fn config_bytes(path: &Path) -> Vec<u8> {
         .flat_map(|f| std::fs::read(path.with_file_name(f)).unwrap_or_default())
         .collect()
 }
+/// Makes every config save next to `path` fail at its first step, staging. A read-only
+/// folder does that only for a normal user (root writes into it anyway), so each file's
+/// staging name is taken by a folder: the save's own create-new then fails for anyone.
+fn block_config_saves(path: &Path) {
+    for file in vibeconsole_core::config::FILES {
+        std::fs::create_dir(path.with_file_name(format!("{file}.tmp"))).unwrap();
+    }
+}
+/// Lets config saves next to `path` stage again.
+fn unblock_config_saves(path: &Path) {
+    for file in vibeconsole_core::config::FILES {
+        std::fs::remove_dir(path.with_file_name(format!("{file}.tmp"))).unwrap();
+    }
+}
 /// The saved config as TSV records (v7.7 ticket 197: rebuilt from the JSON files, as
 /// `mappings.tsv` is no longer written), for tests that look for a record.
 fn saved_text(path: &Path) -> String {
@@ -12096,11 +12110,13 @@ fn sequence_step_edits_stay_in_the_sequence_until_update_prompt() {
         b"Saved plan.\n"
     );
     assert!(!prompts.join(".plan.sequence-edit").exists());
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&prompts, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // The prompt's write fails (a folder takes its staging name, so also for root, which
+    // writes into a read-only folder anyway).
+    let staging = prompts.join("plan.vibeconsole-tmp");
+    std::fs::create_dir(&staging).unwrap();
     let keys = [vec![Enter], vec![Down; 5], vec![Enter, Down, Enter]].concat();
     let (result, _) = run(keys, &own, false);
-    std::fs::set_permissions(&prompts, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_dir(&staging).unwrap();
     assert!(result.unwrap_err().to_string().contains("file I/O"));
     assert_eq!(
         std::fs::read(prompts.join("plan")).unwrap(),
@@ -16092,7 +16108,6 @@ fn a_saved_sequence_rename_follows_its_pads() {
 fn deleting_a_saved_sequence_in_use_lists_asks_and_clears_every_use() {
     use crate::actions::{Action, Target};
     use Key::*;
-    use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("vibeconsole-seq-uses-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -16137,9 +16152,9 @@ fn deleting_a_saved_sequence_in_use_lists_asks_and_clears_every_use() {
         keys: keys.into(),
         ..Default::default()
     };
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    block_config_saves(&path);
     let ran = saved_sequences_menu(&mut ui, &path);
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    unblock_config_saves(&path);
     ran.unwrap();
     assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
     let shown = |ui: &Script, text: &str| ui.screens.iter().any(|s| s.contains(text));
@@ -24245,7 +24260,6 @@ fn single_use_is_picked_when_writing_and_done_restores_prompts() {
 #[test]
 fn single_use_switches_on_and_off_from_a_prompts_menu() {
     use Key::*;
-    use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("vibeconsole-once-switch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("prompts")).unwrap();
@@ -24277,9 +24291,9 @@ fn single_use_switches_on_and_off_from_a_prompts_menu() {
     ui.keys = [&[Enter][..], &switch, &[Enter, Escape, Escape]]
         .concat()
         .into();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    block_config_saves(&path);
     let ran = prompts_menu(&mut ui, &path);
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    unblock_config_saves(&path);
     ran.unwrap();
     assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
     assert_eq!(config_bytes(&path), before);
@@ -24362,7 +24376,6 @@ fn single_use_refuses_a_gone_prompt_and_keeps_another_writers_save() {
 #[test]
 fn single_use_switches_on_a_prompts_edit_page() {
     use Key::*;
-    use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("vibeconsole-once-edit-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("prompts")).unwrap();
@@ -24419,9 +24432,9 @@ fn single_use_switches_on_a_prompts_edit_page() {
     ]
     .concat()
     .into();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    block_config_saves(&path);
     let ran = prompts_menu(&mut ui, &path);
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    unblock_config_saves(&path);
     ran.unwrap();
     assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
     assert!(
@@ -24473,7 +24486,6 @@ fn a_done_notes_edit_page_has_no_single_use_switch() {
 fn deleting_a_prompt_in_use_lists_asks_and_clears_every_use() {
     use crate::actions::{Action, Target};
     use Key::*;
-    use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("vibeconsole-prompt-uses-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let prompts = dir.join("prompts");
@@ -24516,9 +24528,9 @@ fn deleting_a_prompt_in_use_lists_asks_and_clears_every_use() {
         keys: keys.into(),
         ..Default::default()
     };
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    block_config_saves(&path);
     let ran = prompts_menu(&mut ui, &path);
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    unblock_config_saves(&path);
     ran.unwrap();
     assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
     let shown = |ui: &Script, text: &str| ui.screens.iter().any(|s| s.contains(text));

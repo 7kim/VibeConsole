@@ -3616,12 +3616,17 @@ mod tests {
         let mut perms = fs::metadata(&dir).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o500);
         fs::set_permissions(&dir, perms.clone()).unwrap();
-        let result = mappings::load_config(&path);
+        // (Skipped when the tests run as root, which can write into a read-only folder.)
+        let writable = fs::File::create(dir.join("probe")).is_ok();
+        let _ = fs::remove_file(dir.join("probe"));
+        let result = (!writable).then(|| mappings::load_config(&path));
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
         fs::set_permissions(&dir, perms).unwrap();
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("config move from mappings.tsv"), "{error}");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), before);
+        if let Some(result) = result {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("config move from mappings.tsv"), "{error}");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), before);
+        }
     }
 
     /// Lights that differ from the shipped ones in every part.
