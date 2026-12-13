@@ -1,0 +1,271 @@
+//! Wispr Flow dictation: starting or repairing Flow against VibeConsole's keyboard, the
+//! login service's rescue when Flow work ends without it (v7.7 tickets 214, 241, 242), and
+//! the Start Wispr Flow setting.
+//!
+//! The fields are private, so the rules live here: one Flow job at a time, at most one
+//! automatic repair until Flow is started by hand, and the `doctor` note kept in step with
+//! what was last learned. `Terminal` does the pausing, resuming and showing.
+
+use super::FLOW_DEAF;
+use crate::Result;
+use std::path::{Path, PathBuf};
+
+pub(super) struct Dictation {
+    /// A Flow request is running; output stays paused until it ends.
+    pending: bool,
+    /// Return to running once it ends (the session was running when it began).
+    resume: bool,
+    /// The last Flow request failed.
+    failed: bool,
+    /// v7.7 ticket 214: the login service resumes without Flow having the keyboard: why.
+    rescue: Option<String>,
+    /// v7.7 ticket 241: one automatic repair is due; `auto_repaired` stops a second one until
+    /// Flow is started by hand.
+    repair_due: bool,
+    auto_repaired: bool,
+    /// The Start Wispr Flow with VibeConsole setting, from the config.
+    start_enabled: bool,
+    /// Startup found Wispr Flow isn't installed.
+    missing: bool,
+    /// How Flow is asked about. Tests swap these through `cfg(test)` setters below.
+    hears: fn(&Path) -> Result<bool>,
+    installed: fn() -> Result<bool>,
+    running: fn() -> Result<bool>,
+    /// Where the service notes for `doctor` that Flow can't hear the keyboard (tests: a
+    /// temporary folder, or None).
+    marker: Option<PathBuf>,
+}
+
+/// What a cancel found.
+pub(super) enum Cancelled {
+    /// No Flow request was running.
+    Nothing,
+    /// The login service resumes once the work has stopped (no one is there to select Run).
+    Resumes,
+    /// Output stays paused until Run.
+    Paused,
+}
+
+impl Default for Dictation {
+    fn default() -> Self {
+        Self {
+            pending: false,
+            resume: false,
+            failed: false,
+            rescue: None,
+            repair_due: false,
+            auto_repaired: false,
+            start_enabled: true,
+            missing: false,
+            #[cfg(not(test))]
+            hears: crate::actions::flow_hears,
+            #[cfg(test)]
+            hears: |_| Err("not checked in tests".into()),
+            #[cfg(not(test))]
+            installed: crate::actions::flow_installed,
+            #[cfg(test)]
+            installed: || Ok(false),
+            #[cfg(not(test))]
+            running: crate::actions::flow_running,
+            #[cfg(test)]
+            running: || Ok(false),
+            #[cfg(not(test))]
+            marker: crate::status::state_dir()
+                .ok()
+                .map(|d| d.join(super::FLOW_MARKER)),
+            #[cfg(test)]
+            marker: None,
+        }
+    }
+}
+
+impl Dictation {
+    pub fn pending(&self) -> bool {
+        self.pending
+    }
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+    pub fn start_enabled(&self) -> bool {
+        self.start_enabled
+    }
+    pub fn set_start_enabled(&mut self, on: bool) {
+        self.start_enabled = on;
+    }
+    pub fn missing(&self) -> bool {
+        self.missing
+    }
+    pub fn set_missing(&mut self) {
+        self.missing = true;
+    }
+    /// v7.9 ticket 33: whether Wispr Flow is running.
+    pub fn running(&self) -> Result<bool> {
+        (self.running)()
+    }
+
+    /// v7.7 ticket 241: a repair started by hand allows one automatic repair again.
+    pub fn allow_auto_repair(&mut self) {
+        self.auto_repaired = false;
+    }
+    /// A Flow request was submitted; `resume` when the session was running.
+    pub fn started(&mut self, resume: bool) {
+        self.pending = true;
+        self.resume = resume;
+        self.failed = false;
+    }
+    /// The Flow request ended. When it failed under the login service, output resumes
+    /// anyway and the failure is kept as the error.
+    pub fn finished(&mut self, ok: bool, service: bool) {
+        self.pending = false;
+        self.failed = !ok;
+        if ok {
+            self.mark(None); // ticket 214: Flow hears the keyboard again
+        }
+        if !ok && self.resume && service {
+            self.rescue = Some("Flow repair failed".into());
+        } else {
+            self.resume &= ok;
+        }
+    }
+    /// The running Flow request was cancelled (pause or Esc).
+    pub fn cancel(&mut self, service: bool) -> Cancelled {
+        let rescue = self.pending && self.resume && service;
+        let found = if rescue {
+            self.rescue = Some("Flow work cancelled".into());
+            Cancelled::Resumes
+        } else if self.pending {
+            Cancelled::Paused
+        } else {
+            Cancelled::Nothing
+        };
+        self.pending = false;
+        self.resume &= rescue;
+        found
+    }
+
+    /// Output should return to running now: the request ended and the session was running.
+    pub fn resume_due(&self) -> bool {
+        self.resume && !self.pending
+    }
+    /// Ends the wait to resume. Returns why Flow work ended without the keyboard, if it did.
+    pub fn take_resume(&mut self) -> Option<String> {
+        self.resume = false;
+        self.rescue.take()
+    }
+
+    /// v7.7 ticket 241: one automatic repair is waiting for output to resume.
+    pub fn repair_due(&self) -> bool {
+        self.repair_due
+    }
+    /// The automatic repair is starting: it isn't due any more.
+    pub fn repair_starting(&mut self) {
+        self.repair_due = false;
+    }
+    /// The automatic repair was tried; no other until Flow is started by hand.
+    pub fn repaired_automatically(&mut self) {
+        self.auto_repaired = true;
+    }
+
+    /// v7.7 ticket 214: after a service resume, whether Flow's helper has `node` open, as
+    /// the sentence the resume line ends with (asked, never assumed). A "can't hear" is kept
+    /// for `doctor` and, when Flow is installed, makes the one automatic repair due.
+    pub fn check_after_rescue(&mut self, node: Option<&Path>, why: &str) -> String {
+        let hears = node.map_or(Err("no keyboard yet".into()), |n| (self.hears)(n));
+        let flow = match &hears {
+            Ok(true) => "Flow has VibeConsole's keyboard".to_owned(),
+            Ok(false) => FLOW_DEAF.to_owned(),
+            Err(e) => format!("Whether Flow hears VibeConsole's keyboard is unknown: {e}"),
+        };
+        // v7.7 ticket 241: one automatic repair, only when Flow is installed and the check
+        // said it can't hear (never when the check failed), and not after an automatic one.
+        if matches!(hears, Ok(false)) && !self.auto_repaired && (self.installed)().unwrap_or(false)
+        {
+            self.repair_due = true;
+        }
+        match hears {
+            Ok(false) => self.mark(Some(&format!(
+                "{FLOW_DEAF} (the login service, after: {why}); select Start or repair Wispr Flow"
+            ))),
+            Ok(true) => self.mark(None),
+            Err(_) => {}
+        }
+        flow
+    }
+
+    /// Keep (Some) or clear the note `doctor` shows about Flow.
+    fn mark(&self, text: Option<&str>) {
+        if let Some(marker) = &self.marker {
+            let _ = match text {
+                Some(text) => crate::actions::write_atomic(marker, &format!("{text}\n")),
+                None => std::fs::remove_file(marker).or(Ok(())),
+            };
+        }
+    }
+    /// v7.7 ticket 242: the note `doctor` lists, if one is kept.
+    pub fn note(&self) -> Option<String> {
+        let note = std::fs::read_to_string(self.marker.as_ref()?).ok()?;
+        Some(note.trim().to_owned()).filter(|n| !n.is_empty())
+    }
+}
+
+/// Tests: fake what the real system would answer, and set up states directly.
+#[cfg(test)]
+impl Dictation {
+    pub fn fake_hears(&mut self, hears: fn(&Path) -> Result<bool>) {
+        self.hears = hears;
+    }
+    pub fn fake_installed(&mut self, installed: fn() -> Result<bool>) {
+        self.installed = installed;
+    }
+    pub fn fake_running(&mut self, running: fn() -> Result<bool>) {
+        self.running = running;
+    }
+    pub fn set_marker(&mut self, marker: PathBuf) {
+        self.marker = Some(marker);
+    }
+    pub fn set_pending(&mut self, pending: bool) {
+        self.pending = pending;
+    }
+    pub fn auto_repaired(&self) -> bool {
+        self.auto_repaired
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// v7.7 ticket 214: a cancel under the login service still resumes, with why; at a
+    /// terminal, output stays paused until Run.
+    #[test]
+    fn a_cancel_resumes_only_under_the_service() {
+        let mut flow = Dictation::default();
+        flow.started(true);
+        assert!(matches!(flow.cancel(true), Cancelled::Resumes));
+        assert!(flow.resume_due());
+        assert_eq!(flow.take_resume().as_deref(), Some("Flow work cancelled"));
+        flow.started(true);
+        assert!(matches!(flow.cancel(false), Cancelled::Paused));
+        assert!(!flow.resume_due());
+        assert!(matches!(flow.cancel(false), Cancelled::Nothing));
+    }
+
+    /// v7.7 ticket 241: Flow can't hear and is installed: one automatic repair, and no
+    /// second until a repair is started by hand.
+    #[test]
+    fn one_automatic_repair_until_started_by_hand() {
+        let mut flow = Dictation::default();
+        flow.fake_hears(|_| Ok(false));
+        flow.fake_installed(|| Ok(true));
+        let node = Path::new("/dev/input/event9");
+        assert_eq!(flow.check_after_rescue(Some(node), "test"), FLOW_DEAF);
+        assert!(flow.repair_due());
+        flow.repair_starting();
+        flow.repaired_automatically();
+        flow.check_after_rescue(Some(node), "test");
+        assert!(!flow.repair_due(), "not a second time");
+        flow.allow_auto_repair();
+        flow.check_after_rescue(Some(node), "test");
+        assert!(flow.repair_due());
+    }
+}
