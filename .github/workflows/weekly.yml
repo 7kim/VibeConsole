@@ -1,0 +1,83 @@
+# Weekly early warning: things that can break VibeConsole without anyone changing its code.
+#
+# Runs Thursday 23:41 UTC = Friday 03:41 Dubai, so the result is waiting for Friday's 06:07
+# code review and the weekend is free to act on it. GitHub cron is UTC and can start late.
+# A red run here doesn't block anything; it shows what's coming before it lands on master.
+name: Weekly canary
+
+on:
+  schedule:
+    - cron: "41 23 * * 4"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weekly-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  audit:
+    name: Security advisories (cargo audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-rust
+        with:
+          system-libs: "false"
+      - run: cargo install cargo-audit --locked
+      # Checks Cargo.lock against the RustSec advisory database.
+      - run: cargo audit
+
+  canary:
+    name: Canary (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The next Rust releases, against today's Cargo.lock.
+          - name: stable Rust
+            toolchain: stable
+            update: false
+          - name: beta Rust
+            toolchain: beta
+            update: false
+          # Today's pinned Rust, with every dependency at its newest semver-compatible version:
+          # what `cargo update` would bring in.
+          - name: newest dependencies
+            toolchain: ""
+            update: true
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: clippy
+      - name: Update dependencies
+        if: matrix.update
+        run: cargo update --verbose
+      - name: Private runtime folder (XDG_RUNTIME_DIR)
+        run: |
+          dir="$RUNNER_TEMP/xdg-runtime"
+          mkdir -p "$dir"
+          chmod 700 "$dir"
+          echo "XDG_RUNTIME_DIR=$dir" >>"$GITHUB_ENV"
+      - name: Build
+        run: cargo build --workspace
+      - name: Test
+        run: |
+          umask 022
+          cargo test --workspace
+      # New toolchains bring new lints: list them early, without failing the run on them.
+      - name: Clippy (report only)
+        if: matrix.toolchain != ''
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets

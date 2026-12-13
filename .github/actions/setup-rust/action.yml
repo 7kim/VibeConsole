@@ -1,0 +1,68 @@
+name: Set up Rust for VibeConsole
+description: >
+  Installs the Rust toolchain that mise.toml pins (or another one for canaries), the Linux
+  libraries the crates link against, and the cargo cache.
+inputs:
+  toolchain:
+    description: Toolchain to install. Empty means the version pinned in mise.toml.
+    required: false
+    default: ""
+  components:
+    description: Extra rustup components, comma separated.
+    required: false
+    default: ""
+  system-libs:
+    description: Install libasound2-dev and libudev-dev (needed by alsa-sys via midir, and libudev-sys via gilrs).
+    required: false
+    default: "true"
+  cache:
+    description: Use Swatinem/rust-cache.
+    required: false
+    default: "true"
+outputs:
+  toolchain:
+    description: The toolchain that was installed.
+    value: ${{ steps.pick.outputs.toolchain }}
+runs:
+  using: composite
+  steps:
+    - id: pick
+      name: Pick the toolchain (mise.toml is the one source of truth)
+      shell: bash
+      env:
+        WANTED: ${{ inputs.toolchain }}
+      run: |
+        toolchain="$WANTED"
+        if [ -z "$toolchain" ]; then
+          toolchain="$(sed -n 's/^rust = { *version = "\([^"]*\)".*/\1/p' mise.toml)"
+        fi
+        if [ -z "$toolchain" ]; then
+          echo "::error file=mise.toml::Couldn't read the pinned Rust version from mise.toml"
+          exit 1
+        fi
+        echo "toolchain=$toolchain" >>"$GITHUB_OUTPUT"
+        echo "Rust toolchain: $toolchain"
+
+    - name: Install the toolchain
+      shell: bash
+      env:
+        TOOLCHAIN: ${{ steps.pick.outputs.toolchain }}
+        COMPONENTS: ${{ inputs.components }}
+      run: |
+        args=(--profile minimal)
+        if [ -n "$COMPONENTS" ]; then args+=(--component "$COMPONENTS"); fi
+        rustup toolchain install "$TOOLCHAIN" "${args[@]}"
+        rustup default "$TOOLCHAIN"
+        rustc --version
+        cargo --version
+
+    - name: Install Linux libraries (ALSA, udev)
+      if: inputs.system-libs == 'true'
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config
+
+    - name: Cargo cache
+      if: inputs.cache == 'true'
+      uses: Swatinem/rust-cache@v2
