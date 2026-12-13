@@ -1659,11 +1659,9 @@ fn orca_doctor(
                 _ if live.is_none() => {
                     "Orca unavailable: no answer from `orca worktree ps --json`".to_owned()
                 }
-                Some(OrcaPlace::Live(pane, _)) => format!(
-                    "live in {} ({})",
-                    pane.workspace,
-                    crate::terminal::state_word(pane.state)
-                ),
+                Some(OrcaPlace::Live(pane, _)) => {
+                    format!("live in {} ({})", pane.workspace, pane.state.label())
+                }
                 Some(OrcaPlace::NotRunning) => format!("not running (no live {kind} pane in Orca)"),
                 Some(OrcaPlace::OtherFolder(workspaces)) => format!(
                     "running only in another folder: {} (its folder is {})",

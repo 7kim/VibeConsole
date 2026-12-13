@@ -54,7 +54,7 @@ fn help(color: bool) -> String {
             text.to_string()
         }
     };
-    let states = status::STATES.join("|");
+    let states = status::STATES.map(status::AgentState::as_str).join("|");
     let sections: [(&str, Vec<(&str, String)>); 6] = [
         (
             "SESSION",
@@ -704,7 +704,7 @@ mod tests {
             assert!(plain.contains(command), "{command} missing from help");
         }
         for state in crate::status::STATES {
-            assert!(plain.contains(state), "{state} missing from help");
+            assert!(plain.contains(state.as_str()), "{state} missing from help");
         }
         assert!(!plain.contains('\x1b'));
         assert!(super::help(true).contains("\x1b[1mUSAGE\x1b[0m"));
