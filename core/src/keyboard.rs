@@ -1369,10 +1369,9 @@ impl Output {
                         .next()
                         .transpose()
                         .map_err(crate::staged("keyboard output"))?
+                        && path.exists()
                     {
-                        if path.exists() {
-                            break path;
-                        }
+                        break path;
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}

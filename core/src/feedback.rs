@@ -784,14 +784,14 @@ impl Controller {
             // with VibeConsole's own feedback (e.g. after a lost link) and otherwise equal to
             // exactly one stored program: select that program, as /prog-select does, and read
             // back; it is adopted below only if it now matches exactly.
-            if follow && expected.is_none() && identify_program(&original, &programs).is_none() {
-                if let Some(context) = own_fields_match(&original, &programs) {
-                    if transport.select_stored(context + 1).is_ok() {
-                        if let Ok(again) = transport.read() {
-                            original = again;
-                        }
-                    }
-                }
+            if follow
+                && expected.is_none()
+                && identify_program(&original, &programs).is_none()
+                && let Some(context) = own_fields_match(&original, &programs)
+                && transport.select_stored(context + 1).is_ok()
+                && let Ok(again) = transport.read()
+            {
+                original = again;
             }
             if expected.is_some_and(|expected| expected != original) {
                 let _ = sender.send(Notice::Failed("RAM changed since verified selection; select /prog-select again; no update sent".into()));

@@ -2953,11 +2953,10 @@ impl Pad {
                     ..,
                 ),
             ) = (reports.as_mut(), raw.event)
+                && crate::ours(gilrs.gamepad(raw.id).os_name())
+                && reports.last() != Some(&raw.time)
             {
-                if crate::ours(gilrs.gamepad(raw.id).os_name()) && reports.last() != Some(&raw.time)
-                {
-                    reports.push(raw.time);
-                }
+                reports.push(raw.time);
             }
             let event = if matches!(
                 trigger_motion(raw.event),

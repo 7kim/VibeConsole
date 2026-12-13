@@ -484,15 +484,15 @@ pub fn playwright(
         )
         .into());
     }
-    if let Playwright::Script(name) = action {
-        if !folder.join(format!("{name}.spec.ts")).is_file() {
-            return Err(format!(
-                "{}: no {name}.spec.ts in {}",
-                action.label(),
-                folder.display()
-            )
-            .into());
-        }
+    if let Playwright::Script(name) = action
+        && !folder.join(format!("{name}.spec.ts")).is_file()
+    {
+        return Err(format!(
+            "{}: no {name}.spec.ts in {}",
+            action.label(),
+            folder.display()
+        )
+        .into());
     }
     let argv = action.argv();
     let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
@@ -2442,7 +2442,7 @@ pub fn t3_keys(json: &str, command: &str) -> Result<Vec<String>> {
     if plus {
         keys.extend(["Shift".to_owned(), "Equal".to_owned()]);
     }
-    Ok(crate::mappings::parse_shortcut(&keys.join("+"))?)
+    crate::mappings::parse_shortcut(&keys.join("+"))
 }
 
 /// v7 ticket 19: a free Ctrl+Alt key for a T3 command that has none, in T3's notation
@@ -3185,10 +3185,11 @@ fn entry_fields(text: &str) -> std::collections::HashMap<&str, &str> {
     for line in text.lines().map(str::trim) {
         if line.starts_with('[') {
             entry = line == "[Desktop Entry]";
-        } else if entry && !line.starts_with('#') {
-            if let Some((k, v)) = line.split_once('=') {
-                values.insert(k.trim(), v.trim());
-            }
+        } else if entry
+            && !line.starts_with('#')
+            && let Some((k, v)) = line.split_once('=')
+        {
+            values.insert(k.trim(), v.trim());
         }
     }
     values
@@ -3217,7 +3218,7 @@ fn terminal_argv(texts: &[&str], tail: &[&str]) -> Option<Vec<String>> {
         }
         let mut argv = vec![program.to_string()];
         match fields.get("X-ExecArg") {
-            Some(arg) if arg.is_empty() => {}
+            Some(&"") => {}
             Some(arg) => argv.push(arg.to_string()),
             None => argv.push("-e".into()),
         }
@@ -3367,13 +3368,12 @@ fn ensure_agent(
                  tmux: &mut dyn FnMut(&[&str]) -> Result<std::process::Output>|
      -> Result<Option<String>> {
         let dir = config.agent_directory(agent)?;
-        if let Some(dir) = &dir {
-            if !Path::new(dir).is_dir() {
-                return Err(format!(
-                    "agent directory {dir} is missing; fix it in Settings or Agents"
-                )
-                .into());
-            }
+        if let Some(dir) = &dir
+            && !Path::new(dir).is_dir()
+        {
+            return Err(
+                format!("agent directory {dir} is missing; fix it in Settings or Agents").into(),
+            );
         }
         let args = agent_tmux_args(
             session,
@@ -3649,7 +3649,7 @@ fn grouped(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -3892,6 +3892,12 @@ pub struct Dispatcher {
     busy: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }
+impl Default for Dispatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Dispatcher {
     pub fn with(
         run: impl FnMut(&Action, Option<&Path>, &dyn Fn() -> bool) -> Result<String> + Send + 'static,
@@ -3991,10 +3997,10 @@ impl Dispatcher {
         }
         let sequence = matches!(action, Action::Sequence(_))
             .then(|| format!("{}{}", if own { "own:" } else { "" }, action.encode()));
-        if let Some(key) = &sequence {
-            if !self.sequences.lock().unwrap().insert(key.clone()) {
-                return Ok(()); // already queued or running: re-press ignored
-            }
+        if let Some(key) = &sequence
+            && !self.sequences.lock().unwrap().insert(key.clone())
+        {
+            return Ok(()); // already queued or running: re-press ignored
         }
         self.requests
             .try_send(Job {
@@ -4264,7 +4270,7 @@ fn perform(
             action,
             &playwright_dir()?,
             |p| crate::emulated().is_some() || on_path(p),
-            |window, dir, argv| show_program(window, dir, argv),
+            show_program,
         ),
         Action::System(action) => system(
             action,

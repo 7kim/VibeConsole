@@ -1085,7 +1085,7 @@ fn checklist(
                 .split_once('(')
                 .map(|(_, p)| p.trim_end_matches(')'))
                 .filter(|p| p.starts_with("Program"))
-                .map(|p| format!(" · {}", p.to_lowercase().replace("program", "program")))
+                .map(|p| format!(" · {}", p.to_lowercase()))
                 .unwrap_or_default();
             out.push(row("🟢", "Akai MPK mini 3", format!("connected{program}")));
         }
@@ -1376,7 +1376,7 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
         }
         "doctor" => {
             let mut out: Vec<String> = Vec::new();
-            out.push(format!("{}", crate::version()));
+            out.push(crate::version().to_string());
             out.push(format!(
                 "Session: {} / {}",
                 std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
@@ -1388,7 +1388,7 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 .custom_flags(libc::O_NONBLOCK)
                 .open("/dev/uinput")
             {
-                Ok(_) => out.push(format!("uinput read/write: ready (no keyboard created)")),
+                Ok(_) => out.push("uinput read/write: ready (no keyboard created)".to_string()),
                 Err(e) => out.push(format!(
                     "uinput permission/device failure: {e}; see README permission commands"
                 )),
@@ -1403,7 +1403,7 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
             out.push(crate::wake::line(
                 controllers.as_ref().map(|_| ()).map_err(Clone::clone),
             ));
-            out.push(format!("{}", crate::gamepad::headset()));
+            out.push(crate::gamepad::headset().to_string());
             // v7.9 tickets 278, 290: whether the password-free switch runs the installed
             // VibeConsole, whichever build asks.
             out.push(crate::gamepad::driver_helper_line(
@@ -1510,12 +1510,10 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     None => (light_switches(false, &Default::default())[index].0, None),
                 };
                 let (line, problem) = light_check(label, on, found);
-                out.push(format!("{line}"));
+                out.push(line.to_string());
                 light_problems.extend(problem);
                 if label == "Keyboard M light" {
-                    out.push(format!(
-                        "Keyboard G light: unavailable: lighting it turns on Razer game mode, which turns off the Super key"
-                    ));
+                    out.push("Keyboard G light: unavailable: lighting it turns on Razer game mode, which turns off the Super key".to_string());
                 }
             }
             for problem in &light_problems {
@@ -1547,45 +1545,35 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
             ));
             // v7.7 ticket 197: each config file and whether it loaded (reads only).
             for line in vibeconsole_core::config::report(&crate::mappings::config_path()?) {
-                out.push(format!("{line}"));
+                out.push(line.to_string());
             }
-            out.push(format!("{}", login_doctor(unit()?.is_file(), systemctl)));
+            out.push(login_doctor(unit()?.is_file(), systemctl).to_string());
             // v7.7 ticket 247: running or paused, and why, as the service reports it.
             let file = crate::status::state_dir().map(|d| d.join(crate::terminal::RUN_STATE));
-            out.push(format!(
-                "{}",
-                run_doctor(systemctl, file.as_deref().map_err(|e| e.to_string()))
-            ));
+            out.push(run_doctor(systemctl, file.as_deref().map_err(|e| e.to_string())).to_string());
             // v7.7 ticket 203: where status lines go (checked, nothing written).
-            out.push(format!(
-                "{}",
-                if Path::new(JOURNAL).exists() {
+            out.push((if Path::new(JOURNAL).exists() {
                     "Status log: the login service and a terminal run write their status changes to the journal: journalctl --user -t vibeconsole"
                 } else {
                     "Status log: unavailable: no journal (no /run/systemd/journal/socket); a terminal run shows its status on screen only"
-                }
-            ));
+                }).to_string());
             // v7.7 ticket 208: whether a terminal run can tell its own terminal is focused.
-            out.push(format!(
-                "{}",
-                match crate::actions::focused_title(crate::actions::gdbus_output) {
+            out.push((match crate::actions::focused_title(crate::actions::gdbus_output) {
                     Ok(_) => "Own terminal focus: available (window extension); Shift, Ctrl, Alt or Super alone are held back while VibeConsole's terminal is focused".to_owned(),
                     Err(e) => format!("{e}; Shift, Ctrl, Alt or Super alone stay silent in menus. After vibeconsole install, log out and in once"),
-                }
-            ));
-            out.push(format!("Agent terminals: tmux attach -t vibe"));
+                }).to_string());
+            out.push("Agent terminals: tmux attach -t vibe".to_string());
             // v7.8 ticket 71: Orca is asked only when an agent is hosted there.
-            if let Ok(config) = crate::mappings::load_config(&crate::mappings::config_path()?) {
-                if config
+            if let Ok(config) = crate::mappings::load_config(&crate::mappings::config_path()?)
+                && config
                     .agents
                     .iter()
                     .any(|a| a.host == crate::mappings::Host::Orca)
-                {
-                    out.extend(orca_doctor(
-                        &config,
-                        crate::terminal::orca_live().as_deref(),
-                    ));
-                }
+            {
+                out.extend(orca_doctor(
+                    &config,
+                    crate::terminal::orca_live().as_deref(),
+                ));
             }
             let path = std::env::var("PATH").unwrap_or_default();
             for tool in crate::status::TOOLS {
@@ -1610,7 +1598,7 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 installed_extension_version(),
                 crate::actions::running_extension_version(crate::actions::gdbus_output),
             ) {
-                out.push(format!("{line}"));
+                out.push(line.to_string());
             }
             out.push(format!(
                 "Window control extension: {}",
