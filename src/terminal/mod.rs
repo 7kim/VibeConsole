@@ -25331,7 +25331,7 @@ mod tests {
 
     /// v7.9 ticket 42: this machine's GNOME shortcuts (testdata/gsettings-gnome-50.tsv).
     fn gnome_50(schema: &str, key: &str) -> Option<String> {
-        include_str!("../testdata/gsettings-gnome-50.tsv")
+        include_str!("../../testdata/gsettings-gnome-50.tsv")
             .lines()
             .filter_map(|l| l.split_once('\t'))
             .find(|(k, _)| *k == format!("{schema} {key}"))
@@ -46537,7 +46537,7 @@ mod tests {
     /// and the old guess (a row count, risky words) is gone from the picker.
     #[test]
     fn every_confirmation_goes_through_question() {
-        let source = include_str!("terminal.rs");
+        let source = include_str!("mod.rs");
         let code = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
         let answers = [
             "\"Cancel",
