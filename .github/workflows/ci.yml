@@ -1,0 +1,97 @@
+# VibeConsole CI: format, clippy, build and tests on Linux.
+#
+# When it runs (GitHub cron is UTC and often starts 5 to 30 minutes late; Dubai is UTC+4):
+#   - Every push to any branch, so the 07:03 Dubai improvement branch is checked long before
+#     the 08:52 commits report.
+#   - Pull requests from forks (a branch in this repo is already covered by its push run).
+#   - Daily at 01:23 UTC = 05:23 Dubai on master, so the 06:07 code review starts from a fresh
+#     green or red result even if GitHub starts it late. Odd minute on purpose: the top of the
+#     hour is GitHub's busiest cron slot.
+#   - By hand from the Actions tab (workflow_dispatch).
+#
+# Linux only: evdev, udev (gilrs) and ALSA (midir) are Linux crates, so a Windows or macOS
+# build isn't a cheap check here.
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  schedule:
+    - cron: "23 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch (or PR) cancels the older run. The schedule and manual runs
+# get their own group, so a push to master never cancels the 05:23 run.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  # Clippy warnings allowed in the workspace (16 on master on 13 Dec 2026, all in app code).
+  # Lower it as they're fixed; switch clippy to -D warnings when it reaches 0.
+  # See .github/scripts/clippy-budget.sh.
+  CLIPPY_WARNING_BUDGET: "16"
+
+jobs:
+  fmt:
+    name: Format
+    # Same-repo pull requests already ran on push; only forks need the pull_request run.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: rustfmt
+          system-libs: "false"
+          cache: "false"
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: Clippy
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: clippy
+      # Fails on clippy's deny-level lints (likely bugs); warnings show in the log.
+      - run: cargo clippy --locked --workspace --all-targets
+      # Fails only if there are more warnings than the budget above (a ratchet).
+      - run: .github/scripts/clippy-budget.sh
+
+  test:
+    name: Build and test
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-rust
+      # The Test mic flow records into $XDG_RUNTIME_DIR/vibeconsole, and the control socket
+      # refuses a runtime folder that isn't private to this user. A runner has no login
+      # session, so give it the private folder a desktop session would have.
+      - name: Private runtime folder (XDG_RUNTIME_DIR)
+        run: |
+          dir="$RUNNER_TEMP/xdg-runtime"
+          mkdir -p "$dir"
+          chmod 700 "$dir"
+          echo "XDG_RUNTIME_DIR=$dir" >>"$GITHUB_ENV"
+      # Release build profile isn't needed; this checks the binary without the test fakes.
+      - name: Build
+        run: cargo build --locked --workspace
+      # umask 022 as on a normal desktop: the control-socket test creates its folder with the
+      # process umask, and a group-writable folder is (rightly) refused.
+      - name: Test
+        run: |
+          umask 022
+          cargo test --locked --workspace
