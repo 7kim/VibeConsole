@@ -31,7 +31,11 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           system-libs: "false"
-      - run: cargo install cargo-audit --locked
+          cache: "false"
+      # A prebuilt cargo-audit (checksum-verified by the action) instead of compiling it each week.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
       # Checks Cargo.lock against the RustSec advisory database.
       - run: cargo audit
 
