@@ -23,10 +23,16 @@ from run import mapping  # noqa: E402
 def main():
     ram = load_programs()[1]  # the program the Akai emulator selects
     pad = mapping(0, "Bank A Pad 1", "note", ram[0x10] + 1, ram[0x24], None, "trigger", "saved-sequence:notes")
-    config = {"version": 11, "vars": [], "mappings": [pad], "profiles": [], "lock": None, "favourites": [],
+    # v7.9 ticket 306: a pad's hold keeps its gesture in the name.
+    hold = mapping(0, "Bank A Pad 2 hold", "note", ram[0x10] + 1, ram[0x24 + 3], None, "trigger",
+                   "saved-sequence:notes") | {"direction": 2}
+    config = {"version": 15, "vars": [], "mappings": [pad, hold], "profiles": [], "lock": None, "favourites": [],
               "sequences": [{"name": "notes", "sequence": "prompts:prompt:plan:claude:paste"}],
-              "step_sequences": []}
-    with Drive(akai=True, xbox=True, files={"mappings.json": config}) as d:
+              "step_sequences": [], "single_use": []}
+    # v7.9 ticket 308: a preset on the same program (a preset wraps its config files).
+    preset = {"version": 1, "files": {"mappings.json": config | {"mappings": [pad]}}}
+    files = {"mappings.json": config, "presets/Stream.preset": preset}
+    with Drive(akai=True, xbox=True, files=files) as d:
         d.wait("Pads fire on their next press", 15)
         saved = d.run.dir / ".config/vibeconsole/mappings.json"
         before = saved.read_bytes()
@@ -38,9 +44,10 @@ def main():
         time.sleep(0.3)
         pane = [row.split("││")[-1].rstrip("│ ") for row in d.screen() if "││" in row]
         screen = " ".join(" ".join(pane).split())
-        assert "Used by: Program 1 Bank A Pad 1" in screen, "\n".join(d.screen())
+        assert "Used by: Program 1 Bank A Pad 1, Program 1 Bank A Pad 2 hold" in screen, "\n".join(d.screen())
+        assert "preset Stream: Program 1 Bank A Pad 1" in screen, "\n".join(d.screen())
         assert "unverified" not in screen, "\n".join(d.screen())
-        print("ok: Delete's list names the pad Bank A Pad 1 on the verified program")
+        print("ok: Delete's list names Bank A Pad 1, Bank A Pad 2 hold and preset Stream's pad")
         d.pick("Cancel")
         time.sleep(0.3)
         assert saved.read_bytes() == before, "Cancel changed mappings.json"

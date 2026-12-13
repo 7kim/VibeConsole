@@ -16,7 +16,8 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-BINARY = ROOT / "target/debug/vibeconsole"
+# v7.9 ticket 307: VIBECONSOLE_BINARY runs a check on another build, e.g. the installed one.
+BINARY = Path(os.environ.get("VIBECONSOLE_BINARY") or ROOT / "target/debug/vibeconsole")
 # v7.9 ticket 139: stamped like install.sh's build; its --version line prints first.
 if subprocess.run([ROOT / "scripts/build-debug.sh"]).returncode:
     raise SystemExit("build: scripts/build-debug.sh failed (its error is above); nothing started")
@@ -95,6 +96,7 @@ class Run:
             devices = shipped | (devices or {})
             (config / "devices.json").write_text(json.dumps(devices))
         for name, value in (files or {}).items():  # other config files, e.g. lights.json (ticket 94)
+            (config / name).parent.mkdir(parents=True, exist_ok=True)  # e.g. presets/ (ticket 307)
             (config / name).write_text(json.dumps(value))
         self.master, self.slave = pty.openpty()
         columns, rows = size  # ticket 236: set before start, so the first screen has it too
