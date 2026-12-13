@@ -1290,6 +1290,20 @@ impl Terminal {
         } else {
             hints
         };
+        // v7.9 ticket 96: the Xbox line, and focus unknown is the only reason the menus
+        // don't follow the controller (Learn, Detect, a speed capture and voice take it anyway).
+        let hints = if self.last_xbox
+            && !self.prompt_page
+            && !xbox.is_empty()
+            && self.voice.is_none()
+            && !self.detecting
+            && self.speed.is_none()
+            && self.terminal_focus.or(self.own_focus).is_none()
+        {
+            format!("{hints} · menus: unavailable (no focus report)")
+        } else {
+            hints.to_owned()
+        };
         // v7.7 ticket 156: badges while their state lasts.
         let waiting = (self.agent_rows().iter())
             .filter(|row| row.state.asks())

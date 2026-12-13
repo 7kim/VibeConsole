@@ -7080,6 +7080,39 @@ fn menus_follow_the_controller_while_the_screen_has_focus() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v7.9 ticket 96: after an Xbox press, while neither the terminal nor the window
+/// extension has said which window is in front, the Xbox hint line ends by saying the
+/// menus can't follow the controller; the first focus report takes that away.
+#[test]
+fn xbox_hints_say_menus_are_unavailable_until_a_focus_report() {
+    let (dir, mut ui, _ran, _) = configure_session("pad-menus-hint");
+    stand_in(&mut ui);
+    const UNAVAILABLE: &str = " · menus: unavailable (no focus report)";
+    assert!(
+        !ui.screen("").hints.ends_with(UNAVAILABLE),
+        "no Xbox press yet"
+    );
+    ui.script = Some(Play::default());
+    ui.handle_events(vec![Event::Press(Control::button(2))])
+        .unwrap();
+    ui.last_xbox = true;
+    let hints = ui.screen("").hints;
+    assert!(hints.ends_with(UNAVAILABLE), "{hints}");
+    assert!(
+        hints.len() > UNAVAILABLE.len(),
+        "the saved Xbox keys still lead: {hints}"
+    );
+    // On Learn and Detect the press is captured anyway: focus isn't why, so no note.
+    ui.detecting = true;
+    let hints = ui.screen("").hints;
+    assert!(!hints.contains("menus: unavailable"), "{hints}");
+    ui.detecting = false;
+    ui.focus_report(false).unwrap();
+    let hints = ui.screen("").hints;
+    assert!(!hints.contains("menus: unavailable"), "{hints}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.9 ticket 88: a running session with X's tap, hold and double-tap fires the
 /// double-tap on a second press within the double-tap time, every time, and never the
 /// tap; the same right after the double-tap is saved in Configure, without a restart.
@@ -8296,6 +8329,8 @@ fn view_and_menu_hints_say_they_fire_on_release() {
 #[test]
 fn hints_follow_the_xbox_and_go_back_on_a_typed_key() {
     let (dir, mut ui, _ran, _) = configure_session("xbox-hints");
+    // Focus reported (out): these lines are the saved keys alone (ticket 96 adds to them otherwise).
+    ui.terminal_focus = Some(false);
     let path = dir.join("mappings.tsv");
     ui.refresh_hints(&mappings::load_config(&path).unwrap());
     let keyboard = ui.screen("").hints;
@@ -8410,6 +8445,8 @@ fn hints_follow_the_active_programs_mouse_stick() {
 #[test]
 fn hints_come_from_the_saved_assignments_of_each_device() {
     let (dir, mut ui, _ran, [_, _, enter, _]) = configure_session("saved-hints");
+    // Focus reported (out): these lines are the saved keys alone (ticket 96 adds to them otherwise).
+    ui.terminal_focus = Some(false);
     let path = dir.join("mappings.tsv");
     let right_stick_left = Control::button(crate::gamepad::STICK_BASE + 6);
     let save = |ui: &mut Terminal, assign: &[(Control, &str)], mouse| {
