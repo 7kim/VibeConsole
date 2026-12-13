@@ -1,3 +1,4 @@
+mod dictation;
 mod speaker;
 
 use crate::actions::strings;
@@ -7,6 +8,7 @@ use crate::{
     mappings::{self, Mapping},
     midi,
 };
+use dictation::{Cancelled, Dictation};
 use speaker::Speaker;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -725,7 +727,8 @@ struct Terminal {
     output: Option<crate::keyboard::Output>,
     control_socket: Option<crate::control_socket::Server>,
     actions: crate::actions::Dispatcher,
-    flow_pending: bool,
+    /// Wispr Flow dictation (`dictation.rs`).
+    dictation: Dictation,
     /// Status-feedback pads: what the last press did, and the derived running state.
     phases: BTreeMap<Control, Phase>,
     probed: BTreeMap<Control, Option<bool>>,
@@ -733,8 +736,6 @@ struct Terminal {
     xbox_status: Vec<Mapping>,
     /// A background status probe in flight: tmux/gdbus/proc never block the session loop.
     probe: Option<std::sync::mpsc::Receiver<BTreeMap<Control, Option<bool>>>>,
-    /// Return to running once the Flow capture is confirmed and the command list is shown.
-    flow_resume: bool,
     /// v7.9 ticket 25: View + Menu asked to resume; done on the main screen, as Flow's.
     combo_resume: bool,
     /// (agent, tmux window, state), refreshed every `STATUS_EVERY`.
@@ -764,22 +765,6 @@ struct Terminal {
     quit_note: String,
     /// How the last Live row was opened: "Enter", "click", or "Find" (it put the cursor there).
     opened_by: &'static str,
-    /// v7.7 ticket 214: under the login service, Flow work that was running ended without
-    /// the keyboard (cancelled or failed): why. Output resumes once the work has stopped.
-    flow_rescue: Option<String>,
-    /// Whether Flow's helper has this keyboard node open (`actions::flow_hears`; tests fake it).
-    flow_hears: fn(&Path) -> Result<bool>,
-    /// Where the service notes for `doctor` that Flow can't hear the keyboard (tests: a
-    /// temporary folder, or None).
-    flow_marker: Option<PathBuf>,
-    /// v7.7 ticket 241: after a service resume where Flow can't hear the keyboard, one Flow
-    /// repair is due; `flow_auto_repaired` stops a second one until Flow is started by hand.
-    flow_repair_due: bool,
-    flow_auto_repaired: bool,
-    /// Whether Wispr Flow is installed (`actions::flow_installed`; tests fake it).
-    flow_installed: fn() -> Result<bool>,
-    /// v7.9 ticket 33: whether Wispr Flow is running (`actions::flow_running`; tests fake it).
-    flow_running: fn() -> Result<bool>,
     /// v7.9 ticket 106: whether Handy is running (`actions::handy_running`; tests fake it).
     handy_running: fn() -> Result<bool>,
     dictation_capture: Option<(Control, DictationCapture)>,
@@ -882,9 +867,6 @@ struct Terminal {
     /// Start of the status lights' once-a-second octave alternation.
     lights_since: Instant,
     status_at: Instant,
-    flow_failed: bool,
-    start_flow_enabled: bool,
-    flow_missing: bool,
     controller: Option<crate::feedback::Controller>,
     resolver: Option<crate::feedback::Resolver>,
     idle: crate::feedback::Settings,
@@ -1157,7 +1139,7 @@ impl Terminal {
         let connection_line = if size.0 < 75 {
             format!(
                 "{} | MIDI {} | Input {}",
-                if self.flow_missing {
+                if self.dictation.missing() {
                     "Flow not installed"
                 } else {
                     "VibeConsole"
@@ -1168,7 +1150,7 @@ impl Terminal {
         } else {
             format!(
                 "{} | MIDI {} {midi_status} | Input {}",
-                if self.flow_missing {
+                if self.dictation.missing() {
                     "VibeConsole: Wispr Flow not installed"
                 } else {
                     "VibeConsole"
@@ -2229,8 +2211,7 @@ impl Terminal {
             output: None,
             control_socket: None,
             actions: crate::actions::Dispatcher::new(),
-            flow_pending: false,
-            flow_resume: false,
+            dictation: Dictation::default(),
             combo_resume: false,
             phases: BTreeMap::new(),
             probed: BTreeMap::new(),
@@ -2247,25 +2228,6 @@ impl Terminal {
             xbox_notice: String::new(),
             quit_note: String::new(),
             opened_by: "Enter",
-            flow_rescue: None,
-            #[cfg(not(test))]
-            flow_hears: crate::actions::flow_hears,
-            #[cfg(test)]
-            flow_hears: |_| Err("not checked in tests".into()),
-            #[cfg(not(test))]
-            flow_marker: crate::status::state_dir().ok().map(|d| d.join(FLOW_MARKER)),
-            #[cfg(test)]
-            flow_marker: None,
-            flow_repair_due: false,
-            flow_auto_repaired: false,
-            #[cfg(not(test))]
-            flow_installed: crate::actions::flow_installed,
-            #[cfg(test)]
-            flow_installed: || Ok(false),
-            #[cfg(not(test))]
-            flow_running: crate::actions::flow_running,
-            #[cfg(test)]
-            flow_running: || Ok(false),
             #[cfg(not(test))]
             handy_running: crate::actions::handy_running,
             #[cfg(test)]
@@ -2332,9 +2294,6 @@ impl Terminal {
             light_patterns: crate::status::Patterns::default(),
             lights_since: Instant::now(),
             status_at: Instant::now(),
-            flow_failed: false,
-            start_flow_enabled: true,
-            flow_missing: false,
             controller: None,
             resolver: None,
             idle: crate::feedback::Settings::default(),
@@ -3129,8 +3088,7 @@ impl Terminal {
         }
         // v7.7 ticket 242: the login service's note that Flow can't hear its keyboard, from
         // the file doctor reads; no file, nothing listed.
-        let flow = (self.flow_marker.as_ref()).and_then(|m| std::fs::read_to_string(m).ok());
-        if let Some(note) = flow.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()) {
+        if let Some(note) = self.dictation.note() {
             self.problems.push(crate::runtime::Problem {
                 stage: "Wispr Flow",
                 message: note,
@@ -4030,7 +3988,7 @@ impl Terminal {
                         one(
                             format!(
                                 "Start Wispr Flow with VibeConsole · {} (next launch)",
-                                on(self.start_flow_enabled)
+                                on(self.dictation.start_enabled())
                             ),
                             Some(16),
                         ),
@@ -5150,47 +5108,15 @@ impl Terminal {
     fn flow_rescued(&mut self, why: &str) -> String {
         let cause = std::mem::take(&mut self.error);
         let node = self.output.as_ref().map(|o| o.node.clone());
-        let hears = node
-            .as_deref()
-            .map_or(Err("no keyboard yet".into()), |n| (self.flow_hears)(n));
-        let flow = match &hears {
-            Ok(true) => "Flow has VibeConsole's keyboard".to_owned(),
-            Ok(false) => FLOW_DEAF.to_owned(),
-            Err(e) => format!("Whether Flow hears VibeConsole's keyboard is unknown: {e}"),
-        };
-        let line = format!(
+        let flow = self.dictation.check_after_rescue(node.as_deref(), why);
+        format!(
             "{why}{}; held keys released, queued presses dropped; output resumed. {flow}.",
             if cause.is_empty() {
                 String::new()
             } else {
                 format!(" ({cause})")
             }
-        );
-        // v7.7 ticket 241: one automatic repair, only when Flow is installed and the check
-        // said it can't hear (never when the check failed), and not after an automatic one.
-        if matches!(hears, Ok(false))
-            && !self.flow_auto_repaired
-            && (self.flow_installed)().unwrap_or(false)
-        {
-            self.flow_repair_due = true;
-        }
-        match hears {
-            Ok(false) => self.mark_flow(Some(&format!(
-                "{FLOW_DEAF} (the login service, after: {why}); select Start or repair Wispr Flow"
-            ))),
-            Ok(true) => self.mark_flow(None),
-            Err(_) => {}
-        }
-        line
-    }
-    /// Keep (Some) or clear the note `doctor` shows about Flow.
-    fn mark_flow(&self, text: Option<&str>) {
-        if let Some(marker) = &self.flow_marker {
-            let _ = match text {
-                Some(text) => crate::actions::write_atomic(marker, &format!("{text}\n")),
-                None => std::fs::remove_file(marker).or(Ok(())),
-            };
-        }
+        )
     }
     /// The login service: no terminal, so no one to select Run.
     fn service(&self) -> bool {
@@ -5205,16 +5131,16 @@ impl Terminal {
         // v7.9 ticket 143: their results are dropped; nothing opens later.
         self.codex_go_to.clear();
         // v7.7 ticket 214: the service has no Run: it resumes once the work has stopped.
-        let rescue = self.flow_pending && self.flow_resume && self.service();
-        if rescue {
-            self.flow_rescue = Some("Flow work cancelled".into());
+        match self.dictation.cancel(self.service()) {
             // v7.7 ticket 224: said while it waits, not "Flow operation pending".
-            self.error = "Flow work cancelled; output resumes once it has stopped".into();
-        } else if self.flow_pending {
-            self.error = "Flow work cancelled; output remains paused. If Flow was already quit, reopen it manually after VibeConsole's keyboard is ready, test physical Shift, then Run.".into();
+            Cancelled::Resumes => {
+                self.error = "Flow work cancelled; output resumes once it has stopped".into()
+            }
+            Cancelled::Paused => {
+                self.error = "Flow work cancelled; output remains paused. If Flow was already quit, reopen it manually after VibeConsole's keyboard is ready, test physical Shift, then Run.".into()
+            }
+            Cancelled::Nothing => {}
         }
-        self.flow_pending = false;
-        self.flow_resume &= rescue;
         // Cancelled work never answers: let the derived state show instead of a stale "sent".
         self.phases.retain(|_, phase| *phase != Phase::Sent);
     }
@@ -5329,7 +5255,7 @@ impl Terminal {
         self.run_mappings.clear();
         current.clear();
         self.idle = crate::feedback::Settings::default();
-        self.start_flow_enabled = true;
+        self.dictation.set_start_enabled(true);
         self.retry = None;
         self.connecting = false;
         self.error.clear();
@@ -5470,7 +5396,7 @@ impl Terminal {
     fn resume_configure(&mut self) -> Result<()> {
         if !(self.configuring && !self.detecting && self.suspended)
             || !self.wanted_run
-            || self.flow_pending
+            || self.dictation.pending()
         {
             return Ok(());
         }
@@ -5515,7 +5441,7 @@ impl Terminal {
         // v7.7 ticket 214: running Flow work isn't cancelled by a release (letting go of LB
         // after its 1 s hold changed the layer and cancelled the repair it had started);
         // pause and Esc still cancel it. Output is paused meanwhile, so nothing else is queued.
-        if !self.flow_pending {
+        if !self.dictation.pending() {
             self.cancel_actions();
         }
         self.holds.clear();
@@ -5567,7 +5493,7 @@ impl Terminal {
     /// capture returns to running if the session was running (see `tick`).
     fn begin_flow(&mut self, node: Option<PathBuf>) -> Result<()> {
         // v7.7 ticket 241: a repair started by hand allows one automatic repair again.
-        self.flow_auto_repaired = false;
+        self.dictation.allow_auto_repair();
         let resume = self.wanted_run;
         self.pause("Start or repair Wispr Flow")?;
         self.retry = None;
@@ -5575,15 +5501,13 @@ impl Terminal {
         self.actions
             .submit(crate::actions::Action::Flow, node)
             .map_err(stage("process"))?;
-        self.flow_pending = true;
-        self.flow_resume = resume;
-        self.flow_failed = false;
+        self.dictation.started(resume);
         self.error =
             "Flow operation pending; output stays paused. Esc/pause cancels pending work.".into();
         Ok(())
     }
     fn startup_flow(&mut self) -> Result<()> {
-        if !self.start_flow_enabled {
+        if !self.dictation.start_enabled() {
             return Ok(());
         }
         if vibeconsole_core::emulated().is_some() {
@@ -5591,7 +5515,7 @@ impl Terminal {
             return Ok(());
         }
         if !crate::actions::flow_installed()? {
-            self.flow_missing = true;
+            self.dictation.set_missing();
             self.notice = "Wispr Flow not installed; automatic startup skipped.".into();
             return Ok(());
         }
@@ -5600,14 +5524,14 @@ impl Terminal {
     }
     /// Waits for the Flow request `begin_flow` submitted.
     fn await_flow(&mut self) -> Result<()> {
-        while self.flow_pending && !self.stop.load(Ordering::Relaxed) {
+        while self.dictation.pending() && !self.stop.load(Ordering::Relaxed) {
             self.tick()?;
             std::thread::sleep(Duration::from_millis(20));
         }
         if self.stop.load(Ordering::Relaxed) {
             return Err("session stopped during Flow startup".into());
         }
-        if self.flow_failed {
+        if self.dictation.failed() {
             return Err(self.error.clone().into());
         }
         self.error.clear();
@@ -6443,7 +6367,7 @@ impl Terminal {
             }
             Ok(_) => {}
         }
-        match (self.flow_running)() {
+        match self.dictation.running() {
             Ok(true) => None,
             Ok(false) => Some(
                 "Wispr Flow isn't running; start it (8 System › Start or repair Wispr Flow)".into(),
@@ -7567,7 +7491,7 @@ impl Terminal {
         let idle = self.output.is_none() || self.suspended;
         if !(connected && idle && self.wanted_run && self.at_menu)
             || self.context_verified
-            || self.flow_pending
+            || self.dictation.pending()
         {
             return Ok(());
         }
@@ -9261,17 +9185,8 @@ impl Terminal {
                 _ => notice,
             };
             if action.flow() {
-                self.flow_pending = false;
-                self.flow_failed = !ok;
-                if ok {
-                    self.mark_flow(None); // ticket 214: Flow hears the keyboard again
-                }
-                if !ok && self.flow_resume && self.service() {
-                    // v7.7 ticket 214: resume anyway; the failure is kept as the error.
-                    self.flow_rescue = Some("Flow repair failed".into());
-                } else {
-                    self.flow_resume &= ok;
-                }
+                let service = self.service();
+                self.dictation.finished(ok, service);
             }
             // v7.9 ticket 36: answer mode's own terminal on session vibe keeps "Answering …".
             if ok
@@ -9781,14 +9696,14 @@ impl Terminal {
         // Resume only on the command list: a menu that suspended output must find it paused.
         // v7.7 ticket 241: the one automatic repair, once output has resumed. It goes through
         // the normal path: held keys released, output paused while it runs.
-        if self.flow_repair_due
+        if self.dictation.repair_due()
             && self.service()
             && self.at_menu
             && self.wanted_run
-            && !self.flow_pending
+            && !self.dictation.pending()
             && !self.actions.busy()
         {
-            self.flow_repair_due = false;
+            self.dictation.repair_starting();
             match self.start_flow() {
                 Ok(()) => {
                     self.notice =
@@ -9796,12 +9711,12 @@ impl Terminal {
                 }
                 Err(error) => self.error = format!("Flow repair not started: {error}"),
             }
-            self.flow_auto_repaired = true;
+            self.dictation.repaired_automatically();
         }
-        if self.flow_resume && !self.flow_pending && self.at_menu && !self.actions.busy() {
-            self.flow_resume = false;
+        if self.dictation.resume_due() && self.at_menu && !self.actions.busy() {
+            let rescue = self.dictation.take_resume();
             let mut notice = std::mem::take(&mut self.notice);
-            if let Some(why) = self.flow_rescue.take() {
+            if let Some(why) = rescue {
                 notice = self.flow_rescued(&why);
             }
             match self.resume_from_tick("resume after Flow failed")? {
@@ -9813,7 +9728,7 @@ impl Terminal {
             }
         }
         // v7.9 ticket 25: View + Menu's resume, on the main screen as Flow's.
-        if self.combo_resume && !self.flow_pending && self.at_menu && !self.actions.busy() {
+        if self.combo_resume && !self.dictation.pending() && self.at_menu && !self.actions.busy() {
             self.combo_resume = false;
             match self.resume_from_tick("View + Menu resume failed")? {
                 Ok(()) => self.notice = "Running again (View + Menu)".into(),
@@ -10006,7 +9921,7 @@ impl Terminal {
         if vibeconsole_core::config::saved_here(path) {
             let config = mappings::load_config(path).map_err(stage("file I/O"))?;
             *current = config.mappings;
-            self.start_flow_enabled = config.start_flow;
+            self.dictation.set_start_enabled(config.start_flow);
         }
         Ok(())
     }
@@ -10018,7 +9933,7 @@ impl Terminal {
         self.suspend()?;
         let config = vibeconsole_core::config::reload(path).map_err(stage("file I/O"))?;
         self.idle = config.idle_for(self.context);
-        self.start_flow_enabled = config.start_flow;
+        self.dictation.set_start_enabled(config.start_flow);
         *current = config.mappings;
         // Review of ticket 205: a reassigned pad must not keep its old action's status.
         self.phases.clear();
@@ -10041,7 +9956,7 @@ impl Terminal {
         Ok(())
     }
     fn run_mode(&mut self, mappings: &[Mapping], confirm_feedback: bool) -> Result<()> {
-        if self.flow_pending {
+        if self.dictation.pending() {
             return Err(
                 "validation: Flow operation still pending; wait or /pause to cancel before resuming"
                     .into(),
@@ -23403,7 +23318,7 @@ pub fn daemon(path: &Path, current: Vec<Mapping>) -> Result<()> {
     let mut ui = Terminal::open_mode(path, true)?;
     let config = mappings::load_config(path)?;
     ui.idle = config.idle;
-    ui.start_flow_enabled = config.start_flow;
+    ui.dictation.set_start_enabled(config.start_flow);
     ui.run_mappings = current.iter().filter(|m| m.context == 0).cloned().collect();
     ui.context_verified = false;
     ui.follow_programs = true;
@@ -23415,7 +23330,7 @@ pub fn daemon(path: &Path, current: Vec<Mapping>) -> Result<()> {
         Duration::from_secs(60),
         Terminal::startup_flow,
     )?;
-    if ui.flow_missing {
+    if ui.dictation.missing() {
         eprintln!("Wispr Flow not installed; automatic startup skipped.");
     }
     if flow_ready {
@@ -24097,7 +24012,7 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
         ui.notice = notice.clone();
     }
     ui.idle = config.idle;
-    ui.start_flow_enabled = config.start_flow;
+    ui.dictation.set_start_enabled(config.start_flow);
     ui.run_mappings = ui.context_mappings(&current);
     if initial == "detect" {
         ui.open_gamepad(); // v7 ticket 44: before, detect never saw the Xbox controller
@@ -24316,7 +24231,7 @@ fn dispatch_menu(
             let mut config = mappings::load_config(path)?;
             config.start_flow = !config.start_flow;
             mappings::save_config(path, &config)?;
-            ui.start_flow_enabled = config.start_flow;
+            ui.dictation.set_start_enabled(config.start_flow);
             ui.notice = format!(
                 "Start Wispr Flow with VibeConsole: {} (takes effect next launch).",
                 if config.start_flow { "On" } else { "Off" }

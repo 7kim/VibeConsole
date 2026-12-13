@@ -6679,7 +6679,7 @@ fn system_lists_the_flow_note_and_its_fix_starts_the_repair() {
     let (dir, mut ui, ran, _) = configure_session("flow-note");
     ui.status_at = Instant::now() + Duration::from_secs(3600);
     let marker = dir.join(FLOW_MARKER);
-    ui.flow_marker = Some(marker.clone());
+    ui.dictation.set_marker(marker.clone());
     ui.read_problems();
     assert!(
         !ui.problems.iter().any(|p| p.fix == Fix::Flow),
@@ -6706,7 +6706,7 @@ fn system_lists_the_flow_note_and_its_fix_starts_the_repair() {
             .iter()
             .any(|s| s.contains("held keys are released"))
     );
-    assert!(ui.flow_pending, "the repair started");
+    assert!(ui.dictation.pending(), "the repair started");
     let action = ran.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(action.flow(), "{action:?}");
     drop(ui);
@@ -17145,9 +17145,9 @@ fn flow_success_restores_running_and_failure_stays_paused_with_its_stage() {
         ui.wanted_run = was_running;
         ui.context = 2; // headless = service: Program 3 must resume too (run_mode refuses it)
         ui.begin_flow(None).unwrap();
-        assert!(!ui.wanted_run && ui.flow_pending); // keys released, output paused meanwhile
+        assert!(!ui.wanted_run && ui.dictation.pending()); // keys released, output paused meanwhile
         let deadline = Instant::now() + Duration::from_secs(2);
-        while ui.flow_pending {
+        while ui.dictation.pending() {
             ui.tick().unwrap(); // inside a menu: never resumes here
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
@@ -17217,8 +17217,8 @@ fn service_resumes_after_a_cancelled_flow_repair_and_names_the_cause() {
     };
     assert!(held(&ui), "Shift held");
     ui.actions = slow_flow(Arc::new(AtomicBool::new(false)));
-    ui.flow_hears = |_| Ok(false);
-    ui.flow_marker = Some(dir.join(FLOW_MARKER));
+    ui.dictation.fake_hears(|_| Ok(false));
+    ui.dictation.set_marker(dir.join(FLOW_MARKER));
     ui.at_menu = true;
     ui.begin_flow(None).unwrap();
     assert!(!held(&ui), "held keys released when Flow work began");
@@ -17375,15 +17375,19 @@ fn the_service_tries_one_flow_repair_when_flow_cant_hear() {
             Err("Flow current keyboard capture: timed out".into())
         }
     });
-    ui.flow_hears = |_| Ok(false);
-    ui.flow_installed = || Ok(true);
-    ui.flow_marker = Some(dir.join(FLOW_MARKER));
+    ui.dictation.fake_hears(|_| Ok(false));
+    ui.dictation.fake_installed(|| Ok(true));
+    ui.dictation.set_marker(dir.join(FLOW_MARKER));
     ui.at_menu = true;
     let settle = |ui: &mut Terminal| {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             ui.tick().unwrap();
-            if ui.wanted_run && !ui.flow_pending && !ui.flow_repair_due && !ui.actions.busy() {
+            if ui.wanted_run
+                && !ui.dictation.pending()
+                && !ui.dictation.repair_due()
+                && !ui.actions.busy()
+            {
                 break;
             }
             assert!(Instant::now() < deadline, "{} | {}", ui.notice, ui.error);
@@ -17397,7 +17401,7 @@ fn the_service_tries_one_flow_repair_when_flow_cant_hear() {
         2,
         "the hand repair, then one automatic"
     );
-    assert!(ui.flow_auto_repaired);
+    assert!(ui.dictation.auto_repaired());
     assert!(dir.join(FLOW_MARKER).exists(), "the note is kept");
     for _ in 0..20 {
         ui.tick().unwrap();
@@ -17417,7 +17421,7 @@ fn the_service_tries_one_flow_repair_when_flow_cant_hear() {
         "Flow hears it: the note is cleared"
     );
     // A failed check is unknown: no repair.
-    ui.flow_hears = |_| Err("ps unavailable".into());
+    ui.dictation.fake_hears(|_| Err("ps unavailable".into()));
     ok_on.store(usize::MAX, Ordering::SeqCst);
     ui.begin_flow(None).unwrap();
     settle(&mut ui);
@@ -17467,7 +17471,7 @@ fn releasing_lb_after_the_hold_keeps_the_flow_repair() {
     ui.set_layer(2).unwrap(); // LB held for the 1 s hold
     ui.begin_flow(None).unwrap(); // the risky hold fired
     ui.set_layer(1).unwrap(); // LB let go
-    assert!(ui.flow_pending, "{}", ui.error);
+    assert!(ui.dictation.pending(), "{}", ui.error);
     assert!(!ui.error.contains("cancelled"), "{}", ui.error);
     done.store(true, Ordering::SeqCst);
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -19980,7 +19984,7 @@ fn the_listening_notice_is_cleared_by_state_not_by_its_text() {
     ui.actions = crate::actions::Dispatcher::with(|action, _, _| {
         panic!("Hold to talk runs no action: {action:?}")
     });
-    ui.flow_running = || Ok(true);
+    ui.dictation.fake_running(|| Ok(true));
     ui.context_verified = true;
     let start = |ui: &mut Terminal| {
         ui.wanted_run = true;
@@ -20260,7 +20264,7 @@ fn hold_to_talk_holds_flows_shortcut_until_release_or_pause() {
     ui.actions = crate::actions::Dispatcher::with(|action, _, _| {
         panic!("Hold to talk runs no action: {action:?}")
     });
-    ui.flow_running = || Ok(true);
+    ui.dictation.fake_running(|| Ok(true));
     ui.context_verified = true;
     ui.wanted_run = true;
     ui.suspended = false;
@@ -20328,7 +20332,7 @@ fn hold_to_talk_holds_flows_shortcut_until_release_or_pause() {
     ui.own_focus = Some(false);
 
     // Flow not running: refused, nothing held, Flow not started.
-    ui.flow_running = || Ok(false);
+    ui.dictation.fake_running(|| Ok(false));
     ui.wanted_run = true;
     ui.suspended = false;
     start(&mut ui);
@@ -26697,7 +26701,7 @@ fn dispatch_menu_errors_show_the_failing_stage() {
             1 if expected == "validation" => {
                 ui.wanted_run = false;
                 ui.context_verified = true;
-                ui.flow_pending = true;
+                ui.dictation.set_pending(true);
             }
             1 | 3 | 5 => play.release_fails = true,
             2 | 7 | 9 | 21 | 24 => play
@@ -26916,9 +26920,9 @@ fn runs_refusals_pause_with_their_stage() {
         );
         assert_eq!(ui.run_label(), "PAUSED (validation failed)");
     };
-    ui.flow_pending = true;
+    ui.dictation.set_pending(true);
     refused(&mut ui, "Flow operation still pending");
-    ui.flow_pending = false;
+    ui.dictation.set_pending(false);
     ui.context_verified = false;
     refused(&mut ui, "unverified program transition");
     ui.context_verified = true;
