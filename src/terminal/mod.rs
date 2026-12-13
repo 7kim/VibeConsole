@@ -1,4 +1,5 @@
 mod dictation;
+mod lights;
 mod speaker;
 
 use crate::actions::strings;
@@ -9,6 +10,7 @@ use crate::{
     midi,
 };
 use dictation::{Cancelled, Dictation};
+use lights::Lights;
 use speaker::Speaker;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -744,10 +746,8 @@ struct Terminal {
     /// failed) as Live shows it, "cx: last turn 2.1 s · thread 9025 tokens"; refreshed with
     /// the states.
     turn_notes: Vec<String>,
-    /// v7.7 ticket 211: Test the lights: the state every light shows instead of the agents'.
-    light_test: Option<AgentState>,
-    /// A transition stopped the test; its screen ends at its next step.
-    light_test_stopped: bool,
+    /// Status lights' own state and Test the lights (`lights.rs`).
+    lights: Lights,
     /// v7.7 ticket 212: the busy state the RGB lights show and when it began: in-step frames
     /// count their cycle from then.
     rgb_step: (Option<usize>, Instant),
@@ -855,17 +855,6 @@ struct Terminal {
     device_lights: Option<crate::status::DevicePatterns>,
     /// v7.8 ticket 28: devices following an agent that isn't in the Agents list (named once).
     unknown_follows: Vec<String>,
-    /// Agents' status-light settings, in `agent_states` order; None while Status lights is Off.
-    light_agents: Option<Vec<mappings::Agent>>,
-    /// Ticket 16: busy folder sources from sessions VibeConsole did not start
-    /// (folder, state, light); empty while Status lights is Off.
-    light_sessions: Vec<(String, AgentState, i8)>,
-    /// v7.9 ticket 47: each light session entry's reporting programs ("codex"), when known.
-    light_kinds: std::collections::HashMap<String, String>,
-    /// Ticket 17: what each busy state shows, from Settings.
-    light_patterns: crate::status::Patterns,
-    /// Start of the status lights' once-a-second octave alternation.
-    lights_since: Instant,
     status_at: Instant,
     controller: Option<crate::feedback::Controller>,
     resolver: Option<crate::feedback::Resolver>,
@@ -2219,8 +2208,7 @@ impl Terminal {
             probe: None,
             agent_states: Vec::new(),
             turn_notes: Vec::new(),
-            light_test: None,
-            light_test_stopped: false,
+            lights: Lights::default(),
             rgb_step: (None, Instant::now()),
             pointer_moving: false,
             pause_cause: String::new(),
@@ -2288,11 +2276,6 @@ impl Terminal {
             insights_at: None,
             device_lights: None,
             unknown_follows: Vec::new(),
-            light_agents: None,
-            light_sessions: Vec::new(),
-            light_kinds: Default::default(),
-            light_patterns: crate::status::Patterns::default(),
-            lights_since: Instant::now(),
             status_at: Instant::now(),
             controller: None,
             resolver: None,
@@ -2475,7 +2458,7 @@ impl Terminal {
         let who = (sources.iter())
             .find(|(_, s)| *s == state)
             .map_or("", |(who, _)| who.as_str());
-        if self.light_test.is_some() {
+        if self.lights.testing() {
             format!("Lights: {state} · Test the lights")
         } else if self.agent_states.iter().any(|(name, _, _)| name == who) {
             format!("Lights: {state} · agent {who}")
@@ -2553,17 +2536,14 @@ impl Terminal {
                     context: self.contexts.get(name).copied(),
                 }
             })
-            .chain(self.light_sessions.iter().map(|(source, state, _)| {
+            .chain(self.lights.sessions().iter().map(|(source, state, _)| {
                 let folder = Some(source.clone());
                 // Waits and hours stay keyed by the folder's name (`track_agents`).
                 let key = folder_name(source).to_owned();
                 // v7.9 ticket 47: the program that reported it, when the hook said; its
                 // project (or folder) shows beside it, so the row reads "codex · project".
-                let name = self
-                    .light_kinds
-                    .get(source)
-                    .cloned()
-                    .unwrap_or_else(|| key.clone());
+                let name =
+                    (self.lights.kind(source).map(str::to_owned)).unwrap_or_else(|| key.clone());
                 AgentRow {
                     project: project(&folder),
                     window: String::new(),
@@ -2829,7 +2809,7 @@ impl Terminal {
         self.tracked_at = now;
         let slot = now.saturating_duration_since(self.started).as_secs() / 450;
         let states = (self.agent_states.iter().map(|(n, _, s)| (n.clone(), *s)))
-            .chain((self.light_sessions.iter()).map(|(f, s, _)| (folder_name(f).to_owned(), *s)))
+            .chain((self.lights.sessions().iter()).map(|(f, s, _)| (folder_name(f).to_owned(), *s)))
             .collect::<Vec<_>>();
         for (name, state) in states {
             let since = self.agent_since.entry(name.clone()).or_insert((state, now));
@@ -4513,7 +4493,8 @@ impl Terminal {
         self.approved_buttons.clone_from(&config.button_devices);
         let before = self.alert_states();
         self.speaker.set_switches(config.look.spoken.clone());
-        self.light_agents = config.status_lights.then(|| config.agents.clone());
+        self.lights
+            .set_agents(config.status_lights.then(|| config.agents.clone()));
         self.device_lights = config.status_lights.then(|| config.device_lights.clone());
         // v7.8 ticket 28: an unknown agent loads as every agent, said once.
         let unknown = (crate::status::FOLLOWERS
@@ -4576,7 +4557,7 @@ impl Terminal {
                 self.notice = error.to_string();
             }
         }
-        self.light_patterns = config.light_patterns;
+        self.lights.set_patterns(config.light_patterns);
         // v7 ticket 59: an Orca-hosted agent's sessions light its own octave light; the
         // rest light by folder.
         let has_orca = config.agents.iter().any(|a| a.host == mappings::Host::Orca);
@@ -4614,7 +4595,7 @@ impl Terminal {
             (Vec::new(), Vec::new())
         };
         let other = config.light_other_on.then_some(config.light_other);
-        (self.light_sessions, self.light_kinds) = if config.status_lights {
+        let (light_sessions, light_kinds) = if config.status_lights {
             (
                 crate::status::source_states(&sessions, &config.light_folders, other),
                 crate::status::source_kinds(&sessions, &config.light_folders, other)
@@ -4624,6 +4605,7 @@ impl Terminal {
         } else {
             Default::default()
         };
+        self.lights.set_sessions(light_sessions, light_kinds);
         self.agent_cards = config.look.agent_cards;
         self.xbox_seen |= self
             .gamepad
@@ -4653,7 +4635,7 @@ impl Terminal {
             })
             .collect();
         let folders = self.agent_places.iter().filter_map(|(_, f)| f.clone());
-        let outside = self.light_sessions.iter().map(|(f, _, _)| f.clone());
+        let outside = self.lights.sessions().iter().map(|(f, _, _)| f.clone());
         for folder in folders.chain(outside).collect::<Vec<_>>() {
             if !self.projects.contains_key(&folder) {
                 let project = project_of(&folder);
@@ -4725,7 +4707,7 @@ impl Terminal {
     /// v7.9 ticket 44: a named agent that moved into needs-decision, needs-input or finished.
     /// The first reading after start only records (no stale "finished").
     fn speak_agents(&mut self, before: &[(String, AgentState)]) {
-        if self.light_test.is_some() {
+        if self.lights.testing() {
             return;
         }
         if !self.speaker.hear_agents() {
@@ -4853,7 +4835,7 @@ impl Terminal {
             notes.push("Paused: the lights show states only while running.".into());
         }
         let piano = (self.run_mappings.iter()).any(|m| m.input == mappings::Input::Piano);
-        let no_octave = self.light_agents.as_ref().is_none_or(Vec::is_empty);
+        let no_octave = self.lights.agents().is_none_or(<[_]>::is_empty);
         notes.extend(
             match () {
                 _ if !d.on[0] => Some("MPK lights: off."),
@@ -4894,14 +4876,15 @@ impl Terminal {
     }
     /// Every agent and outside-folder source with its state, for rumble alerts.
     fn alert_states(&self) -> Vec<(String, AgentState)> {
-        if let Some(state) = self.light_test {
+        if let Some(state) = self.lights.test() {
             return vec![("light test".into(), state)]; // v7.7 ticket 211
         }
         self.agent_states
             .iter()
             .map(|(name, _, state)| (name.clone(), *state))
             .chain(
-                self.light_sessions
+                self.lights
+                    .sessions()
                     .iter()
                     .map(|(folder, state, _)| (folder.clone(), *state)),
             )
@@ -4911,7 +4894,7 @@ impl Terminal {
     /// when it's in the Agents list; else None: every agent, as before.
     fn follows(&self, device: usize) -> Option<&str> {
         let name = self.device_lights.as_ref()?.follows[device].as_deref()?;
-        (self.light_agents.as_ref()?.iter())
+        (self.lights.agents()?.iter())
             .any(|a| a.name == name)
             .then_some(name)
     }
@@ -4919,7 +4902,7 @@ impl Terminal {
     /// alone (none while that agent has no session: the device rests), or every source's.
     /// Test the lights reaches every device.
     fn states_for(&self, device: usize, all: &[(String, AgentState)]) -> Vec<(String, AgentState)> {
-        match self.follows(device).filter(|_| self.light_test.is_none()) {
+        match self.follows(device).filter(|_| !self.lights.testing()) {
             Some(name) => all.iter().filter(|(s, _)| s == name).cloned().collect(),
             None => all.to_vec(),
         }
@@ -4947,7 +4930,7 @@ impl Terminal {
     /// lights work outside tmux after boot"); ticket 14's terminal-only rule kept the Akai dark
     /// whenever VibeConsole ran in the background. Every other gate stays.
     fn wanted_lights(&self) -> Option<crate::feedback::Settings> {
-        let agents = self.light_agents.as_ref()?;
+        let agents = self.lights.agents()?;
         if !self.device_lights.as_ref().is_some_and(|p| p.on[0]) // the MPK's own switch
             || !self.wanted_run
             || self.suspended
@@ -4960,14 +4943,10 @@ impl Terminal {
         {
             return None;
         }
-        if let Some(state) = self.light_test {
+        if let Some(state) = self.lights.test() {
             // v7.7 ticket 211: every agent's octave shows the tested state.
             let states = agents.iter().map(|a| (state, a.octave)).collect::<Vec<_>>();
-            return crate::status::lights(
-                &states,
-                &self.light_patterns,
-                self.lights_since.elapsed().as_millis(),
-            );
+            return self.lights.octaves(&states);
         }
         // v7.8 ticket 28: following one agent, only its octave light (no folder sessions).
         let follows = self.follows(0);
@@ -4979,16 +4958,12 @@ impl Terminal {
             .filter(|((name, _, _), _)| follows.is_none_or(|f| name == f))
             .map(|((_, _, state), agent)| (*state, agent.octave))
             .chain(
-                (self.light_sessions.iter())
+                (self.lights.sessions().iter())
                     .filter(|_| follows.is_none())
                     .map(|(_, state, octave)| (*state, *octave)),
             )
             .collect::<Vec<_>>();
-        crate::status::lights(
-            &states,
-            &self.light_patterns,
-            self.lights_since.elapsed().as_millis(),
-        )
+        self.lights.octaves(&states)
     }
     fn status_lights(&mut self) -> Result<()> {
         let wanted = self.wanted_lights();
@@ -5267,9 +5242,7 @@ impl Terminal {
         self.answer = None; // v7.9 ticket 36: a pause or any suspend leaves answer mode
         self.refuse_control_socket("session paused");
         // v7.7 ticket 211: a transition ends Test the lights; the lights rest below.
-        if self.light_test.take().is_some() {
-            self.light_test_stopped = true;
-        }
+        self.lights.stop_test();
         self.guide.cancel();
         self.taps.cancel();
         self.button_combos.cancel();
@@ -7268,7 +7241,7 @@ impl Terminal {
         let light = match pattern {
             _ if !(self.output.is_some() && !self.suspended) => Light::Paused,
             Some((pattern, brightness)) => Light::Agent(
-                crate::status::at_tempo(pattern, ms, &self.light_patterns),
+                crate::status::at_tempo(pattern, ms, self.lights.patterns()),
                 brightness,
             ),
             None => Light::Running,
@@ -10669,13 +10642,12 @@ impl Ui for Terminal {
         self.run(&mappings)
     }
     fn light_test(&mut self, state: Option<AgentState>) -> Result<Option<Vec<String>>> {
-        if state.is_some() && self.light_test_stopped {
+        if !self.lights.may_test(state) {
             return Ok(None);
         }
-        self.light_test_stopped = false;
-        if self.light_test != state {
+        if self.lights.test() != state {
             let before = self.alert_states();
-            self.light_test = state;
+            self.lights.set_test(state);
             if state.is_some() {
                 self.rumble_since(&before);
             }

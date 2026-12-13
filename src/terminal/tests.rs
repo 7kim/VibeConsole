@@ -8777,7 +8777,7 @@ fn live_agents_sort_go_to_the_agent_and_switch_to_cards() {
             Some(docs.clone()),
         ),
     );
-    ui.light_sessions = vec![("/srv/outside".into(), AgentState::Thinking, 0)];
+    *ui.lights.sessions_mut() = vec![("/srv/outside".into(), AgentState::Thinking, 0)];
     ui.projects.insert(docs.clone(), project_of(&docs));
     ui.projects
         .insert("/srv/outside".into(), project_of("/srv/outside"));
@@ -12734,7 +12734,7 @@ fn terminal_commands_always_need_a_one_second_hold() {
 #[test]
 fn live_rows_name_the_program_that_reported_them() {
     let (dir, mut ui, _, _) = configure_session("live-kinds");
-    ui.light_sessions = vec![
+    *ui.lights.sessions_mut() = vec![
         (
             "/work/customer-service-agent".into(),
             AgentState::Thinking,
@@ -12742,7 +12742,7 @@ fn live_rows_name_the_program_that_reported_them() {
         ),
         ("/work/plain".into(), AgentState::Finished, 0),
     ];
-    ui.light_kinds = [(
+    *ui.lights.kinds_mut() = [(
         "/work/customer-service-agent".to_owned(),
         "codex".to_owned(),
     )]
@@ -15746,10 +15746,10 @@ fn keyboard_rgb_brightness_follows_each_state_and_rests_at_your_own() {
     ui.show_rgb();
     assert_eq!(level(), "90", "every agent idle: your own brightness");
     // The report: claude idle, an outside session still finished.
-    ui.light_sessions = vec![("/home/me/other".into(), AgentState::Finished, 0)];
+    *ui.lights.sessions_mut() = vec![("/home/me/other".into(), AgentState::Finished, 0)];
     ui.show_rgb();
     assert_eq!(level(), "20", "a session still finished keeps finished's");
-    ui.light_sessions[0].1 = AgentState::Idle;
+    ui.lights.sessions_mut()[0].1 = AgentState::Idle;
     ui.show_rgb();
     assert_eq!(level(), "90", "all idle again: yours");
     ui.agent_states[0].2 = AgentState::Thinking;
@@ -15848,8 +15848,8 @@ fn xbox_light_blinks_at_the_status_tempo_capped_and_is_restored() {
     patterns.xbox[0].0 = Light::TempoFast; // needs a decision
     patterns.xbox[2].0 = Light::TempoSlow; // thinking
     ui.device_lights = Some(patterns);
-    ui.light_patterns.slow = 60;
-    ui.light_patterns.fast = 120;
+    ui.lights.patterns_mut().slow = 60;
+    ui.lights.patterns_mut().fast = 120;
     ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Thinking)];
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
     ui.suspended = false;
@@ -15877,7 +15877,7 @@ fn xbox_light_blinks_at_the_status_tempo_capped_and_is_restored() {
         ("1", "0", "1")
     );
     // 300 BPM would be 10 changes a second; the cap holds it to 8.
-    ui.light_patterns.fast = 300;
+    ui.lights.patterns_mut().fast = 300;
     let capped = seen(&mut ui, 3000, 4000);
     assert!(changes(&capped) <= 8, "{} changes", changes(&capped));
     ui.button_light = None; // quit
@@ -22313,7 +22313,7 @@ fn live_names_what_holds_the_lights() {
             .unwrap()
     };
     ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Idle)];
-    ui.light_sessions = vec![("/home/me/other".into(), AgentState::Finished, 0)];
+    *ui.lights.sessions_mut() = vec![("/home/me/other".into(), AgentState::Finished, 0)];
     assert!(
         title(&ui).ends_with("Lights: finished · session /home/me/other"),
         "{}",
@@ -22326,7 +22326,7 @@ fn live_names_what_holds_the_lights() {
         title(&ui)
     );
     ui.agent_states[0].2 = AgentState::Idle;
-    ui.light_sessions[0].1 = AgentState::Idle;
+    ui.lights.sessions_mut()[0].1 = AgentState::Idle;
     assert!(
         title(&ui).ends_with("Lights: resting (every agent and session idle)"),
         "{}",
@@ -22533,9 +22533,9 @@ fn test_the_lights_shows_over_the_agents_and_gives_the_lights_back() {
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
-    ui.light_agents = Some(vec![
+    ui.lights.set_agents(Some(vec![
         mappings::Agent::new("claude", "claude", "claude").unwrap(),
-    ]);
+    ]));
     ui.device_lights.as_mut().unwrap().on[0] = true;
     ui.context_verified = false;
     let notes = ui
@@ -23298,7 +23298,8 @@ fn status_lights_need_a_running_interactive_non_piano_session_and_can_be_turned_
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
-    ui.light_agents = Some(mappings::Config::default().agents);
+    ui.lights
+        .set_agents(Some(mappings::Config::default().agents));
     ui.device_lights = Some(crate::status::DevicePatterns::default());
     ui.agent_states = vec![
         ("claude".into(), "claude".into(), AgentState::NeedsInput),
@@ -23341,13 +23342,14 @@ fn status_lights_need_a_running_interactive_non_piano_session_and_can_be_turned_
     agents_menu(&mut menu, &path).unwrap();
     assert!(menu.screens.iter().any(|s| s.contains("Status lights: On")));
     assert!(!mappings::load_config(&path).unwrap().status_lights);
-    ui.light_agents = None; // what refresh_agent_states sets for Off
+    ui.lights.set_agents(None); // what refresh_agent_states sets for Off
     assert_eq!(ui.wanted_lights(), None);
     // Ticket 16: a busy folder source lights the controller next to idle agents.
-    ui.light_agents = Some(mappings::Config::default().agents);
+    ui.lights
+        .set_agents(Some(mappings::Config::default().agents));
     ui.agent_states[0].2 = AgentState::Idle;
     let folder = -3;
-    ui.light_sessions = vec![("/work/app".into(), AgentState::NeedsInput, folder)];
+    *ui.lights.sessions_mut() = vec![("/work/app".into(), AgentState::NeedsInput, folder)];
     let shown = ui.wanted_lights().unwrap();
     assert_eq!((shown.octave, shown.tempo), (Some(-3), Some(240)));
     // Folders, Every other session and edited patterns survive a save in config v15.
@@ -27481,7 +27483,11 @@ fn detect_measures_one_akai_knob_and_keeps_it_beside_press_delays() {
 fn each_device_shows_the_agent_it_follows() {
     let (dir, mut ui, _ran, _) = configure_session("follows");
     let agent = |name: &str| mappings::Agent::new(name, name, name).unwrap();
-    ui.light_agents = Some(vec![agent("claude"), agent("codex"), agent("orca-claude")]);
+    ui.lights.set_agents(Some(vec![
+        agent("claude"),
+        agent("codex"),
+        agent("orca-claude"),
+    ]));
     ui.agent_states = vec![
         ("claude".into(), "claude".into(), AgentState::Thinking),
         ("codex".into(), "codex".into(), AgentState::NeedsInput),
@@ -27516,17 +27522,17 @@ fn each_device_shows_the_agent_it_follows() {
             "the most urgent"
         );
     }
-    ui.light_test = Some(AgentState::Finished);
+    ui.lights.set_test(Some(AgentState::Finished));
     assert_eq!(
         ui.device_states(2),
         [AgentState::Finished],
         "Test the lights reaches it"
     );
-    ui.light_test = None;
+    ui.lights.set_test(None);
     // The Akai following claude lights only claude's octave (+1), with codex and a
     // folder session (−3) needing input too.
     ui.agent_states[0].2 = AgentState::NeedsInput;
-    ui.light_sessions = vec![("/work/app".into(), AgentState::NeedsInput, -3)];
+    *ui.lights.sessions_mut() = vec![("/work/app".into(), AgentState::NeedsInput, -3)];
     (ui.context_verified, ui.feedback_allowed) = (true, true);
     ui.device_lights.as_mut().unwrap().follows[0] = Some("claude".into());
     for _ in 0..3 {
