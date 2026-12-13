@@ -2,6 +2,7 @@
 //! status sources and Akai feedback. Both editions (cli, app) call it.
 pub mod actions;
 pub mod app_server;
+pub mod button_devices;
 pub mod codex_probe;
 pub mod config;
 pub mod feedback;

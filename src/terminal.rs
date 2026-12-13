@@ -603,6 +603,10 @@ struct Terminal {
     device: Option<String>,
     /// Xbox controllers (v7 ticket 07), opened by real sessions only.
     gamepad: Option<crate::gamepad::Pad>,
+    button_source: vibeconsole_core::button_devices::Source,
+    button_devices: vibeconsole_core::button_devices::Owned,
+    approved_buttons: Vec<vibeconsole_core::button_devices::Identity>,
+    button_scan_at: Option<Instant>,
     /// Detect's saved Xbox labels, refreshed before a frame is drawn.
     detect_xbox: Option<DetectXbox>,
     /// The controller's Xbox button light (v7 ticket 64): steady while running, slow blink
@@ -2155,6 +2159,14 @@ impl Terminal {
             context: 0,
             device: None,
             gamepad: None,
+            #[cfg(not(test))]
+            button_source: Box::new(vibeconsole_core::button_devices::scan),
+            #[cfg(test)]
+            button_source: Box::new(|| Ok(Vec::new())),
+            button_devices: Default::default(),
+            approved_buttons: mappings::read_config(path)
+                .map_or_else(|_| Vec::new(), |c| c.button_devices),
+            button_scan_at: None,
             detect_xbox: None,
             button_light: None,
             headset_audio: None,
@@ -3892,6 +3904,8 @@ impl Terminal {
                         ),
                         Some(SETTING + 7),
                     ),
+                    one("Add a button device".into(), Some(ADD_BUTTON_DEVICE)),
+                    one("Remove a button device".into(), Some(REMOVE_BUTTON_DEVICE)),
                 ],
             )],
             5 => {
@@ -4542,8 +4556,10 @@ impl Terminal {
     }
     fn refresh_agent_states(&mut self) {
         let Ok(config) = mappings::load_config(&self.path) else {
+            self.approved_buttons.clear();
             return;
         };
+        self.approved_buttons.clone_from(&config.button_devices);
         let before = self.alert_states();
         self.spoken = config.look.spoken.clone();
         self.light_agents = config.status_lights.then(|| config.agents.clone());
@@ -5394,6 +5410,8 @@ impl Terminal {
             }
         }
         self.cancel_dictation(); // v7.9 ticket 106: after the held keys are let go
+        self.button_devices.clear();
+        self.button_scan_at = None;
         self.cancel_actions();
         let settings = match self.resolver.as_mut().map(|r| r.clear()) {
             Some(Ok(settings)) => settings,
@@ -7615,6 +7633,155 @@ impl Terminal {
         };
         Ok(())
     }
+    fn poll_button_devices(&mut self) -> Result<()> {
+        // An unverified Akai keeps its mappings inactive, but other devices can run.
+        let running = self.wanted_run
+            && !self.flow_pending
+            && !self.detecting
+            && !self.configuring
+            && (!self.suspended || (self.at_menu && !self.context_verified));
+        if !running || self.approved_buttons.is_empty() {
+            if !self.button_devices.is_empty() {
+                let released = self.release_all();
+                self.button_devices.clear();
+                released?;
+            }
+            self.button_scan_at = None;
+            return Ok(());
+        }
+        let mut owned = std::mem::take(&mut self.button_devices);
+        let result = (|| -> Result<()> {
+            owned.drain(|| self.release_all())?;
+            if self
+                .button_scan_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(200))
+            {
+                self.button_scan_at = Some(Instant::now());
+                let saved = self.approved_buttons.clone();
+                let devices = (self.button_source)()?;
+                // A topology change releases other mapped output before changing the grab.
+                owned.sync(&saved, devices, || self.release_all())?;
+            }
+            Ok(())
+        })();
+        self.button_devices = owned;
+        if let Err(error) = result {
+            self.pause("button device input failed")?;
+            self.error = format!("button device: {error}");
+        }
+        Ok(())
+    }
+
+    fn add_button_device(&mut self, path: &Path) -> Result<()> {
+        use vibeconsole_core::button_devices::{Enrollment, LIMIT, Selection};
+        let mut config = mappings::load_config(path)?;
+        if config.button_devices.len() >= LIMIT {
+            return not_saved(
+                self,
+                &format!("at most {LIMIT} button devices; remove one first"),
+            );
+        }
+        let selected = self.detecting(|ui| {
+            let mut setup = Enrollment::new((ui.button_source)()?)?;
+            let mut title = format!(
+                "Press a key on the USB or Bluetooth button input to add.\nEsc on a keyboard or B on a gamepad cancels.\n\n{}",
+                setup.available().collect::<Vec<_>>().join("\n")
+            );
+            ui.draw(&title)?;
+            let deadline = Instant::now() + Duration::from_secs(45);
+            while Instant::now() < deadline {
+                if ui.key()? == Some(Key::Escape) || ui.terminal_focus == Some(false) {
+                    return Ok(None);
+                }
+                match setup.poll(&config.button_devices)? {
+                    Selection::Waiting => {}
+                    Selection::Cancelled => return Ok(None),
+                    Selection::Picked(name) => {
+                        if ui.size().0 < 40 || ui.size().1 < 16 {
+                            return Err("the terminal is too small to display the selected device".into());
+                        }
+                        title = format!("Add {name}?\nPress Enter on a different physical keyboard or A on a gamepad. Esc or B cancels.");
+                        ui.draw(&title)?;
+                        setup.clear_pending()?;
+                    }
+                    Selection::Refused(reason) => ui.draw(&format!("{title}\n{reason}"))?,
+                    Selection::Confirmed(id) => {
+                        // Global input can identify the hardware but cannot prove the wizard has focus.
+                        let focused = ui.focused_title().map(|title| title == ui.own_title)
+                            .or(ui.terminal_focus);
+                        if focused != Some(true) {
+                            return Err("cannot confirm button device ownership without terminal focus".into());
+                        }
+                        return Ok(Some(id));
+                    }
+                }
+            }
+            Err("button device selection timed out".into())
+        });
+        // The same physical presses were also delivered by the desktop to this tty.
+        // SAFETY: stdin is the borrowed tty; discard pending input only.
+        if self.original.is_some() {
+            unsafe { libc::tcflush(0, libc::TCIFLUSH) };
+        }
+        if let Some(id) = selected? {
+            let name = id.name.clone();
+            config.button_devices.push(id);
+            mappings::save_config(path, &config).map_err(stage("file I/O"))?;
+            self.approved_buttons = config.button_devices;
+            self.notice = format!("Added {name}. Takeover waits until its keys are released.");
+        }
+        Ok(())
+    }
+
+    fn remove_button_device(&mut self, path: &Path) -> Result<()> {
+        let mut config = mappings::load_config(path)?;
+        if config.button_devices.is_empty() {
+            choose(
+                self,
+                "No button devices have been added.",
+                &strings(&["Back"]),
+            )?;
+            return Ok(());
+        }
+        let connected = (self.button_source)()?;
+        let mut labels = config
+            .button_devices
+            .iter()
+            .map(|id| {
+                format!(
+                    "{} · {}",
+                    id.label(),
+                    if self.button_devices.contains(id) {
+                        "taken over"
+                    } else {
+                        if connected.iter().any(|d| d.matches(id)) {
+                            "available to the desktop"
+                        } else {
+                            "disconnected or unreadable"
+                        }
+                    }
+                )
+            })
+            .collect::<Vec<_>>();
+        labels.push("Back".into());
+        if let Some(i) = choose(self, "Remove which button device?", &labels)?
+            && i < config.button_devices.len()
+        {
+            let id = config.button_devices.remove(i);
+            mappings::save_config(path, &config).map_err(stage("file I/O"))?;
+            self.approved_buttons = config.button_devices;
+            let released = self.release_all();
+            self.button_devices.remove(&id);
+            self.button_scan_at = None;
+            released?;
+            self.notice = format!(
+                "Removed {}. Its keys are available to the desktop when connected.",
+                id.name
+            );
+        }
+        Ok(())
+    }
+
     /// Plugging or unplugging a controller is a transition: held keys are released, queued
     /// buttons dropped, and the next fresh press fires.
     fn gamepad_transition(&mut self, notice: String) -> Result<()> {
@@ -9594,7 +9761,10 @@ impl Terminal {
         if saves != self.seen_saves {
             self.seen_saves = saves;
             if let Ok(config) = mappings::load_config(&self.path) {
+                self.approved_buttons.clone_from(&config.button_devices);
                 self.refresh_hints(&config);
+            } else {
+                self.approved_buttons.clear();
             }
         }
         if self.status_at.elapsed() >= STATUS_EVERY {
@@ -9851,6 +10021,7 @@ impl Terminal {
             Ok::<_, Box<dyn std::error::Error>>(())
         })?;
         self.voice_draining = false;
+        self.poll_button_devices()?;
         self.poll_control_socket();
         Ok(())
     }
@@ -10581,6 +10752,7 @@ impl Drop for Terminal {
         // Release before restoring terminal settings or waiting for MIDI shutdown.
         self.output = None;
         self.cancel_dictation();
+        self.button_devices.clear();
         self.actions.cancel();
         self.controller = None;
         self.input = None;
@@ -23349,6 +23521,8 @@ pub fn daemon(path: &Path, current: Vec<Mapping>) -> Result<()> {
 /// A tab row that opens a Settings row (v7.7 ticket 150): `SETTING + n` runs [`setting`]
 /// `n`, so the session's dispatch stays one match on a number.
 const SETTING: usize = 100;
+const ADD_BUTTON_DEVICE: usize = SETTING + 19;
+const REMOVE_BUTTON_DEVICE: usize = SETTING + 20;
 /// v7.7 ticket 152: tab rows that open one row of an old list, `BASE + n` each; see
 /// [`tab_row`]. A list shows at most `ROWS - 3` items as rows.
 const ROWS: usize = 1000;
@@ -23600,6 +23774,20 @@ const TABS: [(&str, TabRows); 10] = [
                 Some((
                     SETTING + 15,
                     "How hard a hit must be for a pad's hard press (a live meter suggests one).",
+                )),
+            ),
+            (
+                "Add a button device",
+                Some((
+                    ADD_BUTTON_DEVICE,
+                    "Choose a physical numpad, pedal, macro pad or presenter by pressing one of its keys.",
+                )),
+            ),
+            (
+                "Remove a button device",
+                Some((
+                    REMOVE_BUTTON_DEVICE,
+                    "Give an added button device back to the desktop.",
                 )),
             ),
         ],
@@ -24032,6 +24220,10 @@ fn dispatch_menu(
         0 => ui.configure(path, current),
         // v7.7 ticket 204: the key, the click, or Find's /pause that did it.
         1 if ui.wanted_run => ui.pause_by(opened_by),
+        1 if !ui.context_verified && !ui.approved_buttons.is_empty() => {
+            ui.wanted_run = true;
+            Ok(())
+        }
         1 if !ui.context_verified => choose(
             ui,
             "Select /prog-select before running.\nChoose the matching hardware program, then select Run. No mapped actions are enabled yet.",
@@ -24169,6 +24361,8 @@ fn dispatch_menu(
             Ok(())
         })(),
         17 => ui.menu_fires(false, |ui| agents_menu(ui, path)),
+        ADD_BUTTON_DEVICE => ui.add_button_device(path),
+        REMOVE_BUTTON_DEVICE => ui.remove_button_device(path),
         SETTING.. => {
             // v7 ticket 144: mapped controls fire in Settings, as in /configure; v7.7
             // ticket 150: each Settings row is a tab row of its own.
@@ -28411,6 +28605,7 @@ mod tests {
         let mut expected = commands
             .into_iter()
             .chain(settings)
+            .chain([ADD_BUTTON_DEVICE, REMOVE_BUTTON_DEVICE])
             .chain(lists)
             .collect::<Vec<_>>();
         expected.sort();
@@ -44303,6 +44498,100 @@ mod tests {
             ui.handle_events(vec![release.clone()]).unwrap();
             assert_eq!(ui.notice, other);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn button_devices_wait_for_release_and_are_given_back_on_pause_unplug_and_removal() {
+        use evdev::KeyCode;
+        use vibeconsole_core::button_devices::stand_in::Fixture;
+
+        let (dir, mut ui, _, [.., shift]) = configure_session("take-over-numpad");
+        let path = ui.path.clone();
+        let pad = Fixture::new("Test numpad", "usb1", "event1", false);
+        let mut config = mappings::load_config(&path).unwrap();
+        config.button_devices = vec![pad.identity.clone()];
+        mappings::save_config(&path, &config).unwrap();
+        let preset = vibeconsole_core::config::preset_text(&config).unwrap();
+        assert!(
+            vibeconsole_core::config::from_preset(&preset)
+                .unwrap()
+                .button_devices
+                .is_empty()
+        );
+        ui.approved_buttons = config.button_devices;
+        ui.context_verified = true;
+        let plugged = std::rc::Rc::new(std::cell::Cell::new(true));
+        let connected = std::rc::Rc::clone(&plugged);
+        let opening = pad.clone();
+        ui.button_source = Box::new(move || {
+            Ok(connected
+                .get()
+                .then(|| opening.open())
+                .into_iter()
+                .collect())
+        });
+        let poll = |ui: &mut Terminal| {
+            ui.button_scan_at = None;
+            ui.poll_button_devices().unwrap();
+        };
+
+        ui.handle_events(vec![Event::Press(shift)]).unwrap();
+        pad.key(KeyCode::KEY_KP7, true);
+        poll(&mut ui);
+        poll(&mut ui);
+        assert!(pad.transitions().is_empty(), "a held key prevents takeover");
+        pad.key(KeyCode::KEY_KP7, false);
+        poll(&mut ui);
+        poll(&mut ui);
+        assert_eq!(pad.transitions(), [true]);
+        assert_eq!(
+            ui.output.as_ref().unwrap().recorded.last(),
+            Some(&(KeyCode::KEY_LEFTSHIFT, false))
+        );
+
+        ui.pause("test").unwrap();
+        assert_eq!(pad.transitions(), [true, false]);
+        resume(&mut ui);
+        poll(&mut ui);
+        assert_eq!(pad.transitions(), [true, false, true]);
+
+        plugged.set(false);
+        pad.unplug();
+        poll(&mut ui);
+        assert!(ui.wanted_run && ui.button_devices.is_empty());
+        assert_eq!(pad.transitions(), [true, false, true, false]);
+
+        let replug = Fixture::new("Test numpad", "usb3", "event2", false);
+        let other = Fixture::new("Other numpad", "usb4", "event4", false);
+        let mut config = mappings::load_config(&path).unwrap();
+        config.button_devices.push(other.identity.clone());
+        mappings::save_config(&path, &config).unwrap();
+        ui.approved_buttons = config.button_devices;
+        let opening = replug.clone();
+        let second = other.clone();
+        ui.button_source = Box::new(move || Ok(vec![opening.open(), second.open()]));
+        poll(&mut ui);
+        assert_eq!(replug.transitions(), [true]);
+        ui.script = Some(Play {
+            steps: VecDeque::from([Step::Key(Key::Enter)]),
+            ..Default::default()
+        });
+        ui.remove_button_device(&path).unwrap();
+        assert_eq!(replug.transitions(), [true, false]);
+        assert_eq!(
+            mappings::load_config(&path).unwrap().button_devices,
+            [other.identity.clone()]
+        );
+        poll(&mut ui);
+        assert_eq!(
+            other.transitions(),
+            [true],
+            "removing one device preserves another grab"
+        );
+        assert!(ui.button_devices.contains(&other.identity));
+        drop(ui);
+        assert_eq!(other.transitions(), [true, false]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,0 +1,639 @@
+//! Physical input used for enrollment and exclusive button-device ownership.
+use crate::Result;
+use evdev::{EventType, InputEvent, KeyCode, raw_stream::RawDevice};
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+pub const LIMIT: usize = 4;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Identity {
+    pub name: String,
+    pub bus: u16,
+    pub vendor: u16,
+    pub product: u16,
+    pub serial: Option<String>,
+}
+
+impl Identity {
+    pub fn label(&self) -> String {
+        let link = match self.bus {
+            3 => "USB",
+            5 => "Bluetooth",
+            _ => "input",
+        };
+        let serial = self
+            .serial
+            .as_deref()
+            .map_or(String::new(), |s| format!(" · {s}"));
+        format!(
+            "{} · {link} {:04x}:{:04x}{serial}",
+            self.name, self.vendor, self.product
+        )
+    }
+}
+
+pub fn validate(devices: &[Identity]) -> Result<()> {
+    if devices.len() > LIMIT {
+        return Err(format!("at most {LIMIT} button devices can be added").into());
+    }
+    let valid_text = |s: &str, limit| {
+        !s.trim().is_empty() && s.len() <= limit && !s.chars().any(char::is_control)
+    };
+    for (i, id) in devices.iter().enumerate() {
+        if !matches!(id.bus, 3 | 5)
+            || !valid_text(&id.name, 200)
+            || id.serial.as_ref().is_some_and(|s| !valid_text(s, 200))
+        {
+            return Err("invalid button device identity".into());
+        }
+        if devices[..i].iter().any(|other| {
+            same_model(other, id)
+                && (other.serial.is_none() || id.serial.is_none() || other.serial == id.serial)
+        }) {
+            return Err(
+                format!("can't tell a second {} from the one already added", id.name).into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn same_model(a: &Identity, b: &Identity) -> bool {
+    (a.bus, a.vendor, a.product, &a.name) == (b.bus, b.vendor, b.product, &b.name)
+}
+
+trait Input {
+    fn keys_up(&self) -> io::Result<bool>;
+    fn read(&mut self) -> io::Result<Vec<InputEvent>>;
+    fn grab(&mut self) -> io::Result<()>;
+}
+
+impl Input for RawDevice {
+    fn keys_up(&self) -> io::Result<bool> {
+        Ok(self.get_key_state()?.iter().next().is_none())
+    }
+
+    fn read(&mut self) -> io::Result<Vec<InputEvent>> {
+        let mut pending = Vec::new();
+        for _ in 0..16 {
+            match self.fetch_events() {
+                Ok(events) => {
+                    let before = pending.len();
+                    pending.extend(events);
+                    if pending.len() == before {
+                        return Ok(pending);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(pending),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other("input did not go idle while draining"))
+    }
+
+    fn grab(&mut self) -> io::Result<()> {
+        RawDevice::grab(self)
+    }
+}
+
+pub struct Device {
+    identity: Identity,
+    physical: PathBuf,
+    node: PathBuf,
+    letters: bool,
+    keyboard: bool,
+    gamepad: bool,
+    button_device: bool,
+    input: Box<dyn Input>,
+}
+
+pub type Source = Box<dyn FnMut() -> Result<Vec<Device>>>;
+
+impl Device {
+    pub fn matches(&self, id: &Identity) -> bool {
+        self.button_device && self.identity == *id
+    }
+}
+
+pub fn scan() -> Result<Vec<Device>> {
+    if crate::emulated().is_some() {
+        return Ok(Vec::new());
+    }
+    let mut devices = Vec::new();
+    for entry in fs::read_dir("/sys/class/input")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(|n| {
+            n.strip_prefix("event")
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        }) {
+            continue;
+        }
+        let Ok(path) = fs::canonicalize(entry.path().join("device")) else {
+            continue;
+        };
+        // uinput, including VibeConsole's keyboard, has no physical input parent.
+        if path.starts_with("/sys/devices/virtual/input") {
+            continue;
+        }
+        let node = Path::new("/dev/input").join(name);
+        let Ok(fd) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(&node)
+        else {
+            continue;
+        };
+        let Ok(input) = RawDevice::from_fd(fd.into()) else {
+            continue;
+        };
+        let Some(keys) = input.supported_keys() else {
+            continue;
+        };
+        let Some(name) = input.name().filter(|s| !s.starts_with("VibeConsole")) else {
+            continue;
+        };
+        if keys.iter().next().is_none() || crate::is_emulator(name) {
+            continue;
+        }
+        let id = input.input_id();
+        let usb = (id.bus_type() == evdev::BusType::BUS_USB)
+            .then(|| {
+                path.ancestors()
+                    .find(|p| p.join("idVendor").is_file() && p.join("idProduct").is_file())
+            })
+            .flatten();
+        let physical = usb
+            .or_else(|| {
+                path.parent()
+                    .filter(|p| p.ends_with("input"))
+                    .and_then(Path::parent)
+            })
+            .unwrap_or(&path)
+            .to_owned();
+        let gamepad = keys.contains(KeyCode::BTN_SOUTH);
+        let pointer =
+            input.supported_relative_axes().is_some() || input.supported_absolute_axes().is_some();
+        let letters = keys
+            .iter()
+            .any(|code| matches!(code.0, 16..=25 | 30..=38 | 44..=50));
+        let keyboard = [KeyCode::KEY_A, KeyCode::KEY_Z, KeyCode::KEY_ENTER]
+            .iter()
+            .all(|k| keys.contains(*k));
+        let serial = fs::read_to_string(physical.join("serial"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                input
+                    .unique_name()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        let identity = Identity {
+            name: name.into(),
+            bus: id.bus_type().0,
+            vendor: id.vendor(),
+            product: id.product(),
+            serial,
+        };
+        let button_device =
+            !gamepad && !pointer && validate(std::slice::from_ref(&identity)).is_ok();
+        devices.push(Device {
+            identity,
+            physical,
+            node,
+            letters,
+            keyboard,
+            gamepad,
+            button_device,
+            input: Box::new(input),
+        });
+    }
+    // Do not enroll the auxiliary keyboard interface of an existing gamepad.
+    let controllers = devices
+        .iter()
+        .filter(|d| d.gamepad)
+        .map(|d| d.physical.clone())
+        .collect::<Vec<_>>();
+    for device in &mut devices {
+        if controllers.contains(&device.physical) {
+            device.button_device = false;
+        }
+    }
+    Ok(devices)
+}
+
+fn fallback(devices: &[Device], target: &Device, saved: &[Identity]) -> bool {
+    let target_has_letters = devices
+        .iter()
+        .any(|d| d.physical == target.physical && d.letters);
+    !target_has_letters
+        || devices.iter().any(|keyboard| {
+            keyboard.physical != target.physical
+                && keyboard.keyboard
+                && !devices.iter().any(|d| {
+                    d.physical == keyboard.physical && saved.iter().any(|id| *id == d.identity)
+                })
+        })
+}
+
+fn is_unique(devices: &[Device], i: usize) -> bool {
+    let device = &devices[i];
+    devices.iter().enumerate().all(|(j, other)| {
+        i == j
+            || !other.button_device
+            || !same_model(&device.identity, &other.identity)
+            || (device.identity.serial.is_some()
+                && other.identity.serial.is_some()
+                && device.identity.serial != other.identity.serial)
+    })
+}
+
+pub struct Enrollment {
+    devices: Vec<Device>,
+    selected: Option<usize>,
+    confirming: Option<(usize, KeyCode)>,
+}
+
+pub enum Selection {
+    Waiting,
+    Cancelled,
+    Picked(String),
+    Refused(String),
+    Confirmed(Identity),
+}
+
+impl Enrollment {
+    pub fn new(devices: Vec<Device>) -> Result<Self> {
+        if !devices.iter().any(|d| d.button_device) {
+            return Err("no readable USB or Bluetooth button device found".into());
+        }
+        let mut setup = Self {
+            devices,
+            selected: None,
+            confirming: None,
+        };
+        setup.clear_pending()?;
+        Ok(setup)
+    }
+
+    pub fn available(&self) -> impl Iterator<Item = String> + '_ {
+        self.devices
+            .iter()
+            .filter(|d| d.button_device)
+            .map(|d| d.identity.label())
+    }
+
+    fn key_events(&mut self) -> Result<Vec<(usize, KeyCode, i32)>> {
+        let mut presses = Vec::new();
+        for (i, device) in self.devices.iter_mut().enumerate() {
+            for event in device.input.read()? {
+                if event.event_type() == EventType::SYNCHRONIZATION && event.code() == 3 {
+                    return Err(
+                        "button device selection: input overflow; reopen Add a button device"
+                            .into(),
+                    );
+                }
+                if event.event_type() == EventType::KEY && matches!(event.value(), 0 | 1) {
+                    presses.push((event.timestamp(), i, KeyCode(event.code()), event.value()));
+                }
+            }
+        }
+        presses.sort_by_key(|(time, ..)| *time);
+        Ok(presses
+            .into_iter()
+            .map(|(_, i, code, value)| (i, code, value))
+            .collect())
+    }
+
+    pub fn clear_pending(&mut self) -> Result<()> {
+        self.key_events().map(drop)
+    }
+
+    pub fn poll(&mut self, saved: &[Identity]) -> Result<Selection> {
+        for (i, key, value) in self.key_events()? {
+            let device = &self.devices[i];
+            if value == 1
+                && ((device.keyboard && key == KeyCode::KEY_ESC)
+                    || (device.gamepad && key == KeyCode::BTN_EAST))
+            {
+                return Ok(Selection::Cancelled);
+            }
+            if let Some(confirm) = self.confirming {
+                if value == 0 && confirm == (i, key) {
+                    let selected = self.selected.expect("confirmation follows selection");
+                    return Ok(Selection::Confirmed(
+                        self.devices[selected].identity.clone(),
+                    ));
+                }
+                continue;
+            }
+            if value != 1 {
+                continue;
+            }
+            let Some(selected) = self.selected else {
+                if !device.button_device {
+                    continue;
+                }
+                if !is_unique(&self.devices, i) {
+                    return Ok(Selection::Refused(format!(
+                        "Can't tell {} from an identical device",
+                        device.identity.name
+                    )));
+                }
+                let mut next = saved.to_vec();
+                next.push(device.identity.clone());
+                if let Err(error) = validate(&next) {
+                    return Ok(Selection::Refused(error.to_string()));
+                }
+                if !fallback(&self.devices, device, &next) {
+                    return Ok(Selection::Refused(
+                        "The only readable letter keyboard cannot be taken over".into(),
+                    ));
+                }
+                self.selected = Some(i);
+                return Ok(Selection::Picked(device.identity.label()));
+            };
+            let target = &self.devices[selected];
+            if device.physical == target.physical {
+                return Ok(Selection::Refused(
+                    "Confirm from a different physical device".into(),
+                ));
+            }
+            if (device.keyboard && matches!(key, KeyCode::KEY_ENTER | KeyCode::KEY_KPENTER))
+                || (device.gamepad && key == KeyCode::BTN_SOUTH)
+            {
+                self.confirming = Some((i, key));
+            }
+        }
+        Ok(Selection::Waiting)
+    }
+}
+
+#[derive(Default)]
+pub struct Owned(Vec<Device>);
+
+impl Owned {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains(&self, id: &Identity) -> bool {
+        self.0.iter().any(|d| *id == d.identity)
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear(); // Dropping the sole owning fd gives the device back to the kernel.
+    }
+
+    pub fn remove(&mut self, id: &Identity) {
+        self.0.retain(|d| d.identity != *id);
+    }
+
+    pub fn drain(&mut self, mut transition: impl FnMut() -> Result<()>) -> Result<()> {
+        let mut gone = Vec::new();
+        for (i, device) in self.0.iter_mut().enumerate() {
+            match device.input.read() {
+                Ok(_) => {}
+                Err(error) if matches!(error.raw_os_error(), Some(libc::ENODEV | libc::ENXIO)) => {
+                    gone.push(i)
+                }
+                Err(error) => return Err(format!("read {}: {error}", device.identity.name).into()),
+            }
+        }
+        if !gone.is_empty() {
+            transition()?;
+            for i in gone.into_iter().rev() {
+                self.0.remove(i);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn sync(
+        &mut self,
+        saved: &[Identity],
+        mut devices: Vec<Device>,
+        mut transition: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let mut wanted = Vec::new();
+        for id in saved {
+            if let Some(i) = devices
+                .iter()
+                .position(|d| d.button_device && *id == d.identity)
+                && is_unique(&devices, i)
+                && fallback(&devices, &devices[i], saved)
+            {
+                wanted.push(devices[i].node.clone());
+            }
+        }
+        let keep = |d: &Device| {
+            wanted.contains(&d.node)
+                && devices.iter().any(|now| {
+                    now.node == d.node && now.physical == d.physical && now.identity == d.identity
+                })
+        };
+        if self.0.iter().any(|d| !keep(d)) {
+            transition()?;
+            self.0.retain(keep);
+        }
+        for mut device in devices.drain(..).filter(|d| wanted.contains(&d.node)) {
+            if self.0.iter().any(|d| d.node == device.node) {
+                continue;
+            }
+            let ready = |device: &mut Device| -> io::Result<bool> {
+                Ok(device
+                    .input
+                    .read()?
+                    .iter()
+                    .all(|e| e.event_type() != EventType::KEY)
+                    && device.input.keys_up()?)
+            };
+            let name = device.identity.name.clone();
+            let stage = |e| format!("take over {name}: {e}");
+            if !ready(&mut device).map_err(stage)? {
+                continue;
+            }
+            transition()?;
+            if !device.input.keys_up().map_err(stage)? {
+                continue;
+            }
+            device.input.grab().map_err(stage)?;
+            if ready(&mut device).map_err(stage)? {
+                self.0.push(device);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "fakes"))]
+pub mod stand_in {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Default)]
+    struct State {
+        down: bool,
+        events: Vec<InputEvent>,
+        transitions: Vec<bool>,
+        disconnected: bool,
+    }
+
+    #[derive(Clone)]
+    pub struct Fixture {
+        pub identity: Identity,
+        group: String,
+        node: String,
+        keyboard: bool,
+        state: Rc<RefCell<State>>,
+    }
+
+    impl Fixture {
+        pub fn new(name: &str, group: &str, node: &str, keyboard: bool) -> Self {
+            Self {
+                identity: Identity {
+                    name: name.into(),
+                    bus: 3,
+                    vendor: 1,
+                    product: 2,
+                    serial: None,
+                },
+                group: group.into(),
+                node: node.into(),
+                keyboard,
+                state: Default::default(),
+            }
+        }
+
+        pub fn open(&self) -> Device {
+            Device {
+                identity: self.identity.clone(),
+                physical: self.group.clone().into(),
+                node: self.node.clone().into(),
+                letters: self.keyboard,
+                keyboard: self.keyboard,
+                gamepad: false,
+                button_device: true,
+                input: Box::new(Fake {
+                    state: Rc::clone(&self.state),
+                    grabbed: false,
+                }),
+            }
+        }
+
+        pub fn key(&self, key: KeyCode, down: bool) {
+            let mut state = self.state.borrow_mut();
+            state.down = down;
+            state
+                .events
+                .push(InputEvent::new(EventType::KEY.0, key.0, i32::from(down)));
+        }
+
+        pub fn unplug(&self) {
+            self.state.borrow_mut().disconnected = true;
+        }
+
+        pub fn transitions(&self) -> Vec<bool> {
+            self.state.borrow().transitions.clone()
+        }
+    }
+
+    struct Fake {
+        state: Rc<RefCell<State>>,
+        grabbed: bool,
+    }
+
+    impl Input for Fake {
+        fn keys_up(&self) -> io::Result<bool> {
+            Ok(!self.state.borrow().down)
+        }
+
+        fn read(&mut self) -> io::Result<Vec<InputEvent>> {
+            let mut state = self.state.borrow_mut();
+            if state.disconnected {
+                return Err(io::Error::from_raw_os_error(libc::ENODEV));
+            }
+            Ok(std::mem::take(&mut state.events))
+        }
+
+        fn grab(&mut self) -> io::Result<()> {
+            assert!(!self.grabbed);
+            assert!(!self.state.borrow().down);
+            self.grabbed = true;
+            self.state.borrow_mut().transitions.push(true);
+            Ok(())
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            if self.grabbed {
+                self.state.borrow_mut().transitions.push(false);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{stand_in::Fixture, *};
+
+    #[test]
+    fn enrollment_refuses_the_same_physical_device_and_the_only_letter_keyboard() {
+        let pad = Fixture::new("Numpad", "usb1", "event1", false);
+        let sibling = Fixture::new("Numpad interface", "usb1", "event2", true);
+        let keyboard = Fixture::new("Keyboard", "usb2", "event3", true);
+        let mut setup = Enrollment::new(vec![pad.open(), sibling.open()]).unwrap();
+        pad.key(KeyCode::KEY_KP7, true);
+        assert!(
+            matches!(setup.poll(&[]).unwrap(), Selection::Refused(reason) if reason.contains("letter keyboard"))
+        );
+        let mut setup = Enrollment::new(vec![pad.open(), sibling.open(), keyboard.open()]).unwrap();
+        pad.key(KeyCode::KEY_KP7, true);
+        assert!(
+            matches!(setup.poll(&[]).unwrap(), Selection::Picked(name) if name.contains("Numpad"))
+        );
+        sibling.key(KeyCode::KEY_ENTER, true);
+        assert!(
+            matches!(setup.poll(&[]).unwrap(), Selection::Refused(reason) if reason.contains("different physical"))
+        );
+        keyboard.key(KeyCode::KEY_ENTER, true);
+        assert!(matches!(setup.poll(&[]).unwrap(), Selection::Waiting));
+        keyboard.key(KeyCode::KEY_ENTER, false);
+        assert!(matches!(setup.poll(&[]).unwrap(), Selection::Confirmed(id) if id == pad.identity));
+        assert!(pad.transitions().is_empty());
+    }
+
+    #[test]
+    fn duplicate_devices_without_serials_and_a_lost_fallback_are_given_back() {
+        let pad = Fixture::new("Keyboard A", "usb1", "event1", true);
+        let other = Fixture::new("Keyboard A", "usb2", "event2", true);
+        let fallback = Fixture::new("Keyboard B", "usb3", "event3", true);
+        let saved = [pad.identity.clone()];
+        let mut owned = Owned::default();
+        owned
+            .sync(&saved, vec![pad.open(), fallback.open()], || Ok(()))
+            .unwrap();
+        assert_eq!(pad.transitions(), [true]);
+        owned
+            .sync(
+                &saved,
+                vec![pad.open(), other.open(), fallback.open()],
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(pad.transitions(), [true, false]);
+        assert!(other.transitions().is_empty());
+        owned
+            .sync(&saved, vec![pad.open(), fallback.open()], || Ok(()))
+            .unwrap();
+        owned.sync(&saved, vec![pad.open()], || Ok(())).unwrap();
+        assert_eq!(pad.transitions(), [true, false, true, false]);
+    }
+}

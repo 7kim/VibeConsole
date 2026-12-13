@@ -68,7 +68,8 @@ pub const MAPPINGS_VERSION: u64 = 19;
 /// v10 (v7.9 ticket 112) allows an empty `layer_buttons` (no layers); older files never
 /// held one, and an empty list in them is refused.
 /// v11 adds `combo_ms`; older files load 50 ms.
-pub const DEVICES_VERSION: u64 = 11;
+/// v12 (v7.9 ticket 40) adds locally authorized button devices.
+pub const DEVICES_VERSION: u64 = 12;
 /// agents.json: v2 (v7.8 ticket 47) adds `agent_installer`; v1 files load Auto. v3 (v7.9
 /// ticket 141) adds host `app-server`; v2 files load unchanged.
 pub const AGENTS_VERSION: u64 = 3;
@@ -635,7 +636,11 @@ pub fn preset_text(config: &Config) -> Result<String> {
     mappings::serialize_config(config).map_err(|e| format!("validation: {e}"))?;
     let mut files = Map::new();
     for file in FILES {
-        files.insert(file.into(), serde_json::from_str(&text(file, config)?)?);
+        let mut value: Value = serde_json::from_str(&text(file, config)?)?;
+        if file == "devices.json" {
+            value["button_devices"] = json!([]);
+        }
+        files.insert(file.into(), value);
     }
     let preset = json!({"version": VERSION, "files": files});
     Ok(serde_json::to_string_pretty(&preset)? + "\n")
@@ -825,6 +830,13 @@ fn devices(config: &Config) -> Value {
     json!({
         "version": DEVICES_VERSION,
         "midi_devices": config.midi_devices,
+        "button_devices": config.button_devices.iter().map(|d| json!({
+            "name": d.name,
+            "bus": d.bus,
+            "vendor": d.vendor,
+            "product": d.product,
+            "serial": d.serial,
+        })).collect::<Vec<_>>(),
         "midi_active": config.midi_active,
         "hard_press": config.hard_levels.iter().map(|(d, l)| (d.clone(), json!(l))).collect::<Map<_, _>>(),
         "idle": idle_json(config.idle),
@@ -863,6 +875,7 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
     at.only(&[
         "version",
         "midi_devices",
+        "button_devices",
         "midi_active",
         "hard_press",
         "idle",
@@ -873,6 +886,30 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
         "tuning",
     ])?;
     let version = at.int::<u64>("version")?;
+    if version < 12 && at.map.contains_key("button_devices") {
+        return Err(at.err("button_devices", "requires devices version 12"));
+    }
+    let buttons = if version < 12 {
+        Vec::new()
+    } else {
+        at.objects("button_devices")?
+            .into_iter()
+            .map(|d| {
+                d.only(&["name", "bus", "vendor", "product", "serial"])?;
+                Ok(crate::button_devices::Identity {
+                    name: d.str("name")?.into(),
+                    bus: d.int("bus")?,
+                    vendor: d.int("vendor")?,
+                    product: d.int("product")?,
+                    serial: match d.get("serial")? {
+                        Value::Null => None,
+                        _ => Some(d.str("serial")?.into()),
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+    at.check("button_devices", crate::button_devices::validate(&buttons))?;
     let strings = |key: &str| -> Result<Vec<String>> {
         at.list(key)?
             .iter()
@@ -1045,6 +1082,7 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
         }
     };
     config.midi_devices = midi_devices;
+    config.button_devices = buttons;
     config.midi_active = midi_active;
     config.idle = idle_settings;
     config.program_idle = program_idle;
@@ -1916,10 +1954,15 @@ mod tests {
     }
     /// v7.9 ticket 27: a devices.json before v8 has no hold and double-tap times.
     fn before_v8(devices: &mut Value) {
+        before_v12(devices);
         let tuning = devices["tuning"].as_object_mut().unwrap();
         tuning.remove("hold_ms");
         tuning.remove("double_ms");
         tuning.remove("combo_ms");
+    }
+
+    fn before_v12(devices: &mut Value) {
+        devices.as_object_mut().unwrap().remove("button_devices");
     }
 
     fn folder(name: &str) -> PathBuf {
@@ -2404,6 +2447,7 @@ mod tests {
         let devices = fs::read_to_string(dir.join("devices.json")).unwrap();
         let mut old: Value = serde_json::from_str(&devices).unwrap();
         old["version"] = json!(8);
+        before_v12(&mut old);
         old.as_object_mut().unwrap().remove("hard_press");
         old["tuning"].as_object_mut().unwrap().remove("combo_ms");
         fs::write(dir.join("devices.json"), old.to_string()).unwrap();
@@ -2663,6 +2707,7 @@ mod tests {
         mappings::save_config(&path, &config).unwrap();
         let mut v9 = read();
         v9["version"] = json!(9);
+        before_v12(&mut v9);
         v9["tuning"].as_object_mut().unwrap().remove("combo_ms");
         fs::write(&file, v9.to_string()).unwrap();
         super::forget(&file);

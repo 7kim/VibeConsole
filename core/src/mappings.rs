@@ -854,6 +854,7 @@ pub struct Config {
     pub device_lights: crate::status::DevicePatterns,
     /// v7: other MIDI devices by device name; the n-th uses context `DEVICE_CONTEXT + n`.
     pub midi_devices: Vec<String>,
+    pub button_devices: Vec<crate::button_devices::Identity>,
     /// v7.9 ticket 32: each MIDI device's hard-press level (velocity 1–127), by "Akai" or a
     /// `midi_devices` name; a device not listed uses `crate::HARD_LEVEL`.
     pub hard_levels: Vec<(String, u8)>,
@@ -3273,6 +3274,7 @@ impl Config {
             },
             device_lights: lights.devices.clone(),
             midi_devices: Vec::new(),
+            button_devices: Vec::new(),
             hard_levels: Vec::new(),
             midi_active: None,
             xbox_names: Default::default(),
@@ -4750,6 +4752,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         tuning,
         device_lights,
         midi_devices,
+        button_devices: Vec::new(),
         midi_active,
         xbox_names,
         xbox_mouse,
@@ -5187,6 +5190,7 @@ pub(crate) fn mapping_line(mapping: &Mapping) -> Result<String> {
 /// The configuration version this build writes (and reads mapping lines as).
 pub(crate) const CONFIG_VERSION: u32 = 37;
 pub fn serialize_config(config: &Config) -> Result<String> {
+    crate::button_devices::validate(&config.button_devices)?;
     config.idle.validate()?;
     flow_shortcut_valid(&config.flow_shortcut)?;
     flow_rules(&config.flow_shortcut)?;
