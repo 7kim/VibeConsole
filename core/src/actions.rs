@@ -120,6 +120,7 @@ impl Step {
                 "a step cannot be a knob action or another sequence (a shortcut is a Keys step)"
                     .into(),
             ),
+            Self::Do(Action::TellAgent { .. }) => Err("Tell an agent must be held directly".into()),
             Self::Do(action) => action.validate(),
             _ => Ok(()),
         }
@@ -223,6 +224,16 @@ pub enum Action {
     HoldToTalk,
     /// The held control drives OpenWhispr's Voice Assistant through the session bus.
     OpenWhisprAssistant,
+    TellAgent {
+        agent: String,
+        selection: bool,
+        review: bool,
+    },
+    /// Transient worker job. Its text cannot be saved or included in reports.
+    DictatedPrompt {
+        agent: String,
+        text: String,
+    },
     /// v7.9 ticket 36: answer the tmux agent that needs the user most: the session selects its
     /// window and sets the answer layer, whose keys go to that window; pressed while
     /// answering, it goes to the next waiting agent. The worker never runs it.
@@ -875,13 +886,16 @@ impl Action {
     /// its control is; every other action fires on the press (Trigger).
     pub fn behavior(&self) -> crate::mappings::Behavior {
         match self {
-            Self::HoldToTalk | Self::OpenWhisprAssistant => crate::mappings::Behavior::Hold,
+            Self::HoldToTalk | Self::OpenWhisprAssistant | Self::TellAgent { .. } => {
+                crate::mappings::Behavior::Hold
+            }
             _ => crate::mappings::Behavior::Trigger,
         }
     }
     /// Agents this action sends to or starts (for clearing their finished state).
     pub fn agents(&self) -> Vec<&str> {
         match self {
+            Self::TellAgent { agent, .. } | Self::DictatedPrompt { agent, .. } => vec![agent],
             Self::Prompt {
                 target: Target::Agent(name),
                 ..
@@ -1028,6 +1042,10 @@ impl Action {
             {
                 Err("value knob needs an absolute file path, min < max, and 0–6 decimals".into())
             }
+            Self::TellAgent { agent, .. } if !crate::mappings::simple_name(agent) => {
+                Err("Tell an agent needs a simple agent name".into())
+            }
+            Self::DictatedPrompt { .. } => Err("dictated text cannot be saved".into()),
             Self::PromptOwn { text, .. }
                 if text.trim().is_empty() || text.len() > MAX_STEP_TEXT =>
             {
@@ -1211,6 +1229,18 @@ impl Action {
             Self::Flow => "flow".into(),
             Self::HoldToTalk => "hold-to-talk".into(),
             Self::OpenWhisprAssistant => "openwhispr-assistant".into(),
+            Self::TellAgent {
+                agent,
+                selection,
+                review,
+            } => {
+                format!(
+                    "tell-agent:{agent}:{}:{}",
+                    u8::from(*selection),
+                    u8::from(*review)
+                )
+            }
+            Self::DictatedPrompt { .. } => "dictated-prompt".into(),
             Self::Answer => "answer".into(),
             Self::OpenVibeConsole => "open-vibeconsole".into(),
         }
@@ -1380,6 +1410,23 @@ impl Action {
             "flow" | "flow-start" | "flow-repair" => Self::Flow,
             "hold-to-talk" => Self::HoldToTalk,
             "openwhispr-assistant" => Self::OpenWhisprAssistant,
+            _ if value.starts_with("tell-agent:") => {
+                let fields: Vec<_> = value.split(':').collect();
+                let [
+                    "tell-agent",
+                    agent,
+                    selection @ ("0" | "1"),
+                    review @ ("0" | "1"),
+                ] = fields.as_slice()
+                else {
+                    return Err("invalid Tell an agent action".into());
+                };
+                Self::TellAgent {
+                    agent: (*agent).into(),
+                    selection: *selection == "1",
+                    review: *review == "1",
+                }
+            }
             "answer" => Self::Answer,
             "open-vibeconsole" => Self::OpenVibeConsole,
             _ if value.starts_with("app:") => Self::Application(value[4..].into()),
@@ -1564,6 +1611,8 @@ impl Action {
             Self::Flow => "Start or repair Wispr Flow".into(),
             Self::HoldToTalk => "Hold to talk (dictation app)".into(),
             Self::OpenWhisprAssistant => "Tell an agent (OpenWhispr Voice Assistant)".into(),
+            Self::TellAgent { agent, .. } => format!("Tell an agent ({agent})"),
+            Self::DictatedPrompt { agent, .. } => format!("Dictation to {agent}"),
             Self::Answer => "Answer the waiting agent".into(),
             Self::OpenVibeConsole => "Open VibeConsole".into(),
             Self::Shortcut => "Keyboard shortcut".into(),
@@ -3618,6 +3667,15 @@ fn wl_paste(primary: bool, cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>> {
     dispatch_bytes(crate::program("wl-paste"), &args, &cancelled, limit)
 }
 
+pub fn dictated_text(bytes: Vec<u8>) -> Result<String> {
+    pasted_text(Ok(bytes), "dictated text")
+}
+
+/// Read the selection before the listening window takes focus.
+pub fn dictated_selection() -> Result<String> {
+    pasted_text(wl_paste(true, &|| false), "the selection")
+}
+
 fn send_prompt_at(
     path: &Path,
     file: &str,
@@ -3628,14 +3686,25 @@ fn send_prompt_at(
     if !crate::mappings::simple_name(file) || !crate::mappings::simple_name(agent_name) {
         return Err("invalid prompt file or agent".into());
     }
-    read_prompt(path)?;
+    let text = read_prompt(path)?;
+    deliver_prompt(Some(path), &text, file, agent_name, enter, cancelled)
+}
+
+fn deliver_prompt(
+    path: Option<&Path>,
+    text: &[u8],
+    file: &str,
+    agent_name: &str,
+    enter: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String> {
     if cancelled() {
         return Err("prompt cancelled".into());
     }
     let (window, id) = match reach_agent(agent_name, cancelled)? {
         Reached::Tmux(window, id, _) => (window, id),
         Reached::Orca(handle) => {
-            let text = hosted_text(&fs::read_to_string(&path)?, enter)?;
+            let text = hosted_text(std::str::from_utf8(text)?, enter)?;
             if cancelled() {
                 return Err("prompt cancelled".into());
             }
@@ -3645,10 +3714,13 @@ fn send_prompt_at(
             return Ok(format!("Prompt {file} sent to {agent_name} in Orca"));
         }
         Reached::Herdr(name) => {
+            if path.is_none() {
+                return Err("dictation is unavailable on herdr".into());
+            }
             if !enter {
                 return Err("herdr always submits a prompt; turn Enter on for this prompt".into());
             }
-            let text = hosted_text(&fs::read_to_string(&path)?, true)?;
+            let text = hosted_text(std::str::from_utf8(text)?, true)?;
             herdr_prompt(&name, &text, |args| command("herdr", args, &cancelled))?;
             return Ok(format!("Prompt {file} sent to {agent_name} in herdr"));
         }
@@ -3659,7 +3731,7 @@ fn send_prompt_at(
                     "send prompt: app-server always submits a prompt; turn Enter on for this prompt".into(),
                 );
             }
-            let text = hosted_text(&fs::read_to_string(&path)?, true)?;
+            let text = hosted_text(std::str::from_utf8(text)?, true)?;
             if cancelled() {
                 return Err("prompt cancelled".into());
             }
@@ -3672,15 +3744,62 @@ fn send_prompt_at(
     if cancelled() {
         return Err("prompt cancelled".into());
     }
-    let path = path.to_str().ok_or("prompt path is not UTF-8")?;
-    prompt_into_window(
-        path,
+    let file_arg = path
+        .map(|p| p.to_str().ok_or("prompt path is not UTF-8"))
+        .transpose()?;
+    static NEXT_DICTATION_BUFFER: AtomicU64 = AtomicU64::new(0);
+    let voice_buffer = file_arg.is_none().then(|| {
+        format!(
+            "vibeconsole-dictation-{}-{}",
+            std::process::id(),
+            NEXT_DICTATION_BUFFER.fetch_add(1, Ordering::Relaxed)
+        )
+    });
+    let sent = prompt_into_window(
+        file_arg.unwrap_or("-"),
         &window,
         id.as_deref(),
         enter,
         cancelled,
-        &mut tmux_status,
-    )?;
+        &mut |args| {
+            let args: Vec<_> = args
+                .iter()
+                .map(|&arg| {
+                    if arg == "vibeconsole-prompt" {
+                        voice_buffer.as_deref().unwrap_or(arg)
+                    } else {
+                        arg
+                    }
+                })
+                .collect();
+            if voice_buffer.is_some() && args.first() == Some(&"load-buffer") {
+                use std::io::Write;
+                let mut child = crate::program("tmux")
+                    .args(&args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                let written = child
+                    .stdin
+                    .take()
+                    .ok_or("tmux stdin unavailable")?
+                    .write_all(text);
+                let status = child.wait()?;
+                written?;
+                Ok((status.success(), "could not load the dictated text".into()))
+            } else {
+                tmux_status(&args)
+            }
+        },
+    );
+    if let Some(buffer) = voice_buffer
+        && sent.is_err()
+    {
+        // Successful paste deletes its buffer. A cancelled or failed paste may not.
+        let _ = tmux_status(&["delete-buffer", "-b", &buffer]);
+    }
+    sent?;
     Ok(format!(
         "Prompt {file} sent to {agent_name}; tmux attach -t vibe"
     ))
@@ -3862,7 +3981,14 @@ impl Dispatcher {
         self.queue(action, None, true)
     }
     fn queue(&self, action: Action, node: Option<PathBuf>, own: bool) -> Result<()> {
-        action.validate()?;
+        if let Action::DictatedPrompt { agent, text } = &action {
+            if !crate::mappings::simple_name(agent) {
+                return Err("dictation needs a simple agent name".into());
+            }
+            dictated_text(text.as_bytes().to_vec())?;
+        } else {
+            action.validate()?;
+        }
         let sequence = matches!(action, Action::Sequence(_))
             .then(|| format!("{}{}", if own { "own:" } else { "" }, action.encode()));
         if let Some(key) = &sequence {
@@ -3991,6 +4117,20 @@ fn perform(
             target: Target::Agent(agent),
             enter,
         } => send_prompt(file, agent, *enter, cancelled),
+        Action::DictatedPrompt { agent, text } => {
+            if matches!(crate::status::read(agent), "needs-input" | "needs-decision") {
+                return Err("agent is waiting; use Answer mode".into());
+            }
+            deliver_prompt(None, text.as_bytes(), "dictation", agent, true, cancelled)
+                .map(|_| {
+                    format!(
+                        "Dictation sent to {agent} ({} characters)",
+                        text.chars().count()
+                    )
+                })
+                // Host failures can echo submitted text.
+                .map_err(|_| format!("send dictation: delivery to {agent} failed").into())
+        }
         Action::PromptOwn {
             file,
             target: Target::Agent(agent),
@@ -4487,6 +4627,8 @@ impl Action {
             Self::Flow => "flow",
             Self::HoldToTalk => "hold-to-talk",
             Self::OpenWhisprAssistant => "openwhispr-assistant",
+            Self::TellAgent { .. } => "tell-agent",
+            Self::DictatedPrompt { .. } => "dictated-prompt",
             Self::Answer => "answer",
             Self::OpenVibeConsole => "open-vibeconsole",
             Self::OrcaJump { .. } => "orca-jump",

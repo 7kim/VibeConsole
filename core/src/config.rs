@@ -52,7 +52,8 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// v17 (v7.9 ticket 108) adds the held OpenWhispr Voice Assistant action.
 /// v18 (v7.9 ticket 272) may hold a pedal's hold and double-tap (a CC with direction 2 or 3);
 /// older files have none.
-pub const MAPPINGS_VERSION: u64 = 18;
+/// v19 (v7.9 ticket 35) adds the held Tell an agent action.
+pub const MAPPINGS_VERSION: u64 = 19;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -1286,6 +1287,7 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
     let allow_combos = at.int::<u64>("version")? >= 16;
     let allow_assistant = at.int::<u64>("version")? >= 17;
     let allow_pedal_presses = at.int::<u64>("version")? >= 18;
+    let allow_tell_agent = at.int::<u64>("version")? >= 19;
     // v7.9 ticket 79: a file from before v9 loads newly held actions held.
     let hold_old = at.int::<u64>("version")? < 9;
     let read = |at: &Obj, key: &str| -> Result<Vec<mappings::Mapping>> {
@@ -1294,6 +1296,10 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
             let mut soft = None;
             if !allow_hard || row.map.len() != 1 || !row.map.contains_key("hard") {
                 let m = mapping(&row, &config.midi_devices, allow_hard, hold_old)?;
+                if !allow_tell_agent && matches!(m.action, crate::actions::Action::TellAgent { .. })
+                {
+                    return Err(row.err("action", "Tell an agent needs version 19"));
+                }
                 if !allow_assistant && m.action == crate::actions::Action::OpenWhisprAssistant {
                     return Err(
                         row.err("action", "the OpenWhispr Voice Assistant needs version 17")
@@ -1337,6 +1343,11 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
             if allow_hard && row.map.contains_key("hard") {
                 let hard_row = row.obj("hard")?;
                 let hard = mapping(&hard_row, &config.midi_devices, false, hold_old)?;
+                if !allow_tell_agent
+                    && matches!(hard.action, crate::actions::Action::TellAgent { .. })
+                {
+                    return Err(hard_row.err("action", "Tell an agent needs version 19"));
+                }
                 if !allow_assistant && hard.action == crate::actions::Action::OpenWhisprAssistant {
                     return Err(
                         hard_row.err("action", "the OpenWhispr Voice Assistant needs version 17")

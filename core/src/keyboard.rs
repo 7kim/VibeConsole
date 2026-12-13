@@ -1434,6 +1434,26 @@ impl Output {
         }))
         .map_err(crate::staged("keyboard output"))
     }
+    /// Hold a temporary chord after the session has cleared its normal assignments.
+    /// Every attempted key is tracked so clear/pause also releases it on failure.
+    pub fn hold_chord(&mut self, keys: &[KeyCode]) -> Result<()> {
+        if !self.keyboard.running || !self.keyboard.held.is_empty() {
+            return Err("keyboard output: cannot start a temporary chord".into());
+        }
+        for &key in keys {
+            self.keyboard.held.insert(key);
+            send(
+                &mut self.device,
+                &mut self.pointer,
+                &mut self.recorded,
+                key,
+                true,
+            )
+            .map_err(crate::staged("keyboard output"))?;
+        }
+        Ok(())
+    }
+
     pub fn tap(&mut self, keys: &[KeyCode]) -> Result<()> {
         let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
         (self.keyboard.tap(keys, &mut |key, down| {

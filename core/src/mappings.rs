@@ -512,6 +512,13 @@ impl Mapping {
                             .is_some_and(|threshold| threshold < reach)
                 }
             };
+        if matches!(self.action, crate::actions::Action::TellAgent { .. })
+            && (!self.input.press()
+                || crate::gamepad::press_of(self.control) == Some(crate::gamepad::Press::Double)
+                || crate::gamepad::combo_buttons(self.control).is_some())
+        {
+            return Err("Tell an agent requires one continuously held control".into());
+        }
         if self.action.dial() && !matches!(self.input, Input::Knob { .. }) {
             return Err("choice and value actions need an absolute knob".into());
         }
@@ -3783,6 +3790,9 @@ pub(crate) fn parse_mapping_line(
         if version < 36 && fields[10] == "openwhispr-assistant" {
             return Err("the OpenWhispr Voice Assistant needs a v36 configuration".into());
         }
+        if version < 37 && fields[10].starts_with("tell-agent:") {
+            return Err("Tell an agent needs a v37 configuration".into());
+        }
         crate::actions::Action::parse(fields[10])?
     } else {
         crate::actions::Action::Shortcut
@@ -4195,9 +4205,10 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         Some("34") => 34,
         Some("35") => 35,
         Some("36") => 36,
+        Some("37") => 37,
         _ => {
             return Err(
-                "invalid configuration header; expected vibeconsole-mappings-v1..v36".into(),
+                "invalid configuration header; expected vibeconsole-mappings-v1..v37".into(),
             );
         }
     };
@@ -5068,7 +5079,11 @@ fn presses_fit(config: &Config) -> Result<()> {
                 .into());
             }
             if press == crate::gamepad::Press::Double
-                && m.action == crate::actions::Action::OpenWhisprAssistant
+                && matches!(
+                    m.action,
+                    crate::actions::Action::OpenWhisprAssistant
+                        | crate::actions::Action::TellAgent { .. }
+                )
             {
                 return Err(
                     format!("{}: Tell an agent needs a held control ({place})", name).into(),
@@ -5170,7 +5185,7 @@ pub(crate) fn mapping_line(mapping: &Mapping) -> Result<String> {
 
 /// The configuration file's text, checked by parsing it back.
 /// The configuration version this build writes (and reads mapping lines as).
-pub(crate) const CONFIG_VERSION: u32 = 36;
+pub(crate) const CONFIG_VERSION: u32 = 37;
 pub fn serialize_config(config: &Config) -> Result<String> {
     config.idle.validate()?;
     flow_shortcut_valid(&config.flow_shortcut)?;
@@ -5235,16 +5250,18 @@ pub fn serialize_config(config: &Config) -> Result<String> {
             .iter()
             .chain(config.profiles.iter().flat_map(|p| &p.mappings))
     };
-    let version = if all_mappings().any(|m| m.action == crate::actions::Action::OpenWhisprAssistant)
-    {
-        CONFIG_VERSION
-    } else if config.tuning.combo_ms != DEFAULT_COMBO_MS
-        || all_mappings().any(|m| crate::gamepad::combo_buttons(m.control).is_some())
-    {
-        35
-    } else {
-        34
-    };
+    let version =
+        if all_mappings().any(|m| matches!(m.action, crate::actions::Action::TellAgent { .. })) {
+            CONFIG_VERSION
+        } else if all_mappings().any(|m| m.action == crate::actions::Action::OpenWhisprAssistant) {
+            36
+        } else if config.tuning.combo_ms != DEFAULT_COMBO_MS
+            || all_mappings().any(|m| crate::gamepad::combo_buttons(m.control).is_some())
+        {
+            35
+        } else {
+            34
+        };
     let mut contents = format!(
         "vibeconsole-mappings-v{version}\nidle\t{}\t{}\t{}\n",
         opt_text(config.idle.octave),

@@ -579,6 +579,21 @@ enum DictationCapture {
     Bus(crate::actions::BusOwner, crate::actions::BusApp),
 }
 
+struct VoiceCapture {
+    window: crate::listening::Listener,
+    control: Control,
+    agent: String,
+    selection: Option<String>,
+    review: bool,
+    phase: VoicePhase,
+}
+
+enum VoicePhase {
+    Opening(Vec<evdev::KeyCode>),
+    Recording,
+    Released,
+}
+
 struct Terminal {
     context: u8,
     /// v7.9 ticket 36: Answer the waiting agent's answer mode, while it lasts.
@@ -768,6 +783,8 @@ struct Terminal {
     /// v7.9 ticket 106: whether Handy is running (`actions::handy_running`; tests fake it).
     handy_running: fn() -> Result<bool>,
     dictation_capture: Option<(Control, DictationCapture)>,
+    voice: Option<VoiceCapture>,
+    voice_draining: bool,
     /// v7.9 ticket 253: the Listening notice Hold to talk showed, while it's held; cleared
     /// on release and on every transition, and only when it is still the notice shown.
     listening: Option<String>,
@@ -2253,6 +2270,8 @@ impl Terminal {
             #[cfg(test)]
             handy_running: || Ok(false),
             dictation_capture: None,
+            voice: None,
+            voice_draining: false,
             listening: None,
             #[cfg(test)]
             terminal_run: false,
@@ -5756,6 +5775,17 @@ impl Terminal {
             return Ok(());
         }
         if let Some(action) = fired.map(|m| m.action.clone()) {
+            if let crate::actions::Action::TellAgent {
+                agent,
+                selection,
+                review,
+            } = action
+            {
+                if active && let Err(error) = self.start_voice(pad, agent, selection, review) {
+                    self.notice = format!("Tell an agent: {error}");
+                }
+                return Ok(());
+            }
             if matches!(
                 action,
                 crate::actions::Action::HoldToTalk | crate::actions::Action::OpenWhisprAssistant
@@ -5899,6 +5929,341 @@ impl Terminal {
         Ok(())
     }
 
+    fn voice_focus(&mut self) -> Result<String> {
+        crate::actions::focused_title(|argv| {
+            let args: Vec<_> = std::iter::once("gdbus")
+                .chain(argv.iter().map(String::as_str))
+                .collect();
+            Ui::run(self, &args)
+        })
+    }
+
+    fn voice_activate(&mut self, title: &str) -> Result<bool> {
+        vibeconsole_core::listen_probe::activate_title(title, |argv| {
+            let args: Vec<_> = std::iter::once("gdbus")
+                .chain(argv.iter().map(String::as_str))
+                .collect();
+            Ui::run(self, &args)
+        })
+    }
+
+    fn voice_waiting(&mut self, agent: &str) -> bool {
+        let waiting = |state| matches!(state, "needs-decision" | "needs-input");
+        if self
+            .agent_states
+            .iter()
+            .any(|(name, _, state)| name == agent && waiting(*state))
+        {
+            return true;
+        }
+        #[cfg(not(test))]
+        self.refresh_agent_states();
+        waiting(crate::status::read(agent))
+            || self
+                .agent_states
+                .iter()
+                .any(|(name, _, state)| name == agent && waiting(*state))
+    }
+
+    fn start_voice(
+        &mut self,
+        control: Control,
+        agent: String,
+        add_selection: bool,
+        review: bool,
+    ) -> Result<()> {
+        if self.voice_waiting(&agent) {
+            return Err(format!("{agent} is waiting; use Answer mode").into());
+        }
+        let config = mappings::load_config(&self.path).map_err(stage("file I/O"))?;
+        let target = config
+            .agents
+            .iter()
+            .find(|a| a.name == agent)
+            .ok_or("selected agent is unavailable")?;
+        if target.host == mappings::Host::Herdr {
+            return Err("this action is unavailable on herdr".into());
+        }
+        if config.flow_shortcut.is_empty() {
+            return Err(
+                "record Wispr Flow's push-to-talk shortcut in 8 System → Hold to talk".into(),
+            );
+        }
+        if !(self.flow_running)().map_err(stage("check Wispr Flow"))? {
+            return Err("Wispr Flow is not running".into());
+        }
+        let keys = config
+            .flow_shortcut
+            .iter()
+            .map(|key| crate::keyboard::key_code(key))
+            .collect::<Result<Vec<_>>>()?;
+        #[cfg(not(test))]
+        let selection = add_selection
+            .then(crate::actions::dictated_selection)
+            .transpose()?;
+        #[cfg(test)]
+        let selection = add_selection
+            .then(|| {
+                Ui::run(
+                    self,
+                    &["wl-paste", "--no-newline", "--type", "text", "--primary"],
+                )
+            })
+            .transpose()?;
+        let previous = self.voice_focus().map_err(stage("read window focus"))?;
+        if previous.is_empty() {
+            return Err("the window extension could not identify the current window".into());
+        }
+        if let Err(error) = self.release_all() {
+            self.output = None;
+            self.pause("release held keys before listening")?;
+            self.error = format!("Tell an agent: release before listening: {error}");
+            return Ok(());
+        }
+        #[cfg(not(test))]
+        let window = crate::listening::Listener::open(previous, &agent, review)
+            .map_err(stage("open listening window"))?;
+        #[cfg(test)]
+        let window = self
+            .script
+            .as_mut()
+            .and_then(|play| play.voice_window.take())
+            .ok_or("no listening window scripted")?;
+        self.voice = Some(VoiceCapture {
+            window,
+            control,
+            agent,
+            selection,
+            review,
+            phase: VoicePhase::Opening(keys),
+        });
+        self.notice = "Opening listening window…".into();
+        Ok(())
+    }
+
+    fn close_voice(&mut self) {
+        if let Some(voice) = self.voice.take() {
+            if let Some(output) = &mut self.output
+                && let Err(error) = output.clear()
+            {
+                self.output = None;
+                self.error = format!("Tell an agent: release listening shortcut: {error}");
+            }
+            self.voice_draining = true;
+            // Once recording starts the child stays up through any late Flow paste.
+            let restore = matches!(voice.phase, VoicePhase::Opening(_));
+            self.finish_voice(voice, restore);
+        }
+    }
+
+    fn finish_voice(&mut self, voice: VoiceCapture, restore: bool) {
+        let previous = voice.window.previous.clone();
+        drop(voice);
+        if restore && !self.voice_focus().is_ok_and(|title| title == previous) {
+            match self.voice_activate(&previous) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.error =
+                        "return listening window focus: previous window is unavailable".into()
+                }
+                Err(error) => self.error = format!("return listening window focus: {error}"),
+            }
+        }
+    }
+
+    fn poll_voice(&mut self) -> Result<()> {
+        if let Some(voice) = &self.voice
+            && !matches!(voice.phase, VoicePhase::Released)
+            && crate::gamepad::trigger_side(voice.control).is_some()
+            && self.gamepad.as_ref().is_some_and(|pad| {
+                !pad.down.contains(&Control {
+                    direction: 0,
+                    ..voice.control
+                })
+            })
+        {
+            self.voice_event(&Event::Release(voice.control, crate::ReleaseType::ButtonUp))?;
+        }
+        let Some(mut voice) = self.voice.take() else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let mut restore = true;
+        let polled = (|| -> Result<Option<crate::listening::Outcome>> {
+            let connected = voice.window.connect().map_err(stage("listening socket"))?;
+            if connected
+                && let Some(result) = voice.window.result().map_err(stage("listening result"))?
+            {
+                return Ok(Some(result));
+            }
+            if now >= voice.window.deadline {
+                return match voice.phase {
+                    VoicePhase::Opening(_) => {
+                        Err("window focus: the listener did not take focus".into())
+                    }
+                    _ => Ok(Some(crate::listening::Outcome::Cancelled)),
+                };
+            }
+            if now < voice.window.next_focus_check {
+                return Ok(None);
+            }
+            voice.window.next_focus_check = now + Duration::from_millis(100);
+            let focused = self
+                .voice_focus()
+                .map_err(stage("verify listening window focus"))?;
+            if let VoicePhase::Opening(keys) = &voice.phase {
+                if !connected {
+                    return Ok(None);
+                }
+                if focused != voice.window.title {
+                    self.voice_activate(&voice.window.title)
+                        .map_err(stage("activate listening window"))?;
+                    return Ok(None);
+                }
+                voice
+                    .window
+                    .command(b's')
+                    .map_err(stage("start listening"))?;
+                self.output
+                    .as_mut()
+                    .ok_or("keyboard output: unavailable")?
+                    .hold_chord(keys)?;
+                voice.phase = VoicePhase::Recording;
+                voice.window.deadline = now + Duration::from_secs(120);
+                self.notice = format!("Listening for {}… release to stop", voice.agent);
+            } else if focused != voice.window.title {
+                // Receive a completed answer before treating focus movement as interruption.
+                if let Some(result) = voice.window.result().map_err(stage("listening result"))? {
+                    return Ok(Some(result));
+                }
+                restore = false; // the user moved focus to another window
+                return Err("window focus: the listener lost focus; dictation cancelled".into());
+            }
+            Ok(None)
+        })();
+        match polled {
+            Ok(None) => self.voice = Some(voice),
+            result => {
+                let agent = voice.agent.clone();
+                let selection = voice.selection.take();
+                let released = matches!(voice.phase, VoicePhase::Released);
+                let recording = matches!(voice.phase, VoicePhase::Recording);
+                let release = self.release_all();
+                self.finish_voice(voice, restore && !recording);
+                release?;
+                self.notice = match result {
+                    Ok(Some(crate::listening::Outcome::Send(text))) if released => {
+                        if self.voice_waiting(&agent) {
+                            format!("{agent} is waiting; use Answer mode")
+                        } else {
+                            let text = match selection {
+                                Some(selection) => format!("{text}\n\n{selection}"),
+                                None => text,
+                            };
+                            let count = text.chars().count();
+                            self.clear_finished(std::slice::from_ref(&agent));
+                            self.actions
+                                .submit_own(crate::actions::Action::DictatedPrompt {
+                                    agent: agent.clone(),
+                                    text,
+                                })
+                                .map_or_else(
+                                    |e| format!("queue dictation: {e}"),
+                                    |_| {
+                                        format!(
+                                            "Sending dictation to {agent} ({count} characters)…"
+                                        )
+                                    },
+                                )
+                        }
+                    }
+                    Ok(Some(crate::listening::Outcome::Empty)) => {
+                        "Tell an agent: nothing heard".into()
+                    }
+                    Err(error) => format!("Tell an agent: {error}"),
+                    _ => "Tell an agent: cancelled".into(),
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// While the listener is open, only the owned release and review controls are routed.
+    fn voice_event(&mut self, event: &Event) -> Result<bool> {
+        let Some(voice) = &mut self.voice else {
+            if self.voice_draining
+                && matches!(event, Event::Release(..) | Event::UnmatchedRelease(_))
+                && let Some(output) = &mut self.output
+            {
+                output.observe(event.clone())?;
+            }
+            return Ok(self.voice_draining);
+        };
+        let same = |control: &Control| {
+            (control.message, control.channel, control.id)
+                == (
+                    voice.control.message,
+                    voice.control.channel,
+                    voice.control.id,
+                )
+        };
+        if let Event::Release(control, _) | Event::UnmatchedRelease(control) = event
+            && let Some(output) = &mut self.output
+        {
+            output.observe(event.clone())?;
+            if same(control) && *control != voice.control {
+                output.observe(Event::UnmatchedRelease(voice.control))?;
+            }
+        }
+        match event {
+            Event::Release(control, _) | Event::UnmatchedRelease(control) if same(control) => {
+                match voice.phase {
+                    VoicePhase::Opening(_) => {
+                        self.release_all()?;
+                        self.notice = "Tell an agent: released before the window was ready".into();
+                    }
+                    VoicePhase::Recording => {
+                        self.output
+                            .as_mut()
+                            .ok_or("keyboard output: unavailable")?
+                            .clear()?;
+                        if let Err(error) = voice.window.command(b'r') {
+                            self.release_all()?;
+                            self.notice =
+                                format!("Tell an agent: release listening window: {error}");
+                        } else {
+                            voice.phase = VoicePhase::Released;
+                        }
+                    }
+                    VoicePhase::Released => {}
+                }
+            }
+            Event::Press(control)
+                if !same(control) || matches!(voice.phase, VoicePhase::Released) =>
+            {
+                match menu_pad_key(*control) {
+                    Some(key @ (Key::Enter | Key::Escape))
+                        if matches!(voice.phase, VoicePhase::Released)
+                            && voice.review
+                            && voice.window.review_ready =>
+                    {
+                        let title = voice.window.title.clone();
+                        if self.voice_focus().is_ok_and(|focused| focused == title) {
+                            self.tap(&[if key == Key::Enter {
+                                evdev::KeyCode::KEY_ENTER
+                            } else {
+                                evdev::KeyCode::KEY_ESC
+                            }])?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
     fn dictation_transition(
         &mut self,
         pad: Control,
@@ -6020,6 +6385,7 @@ impl Terminal {
     }
 
     fn cancel_dictation(&mut self) {
+        self.close_voice();
         self.stop_dictation(true);
         self.end_listening();
     }
@@ -6416,7 +6782,8 @@ impl Terminal {
     /// focus (the terminal said so) and no Learn, Detect or prompt page captures presses.
     /// Ticket 95: until the terminal's first focus report, the window extension's answer.
     fn menu_pad_on(&self) -> bool {
-        self.terminal_focus.or(self.own_focus) == Some(true)
+        self.voice.is_none()
+            && self.terminal_focus.or(self.own_focus) == Some(true)
             && !self.detecting
             && self.speed.is_none()
     }
@@ -6471,6 +6838,9 @@ impl Terminal {
     fn focus_report(&mut self, focused: bool) -> Result<()> {
         let before = self.menu_pad_on();
         self.terminal_focus = Some(focused);
+        if self.voice.is_some() {
+            return Ok(());
+        }
         self.menu_pad_follows(before)
     }
     /// The menus' buttons changed hands (ticket 95: also by the window extension's answer).
@@ -7281,6 +7651,8 @@ impl Terminal {
     fn control_unavailable(&self) -> Option<&'static str> {
         if self.stop.load(Ordering::Relaxed) {
             Some("session is stopping")
+        } else if self.voice.is_some() {
+            Some("listening window is active")
         } else if self.suspended
             || self.detecting
             || (!self.wanted_run && !self.pause_cause.is_empty())
@@ -7387,7 +7759,7 @@ impl Terminal {
         // v7.9 ticket 33: a tap can't hold Flow's shortcut while someone speaks.
         if matches!(
             mapping.action,
-            Action::HoldToTalk | Action::OpenWhisprAssistant
+            Action::HoldToTalk | Action::OpenWhisprAssistant | Action::TellAgent { .. }
         ) {
             return Err("dictation needs a control held down, not a tap".into());
         }
@@ -7436,6 +7808,12 @@ impl Terminal {
     /// Pad, key and button events into the keyboard and actions (MIDI and Xbox alike).
     fn handle_events(&mut self, events: Vec<Event>) -> Result<()> {
         for event in events {
+            if self.voice_event(&event)? {
+                if self.voice.is_none() {
+                    break;
+                }
+                continue;
+            }
             // v7.9 ticket 26: the menus' buttons while the screen has focus.
             if self.menu_pad(&event) {
                 continue;
@@ -8844,6 +9222,10 @@ impl Terminal {
         if let crate::gamepad::Change::Event(event) | crate::gamepad::Change::TriggerAction(event) =
             &change
         {
+            if self.voice_draining && self.voice.is_none() {
+                self.voice_event(event)?;
+                return Ok(());
+            }
             self.xbox_used(event);
             // v7.9 ticket 26: with the screen in focus the D-pad, A, B, LB and RB are the
             // menus', before program picks and layers.
@@ -8875,6 +9257,9 @@ impl Terminal {
                     ])?;
                     return Ok(());
                 }
+            }
+            if self.voice_event(event)? {
+                return Ok(());
             }
             // v7.9 ticket 19: an Xbox-button assignment (this program, layer and
             // profile) replaces its press and lock hold; Xbox + D-pad still cycles
@@ -9030,7 +9415,7 @@ impl Terminal {
 
     /// A mapped hold or double-tap decides after the press. Detect and Learn see it as is.
     fn gestures(&mut self, event: Event, at: Instant) -> Result<Vec<Event>> {
-        if self.detecting || self.speed.is_some() {
+        if self.voice.is_some() || self.detecting || self.speed.is_some() {
             return Ok(vec![event]);
         }
         let mapped = match &event {
@@ -9080,6 +9465,21 @@ impl Terminal {
     /// joystick and a pedal (ticket 272: a pedal through its tap, hold and double-tap), then a
     /// note (through its tap, hold and double-tap, ticket 28).
     fn midi_message(&mut self, message: [u8; 3]) -> Result<()> {
+        if self.voice.is_some() || self.voice_draining {
+            let [status, id, value] = message;
+            if let Some(control) = self.voice.as_ref().map(|voice| voice.control)
+                && control.message == crate::Message::Cc
+                && status & 0xf0 == 0xb0
+                && (status & 0x0f) + 1 == control.channel
+                && id == control.id
+                && value < 64
+            {
+                self.voice_event(&Event::Release(control, crate::ReleaseType::ButtonUp))?;
+            } else if let Some(event) = self.note_event(message) {
+                self.voice_event(&event)?;
+            }
+            return Ok(());
+        }
         for dialed in self.motion.dial(message, Instant::now()) {
             self.dialed(dialed);
         }
@@ -9181,7 +9581,8 @@ impl Terminal {
         }
         // v7.7 ticket 208: every status interval (scripted sessions: on their test clock, ticket 180).
         let now = self.now();
-        if now.saturating_duration_since(self.own_focus_at) >= STATUS_EVERY {
+        if self.voice.is_none() && now.saturating_duration_since(self.own_focus_at) >= STATUS_EVERY
+        {
             self.own_focus_at = now;
             if let Err(error) = self.follow_own_focus() {
                 self.error = format!("own terminal focus: {error}");
@@ -9219,7 +9620,7 @@ impl Terminal {
                     *known = attached;
                 }
             }
-            if self.follow_apps {
+            if self.follow_apps && self.voice.is_none() {
                 if let Ok(config) = mappings::load_config(&self.path) {
                     if let Err(error) = self.follow_focus(&config) {
                         self.pause("app profile change failed")?;
@@ -9392,8 +9793,10 @@ impl Terminal {
         if !decided.is_empty() {
             self.handle_events(decided)?;
         }
-        for dialed in self.motion.settle(Instant::now()) {
-            self.dialed(dialed);
+        if self.voice.is_none() {
+            for dialed in self.motion.settle(Instant::now()) {
+                self.dialed(dialed);
+            }
         }
         let fired = self.output.as_mut().map(|output| output.fire_due());
         match fired {
@@ -9442,6 +9845,12 @@ impl Terminal {
                 self.error = format!("Connection remains paused: {error}");
             }
         }
+        self.poll_voice().or_else(|error| {
+            self.pause("listening keyboard output failed")?;
+            self.error = error.to_string();
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })?;
+        self.voice_draining = false;
         self.poll_control_socket();
         Ok(())
     }
@@ -10328,6 +10737,17 @@ impl Ui for Terminal {
                 return Err(format!("{}: not started in tests", args[0]).into());
             };
             play.ran.push(args.join(" "));
+            if args.last() == Some(&"org.vibeconsole.Windows.FocusedTitle") {
+                return play
+                    .focus
+                    .as_ref()
+                    .map(|title| format!("('{title}',)"))
+                    .ok_or("no focus scripted".into());
+            }
+            if args.contains(&"org.vibeconsole.Windows.ActivateTitle") {
+                play.focus = args.last().map(|title| title.trim_matches('\'').to_owned());
+                return Ok("(uint32 1,)".into());
+            }
             if args.contains(&"org.freedesktop.DBus.GetNameOwner")
                 && args.last() == Some(&"com.vocalinux.Vocalinux")
             {
@@ -20298,7 +20718,7 @@ fn action_family(mapping: &Mapping) -> usize {
         Action::Media(_) | Action::SoundCombo(_) => 2,
         Action::System(_) => 17,
         Action::Browser { .. } | Action::Playwright(_) => 18,
-        Action::HoldToTalk | Action::OpenWhisprAssistant => 20,
+        Action::HoldToTalk | Action::OpenWhisprAssistant | Action::TellAgent { .. } => 20,
         Action::Answer => 21,
         action if action.audio() => 2,
         _ => 1, // launchers, hold to quit, Wispr Flow
@@ -20326,7 +20746,7 @@ const FAMILIES: [&str; 22] = [
     "Fedora System (updates, lock, suspend, Wi-Fi, Bluetooth, …)", // v7.8 ticket 12
     "Browser (Firefox, Google Chrome: tabs, open a URL)", // v7.8 ticket 14
     "Agent knob (/effort or /model per zone, typed while the agent waits)", // v7.9 ticket 107
-    "Voice (Hold to talk and OpenWhispr Voice Assistant)", // v7.9 ticket 33
+    "Voice (Hold to talk and Tell an agent)",      // v7.9 ticket 33
     "Agents (Answer the waiting agent: the controller becomes its answer pad)", // v7.9 ticket 36
 ];
 
@@ -21912,23 +22332,77 @@ fn assignment_action(
     } else if family == 20 {
         use crate::actions::Action;
         let config = mappings::load_config(path).map_err(stage("file I/O"))?;
-        let action = if config.dictation == mappings::Dictation::OpenWhispr
-            || saved.is_some_and(|m| m.action == Action::OpenWhisprAssistant)
+        let saved = saved.map(|m| &m.action);
+        let mut rows = strings(&["Hold to talk", "Tell an agent (Wispr Flow)"]);
+        if config.dictation == mappings::Dictation::OpenWhispr
+            || saved == Some(&Action::OpenWhisprAssistant)
         {
-            let selected =
-                usize::from(saved.is_some_and(|m| m.action == Action::OpenWhisprAssistant));
-            let Some(choice) = choose_at(
-                ui,
-                "Voice",
-                &strings(&["Hold to talk", "Tell an agent (OpenWhispr Voice Assistant)"]),
-                selected,
-            )?
-            else {
-                return Ok(None);
-            };
-            [Action::HoldToTalk, Action::OpenWhisprAssistant][choice].clone()
-        } else {
-            Action::HoldToTalk
+            rows.push("Tell an agent (OpenWhispr Voice Assistant)".into());
+        }
+        let selected = match saved {
+            Some(Action::TellAgent { .. }) => 1,
+            Some(Action::OpenWhisprAssistant) => 2,
+            _ => 0,
+        };
+        let Some(choice) = choose_at(ui, "Voice", &rows, selected)? else {
+            return Ok(None);
+        };
+        let action = match choice {
+            1 => {
+                let (agent, selection, review) = match saved {
+                    Some(Action::TellAgent {
+                        agent,
+                        selection,
+                        review,
+                    }) => (Some(agent), *selection, *review),
+                    _ => (None, false, true),
+                };
+                let agents: Vec<_> = config
+                    .agents
+                    .into_iter()
+                    .filter(|a| a.host != mappings::Host::Herdr)
+                    .map(|a| a.name)
+                    .collect();
+                if agents.is_empty() {
+                    return Err("validation: add a supported agent in 3 Agents first".into());
+                }
+                let Some(i) = choose_at(
+                    ui,
+                    "Tell an agent: who receives the words?",
+                    &agents,
+                    agent
+                        .and_then(|a| agents.iter().position(|n| n == a))
+                        .unwrap_or(0),
+                )?
+                else {
+                    return Ok(None);
+                };
+                let Some(mode) = choose_at(
+                    ui,
+                    "After release",
+                    &strings(&["Review with A / B", "Send after 800 ms of quiet"]),
+                    usize::from(!review),
+                )?
+                else {
+                    return Ok(None);
+                };
+                let Some(include) = choose_at(
+                    ui,
+                    "Include the current selection?",
+                    &strings(&["Dictation only", "Add the selection"]),
+                    usize::from(selection),
+                )?
+                else {
+                    return Ok(None);
+                };
+                Action::TellAgent {
+                    agent: agents[i].clone(),
+                    selection: include == 1,
+                    review: mode == 0,
+                }
+            }
+            2 => Action::OpenWhisprAssistant,
+            _ => Action::HoldToTalk,
         };
         Mapping::new_action(pad, input, action).map_err(stage("validation"))?
     } else if family == 21 {
@@ -33341,7 +33815,7 @@ mod tests {
                 17 => vec![Enter, Enter],
                 18 => vec![Enter; 3], // v7.8 ticket 14: Firefox, New tab, fire when
                 19 => vec![Enter, Enter], // v7.9 ticket 107: Effort knob, the agent
-                20 => vec![Enter],    // v7.9 ticket 33: Hold to talk, fire when
+                20 => vec![Enter, Enter], // Voice: Hold to talk, fire when
                 21 => vec![Enter],    // v7.9 ticket 36: Answer the waiting agent, fire when
                 // v7.8 ticket 11: Left click, then what a shortcut asks after its behaviour.
                 16 => match kind {
@@ -43832,6 +44306,135 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn tell_agent_waits_for_focus_review_and_never_replays_a_release() {
+        use crate::actions::Action;
+        use evdev::KeyCode;
+        use std::io::{Read, Write};
+        let (dir, mut ui, ran, [pad, ..]) = configure_session("tell-agent");
+        let mut config = mappings::load_config(&ui.path).unwrap();
+        config.flow_shortcut = vec!["Shift".into()];
+        let agent = config.agents.first().unwrap().name.clone();
+        let tell = Action::TellAgent {
+            agent: agent.clone(),
+            selection: false,
+            review: true,
+        };
+        config.mappings[0] = Mapping::new_action(pad, mappings::Input::Pad, tell.clone()).unwrap();
+        mappings::save_config(&ui.path, &config).unwrap();
+        assert_eq!(
+            mappings::load_config(&ui.path).unwrap().mappings[0].action,
+            tell
+        );
+        ui.flow_running = || Ok(true);
+        ui.context_verified = true;
+        ui.run_mappings = ui.context_mappings(&config.mappings);
+        ui.reload_keyboard().unwrap();
+        ui.script = Some(Play {
+            focus: Some("Editor".into()),
+            ..Default::default()
+        });
+        let press = Event::Press(pad);
+        let release = Event::Release(pad, crate::ReleaseType::NoteOff);
+
+        ui.agent_states
+            .push((agent.clone(), "test".into(), "needs-input"));
+        ui.handle_events(vec![press.clone()]).unwrap();
+        assert!(ui.notice.contains("use Answer mode"));
+        assert!(ui.output.as_ref().unwrap().recorded.is_empty());
+        ui.handle_events(vec![release.clone()]).unwrap();
+        ui.agent_states.clear();
+
+        for (id, key, reply) in [
+            (0, KeyCode::KEY_ENTER, b"sHello ${SELECTION}".as_slice()),
+            (1, KeyCode::KEY_ESC, b"b"),
+        ] {
+            let (window, mut peer) =
+                crate::listening::Listener::fixture(&dir, "Listener", "Editor");
+            let play = ui.script.as_mut().unwrap();
+            play.voice_window = Some(window);
+            play.focus = Some("Editor".into());
+            ui.handle_events(vec![press.clone()]).unwrap();
+            let before = ui.output.as_ref().unwrap().recorded.len();
+            ui.poll_voice().unwrap(); // activation requested, but the chord waits for a verified title
+            assert_eq!(ui.output.as_ref().unwrap().recorded.len(), before);
+            ui.voice.as_mut().unwrap().window.next_focus_check = Instant::now();
+            ui.poll_voice().unwrap();
+            let mut byte = [0];
+            peer.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [b's']);
+            assert_eq!(
+                &ui.output.as_ref().unwrap().recorded[before..],
+                &[(KeyCode::KEY_LEFTSHIFT, true)]
+            );
+            ui.handle_events(vec![release.clone()]).unwrap();
+            peer.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [b'r']);
+            ui.handle_events(vec![Event::Press(Control::button(id))])
+                .unwrap();
+            assert_eq!(ui.output.as_ref().unwrap().recorded.len(), before + 2);
+            peer.write_all(b"v").unwrap();
+            ui.poll_voice().unwrap();
+            ui.handle_events(vec![Event::Press(Control::button(id))])
+                .unwrap();
+            assert_eq!(
+                &ui.output.as_ref().unwrap().recorded[before + 1..],
+                &[(KeyCode::KEY_LEFTSHIFT, false), (key, true), (key, false)]
+            );
+            peer.write_all(reply).unwrap();
+            drop(peer);
+            ui.poll_voice().unwrap();
+            assert!(ui.voice.is_none());
+            assert_eq!(ui.script.as_ref().unwrap().focus.as_deref(), Some("Editor"));
+            if id == 0 {
+                assert_eq!(
+                    ran.recv_timeout(Duration::from_secs(1)).unwrap(),
+                    Action::DictatedPrompt {
+                        agent: agent.clone(),
+                        text: "Hello ${SELECTION}".into()
+                    }
+                );
+            } else {
+                assert!(ran.try_recv().is_err());
+            }
+            assert!(!ui.notice.contains("SELECTION"));
+        }
+        // A trigger's logical pull was cleared when capture opened. The physical latch
+        // still ends the chord, and a pause cancels the pending automatic send.
+        let (window, mut peer) = crate::listening::Listener::fixture(&dir, "Listener", "Editor");
+        let script = ui.script.as_mut().unwrap();
+        script.voice_window = Some(window);
+        script.focus = Some("Editor".into());
+        let trigger = Control::button(6);
+        let mut gamepad = crate::gamepad::Pad::stand_in();
+        gamepad.down.insert(trigger);
+        ui.use_gamepad(gamepad);
+        ui.start_voice(trigger, agent, false, false).unwrap();
+        ui.poll_voice().unwrap();
+        ui.voice.as_mut().unwrap().window.next_focus_check = Instant::now();
+        ui.poll_voice().unwrap();
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b's']);
+        ui.gamepad.as_mut().unwrap().down.remove(&trigger);
+        ui.poll_voice().unwrap();
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'r']);
+        assert!(matches!(
+            ui.voice.as_ref().unwrap().phase,
+            VoicePhase::Released
+        ));
+        ui.pause("test").unwrap();
+        ui.poll_voice().unwrap();
+        assert!(ui.voice.is_none());
+        assert!(ran.try_recv().is_err());
+        assert_eq!(
+            ui.output.as_ref().unwrap().recorded.last(),
+            Some(&(KeyCode::KEY_LEFTSHIFT, false))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 33: a pad set to Hold to talk holds Flow's recorded push-to-talk shortcut
     /// on the (recording) keyboard while it's held and lets go on release and on pause, with a
     /// "Listening" notice. No shortcut recorded, or Flow not running: refused with the reason,
@@ -44783,13 +45386,36 @@ mod tests {
         config.dictation = mappings::Dictation::OpenWhispr;
         mappings::save_config(&path, &config).unwrap();
         let mut script = Script {
-            keys: [Key::Down, Key::Enter].into(),
+            keys: [Key::Down, Key::Down, Key::Enter].into(),
             ..Script::default()
         };
         let action = assignment_action(&mut script, &path, pads[0], mappings::Input::Pad, 20, None)
             .unwrap()
             .unwrap();
         assert_eq!(action.action, crate::actions::Action::OpenWhisprAssistant);
+        assert_eq!(action.behavior, mappings::Behavior::Hold);
+
+        script.keys = [
+            Key::Down,
+            Key::Enter,
+            Key::Enter,
+            Key::Down,
+            Key::Enter,
+            Key::Down,
+            Key::Enter,
+        ]
+        .into();
+        let action = assignment_action(&mut script, &path, pads[0], mappings::Input::Pad, 20, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            action.action,
+            crate::actions::Action::TellAgent {
+                agent: config.agents[0].name.clone(),
+                selection: true,
+                review: false,
+            }
+        );
         assert_eq!(action.behavior, mappings::Behavior::Hold);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -49508,6 +50134,7 @@ mod tests {
         pub(super) journal: Vec<String>,
         /// v7.7 ticket 208: the focused window's title; None: focus can't be told.
         pub(super) focus: Option<String>,
+        pub(super) voice_window: Option<crate::listening::Listener>,
         /// v7.7 ticket 257: tmux has no server: every tmux command fails.
         pub(super) tmux_down: bool,
         /// v7.9 ticket 154: tmux's `list-windows` reply (id, tab, name per line).
