@@ -139,8 +139,8 @@ impl Press {
     }
 }
 /// v7.9 ticket 27: a button that takes a hold and a double-tap. Not the triggers (their second
-/// action is the hard press), View and Menu (held, they pick programs; they fire on release)
-/// or the Xbox button (its own gesture; ticket 31). Layer buttons are refused with the config.
+/// action is the hard press) or View and Menu (held, they pick programs; they fire on
+/// release). Ticket 31: Share and the Xbox button do (its lock hold until a hold is mapped). Layer buttons are refused with the config.
 /// Ticket 28: an Akai pad or piano key (a note) too. Ticket 272: a sustain pedal, a CC whose
 /// press is direction 1. A knob's or joystick's CC press is too, but only a pedal may save a
 /// hold or double-tap (`Mapping::validate`, `presses_fit`), so theirs pass through unchanged.
@@ -153,9 +153,10 @@ pub fn takes_presses(button: Control) -> bool {
     }
     button.message == crate::Message::Button
         && button.direction == 0
-        && BUTTONS.get(usize::from(button.id)).is_some_and(|(b, _)| {
-            !matches!(b, LeftTrigger2 | RightTrigger2 | Select | Start | Mode)
-        })
+        && (button.id == SHARE
+            || BUTTONS
+                .get(usize::from(button.id))
+                .is_some_and(|(b, _)| !matches!(b, LeftTrigger2 | RightTrigger2 | Select | Start)))
 }
 /// The press kind of a button's hold or double-tap control; None for anything else.
 pub fn press_of(control: Control) -> Option<Press> {
@@ -460,6 +461,15 @@ impl Taps {
         events
     }
 
+    /// v7.9 ticket 31: `button` did something else (the Xbox button's lock or cycle): what is
+    /// still deciding fires nothing. A hold or double-tap already down is let go on release.
+    pub fn cut(&mut self, button: Control) {
+        if let Some(deciding) = self.buttons.get_mut(&button)
+            && !matches!(deciding, Deciding::Fired(_))
+        {
+            *deciding = Deciding::Inert;
+        }
+    }
     /// A transition: a button still down does nothing more until let go; a double-tap wait
     /// ends with nothing fired.
     pub fn cancel(&mut self) {
@@ -653,7 +663,15 @@ pub fn layer_holder(
 /// The Xbox button (v7 ticket 13): held with the D-pad it cycles profiles; held alone
 /// for a second it toggles the lock, unless it is mapped (v7.9 ticket 19).
 pub fn is_guide(control: Control) -> bool {
-    Some(control) == self::control(gilrs::Button::Mode)
+    Some(control) == guide()
+}
+/// The Xbox button's control.
+pub fn guide() -> Option<Control> {
+    self::control(gilrs::Button::Mode)
+}
+/// v7.9 ticket 31: the Xbox button's tap, hold or double-tap.
+pub fn is_guide_press(control: Control) -> bool {
+    matches!(control.direction, 0 | 2 | 3) && is_guide(with_press(control, Press::Tap))
 }
 /// Buttons VibeConsole keeps for itself; they can't be mapped. v7.9 ticket 19: only the
 /// layer buttons; the Xbox button is mappable.
@@ -680,14 +698,15 @@ pub struct Guide {
 }
 impl Guide {
     /// The action for `event`, and whether the event is the gesture's (not for mappings).
-    /// `builtin`: the Xbox button has no assignment now (v7.9 ticket 19); a mapped press and
-    /// its release go to the mappings instead, and it never toggles the lock; the D-pad
-    /// still cycles while it's held (ticket 63).
+    /// `mapped`: the Xbox button has a tap, hold or double-tap here (v7.9 tickets 19, 31): its
+    /// press and release go to the mappings. `lock`: no hold is mapped, so held alone for a
+    /// second it toggles the lock. The D-pad still cycles while it's held (ticket 63).
     pub fn event(
         &mut self,
         event: &Event,
         now: std::time::Instant,
-        builtin: bool,
+        mapped: bool,
+        lock: bool,
     ) -> (Option<GuideAction>, bool) {
         let dpad = |c: &Control, buttons: [gilrs::Button; 2]| {
             buttons.iter().any(|b| control(*b) == Some(*c))
@@ -695,10 +714,10 @@ impl Guide {
         match event {
             Event::Press(c) if is_guide(*c) => {
                 self.held = true;
-                self.since = builtin.then_some(now);
+                self.since = lock.then_some(now);
                 self.used = false;
-                self.passed = !builtin;
-                (None, builtin)
+                self.passed = mapped;
+                (None, !mapped)
             }
             Event::Release(c, _) | Event::UnmatchedRelease(c) if is_guide(*c) => {
                 self.held = false;
@@ -4571,43 +4590,52 @@ mod tests {
         let a = control(gilrs::Button::South).unwrap();
         let mut g = Guide::default();
         assert_eq!(
-            g.event(&Event::Press(right), ms(0), true),
+            g.event(&Event::Press(right), ms(0), false, true),
             (None, false),
             "D-pad alone is a mapping"
         );
-        assert_eq!(g.event(&Event::Press(guide), ms(0), true), (None, true));
         assert_eq!(
-            g.event(&Event::Press(right), ms(100), true),
+            g.event(&Event::Press(guide), ms(0), false, true),
+            (None, true)
+        );
+        assert_eq!(
+            g.event(&Event::Press(right), ms(100), false, true),
             (Some(GuideAction::Cycle { forward: true }), true)
         );
         assert_eq!(
-            g.event(&Event::Press(up), ms(200), true),
+            g.event(&Event::Press(up), ms(200), false, true),
             (Some(GuideAction::Cycle { forward: false }), true)
         );
-        assert_eq!(g.event(&Event::Press(a), ms(250), true), (None, false));
+        assert_eq!(
+            g.event(&Event::Press(a), ms(250), false, true),
+            (None, false)
+        );
         assert_eq!(g.tick(ms(1500)), None, "used for cycling: no lock toggle");
         g.event(
             &Event::Release(guide, ReleaseType::ButtonUp),
             ms(1600),
+            false,
             true,
         );
-        g.event(&Event::Press(guide), ms(2000), true);
+        g.event(&Event::Press(guide), ms(2000), false, true);
         assert_eq!(g.tick(ms(2900)), None);
         assert_eq!(g.tick(ms(3000)), Some(GuideAction::ToggleLock));
         assert_eq!(g.tick(ms(3500)), None, "once per hold");
         g.event(
             &Event::Release(guide, ReleaseType::ButtonUp),
             ms(3600),
+            false,
             true,
         );
-        g.event(&Event::Press(guide), ms(4000), true);
+        g.event(&Event::Press(guide), ms(4000), false, true);
         g.event(
             &Event::Release(guide, ReleaseType::ButtonUp),
             ms(4500),
+            false,
             true,
         );
         assert_eq!(g.tick(ms(5500)), None, "letting go early cancels");
-        g.event(&Event::Press(guide), ms(6000), true);
+        g.event(&Event::Press(guide), ms(6000), false, true);
         g.cancel();
         assert_eq!(g.tick(ms(7500)), None, "a pause or clear cancels");
     }
@@ -4627,26 +4655,39 @@ mod tests {
         let mut g = Guide::default();
         assert!(!is_reserved(guide, &[LAYER_DEFAULT]), "mappable");
         // Mapped: the press and release are the mapping's (ticket 63: the D-pad still cycles).
-        assert_eq!(g.event(&Event::Press(guide), ms(0), false), (None, false));
-        assert_eq!(g.tick(ms(1500)), None, "no lock toggle");
-        assert_eq!(g.event(&up, ms(1600), false), (None, false));
-        // Restored: the gesture again.
-        assert_eq!(g.event(&Event::Press(guide), ms(2000), true), (None, true));
         assert_eq!(
-            g.event(&Event::Press(right), ms(2100), true),
-            (Some(GuideAction::Cycle { forward: true }), true)
-        );
-        assert_eq!(g.event(&up, ms(2200), true), (None, true));
-        assert_eq!(g.event(&Event::Press(guide), ms(3000), true), (None, true));
-        assert_eq!(g.tick(ms(4000)), Some(GuideAction::ToggleLock));
-        // Mapped mid-press: the gesture's press keeps its release; and the other way round.
-        assert_eq!(g.event(&up, ms(4100), false), (None, true));
-        assert_eq!(
-            g.event(&Event::Press(guide), ms(5000), false),
+            g.event(&Event::Press(guide), ms(0), true, false),
             (None, false)
         );
-        assert_eq!(g.event(&up, ms(5100), true), (None, false));
-        assert_eq!(g.event(&up, ms(5200), true), (None, true), "no press seen");
+        assert_eq!(g.tick(ms(1500)), None, "no lock toggle");
+        assert_eq!(g.event(&up, ms(1600), true, false), (None, false));
+        // Restored: the gesture again.
+        assert_eq!(
+            g.event(&Event::Press(guide), ms(2000), false, true),
+            (None, true)
+        );
+        assert_eq!(
+            g.event(&Event::Press(right), ms(2100), false, true),
+            (Some(GuideAction::Cycle { forward: true }), true)
+        );
+        assert_eq!(g.event(&up, ms(2200), false, true), (None, true));
+        assert_eq!(
+            g.event(&Event::Press(guide), ms(3000), false, true),
+            (None, true)
+        );
+        assert_eq!(g.tick(ms(4000)), Some(GuideAction::ToggleLock));
+        // Mapped mid-press: the gesture's press keeps its release; and the other way round.
+        assert_eq!(g.event(&up, ms(4100), true, false), (None, true));
+        assert_eq!(
+            g.event(&Event::Press(guide), ms(5000), true, false),
+            (None, false)
+        );
+        assert_eq!(g.event(&up, ms(5100), false, true), (None, false));
+        assert_eq!(
+            g.event(&up, ms(5200), false, true),
+            (None, true),
+            "no press seen"
+        );
     }
 
     /// v7.9 ticket 63: a mapped Xbox button keeps Xbox + D-pad as the way out of a locked
@@ -4662,28 +4703,34 @@ mod tests {
         let left = control(gilrs::Button::DPadLeft).unwrap();
         let up = Event::Release(guide, ReleaseType::ButtonUp);
         let mut g = Guide::default();
-        assert_eq!(g.event(&Event::Press(guide), ms(0), false), (None, false));
+        assert_eq!(
+            g.event(&Event::Press(guide), ms(0), true, false),
+            (None, false)
+        );
         assert_eq!(g.tick(ms(2000)), None, "held alone 2 s: no lock toggle");
         assert_eq!(
-            g.event(&Event::Press(left), ms(2100), false),
+            g.event(&Event::Press(left), ms(2100), true, false),
             (Some(GuideAction::Cycle { forward: false }), true)
         );
         assert_eq!(g.tick(ms(4000)), None);
         assert_eq!(
-            g.event(&up, ms(4100), false),
+            g.event(&up, ms(4100), true, false),
             (None, false),
             "release: the mapping's"
         );
         assert_eq!(
-            g.event(&Event::Press(left), ms(4200), false),
+            g.event(&Event::Press(left), ms(4200), true, false),
             (None, false),
             "let go: the D-pad is a mapping again"
         );
-        g.event(&Event::Press(guide), ms(5000), false);
+        g.event(&Event::Press(guide), ms(5000), true, false);
         g.cancel();
-        assert_eq!(g.event(&Event::Press(left), ms(5100), false), (None, false));
         assert_eq!(
-            g.event(&up, ms(5200), false),
+            g.event(&Event::Press(left), ms(5100), true, false),
+            (None, false)
+        );
+        assert_eq!(
+            g.event(&up, ms(5200), true, false),
             (None, false),
             "still its release"
         );
@@ -6185,12 +6232,15 @@ mod tests {
         assert_eq!(tick(&mut taps, 12400), [Event::Press(hold)]);
         taps.cancel(); // while the hold is down: its release does nothing
         assert!(taps.event(&up(a), ms(12500), both).is_empty());
-        // The triggers, View, Menu and the Xbox button take no hold or double-tap.
+        // The triggers, View and Menu take no hold or double-tap; ticket 31: Share and the
+        // Xbox button do.
+        for c in [guide().unwrap(), Control::button(SHARE)] {
+            assert!(takes_presses(c) && press_of(with_press(c, Press::Hold)) == Some(Press::Hold));
+        }
         for b in [
             gilrs::Button::LeftTrigger2,
             gilrs::Button::Select,
             gilrs::Button::Start,
-            gilrs::Button::Mode,
         ] {
             let c = control(b).unwrap();
             assert!(!takes_presses(c) && press_of(with_press(c, Press::Hold)).is_none());

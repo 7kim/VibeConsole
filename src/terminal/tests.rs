@@ -1741,10 +1741,17 @@ fn detect_says_whether_the_xbox_button_is_mapped() {
     assert_eq!(ui.notice, "Xbox controller ready: Stand-in controller");
     let mut config = mappings::load_config(&path).unwrap();
     config.mappings.push(guide_on(1));
+    let view = redraw(&mut ui);
+    assert!(
+        view.contains("Xbox (built-in: profiles and lock)"),
+        "a tap keeps the lock: {view}"
+    );
+    let mut config = mappings::load_config(&path).unwrap();
+    config.mappings.push(guide_hold_on(1));
     config.xbox_names[0] = "Desktop".into();
     mappings::save_config(&path, &config).unwrap();
     let view = redraw(&mut ui);
-    assert!(view.contains("Xbox (mapped: built-in off)"), "{view}");
+    assert!(view.contains("Xbox (hold mapped: lock off)"), "{view}");
     assert!(!view.contains("A (mapped"), "only the Xbox button");
     // Change the file between refresh and rendering. Only the next refresh sees it.
     let saved = dir.join("mappings.json");
@@ -1753,7 +1760,7 @@ fn detect_says_whether_the_xbox_button_is_mapped() {
     ui.last_xbox = true;
     for _ in 0..2 {
         let view = shown(&ui);
-        assert!(view.contains("Xbox (mapped: built-in off)"), "{view}");
+        assert!(view.contains("Xbox (hold mapped: lock off)"), "{view}");
         let header = ui.screen(&view).header;
         assert!(header.contains("Xbox · Desktop"), "{header}");
     }
@@ -1761,7 +1768,7 @@ fn detect_says_whether_the_xbox_button_is_mapped() {
     assert!(view.contains("💡 OFF Xbox "), "{view}");
     assert!(!view.contains("Xbox ("), "{view}");
     std::fs::write(&saved, valid).unwrap();
-    assert!(redraw(&mut ui).contains("Xbox (mapped: built-in off)"));
+    assert!(redraw(&mut ui).contains("Xbox (hold mapped: lock off)"));
 
     let mut settings = Script {
         keys: [Key::Up, Key::Enter].into(),
@@ -1775,30 +1782,30 @@ fn detect_says_whether_the_xbox_button_is_mapped() {
     assert!(redraw(&mut ui).contains("Xbox (built-in: profiles and lock)"));
     // Layer 2's assignment fires only while layer 2 is in use.
     let mut config = mappings::load_config(&path).unwrap();
-    config.mappings.push(guide_on(2));
+    config.mappings.push(guide_hold_on(2));
     config.profiles.push(mappings::Profile {
         name: "Editor".into(),
         apps: vec!["org.gnome.TextEditor".into()],
-        mappings: vec![guide_on(1)],
+        mappings: vec![guide_hold_on(1)],
     });
     mappings::save_config(&path, &config).unwrap();
     assert!(redraw(&mut ui).contains("built-in: profiles and lock"));
     ui.set_layer(2).unwrap();
-    assert!(redraw(&mut ui).contains("mapped: built-in off"));
+    assert!(redraw(&mut ui).contains("hold mapped: lock off"));
     ui.set_layer(1).unwrap();
     assert!(redraw(&mut ui).contains("built-in: profiles and lock"));
     ui.set_profile(Some("Editor".into())).unwrap();
-    assert!(redraw(&mut ui).contains("mapped: built-in off"));
+    assert!(redraw(&mut ui).contains("hold mapped: lock off"));
     ui.set_xbox_program(2).unwrap();
     assert!(redraw(&mut ui).contains("built-in: profiles and lock"));
     ui.set_xbox_program(1).unwrap();
-    assert!(redraw(&mut ui).contains("mapped: built-in off"));
+    assert!(redraw(&mut ui).contains("hold mapped: lock off"));
     ui.set_profile(None).unwrap();
     assert!(redraw(&mut ui).contains("built-in: profiles and lock"));
     ui.gamepad = None;
     let view = shown(&ui);
     assert!(view.contains("No Xbox controller"), "{view}");
-    assert!(!view.contains("mapped: built-in off"), "{view}");
+    assert!(!view.contains("hold mapped: lock off"), "{view}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 /// v7.9 tickets 65 and 119: Detect names the saved lock and how to unlock it.
@@ -1826,7 +1833,7 @@ fn detect_says_how_to_unlock_the_profile() {
     config.profiles.push(mappings::Profile {
         name: "Orca IDE".into(),
         apps: vec!["orca.desktop".into()],
-        mappings: vec![guide_on(2)],
+        mappings: vec![guide_on(2), guide_hold_on(2)],
     });
     config.lock = Some(mappings::Lock::Profile("Orca IDE".into()));
     mappings::save_config(&path, &config).unwrap();
@@ -1839,7 +1846,7 @@ fn detect_says_how_to_unlock_the_profile() {
 
     ui.set_layer(2).unwrap();
     let view = shown(&mut ui);
-    assert!(view.contains("🔒 locked on Orca IDE · the Xbox button is mapped here: restore its default (7 Xbox or its Edit page) to unlock"), "{view}");
+    assert!(view.contains("🔒 locked on Orca IDE · the Xbox button's hold is mapped here: restore its default (7 Xbox or its Edit page) to unlock"), "{view}");
     assert!(!view.contains("hold Xbox"), "{view}");
 
     ui.set_xbox_program(2).unwrap();
@@ -1871,6 +1878,12 @@ fn detect_says_how_to_unlock_the_profile() {
 fn guide_on(layer: u8) -> Mapping {
     let mut m = Mapping::new(Control::button(10), "F6", "tap").unwrap();
     m.context = mappings::xbox_context(1, layer);
+    m
+}
+/// v7.9 ticket 31: the Xbox button's hold, the only assignment that turns its lock off.
+fn guide_hold_on(layer: u8) -> Mapping {
+    let mut m = guide_on(layer);
+    m.control = crate::gamepad::with_press(m.control, crate::gamepad::Press::Hold);
     m
 }
 
@@ -7140,6 +7153,188 @@ fn an_xbox_double_tap_fires_in_a_running_session_and_after_a_save() {
     // A tap and a hold still work.
     assert_eq!(gesture(&mut ui, &[(true, 50), (false, 0)]), [KEY_F5]);
     assert_eq!(gesture(&mut ui, &[(true, 500), (false, 0)]), [KEY_F6]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v7.9 ticket 31: Share and the Xbox button take a tap, hold and double-tap; the Xbox
+/// button's lock hold stays until a hold is assigned; Xbox A and the Xbox button follow the
+/// same global hold and double-tap times.
+#[test]
+fn share_and_the_xbox_button_tap_hold_and_double_tap_with_the_global_times() {
+    use crate::gamepad::{Press, SHARE, with_press};
+    use evdev::KeyCode as K;
+    let (dir, mut ui, _ran, _) = configure_session("share-xbox-presses");
+    let path = dir.join("mappings.tsv");
+    let guide = Control::button(
+        (0..crate::gamepad::BUTTONS.len() as u8)
+            .find(|id| crate::gamepad::is_guide(Control::button(*id)))
+            .unwrap(),
+    );
+    let (a, share) = (Control::button(0), Control::button(SHARE));
+    let save = |presses: &[(Control, Press, &str)]| {
+        let mut config = mappings::load_config(&path).unwrap();
+        config
+            .mappings
+            .retain(|m| !mappings::gamepad_context(m.context));
+        for (button, press, key) in presses {
+            let mut m = Mapping::new(with_press(*button, *press), key, "tap").unwrap();
+            m.context = mappings::xbox_context(1, 1);
+            config.mappings.push(m);
+        }
+        mappings::save_config(&path, &config).unwrap();
+    };
+    // What `button` sent (keys down) once the double-tap time is over.
+    let gesture = |ui: &mut Terminal, button: Control, steps: &[(bool, u64)]| {
+        let before = ui.output.as_ref().unwrap().recorded.len();
+        for &(down, wait) in steps {
+            xbox(ui, button, down);
+            std::thread::sleep(Duration::from_millis(wait));
+            ui.tick().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(350));
+        ui.tick().unwrap();
+        let recorded = &ui.output.as_ref().unwrap().recorded[before..];
+        (recorded.iter())
+            .filter(|(_, down)| *down)
+            .map(|(key, _)| *key)
+            .collect::<Vec<_>>()
+    };
+    let tap = [(true, 50), (false, 0)];
+    let hold = [(true, 500), (false, 0)];
+    let double = [(true, 50), (false, 100), (true, 50), (false, 0)];
+    let mut presses = Vec::new();
+    for button in [share, guide] {
+        presses.extend([
+            (button, Press::Tap, "F5"),
+            (button, Press::Hold, "F6"),
+            (button, Press::Double, "F7"),
+        ]);
+    }
+    save(&presses);
+    stand_in(&mut ui);
+    for button in [share, guide] {
+        assert_eq!(
+            gesture(&mut ui, button, &tap),
+            [K::KEY_F5],
+            "{button:?} tap"
+        );
+        assert_eq!(
+            gesture(&mut ui, button, &hold),
+            [K::KEY_F6],
+            "{button:?} hold"
+        );
+        assert_eq!(
+            gesture(&mut ui, button, &double),
+            [K::KEY_F7],
+            "{button:?} double"
+        );
+    }
+    // A custom hold replaces the lock: a one-second hold fires it, never the lock.
+    assert_eq!(
+        gesture(&mut ui, guide, &[(true, 1100), (false, 0)]),
+        [K::KEY_F6]
+    );
+    assert!(mappings::load_config(&path).unwrap().lock.is_none());
+    // No hold assigned: the tap still fires, and held a second the lock toggles.
+    save(&[(guide, Press::Tap, "F5")]);
+    ui.reload_keyboard().unwrap();
+    assert_eq!(
+        gesture(&mut ui, guide, &[(true, 1100), (false, 0)]),
+        [K::KEY_F5]
+    );
+    assert!(
+        mappings::load_config(&path).unwrap().lock.is_some(),
+        "{}",
+        ui.notice
+    );
+    // A tap and double-tap but no hold: they decide after the press, so a one-second hold
+    // toggles the lock back and fires nothing.
+    save(&[(guide, Press::Tap, "F5"), (guide, Press::Double, "F7")]);
+    ui.reload_keyboard().unwrap();
+    assert_eq!(gesture(&mut ui, guide, &[(true, 1100), (false, 0)]), []);
+    assert!(
+        mappings::load_config(&path).unwrap().lock.is_none(),
+        "{}",
+        ui.notice
+    );
+    // A double-tap already down when the lock toggles is still let go on release.
+    let before = ui.output.as_ref().unwrap().recorded.len();
+    gesture(
+        &mut ui,
+        guide,
+        &[(true, 50), (false, 100), (true, 1100), (false, 0)],
+    );
+    let recorded = &ui.output.as_ref().unwrap().recorded[before..];
+    assert_eq!(
+        recorded,
+        [(K::KEY_F7, true), (K::KEY_F7, false)],
+        "{}",
+        ui.notice
+    );
+    // Xbox + D-pad cycles (here to the same profile): a mapped tap or hold fires nothing.
+    save(&[(guide, Press::Tap, "F5"), (guide, Press::Hold, "F6")]);
+    ui.reload_keyboard().unwrap();
+    let right = Control::button(16); // D-pad right
+    let before = ui.output.as_ref().unwrap().recorded.len();
+    xbox(&mut ui, guide, true);
+    xbox(&mut ui, right, true);
+    xbox(&mut ui, right, false);
+    for _ in 0..6 {
+        std::thread::sleep(Duration::from_millis(100));
+        ui.tick().unwrap();
+    }
+    xbox(&mut ui, guide, false);
+    std::thread::sleep(Duration::from_millis(350));
+    ui.tick().unwrap();
+    let recorded = &ui.output.as_ref().unwrap().recorded[before..];
+    assert!(recorded.is_empty(), "{recorded:?}");
+    // The global times: 400 ms hold and 300 ms double-tap by default, for A and Xbox alike.
+    let tuning = &ui.gamepad.as_ref().unwrap().tuning;
+    assert_eq!((tuning.hold_ms, tuning.double_ms), (400, 300));
+    save(&[
+        (a, Press::Tap, "F5"),
+        (a, Press::Hold, "F6"),
+        (a, Press::Double, "F7"),
+        (guide, Press::Tap, "F5"),
+        (guide, Press::Hold, "F6"),
+        (guide, Press::Double, "F7"),
+    ]);
+    ui.reload_keyboard().unwrap();
+    // Saved in Xbox tuning, as its page does; the session reads it on reload.
+    let times = |ui: &mut Terminal, hold: u16, double: u16| {
+        let mut config = mappings::load_config(&path).unwrap();
+        (config.tuning.hold_ms, config.tuning.double_ms) = (hold, double);
+        mappings::save_config(&path, &config).unwrap();
+        ui.reload_keyboard().unwrap();
+    };
+    let held = [(true, 450), (false, 0)];
+    // Second press 200 ms after the first let go: a double-tap at 300 ms, two taps at 150.
+    let slow = [(true, 50), (false, 200), (true, 50), (false, 0)];
+    for button in [a, guide] {
+        assert_eq!(
+            gesture(&mut ui, button, &held),
+            [K::KEY_F6],
+            "{button:?} 400 ms"
+        );
+        assert_eq!(
+            gesture(&mut ui, button, &slow),
+            [K::KEY_F7],
+            "{button:?} 300 ms"
+        );
+    }
+    times(&mut ui, 700, 300);
+    for button in [a, guide] {
+        assert_eq!(
+            gesture(&mut ui, button, &held),
+            [K::KEY_F5],
+            "{button:?} 700 ms"
+        );
+    }
+    times(&mut ui, 400, 150);
+    for button in [a, guide] {
+        let taps = gesture(&mut ui, button, &slow);
+        assert_eq!(taps, [K::KEY_F5, K::KEY_F5], "{button:?} 150 ms");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

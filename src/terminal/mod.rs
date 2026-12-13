@@ -1675,11 +1675,10 @@ impl Terminal {
         };
         if let Ok(config) = mappings::load_config(&self.path) {
             xbox.program_name = mappings::xbox_program_name(&config, self.xbox_program);
-            xbox.guide_mapped = Some(
-                self.xbox_layout_in(&config)
-                    .iter()
-                    .any(|m| crate::gamepad::is_guide(m.control)),
-            );
+            xbox.guide_mapped =
+                Some(self.xbox_layout_in(&config).iter().any(|m| {
+                    m.control.direction == 2 && crate::gamepad::is_guide_press(m.control)
+                }));
             xbox.lock = config.lock.map(|lock| match lock {
                 mappings::Lock::Default => "Default".into(),
                 mappings::Lock::Profile(name) => name,
@@ -6981,6 +6980,11 @@ impl Terminal {
     }
     /// The Xbox-button gesture's actions (v7 ticket 13). Cycling while locked moves the lock.
     fn guide_action(&mut self, action: crate::gamepad::GuideAction) -> Result<()> {
+        // v7.9 ticket 31: the gesture took the press; a mapped tap, hold or double-tap still
+        // deciding on it fires nothing.
+        if let Some(guide) = crate::gamepad::guide() {
+            self.taps.cut(guide);
+        }
         let mut config = mappings::load_config(&self.path)?;
         match action {
             crate::gamepad::GuideAction::Cycle { forward } => {
@@ -9302,17 +9306,23 @@ impl Terminal {
             if self.voice_event(event)? {
                 return Ok(());
             }
-            // v7.9 ticket 19: an Xbox-button assignment (this program, layer and
-            // profile) replaces its press and lock hold; Xbox + D-pad still cycles
-            // (ticket 63). Detect and Learn pages only show: no gesture at all.
-            let builtin = match event {
-                Event::Press(c) if crate::gamepad::is_guide(*c) => self.fired(*c)?.is_none(),
-                _ => true,
+            // v7.9 tickets 19, 31: an Xbox-button tap, hold or double-tap (this program,
+            // layer and profile) takes its press; only a hold replaces the lock hold; Xbox +
+            // D-pad still cycles (ticket 63). Detect and Learn pages only show: no gesture.
+            let (mapped, lock) = match event {
+                Event::Press(c) if crate::gamepad::is_guide(*c) => {
+                    use crate::gamepad::{Press, with_press};
+                    let hold = self.fired(with_press(*c, Press::Hold))?.is_some();
+                    let other = self.fired(*c)?.is_some()
+                        || self.fired(with_press(*c, Press::Double))?.is_some();
+                    (hold || other, !hold)
+                }
+                _ => (false, true),
             };
             let (action, gesture) = if self.detecting || self.speed.is_some() {
                 (None, false)
             } else {
-                self.guide.event(event, Instant::now(), builtin)
+                self.guide.event(event, Instant::now(), mapped, lock)
             };
             if let Some(action) = action
                 && let Err(error) = self.guide_action(action)
@@ -11258,7 +11268,7 @@ fn xbox_group(
     let mut lines = Vec::new();
     if let Some((profile, mapped)) = lock.zip(guide) {
         let unlock = if mapped {
-            "the Xbox button is mapped here: restore its default (7 Xbox or its Edit page) to unlock"
+            "the Xbox button's hold is mapped here: restore its default (7 Xbox or its Edit page) to unlock"
         } else {
             "hold Xbox 1 s to unlock"
         };
@@ -11268,7 +11278,7 @@ fn xbox_group(
     lines.extend(guide_id.map(|id| {
         light(id)
             + match guide {
-                Some(true) => " (mapped: built-in off)",
+                Some(true) => " (hold mapped: lock off)",
                 Some(false) => " (built-in: profiles and lock)",
                 None => "",
             }
@@ -16624,7 +16634,7 @@ fn guide_restore(
     context: u8,
     control: Control,
 ) -> Option<String> {
-    if !(mappings::gamepad_context(context) && crate::gamepad::is_guide(control)) {
+    if !(mappings::gamepad_context(context) && crate::gamepad::is_guide_press(control)) {
         return None;
     }
     if profile.is_none() {
@@ -16645,7 +16655,7 @@ fn guide_restore(
     )
 }
 fn is_xbox_button(m: &Mapping) -> bool {
-    mappings::gamepad_context(m.context) && crate::gamepad::is_guide(m.control)
+    mappings::gamepad_context(m.context) && crate::gamepad::is_guide_press(m.control)
 }
 fn xbox_button_assignments(config: &mappings::Config) -> usize {
     (config.mappings.iter())
