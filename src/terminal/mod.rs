@@ -1,3 +1,5 @@
+mod speaker;
+
 use crate::actions::strings;
 use crate::status::{AgentState, Spoken};
 use crate::{
@@ -5,6 +7,7 @@ use crate::{
     mappings::{self, Mapping},
     midi,
 };
+use speaker::Speaker;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
@@ -687,16 +690,8 @@ struct Terminal {
     gamepad_read_through: Option<Instant>,
     /// v7.9 ticket 28: the hold and double-tap times with no controller (read on a pad press).
     tap_times: (u16, u16),
-    /// v7.9 ticket 44: spoken feedback: the switches on (from the config), the queue, the
-    /// `spd-say` in flight, and what was last heard of each thing it speaks about.
-    spoken: Vec<Spoken>,
-    speech: crate::status::Speech,
-    speaker: Option<std::process::Child>,
-    said_run: Option<bool>,
-    said_programs: Option<(u8, u8)>,
-    said_layer: Option<u8>,
-    said_error: String,
-    agents_heard: bool,
+    /// v7.9 ticket 44: spoken feedback (`speaker.rs`).
+    speaker: Speaker,
     /// Each prompt-sequence pad's next step (v7 ticket 20); step 1 after a restart.
     positions: crate::actions::Positions,
     /// Hold-to-quit launcher pads being held (v7 ticket 21).
@@ -2208,14 +2203,7 @@ impl Terminal {
             button_combos: crate::gamepad::ButtonCombos::default(),
             gamepad_read_through: None,
             tap_times: (400, 300),
-            spoken: Vec::new(),
-            speech: crate::status::Speech::default(),
-            speaker: None,
-            said_run: None,
-            said_programs: None,
-            said_layer: None,
-            said_error: String::new(),
-            agents_heard: false,
+            speaker: Speaker::default(),
             positions: crate::actions::Positions::default(),
             holds: crate::actions::Holds::default(),
             pointer: None,
@@ -4566,7 +4554,7 @@ impl Terminal {
         };
         self.approved_buttons.clone_from(&config.button_devices);
         let before = self.alert_states();
-        self.spoken = config.look.spoken.clone();
+        self.speaker.set_switches(config.look.spoken.clone());
         self.light_agents = config.status_lights.then(|| config.agents.clone());
         self.device_lights = config.status_lights.then(|| config.device_lights.clone());
         // v7.8 ticket 28: an unknown agent loads as every agent, said once.
@@ -4776,19 +4764,13 @@ impl Terminal {
         self.read_contexts();
         self.rumble_since(&before);
     }
-    /// v7.9 ticket 44: queue `phrase` when its switch is on.
-    fn speak(&mut self, switch: Spoken, phrase: String) {
-        if self.spoken.contains(&switch) {
-            self.speech.say(phrase);
-        }
-    }
     /// v7.9 ticket 44: a named agent that moved into needs-decision, needs-input or finished.
     /// The first reading after start only records (no stale "finished").
     fn speak_agents(&mut self, before: &[(String, AgentState)]) {
         if self.light_test.is_some() {
             return;
         }
-        if !std::mem::replace(&mut self.agents_heard, true) {
+        if !self.speaker.hear_agents() {
             return;
         }
         let changed = (self.agent_states.iter())
@@ -4796,18 +4778,15 @@ impl Terminal {
             .filter_map(|(name, _, state)| crate::status::agent_phrase(name, *state))
             .collect::<Vec<_>>();
         for (switch, phrase) in changed {
-            self.speak(switch, phrase);
+            self.speaker.say(switch, phrase);
         }
     }
     /// v7.9 ticket 44: Paused or Running, a program or layer change, a new error's stage. The
     /// first reading only records.
     fn speak_changes(&mut self) {
-        let run = self.wanted_run;
-        if self.said_run.replace(run).is_some_and(|was| was != run) {
-            self.speak(Spoken::Pause, if run { "Running" } else { "Paused" }.into());
-        }
+        self.speaker.run(self.wanted_run);
         let programs = (self.context, self.xbox_program);
-        match self.said_programs.replace(programs) {
+        match self.speaker.programs(programs) {
             Some((_, xbox)) if xbox != programs.1 => {
                 let name = mappings::load_config(&self.path)
                     .map(|c| mappings::xbox_program_name(&c, programs.1))
@@ -4817,48 +4796,29 @@ impl Terminal {
                 } else {
                     format!("Program {name}")
                 };
-                self.speak(Spoken::Program, phrase);
+                self.speaker.say(Spoken::Program, phrase);
             }
             Some((akai, _)) if akai != programs.0 && self.context_verified => {
-                self.speak(Spoken::Program, mappings::program_label(programs.0));
+                self.speaker
+                    .say(Spoken::Program, mappings::program_label(programs.0));
             }
             _ => {}
         }
-        if self
-            .said_layer
-            .replace(self.layer)
-            .is_some_and(|was| was != self.layer)
-        {
-            self.speak(Spoken::Layer, format!("Layer {}", self.layer));
-        }
-        if self.error != self.said_error {
-            self.said_error = self.error.clone();
-            // Its stage only (the words before the first colon), never what follows.
-            let stage = self.error.split(':').next().unwrap_or("").trim();
-            if !stage.is_empty() {
-                let stage = stage.chars().take(60).collect::<String>();
-                self.speak(Spoken::Error, format!("Error: {stage}"));
-            }
-        }
+        self.speaker.layer(self.layer);
+        // Two fields of `self` at once: `speaker` mutably, `error` shared. Rust allows it
+        // because they are different fields.
+        self.speaker.error(&self.error);
     }
     /// v7.9 ticket 44: when the phrase in flight is done (and the gap passed), say the next.
     fn speak_next(&mut self) {
         let now = Instant::now();
-        if let Some(child) = &mut self.speaker {
-            if matches!(child.try_wait(), Ok(None)) {
-                return;
-            }
-            self.speaker = None;
-            self.speech.done(now);
-        }
-        let Some(phrase) = self.speech.next(now) else {
+        let Some(phrase) = self.speaker.next(now) else {
             return;
         };
         match self.start_speaking(&phrase) {
-            Ok(Some(child)) => self.speaker = Some(child),
-            Ok(None) => self.speech.done(now),
+            Ok(child) => self.speaker.started(child, now),
             Err(error) => {
-                self.speech.done(now);
+                self.speaker.started(None, now);
                 self.notice = format!("Spoken feedback unavailable: {error}");
             }
         }
