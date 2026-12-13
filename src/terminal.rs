@@ -14097,17 +14097,19 @@ fn preset_files(dir: &Path) -> Vec<String> {
 /// what loading brings in (`apply_preset`: mappings and app profiles), never a preset's own
 /// saved sequences. Ticket 181: but with `config`'s (the main config's) sequences, which loading
 /// keeps, so a control running one the delete empties is listed; those sequences' own steps
-/// are the main config's uses, listed once under "Used by", never under a preset.
+/// are the main config's uses, listed once under "Used by", never under a preset. Ticket 308:
+/// `program`, the verified program, names a preset's pads as it does the main config's.
 fn preset_uses(
     path: &Path,
     config: &mappings::Config,
+    program: Option<&(u8, crate::feedback::Payload)>,
     names: &dyn Fn(&crate::actions::Action) -> bool,
 ) -> Vec<String> {
     let dir = beside(path, "presets");
     let mut main = config.clone();
     main.mappings.clear();
     main.profiles.clear();
-    let own = mappings::uses_of(&main, None, names);
+    let own = mappings::uses_of(&main, program, names);
     let mut found = Vec::new();
     for file in preset_files(&dir) {
         let name = file.trim_end_matches(PROGRAM).trim_end_matches(".preset");
@@ -14115,7 +14117,7 @@ fn preset_uses(
             Ok(mut preset) => {
                 preset.sequences = config.sequences.clone();
                 preset.step_sequences = config.step_sequences.clone();
-                let mut uses = mappings::uses_of(&preset, None, names);
+                let mut uses = mappings::uses_of(&preset, program, names);
                 uses.retain(|used| !own.contains(used));
                 if !uses.is_empty() {
                     found.push(format!("preset {name}: {}", uses.join(", ")));
@@ -18657,7 +18659,7 @@ fn confirm_delete(
 ) -> Result<bool> {
     let mut title = format!("Delete {what} {name}?\n{}", uses_warning(users));
     let mut every = users.to_vec();
-    let presets = preset_uses(path, config, names);
+    let presets = preset_uses(path, config, ui.program().as_ref(), names);
     let (see, count) = match users.len() {
         0 if !presets.is_empty() => ("See every preset", presets.len()),
         uses => ("See every use", uses),
@@ -21260,13 +21262,21 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                     )
                     .into());
                 }
-                let presets = preset_uses(path, &config, &|action| match action {
+                let presets =
+                    preset_uses(
+                        path,
+                        &config,
+                        ui.program().as_ref(),
+                        &|action| {
+                            match action {
                     Action::SavedSequence(saved) => saved == &name,
                     Action::Sequence(steps) | Action::PressSequence(steps) => steps
                         .iter()
                         .any(|step| matches!(step, Step::NextPrompt(saved) if saved == &name)),
                     _ => false,
-                });
+                }
+                        },
+                    );
                 if !presets.is_empty()
                     && question_listing(
                         ui,
@@ -40749,8 +40759,22 @@ mod tests {
         )
         .unwrap();
         m.context = context;
-        config.mappings = vec![m];
+        // v7.9 ticket 306: a pad's hold keeps its gesture in the name.
+        let hold = crate::gamepad::with_press(
+            mappings::pad_controls(&program)[1].unwrap(),
+            crate::gamepad::Press::Hold,
+        );
+        let mut held = Mapping::new_action(hold, mappings::Input::Pad, m.action.clone()).unwrap();
+        held.context = context;
+        config.mappings = vec![m, held];
         mappings::save_config(&path, &config).unwrap();
+        // v7.9 ticket 308: a preset on the same program names its pad the same way.
+        let presets = dir.join("presets");
+        std::fs::create_dir_all(&presets).unwrap();
+        let mut stream = mappings::Config::default();
+        stream.mappings = config.mappings.clone();
+        stream.sequences = config.sequences.clone(); // saved with it, never loaded
+        mappings::save_config(&presets.join("Stream.preset"), &stream).unwrap();
         let before = config_bytes(&path);
         // notes -> Delete -> Cancel -> Back.
         let mut ui = Script {
@@ -40762,7 +40786,14 @@ mod tests {
         saved_sequences_menu(&mut ui, &path).unwrap();
         assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
         let used = ui.screens.iter().find(|s| s.contains("Used by")).unwrap();
-        assert!(used.contains("Used by: Program 2 Bank A Pad 1."), "{used}");
+        assert!(
+            used.contains("Used by: Program 2 Bank A Pad 1, Program 2 Bank A Pad 2 hold."),
+            "{used}"
+        );
+        assert!(
+            used.contains("preset Stream: Program 2 Bank A Pad 1"),
+            "{used}"
+        );
         assert!(!used.contains("unverified"), "{used}");
         assert_eq!(config_bytes(&path), before, "Cancel changes nothing");
         std::fs::remove_dir_all(dir).unwrap();

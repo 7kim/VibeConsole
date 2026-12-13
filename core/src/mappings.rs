@@ -1457,7 +1457,15 @@ pub fn uses_of(
     let gone = |a: &crate::actions::Action| {
         names(a) || matches!(a, crate::actions::Action::SavedSequence(n) if emptied.contains(n))
     };
-    let label = |m: &Mapping| format!("{} {}", program_label(m.context), m.name(program));
+    // Ticket 306: a pad keeps its hold, double-tap or hard press; named from the verified
+    // program only (no saved label), so an unverified program keeps its honest label.
+    let named = |m: &Mapping| {
+        (m.input == Input::Pad)
+            .then(|| pad_display_name(m.control, m.context, None, program))
+            .flatten()
+            .unwrap_or_else(|| m.name(program))
+    };
+    let label = |m: &Mapping| format!("{} {}", program_label(m.context), named(m));
     let mut uses = (config.mappings.iter())
         .filter(|m| gone(&m.action))
         .map(label)
@@ -1468,10 +1476,8 @@ pub fn uses_of(
     rest.mappings.retain(|m| !gone(&m.action));
     (rest.profiles.iter_mut()).for_each(|p| p.mappings.retain(|m| !gone(&m.action)));
     // A dry run fails only where clear_uses' own save would; that names the stage.
-    let next_gone = drop_steps(&mut rest, &|s| step_goes(s, &gone, &emptied), |m| {
-        m.name(program)
-    })
-    .unwrap_or_default();
+    let next_gone =
+        drop_steps(&mut rest, &|s| step_goes(s, &gone, &emptied), named).unwrap_or_default();
     for profile in &config.profiles {
         uses.extend(
             (profile.mappings.iter())
