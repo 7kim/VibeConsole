@@ -27687,3 +27687,20 @@ fn menus_fire_in_settings_and_agents_and_only_the_xbox_in_the_akai_screens() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// `choose` asks only for a `Screen`, so a fake with just `draw` and `key` can drive it.
+#[test]
+fn choose_needs_only_a_screen() {
+    struct Keys(Vec<Key>);
+    impl Screen for Keys {
+        fn draw(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn key(&mut self) -> Result<Option<Key>> {
+            Ok(self.0.pop())
+        }
+    }
+    let mut ui = Keys(vec![Key::Enter, Key::Down]); // taken from the end: Down, then Enter
+    let options = ["One".to_owned(), "Two".to_owned()];
+    assert_eq!(choose(&mut ui, "Pick one", &options).unwrap(), Some(1));
+}

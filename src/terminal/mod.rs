@@ -11354,7 +11354,7 @@ Running/paused mode is retained; held keys and toggles start inactive.";
     Ok(picked.map(|(i, _)| rows[i]))
 }
 
-fn choose(ui: &mut impl Ui, title: &str, options: &[String]) -> Result<Option<usize>> {
+fn choose(ui: &mut impl Screen, title: &str, options: &[String]) -> Result<Option<usize>> {
     choose_at(ui, title, options, 0)
 }
 
@@ -18772,7 +18772,7 @@ fn pad_labels(control: Control, current: &[Mapping], context: u8) -> Vec<String>
 }
 
 fn choose_at(
-    ui: &mut impl Ui,
+    ui: &mut impl Screen,
     title: &str,
     options: &[String],
     initial: usize,
@@ -18782,7 +18782,7 @@ fn choose_at(
 /// v7.7 ticket 229: `question`: a confirmation (Cancel / Delete, Yes / Back, Keep / Replace …): it never
 /// opens on a remembered row: on its first row, or, when that is a risky "Yes …", on its
 /// safe answer (Cancel, Back, No, Keep). Its caller says it is one.
-fn question(ui: &mut impl Ui, title: &str, options: &[String]) -> Result<Option<usize>> {
+fn question(ui: &mut impl Screen, title: &str, options: &[String]) -> Result<Option<usize>> {
     // A risky "Yes …" first opens on the safe row instead; otherwise the first row.
     let safe = match options.first() {
         Some(first) if first.starts_with("Yes") => options
@@ -18798,7 +18798,7 @@ fn question(ui: &mut impl Ui, title: &str, options: &[String]) -> Result<Option<
     pick(ui, title, options, safe, false)
 }
 fn pick(
-    ui: &mut impl Ui,
+    ui: &mut impl Screen,
     title: &str,
     options: &[String],
     initial: usize,
@@ -18809,7 +18809,7 @@ fn pick(
 const DETAILS_CHROME_ROWS: usize = 8;
 
 /// Cut the title to leave room for up to five options. A one-row pane shows the option alone.
-fn fitted_title(ui: &impl Ui, title: &str, options: usize) -> String {
+fn fitted_title(ui: &impl Screen, title: &str, options: usize) -> String {
     let pane_rows = ui.height().saturating_sub(DETAILS_CHROME_ROWS);
     if pane_rows <= 1 {
         return String::new();
@@ -18829,7 +18829,7 @@ fn fitted_title(ui: &impl Ui, title: &str, options: usize) -> String {
     }
 }
 /// A row is cut at the pane's edge, so a long line goes on over indented rows.
-fn wrapped_rows(ui: &impl Ui, lines: &[String]) -> Vec<String> {
+fn wrapped_rows(ui: &impl Screen, lines: &[String]) -> Vec<String> {
     (lines.iter())
         .flat_map(|line| {
             let mut parts = crate::screen::wrap(line, ui.width().saturating_sub(9));
@@ -18844,7 +18844,7 @@ fn wrapped_rows(ui: &impl Ui, lines: &[String]) -> Vec<String> {
 /// "`see` (`count`)" lists `every` one per line (as Install's "See every change"), then asks again.
 /// The answer is a row of `options`; nothing is picked from the list.
 fn question_listing(
-    ui: &mut impl Ui,
+    ui: &mut impl Screen,
     title: &str,
     see: &str,
     every: &[String],
@@ -18882,7 +18882,7 @@ fn back_label(label: &str) -> bool {
 /// [`pick`]; with `star`, F (or f) answers (row, true): star or unstar it (v7.8 ticket 18).
 /// v7.8 ticket 52: `refresh` gives the rows' labels again each turn; used only when it gives
 /// as many rows, so the cursor stays on the same row.
-fn pick_inner<U: Ui>(
+fn pick_inner<U: Screen>(
     ui: &mut U,
     title: &str,
     options: &[String],
