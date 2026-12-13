@@ -1738,20 +1738,22 @@ mod tests {
     /// why none did, from the same matching as the Agents pane.
     #[test]
     fn doctor_names_each_orca_agents_pane_or_why_none_matched() {
-        let mut config = crate::mappings::Config::default();
-        config.agents = [
-            ("orca-claude", "claude", Some("/x/Documents")),
-            ("orca-codex", "codex", None),
-            ("orca-omp", "omp", Some("/x/Elsewhere")),
-            ("orca-opencode", "opencode", None),
-        ]
-        .map(|(name, kind, dir)| {
-            let mut agent = crate::mappings::Agent::new(name, kind, name).unwrap();
-            agent.host = crate::mappings::Host::Orca;
-            agent.dir = dir.map(Into::into);
-            agent
-        })
-        .to_vec();
+        let config = crate::mappings::Config {
+            agents: [
+                ("orca-claude", "claude", Some("/x/Documents")),
+                ("orca-codex", "codex", None),
+                ("orca-omp", "omp", Some("/x/Elsewhere")),
+                ("orca-opencode", "opencode", None),
+            ]
+            .map(|(name, kind, dir)| {
+                let mut agent = crate::mappings::Agent::new(name, kind, name).unwrap();
+                agent.host = crate::mappings::Host::Orca;
+                agent.dir = dir.map(Into::into);
+                agent
+            })
+            .to_vec(),
+            ..crate::mappings::Config::default()
+        };
         let reply = r#"{"result":{"hostScope":{"hostIds":["local"]},"worktrees":[
             {"hostId":"local","path":"/x/Documents/VibeConsole","repo":"VibeConsole","agents":[
                 {"agentType":"claude","paneKey":"a:claude","state":"working","hasLivePty":true},

@@ -6221,7 +6221,10 @@ mod tests {
         let tick = |taps: &mut Taps, n| taps.tick(ms(n), 400, 300, |_| false);
         // Only a tap: the note-on fires.
         let on = Event::Press(pad);
-        assert_eq!(taps.event(&on, ms(0), |_| (false, false)), [on.clone()]);
+        assert_eq!(
+            taps.event(&on, ms(0), |_| (false, false)),
+            std::slice::from_ref(&on)
+        );
         assert_eq!(
             taps.event(&off(pad), ms(50), |_| unreachable!()),
             [off(pad)]
@@ -6259,7 +6262,7 @@ mod tests {
         // passes on (the keyboard ignores it).
         assert_eq!(
             taps.event(&hit, ms(11000), |_| (false, false)),
-            [hit.clone()]
+            std::slice::from_ref(&hit)
         );
         assert_eq!(taps.event(&off(hard), ms(11050), both), [off(hard)]);
         let unmatched = Event::UnmatchedRelease(pad);

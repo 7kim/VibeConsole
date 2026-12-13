@@ -551,6 +551,8 @@ mod tests {
     /// ActivateTitle: how many windows have the title, or an error such as an older
     /// extension's UnknownMethod) or its app (editor.desktop) restored. Counts the restores and
     /// records ActivateTitle's argument.
+    // The returned closure is an `impl FnMut`, which a `type` alias can't name.
+    #[allow(clippy::type_complexity)]
     fn desktop(
         before: &'static str,
         taken: Option<usize>,
@@ -565,6 +567,8 @@ mod tests {
     }
     const OLD: &str =
         "Error: GDBus.Error:org.freedesktop.DBus.Error.UnknownMethod: Unknown method ActivateTitle";
+    // The returned closure is an `impl FnMut`, which a `type` alias can't name.
+    #[allow(clippy::type_complexity)]
     fn desktop_with(
         before: &'static str,
         taken: Option<usize>,

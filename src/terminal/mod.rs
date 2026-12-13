@@ -11071,7 +11071,7 @@ impl Host for Terminal {
                     ),
                 };
             }
-            return Ok(String::new());
+            Ok(String::new())
         }
         #[cfg(not(test))]
         (crate::gamepad::run_program())(args)
@@ -20930,11 +20930,13 @@ fn mind_map() -> String {
     };
     let pad = crate::Control::from_note(10, 36).expect("a pad");
     let nested = {
-        let mut config = mappings::Config::default();
-        config.step_sequences = vec![(
-            "off".into(),
-            vec![Step::Do(Action::System(System::Suspend))],
-        )];
+        let mut config = mappings::Config {
+            step_sequences: vec![(
+                "off".into(),
+                vec![Step::Do(Action::System(System::Suspend))],
+            )],
+            ..mappings::Config::default()
+        };
         let run = Action::Sequence(vec![Step::Run("off".into())]);
         let mapping = mappings::Mapping::new_action(pad, mappings::Input::Pad, run);
         let held = mapping.as_ref().is_ok_and(|m| m.risky);

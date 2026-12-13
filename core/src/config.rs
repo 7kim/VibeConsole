@@ -2251,14 +2251,16 @@ mod tests {
         let dir = folder("held-through-run");
         let path = dir.join("mappings.tsv");
         let pad = crate::Control::from_note(10, 36).unwrap();
-        let mut config = Config::default();
-        config.step_sequences = vec![
-            (
-                "off".into(),
-                vec![Step::Do(Action::System(System::Suspend))],
-            ),
-            ("outer".into(), vec![Step::Run("off".into())]),
-        ];
+        let mut config = Config {
+            step_sequences: vec![
+                (
+                    "off".into(),
+                    vec![Step::Do(Action::System(System::Suspend))],
+                ),
+                ("outer".into(), vec![Step::Run("off".into())]),
+            ],
+            ..Config::default()
+        };
         for name in ["off", "outer"] {
             let run = Action::Sequence(vec![Step::Keys(vec!["F1".into()]), Step::Run(name.into())]);
             let mut held = mappings::Mapping::new_action(pad, mappings::Input::Pad, run).unwrap();
@@ -2320,8 +2322,10 @@ mod tests {
                 ),
             ];
             for (action, library) in forms {
-                let mut config = Config::default();
-                config.step_sequences = library;
+                let mut config = Config {
+                    step_sequences: library,
+                    ..Config::default()
+                };
                 let made = mappings::Mapping::new_action(pad, mappings::Input::Pad, action.clone())
                     .unwrap();
                 config.mappings = vec![made];
@@ -2380,8 +2384,10 @@ mod tests {
             let made =
                 mappings::Mapping::new_action(pad, mappings::Input::Pad, action.clone()).unwrap();
             assert!(made.risky, "{action:?} starts held");
-            let mut config = Config::default();
-            config.mappings = vec![made];
+            let config = Config {
+                mappings: vec![made],
+                ..Config::default()
+            };
             mappings::save_config(&path, &config).unwrap();
             assert!(mappings::load_config(&path).unwrap().mappings[0].risky);
             let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
@@ -2407,8 +2413,10 @@ mod tests {
         let step = Action::Sequence(vec![Step::Do(command)]);
         let made = mappings::Mapping::new_action(pad, mappings::Input::Pad, step).unwrap();
         assert!(!made.risky);
-        let mut config = Config::default();
-        config.mappings = vec![made];
+        let config = Config {
+            mappings: vec![made],
+            ..Config::default()
+        };
         mappings::save_config(&path, &config).unwrap();
         assert!(!mappings::load_config(&path).unwrap().mappings[0].risky);
         fs::remove_dir_all(dir).unwrap();
@@ -2422,13 +2430,15 @@ mod tests {
         let dir = folder("hard-press");
         let path = dir.join("mappings.tsv");
         let pad = crate::Control::from_note(10, 36).unwrap();
-        let mut config = Config::default();
-        config.midi_devices = vec!["Launchpad".into()];
-        config.hard_levels = vec![("Akai".into(), 90), ("Launchpad".into(), 120)];
-        config.mappings = vec![
-            mappings::Mapping::new(pad, "Shift", "hold").unwrap(),
-            mappings::Mapping::new(crate::hard_press(pad), "Ctrl", "hold").unwrap(),
-        ];
+        let config = Config {
+            midi_devices: vec!["Launchpad".into()],
+            hard_levels: vec![("Akai".into(), 90), ("Launchpad".into(), 120)],
+            mappings: vec![
+                mappings::Mapping::new(pad, "Shift", "hold").unwrap(),
+                mappings::Mapping::new(crate::hard_press(pad), "Ctrl", "hold").unwrap(),
+            ],
+            ..Config::default()
+        };
         mappings::save_config(&path, &config).unwrap();
         let loaded = mappings::load_config(&path).unwrap();
         assert_eq!(loaded.hard_levels, config.hard_levels);
@@ -2905,8 +2915,10 @@ mod tests {
     fn single_use_prompts_round_trip_and_older_files_have_none() {
         let dir = folder("single-use");
         let path = dir.join("mappings.tsv");
-        let mut config = Config::default();
-        config.single_use = vec!["fix-bug".into()];
+        let config = Config {
+            single_use: vec!["fix-bug".into()],
+            ..Config::default()
+        };
         mappings::save_config(&path, &config).unwrap();
         let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
         assert!(
@@ -2939,12 +2951,14 @@ mod tests {
         let dir = folder("pad-presses");
         let path = dir.join("mappings.tsv");
         let pad = crate::Control::from_note(10, 36).unwrap();
-        let mut config = Config::default();
-        config.mappings = vec![
-            mappings::Mapping::new(pad, "F5", "tap").unwrap(),
-            mappings::Mapping::new(with_press(pad, Press::Hold), "F6", "tap").unwrap(),
-            mappings::Mapping::new(with_press(pad, Press::Double), "F7", "tap").unwrap(),
-        ];
+        let config = Config {
+            mappings: vec![
+                mappings::Mapping::new(pad, "F5", "tap").unwrap(),
+                mappings::Mapping::new(with_press(pad, Press::Hold), "F6", "tap").unwrap(),
+                mappings::Mapping::new(with_press(pad, Press::Double), "F7", "tap").unwrap(),
+            ],
+            ..Config::default()
+        };
         mappings::save_config(&path, &config).unwrap();
         assert_eq!(
             mappings::load_config(&path).unwrap().mappings,
@@ -3632,11 +3646,13 @@ mod tests {
     /// Lights that differ from the shipped ones in every part.
     fn lit() -> Config {
         use crate::status::{Light, Octave, Rgb, Rumble, Tempo};
-        let mut config = Config::default();
-        config.status_lights = false;
-        config.light_folders = vec![("/home/me/work".into(), -3)];
-        config.light_other = 4;
-        config.light_other_on = true;
+        let mut config = Config {
+            status_lights: false,
+            light_folders: vec![("/home/me/work".into(), -3)],
+            light_other: 4,
+            light_other_on: true,
+            ..Config::default()
+        };
         config.light_patterns.slow = 33;
         config.light_patterns.states[2] = (Tempo::Fast, Octave::Alternate);
         let d = &mut config.device_lights;
@@ -3851,9 +3867,11 @@ mod tests {
     fn controls() -> Config {
         use crate::actions::{Action, Target};
         use mappings::{Input, Lock, Mapping, Profile, StickMode};
-        let mut config = Config::default();
-        config.midi_devices = vec!["Launchkey".into()];
-        config.midi_active = Some("Launchkey".into());
+        let mut config = Config {
+            midi_devices: vec!["Launchkey".into()],
+            midi_active: Some("Launchkey".into()),
+            ..Config::default()
+        };
         config.idle.tempo = Some(90);
         config
             .set_idle(
@@ -3938,7 +3956,7 @@ mod tests {
         super::forget(&dir.join("mappings.json"));
         assert_eq!(
             mappings::load_config(&path).unwrap().mappings,
-            [volume.clone()]
+            std::slice::from_ref(&volume)
         );
         let mut media = volume.clone();
         media.action = crate::actions::Action::Media(crate::actions::Media::Next);
@@ -3971,9 +3989,11 @@ mod tests {
             apps: vec![],
             mappings: vec![hard.clone()],
         };
-        let mut config = Config::default();
-        config.mappings = vec![layer2, soft, hard.clone()];
-        config.profiles = vec![profile.clone()];
+        let mut config = Config {
+            mappings: vec![layer2, soft, hard.clone()],
+            profiles: vec![profile.clone()],
+            ..Config::default()
+        };
         config.tuning.hard_point = Some(95);
         mappings::save_config(&path, &config).unwrap();
         assert_eq!(mappings::load_config(&path).unwrap(), config);

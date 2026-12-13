@@ -915,7 +915,7 @@ mod tests {
                     assert!(
                         commands
                             .lines()
-                            .any(|l| l.trim_start().split_whitespace().next() == Some(word)),
+                            .any(|l| l.split_whitespace().next() == Some(word)),
                         "{name}: unknown command `vibeconsole {word}`"
                     );
                 }

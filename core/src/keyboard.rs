@@ -1709,7 +1709,7 @@ mod tests {
     fn toggle_bulbs_follow_real_latches_and_cleanup_without_desktop_output() {
         let control = Control::from_note(10, 36).unwrap();
         let mapping = Mapping::new(control, "Shift", "toggle").unwrap();
-        let mut keyboard = Keyboard::new(&[mapping.clone()]).unwrap();
+        let mut keyboard = Keyboard::new(std::slice::from_ref(&mapping)).unwrap();
         let mut emit = |_, _| Ok(());
         let view = |keyboard: &Keyboard| {
             crate::screen::toggle_line(
@@ -1740,7 +1740,7 @@ mod tests {
         keyboard.observe(Event::Press(control), &mut emit).unwrap();
         keyboard.pause(&mut emit).unwrap();
         assert!(view(&keyboard).starts_with("[○]"));
-        keyboard.replace(&[mapping.clone()]).unwrap();
+        keyboard.replace(std::slice::from_ref(&mapping)).unwrap();
         assert!(view(&keyboard).starts_with("[○]"));
     }
 
@@ -1759,8 +1759,10 @@ mod tests {
             Mapping::new(other, "Alt", "hold").unwrap(),
         ])
         .unwrap();
-        let mut detector = Detector::default();
-        detector.hard = Some((100, [pad].into()));
+        let mut detector = Detector {
+            hard: Some((100, [pad].into())),
+            ..Detector::default()
+        };
         let mut recorded = Vec::new();
         let mut emit = |key, down| {
             recorded.push((key, down));

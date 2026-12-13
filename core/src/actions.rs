@@ -4998,7 +4998,10 @@ mod tests {
             Some(ide.join("orca"))
         );
         // Only the screen reader: nothing; Orca actions then fail instead of starting it.
-        assert_eq!(find_orca_cli(Some(&home), &[reader.clone()]), None);
+        assert_eq!(
+            find_orca_cli(Some(&home), std::slice::from_ref(&reader)),
+            None
+        );
         assert_eq!(find_orca_cli(None, &[]), None);
         // Orca IDE's own shim wins over PATH.
         let shim = home.join(".config/orca/linux-orca-cli-shim");
@@ -6672,8 +6675,10 @@ mod tests {
         let (root, _stand_in) = stand_in_desktop("kinds");
         let config_path = crate::mappings::config_path().unwrap();
         assert!(config_path.starts_with(&root), "{config_path:?}");
-        let mut config = crate::mappings::Config::default();
-        config.agents = vec![crate::mappings::Agent::new("claude", "claude", "claude").unwrap()];
+        let config = crate::mappings::Config {
+            agents: vec![crate::mappings::Agent::new("claude", "claude", "claude").unwrap()],
+            ..crate::mappings::Config::default()
+        };
         crate::mappings::save_config(&config_path, &config).unwrap();
         let prompts = prompts_dir().unwrap();
         fs::create_dir_all(&prompts).unwrap();
@@ -7028,7 +7033,7 @@ mod tests {
             "[Desktop Entry]\nType=Application\nName=Hidden\nExec=x\nNoDisplay=true\n",
         )
         .unwrap();
-        let apps = catalog_at(&[apps_dir.clone()], &["GNOME"]).unwrap();
+        let apps = catalog_at(std::slice::from_ref(&apps_dir), &["GNOME"]).unwrap();
         let path = ptyxis.to_str().unwrap();
         let mut sent = Vec::new();
         launch_request(path, &apps, true, |args| {

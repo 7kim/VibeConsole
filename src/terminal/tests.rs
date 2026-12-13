@@ -1632,8 +1632,10 @@ fn switching_the_xbox_program_loads_its_buttons() {
     let a = Control::button(0);
     let mut third = Mapping::new(a, "F9", "hold").unwrap();
     third.context = mappings::xbox_context(3, 1);
-    let mut config = mappings::Config::default();
-    config.mappings = vec![third];
+    let mut config = mappings::Config {
+        mappings: vec![third],
+        ..mappings::Config::default()
+    };
     config.xbox_names[2] = "Editor".into();
     mappings::save_config(&path, &config).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
@@ -2083,8 +2085,10 @@ fn profile_xbox_button_names_the_defaults_assignment_coming_back() {
         m.context = mappings::xbox_context(1, 1);
         m
     };
-    let mut config = mappings::Config::default();
-    config.mappings = vec![guide("F5")];
+    let mut config = mappings::Config {
+        mappings: vec![guide("F5")],
+        ..mappings::Config::default()
+    };
     config.profiles.push(mappings::Profile {
         name: "Orca".into(),
         apps: vec!["orca.desktop".into()],
@@ -2196,8 +2200,10 @@ fn profile_xbox_button_row_marks_risky_and_invalid() {
         m
     };
     let rows = |default: Mapping| {
-        let mut config = mappings::Config::default();
-        config.mappings = vec![default];
+        let mut config = mappings::Config {
+            mappings: vec![default],
+            ..mappings::Config::default()
+        };
         config.profiles.push(mappings::Profile {
             name: "Orca".into(),
             apps: vec!["orca.desktop".into()],
@@ -2853,7 +2859,8 @@ fn on_layer(button: u8, key: &str, layer: u8) -> Mapping {
     m
 }
 /// Each saved Xbox assignment as (layer, key), sorted: Default's, then the profile's.
-fn placed(path: &Path) -> (Vec<(u8, String)>, Vec<(u8, String)>) {
+type Placed = Vec<(u8, String)>;
+fn placed(path: &Path) -> (Placed, Placed) {
     let config = mappings::load_config(path).unwrap();
     let place = |ms: &[Mapping]| {
         let mut v = (ms.iter())
@@ -3427,8 +3434,10 @@ fn xbox_assignments_are_listed_per_program() {
     let x = in_context(2, "F8", mappings::GAMEPAD_CONTEXT);
     let b = in_context(1, "F9", mappings::xbox_context(2, 1));
     let y = in_context(3, "F10", mappings::xbox_context(2, 2));
-    let mut config = mappings::Config::default();
-    config.mappings = vec![pad, x, b, y];
+    let mut config = mappings::Config {
+        mappings: vec![pad, x, b, y],
+        ..mappings::Config::default()
+    };
     config.xbox_names[1] = "Browser".into();
     mappings::save_config(&path, &config).unwrap();
     let mut current = config.mappings.clone();
@@ -5478,8 +5487,10 @@ fn ask_to_set_up_agents_sends_only_names_and_paths() {
     }
     let path = dir.join("mappings.tsv");
     let proj = home.join("proj").display().to_string();
-    let mut config = mappings::Config::default();
-    config.agent_dir = Some(home.join("a/b/c").display().to_string());
+    let mut config = mappings::Config {
+        agent_dir: Some(home.join("a/b/c").display().to_string()),
+        ..mappings::Config::default()
+    };
     let mut orca = mappings::Agent::new("orca-claude", "claude", "orca-claude").unwrap();
     orca.host = mappings::Host::Orca;
     config.agents.push(orca);
@@ -5572,8 +5583,10 @@ fn ask_to_set_up_agents_offers_replacements_and_saves_only_after_all_checks() {
         std::fs::create_dir_all(folder).unwrap();
     }
     let path = dir.join("mappings.tsv");
-    let mut config = mappings::Config::default();
-    config.agent_dir = Some(first.display().to_string());
+    let mut config = mappings::Config {
+        agent_dir: Some(first.display().to_string()),
+        ..mappings::Config::default()
+    };
     for name in ["orca-first", "orca-second"] {
         let mut agent = mappings::Agent::new(name, "claude", name).unwrap();
         agent.host = mappings::Host::Orca;
@@ -8570,16 +8583,18 @@ fn tab_keys_and_a_pad_mapped_to_tab_switch_tabs() {
 fn live_orca_uses_hook_folder_and_labels_workspace_fallback() {
     use crate::status::{Session, orca_live_sessions};
     let (dir, mut ui, _ran, _) = configure_session("live-orca-folders");
-    let mut config = mappings::Config::default();
-    config.agent_dir = Some("/home/developer/Documents".into());
-    config.agents = ["codex", "omp"]
-        .map(|kind| {
-            let name = format!("orca-{kind}");
-            let mut agent = mappings::Agent::new(&name, kind, &name).unwrap();
-            agent.host = mappings::Host::Orca;
-            agent
-        })
-        .to_vec();
+    let mut config = mappings::Config {
+        agent_dir: Some("/home/developer/Documents".into()),
+        agents: ["codex", "omp"]
+            .map(|kind| {
+                let name = format!("orca-{kind}");
+                let mut agent = mappings::Agent::new(&name, kind, &name).unwrap();
+                agent.host = mappings::Host::Orca;
+                agent
+            })
+            .to_vec(),
+        ..mappings::Config::default()
+    };
     let reply = r#"{"result":{"hostScope":{"hostIds":["local"]},"worktrees":[
             {"hostId":"local","path":"/work/VibeConsole","repo":"VibeConsole","agents":[
                 {"agentType":"codex","paneKey":"tab:codex","state":"working","hasLivePty":true},
@@ -9017,7 +9032,7 @@ fn reset_pauses_and_makes_no_fake_controller_write() {
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("mappings.tsv");
     let mapping = Mapping::new(Control::note(10, 36).unwrap(), "Shift", "hold").unwrap();
-    mappings::save(&path, &[mapping.clone()]).unwrap();
+    mappings::save(&path, std::slice::from_ref(&mapping)).unwrap();
     let mut current = vec![mapping];
     let writes = Arc::new(std::sync::Mutex::new(0));
     let mut ui = Terminal::open_mode(&path, true).unwrap();
@@ -9281,7 +9296,7 @@ fn learning_an_xbox_button_asks_its_layer_first_and_replaces_only_that_layer() {
     let path = dir.join("mappings.tsv");
     let x = Control::button(2);
     let f8 = Mapping::new(x, "F8", "hold").unwrap(); // layer 1
-    mappings::save(&path, &[f8.clone()]).unwrap();
+    mappings::save(&path, std::slice::from_ref(&f8)).unwrap();
     let mut keys = vec![Enter, Down, Enter]; // learn X, layer 2
     keys.extend([Down, Down, Enter, Down, Down, Enter]); // Music & Sound, Output mute
     keys.extend([Enter, Enter, Tab, Tab, Enter]); // fire when, save, finish
@@ -9362,7 +9377,8 @@ fn xbox_button_saves_in_every_action_family() {
         keys.push(Enter);
         keys
     };
-    let cases: Vec<(&str, Vec<Key>, Vec<Key>, fn(&Action) -> bool)> = vec![
+    type Case<'a> = (&'a str, Vec<Key>, Vec<Key>, fn(&Action) -> bool);
+    let cases: Vec<Case> = vec![
         (
             "launch, hold to quit",
             [family(1), vec![Enter, Enter]].concat(), // v7.8 ticket 21: hold to quit first
@@ -9564,7 +9580,8 @@ fn every_kind_saves_through_every_family_it_offers() {
     let pressed = vec![0, 1, 2, 3, 5, 8, 9, 10, 11, 12, 16, 14, 15, 17, 18, 20, 21];
     let pedal = Control { id: 64, ..knob };
     // (kind, learn page, control, motion, families offered)
-    let kinds: Vec<(&str, usize, Control, Option<Input>, Vec<usize>)> = vec![
+    type Kind<'a> = (&'a str, usize, Control, Option<Input>, Vec<usize>);
+    let kinds: Vec<Kind> = vec![
         (
             "pad",
             0,
@@ -9618,8 +9635,10 @@ fn every_kind_saves_through_every_family_it_offers() {
             )
             .unwrap();
             let path = dir.join("mappings.tsv");
-            let mut config = mappings::Config::default();
-            config.mappings = vec![starred.clone()]; // an existing assignment, unstarred
+            let mut config = mappings::Config {
+                mappings: vec![starred.clone()], // an existing assignment, unstarred
+                ..mappings::Config::default()
+            };
             if family == 19 {
                 // v7.9 ticket 107: an agent knob types into a configured agent.
                 config.agents = vec![mappings::Agent::new("claude", "claude", "claude").unwrap()];
@@ -11676,7 +11695,7 @@ fn app_profiles_are_created_edited_and_deleted() {
     let path = dir.join("mappings.tsv");
     let pad = Control::from_note(10, 36).unwrap();
     let default = Mapping::new(pad, "F1", "hold").unwrap();
-    mappings::save(&path, &[default.clone()]).unwrap();
+    mappings::save(&path, std::slice::from_ref(&default)).unwrap();
     let mut keys = b"Firefox".iter().map(|b| Character(*b)).collect::<Vec<_>>();
     keys.extend([Enter, Enter]); // name, the app
     let mut ui = Script {
@@ -11702,7 +11721,11 @@ fn app_profiles_are_created_edited_and_deleted() {
     tab_row(&mut ui, &path, PROFILE).unwrap(); // Firefox, now the first row
     assert!(ui.keys.is_empty());
     let config = mappings::load_config(&path).unwrap();
-    assert_eq!(config.mappings, [default.clone()], "Default untouched");
+    assert_eq!(
+        config.mappings,
+        std::slice::from_ref(&default),
+        "Default untouched"
+    );
     let profile = config.profile_for("firefox.desktop").unwrap();
     assert_eq!(profile.name, "Firefox");
     assert_eq!(profile.mappings.len(), 1);
@@ -13058,8 +13081,10 @@ fn learn_names_a_pedals_hold_by_its_label() {
     hold.input = mappings::Input::Pedal;
     hold.label = format!("{label} hold");
     let run = |saved: Vec<Mapping>, keys: Vec<Key>| {
-        let mut config = mappings::Config::default();
-        config.mappings = saved;
+        let config = mappings::Config {
+            mappings: saved,
+            ..mappings::Config::default()
+        };
         mappings::save_config(&path, &config).unwrap();
         let mut current = config.mappings.clone();
         let mut ui = Script {
@@ -13128,8 +13153,10 @@ fn learning_an_assigned_pedal_offers_its_hold_and_double_tap() {
     let mut tap = Mapping::new(pedal, "F5", "tap").unwrap();
     tap.input = mappings::Input::Pedal;
     tap.label = label.into();
-    let mut config = mappings::Config::default();
-    config.mappings = vec![tap];
+    let config = mappings::Config {
+        mappings: vec![tap],
+        ..mappings::Config::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     let mut current = config.mappings.clone();
     let mut keys = vec![Down, Down, Enter, Down, Down, Enter]; // learn a pedal › hold
@@ -13387,9 +13414,11 @@ fn one_command_family() {
         dir: dir.to_string_lossy().into_owned(),
         line: "make".into(),
     };
-    let mut config = mappings::Config::default();
-    config.mappings = vec![Mapping::new_action(a, mappings::Input::Pad, old.clone()).unwrap()];
-    config.favourites = vec!["family:command".into(), "family:music".into()];
+    let config = mappings::Config {
+        mappings: vec![Mapping::new_action(a, mappings::Input::Pad, old.clone()).unwrap()],
+        favourites: vec!["family:command".into(), "family:music".into()],
+        ..mappings::Config::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     assert_eq!(
         mappings::load_config(&path).unwrap().mappings[0].action,
@@ -13446,14 +13475,16 @@ fn saving_a_held_step_offers_to_hold_every_pad_that_runs_it() {
     let path = dir.join("mappings.tsv");
     let (a, b) = (Control::note(2, 5).unwrap(), Control::note(2, 6).unwrap());
     let run = || Action::Sequence(vec![Step::Run("off".into())]);
-    let mut config = mappings::Config::default();
-    config.step_sequences = vec![("off".into(), vec![Step::Keys(vec!["F1".into()])])];
-    config.mappings = vec![Mapping::new_action(a, mappings::Input::Pad, run()).unwrap()];
-    config.profiles = vec![mappings::Profile {
-        name: "Firefox".into(),
-        apps: vec!["firefox".into()],
-        mappings: vec![Mapping::new_action(b, mappings::Input::Pad, run()).unwrap()],
-    }];
+    let config = mappings::Config {
+        step_sequences: vec![("off".into(), vec![Step::Keys(vec!["F1".into()])])],
+        mappings: vec![Mapping::new_action(a, mappings::Input::Pad, run()).unwrap()],
+        profiles: vec![mappings::Profile {
+            name: "Firefox".into(),
+            apps: vec!["firefox".into()],
+            mappings: vec![Mapping::new_action(b, mappings::Input::Pad, run()).unwrap()],
+        }],
+        ..mappings::Config::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     let held = [Step::Do(Action::System(System::Suspend))];
     let name = |keys: &[Key]| {
@@ -13626,11 +13657,13 @@ fn a_sequence_running_a_held_saved_sequence_is_always_held() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mappings.tsv");
-    let mut config = mappings::Config::default();
-    config.step_sequences = vec![(
-        "off".into(),
-        vec![Step::Do(Action::System(System::Suspend))],
-    )];
+    let config = mappings::Config {
+        step_sequences: vec![(
+            "off".into(),
+            vec![Step::Do(Action::System(System::Suspend))],
+        )],
+        ..mappings::Config::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     let mut keys = vec![Enter]; // learn the pad
     keys.extend(vec![Down; 4]); // Sequence of steps
@@ -14140,14 +14173,16 @@ fn slot_stars_migrate_to_families_and_actions() {
     .unwrap();
     let keys = Mapping::new(Control::from_note(10, 37).unwrap(), "Ctrl+T", "hold").unwrap();
     let gone = Mapping::new(Control::from_note(10, 38).unwrap(), "F9", "hold").unwrap();
-    let mut config = mappings::Config::default();
-    config.mappings = vec![mute.clone(), keys.clone()];
-    config.favourites = vec![
-        mappings::favourite_key(&mute),
-        mappings::favourite_key(&gone),
-        mappings::profile_favourite_key("Orca"),
-        mappings::favourite_key(&keys),
-    ];
+    let config = mappings::Config {
+        mappings: vec![mute.clone(), keys.clone()],
+        favourites: vec![
+            mappings::favourite_key(&mute),
+            mappings::favourite_key(&gone),
+            mappings::profile_favourite_key("Orca"),
+            mappings::favourite_key(&keys),
+        ],
+        ..mappings::Config::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     migrate_stars(&path).unwrap();
     let after = mappings::load_config(&path).unwrap();
@@ -14402,7 +14437,7 @@ fn presets_save_load_and_refuse_bad_files() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mappings.tsv");
     let a = Mapping::new(Control::from_note(10, 36).unwrap(), "F1", "hold").unwrap();
-    mappings::save(&path, &[a.clone()]).unwrap();
+    mappings::save(&path, std::slice::from_ref(&a)).unwrap();
     let presets = |keys: Vec<Key>| {
         let mut all = vec![Down; 10]; // Presets
         all.push(Enter);
@@ -14793,11 +14828,13 @@ fn agent_knobs_map_to_a_knob_and_refuse_a_bad_model_name() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mappings.tsv");
-    let mut config = mappings::Config::default();
-    config.agents = vec![
-        mappings::Agent::new("codex", "codex", "codex").unwrap(),
-        mappings::Agent::new("claude", "claude", "claude").unwrap(),
-    ];
+    let config = mappings::Config {
+        agents: vec![
+            mappings::Agent::new("codex", "codex", "codex").unwrap(),
+            mappings::Agent::new("claude", "claude", "claude").unwrap(),
+        ],
+        ..mappings::Config::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     let knob = |id| Control {
         message: crate::Message::Cc,
@@ -15307,16 +15344,19 @@ fn effort_knob_says_what_it_typed_and_never_starts_an_idle_agent() {
         octave: 1,
         host,
     };
-    let mut config = mappings::Config::default();
-    config.agents = vec![
-        agent("claude", mappings::Host::Tmux),
-        agent("oc", mappings::Host::Orca),
-    ];
-    config.mappings = [(70, "claude"), (71, "oc")]
-        .map(|(id, name)| {
-            Mapping::new_action(knob(id), mappings::Input::Knob { step: 4 }, effort(name)).unwrap()
-        })
-        .into();
+    let config = mappings::Config {
+        agents: vec![
+            agent("claude", mappings::Host::Tmux),
+            agent("oc", mappings::Host::Orca),
+        ],
+        mappings: [(70, "claude"), (71, "oc")]
+            .map(|(id, name)| {
+                Mapping::new_action(knob(id), mappings::Input::Knob { step: 4 }, effort(name))
+                    .unwrap()
+            })
+            .into(),
+        ..mappings::Config::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     // The worker's results, as perform writes them for a tmux and an Orca agent.
@@ -15555,8 +15595,10 @@ fn the_keyboard_led_follows_agents_and_goes_back_on_pause() {
             }),
         ),
     ]));
-    let mut patterns = crate::status::DevicePatterns::default();
-    patterns.keyboard_on = true;
+    let mut patterns = crate::status::DevicePatterns {
+        keyboard_on: true,
+        ..crate::status::DevicePatterns::default()
+    };
     patterns.keyboard[1] = crate::status::Light::Steady; // needs input
     ui.device_lights = Some(patterns);
     ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
@@ -15947,8 +15989,10 @@ fn status_lights_run_on_every_connected_device() {
         led("one", std::sync::Arc::new(true.into())),
         led("two", second.clone()),
     ]));
-    let mut patterns = crate::status::DevicePatterns::default();
-    patterns.keyboard_on = true;
+    let mut patterns = crate::status::DevicePatterns {
+        keyboard_on: true,
+        ..crate::status::DevicePatterns::default()
+    };
     patterns.keyboard[1] = crate::status::Light::Steady; // needs input
     ui.device_lights = Some(patterns);
     ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
@@ -16016,9 +16060,11 @@ fn two_pads_share_a_saved_sequence_and_an_edit_reaches_both() {
         )
         .unwrap()
     };
-    let mut config = mappings::Config::default();
-    config.sequences = vec![("notes".into(), vec![step("one"), step("two")])];
-    config.mappings = vec![saved(six), saved(seven)];
+    let mut config = mappings::Config {
+        sequences: vec![("notes".into(), vec![step("one"), step("two")])],
+        mappings: vec![saved(six), saved(seven)],
+        ..mappings::Config::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     let (sent, ran) = std::sync::mpsc::channel();
@@ -16069,16 +16115,18 @@ fn a_saved_sequence_rename_follows_its_pads() {
         enter: true,
     };
     let pad = Control::from_note(10, 36).unwrap();
-    let mut config = mappings::Config::default();
-    config.sequences = vec![("notes".into(), vec![step])];
-    config.mappings = vec![
-        Mapping::new_action(
-            pad,
-            mappings::Input::Pad,
-            Action::SavedSequence("notes".into()),
-        )
-        .unwrap(),
-    ];
+    let config = mappings::Config {
+        sequences: vec![("notes".into(), vec![step])],
+        mappings: vec![
+            Mapping::new_action(
+                pad,
+                mappings::Input::Pad,
+                Action::SavedSequence("notes".into()),
+            )
+            .unwrap(),
+        ],
+        ..mappings::Config::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     let before = config_bytes(&path);
     let mut keys = vec![Enter, Down, Enter]; // notes -> Rename
@@ -16126,16 +16174,18 @@ fn deleting_a_saved_sequence_in_use_lists_asks_and_clears_every_use() {
     let pad = |note| Control::from_note(10, note).unwrap();
     let south = Control::button(0); // built-in default: Enter
     let xbox2 = mappings::xbox_context(2, 1);
-    let mut config = mappings::Config::default();
-    config.sequences = vec![
-        ("notes".into(), vec![send("plan")]),
-        ("keep".into(), vec![send("review")]),
-    ];
-    config.mappings = vec![
-        map(pad(36), 0, run()),
-        map(pad(37), 0, Action::SavedSequence("keep".into())), // untouched
-        map(south, xbox2, run()),
-    ];
+    let mut config = mappings::Config {
+        sequences: vec![
+            ("notes".into(), vec![send("plan")]),
+            ("keep".into(), vec![send("review")]),
+        ],
+        mappings: vec![
+            map(pad(36), 0, run()),
+            map(pad(37), 0, Action::SavedSequence("keep".into())), // untouched
+            map(south, xbox2, run()),
+        ],
+        ..mappings::Config::default()
+    };
     config.profiles.push(mappings::Profile {
         name: "browser".into(),
         apps: vec!["firefox.desktop".into()],
@@ -16228,8 +16278,10 @@ fn delete_lists_akai_pads_by_name_on_a_verified_program() {
         enter: true,
     };
     let pad = mappings::pad_controls(&program)[0].unwrap(); // Bank A Pad 1
-    let mut config = mappings::Config::default();
-    config.sequences = vec![("notes".into(), vec![send])];
+    let mut config = mappings::Config {
+        sequences: vec![("notes".into(), vec![send])],
+        ..mappings::Config::default()
+    };
     let mut m = Mapping::new_action(
         pad,
         mappings::Input::Pad,
@@ -16257,9 +16309,11 @@ fn delete_lists_akai_pads_by_name_on_a_verified_program() {
     // v7.9 ticket 308: a preset on the same program names its pad the same way.
     let presets = dir.join("presets");
     std::fs::create_dir_all(&presets).unwrap();
-    let mut stream = mappings::Config::default();
-    stream.mappings = config.mappings.clone();
-    stream.sequences = config.sequences.clone(); // saved with it, never loaded
+    let stream = mappings::Config {
+        mappings: config.mappings.clone(),
+        sequences: config.sequences.clone(), // saved with it, never loaded
+        ..mappings::Config::default()
+    };
     mappings::save_config(&presets.join("Stream.preset"), &stream).unwrap();
     let before = config_bytes(&path);
     // notes -> Delete -> Cancel -> Back.
@@ -16542,11 +16596,13 @@ fn ending_the_session_is_asked_only_after_a_one_second_hold() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mappings.tsv");
     let pads = [36, 37, 38, 39].map(|n| Control::from_note(10, n).unwrap());
-    let mut config = mappings::Config::default();
-    config.step_sequences = vec![(
-        "bye".into(),
-        vec![Step::Do(Action::System(System::ShutDown))],
-    )];
+    let mut config = mappings::Config {
+        step_sequences: vec![(
+            "bye".into(),
+            vec![Step::Do(Action::System(System::ShutDown))],
+        )],
+        ..mappings::Config::default()
+    };
     let actions = [
         Action::System(System::ShutDown),
         Action::System(System::Restart),
@@ -17844,15 +17900,17 @@ fn an_app_server_agent_with_no_server_shows_not_running() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mappings.tsv");
     let work = std::env::temp_dir().to_str().unwrap().to_owned(); // short: the row fits
-    let mut config = mappings::Config::default();
-    config.agents = vec![mappings::Agent {
-        name: "cx-149".into(),
-        launch: "codex".into(),
-        window: "cx-149".into(),
-        dir: Some(work.clone()),
-        octave: 1,
-        host: mappings::Host::AppServer,
-    }];
+    let config = mappings::Config {
+        agents: vec![mappings::Agent {
+            name: "cx-149".into(),
+            launch: "codex".into(),
+            window: "cx-149".into(),
+            dir: Some(work.clone()),
+            octave: 1,
+            host: mappings::Host::AppServer,
+        }],
+        ..mappings::Config::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     let mut ui = Script {
         keys: vec![Key::Escape].into(),
@@ -18215,8 +18273,10 @@ fn a_refused_orca_folder_offers_orcas_workspace_folders() {
     let (documents, proj, other) = (folder("Documents"), folder("proj"), folder("other"));
     let review = folder("proj/.git/dev-fast/reviews/f87e5e1e/head/676a4c34");
     let path = dir.join("mappings.tsv");
-    let mut config = mappings::Config::default();
-    config.agent_dir = Some(other.clone());
+    let mut config = mappings::Config {
+        agent_dir: Some(other.clone()),
+        ..mappings::Config::default()
+    };
     config.vars.push(("ORCA_WORKSPACE".into(), other.clone()));
     let mut codex = mappings::Agent::new("orca-codex", "codex", "orca-codex").unwrap();
     codex.host = mappings::Host::Orca;
@@ -18349,8 +18409,10 @@ fn piano_with_idle_feedback_is_refused_at_every_config_entry() {
     }
     let mut piano = Mapping::new(Control::note(1, 60).unwrap(), "Shift", "hold").unwrap();
     piano.input = mappings::Input::Piano;
-    let mut good = mappings::Config::default();
-    good.mappings = vec![piano];
+    let good = mappings::Config {
+        mappings: vec![piano],
+        ..mappings::Config::default()
+    };
     mappings::save_config(&live, &good).unwrap();
     let saved = config_bytes(&live);
 
@@ -18524,7 +18586,7 @@ fn settings_save_directory_flow_and_variables_and_refuse_bad_input() {
         .filter(|s| s.starts_with("Not saved:"))
         .count();
     assert!(notes >= 3, "{notes}");
-    assert!(refused > 0 && before.len() > 0);
+    assert!(refused > 0 && !before.is_empty());
     let config = mappings::load_config(&path).unwrap();
     assert_eq!(config.agent_dir.as_deref(), Some(work.as_str()));
     assert!(!config.start_flow);
@@ -19999,9 +20061,11 @@ fn the_listening_notice_is_cleared_by_state_not_by_its_text() {
     let path = dir.join("mappings.tsv");
     let pad = Control::from_note(10, 36).unwrap();
     let talk = Mapping::new_action(pad, mappings::Input::Pad, Action::HoldToTalk).unwrap();
-    let mut config = mappings::Config::default();
-    config.mappings = vec![talk];
-    config.flow_shortcut = vec!["Ctrl".into(), "Shift".into()];
+    let config = mappings::Config {
+        mappings: vec![talk],
+        flow_shortcut: vec!["Ctrl".into(), "Shift".into()],
+        ..mappings::Config::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     ui.actions = crate::actions::Dispatcher::with(|action, _, _| {
@@ -20124,7 +20188,7 @@ fn button_devices_wait_for_release_and_are_given_back_on_pause_unplug_and_remova
     assert_eq!(replug.transitions(), [true, false]);
     assert_eq!(
         mappings::load_config(&path).unwrap().button_devices,
-        [other.identity.clone()]
+        std::slice::from_ref(&other.identity)
     );
     poll(&mut ui);
     assert_eq!(
@@ -20280,8 +20344,10 @@ fn hold_to_talk_holds_flows_shortcut_until_release_or_pause() {
     let path = dir.join("mappings.tsv");
     let pad = Control::from_note(10, 36).unwrap();
     let talk = Mapping::new_action(pad, mappings::Input::Pad, Action::HoldToTalk).unwrap();
-    let mut config = mappings::Config::default();
-    config.mappings = vec![talk];
+    let mut config = mappings::Config {
+        mappings: vec![talk],
+        ..mappings::Config::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     ui.actions = crate::actions::Dispatcher::with(|action, _, _| {
@@ -20886,11 +20952,13 @@ fn hold_to_talk_with_handy_toggles_its_recording_and_cancels_on_pause() {
     let path = dir.join("mappings.tsv");
     let pad = Control::from_note(10, 36).unwrap();
     let pedal = Control::from_note(10, 37).unwrap();
-    let mut config = mappings::Config::default();
-    config.mappings = [pad, pedal]
-        .map(|c| Mapping::new_action(c, mappings::Input::Pad, Action::HoldToTalk).unwrap())
-        .into();
-    config.dictation = mappings::Dictation::Handy; // no Flow shortcut recorded: not needed
+    let config = mappings::Config {
+        mappings: [pad, pedal]
+            .map(|c| Mapping::new_action(c, mappings::Input::Pad, Action::HoldToTalk).unwrap())
+            .into(),
+        dictation: mappings::Dictation::Handy, // no Flow shortcut recorded: not needed
+        ..mappings::Config::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     ui.script = Some(Play::default());
@@ -22509,8 +22577,10 @@ fn test_the_lights_shows_over_the_agents_and_gives_the_lights_back() {
         [0, 255, 0],
         [255, 255, 255],
     );
-    let mut patterns = crate::status::DevicePatterns::default();
-    patterns.keyboard_on = false; // no real lock-key LED in a test
+    let mut patterns = crate::status::DevicePatterns {
+        keyboard_on: false, // no real lock-key LED in a test
+        ..crate::status::DevicePatterns::default()
+    };
     for (j, device) in patterns.rgb_devices.iter_mut().enumerate() {
         device.on = j == 0;
         device.own = None;
@@ -23073,8 +23143,10 @@ fn the_in_step_cycle_starts_when_the_mouse_confirms() {
         );
         let fake = fake_logirgb(&calls, Duration::from_millis(delay));
         ui.mouse = Some(crate::keyboard::MouseWorker::start(fake));
-        let mut patterns = crate::status::DevicePatterns::default();
-        patterns.keyboard_on = false; // no real lock-key LED in a test
+        let mut patterns = crate::status::DevicePatterns {
+            keyboard_on: false, // no real lock-key LED in a test
+            ..crate::status::DevicePatterns::default()
+        };
         for (j, device) in patterns.rgb_devices.iter_mut().enumerate() {
             device.on = j == 0 || j == 3;
             device.own = None;
@@ -23755,20 +23827,22 @@ fn a_single_use_prompt_sent_once_moves_to_done_with_its_note() {
         target: Target::Agent("claude".into()),
         enter: true,
     };
-    let mut config = mappings::Config::default();
-    config.agents = vec![mappings::Agent {
-        name: "claude".into(),
-        launch: "claude".into(),
-        window: "claude".into(),
-        dir: None,
-        octave: 1,
-        host: mappings::Host::Tmux,
-    }];
-    config.mappings = vec![
-        Mapping::new_action(once, mappings::Input::Pad, prompt("fix-bug")).unwrap(),
-        Mapping::new_action(kept, mappings::Input::Pad, prompt("review")).unwrap(),
-    ];
-    config.single_use = vec!["fix-bug".into()];
+    let config = mappings::Config {
+        agents: vec![mappings::Agent {
+            name: "claude".into(),
+            launch: "claude".into(),
+            window: "claude".into(),
+            dir: None,
+            octave: 1,
+            host: mappings::Host::Tmux,
+        }],
+        mappings: vec![
+            Mapping::new_action(once, mappings::Input::Pad, prompt("fix-bug")).unwrap(),
+            Mapping::new_action(kept, mappings::Input::Pad, prompt("review")).unwrap(),
+        ],
+        single_use: vec!["fix-bug".into()],
+        ..mappings::Config::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     ui.lookup_home = Some(dir.clone());
@@ -23858,8 +23932,10 @@ fn a_failed_use_up_leaves_everything_as_it_was() {
     std::fs::create_dir_all(prompts.join("done/notes")).unwrap();
     std::fs::write(prompts.join("fix-bug"), "Fix the bug.\n").unwrap();
     let pad = Control::from_note(10, 36).unwrap();
-    let mut config = mappings::Config::default();
-    config.agents = vec![mappings::Agent::new("claude", "claude", "claude").unwrap()];
+    let mut config = mappings::Config {
+        agents: vec![mappings::Agent::new("claude", "claude", "claude").unwrap()],
+        ..mappings::Config::default()
+    };
     let action = Action::Prompt {
         file: "fix-bug".into(),
         target: Target::Agent("claude".into()),
@@ -23992,13 +24068,15 @@ fn a_step_sequence_uses_up_its_single_use_prompt() {
         Step::Wait(100),
         Step::Do(plan),
     ]);
-    let mut config = mappings::Config::default();
-    config.agents = vec![mappings::Agent::new("claude", "claude", "claude").unwrap()];
-    config.mappings = vec![
-        Mapping::new_action(seq, mappings::Input::Pad, sequence).unwrap(),
-        Mapping::new_action(own, mappings::Input::Pad, prompt).unwrap(),
-    ];
-    config.single_use = vec!["fix-bug".into(), "plan".into()];
+    let config = mappings::Config {
+        agents: vec![mappings::Agent::new("claude", "claude", "claude").unwrap()],
+        mappings: vec![
+            Mapping::new_action(seq, mappings::Input::Pad, sequence).unwrap(),
+            Mapping::new_action(own, mappings::Input::Pad, prompt).unwrap(),
+        ],
+        single_use: vec!["fix-bug".into(), "plan".into()],
+        ..mappings::Config::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     ui.lookup_home = Some(dir.clone());
@@ -24505,12 +24583,14 @@ fn deleting_a_prompt_in_use_lists_asks_and_clears_every_use() {
     let pad = |note| Control::from_note(10, note).unwrap();
     let south = Control::button(0); // built-in default: Enter
     let xbox2 = mappings::xbox_context(2, 1);
-    let mut config = mappings::Config::default();
-    config.mappings = vec![
-        map(pad(36), 0, send("review")),
-        Mapping::new(pad(37), "Ctrl+T", "tap").unwrap(), // untouched
-        map(south, xbox2, send("review")),
-    ];
+    let mut config = mappings::Config {
+        mappings: vec![
+            map(pad(36), 0, send("review")),
+            Mapping::new(pad(37), "Ctrl+T", "tap").unwrap(), // untouched
+            map(south, xbox2, send("review")),
+        ],
+        ..mappings::Config::default()
+    };
     config.profiles.push(mappings::Profile {
         name: "browser".into(),
         apps: vec!["firefox.desktop".into()],
@@ -24597,19 +24677,21 @@ fn step_sequence_config() -> mappings::Config {
         )
         .unwrap()
     };
-    let mut config = mappings::Config::default();
-    config.step_sequences = vec![
-        ("greet".into(), vec![Step::Wait(100)]),
-        ("only".into(), vec![Step::Run("greet".into())]),
-        (
-            "morning".into(),
-            vec![Step::Run("greet".into()), Step::Wait(200)],
-        ),
-    ];
-    config.mappings = vec![
-        pad(36, vec![Step::Run("greet".into()), Step::Wait(300)]),
-        pad(37, vec![Step::Run("only".into())]),
-    ];
+    let mut config = mappings::Config {
+        step_sequences: vec![
+            ("greet".into(), vec![Step::Wait(100)]),
+            ("only".into(), vec![Step::Run("greet".into())]),
+            (
+                "morning".into(),
+                vec![Step::Run("greet".into()), Step::Wait(200)],
+            ),
+        ],
+        mappings: vec![
+            pad(36, vec![Step::Run("greet".into()), Step::Wait(300)]),
+            pad(37, vec![Step::Run("only".into())]),
+        ],
+        ..mappings::Config::default()
+    };
     config.profiles.push(mappings::Profile {
         name: "browser".into(),
         apps: vec!["firefox.desktop".into()],
@@ -24868,15 +24950,17 @@ fn deleting_a_prompt_clears_next_prompt_steps_of_an_emptied_sequence() {
     std::fs::create_dir_all(&prompts).unwrap();
     std::fs::write(prompts.join("review"), "Review it.\n").unwrap();
     let path = dir.join("mappings.tsv");
-    let mut config = mappings::Config::default();
-    config.sequences = vec![(
-        "notes".into(),
-        vec![Action::Prompt {
-            file: "review".into(),
-            target: Target::Agent("claude".into()),
-            enter: false,
-        }],
-    )];
+    let mut config = mappings::Config {
+        sequences: vec![(
+            "notes".into(),
+            vec![Action::Prompt {
+                file: "review".into(),
+                target: Target::Agent("claude".into()),
+                enter: false,
+            }],
+        )],
+        ..mappings::Config::default()
+    };
     let next = || Step::NextPrompt("notes".into());
     config.step_sequences = vec![("daily".into(), vec![next()])];
     config.mappings = vec![
@@ -25014,15 +25098,17 @@ fn renaming_or_deleting_a_prompt_sequence_follows_its_next_prompt_steps() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mappings.tsv");
-    let mut config = mappings::Config::default();
-    config.sequences = vec![(
-        "notes".into(),
-        vec![Action::Prompt {
-            file: "review".into(),
-            target: Target::Agent("claude".into()),
-            enter: false,
-        }],
-    )];
+    let mut config = mappings::Config {
+        sequences: vec![(
+            "notes".into(),
+            vec![Action::Prompt {
+                file: "review".into(),
+                target: Target::Agent("claude".into()),
+                enter: false,
+            }],
+        )],
+        ..mappings::Config::default()
+    };
     let next = |name: &str| Step::NextPrompt(name.into());
     config.step_sequences = vec![("daily".into(), vec![next("notes")])];
     config.mappings = vec![
@@ -25090,19 +25176,21 @@ fn renaming_a_prompt_sequence_warns_about_presets_before_saving() {
     let presets = dir.join("presets");
     std::fs::create_dir_all(&presets).unwrap();
     let path = dir.join("mappings.tsv");
-    let mut config = mappings::Config::default();
-    config.sequences = ["notes", "unused"]
-        .map(|name| {
-            (
-                name.into(),
-                vec![Action::Prompt {
-                    file: "review".into(),
-                    target: Target::Agent("claude".into()),
-                    enter: false,
-                }],
-            )
-        })
-        .into();
+    let config = mappings::Config {
+        sequences: ["notes", "unused"]
+            .map(|name| {
+                (
+                    name.into(),
+                    vec![Action::Prompt {
+                        file: "review".into(),
+                        target: Target::Agent("claude".into()),
+                        enter: false,
+                    }],
+                )
+            })
+            .into(),
+        ..mappings::Config::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     let map = |action| {
         Mapping::new_action(
@@ -25228,19 +25316,21 @@ fn deleting_a_prompt_clears_its_steps_in_saved_step_sequences() {
             enter: false,
         })
     };
-    let mut config = mappings::Config::default();
-    config.step_sequences = vec![
-        ("daily".into(), vec![send()]),
-        ("weekly".into(), vec![send(), Step::Wait(100)]),
-    ];
-    config.mappings = vec![
-        Mapping::new_action(
-            Control::from_note(10, 36).unwrap(),
-            mappings::Input::Pad,
-            Action::Sequence(vec![Step::Run("daily".into()), Step::Wait(100)]),
-        )
-        .unwrap(),
-    ];
+    let config = mappings::Config {
+        step_sequences: vec![
+            ("daily".into(), vec![send()]),
+            ("weekly".into(), vec![send(), Step::Wait(100)]),
+        ],
+        mappings: vec![
+            Mapping::new_action(
+                Control::from_note(10, 36).unwrap(),
+                mappings::Input::Pad,
+                Action::Sequence(vec![Step::Run("daily".into()), Step::Wait(100)]),
+            )
+            .unwrap(),
+        ],
+        ..mappings::Config::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     let mut ui = Script {
         keys: [Enter, Down, Down, Enter, Down, Enter, Escape].into(),
@@ -25407,8 +25497,10 @@ fn deleting_a_prompt_lists_its_presets_in_see_every_use() {
     assert!(!listed.contains("preset"), "uses only: {listed}");
     // A preset naming it, and one that can't be read.
     std::fs::create_dir_all(&presets).unwrap();
-    let mut stream = mappings::Config::default();
-    stream.mappings = on_pads(36..37);
+    let stream = mappings::Config {
+        mappings: on_pads(36..37),
+        ..mappings::Config::default()
+    };
     mappings::save_config(&presets.join("Stream.preset"), &stream).unwrap();
     std::fs::write(presets.join("Broken.preset"), "not a preset\n").unwrap();
     let listed = see();
@@ -25457,13 +25549,15 @@ fn deleting_an_unused_prompt_named_by_presets_offers_see_every_preset() {
     };
     let names = ["Stream", "Edit", "Code", "Games", "Music", "Talk"];
     for name in names {
-        let mut preset = mappings::Config::default();
-        preset.mappings = (36..40)
-            .map(|note| {
-                let pad = Control::from_note(10, note).unwrap();
-                Mapping::new_action(pad, mappings::Input::Pad, review.clone()).unwrap()
-            })
-            .collect();
+        let preset = mappings::Config {
+            mappings: (36..40)
+                .map(|note| {
+                    let pad = Control::from_note(10, note).unwrap();
+                    Mapping::new_action(pad, mappings::Input::Pad, review.clone()).unwrap()
+                })
+                .collect(),
+            ..mappings::Config::default()
+        };
         mappings::save_config(&presets.join(format!("{name}.preset")), &preset).unwrap();
     }
     std::fs::write(presets.join("Broken.preset"), "not a preset\n").unwrap();
@@ -25527,8 +25621,10 @@ fn deleting_a_sound_combo_with_2_uses_lists_them_in_the_title() {
         mode: None,
     };
     let headset = Action::SoundCombo("headset".into());
-    let mut config = mappings::Config::default();
-    config.sound_combos = vec![combo("headset"), combo("tv")];
+    let mut config = mappings::Config {
+        sound_combos: vec![combo("headset"), combo("tv")],
+        ..mappings::Config::default()
+    };
     let pad = Control::from_note(10, 36).unwrap();
     let mut button =
         Mapping::new_action(Control::button(0), mappings::Input::Pad, headset.clone()).unwrap();
@@ -25683,20 +25779,26 @@ fn deleting_a_sequence_or_combo_lists_presets_that_use_it() {
     let map = |note, action| Mapping::new_action(pad(note), mappings::Input::Pad, action).unwrap();
     // Stream runs notes from a pad; Calls plays headset from an app profile's override;
     // Steps sends review only from a step of its own saved sequence.
-    let mut stream = mappings::Config::default();
-    stream.mappings = vec![map(36, Action::SavedSequence("notes".into()))];
-    stream.sequences = config.sequences.clone(); // saved with it, never loaded
+    let stream = mappings::Config {
+        mappings: vec![map(36, Action::SavedSequence("notes".into()))],
+        sequences: config.sequences.clone(), // saved with it, never loaded
+        ..mappings::Config::default()
+    };
     mappings::save_config(&presets.join("Stream.preset"), &stream).unwrap();
-    let mut calls = mappings::Config::default();
-    calls.sound_combos = config.sound_combos.clone(); // saved with it, never loaded
+    let mut calls = mappings::Config {
+        sound_combos: config.sound_combos.clone(), // saved with it, never loaded
+        ..mappings::Config::default()
+    };
     calls.profiles.push(mappings::Profile {
         name: "Meet".into(),
         apps: vec!["meet.desktop".into()],
         mappings: vec![map(37, Action::SoundCombo("headset".into()))],
     });
     mappings::save_config(&presets.join("Calls.preset"), &calls).unwrap();
-    let mut steps = mappings::Config::default();
-    steps.sequences = vec![("own".into(), vec![send.clone()])];
+    let steps = mappings::Config {
+        sequences: vec![("own".into(), vec![send.clone()])],
+        ..mappings::Config::default()
+    };
     mappings::save_config(&presets.join("Steps.preset"), &steps).unwrap();
     std::fs::write(presets.join("Broken.preset"), "not a preset\n").unwrap();
     let files = |dir: &Path| {
@@ -25794,21 +25896,25 @@ fn deleting_a_prompt_lists_presets_that_run_a_sequence_it_empties() {
         target: Target::Agent("claude".into()),
         enter: false,
     };
-    let mut config = mappings::Config::default();
-    config.sequences = vec![("solo".into(), vec![review.clone()])];
-    config.step_sequences = vec![("flow".into(), vec![Step::Do(review), Step::Wait(100)])];
+    let config = mappings::Config {
+        sequences: vec![("solo".into(), vec![review.clone()])],
+        step_sequences: vec![("flow".into(), vec![Step::Do(review), Step::Wait(100)])],
+        ..mappings::Config::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     let pad = Control::from_note(10, 36).unwrap();
-    let mut stream = mappings::Config::default();
-    stream.mappings = vec![
-        Mapping::new_action(
-            pad,
-            mappings::Input::Pad,
-            Action::SavedSequence("solo".into()),
-        )
-        .unwrap(),
-    ];
-    stream.sequences = config.sequences.clone(); // saved with it, never loaded
+    let stream = mappings::Config {
+        mappings: vec![
+            Mapping::new_action(
+                pad,
+                mappings::Input::Pad,
+                Action::SavedSequence("solo".into()),
+            )
+            .unwrap(),
+        ],
+        sequences: config.sequences.clone(), // saved with it, never loaded
+        ..mappings::Config::default()
+    };
     let file = presets.join("Stream.preset");
     mappings::save_config(&file, &stream).unwrap();
     let before = std::fs::read(&file).unwrap();
@@ -26331,11 +26437,7 @@ fn a_moved_assignment_fires_from_its_new_pad_and_held_keys_are_released() {
     let new = Control::from_note(10, 40).unwrap();
     ui.handle_events(vec![Event::Press(shift)]).unwrap();
     assert_eq!(shifts(&ui), 1, "Shift is held");
-    let keys = |keys: &[Key]| {
-        keys.iter()
-            .map(|k| Step::Key(k.clone()))
-            .collect::<Vec<_>>()
-    };
+    let keys = |keys: &[Key]| keys.iter().map(|k| Step::Key(*k)).collect::<Vec<_>>();
     let mut steps = keys(&[Key::Tab, Key::Enter, Key::Enter, Key::Down, Key::Enter]);
     steps.extend([
         Step::Events(vec![Event::Press(new)]), // learned, fires nothing
@@ -27576,8 +27678,10 @@ fn renaming_or_removing_an_agent_carries_its_devices() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mappings.tsv");
-    let mut config = mappings::Config::default();
-    config.agents = vec![mappings::Agent::new("claude", "claude", "claude").unwrap()];
+    let mut config = mappings::Config {
+        agents: vec![mappings::Agent::new("claude", "claude", "claude").unwrap()],
+        ..mappings::Config::default()
+    };
     config.device_lights.follows[2] = Some("claude".into());
     mappings::save_config(&path, &config).unwrap();
     // Edit -> name "claude" + "2", then Enter through host, launch, window, folder, octave.

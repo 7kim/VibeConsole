@@ -5572,11 +5572,14 @@ mod tests {
             enter: true,
         };
         let pad = |note| Control::from_note(10, note).unwrap();
-        let mut config = Config::default();
-        config.sequences = vec![("solo".into(), vec![review.clone()])];
-        config.mappings = vec![
-            Mapping::new_action(pad(36), Input::Pad, Action::SavedSequence("solo".into())).unwrap(),
-        ];
+        let mut config = Config {
+            sequences: vec![("solo".into(), vec![review.clone()])],
+            mappings: vec![
+                Mapping::new_action(pad(36), Input::Pad, Action::SavedSequence("solo".into()))
+                    .unwrap(),
+            ],
+            ..Config::default()
+        };
         save_config(&path, &config).unwrap();
         let names = |a: &Action| a.prompt_files().contains(&"review");
         assert_eq!(
@@ -5772,8 +5775,10 @@ mod tests {
             old.push_str(&format!("program-idle\t{context}\t-\t-\t-\n"));
         }
         assert!(parse_config(&old).unwrap().start_flow);
-        let mut config = Config::default();
-        config.start_flow = false;
+        let config = Config {
+            start_flow: false,
+            ..Config::default()
+        };
         let dir =
             std::env::temp_dir().join(format!("vibeconsole-flow-config-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -5908,8 +5913,10 @@ mod tests {
             let mut pad =
                 Mapping::new(Control::from_note(10, 36).unwrap(), "Ctrl+T", "hold").unwrap();
             pad.context = context;
-            let mut good = Config::default();
-            good.mappings = vec![piano, pad];
+            let good = Config {
+                mappings: vec![piano, pad],
+                ..Config::default()
+            };
             // Idle feedback in the piano's program.
             let mut bad = good.clone();
             let tempo = Settings {
@@ -5955,9 +5962,12 @@ mod tests {
         .find(|m| m["input"] == "piano")
         .unwrap()
         .clone();
-        let mut config = Config::default();
-        config.mappings =
-            vec![Mapping::new(Control::from_note(10, 36).unwrap(), "Ctrl+T", "hold").unwrap()];
+        let mut config = Config {
+            mappings: vec![
+                Mapping::new(Control::from_note(10, 36).unwrap(), "Ctrl+T", "hold").unwrap(),
+            ],
+            ..Config::default()
+        };
         config
             .set_idle(
                 0,
@@ -5982,13 +5992,15 @@ mod tests {
         );
         // An app profile can't hold a piano override (nor feedback: profiles' own test).
         let pad = Control::from_note(10, 36).unwrap();
-        let mut good = Config::default();
-        good.mappings = vec![Mapping::new(pad, "F1", "hold").unwrap()];
-        good.profiles = vec![Profile {
-            name: "Firefox".into(),
-            apps: vec!["firefox.desktop".into()],
-            mappings: vec![Mapping::new(pad, "Ctrl+T", "hold").unwrap()],
-        }];
+        let good = Config {
+            mappings: vec![Mapping::new(pad, "F1", "hold").unwrap()],
+            profiles: vec![Profile {
+                name: "Firefox".into(),
+                apps: vec!["firefox.desktop".into()],
+                mappings: vec![Mapping::new(pad, "Ctrl+T", "hold").unwrap()],
+            }],
+            ..Config::default()
+        };
         let mut bad = good.clone();
         bad.profiles[0].mappings[0].input = Input::Piano;
         let to_piano = |file: &mut Value, _: &Value| {
@@ -6507,17 +6519,19 @@ mod tests {
                 .contains("\nseen-7.7\toff\n")
         );
 
-        let mut config = Config::default();
-        config.look = Look {
-            theme: "Nord".into(),
-            agent_cards: true,
-            share_usage: true,
-            seen_moved: false,
-            default_agent: "Codex".into(),
-            agent_model: String::new(),
-            agent_installer: Installer::Auto,
-            spoken: Vec::new(),
-            notice: None,
+        let mut config = Config {
+            look: Look {
+                theme: "Nord".into(),
+                agent_cards: true,
+                share_usage: true,
+                seen_moved: false,
+                default_agent: "Codex".into(),
+                agent_model: String::new(),
+                agent_installer: Installer::Auto,
+                spoken: Vec::new(),
+                notice: None,
+            },
+            ..Config::default()
         };
         let text = serialize_config(&config).unwrap();
         assert!(
@@ -6906,8 +6920,10 @@ mod tests {
             Rgb::Static([255, 0, 0])
         );
         // Each device's lines hold what it shows, in the new words, and load back so.
-        let mut config = Config::default();
-        config.device_lights = d.clone();
+        let config = Config {
+            device_lights: d.clone(),
+            ..Config::default()
+        };
         let saved = serialize_config(&config).unwrap();
         assert!(saved.contains("\nspeakers-rgb\ton\tspectrum\tstatic #ff0000\tstatic #00ff00\tbreath #0000ff\tstatic #00ff00\n"), "{saved}");
         assert_eq!(parse_config(&saved).unwrap().device_lights, d);
@@ -6946,16 +6962,18 @@ mod tests {
             enter: true,
         };
         let pad = Control::from_note(10, 36).unwrap();
-        let mut config = Config::default();
-        config.sequences = vec![("release-notes".into(), vec![step("plan"), step("notes")])];
-        config.mappings = vec![
-            Mapping::new_action(
-                pad,
-                Input::Pad,
-                Action::SavedSequence("release-notes".into()),
-            )
-            .unwrap(),
-        ];
+        let config = Config {
+            sequences: vec![("release-notes".into(), vec![step("plan"), step("notes")])],
+            mappings: vec![
+                Mapping::new_action(
+                    pad,
+                    Input::Pad,
+                    Action::SavedSequence("release-notes".into()),
+                )
+                .unwrap(),
+            ],
+            ..Config::default()
+        };
         let text = serialize_config(&config).unwrap();
         assert!(
             text.contains("\nsequences\t1\nsaved-sequence\trelease-notes\tprompts:"),
@@ -7082,15 +7100,17 @@ mod tests {
     /// hold it.
     #[test]
     fn a_silenced_default_round_trips_in_v23() {
-        let mut config = Config::default();
-        config.mappings = vec![
-            Mapping::new_action(
-                Control::button(0),
-                Input::Pad,
-                crate::actions::Action::Nothing,
-            )
-            .unwrap(),
-        ];
+        let config = Config {
+            mappings: vec![
+                Mapping::new_action(
+                    Control::button(0),
+                    Input::Pad,
+                    crate::actions::Action::Nothing,
+                )
+                .unwrap(),
+            ],
+            ..Config::default()
+        };
         let text = serialize_config(&config).unwrap();
         assert!(
             text.starts_with("vibeconsole-mappings-v34\n") && text.contains("\tnothing\t"),
@@ -7140,16 +7160,19 @@ mod tests {
         use crate::actions::{Action, Step};
         let pad = Control::from_note(10, 36).unwrap();
         let other = Control::from_note(10, 37).unwrap();
-        let mut config = Config::default();
-        config.mappings = vec![
-            Mapping::new_action(pad, Input::Pad, Action::OrcaKeys(orca_needs_me_steps())).unwrap(),
-            Mapping::new_action(
-                other,
-                Input::Pad,
-                Action::Sequence(vec![Step::Keys(vec!["Ctrl".into(), "J".into()])]),
-            )
-            .unwrap(),
-        ];
+        let config = Config {
+            mappings: vec![
+                Mapping::new_action(pad, Input::Pad, Action::OrcaKeys(orca_needs_me_steps()))
+                    .unwrap(),
+                Mapping::new_action(
+                    other,
+                    Input::Pad,
+                    Action::Sequence(vec![Step::Keys(vec!["Ctrl".into(), "J".into()])]),
+                )
+                .unwrap(),
+            ],
+            ..Config::default()
+        };
         let text = serialize_config(&config).unwrap();
         assert!(text.starts_with("vibeconsole-mappings-v34\n"), "{text}");
         assert_eq!(parse_config(&text).unwrap(), config);
@@ -7172,8 +7195,10 @@ mod tests {
     #[test]
     fn one_tap_round_trips_in_v21_and_older_files_cannot_hold_it() {
         let pad = Control::from_note(10, 36).unwrap();
-        let mut config = Config::default();
-        config.mappings = vec![Mapping::new(pad, "Ctrl+T", "tap").unwrap()];
+        let mut config = Config {
+            mappings: vec![Mapping::new(pad, "Ctrl+T", "tap").unwrap()],
+            ..Config::default()
+        };
         let text = serialize_config(&config).unwrap();
         assert!(text.starts_with("vibeconsole-mappings-v34\n"), "{text}");
         assert!(text.contains("\ttap\tCtrl+T\t"), "{text}");
@@ -7208,8 +7233,10 @@ mod tests {
         };
         let pad = Control::from_note(10, 36).unwrap();
         let plain = Action::PromptSequence(vec![saved("plan"), saved("build")]);
-        let mut config = Config::default();
-        config.mappings = vec![Mapping::new_action(pad, Input::Pad, plain).unwrap()];
+        let mut config = Config {
+            mappings: vec![Mapping::new_action(pad, Input::Pad, plain).unwrap()],
+            ..Config::default()
+        };
         save_config(&path, &config).unwrap();
         let v18 = saved_text(&path)
             .replace(DEFAULT_LOOK, "")
@@ -7348,8 +7375,10 @@ mod tests {
     /// are checked; an unknown host is refused.
     #[test]
     fn agents_keep_their_host_and_v16_agents_are_tmux() {
-        let mut config = Config::default();
-        config.agents = vec![Agent::new("claude", "claude", "claude").unwrap()];
+        let mut config = Config {
+            agents: vec![Agent::new("claude", "claude", "claude").unwrap()],
+            ..Config::default()
+        };
         let v16 = serialize_config(&config)
             .unwrap()
             .replace(DEFAULT_LOOK, "")
@@ -7444,11 +7473,13 @@ mod tests {
         let path = dir.join("mappings.tsv");
         let pad1 = Control::from_note(10, 36).unwrap();
         let pad2 = Control::from_note(10, 37).unwrap();
-        let mut config = Config::default();
-        config.mappings = vec![
-            Mapping::new(pad1, "F1", "hold").unwrap(),
-            Mapping::new(pad2, "F2", "hold").unwrap(),
-        ];
+        let mut config = Config {
+            mappings: vec![
+                Mapping::new(pad1, "F1", "hold").unwrap(),
+                Mapping::new(pad2, "F2", "hold").unwrap(),
+            ],
+            ..Config::default()
+        };
         let mut firefox_pad1 = Mapping::new(pad1, "Ctrl+T", "hold").unwrap();
         firefox_pad1.label = "Bank A Pad 1".into();
         config.profiles = vec![Profile {
@@ -7565,11 +7596,13 @@ mod tests {
             apps: vec![app.into()],
             mappings: Vec::new(),
         };
-        let mut config = Config::default();
-        config.profiles = vec![
-            profile("Orca", "orca.desktop"),
-            profile("Firefox", "firefox.desktop"),
-        ];
+        let mut config = Config {
+            profiles: vec![
+                profile("Orca", "orca.desktop"),
+                profile("Firefox", "firefox.desktop"),
+            ],
+            ..Config::default()
+        };
         assert_eq!(config.cycle(None, true).as_deref(), Some("Orca"));
         assert_eq!(config.cycle(Some("Orca"), true).as_deref(), Some("Firefox"));
         assert_eq!(config.cycle(Some("Firefox"), true), None);
@@ -7647,9 +7680,11 @@ mod tests {
         let path = dir.join("mappings.tsv");
         let pad = Control::from_note(10, 36).unwrap();
         let mapping = Mapping::new(pad, "F1", "hold").unwrap();
-        let mut config = Config::default();
-        config.mappings = vec![mapping.clone()];
-        config.favourites = vec![favourite_key(&mapping), profile_favourite_key("Orca")];
+        let config = Config {
+            mappings: vec![mapping.clone()],
+            favourites: vec![favourite_key(&mapping), profile_favourite_key("Orca")],
+            ..Config::default()
+        };
         save_config(&path, &config).unwrap();
         assert_eq!(load_config(&path).unwrap(), config);
         let edited = Mapping::new(pad, "F2", "toggle").unwrap();
@@ -7729,16 +7764,20 @@ mod tests {
     #[test]
     fn presets_bring_back_the_setup_and_keep_settings() {
         let pad = Control::from_note(10, 36).unwrap();
-        let mut preset = Config::default();
-        preset.mappings = vec![Mapping::new(pad, "F1", "hold").unwrap()];
-        let mut config = Config::default();
-        config.start_flow = false;
-        config.profiles = vec![Profile {
-            name: "Orca".into(),
-            apps: vec!["orca.desktop".into()],
-            mappings: Vec::new(),
-        }];
-        config.lock = Some(Lock::Profile("Orca".into()));
+        let preset = Config {
+            mappings: vec![Mapping::new(pad, "F1", "hold").unwrap()],
+            ..Config::default()
+        };
+        let config = Config {
+            start_flow: false,
+            profiles: vec![Profile {
+                name: "Orca".into(),
+                apps: vec!["orca.desktop".into()],
+                mappings: Vec::new(),
+            }],
+            lock: Some(Lock::Profile("Orca".into())),
+            ..Config::default()
+        };
         let next = apply_preset(&config, &preset);
         assert_eq!(next.mappings, preset.mappings);
         assert!(next.profiles.is_empty());
@@ -7766,8 +7805,10 @@ mod tests {
         assert_eq!(profile_text_from_reply("Sorry, I can't."), None);
         let broken = reply.replace("Ctrl+T", "Ctrl+Nope");
         assert!(import_profile(&profile_text_from_reply(&broken).unwrap(), &config).is_err());
-        let mut with_pads = Config::default();
-        with_pads.mappings = vec![Mapping::new(pad, "F1", "hold").unwrap()];
+        let with_pads = Config {
+            mappings: vec![Mapping::new(pad, "F1", "hold").unwrap()],
+            ..Config::default()
+        };
         let devices = profile_devices(&with_pads, 0, None);
         let request = profile_request("firefox.desktop", "Tabs on the pads.", &devices).unwrap();
         assert!(request.contains("vibeconsole-profile-v1") && request.contains("Bank A Pad 1"));
@@ -7846,9 +7887,12 @@ mod tests {
     /// existed still loads, with their safe defaults.
     #[test]
     fn early_v16_files_load_with_defaults_for_later_records() {
-        let mut config = Config::default();
-        config.mappings =
-            vec![Mapping::new(Control::from_note(10, 36).unwrap(), "F1", "hold").unwrap()];
+        let config = Config {
+            mappings: vec![
+                Mapping::new(Control::from_note(10, 36).unwrap(), "F1", "hold").unwrap(),
+            ],
+            ..Config::default()
+        };
         let dir =
             std::env::temp_dir().join(format!("vibeconsole-early-v16-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
@@ -7875,7 +7919,7 @@ mod tests {
         assert!(load(&path).unwrap().is_empty());
         let pad = Control::from_note(10, 36).unwrap();
         let mapping = Mapping::new(pad, "shift", "hold").unwrap();
-        save(&path, &[mapping.clone()]).unwrap();
+        save(&path, std::slice::from_ref(&mapping)).unwrap();
         assert_eq!(load(&path).unwrap(), vec![mapping]);
 
         let replacement = Mapping::new(pad, "k + control + alt", "toggle").unwrap();
@@ -8040,8 +8084,10 @@ mod tests {
         fs::create_dir_all(dir.join("prompts")).unwrap();
         fs::write(dir.join("prompts/explain"), "Explain this: ${SELECTION}").unwrap();
         let path = dir.join("mappings.tsv");
-        let mut config = Config::default();
-        config.agents = vec![Agent::new("claude", "claude", "claude").unwrap()];
+        let mut config = Config {
+            agents: vec![Agent::new("claude", "claude", "claude").unwrap()],
+            ..Config::default()
+        };
         let pad = |note| Control::from_note(10, note).unwrap();
         let prompt = Action::Prompt {
             file: "explain".into(),
@@ -8060,7 +8106,8 @@ mod tests {
         save_config(&path, &config).unwrap();
         let before = config_bytes(&path);
         for word in ["${SELECTION}", "${CLIPBOARD}"] {
-            let mut bad: Vec<Box<dyn Fn(&mut Config)>> = vec![
+            type Edit = Box<dyn Fn(&mut Config)>;
+            let mut bad: Vec<Edit> = vec![
                 Box::new(move |c| c.mappings[1].action = command("/tmp", &format!("echo {word}"))),
                 Box::new(move |c| c.mappings[1].action = command(&format!("/tmp/{word}"), "ls")),
                 Box::new(move |c| c.agent_dir = Some(format!("/tmp/{word}"))),
@@ -8192,10 +8239,10 @@ mod pack_tests {
     fn every_starter_pack_loads_and_validates() {
         use crate::actions::Browser;
         let layers = [crate::gamepad::LAYER_DEFAULT];
-        for pack in 0..PACKS.len() {
+        for (pack, name) in PACKS.iter().enumerate() {
             for browser in Browser::ALL {
                 let (mappings, _) = starter_pack(pack, 3, &layers, browser, &mut gnome_50).unwrap();
-                assert!(!mappings.is_empty(), "{}", PACKS[pack]);
+                assert!(!mappings.is_empty(), "{name}");
                 assert!(mappings.iter().all(|m| m.context == xbox_context(3, 1)));
                 let (next, added, replaced) = install_pack(&Config::default(), &mappings).unwrap();
                 assert_eq!(added.len() + replaced.len(), mappings.len());
@@ -8333,8 +8380,10 @@ mod symbol_tests {
             )
             .unwrap()
         };
-        let mut config = super::Config::default();
-        config.mappings = vec![talk(with_press(a, Press::Double))];
+        let mut config = super::Config {
+            mappings: vec![talk(with_press(a, Press::Double))],
+            ..super::Config::default()
+        };
         let error = super::serialize_config(&config).unwrap_err().to_string();
         assert!(
             error.contains("Hold to talk can't be a double-tap"),
