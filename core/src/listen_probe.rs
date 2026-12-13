@@ -301,6 +301,20 @@ fn unescaped(printed: &str) -> String {
     out
 }
 
+/// Activate one unambiguous title as reported by FocusedTitle.
+pub fn activate_title(
+    title: &str,
+    mut gdbus: impl FnMut(&[String]) -> crate::Result<String>,
+) -> crate::Result<bool> {
+    let title = gvariant_string(&unescaped(title));
+    let reply = gdbus(&crate::actions::windows_call("ActivateTitle", &[&title]))?;
+    match reply.trim() {
+        "(uint32 1,)" => Ok(true),
+        "(uint32 0,)" => Ok(false),
+        _ => Err("window title is ambiguous or the extension returned an invalid reply".into()),
+    }
+}
+
 /// `vibeconsole listen-probe [--expect "<phrase>"]`: the opener on the real desktop.
 pub fn probe(expect: Option<&str>) -> crate::Result<String> {
     let exe = std::env::current_exe()?;

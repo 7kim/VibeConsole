@@ -1,4 +1,5 @@
 mod control_socket;
+mod listening;
 mod runtime;
 mod terminal;
 use mappings::{config_path, load};
@@ -389,6 +390,11 @@ fn main() -> Result<()> {
     {
         let expect = expect.first().map(String::as_str);
         return vibeconsole_core::listen_probe::window(title, result, expect);
+    }
+    if let [command, title, socket, agent, previous, mode] = &args[..]
+        && command == "listen"
+    {
+        return listening::window(title, socket, agent, previous, mode);
     }
     // v7.9 ticket 280: no word or more than one: the command's own "choose …", nothing runs.
     if let Some(error) = choose_error(&args) {
