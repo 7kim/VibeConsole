@@ -259,7 +259,13 @@ pub fn physical_name(
         _ => "",
     };
     let raw = match control.message {
-        crate::Message::Note => format!("Note ch{} #{}", control.channel, control.id),
+        // Ticket 310: the gesture stays in the honest label.
+        crate::Message::Note => format!(
+            "Note ch{} #{}{}",
+            control.channel,
+            control.id,
+            note_gesture(control)
+        ),
         crate::Message::Cc => format!("CC ch{} #{}{side}", control.channel, control.id),
         crate::Message::Bend => return Ok(format!("Joystick X{side}")),
         crate::Message::Button => return Ok(control.label()),
@@ -307,6 +313,17 @@ pub fn control_name(
     physical_name(control, input, context, program).unwrap_or_else(|raw| raw)
 }
 
+/// A pad note's gesture as a label suffix ("" for a plain press).
+fn note_gesture(control: Control) -> &'static str {
+    use crate::gamepad::{Press, press_of};
+    match (control.direction, press_of(control)) {
+        (1, _) => " hard press",
+        (_, Some(Press::Hold)) => " hold",
+        (_, Some(Press::Double)) => " double-tap",
+        _ => "",
+    }
+}
+
 /// The pad's physical position, with its gesture restored after naming the base note.
 /// A saved physical label is usable even when that program is not currently verified.
 pub fn pad_display_name(
@@ -315,16 +332,10 @@ pub fn pad_display_name(
     saved_label: Option<&str>,
     program: Option<&(u8, crate::feedback::Payload)>,
 ) -> Option<String> {
-    use crate::gamepad::{Press, press_of};
     if control.message != crate::Message::Note {
         return None;
     }
-    let suffix = match (control.direction, press_of(control)) {
-        (1, _) => " hard press",
-        (_, Some(Press::Hold)) => " hold",
-        (_, Some(Press::Double)) => " double-tap",
-        _ => "",
-    };
+    let suffix = note_gesture(control);
     let base = Control {
         direction: 0,
         ..control
@@ -349,6 +360,15 @@ impl Mapping {
             return self.label.clone();
         }
         control_name(self.control, Some(self.input), self.context, program)
+    }
+
+    /// The name in a uses list (tickets 306, 309): a pad keeps its hold, double-tap or hard
+    /// press; named from the verified program only (no saved label), never guessed.
+    pub fn uses_name(&self, program: Option<&(u8, crate::feedback::Payload)>) -> String {
+        (self.input == Input::Pad)
+            .then(|| pad_display_name(self.control, self.context, None, program))
+            .flatten()
+            .unwrap_or_else(|| self.name(program))
     }
 
     /// The learned pad or pedal name, when known.
@@ -1457,14 +1477,7 @@ pub fn uses_of(
     let gone = |a: &crate::actions::Action| {
         names(a) || matches!(a, crate::actions::Action::SavedSequence(n) if emptied.contains(n))
     };
-    // Ticket 306: a pad keeps its hold, double-tap or hard press; named from the verified
-    // program only (no saved label), so an unverified program keeps its honest label.
-    let named = |m: &Mapping| {
-        (m.input == Input::Pad)
-            .then(|| pad_display_name(m.control, m.context, None, program))
-            .flatten()
-            .unwrap_or_else(|| m.name(program))
-    };
+    let named = |m: &Mapping| m.uses_name(program);
     let label = |m: &Mapping| format!("{} {}", program_label(m.context), named(m));
     let mut uses = (config.mappings.iter())
         .filter(|m| gone(&m.action))

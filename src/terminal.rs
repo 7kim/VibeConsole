@@ -21199,7 +21199,8 @@ fn preview_prompt_sequence_delete(
     mappings::clear_uses(&mut next, &names).map_err(stage("validation"))?;
     let sends = |step: &Step| matches!(step, Step::NextPrompt(n) if n == name);
     users.extend(
-        mappings::drop_steps(&mut next, &sends, |m| m.name(None)).map_err(stage("validation"))?,
+        mappings::drop_steps(&mut next, &sends, |m| m.uses_name(program))
+            .map_err(stage("validation"))?,
     );
     next.sequences.retain(|(n, _)| n != name);
     Ok((next, users))
@@ -40766,7 +40767,15 @@ mod tests {
         );
         let mut held = Mapping::new_action(hold, mappings::Input::Pad, m.action.clone()).unwrap();
         held.context = context;
-        config.mappings = vec![m, held];
+        // v7.9 ticket 309: a next-prompt step the delete clears names its pad too.
+        let step = Action::Sequence(vec![
+            crate::actions::Step::NextPrompt("notes".into()),
+            crate::actions::Step::Wait(100),
+        ]);
+        let pad3 = mappings::pad_controls(&program)[2].unwrap();
+        let mut stepped = Mapping::new_action(pad3, mappings::Input::Pad, step).unwrap();
+        stepped.context = context;
+        config.mappings = vec![m, held, stepped];
         mappings::save_config(&path, &config).unwrap();
         // v7.9 ticket 308: a preset on the same program names its pad the same way.
         let presets = dir.join("presets");
@@ -40787,14 +40796,29 @@ mod tests {
         assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
         let used = ui.screens.iter().find(|s| s.contains("Used by")).unwrap();
         assert!(
-            used.contains("Used by: Program 2 Bank A Pad 1, Program 2 Bank A Pad 2 hold."),
+            used.contains("Used by: Program 2 Bank A Pad 1, Program 2 Bank A Pad 2 hold, Program 2 Bank A Pad 3 step 1."),
             "{used}"
         );
         assert!(
             used.contains("preset Stream: Program 2 Bank A Pad 1"),
             "{used}"
         );
+        assert!(used.contains("Program 2 Bank A Pad 3 step 1"), "{used}");
         assert!(!used.contains("unverified"), "{used}");
+        assert_eq!(config_bytes(&path), before, "Cancel changes nothing");
+        // v7.9 ticket 310: with no verified program the label stays honest and keeps the hold.
+        let mut ui = Script {
+            keys: [Enter, Down, Down, Enter, Enter, Escape].into(),
+            context,
+            ..Default::default()
+        };
+        saved_sequences_menu(&mut ui, &path).unwrap();
+        let used = ui.screens.iter().find(|s| s.contains("Used by")).unwrap();
+        let hold = format!(
+            "Note ch{} #{} hold (Program 2 unverified)",
+            hold.channel, hold.id
+        );
+        assert!(used.contains(&hold), "{hold}: {used}");
         assert_eq!(config_bytes(&path), before, "Cancel changes nothing");
         std::fs::remove_dir_all(dir).unwrap();
     }
