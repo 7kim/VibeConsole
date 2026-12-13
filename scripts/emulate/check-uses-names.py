@@ -6,7 +6,7 @@
 Delete's list of uses by its own name. Run: uv run scripts/emulate/check-uses-names.py
 
 Checks: deleting saved sequence notes, run by the program's first pad, asks "Used by: Program 1
-Bank A Pad 1", with no "unverified" label; Cancel leaves mappings.json unchanged. Both emulators
+Bank A Pad 1" (ticket 309: and a cleared step's Pad 3), with no "unverified" label; Cancel leaves mappings.json unchanged. Both emulators
 are isolated (drive.py: --emulated, bwrap, recorded keys).
 """
 from pathlib import Path
@@ -26,7 +26,10 @@ def main():
     # v7.9 ticket 306: a pad's hold keeps its gesture in the name.
     hold = mapping(0, "Bank A Pad 2 hold", "note", ram[0x10] + 1, ram[0x24 + 3], None, "trigger",
                    "saved-sequence:notes") | {"direction": 2}
-    config = {"version": 15, "vars": [], "mappings": [pad, hold], "profiles": [], "lock": None, "favourites": [],
+    # v7.9 ticket 309: a next-prompt step the delete clears names its pad too.
+    step = mapping(0, "Bank A Pad 3", "note", ram[0x10] + 1, ram[0x24 + 6], None, "trigger",
+                   "sequence:next-prompt:notes\x1fwait:100")
+    config = {"version": 15, "vars": [], "mappings": [pad, hold, step], "profiles": [], "lock": None, "favourites": [],
               "sequences": [{"name": "notes", "sequence": "prompts:prompt:plan:claude:paste"}],
               "step_sequences": [], "single_use": []}
     # v7.9 ticket 308: a preset on the same program (a preset wraps its config files).
@@ -45,14 +48,30 @@ def main():
         pane = [row.split("││")[-1].rstrip("│ ") for row in d.screen() if "││" in row]
         screen = " ".join(" ".join(pane).split())
         assert "Used by: Program 1 Bank A Pad 1, Program 1 Bank A Pad 2 hold" in screen, "\n".join(d.screen())
+        assert "Program 1 Bank A Pad 3 step 1" in screen, "\n".join(d.screen())
         assert "preset Stream: Program 1 Bank A Pad 1" in screen, "\n".join(d.screen())
         assert "unverified" not in screen, "\n".join(d.screen())
-        print("ok: Delete's list names Bank A Pad 1, Bank A Pad 2 hold and preset Stream's pad")
+        print("ok: Delete's list names Bank A Pad 1, Bank A Pad 2 hold, Bank A Pad 3 step 1 and preset Stream's pad")
         d.pick("Cancel")
         time.sleep(0.3)
         assert saved.read_bytes() == before, "Cancel changed mappings.json"
         assert json.loads(before)["sequences"], "notes is still saved"
         print("ok: Cancel changes nothing")
+    # v7.9 ticket 310: with no Akai the program is unverified; the honest label keeps the hold.
+    with Drive(xbox=True, files=files) as d:
+        time.sleep(3)
+        d.type("4")
+        d.pick("notes")
+        mark = d.mark()
+        d.pick("Delete")
+        d.wait("Delete sequence notes?", since=mark)
+        time.sleep(0.3)
+        pane = [row.split("││")[-1].rstrip("│ ") for row in d.screen() if "││" in row]
+        screen = " ".join(" ".join(pane).split())
+        held = f"Note ch{ram[0x10] + 1} #{ram[0x24 + 3]} hold (Program 1 unverified)"
+        assert held in screen, held + "\n" + "\n".join(d.screen())
+        print(f"ok: unverified, Delete's list keeps the hold: {held}")
+        d.pick("Cancel")
 
 
 if __name__ == "__main__":
