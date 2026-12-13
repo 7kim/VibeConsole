@@ -5834,7 +5834,7 @@ impl Terminal {
             let args: Vec<_> = std::iter::once("gdbus")
                 .chain(argv.iter().map(String::as_str))
                 .collect();
-            Ui::run(self, &args)
+            Host::run(self, &args)
         })
     }
 
@@ -5843,7 +5843,7 @@ impl Terminal {
             let args: Vec<_> = std::iter::once("gdbus")
                 .chain(argv.iter().map(String::as_str))
                 .collect();
-            Ui::run(self, &args)
+            Host::run(self, &args)
         })
     }
 
@@ -5908,7 +5908,7 @@ impl Terminal {
         #[cfg(test)]
         let selection = add_selection
             .then(|| {
-                Ui::run(
+                Host::run(
                     self,
                     &["wl-paste", "--no-newline", "--type", "text", "--primary"],
                 )
