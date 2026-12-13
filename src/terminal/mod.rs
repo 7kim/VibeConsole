@@ -18927,7 +18927,13 @@ fn pick_inner<U: Screen>(
         };
         let option_start = title_lines + gap.len().saturating_sub(1);
         let page = pane_rows.saturating_sub(title_lines + 2).max(want);
-        let visible = page.min(pane_rows.saturating_sub(option_start));
+        let fits = pane_rows.saturating_sub(option_start);
+        let visible = page.min(fits);
+        // Ticket 313: a list that scrolls keeps a line for its "↓ N more".
+        let visible = match options.len() > visible && visible == fits {
+            true => visible.saturating_sub(1).max(1),
+            false => visible,
+        };
         let first = cursor.saturating_sub(visible.saturating_sub(1));
         let rows = options
             .iter()
@@ -18943,7 +18949,18 @@ fn pick_inner<U: Screen>(
             })
             .collect::<Vec<_>>()
             .join("\n");
-        ui.draw(&format!("{title}{gap}{rows}"))?;
+        // Ticket 313: rows cut off above sit in the blank gap line, rows below under the list.
+        let gap = match first {
+            0 => gap.to_string(),
+            _ if gap != "\n\n" => gap.to_string(),
+            above => format!("\n  ↑ {above} more\n"),
+        };
+        let below = options.len().saturating_sub(first + visible);
+        let more = match below {
+            0 => String::new(),
+            n => format!("\n  ↓ {n} more"),
+        };
+        ui.draw(&format!("{title}{gap}{rows}{more}"))?;
         let key = match ui.key()? {
             Some(Key::Click(column, row)) => {
                 let Some(option) = ui

@@ -27716,3 +27716,64 @@ fn choose_needs_only_a_screen() {
     let options = ["One".to_owned(), "Two".to_owned()];
     assert_eq!(choose(&mut ui, "Pick one", &options).unwrap(), Some(1));
 }
+
+/// v7.9 ticket 313: a list taller than the screen says rows are hidden above or below
+/// (Voice sat unseen at the bottom of Action family); a list that fits says neither.
+#[test]
+fn long_lists_show_hidden_rows_above_and_below() {
+    use Key::*;
+    let dir = std::env::temp_dir().join(format!("vibeconsole-more-rows-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    let mut current = Vec::new();
+    mappings::save(&path, &current).unwrap();
+    let mut keys = vec![Enter]; // learn a new pad -> Action family
+    keys.extend(std::iter::repeat_n(Down, 40)); // to the last family
+    keys.extend([Escape, Escape]);
+    let mut ui = Script {
+        keys: keys.clone().into(),
+        pads: [Control::from_note(10, 37).unwrap()].into(),
+        ..Default::default()
+    };
+    configure(&mut ui, &path, &mut current).unwrap();
+    let family = (ui.screens.iter())
+        .filter(|s| s.starts_with("Action family"))
+        .collect::<Vec<_>>();
+    let first = family[0];
+    assert!(first.contains("↓ ") && first.contains(" more"), "{first}");
+    assert!(!first.contains("↑ "), "{first}");
+    // At the bottom (Down wraps, so not necessarily the last screen): Voice shown, rows above.
+    let bottom = (family.iter())
+        .find(|s| s.contains("↑ ") && !s.contains("↓ "))
+        .expect("a screen at the bottom of the list");
+    assert!(bottom.contains("Voice"), "{bottom}");
+
+    let mut ui = Script {
+        keys: [Enter, Escape, Escape].into(),
+        pads: [Control::from_note(10, 37).unwrap()].into(),
+        rows: Some(60),
+        ..Default::default()
+    };
+    configure(&mut ui, &path, &mut current).unwrap();
+    let fits = ui
+        .screens
+        .iter()
+        .find(|s| s.starts_with("Action family"))
+        .unwrap();
+    assert!(!fits.contains("↑ ") && !fits.contains("↓ "), "{fits}");
+
+    // Review: a short pane keeps a line for "↓ N more" instead of cutting it off.
+    let mut ui = Script {
+        keys: [Enter, Escape, Escape].into(),
+        pads: [Control::from_note(10, 37).unwrap()].into(),
+        rows: Some(14),
+        ..Default::default()
+    };
+    configure(&mut ui, &path, &mut current).unwrap();
+    let short = (ui.screens.iter())
+        .find(|s| s.starts_with("Action family"))
+        .unwrap();
+    assert!(short.contains("↓ "), "{short}");
+    assert!(short.lines().count() <= 14 - 8, "{short}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
