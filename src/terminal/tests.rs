@@ -268,26 +268,39 @@ struct Script {
     change: Option<(usize, Box<dyn FnOnce()>)>,
     keys_read: usize,
 }
-impl Ui for Script {
+impl Screen for Script {
     fn height(&self) -> usize {
         self.rows.unwrap_or(24)
     }
-    fn light_rule(&self) -> bool {
-        self.rule
+    fn draw(&mut self, text: &str) -> Result<()> {
+        self.screens.push(text.into());
+        Ok(())
     }
-    fn driver_helper(&self) -> bool {
-        self.helper
+    fn clock(&mut self) -> Duration {
+        self.clock
     }
-    fn installed_program(&self) -> std::io::Result<()> {
-        self.not_installed
-            .map_or(Ok(()), |e| Err(std::io::Error::other(e)))
-    }
-    fn driver_helper_stale(&self) -> std::io::Result<bool> {
-        match self.helper_unread {
-            Some(e) => Err(std::io::Error::other(e)),
-            None => Ok(self.helper_stale),
+    fn key(&mut self) -> Result<Option<Key>> {
+        self.clock += Duration::from_secs(1);
+        if let Some(names) = self.late_names.take() {
+            self.names = names;
         }
+        if self
+            .change
+            .as_ref()
+            .is_some_and(|(at, _)| *at == self.keys_read)
+        {
+            (self.change.take().unwrap().1)();
+        }
+        self.keys_read += 1;
+        Ok(Some(self.keys.pop_front().unwrap_or_else(|| {
+            panic!(
+                "script exhausted at:\n{}",
+                self.screens.last().map_or("", |s| s)
+            )
+        })))
     }
+}
+impl Devices for Script {
     fn xbox_audio(&self) -> (Option<&'static str>, String) {
         (self.driver, self.cards.clone())
     }
@@ -310,6 +323,94 @@ impl Ui for Script {
                     driver.map(Into::into),
                 )
             }
+        }
+    }
+    fn xbox_connected(&self) -> bool {
+        self.xbox
+    }
+    fn applied(&mut self) -> Result<()> {
+        self.applied += 1;
+        Ok(())
+    }
+    fn test_rumble(&mut self, tuning: &mappings::Tuning) -> Result<String> {
+        self.rumbles
+            .push((tuning.rumble_strength, tuning.rumble_ms));
+        Ok("Rumble sent".into())
+    }
+    fn xbox_program(&self) -> u8 {
+        self.xbox_program.max(1)
+    }
+    fn context(&self) -> u8 {
+        self.context
+    }
+    fn program(&self) -> Option<(u8, crate::feedback::Payload)> {
+        self.program
+    }
+    fn light_test(&mut self, state: Option<AgentState>) -> Result<Option<Vec<String>>> {
+        self.light_tests.push(state);
+        Ok(Some(Vec::new()))
+    }
+    fn paused(&self) -> bool {
+        self.paused
+    }
+    fn run_now(&mut self) -> Result<()> {
+        self.runs += 1;
+        self.paused = false;
+        Ok(())
+    }
+    fn record(&mut self) -> Result<Vec<crate::actions::Step>> {
+        self.recordings
+            .pop_front()
+            .expect("recording script exhausted")
+    }
+    fn learn(&mut self) -> Result<Option<Control>> {
+        Ok(self.pads.pop_front())
+    }
+    fn learn_piano(&mut self) -> Result<Option<Control>> {
+        Ok(self.pads.pop_front())
+    }
+    fn learn_knob(&mut self) -> Result<Option<Learned>> {
+        if let Some((control, input, label)) = self.motions.pop_front() {
+            return Ok(Some(Learned::Motion(control, input, label)));
+        }
+        // A press on the knob or joystick page (v7 ticket 45).
+        self.pads
+            .pop_front()
+            .map(|pad| Some(Learned::Press(pad)))
+            .ok_or_else(|| "MIDI input: unavailable".into())
+    }
+    fn learn_joystick(&mut self) -> Result<Option<Learned>> {
+        self.learn_knob()
+    }
+    fn program_names(&self) -> Vec<String> {
+        match self.names.is_empty() {
+            true => (1..=8).map(|n| format!("Program {n}")).collect(),
+            false => self.names.clone(),
+        }
+    }
+    fn prompt_page(&mut self, on: bool) -> Result<()> {
+        self.pages.push(on);
+        match on && self.page_fails {
+            true => Err("MIDI program follow failed".into()),
+            false => Ok(()),
+        }
+    }
+}
+impl Host for Script {
+    fn light_rule(&self) -> bool {
+        self.rule
+    }
+    fn driver_helper(&self) -> bool {
+        self.helper
+    }
+    fn installed_program(&self) -> std::io::Result<()> {
+        self.not_installed
+            .map_or(Ok(()), |e| Err(std::io::Error::other(e)))
+    }
+    fn driver_helper_stale(&self) -> std::io::Result<bool> {
+        match self.helper_unread {
+            Some(e) => Err(std::io::Error::other(e)),
+            None => Ok(self.helper_stale),
         }
     }
     fn run(&mut self, args: &[&str]) -> Result<String> {
@@ -364,21 +465,6 @@ impl Ui for Script {
             None => Ok(String::new()),
         }
     }
-    fn xbox_connected(&self) -> bool {
-        self.xbox
-    }
-    fn applied(&mut self) -> Result<()> {
-        self.applied += 1;
-        Ok(())
-    }
-    fn test_rumble(&mut self, tuning: &mappings::Tuning) -> Result<String> {
-        self.rumbles
-            .push((tuning.rumble_strength, tuning.rumble_ms));
-        Ok("Rumble sent".into())
-    }
-    fn xbox_program(&self) -> u8 {
-        self.xbox_program.max(1)
-    }
     fn midi_devices(&mut self) -> Result<Vec<String>> {
         Ok(self.midi_devices.clone())
     }
@@ -417,12 +503,6 @@ impl Ui for Script {
     }
     fn herdr_agents(&mut self) -> Result<Vec<String>> {
         Ok(self.herdr.clone())
-    }
-    fn context(&self) -> u8 {
-        self.context
-    }
-    fn program(&self) -> Option<(u8, crate::feedback::Payload)> {
-        self.program
     }
     fn paired_bluetooth(&mut self) -> Result<Vec<(String, String)>> {
         Ok(self.paired.clone())
@@ -469,75 +549,6 @@ impl Ui for Script {
             "/nonexistent/recorded.desktop".into(),
         )])
     }
-    fn draw(&mut self, text: &str) -> Result<()> {
-        self.screens.push(text.into());
-        Ok(())
-    }
-    fn clock(&mut self) -> Duration {
-        self.clock
-    }
-    fn light_test(&mut self, state: Option<AgentState>) -> Result<Option<Vec<String>>> {
-        self.light_tests.push(state);
-        Ok(Some(Vec::new()))
-    }
-    fn paused(&self) -> bool {
-        self.paused
-    }
-    fn run_now(&mut self) -> Result<()> {
-        self.runs += 1;
-        self.paused = false;
-        Ok(())
-    }
-    fn key(&mut self) -> Result<Option<Key>> {
-        self.clock += Duration::from_secs(1);
-        if let Some(names) = self.late_names.take() {
-            self.names = names;
-        }
-        if self
-            .change
-            .as_ref()
-            .is_some_and(|(at, _)| *at == self.keys_read)
-        {
-            (self.change.take().unwrap().1)();
-        }
-        self.keys_read += 1;
-        Ok(Some(self.keys.pop_front().unwrap_or_else(|| {
-            panic!(
-                "script exhausted at:\n{}",
-                self.screens.last().map_or("", |s| s)
-            )
-        })))
-    }
-    fn record(&mut self) -> Result<Vec<crate::actions::Step>> {
-        self.recordings
-            .pop_front()
-            .expect("recording script exhausted")
-    }
-    fn learn(&mut self) -> Result<Option<Control>> {
-        Ok(self.pads.pop_front())
-    }
-    fn learn_piano(&mut self) -> Result<Option<Control>> {
-        Ok(self.pads.pop_front())
-    }
-    fn learn_knob(&mut self) -> Result<Option<Learned>> {
-        if let Some((control, input, label)) = self.motions.pop_front() {
-            return Ok(Some(Learned::Motion(control, input, label)));
-        }
-        // A press on the knob or joystick page (v7 ticket 45).
-        self.pads
-            .pop_front()
-            .map(|pad| Some(Learned::Press(pad)))
-            .ok_or_else(|| "MIDI input: unavailable".into())
-    }
-    fn learn_joystick(&mut self) -> Result<Option<Learned>> {
-        self.learn_knob()
-    }
-    fn program_names(&self) -> Vec<String> {
-        match self.names.is_empty() {
-            true => (1..=8).map(|n| format!("Program {n}")).collect(),
-            false => self.names.clone(),
-        }
-    }
     fn edit_file(&mut self, path: &Path) -> Result<()> {
         self.editor_saw.push(std::fs::read_to_string(path)?);
         if self.edit_fails {
@@ -545,13 +556,6 @@ impl Ui for Script {
             return Err("editor exited unsuccessfully".into());
         }
         Ok(std::fs::write(path, "Review this change.\n")?)
-    }
-    fn prompt_page(&mut self, on: bool) -> Result<()> {
-        self.pages.push(on);
-        match on && self.page_fails {
-            true => Err("MIDI program follow failed".into()),
-            false => Ok(()),
-        }
     }
 }
 #[test]
@@ -1631,7 +1635,7 @@ fn switching_the_xbox_program_loads_its_buttons() {
     ui.set_xbox_program(3).unwrap();
     assert_eq!(keys(&ui), ["F9"]);
     assert_eq!(ui.notice, "Xbox · Editor");
-    assert_eq!(Ui::xbox_program(&ui), 3);
+    assert_eq!(Devices::xbox_program(&ui), 3);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -10722,7 +10726,7 @@ fn a_driver_switch_journals_pkexec_start_then_its_result() {
     // Review of ticket 279: a failure while waiting still journals its outcome, so the
     // journal never ends at "starting pkexec" without a freeze.
     struct Broken(usize, Vec<String>);
-    impl Ui for Broken {
+    impl Screen for Broken {
         fn draw(&mut self, _: &str) -> Result<()> {
             self.0 += 1;
             match self.0 {
@@ -10733,12 +10737,16 @@ fn a_driver_switch_journals_pkexec_start_then_its_result() {
         fn key(&mut self) -> Result<Option<Key>> {
             Ok(None)
         }
+    }
+    impl Devices for Broken {
         fn learn(&mut self) -> Result<Option<Control>> {
             Ok(None)
         }
         fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
             (Some(crate::gamepad::Link::Usb), Some("xpad".into()))
         }
+    }
+    impl Host for Broken {
         fn run(&mut self, _: &[&str]) -> Result<String> {
             Ok(String::new())
         }
@@ -25922,7 +25930,7 @@ pub(super) struct Play {
     typed: VecDeque<Key>,
     seen: usize,
     screens: Vec<String>,
-    /// Programs `Ui::run` was asked to start, never started.
+    /// Programs `Host::run` was asked to start, never started.
     pub(super) ran: Vec<String>,
     /// v7.7 ticket 179: whether the login service says Start at login is on.
     pub(super) login: Option<bool>,
@@ -27678,4 +27686,21 @@ fn menus_fire_in_settings_and_agents_and_only_the_xbox_in_the_akai_screens() {
         "shift released"
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `choose` asks only for a `Screen`, so a fake with just `draw` and `key` can drive it.
+#[test]
+fn choose_needs_only_a_screen() {
+    struct Keys(Vec<Key>);
+    impl Screen for Keys {
+        fn draw(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn key(&mut self) -> Result<Option<Key>> {
+            Ok(self.0.pop())
+        }
+    }
+    let mut ui = Keys(vec![Key::Enter, Key::Down]); // taken from the end: Down, then Enter
+    let options = ["One".to_owned(), "Two".to_owned()];
+    assert_eq!(choose(&mut ui, "Pick one", &options).unwrap(), Some(1));
 }

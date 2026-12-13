@@ -287,7 +287,9 @@ const AKAI_PRESSES: usize = 10;
 
 type OrcaWorkspaceProbe = Box<dyn FnOnce() -> Option<bool> + Send>;
 
-trait Ui {
+/// Drawing and reading keys: what most menus need.
+/// Split out of `Ui`, like `Devices` and `Host` (see `Ui` below).
+trait Screen {
     fn draw(&mut self, text: &str) -> Result<()>;
     fn key(&mut self) -> Result<Option<Key>>;
     fn details_row_at(&self, _column: u16, _row: u16) -> Option<usize> {
@@ -298,6 +300,20 @@ trait Ui {
         static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         START.get_or_init(Instant::now).elapsed()
     }
+    /// v7.7 ticket 206: the row last opened in each list, by the list's name, in memory only.
+    fn rows_left(&mut self) -> Option<&mut BTreeMap<String, (usize, String)>> {
+        None
+    }
+    fn height(&self) -> usize {
+        24
+    }
+    fn width(&self) -> usize {
+        80
+    }
+}
+/// The controllers and the session that drives them: learning controls, lights,
+/// rumble, programs and layers, Run and pause.
+trait Devices {
     /// v7.7 ticket 211: every light shows `state` as an agent in it would (None: the agents'
     /// own states again). Returns what can't show it, or None once a transition stopped it.
     fn light_test(&mut self, _state: Option<AgentState>) -> Result<Option<Vec<String>>> {
@@ -311,13 +327,6 @@ trait Ui {
     fn run_now(&mut self) -> Result<()> {
         Ok(())
     }
-    /// v7.7 ticket 206: the row last opened in each list, by the list's name, in memory only.
-    fn rows_left(&mut self) -> Option<&mut BTreeMap<String, (usize, String)>> {
-        None
-    }
-    fn edit_file(&mut self, _path: &Path) -> Result<()> {
-        Err("file I/O: editor unavailable".into())
-    }
     /// v7.9 ticket 07: the prompt-writing page opens (`on`) or closes. While it is open a
     /// controller press fires nothing; one saved as Enter, Ctrl+S, Escape or Ctrl+E comes
     /// back from `key` as that key. Opening is a transition: held keys are released and
@@ -329,12 +338,6 @@ trait Ui {
     fn page_hints(&self) -> Vec<String> {
         Vec::new()
     }
-    fn height(&self) -> usize {
-        24
-    }
-    fn width(&self) -> usize {
-        80
-    }
     fn context(&self) -> u8 {
         0
     }
@@ -343,9 +346,6 @@ trait Ui {
     }
     fn label(&mut self, control: Control, _current: &[Mapping]) -> Result<Option<String>> {
         Ok(Some(control.label()))
-    }
-    fn applications(&self) -> Result<Vec<(String, String)>> {
-        crate::actions::catalog()
     }
     /// An assignment was saved or removed inside `/configure` (v7 ticket 112): the session
     /// uses it from the next press.
@@ -401,6 +401,29 @@ trait Ui {
     fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
         (None, None)
     }
+    fn learn_knob(&mut self) -> Result<Option<Learned>> {
+        Err("knob learning unavailable".into())
+    }
+    fn learn_joystick(&mut self) -> Result<Option<Learned>> {
+        Err("joystick learning unavailable".into())
+    }
+    fn learn_piano(&mut self) -> Result<Option<Control>> {
+        Err("piano learning unavailable".into())
+    }
+    fn record(&mut self) -> Result<Vec<crate::actions::Step>> {
+        Err("recording unavailable; use Select keys".into())
+    }
+}
+/// Programs, files and tools outside VibeConsole (systemctl, herdr, Orca, T3 Code, the
+/// journal). Defaults that run something real stay as they were; an implementer that
+/// should never start a program overrides them.
+trait Host {
+    fn edit_file(&mut self, _path: &Path) -> Result<()> {
+        Err("file I/O: editor unavailable".into())
+    }
+    fn applications(&self) -> Result<Vec<(String, String)>> {
+        crate::actions::catalog()
+    }
     /// v7 ticket 129: runs a program with fixed arguments (pkexec, speaker-test, arecord,
     /// aplay); unavailable unless the real terminal provides it.
     fn run(&mut self, _args: &[&str]) -> Result<String> {
@@ -425,18 +448,6 @@ trait Ui {
     /// v7.9 ticket 290: why this program may not set up, refresh or remove the helper, if not.
     fn installed_program(&self) -> std::io::Result<()> {
         Ok(())
-    }
-    fn learn_knob(&mut self) -> Result<Option<Learned>> {
-        Err("knob learning unavailable".into())
-    }
-    fn learn_joystick(&mut self) -> Result<Option<Learned>> {
-        Err("joystick learning unavailable".into())
-    }
-    fn learn_piano(&mut self) -> Result<Option<Control>> {
-        Err("piano learning unavailable".into())
-    }
-    fn record(&mut self) -> Result<Vec<crate::actions::Step>> {
-        Err("recording unavailable; use Select keys".into())
     }
     /// Settings -> Login service; the session overrides this with systemctl (ticket 21).
     fn login(&mut self, _request: crate::runtime::Login) -> Result<bool> {
@@ -537,6 +548,12 @@ trait Ui {
         crate::midi::other_devices()
     }
 }
+
+/// Everything a full screen offers: the three traits together. Code that needs all of
+/// them keeps taking `impl Ui`; code that needs less can ask for `impl Screen` alone.
+trait Ui: Screen + Devices + Host {}
+/// A blanket impl: any type with all three is a `Ui`, with nothing more to write.
+impl<T: Screen + Devices + Host> Ui for T {}
 
 type ConfigFileStamp = std::result::Result<(u64, u64, i64, i64), io::ErrorKind>;
 
@@ -900,7 +917,7 @@ struct Terminal {
     /// v7.7 ticket 205: no key has reached Live yet, so its cursor follows the most urgent
     /// agent (else Release all), never Pause.
     live_start: bool,
-    /// v7.7 ticket 206: see [`Ui::rows_left`].
+    /// v7.7 ticket 206: see [`Screen::rows_left`].
     rows_left: BTreeMap<String, (usize, String)>,
     /// v7.7 ticket 208: whether VibeConsole's own terminal is focused; None when the window
     /// extension can't tell. `own_title` is the title this run gives its terminal.
@@ -2861,7 +2878,7 @@ impl Terminal {
                 // v7.9 ticket 154: by its id, looked up by exact name (`2` isn't index 2);
                 // ticket 220: through the shared lookup.
                 let mut tmux = |args: &[&str]| {
-                    Ui::run(self, &[&["tmux"][..], args].concat()).map(|out| (true, out))
+                    Host::run(self, &[&["tmux"][..], args].concat()).map(|out| (true, out))
                 };
                 let id = crate::actions::vibe_window(&row.window, &mut tmux);
                 let Some(id) = id.ok().flatten() else {
@@ -2869,7 +2886,7 @@ impl Terminal {
                     // own: say so and offer its start (Ensure agent).
                     return self.offer_agent_start(&row.name);
                 };
-                Ui::run(self, &["tmux", "select-window", "-t", &id])?;
+                Host::run(self, &["tmux", "select-window", "-t", &id])?;
             }
             // v7.9 ticket 143: Ensure agent first (it starts the server when none runs); its
             // result opens Codex's terminal (`take_results`).
@@ -2915,7 +2932,7 @@ impl Terminal {
         let format = "#{window_id}\t#{window_name}\t#{pane_start_command}";
         let list = ["tmux", "list-windows", "-t", "=vibe", "-F", format];
         let resume = ["codex", "resume", "--remote", &socket, &thread];
-        let listed = Ui::run(self, &list);
+        let listed = Host::run(self, &list);
         let open = listed.as_deref().ok().and_then(|out| {
             out.lines()
                 .filter_map(|line| line.split_once('\t'))
@@ -2946,7 +2963,7 @@ impl Terminal {
                         self.at_menu = at_menu;
                         if picked? == Some(1) {
                             let respawn = ["tmux", "respawn-window", "-k", "-t", &id];
-                            Ui::run(self, &[&respawn[..], &resume].concat())?;
+                            Host::run(self, &[&respawn[..], &resume].concat())?;
                             format!("Reopened {name}'s Codex window on thread {thread}.")
                         } else {
                             format!(
@@ -2958,10 +2975,10 @@ impl Terminal {
                         "Went to {name} (its open window; which Codex thread it shows can't be told)."
                     ),
                 };
-                Ui::run(self, &["tmux", "select-window", "-t", &id])?;
+                Host::run(self, &["tmux", "select-window", "-t", &id])?;
                 shown
             }
-            (Ok(_), None) => Ui::run(
+            (Ok(_), None) => Host::run(
                 self,
                 &[
                     &["tmux", "new-window", "-t", "=vibe:", "-n", name][..],
@@ -2971,7 +2988,7 @@ impl Terminal {
             )
             .map(|_| format!("Went to {name} (Codex's terminal on thread {thread})."))?,
             // No `vibe` session (or no tmux server): a new, detached session holds the window.
-            (Err(_), None) => Ui::run(
+            (Err(_), None) => Host::run(
                 self,
                 &[
                     &["tmux", "new-session", "-d", "-s", "vibe", "-n", name][..],
@@ -3012,7 +3029,7 @@ impl Terminal {
     /// v7.7 ticket 157: doctor's problems, probed now (the extension through the runner).
     fn read_problems(&mut self) {
         let extension =
-            Ui::run(self, &crate::runtime::EXTENSION_PROBE).is_ok_and(|out| out.contains("true"));
+            Host::run(self, &crate::runtime::EXTENSION_PROBE).is_ok_and(|out| out.contains("true"));
         let user = std::env::var("USER").unwrap_or_default();
         self.problems = crate::runtime::problems(
             crate::runtime::uinput_state(),
@@ -3050,7 +3067,7 @@ impl Terminal {
         let running = crate::actions::running_extension_version(|args| {
             let mut argv = vec!["gdbus"];
             argv.extend(args.iter().map(String::as_str));
-            Ui::run(self, &argv)
+            Host::run(self, &argv)
         });
         let installed = crate::runtime::installed_extension_version();
         if let Some((_, Some(problem))) = crate::runtime::extension_age(installed, running) {
@@ -3089,7 +3106,7 @@ impl Terminal {
                 let text = format!("{}\n\n{ask}", problem.message);
                 if question(self, &text, &strings(&["Cancel", "Fix"]))? == Some(1) {
                     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-                    Ui::run(self, &args).map_err(|e| format!("{}: {e}", problem.stage))?;
+                    Host::run(self, &args).map_err(|e| format!("{}: {e}", problem.stage))?;
                     self.notice = format!("{}: fix run", problem.stage);
                     self.read_problems();
                 }
@@ -5056,14 +5073,14 @@ impl Terminal {
             Some((mappings::Host::Tmux, window)) => {
                 // v7.9 ticket 201: its panes asked by the window's id (`2` isn't index 2).
                 let mut tmux = |args: &[&str]| {
-                    Ui::run(self, &[&["tmux"][..], args].concat()).map(|out| (true, out))
+                    Host::run(self, &[&["tmux"][..], args].concat()).map(|out| (true, out))
                 };
                 let id = crate::actions::vibe_window(&window, &mut tmux)
                     .ok()
                     .flatten();
                 let alive = id.is_some_and(|id| {
                     let panes = ["tmux", "list-panes", "-t", &id, "-F", "#{pane_dead}"];
-                    Ui::run(self, &panes).is_ok_and(|out| crate::actions::pane_alive(true, &out))
+                    Host::run(self, &panes).is_ok_and(|out| crate::actions::pane_alive(true, &out))
                 });
                 (!alive).then(|| format!("{agent} isn't running"))
             }
@@ -5817,7 +5834,7 @@ impl Terminal {
             let args: Vec<_> = std::iter::once("gdbus")
                 .chain(argv.iter().map(String::as_str))
                 .collect();
-            Ui::run(self, &args)
+            Host::run(self, &args)
         })
     }
 
@@ -5826,7 +5843,7 @@ impl Terminal {
             let args: Vec<_> = std::iter::once("gdbus")
                 .chain(argv.iter().map(String::as_str))
                 .collect();
-            Ui::run(self, &args)
+            Host::run(self, &args)
         })
     }
 
@@ -5891,7 +5908,7 @@ impl Terminal {
         #[cfg(test)]
         let selection = add_selection
             .then(|| {
-                Ui::run(
+                Host::run(
                     self,
                     &["wl-paste", "--no-newline", "--type", "text", "--primary"],
                 )
@@ -6197,7 +6214,7 @@ impl Terminal {
             if assistant {
                 bus = crate::actions::OPENWHISPR_ASSISTANT;
             }
-            let owner = match crate::actions::bus_owner(bus.bus, |argv| Ui::run(self, argv)) {
+            let owner = match crate::actions::bus_owner(bus.bus, |argv| Host::run(self, argv)) {
                 Ok(Some(owner)) => owner,
                 Ok(None) => {
                     self.notice = format!("{}: {label}: process: {}", self.name(pad), bus.off);
@@ -6214,7 +6231,7 @@ impl Terminal {
                 }
             };
             if let Err(error) =
-                crate::actions::bus_call(&owner, &bus, bus.start, |argv| Ui::run(self, argv))
+                crate::actions::bus_call(&owner, &bus, bus.start, |argv| Host::run(self, argv))
             {
                 self.notice = format!(
                     "{}: {label}: process: {} {}",
@@ -6295,7 +6312,7 @@ impl Terminal {
                 (result, "Handy", "didn't confirm the end of recording")
             }
             DictationCapture::Bus(owner, app) => (
-                crate::actions::bus_call(&owner, &app, app.stop, |argv| Ui::run(self, argv)),
+                crate::actions::bus_call(&owner, &app, app.stop, |argv| Host::run(self, argv)),
                 app.name,
                 app.stop_failed,
             ),
@@ -8213,7 +8230,7 @@ impl Terminal {
         let target = match host {
             mappings::Host::Tmux => {
                 let mut tmux = |args: &[&str]| {
-                    Ui::run(self, &[&["tmux"][..], args].concat()).map(|out| (true, out))
+                    Host::run(self, &[&["tmux"][..], args].concat()).map(|out| (true, out))
                 };
                 let id = crate::actions::vibe_window(&window, &mut tmux)
                     .ok()
@@ -8225,7 +8242,7 @@ impl Terminal {
                 // v7.9 ticket 261: keys go to the pane the agent's own hook ran in, so a window
                 // the user split never gets them in its other pane. A lone pane needs no proof.
                 let panes =
-                    match Ui::run(self, &["tmux", "list-panes", "-t", &id, "-F", "#{pane_id}"]) {
+                    match Host::run(self, &["tmux", "list-panes", "-t", &id, "-F", "#{pane_id}"]) {
                         Ok(panes) => panes,
                         Err(error) => {
                             self.notice = format!("tmux: {error}");
@@ -8252,7 +8269,7 @@ impl Terminal {
                 };
                 let app = mappings::load_config(&self.path)?.tmux_app;
                 self.release_all()?;
-                if let Err(error) = Ui::run(self, &["tmux", "select-window", "-t", &id]) {
+                if let Err(error) = Host::run(self, &["tmux", "select-window", "-t", &id]) {
                     self.notice = format!("tmux: {error}");
                     return Ok(false);
                 }
@@ -8339,7 +8356,7 @@ impl Terminal {
     }
     /// v7.9 ticket 36: whether a tmux client shows session `vibe`.
     fn tmux_attached(&mut self) -> bool {
-        Ui::run(
+        Host::run(
             self,
             &[
                 "tmux",
@@ -8380,7 +8397,7 @@ impl Terminal {
                     return;
                 };
                 let pane = pane.clone();
-                Ui::run(self, &["tmux", "send-keys", "-t", &pane, &key])
+                Host::run(self, &["tmux", "send-keys", "-t", &pane, &key])
                     .map(drop)
                     .map_err(|e| format!("tmux: {e}"))
             }
@@ -10636,372 +10653,9 @@ impl Drop for Terminal {
     }
 }
 
-impl Ui for Terminal {
-    fn paused(&self) -> bool {
-        !self.wanted_run
-    }
-    fn run_now(&mut self) -> Result<()> {
-        let saved = mappings::load_config(&self.path)?.mappings;
-        let mappings = self.context_mappings(&saved);
-        self.run(&mappings)
-    }
-    fn light_test(&mut self, state: Option<AgentState>) -> Result<Option<Vec<String>>> {
-        if !self.lights.may_test(state) {
-            return Ok(None);
-        }
-        if self.lights.test() != state {
-            let before = self.alert_states();
-            self.lights.set_test(state);
-            if state.is_some() {
-                self.rumble_since(&before);
-            }
-            // At once, not at the next tick: the step's light, or the agents' again.
-            self.show_button_light();
-            self.show_lock_light();
-            self.show_rgb();
-            if let Err(error) = self.status_lights() {
-                self.pause("status lights failed")?;
-                self.error = format!("Status lights failed: {error}; paused");
-            }
-        }
-        Ok(Some(self.light_test_notes()))
-    }
+impl Screen for Terminal {
     fn rows_left(&mut self) -> Option<&mut BTreeMap<String, (usize, String)>> {
         Some(&mut self.rows_left)
-    }
-    fn usage_dir(&self) -> Option<PathBuf> {
-        self.usage_dir.clone()
-    }
-    fn lookup_env(&self) -> (String, Option<PathBuf>, Option<PathBuf>) {
-        #[cfg(test)]
-        let home = self.lookup_home.clone().or_else(home_dir);
-        #[cfg(not(test))]
-        let home = home_dir();
-        (
-            self.lookup_path
-                .clone()
-                .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default()),
-            home,
-            std::env::current_dir().ok(),
-        )
-    }
-    fn xbox_program(&self) -> u8 {
-        self.xbox_program
-    }
-    fn program_names(&self) -> Vec<String> {
-        self.program_names.clone()
-    }
-    fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
-        crate::gamepad::xbox_link(std::path::Path::new("/sys"))
-    }
-    fn meter_mode(&mut self, on: bool) -> Result<()> {
-        if on {
-            if self.input.is_none() && !self.scripted() {
-                self.input = Some(self.open_input()?);
-            }
-            self.suspend()?; // a transition: held keys released; presses fire nothing
-            self.last_press = None;
-        }
-        self.detecting = on;
-        Ok(())
-    }
-    fn prompt_page(&mut self, on: bool) -> Result<()> {
-        // v7.9 ticket 92: only a menu (`/configure`, `menu_fires`) resumes output after the
-        // page, so running output with none around it is refused before anything changes.
-        if on && self.wanted_run && !self.suspended && !self.configuring {
-            return Err(
-                "prompt page: open it from a menu; output is running and nothing would resume it; nothing changed"
-                    .into(),
-            );
-        }
-        self.prompt_page = false;
-        self.pad_keys.clear();
-        if on {
-            self.suspend()?; // a transition: held keys released; presses fire nothing
-            self.detecting = true;
-            self.tick()?; // presses queued before the page are read and dropped: no replay
-            self.pad_keys.clear();
-            self.prompt_page = true;
-        } else {
-            self.detecting = false; // the next menu key read resumes output
-        }
-        Ok(())
-    }
-    fn page_hints(&self) -> Vec<String> {
-        let akai = self.input.is_some() || self.midi_used;
-        let xbox =
-            self.last_xbox || (self.gamepad.as_ref()).is_some_and(|p| !p.connected().is_empty());
-        let name = self.device.as_deref().unwrap_or("Akai");
-        [
-            (akai, name, &self.page_hints[0]),
-            (xbox, "Xbox", &self.page_hints[1]),
-        ]
-        .into_iter()
-        .filter(|(shown, ..)| *shown)
-        .map(|(_, name, line)| format!("{name}: {line}"))
-        .collect()
-    }
-    fn next_hit(&mut self) -> Result<Option<u8>> {
-        self.tick()?;
-        Ok(match self.last_press.take() {
-            Some(c) if c.message == crate::Message::Note => self.detector.velocity.map(|(_, v)| v),
-            _ => None,
-        })
-    }
-    fn hard_hit(&self, control: Control) -> Option<(u8, u8)> {
-        (self.detector.velocity)
-            .filter(|(pressed, velocity)| *pressed == control && *velocity >= self.hard_level)
-            .map(|(_, velocity)| (velocity, self.hard_level))
-    }
-    fn xbox_audio(&self) -> (Option<&'static str>, String) {
-        let bound = crate::gamepad::bound_drivers();
-        let cards = std::fs::read_to_string("/proc/asound/cards").unwrap_or_default();
-        (crate::gamepad::driver_in_use(&bound), cards)
-    }
-    fn run(&mut self, args: &[&str]) -> Result<String> {
-        // A scripted session never starts a real program: it records it (v7.7 ticket 151).
-        #[cfg(test)]
-        {
-            let Some(play) = &mut self.script else {
-                return Err(format!("{}: not started in tests", args[0]).into());
-            };
-            play.ran.push(args.join(" "));
-            if args.last() == Some(&"org.vibeconsole.Windows.FocusedTitle") {
-                return play
-                    .focus
-                    .as_ref()
-                    .map(|title| format!("('{title}',)"))
-                    .ok_or("no focus scripted".into());
-            }
-            if args.contains(&"org.vibeconsole.Windows.ActivateTitle") {
-                play.focus = args.last().map(|title| title.trim_matches('\'').to_owned());
-                return Ok("(uint32 1,)".into());
-            }
-            if args.contains(&"org.freedesktop.DBus.GetNameOwner")
-                && args.last() == Some(&"com.vocalinux.Vocalinux")
-            {
-                return play.vocalinux_owner.map(str::to_owned).ok_or_else(|| {
-                    "gdbus: Error: GDBus.Error:org.freedesktop.DBus.Error.NameHasNoOwner: The name does not have an owner".into()
-                });
-            }
-            if play.bus_fails.is_some() && args.last() == play.bus_fails.as_ref() {
-                return Err("Timeout was reached".into());
-            }
-            if args.last().is_some_and(|method| {
-                matches!(
-                    *method,
-                    "com.vocalinux.Vocalinux.Start" | "com.vocalinux.Vocalinux.Stop"
-                )
-            }) {
-                return Ok("()".into());
-            }
-            if args.contains(&"org.freedesktop.DBus.GetNameOwner")
-                && args.last() == Some(&"com.openwhispr.App")
-            {
-                return play.openwhispr_owner.map(str::to_owned).ok_or_else(|| {
-                    "gdbus: Error: GDBus.Error:org.freedesktop.DBus.Error.NameHasNoOwner: The name does not have an owner".into()
-                });
-            }
-            if args.last().is_some_and(|method| {
-                matches!(
-                    *method,
-                    "com.openwhispr.App.Toggle" | "com.openwhispr.App.ToggleVoiceAgent"
-                )
-            }) {
-                return Ok("()".into());
-            }
-            if let ["timeout", "--kill-after=1", "2", "orca", "terminal", ..] = args {
-                play.orca_answer_calls.push(crate::actions::strings(args));
-                return play
-                    .orca_answer_replies
-                    .pop_front()
-                    .map(str::to_owned)
-                    .ok_or_else(|| "no Orca answer reply scripted".into());
-            }
-            if play.tmux_down && args[0] == "tmux" {
-                return Err(
-                    "error connecting to /tmp/tmux-1000/default (No such file or directory)".into(),
-                );
-            }
-            if let (true, ["timeout", .., "handy", _]) = (play.handy_hangs, args) {
-                std::thread::sleep(HANDY_LIMIT);
-                return Err("timeout: ".into());
-            }
-            if let ["tmux", "list-windows", ..] = args {
-                return Ok(play.tmux_windows.into());
-            }
-            if let ["tmux", "list-panes", ..] = args {
-                return Ok(play.tmux_panes.into());
-            }
-            if let ["tmux", "list-clients", ..] = args {
-                return Ok(play.tmux_clients.into());
-            }
-            if let (Some(refuses), [.., "show", "--worktree", worktree, "--json"]) =
-                (&play.orca_refuses, args)
-            {
-                return match worktree.strip_prefix("path:") {
-                    Some(folder) if refuses.iter().any(|r| r == folder) => {
-                        Err(tests::ORCA_WORKSPACE_REFUSAL.into())
-                    }
-                    _ => Ok(
-                        r#"{"id":"0467ddf8","ok":true,"result":{"worktree":{"id":"c1e7eb7d"}}}"#
-                            .into(),
-                    ),
-                };
-            }
-            return Ok(String::new());
-        }
-        #[cfg(not(test))]
-        (crate::gamepad::run_program())(args)
-    }
-    fn orca_workspace_probe(&mut self, args: &[&str; 9]) -> OrcaWorkspaceProbe {
-        #[cfg(test)]
-        {
-            let answer = orca_workspace_answer(Ui::run(self, args));
-            let delay = self
-                .script
-                .as_ref()
-                .and_then(|play| play.orca_delays.get(args[7]))
-                .copied();
-            Box::new(move || {
-                if let Some(delay) = delay {
-                    std::thread::sleep(delay);
-                }
-                answer
-            })
-        }
-        #[cfg(not(test))]
-        {
-            let args = args.map(str::to_owned);
-            Box::new(move || {
-                let args = args.each_ref().map(String::as_str);
-                orca_workspace_answer((crate::gamepad::run_program())(&args))
-            })
-        }
-    }
-    fn light_rule(&self) -> bool {
-        crate::gamepad::light_rule_installed()
-    }
-    fn driver_helper(&self) -> bool {
-        crate::gamepad::driver_helper_installed()
-    }
-    fn driver_helper_stale(&self) -> std::io::Result<bool> {
-        installed_helper_stale()
-    }
-    fn installed_program(&self) -> std::io::Result<()> {
-        crate::gamepad::installed_program(
-            &std::env::current_exe()?,
-            &crate::runtime::binary().map_err(|e| std::io::Error::other(e.to_string()))?,
-        )
-    }
-    fn test_rumble(&mut self, tuning: &mappings::Tuning) -> Result<String> {
-        let Some(pad) = self.gamepad.as_mut().filter(|p| !p.connected().is_empty()) else {
-            return Ok("No controller connected: nothing played".into());
-        };
-        pad.test_rumble(tuning)?;
-        Ok(format!(
-            "Rumble sent: {}, {} ms (a controller without rumble plays nothing)",
-            tuning.rumble_strength.word(),
-            tuning.rumble_ms
-        ))
-    }
-    fn layer_buttons(&self) -> Vec<u8> {
-        mappings::load_config(&self.path)
-            .map(|c| c.tuning.layers)
-            .unwrap_or_else(|_| vec![crate::gamepad::LAYER_DEFAULT])
-    }
-    fn xbox_connected(&self) -> bool {
-        self.gamepad
-            .as_ref()
-            .is_some_and(|pad| !pad.connected().is_empty())
-    }
-    fn paired_bluetooth(&mut self) -> Result<Vec<(String, String)>> {
-        #[cfg(test)]
-        if self.script.is_some() {
-            return Err("Bluetooth: not asked in tests".into());
-        }
-        let out = vibeconsole_core::program("bluetoothctl")
-            .args(["devices", "Paired"])
-            .output()
-            .map_err(|e| format!("Bluetooth devices unavailable: bluetoothctl: {e}"))?;
-        Ok(paired_devices(&String::from_utf8_lossy(&out.stdout)))
-    }
-    fn sound_tool(&mut self, argv: &[&str]) -> Result<String> {
-        #[cfg(test)]
-        if self.script.is_some() {
-            return Err(format!("{}: not run in tests", argv[0]).into());
-        }
-        vibeconsole_core::gamepad::run_program()(argv).map_err(stage("process"))
-    }
-    fn login(&mut self, request: crate::runtime::Login) -> Result<bool> {
-        // v7.7 ticket 179: a test asks the scripted login service, never systemctl.
-        #[cfg(test)]
-        if request == crate::runtime::Login::Enabled {
-            return (self.script.as_ref().and_then(|play| play.login))
-                .ok_or_else(|| "login service: not asked in tests".into());
-        }
-        #[cfg(test)]
-        if matches!(request, crate::runtime::Login::SetRunOnQuit(_))
-            && self
-                .script
-                .as_ref()
-                .is_some_and(|play| play.login_write_fails)
-        {
-            return Err(io::Error::other("test login unit write failed").into());
-        }
-        crate::runtime::login(request)
-    }
-    fn quit_note(&mut self, line: &str) {
-        self.journal(line);
-        self.quit_note = line.to_owned();
-    }
-    fn journal_line(&mut self, line: &str) {
-        self.journal(line);
-    }
-    fn edit_file(&mut self, path: &Path) -> Result<()> {
-        self.suspend()?;
-        let original = self
-            .original
-            .ok_or("validation: editor needs an interactive terminal")?;
-        // SAFETY: restore the saved terminal state only while the editor owns it.
-        if unsafe { libc::tcsetattr(0, libc::TCSANOW, &original) } != 0 {
-            return Err(stage("file I/O")(io::Error::last_os_error()));
-        }
-        write!(io::stdout(), "{REPORTS_OFF}\x1b[0m\x1b[?25h\x1b[?1049l")
-            .map_err(stage("file I/O"))?;
-        io::stdout().flush().map_err(stage("file I/O"))?;
-        let editor = std::env::var_os("VISUAL")
-            .filter(|v| !v.is_empty())
-            .or_else(|| std::env::var_os("EDITOR").filter(|v| !v.is_empty()))
-            .unwrap_or_else(|| "nano".into());
-        let editor = editor.to_string_lossy();
-        let mut parts = editor.split_whitespace();
-        let program = parts.next().ok_or("validation: editor command is empty")?;
-        let result = vibeconsole_core::program(program)
-            .args(parts)
-            .arg(path)
-            .status();
-        let mut raw = original;
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
-        raw.c_iflag &= !(libc::IXON | libc::ICRNL);
-        raw.c_oflag &= !libc::OPOST;
-        raw.c_cc[libc::VMIN] = 1;
-        raw.c_cc[libc::VTIME] = 0;
-        if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) } != 0 {
-            return Err(stage("file I/O")(io::Error::last_os_error()));
-        }
-        write!(
-            io::stdout(),
-            "\x1b[?1049h\x1b[?25l\x1b[2J{REPORTS_ON}\x1b]2;{}\x07",
-            self.own_title
-        )
-        .map_err(stage("file I/O"))?;
-        io::stdout().flush().map_err(stage("file I/O"))?;
-        self.rendered.clear();
-        if !result.map_err(stage("process"))?.success() {
-            return Err("process: editor exited unsuccessfully".into());
-        }
-        Ok(())
     }
     fn draw(&mut self, text: &str) -> Result<()> {
         self.tick()?;
@@ -11112,6 +10766,131 @@ impl Ui for Terminal {
         }
         Ok(self.displayable(key))
     }
+}
+impl Devices for Terminal {
+    fn paused(&self) -> bool {
+        !self.wanted_run
+    }
+    fn run_now(&mut self) -> Result<()> {
+        let saved = mappings::load_config(&self.path)?.mappings;
+        let mappings = self.context_mappings(&saved);
+        self.run(&mappings)
+    }
+    fn light_test(&mut self, state: Option<AgentState>) -> Result<Option<Vec<String>>> {
+        if !self.lights.may_test(state) {
+            return Ok(None);
+        }
+        if self.lights.test() != state {
+            let before = self.alert_states();
+            self.lights.set_test(state);
+            if state.is_some() {
+                self.rumble_since(&before);
+            }
+            // At once, not at the next tick: the step's light, or the agents' again.
+            self.show_button_light();
+            self.show_lock_light();
+            self.show_rgb();
+            if let Err(error) = self.status_lights() {
+                self.pause("status lights failed")?;
+                self.error = format!("Status lights failed: {error}; paused");
+            }
+        }
+        Ok(Some(self.light_test_notes()))
+    }
+    fn xbox_program(&self) -> u8 {
+        self.xbox_program
+    }
+    fn program_names(&self) -> Vec<String> {
+        self.program_names.clone()
+    }
+    fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
+        crate::gamepad::xbox_link(std::path::Path::new("/sys"))
+    }
+    fn meter_mode(&mut self, on: bool) -> Result<()> {
+        if on {
+            if self.input.is_none() && !self.scripted() {
+                self.input = Some(self.open_input()?);
+            }
+            self.suspend()?; // a transition: held keys released; presses fire nothing
+            self.last_press = None;
+        }
+        self.detecting = on;
+        Ok(())
+    }
+    fn prompt_page(&mut self, on: bool) -> Result<()> {
+        // v7.9 ticket 92: only a menu (`/configure`, `menu_fires`) resumes output after the
+        // page, so running output with none around it is refused before anything changes.
+        if on && self.wanted_run && !self.suspended && !self.configuring {
+            return Err(
+                "prompt page: open it from a menu; output is running and nothing would resume it; nothing changed"
+                    .into(),
+            );
+        }
+        self.prompt_page = false;
+        self.pad_keys.clear();
+        if on {
+            self.suspend()?; // a transition: held keys released; presses fire nothing
+            self.detecting = true;
+            self.tick()?; // presses queued before the page are read and dropped: no replay
+            self.pad_keys.clear();
+            self.prompt_page = true;
+        } else {
+            self.detecting = false; // the next menu key read resumes output
+        }
+        Ok(())
+    }
+    fn page_hints(&self) -> Vec<String> {
+        let akai = self.input.is_some() || self.midi_used;
+        let xbox =
+            self.last_xbox || (self.gamepad.as_ref()).is_some_and(|p| !p.connected().is_empty());
+        let name = self.device.as_deref().unwrap_or("Akai");
+        [
+            (akai, name, &self.page_hints[0]),
+            (xbox, "Xbox", &self.page_hints[1]),
+        ]
+        .into_iter()
+        .filter(|(shown, ..)| *shown)
+        .map(|(_, name, line)| format!("{name}: {line}"))
+        .collect()
+    }
+    fn next_hit(&mut self) -> Result<Option<u8>> {
+        self.tick()?;
+        Ok(match self.last_press.take() {
+            Some(c) if c.message == crate::Message::Note => self.detector.velocity.map(|(_, v)| v),
+            _ => None,
+        })
+    }
+    fn hard_hit(&self, control: Control) -> Option<(u8, u8)> {
+        (self.detector.velocity)
+            .filter(|(pressed, velocity)| *pressed == control && *velocity >= self.hard_level)
+            .map(|(_, velocity)| (velocity, self.hard_level))
+    }
+    fn xbox_audio(&self) -> (Option<&'static str>, String) {
+        let bound = crate::gamepad::bound_drivers();
+        let cards = std::fs::read_to_string("/proc/asound/cards").unwrap_or_default();
+        (crate::gamepad::driver_in_use(&bound), cards)
+    }
+    fn test_rumble(&mut self, tuning: &mappings::Tuning) -> Result<String> {
+        let Some(pad) = self.gamepad.as_mut().filter(|p| !p.connected().is_empty()) else {
+            return Ok("No controller connected: nothing played".into());
+        };
+        pad.test_rumble(tuning)?;
+        Ok(format!(
+            "Rumble sent: {}, {} ms (a controller without rumble plays nothing)",
+            tuning.rumble_strength.word(),
+            tuning.rumble_ms
+        ))
+    }
+    fn layer_buttons(&self) -> Vec<u8> {
+        mappings::load_config(&self.path)
+            .map(|c| c.tuning.layers)
+            .unwrap_or_else(|_| vec![crate::gamepad::LAYER_DEFAULT])
+    }
+    fn xbox_connected(&self) -> bool {
+        self.gamepad
+            .as_ref()
+            .is_some_and(|pad| !pad.connected().is_empty())
+    }
     fn record(&mut self) -> Result<Vec<crate::actions::Step>> {
         self.detecting(|ui| {
             ui.draw("Release all keys, then type. Stop after 2 seconds of quiet or press Enter twice.\nPhysical shortcuts also reach the desktop. Escape is recordable. Ctrl+C quits (use Select keys for it).\nCapture closes before Use / Record again / Back.")?;
@@ -11188,6 +10967,248 @@ Labels assigned to other controls in this program are omitted.",
     }
     fn learn_piano(&mut self) -> Result<Option<Control>> {
         self.detecting(|ui| ui.learn_note(true, "Learn a piano key"))
+    }
+}
+impl Host for Terminal {
+    fn usage_dir(&self) -> Option<PathBuf> {
+        self.usage_dir.clone()
+    }
+    fn lookup_env(&self) -> (String, Option<PathBuf>, Option<PathBuf>) {
+        #[cfg(test)]
+        let home = self.lookup_home.clone().or_else(home_dir);
+        #[cfg(not(test))]
+        let home = home_dir();
+        (
+            self.lookup_path
+                .clone()
+                .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default()),
+            home,
+            std::env::current_dir().ok(),
+        )
+    }
+    fn run(&mut self, args: &[&str]) -> Result<String> {
+        // A scripted session never starts a real program: it records it (v7.7 ticket 151).
+        #[cfg(test)]
+        {
+            let Some(play) = &mut self.script else {
+                return Err(format!("{}: not started in tests", args[0]).into());
+            };
+            play.ran.push(args.join(" "));
+            if args.last() == Some(&"org.vibeconsole.Windows.FocusedTitle") {
+                return play
+                    .focus
+                    .as_ref()
+                    .map(|title| format!("('{title}',)"))
+                    .ok_or("no focus scripted".into());
+            }
+            if args.contains(&"org.vibeconsole.Windows.ActivateTitle") {
+                play.focus = args.last().map(|title| title.trim_matches('\'').to_owned());
+                return Ok("(uint32 1,)".into());
+            }
+            if args.contains(&"org.freedesktop.DBus.GetNameOwner")
+                && args.last() == Some(&"com.vocalinux.Vocalinux")
+            {
+                return play.vocalinux_owner.map(str::to_owned).ok_or_else(|| {
+                    "gdbus: Error: GDBus.Error:org.freedesktop.DBus.Error.NameHasNoOwner: The name does not have an owner".into()
+                });
+            }
+            if play.bus_fails.is_some() && args.last() == play.bus_fails.as_ref() {
+                return Err("Timeout was reached".into());
+            }
+            if args.last().is_some_and(|method| {
+                matches!(
+                    *method,
+                    "com.vocalinux.Vocalinux.Start" | "com.vocalinux.Vocalinux.Stop"
+                )
+            }) {
+                return Ok("()".into());
+            }
+            if args.contains(&"org.freedesktop.DBus.GetNameOwner")
+                && args.last() == Some(&"com.openwhispr.App")
+            {
+                return play.openwhispr_owner.map(str::to_owned).ok_or_else(|| {
+                    "gdbus: Error: GDBus.Error:org.freedesktop.DBus.Error.NameHasNoOwner: The name does not have an owner".into()
+                });
+            }
+            if args.last().is_some_and(|method| {
+                matches!(
+                    *method,
+                    "com.openwhispr.App.Toggle" | "com.openwhispr.App.ToggleVoiceAgent"
+                )
+            }) {
+                return Ok("()".into());
+            }
+            if let ["timeout", "--kill-after=1", "2", "orca", "terminal", ..] = args {
+                play.orca_answer_calls.push(crate::actions::strings(args));
+                return play
+                    .orca_answer_replies
+                    .pop_front()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "no Orca answer reply scripted".into());
+            }
+            if play.tmux_down && args[0] == "tmux" {
+                return Err(
+                    "error connecting to /tmp/tmux-1000/default (No such file or directory)".into(),
+                );
+            }
+            if let (true, ["timeout", .., "handy", _]) = (play.handy_hangs, args) {
+                std::thread::sleep(HANDY_LIMIT);
+                return Err("timeout: ".into());
+            }
+            if let ["tmux", "list-windows", ..] = args {
+                return Ok(play.tmux_windows.into());
+            }
+            if let ["tmux", "list-panes", ..] = args {
+                return Ok(play.tmux_panes.into());
+            }
+            if let ["tmux", "list-clients", ..] = args {
+                return Ok(play.tmux_clients.into());
+            }
+            if let (Some(refuses), [.., "show", "--worktree", worktree, "--json"]) =
+                (&play.orca_refuses, args)
+            {
+                return match worktree.strip_prefix("path:") {
+                    Some(folder) if refuses.iter().any(|r| r == folder) => {
+                        Err(tests::ORCA_WORKSPACE_REFUSAL.into())
+                    }
+                    _ => Ok(
+                        r#"{"id":"0467ddf8","ok":true,"result":{"worktree":{"id":"c1e7eb7d"}}}"#
+                            .into(),
+                    ),
+                };
+            }
+            return Ok(String::new());
+        }
+        #[cfg(not(test))]
+        (crate::gamepad::run_program())(args)
+    }
+    fn orca_workspace_probe(&mut self, args: &[&str; 9]) -> OrcaWorkspaceProbe {
+        #[cfg(test)]
+        {
+            let answer = orca_workspace_answer(Host::run(self, args));
+            let delay = self
+                .script
+                .as_ref()
+                .and_then(|play| play.orca_delays.get(args[7]))
+                .copied();
+            Box::new(move || {
+                if let Some(delay) = delay {
+                    std::thread::sleep(delay);
+                }
+                answer
+            })
+        }
+        #[cfg(not(test))]
+        {
+            let args = args.map(str::to_owned);
+            Box::new(move || {
+                let args = args.each_ref().map(String::as_str);
+                orca_workspace_answer((crate::gamepad::run_program())(&args))
+            })
+        }
+    }
+    fn light_rule(&self) -> bool {
+        crate::gamepad::light_rule_installed()
+    }
+    fn driver_helper(&self) -> bool {
+        crate::gamepad::driver_helper_installed()
+    }
+    fn driver_helper_stale(&self) -> std::io::Result<bool> {
+        installed_helper_stale()
+    }
+    fn installed_program(&self) -> std::io::Result<()> {
+        crate::gamepad::installed_program(
+            &std::env::current_exe()?,
+            &crate::runtime::binary().map_err(|e| std::io::Error::other(e.to_string()))?,
+        )
+    }
+    fn paired_bluetooth(&mut self) -> Result<Vec<(String, String)>> {
+        #[cfg(test)]
+        if self.script.is_some() {
+            return Err("Bluetooth: not asked in tests".into());
+        }
+        let out = vibeconsole_core::program("bluetoothctl")
+            .args(["devices", "Paired"])
+            .output()
+            .map_err(|e| format!("Bluetooth devices unavailable: bluetoothctl: {e}"))?;
+        Ok(paired_devices(&String::from_utf8_lossy(&out.stdout)))
+    }
+    fn sound_tool(&mut self, argv: &[&str]) -> Result<String> {
+        #[cfg(test)]
+        if self.script.is_some() {
+            return Err(format!("{}: not run in tests", argv[0]).into());
+        }
+        vibeconsole_core::gamepad::run_program()(argv).map_err(stage("process"))
+    }
+    fn login(&mut self, request: crate::runtime::Login) -> Result<bool> {
+        // v7.7 ticket 179: a test asks the scripted login service, never systemctl.
+        #[cfg(test)]
+        if request == crate::runtime::Login::Enabled {
+            return (self.script.as_ref().and_then(|play| play.login))
+                .ok_or_else(|| "login service: not asked in tests".into());
+        }
+        #[cfg(test)]
+        if matches!(request, crate::runtime::Login::SetRunOnQuit(_))
+            && self
+                .script
+                .as_ref()
+                .is_some_and(|play| play.login_write_fails)
+        {
+            return Err(io::Error::other("test login unit write failed").into());
+        }
+        crate::runtime::login(request)
+    }
+    fn quit_note(&mut self, line: &str) {
+        self.journal(line);
+        self.quit_note = line.to_owned();
+    }
+    fn journal_line(&mut self, line: &str) {
+        self.journal(line);
+    }
+    fn edit_file(&mut self, path: &Path) -> Result<()> {
+        self.suspend()?;
+        let original = self
+            .original
+            .ok_or("validation: editor needs an interactive terminal")?;
+        // SAFETY: restore the saved terminal state only while the editor owns it.
+        if unsafe { libc::tcsetattr(0, libc::TCSANOW, &original) } != 0 {
+            return Err(stage("file I/O")(io::Error::last_os_error()));
+        }
+        write!(io::stdout(), "{REPORTS_OFF}\x1b[0m\x1b[?25h\x1b[?1049l")
+            .map_err(stage("file I/O"))?;
+        io::stdout().flush().map_err(stage("file I/O"))?;
+        let editor = std::env::var_os("VISUAL")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("EDITOR").filter(|v| !v.is_empty()))
+            .unwrap_or_else(|| "nano".into());
+        let editor = editor.to_string_lossy();
+        let mut parts = editor.split_whitespace();
+        let program = parts.next().ok_or("validation: editor command is empty")?;
+        let result = vibeconsole_core::program(program)
+            .args(parts)
+            .arg(path)
+            .status();
+        let mut raw = original;
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+        raw.c_iflag &= !(libc::IXON | libc::ICRNL);
+        raw.c_oflag &= !libc::OPOST;
+        raw.c_cc[libc::VMIN] = 1;
+        raw.c_cc[libc::VTIME] = 0;
+        if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) } != 0 {
+            return Err(stage("file I/O")(io::Error::last_os_error()));
+        }
+        write!(
+            io::stdout(),
+            "\x1b[?1049h\x1b[?25l\x1b[2J{REPORTS_ON}\x1b]2;{}\x07",
+            self.own_title
+        )
+        .map_err(stage("file I/O"))?;
+        io::stdout().flush().map_err(stage("file I/O"))?;
+        self.rendered.clear();
+        if !result.map_err(stage("process"))?.success() {
+            return Err("process: editor exited unsuccessfully".into());
+        }
+        Ok(())
     }
 }
 
@@ -11333,7 +11354,7 @@ Running/paused mode is retained; held keys and toggles start inactive.";
     Ok(picked.map(|(i, _)| rows[i]))
 }
 
-fn choose(ui: &mut impl Ui, title: &str, options: &[String]) -> Result<Option<usize>> {
+fn choose(ui: &mut impl Screen, title: &str, options: &[String]) -> Result<Option<usize>> {
     choose_at(ui, title, options, 0)
 }
 
@@ -16161,7 +16182,7 @@ fn switch_command(
 }
 /// The command line as a [`Ui`] for [`switch_command`]: lines on stderr, no keys (Ctrl+C stops).
 struct Cli(String);
-impl Ui for Cli {
+impl Screen for Cli {
     fn draw(&mut self, text: &str) -> Result<()> {
         let line = text.lines().next().unwrap_or_default();
         if line != self.0 {
@@ -16174,12 +16195,16 @@ impl Ui for Cli {
         std::thread::sleep(Duration::from_millis(250));
         Ok(None)
     }
+}
+impl Devices for Cli {
     fn learn(&mut self) -> Result<Option<Control>> {
         Err("unavailable here".into())
     }
     fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
         crate::gamepad::xbox_link(Path::new("/sys"))
     }
+}
+impl Host for Cli {
     fn run(&mut self, args: &[&str]) -> Result<String> {
         crate::gamepad::run_program()(args)
     }
@@ -18747,7 +18772,7 @@ fn pad_labels(control: Control, current: &[Mapping], context: u8) -> Vec<String>
 }
 
 fn choose_at(
-    ui: &mut impl Ui,
+    ui: &mut impl Screen,
     title: &str,
     options: &[String],
     initial: usize,
@@ -18757,7 +18782,7 @@ fn choose_at(
 /// v7.7 ticket 229: `question`: a confirmation (Cancel / Delete, Yes / Back, Keep / Replace …): it never
 /// opens on a remembered row: on its first row, or, when that is a risky "Yes …", on its
 /// safe answer (Cancel, Back, No, Keep). Its caller says it is one.
-fn question(ui: &mut impl Ui, title: &str, options: &[String]) -> Result<Option<usize>> {
+fn question(ui: &mut impl Screen, title: &str, options: &[String]) -> Result<Option<usize>> {
     // A risky "Yes …" first opens on the safe row instead; otherwise the first row.
     let safe = match options.first() {
         Some(first) if first.starts_with("Yes") => options
@@ -18773,7 +18798,7 @@ fn question(ui: &mut impl Ui, title: &str, options: &[String]) -> Result<Option<
     pick(ui, title, options, safe, false)
 }
 fn pick(
-    ui: &mut impl Ui,
+    ui: &mut impl Screen,
     title: &str,
     options: &[String],
     initial: usize,
@@ -18784,7 +18809,7 @@ fn pick(
 const DETAILS_CHROME_ROWS: usize = 8;
 
 /// Cut the title to leave room for up to five options. A one-row pane shows the option alone.
-fn fitted_title(ui: &impl Ui, title: &str, options: usize) -> String {
+fn fitted_title(ui: &impl Screen, title: &str, options: usize) -> String {
     let pane_rows = ui.height().saturating_sub(DETAILS_CHROME_ROWS);
     if pane_rows <= 1 {
         return String::new();
@@ -18804,7 +18829,7 @@ fn fitted_title(ui: &impl Ui, title: &str, options: usize) -> String {
     }
 }
 /// A row is cut at the pane's edge, so a long line goes on over indented rows.
-fn wrapped_rows(ui: &impl Ui, lines: &[String]) -> Vec<String> {
+fn wrapped_rows(ui: &impl Screen, lines: &[String]) -> Vec<String> {
     (lines.iter())
         .flat_map(|line| {
             let mut parts = crate::screen::wrap(line, ui.width().saturating_sub(9));
@@ -18819,7 +18844,7 @@ fn wrapped_rows(ui: &impl Ui, lines: &[String]) -> Vec<String> {
 /// "`see` (`count`)" lists `every` one per line (as Install's "See every change"), then asks again.
 /// The answer is a row of `options`; nothing is picked from the list.
 fn question_listing(
-    ui: &mut impl Ui,
+    ui: &mut impl Screen,
     title: &str,
     see: &str,
     every: &[String],
@@ -18857,7 +18882,7 @@ fn back_label(label: &str) -> bool {
 /// [`pick`]; with `star`, F (or f) answers (row, true): star or unstar it (v7.8 ticket 18).
 /// v7.8 ticket 52: `refresh` gives the rows' labels again each turn; used only when it gives
 /// as many rows, so the cursor stays on the same row.
-fn pick_inner<U: Ui>(
+fn pick_inner<U: Screen>(
     ui: &mut U,
     title: &str,
     options: &[String],
@@ -19331,7 +19356,7 @@ fn action_row_label(mapping: &Mapping) -> Option<String> {
         _ => None,
     }
 }
-/// v7.7 ticket 206: a list's name for [`Ui::rows_left`]: its title's first line up to the
+/// v7.7 ticket 206: a list's name for [`Screen::rows_left`]: its title's first line up to the
 /// first `(`, `:` or `.`, so a count or value in the title doesn't make it a new list.
 fn list_name(title: &str) -> String {
     let line = title.lines().next().unwrap_or_default();
