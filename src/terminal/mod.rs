@@ -5872,7 +5872,11 @@ impl Terminal {
                 "record Wispr Flow's push-to-talk shortcut in 8 System → Hold to talk".into(),
             );
         }
-        if !(self.flow_running)().map_err(stage("check Wispr Flow"))? {
+        if !self
+            .dictation
+            .running()
+            .map_err(stage("check Wispr Flow"))?
+        {
             return Err("Wispr Flow is not running".into());
         }
         let keys = config
@@ -7501,7 +7505,7 @@ impl Terminal {
     fn poll_button_devices(&mut self) -> Result<()> {
         // An unverified Akai keeps its mappings inactive, but other devices can run.
         let running = self.wanted_run
-            && !self.flow_pending
+            && !self.dictation.pending()
             && !self.detecting
             && !self.configuring
             && (!self.suspended || (self.at_menu && !self.context_verified));

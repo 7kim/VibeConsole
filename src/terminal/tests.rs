@@ -20135,7 +20135,7 @@ fn tell_agent_waits_for_focus_review_and_never_replays_a_release() {
         mappings::load_config(&ui.path).unwrap().mappings[0].action,
         tell
     );
-    ui.flow_running = || Ok(true);
+    ui.dictation.fake_running(|| Ok(true));
     ui.context_verified = true;
     ui.run_mappings = ui.context_mappings(&config.mappings);
     ui.reload_keyboard().unwrap();
