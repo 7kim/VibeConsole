@@ -19945,11 +19945,11 @@ fn spoken_feedback_says_switched_on_phrases_through_spd_say() {
     ui.tick().unwrap();
     assert_eq!(said(&ui), ["Paused"]);
     // The next one waits 1.5 s after the last ended; a fresh queue skips the wait here.
-    ui.speech = crate::status::Speech::default();
+    ui.speaker.skip_gap();
     ui.error = "keyboard output: /home/u/secret prompt text".into();
     ui.tick().unwrap();
     assert_eq!(said(&ui)[1], "Error: keyboard output");
-    ui.speech = crate::status::Speech::default();
+    ui.speaker.skip_gap();
     let before = ui.alert_states();
     ui.agent_states = vec![("claude".into(), "w".into(), AgentState::NeedsInput)];
     ui.rumble_since(&before);
