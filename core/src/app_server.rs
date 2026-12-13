@@ -8,6 +8,7 @@
 //! exits leaves its agent not-running, and the next start resumes the saved thread.
 use crate::Result;
 use crate::codex_probe::{self, LIMIT, Tokens};
+use crate::status::AgentState;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -224,7 +225,7 @@ fn turn_events(
                 let id = message["params"]["turn"]["id"].as_str();
                 *turn = id.filter(|id| valid_thread(id)).map(str::to_owned);
                 let _ = std::fs::remove_file(failed_path(&dir, &agent));
-                "thinking"
+                AgentState::Thinking
             }
             Some(CLOSED) => {
                 shared.running.store(false, Ordering::SeqCst);
@@ -249,8 +250,8 @@ fn turn_events(
                     ));
                 }
                 match message["params"]["turn"]["status"].as_str() {
-                    Some("completed") => "finished",
-                    Some("interrupted") => "idle",
+                    Some("completed") => AgentState::Finished,
+                    Some("interrupted") => AgentState::Idle,
                     Some("failed") => {
                         let marked =
                             crate::actions::write_atomic(&failed_path(&dir, &agent), "failed\n");
@@ -259,14 +260,14 @@ fn turn_events(
                                 "app-server agent {agent}: {TURN_FAILED}; not shown on Live: {e}"
                             ));
                         }
-                        "idle"
+                        AgentState::Idle
                     }
                     status => {
                         crate::note(format_args!(
                             "app-server agent {agent}: turn/completed: the turn ended {}",
                             status.unwrap_or("without a status")
                         ));
-                        "idle"
+                        AgentState::Idle
                     }
                 }
             }
@@ -1293,7 +1294,7 @@ mod tests {
     #[test]
     fn a_closed_server_leaves_the_agent_not_running() {
         let dir = folder("app-server-closed");
-        crate::status::write_in(&dir, "cx", "thinking").unwrap();
+        crate::status::write_in(&dir, "cx", crate::status::AgentState::Thinking).unwrap();
         std::fs::write(failed_path(&dir, "cx"), "failed\n").unwrap();
         let socket = socket_path(&dir, "cx");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -1450,7 +1451,7 @@ mod tests {
         for agent in ["cx", "cy"] {
             std::fs::write(thread_path(&dir, agent), "t-9\n").unwrap();
             std::fs::write(socket_path(&dir, agent), "").unwrap();
-            crate::status::write_in(&dir, agent, "thinking").unwrap();
+            crate::status::write_in(&dir, agent, crate::status::AgentState::Thinking).unwrap();
         }
         let (sink, from) = answers(r#"{"id":5,"result":{}}"#);
         stale(&sink, r#"{"id":3,"result":{}}"#); // late turn/start reply
@@ -1501,7 +1502,7 @@ mod tests {
         for agent in ["ra", "rb"] {
             std::fs::write(thread_path(&dir, agent), "t-9\n").unwrap();
             std::fs::write(socket_path(&dir, agent), "").unwrap();
-            crate::status::write_in(&dir, agent, "idle").unwrap();
+            crate::status::write_in(&dir, agent, crate::status::AgentState::Idle).unwrap();
             let child = Command::new("sleep").arg("60").spawn().unwrap();
             let s = stand_in(&dir, child, recorded(&[]), None, &Sink::default());
             s.shared.closed.store(false, Ordering::SeqCst); // its reader never ends
@@ -1572,7 +1573,7 @@ mod tests {
         let dir = folder("app-server-owner");
         std::fs::write(thread_path(&dir, "cz"), "t-9\n").unwrap();
         std::fs::write(socket_path(&dir, "cz"), "").unwrap();
-        crate::status::write_in(&dir, "cz", "idle").unwrap();
+        crate::status::write_in(&dir, "cz", crate::status::AgentState::Idle).unwrap();
         let child = Command::new("sleep").arg("60").spawn().unwrap();
         let pid = child.id();
         let session = stand_in(&dir, child, recorded(&[]), None, &Sink::default());

@@ -599,9 +599,10 @@ impl<'a> Obj<'a> {
     /// An object with exactly the four busy states as keys, in `status::BUSY` order.
     fn states(&self, key: &str) -> Result<Obj<'a>> {
         let states = self.obj(key)?;
-        states.only(&crate::status::BUSY)?;
-        for state in crate::status::BUSY {
-            states.get(state)?;
+        let words = crate::status::BUSY.map(crate::status::AgentState::as_str);
+        states.only(&words)?;
+        for word in words {
+            states.get(word)?;
         }
         Ok(states)
     }
@@ -674,7 +675,7 @@ fn settings(config: &Config) -> Value {
         "seen_7_7": look.seen_moved,
         "start_flow": config.start_flow,
         "env": pairs_json(&config.env),
-        "spoken": look.spoken,
+        "spoken": look.spoken.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
         "flow_shortcut": config.flow_shortcut,
         "tmux_app": config.tmux_app,
         "dictation": config.dictation.word(),
@@ -699,10 +700,10 @@ fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
     let spoken = if at.int::<u64>("version")? >= 2 {
         (at.list("spoken")?.iter())
             .map(|word| {
-                word.as_str()
-                    .filter(|w| crate::status::SPOKEN.iter().any(|(s, _)| s == w))
-                    .map(str::to_owned)
-                    .ok_or_else(|| at.err("spoken", "unknown spoken feedback"))
+                (word
+                    .as_str()
+                    .and_then(|w| w.parse::<crate::status::Spoken>().ok()))
+                .ok_or_else(|| at.err("spoken", "unknown spoken feedback"))
             })
             .collect::<Result<Vec<_>>>()?
     } else {
@@ -1720,7 +1721,7 @@ impl Lights {
             let states = at.states("states")?;
             let mut out = [crate::status::Rgb::Off; 4];
             for (slot, state) in out.iter_mut().zip(BUSY) {
-                *slot = rgb(&states, state)?;
+                *slot = rgb(&states, state.as_str())?;
             }
             Ok(crate::status::RgbSet {
                 rest: rgb(at, "rest")?,
@@ -1748,7 +1749,7 @@ impl Lights {
         let mpk_states = mpk.states("states")?;
         let mut states = [(crate::status::Tempo::Off, crate::status::Octave::Off); 4];
         for (slot, state) in states.iter_mut().zip(BUSY) {
-            let s = mpk_states.obj(state)?;
+            let s = mpk_states.obj(state.as_str())?;
             s.only(&["tempo", "octave"])?;
             *slot = (s.pick("tempo", &TEMPOS)?, s.pick("octave", &OCTAVES)?);
         }
@@ -1793,7 +1794,7 @@ impl Lights {
                     let levels = d.states("brightness")?;
                     let mut out = [0; 4];
                     for (slot, state) in out.iter_mut().zip(BUSY) {
-                        *slot = levels.int(state)?;
+                        *slot = levels.int(state.as_str())?;
                     }
                     out
                 };
@@ -1813,11 +1814,11 @@ impl Lights {
         let mut ps5_patterns = [("", crate::status::Light::Off, crate::status::Rumble::Off); 4];
         let mut keyboard = [crate::status::Light::Off; 4];
         for (i, state) in BUSY.iter().enumerate() {
-            let x = xbox_states.obj(state)?;
+            let x = xbox_states.obj(state.as_str())?;
             x.only(&["light", "rumble", "brightness"])?;
             xbox_patterns[i] = (x.pick("light", &LIGHTS)?, x.pick("rumble", &RUMBLES)?);
             brightness[i] = x.int("brightness")?;
-            let p = ps5_states.obj(state)?;
+            let p = ps5_states.obj(state.as_str())?;
             p.only(&["colour", "light", "rumble"])?;
             let colours = COLOURS.map(|c| (c, c));
             ps5_patterns[i] = (
@@ -1825,7 +1826,7 @@ impl Lights {
                 p.pick("light", &LIGHTS)?,
                 p.pick("rumble", &RUMBLES)?,
             );
-            keyboard[i] = key_states.pick(state, &crate::status::KEYBOARD_LIGHTS)?;
+            keyboard[i] = key_states.pick(state.as_str(), &crate::status::KEYBOARD_LIGHTS)?;
         }
         let mut keyboard_leds = [false; 4];
         for (i, led) in keys.list("leds")?.iter().enumerate() {
@@ -2808,11 +2809,11 @@ mod tests {
         assert_eq!(mappings::load_config(&path).unwrap().look.theme, "Dracula");
         // v7.9 ticket 44: the spoken feedback switched on round-trips; a v1 file has none.
         let mut spoken = config.clone();
-        spoken.look.spoken = vec!["pause".into(), "input".into()];
+        spoken.look.spoken = vec![crate::status::Spoken::Pause, crate::status::Spoken::Input];
         mappings::save_config(&path, &spoken).unwrap();
         assert_eq!(
             mappings::load_config(&path).unwrap().look.spoken,
-            ["pause", "input"]
+            [crate::status::Spoken::Pause, crate::status::Spoken::Input]
         );
         let mut v1: Value =
             serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
