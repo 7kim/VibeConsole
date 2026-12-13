@@ -920,9 +920,9 @@ pub struct Look {
     pub agent_model: String,
     /// v7.8 ticket 47: how Install agents installs (agents.json v2; older files: Auto).
     pub agent_installer: Installer,
-    /// v7.9 ticket 44 (settings.json v2): the spoken feedback switched on, `status::SPOKEN`
+    /// v7.9 ticket 44 (settings.json v2): the spoken feedback switched on, saved as their
     /// words; empty (all off) by default and in older files.
-    pub spoken: Vec<String>,
+    pub spoken: Vec<crate::status::Spoken>,
     /// Why a saved value was replaced by its default while loading; never saved.
     pub notice: Option<String>,
 }
@@ -3982,7 +3982,7 @@ fn parse_device_lights(
         let [name, l, r] = &next("xbox-pattern")?[..] else {
             return Err("expected xbox-pattern state/light/rumble".into());
         };
-        if name != state {
+        if name != state.as_str() {
             return Err(format!("xbox-pattern {state} expected, found {name}").into());
         }
         p.xbox[i] = (light(l)?, rumble(r)?);
@@ -3991,7 +3991,7 @@ fn parse_device_lights(
         let [name, c, l, r] = &next("ps5-pattern")?[..] else {
             return Err("expected ps5-pattern state/colour/light/rumble".into());
         };
-        if name != state {
+        if name != state.as_str() {
             return Err(format!("ps5-pattern {state} expected, found {name}").into());
         }
         let colour = COLOURS.iter().find(|x| **x == c).ok_or(format!(
@@ -4009,7 +4009,7 @@ fn parse_device_lights(
             let [name, l] = &next("keyboard-pattern")?[..] else {
                 return Err("expected keyboard-pattern state/light".into());
             };
-            if name != state {
+            if *name != state.as_str() {
                 return Err(format!("keyboard-pattern {state} expected, found {name}").into());
             }
             p.keyboard[i] = keyboard_light(l)?;
@@ -4326,7 +4326,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
             let ["light-pattern", name, tempo, octave] = fields.as_slice() else {
                 return Err("expected light-pattern state/tempo/octave".into());
             };
-            if name != state {
+            if *name != state.as_str() {
                 return Err(format!("light-pattern {state} expected, found {name}").into());
             }
             let tempo = crate::status::TEMPOS
