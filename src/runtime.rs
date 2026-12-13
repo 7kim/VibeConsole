@@ -1146,6 +1146,16 @@ fn checklist(
         };
         out.push(row(mark, "Dictation app", dictation.into()));
     }
+    // v7.9 ticket 45: red not ready, yellow almost, green ready.
+    let free = first("Keyboard-free");
+    if !free.is_empty() {
+        let mark = match free {
+            f if f.starts_with("ready") => "🟢",
+            f if f.starts_with("almost") => "🟡",
+            _ => "🔴",
+        };
+        out.push(row(mark, "Keyboard-free", free.into()));
+    }
     // Keyboard lights and RGB: what is available, by name.
     let group = |prefixes: &[&str]| -> Vec<(String, bool, String)> {
         lines
@@ -1610,6 +1620,26 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     )
                 }
             ));
+            // v7.9 ticket 45: working without a keyboard, from the saved config and the pads.
+            out.push(
+                match crate::mappings::load_config(&crate::mappings::config_path()?) {
+                    Ok(config) => {
+                        // Scanned only (read from /sys, never grabbed).
+                        let devices = vibeconsole_core::button_devices::scan().unwrap_or_default();
+                        let here = KeyboardFree {
+                            gamepad: controllers.as_deref().is_ok_and(|p| !p.is_empty()),
+                            button_device: (config.button_devices.iter())
+                                .any(|id| devices.iter().any(|d| d.matches(id))),
+                            dictation: out.iter().any(|l| {
+                                l.starts_with("Dictation app") && l.ends_with("(running)")
+                            }),
+                            speech: crate::mappings::executable_on_path(&path, "spd-say"),
+                        };
+                        keyboard_free_line(&config, here)
+                    }
+                    Err(e) => format!("Keyboard-free: unavailable: config: {e}"),
+                },
+            );
             // v7.8 ticket 08: a checklist by default; every line with --all.
             match flags {
                 [] => println!(
@@ -1710,6 +1740,107 @@ fn controllers_line(controllers: std::result::Result<&[ControllerConnection], &S
             .join(", "),
     };
     format!("Xbox controllers: {report}")
+}
+
+/// v7.9 ticket 45: what the Keyboard-free line reads from this machine now.
+#[derive(Clone, Copy, Default)]
+struct KeyboardFree {
+    gamepad: bool,
+    /// A saved button device is plugged in.
+    button_device: bool,
+    /// The dictation app Hold to talk drives is running.
+    dictation: bool,
+    /// `spd-say` is on PATH.
+    speech: bool,
+}
+
+/// v7.9 ticket 45: whether the user can work without a keyboard, from the saved config and
+/// what is here now (nothing else is guessed). Not ready when a basic is missing, almost when
+/// an extra is, ready otherwise; always the login-screen note. Only Default's assignments
+/// count: a profile's work only while its app is in front. A button device's keys are
+/// swallowed, never assigned (ticket 40), so only a gamepad confirms, cancels and pauses.
+fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> String {
+    use crate::actions::Action;
+    let mapped = |action: Action| config.mappings.iter().any(|m| m.action == action);
+    let gamepad = here.gamepad;
+    let click = config.mappings.iter().any(|m| {
+        m.action == Action::Shortcut
+            && crate::mappings::gamepad_context(m.context)
+            && m.keys.iter().any(|k| k == "MouseLeft")
+    });
+    let basics = [
+        (
+            gamepad || here.button_device,
+            "a gamepad or button device",
+            "a gamepad or button device",
+        ),
+        (gamepad, "confirm and cancel (A, B)", "confirm and cancel"),
+        (
+            gamepad,
+            "pause and panic (View + Menu)",
+            "pause and panic (View + Menu)",
+        ),
+    ];
+    let talk = match (mapped(Action::HoldToTalk), here.dictation) {
+        (true, true) => Ok("Hold to talk"),
+        (true, false) => Err("Hold to talk (the dictation app isn't running)"),
+        (false, _) => Err("Hold to talk"),
+    };
+    let spoken = match (config.look.spoken.is_empty(), here.speech) {
+        (false, true) => Ok("spoken feedback"),
+        (false, false) => Err("spoken feedback (spd-say not found)"),
+        (true, _) => Err("spoken feedback"),
+    };
+    let pointer = gamepad && config.xbox_mouse.iter().any(|s| s.side().is_some()) && click;
+    let extras = [
+        talk,
+        if pointer {
+            Ok("pointer and click")
+        } else {
+            Err("pointer and click")
+        },
+        if mapped(Action::Answer) {
+            Ok("answer agents")
+        } else {
+            Err("answer agents")
+        },
+        spoken,
+    ];
+    let mut ready = Vec::new();
+    let mut missing = Vec::new();
+    for (ok, yes, no) in basics {
+        if ok {
+            ready.push(yes)
+        } else {
+            missing.push(no)
+        }
+    }
+    let basic_missing = !missing.is_empty();
+    for extra in extras {
+        match extra {
+            Ok(name) => ready.push(name),
+            Err(name) => missing.push(name),
+        }
+    }
+    let state = match (basic_missing, missing.is_empty()) {
+        (true, _) => "not ready",
+        (false, false) => "almost",
+        (false, true) => "ready",
+    };
+    let mut parts = Vec::new();
+    if !missing.is_empty() {
+        parts.push(format!("missing: {}", missing.join(" · ")));
+    }
+    if !ready.is_empty() {
+        let list = ready.join(" · ");
+        parts.push(if missing.is_empty() {
+            list
+        } else {
+            format!("ready: {list}")
+        });
+    }
+    parts.push("note: the login screen after a reboot still needs a keyboard or auto-login".into());
+    format!("Keyboard-free: {state}: {}", parts.join(" · "))
 }
 
 /// v7.9 ticket 106: doctor's line for the app Hold to talk drives.
@@ -1951,6 +2082,124 @@ mod tests {
         );
         assert!(rows(false).is_empty());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// v7.9 ticket 45: the Keyboard-free line, from the saved config and connected gamepads,
+    /// in `doctor --all` and as a checklist row: not ready, almost or ready, with the login note.
+    #[test]
+    fn doctor_keyboard_free_line_says_not_ready_almost_or_ready() {
+        use crate::actions::Action;
+        use crate::mappings::{Config, Mapping, MouseStick};
+        use vibeconsole_core::Control;
+        let note = "note: the login screen after a reboot still needs a keyboard or auto-login";
+        let row = |line: String| {
+            (checklist(&[line], &None, Ok(&[])).into_iter())
+                .find(|r| r.split_whitespace().nth(1) == Some("Keyboard-free"))
+                .unwrap()
+        };
+        let nothing = KeyboardFree::default();
+        let pad = KeyboardFree {
+            gamepad: true,
+            ..nothing
+        };
+        // Nothing to press: not ready, with every basic and extra named.
+        let empty = keyboard_free_line(&Config::default(), nothing);
+        assert_eq!(
+            empty,
+            format!(
+                "Keyboard-free: not ready: missing: a gamepad or button device · confirm and cancel · pause and panic (View + Menu) · Hold to talk · pointer and click · answer agents · spoken feedback · {note}"
+            )
+        );
+        assert!(
+            row(empty).starts_with("🔴 Keyboard-free"),
+            "red when not ready"
+        );
+        // A gamepad gives the basics; the extras are still missing: almost.
+        let almost = keyboard_free_line(&Config::default(), pad);
+        assert_eq!(
+            almost,
+            format!(
+                "Keyboard-free: almost: missing: Hold to talk · pointer and click · answer agents · spoken feedback · ready: a gamepad or button device · confirm and cancel (A, B) · pause and panic (View + Menu) · {note}"
+            )
+        );
+        assert!(
+            row(almost).starts_with("🟡 Keyboard-free"),
+            "yellow when almost"
+        );
+        // Everything set in Default, the dictation app running and spd-say found: ready.
+        let mut config = Config::default();
+        let map = |action| {
+            let mut m = Mapping::new(Control::button(0), "F12", "tap").unwrap();
+            m.action = action;
+            m
+        };
+        config.mappings.push(map(Action::HoldToTalk));
+        config.mappings.push(map(Action::Answer));
+        let mut click = Mapping::new(Control::button(1), "MouseLeft", "tap").unwrap();
+        click.context = crate::mappings::xbox_context(1, 1);
+        config.mappings.push(click.clone());
+        config.xbox_mouse[0] = MouseStick::Left;
+        config.look.spoken = vec![crate::status::Spoken::Input];
+        let all = KeyboardFree {
+            gamepad: true,
+            dictation: true,
+            speech: true,
+            ..nothing
+        };
+        let ready = keyboard_free_line(&config, all);
+        assert_eq!(
+            ready,
+            format!(
+                "Keyboard-free: ready: a gamepad or button device · confirm and cancel (A, B) · pause and panic (View + Menu) · Hold to talk · pointer and click · answer agents · spoken feedback · {note}"
+            )
+        );
+        assert!(
+            row(ready).starts_with("🟢 Keyboard-free"),
+            "green when ready"
+        );
+        // Set up but not usable now: the dictation app closed, no spd-say.
+        let line = keyboard_free_line(&config, pad);
+        assert!(
+            line.starts_with("Keyboard-free: almost: missing: Hold to talk (the dictation app isn't running) · spoken feedback (spd-say not found) · ready:"),
+            "{line}"
+        );
+        // No pointer without a gamepad, a click only in a profile, or a silenced click.
+        let line = keyboard_free_line(
+            &config,
+            KeyboardFree {
+                gamepad: false,
+                ..all
+            },
+        );
+        assert!(line.contains("missing: a gamepad or button device · confirm and cancel · pause and panic (View + Menu) · pointer and click ·"), "{line}");
+        let mut profiled = config.clone();
+        profiled.mappings.retain(|m| m != &click);
+        profiled.profiles.push(crate::mappings::Profile {
+            name: "Editor".into(),
+            apps: vec![],
+            mappings: vec![click.clone()],
+        });
+        assert!(keyboard_free_line(&profiled, all).contains("missing: pointer and click"));
+        let mut silenced = config.clone();
+        for m in &mut silenced.mappings {
+            if m == &click {
+                m.action = Action::Nothing;
+            }
+        }
+        assert!(keyboard_free_line(&silenced, all).contains("missing: pointer and click"));
+        // A plugged-in button device counts as a device but can't confirm, cancel or pause.
+        let line = keyboard_free_line(
+            &Config::default(),
+            KeyboardFree {
+                button_device: true,
+                ..nothing
+            },
+        );
+        assert!(
+            line.starts_with("Keyboard-free: not ready: missing: confirm and cancel · pause and panic (View + Menu) ·")
+                && line.contains("ready: a gamepad or button device ·"),
+            "{line}"
+        );
     }
 
     /// v7.9 ticket 106: doctor names the dictation app and whether it's running.
