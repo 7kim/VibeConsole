@@ -13707,9 +13707,12 @@ fn saving_a_held_step_offers_to_hold_every_pad_that_runs_it() {
     let path = dir.join("mappings.tsv");
     let (a, b) = (Control::note(2, 5).unwrap(), Control::note(2, 6).unwrap());
     let run = || Action::Sequence(vec![Step::Run("off".into())]);
+    // v7.9 ticket 98: a saved pad label is never used as the name on an unverified program.
+    let mut labelled = Mapping::new_action(a, mappings::Input::Pad, run()).unwrap();
+    labelled.label = "Bank A Pad 1".into();
     let config = mappings::Config {
         step_sequences: vec![("off".into(), vec![Step::Keys(vec!["F1".into()])])],
-        mappings: vec![Mapping::new_action(a, mappings::Input::Pad, run()).unwrap()],
+        mappings: vec![labelled],
         profiles: vec![mappings::Profile {
             name: "Firefox".into(),
             apps: vec!["firefox".into()],
@@ -13736,6 +13739,15 @@ fn saving_a_held_step_offers_to_hold_every_pad_that_runs_it() {
     save_step_sequence(&mut ui, &path, &held).unwrap();
     assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
     assert_eq!(config_bytes(&path), before);
+    let asked = (ui.screens.iter())
+        .find(|s| s.contains("Hold every pad that runs it"))
+        .unwrap();
+    assert!(
+        asked.contains("unverified)")
+            && asked.contains("in profile Firefox")
+            && !asked.contains("Bank A Pad"),
+        "{asked}"
+    );
 
     // A blocked save: nothing changes, the stage is named.
     block_saves(&path);

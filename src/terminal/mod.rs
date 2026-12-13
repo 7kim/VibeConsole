@@ -12097,10 +12097,8 @@ fn store_step_sequence(
     let library = config.step_sequences.clone();
     let unheld = |m: &Mapping| !m.risky && mappings::held_run(&library, &m.action).is_some();
     let program = ui.program();
-    let runner_name = |m: &Mapping| {
-        m.learned_name(program.as_ref())
-            .unwrap_or_else(|| m.control.label())
-    };
+    // v7.9 ticket 98: named like the uses list (ticket 55), from the verified program only.
+    let runner_name = |m: &Mapping| m.uses_name(program.as_ref());
     let mut runners = (config.mappings.iter().filter(|m| unheld(m)))
         .map(runner_name)
         .collect::<Vec<_>>();
