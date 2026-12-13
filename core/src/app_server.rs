@@ -40,6 +40,28 @@ const TURN_FAILED: &str = "turn/completed: the turn failed";
 fn failed_path(dir: &Path, agent: &str) -> PathBuf {
     dir.join(format!("failed-{agent}"))
 }
+/// v7.9 ticket 145: the method of the server request waiting on the agent, until it's
+/// settled or its turn or connection ends.
+fn waiting_path(dir: &Path, agent: &str) -> PathBuf {
+    dir.join(format!("waiting-{agent}"))
+}
+/// v7.9 ticket 145: the method of a request VibeConsole answered `cancel` at stop, until the
+/// agent's next turn starts.
+fn cancelled_path(dir: &Path, agent: &str) -> PathBuf {
+    dir.join(format!("cancelled-{agent}"))
+}
+/// A request's method as Live may show it: a plain method name, else "a server request".
+fn method_name(method: Option<&str>) -> String {
+    method
+        .filter(|m| {
+            !m.is_empty()
+                && m.len() <= 80
+                && m.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
+        })
+        .unwrap_or("a server request")
+        .to_owned()
+}
 /// v7.9 ticket 153: the agent's last turn, numbers only: the thread's token total at its end
 /// (Codex's `tokenUsage.total` counts the whole thread, 5 Dec) and its duration in ms, each
 /// "?" when the turn didn't report it. Gone with the connection, like the state.
@@ -70,6 +92,19 @@ pub fn turn_notes(dir: &Path, agent: &str) -> Vec<String> {
     }
     if failed_path(dir, agent).exists() {
         notes.push(TURN_FAILED.into());
+    }
+    let method = |path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|m| method_name(Some(m.trim())))
+    };
+    if let Some(m) = method(waiting_path(dir, agent)) {
+        notes.push(format!(
+            "waiting: {m}; answer it in Codex's terminal (Go to)"
+        ));
+    }
+    if let Some(m) = method(cancelled_path(dir, agent)) {
+        notes.push(format!("{m}: VibeConsole answered cancel at stop"));
     }
     notes
 }
@@ -158,6 +193,7 @@ pub fn kept(text: &str) -> Option<Value> {
         "params",
         json!({
             "threadId": params["threadId"],
+            "requestId": params["requestId"],
             "turn": turn(&params["turn"]),
             "tokenUsage": {"total": numbers(&params["tokenUsage"]["total"])},
         })
@@ -201,6 +237,21 @@ impl FilterNull for Value {
     }
 }
 
+/// Ticket 145: the server requests left open for Codex's terminal, by id: the id and method.
+type Pending = BTreeMap<String, (Value, String)>;
+/// Live's waiting note: the method of the oldest request still open, or none.
+fn show_waiting(waiting: &Path, pending: &Pending, agent: &str) {
+    let oldest = pending.values().next();
+    let Some((_, method)) = oldest else {
+        let _ = std::fs::remove_file(waiting);
+        return;
+    };
+    if let Err(e) = crate::actions::write_atomic(waiting, &format!("{method}\n")) {
+        crate::note(format_args!(
+            "app-server agent {agent}: {method}: not shown on Live: {e}"
+        ));
+    }
+}
 /// What a notification does to the agent's state: `turn/started` thinking; `turn/completed`
 /// finished (completed), idle (interrupted, failed, or another status, noted naming its stage).
 /// A failed turn is marked for Live ([`turn_notes`]) until the next `turn/started`; every
@@ -217,7 +268,42 @@ fn turn_events(
     let mut tokens = None;
     move |message| {
         let mut turn = shared.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pending = shared
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let waiting = waiting_path(&dir, &agent);
+        // Ticket 145: a server request stays open for Codex's terminal (Go to); Live names the
+        // oldest one still open.
+        if let Some(id) = message.get("id") {
+            pending.insert(
+                id.to_string(),
+                (id.clone(), method_name(message["method"].as_str())),
+            );
+            show_waiting(&waiting, &pending, &agent);
+            if let Err(e) = crate::status::write_in(&dir, &agent, AgentState::NeedsInput) {
+                crate::note(format_args!(
+                    "app-server agent {agent}: state needs-input: {e}"
+                ));
+            }
+            return;
+        }
         let state = match message["method"].as_str() {
+            Some("serverRequest/resolved") => {
+                let id = message["params"]["requestId"].to_string();
+                if pending.remove(&id).is_none() {
+                    return;
+                }
+                show_waiting(&waiting, &pending, &agent);
+                if !pending.is_empty() {
+                    return;
+                }
+                if shared.running.load(Ordering::SeqCst) {
+                    AgentState::Thinking
+                } else {
+                    AgentState::Idle
+                }
+            }
             Some("thread/tokenUsage/updated") => {
                 tokens = message["params"]["tokenUsage"]["total"]["totalTokens"].as_u64();
                 return;
@@ -227,11 +313,14 @@ fn turn_events(
                 let id = message["params"]["turn"]["id"].as_str();
                 *turn = id.filter(|id| valid_thread(id)).map(str::to_owned);
                 let _ = std::fs::remove_file(failed_path(&dir, &agent));
+                let _ = std::fs::remove_file(cancelled_path(&dir, &agent));
                 AgentState::Thinking
             }
             Some(CLOSED) => {
                 shared.running.store(false, Ordering::SeqCst);
                 *turn = None;
+                pending.clear();
+                let _ = std::fs::remove_file(&waiting);
                 crate::status::forget_in(&dir, &agent);
                 let _ = std::fs::remove_file(failed_path(&dir, &agent));
                 let _ = std::fs::remove_file(last_turn_path(&dir, &agent));
@@ -241,6 +330,8 @@ fn turn_events(
             Some("turn/completed") => {
                 shared.running.store(false, Ordering::SeqCst);
                 *turn = None;
+                pending.clear();
+                let _ = std::fs::remove_file(&waiting);
                 let word = |n: Option<u64>| n.map_or("?".into(), |n| n.to_string());
                 let ms = message["params"]["turn"]["durationMs"].as_u64();
                 let numbers = format!("{} {}\n", word(tokens), word(ms));
@@ -295,7 +386,7 @@ fn turn(
     if running.swap(true, Ordering::SeqCst) {
         return Err("turn/start: a turn is running; nothing was sent".into());
     }
-    // A reply that came after its call gave up, or a request no one answered (ticket 145).
+    // A reply that came after its call gave up.
     while from.try_recv().is_ok() {}
     let params = json!({"threadId": thread, "input": [{"type": "text", "text": text}]});
     let sent = codex_probe::call(
@@ -369,6 +460,8 @@ struct Shared {
     running: AtomicBool,
     /// The running turn's id, from `turn/started`.
     turn: Mutex<Option<String>>,
+    /// Ticket 145: the server request left open for Codex's terminal: its id and method.
+    pending: Mutex<Pending>,
     /// The reader ended (the server exited or the connection broke); nothing more is written.
     closed: AtomicBool,
 }
@@ -469,6 +562,8 @@ fn start(
     }
     // A socket left by an earlier run: only this process starts this agent's server.
     let _ = std::fs::remove_file(&socket);
+    // Ticket 145: a waiting note from an earlier run names no request of this server.
+    let _ = std::fs::remove_file(waiting_path(dir, agent));
     let mut child = program
         .args(["app-server", "--listen", &url])
         .current_dir(folder)
@@ -517,7 +612,21 @@ fn start(
             let _ = child.kill();
             let _ = child.wait();
             let _ = std::fs::remove_file(&socket);
-            Err(error)
+            // Ticket 145: a request during the start is left unanswered; the error names it.
+            let open = std::mem::take(
+                &mut *shared
+                    .pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            let _ = std::fs::remove_file(waiting_path(dir, agent));
+            match open.into_values().next() {
+                Some((_, method)) => {
+                    crate::status::forget_in(dir, agent);
+                    Err(format!("{error}; codex asked for {method} during the start").into())
+                }
+                None => Err(error),
+            }
         }
     }
 }
@@ -572,6 +681,42 @@ fn stop(sessions: BTreeMap<String, Session>, kill_after: Duration) -> Vec<(Strin
     let mut sessions: Vec<_> = sessions.into_iter().collect();
     let since = Instant::now();
     for (agent, s) in &mut sessions {
+        // Ticket 145: a request still open (the terminal didn't settle it) is answered cancel,
+        // never accept, and Live says so until the next turn starts.
+        // ponytail: a terminal answer still in flight may get this cancel too; Codex drops a
+        // reply for a request it already resolved, but Live then says cancel.
+        let open = std::mem::take(
+            &mut *s
+                .shared
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let _ = std::fs::remove_file(waiting_path(&s.dir, agent));
+        let alive = matches!(s.child.try_wait(), Ok(None));
+        let cancelled = alive && !open.is_empty();
+        for (id, method) in open.into_values().filter(|_| alive) {
+            let reply = if method.ends_with("/requestApproval") {
+                json!({"id": id, "result": {"decision": "cancel"}})
+            } else {
+                json!({"id": id, "error": {"code": -32000, "message": "cancelled by VibeConsole"}})
+            };
+            match codex_probe::send(&mut s.to, &reply, &method) {
+                Ok(()) => {
+                    let marked = crate::actions::write_atomic(
+                        &cancelled_path(&s.dir, agent),
+                        &format!("{method}\n"),
+                    );
+                    if let Err(e) = marked {
+                        errors.push((
+                            agent.clone(),
+                            format!("{method}: answered cancel; not shown on Live: {e}"),
+                        ));
+                    }
+                }
+                Err(e) => errors.push((agent.clone(), e.to_string())),
+            }
+        }
         let turn = s
             .shared
             .turn
@@ -589,7 +734,7 @@ fn stop(sessions: BTreeMap<String, Session>, kill_after: Duration) -> Vec<(Strin
         if !matches!(s.child.try_wait(), Ok(None)) {
             continue;
         }
-        // A late reply or an unanswered request would read as the interrupt's answer.
+        // A late reply would read as the interrupt's answer.
         while s.from.try_recv().is_ok() {}
         s.next_id += 1;
         let params = json!({"threadId": s.thread, "turnId": turn});
@@ -604,7 +749,10 @@ fn stop(sessions: BTreeMap<String, Session>, kill_after: Duration) -> Vec<(Strin
             &mut tokens,
             wait,
         );
-        if let Err(e) = sent {
+        // A cancelled approval ends the turn itself (seen 4 Dec), so the interrupt may find none.
+        if let Err(e) = sent
+            && !cancelled
+        {
             errors.push((agent.clone(), e.to_string()));
         }
     }
@@ -663,7 +811,7 @@ impl Write for Frames {
 }
 
 /// Connect to `socket` and upgrade to WebSocket. A thread reads the messages, each through
-/// [`kept`]: replies and requests (with an `id`) arrive on the receiver, notifications go to
+/// [`kept`]: replies arrive on the receiver; notifications and server requests go to
 /// `notify`, and last [`CLOSED`] when the connection ends.
 pub fn connect(
     socket: &Path,
@@ -710,7 +858,8 @@ pub fn connect(
             };
             let Some(message) = kept(&text) else { continue };
             drop(text);
-            if message.get("id").is_none() {
+            // Notifications and server requests (ticket 145) go to `notify`; replies to calls.
+            if message.get("id").is_none() || message.get("method").is_some() {
                 notify(message);
             } else if tx.send(Ok(message.to_string())).is_err() {
                 break;
@@ -1492,6 +1641,175 @@ mod tests {
             );
             assert_eq!(saved_thread(&dir, agent).as_deref(), Some("t-9"));
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 145: a server request sets needs-input and names its method on Live, and
+    /// stays open: nothing is sent back and it never reaches a call's reply. Its command never
+    /// passes the filter. serverRequest/resolved (the terminal answered it) settles it.
+    #[test]
+    fn a_waiting_request_shows_needs_input_and_stays_open() {
+        let secret = "SECRET-rm-rf";
+        let dir = folder("app-server-request");
+        let socket = socket_path(&dir, "cx");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let lines = [
+            r#"{"method":"turn/started","params":{"threadId":"t-9","turn":{"id":"u1","status":"inProgress"}}}"#.to_owned(),
+            format!(r#"{{"id":0,"method":"item/commandExecution/requestApproval","params":{{"threadId":"t-9","turnId":"u1","command":"{secret}"}}}}"#),
+        ];
+        let (said, heard) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                .unwrap();
+            for line in lines {
+                stream
+                    .write_all(&frame(0x1, line.as_bytes(), false))
+                    .unwrap();
+            }
+            // Anything the client sends back while the request is open.
+            let out = Mutex::new(stream.try_clone().unwrap());
+            stream
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let _ = said.send(read_message(&mut stream, &out).ok().flatten());
+            stream
+        });
+        let shared = Arc::new(Shared::default());
+        let mut events = turn_events(dir.clone(), "cx".into(), shared.clone());
+        let (_to, from) = connect(
+            &socket,
+            LIMIT,
+            turn_events(dir.clone(), "cx".into(), shared.clone()),
+        )
+        .unwrap();
+        let since = Instant::now();
+        while state(&dir) != "needs-input" && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state(&dir), "needs-input");
+        assert_eq!(
+            turn_notes(&dir, "cx"),
+            [
+                "waiting: item/commandExecution/requestApproval; answer it in Codex's terminal (Go to)"
+            ]
+        );
+        assert_eq!(heard.recv().unwrap(), None, "nothing is sent back");
+        let _stream = server.join().unwrap();
+        assert!(
+            from.try_recv().is_err(),
+            "a request never reaches a call's reply"
+        );
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                assert!(
+                    !std::fs::read_to_string(&path).unwrap().contains(secret),
+                    "{path:?}"
+                );
+            }
+        }
+        // Another request's answer settles nothing; this one's does.
+        let resolved = |id: u32| {
+            kept(&format!(r#"{{"method":"serverRequest/resolved","params":{{"threadId":"t-9","requestId":{id}}}}}"#)).unwrap()
+        };
+        shared.running.store(true, Ordering::SeqCst); // the turn VibeConsole sent
+        events(kept(r#"{"id":2,"method":"item/fileChange/requestApproval","params":{}}"#).unwrap());
+        events(resolved(9));
+        assert_eq!(state(&dir), "needs-input");
+        events(resolved(2));
+        assert_eq!(state(&dir), "needs-input", "request 0 is still open");
+        assert_eq!(
+            turn_notes(&dir, "cx"),
+            [
+                "waiting: item/commandExecution/requestApproval; answer it in Codex's terminal (Go to)"
+            ]
+        );
+        events(resolved(0));
+        assert_eq!(state(&dir), "thinking");
+        assert!(turn_notes(&dir, "cx").is_empty());
+        // Settled with no turn running: idle, never a thinking nothing clears.
+        shared.running.store(false, Ordering::SeqCst);
+        events(kept(r#"{"id":4,"method":"item/tool/requestUserInput","params":{}}"#).unwrap());
+        events(resolved(4));
+        assert_eq!(state(&dir), "idle");
+        // A method name that isn't a plain name is never shown as it came.
+        events(kept(r#"{"id":1,"method":"x\u001b[2J; rm","params":{}}"#).unwrap());
+        assert_eq!(state(&dir), "needs-input");
+        assert_eq!(
+            turn_notes(&dir, "cx"),
+            ["waiting: a server request; answer it in Codex's terminal (Go to)"]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v7.9 ticket 145: a request still open at stop is answered `cancel` (an approval's
+    /// decision; any other request an error), before the turn's interrupt, and Live says so
+    /// until the next turn starts. No reply ever carries accept.
+    #[test]
+    fn an_open_request_is_answered_cancel_at_stop() {
+        let dir = folder("app-server-cancel-request");
+        let (sink, from) = answers(r#"{"id":5,"result":{}}"#);
+        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        let cx = stand_in(&dir, child, from, Some("u1"), &sink);
+        cx.shared.pending.lock().unwrap().insert(
+            "0".into(),
+            (json!(0), "item/commandExecution/requestApproval".into()),
+        );
+        let errors = stop(
+            BTreeMap::from([("cx".to_owned(), cx)]),
+            Duration::from_millis(300),
+        );
+        assert_eq!(errors, []);
+        let bytes = sink.0.lock().unwrap().clone();
+        let sent: Vec<Value> = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<Value>()
+            .map(|v| v.unwrap())
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                json!({"id": 0, "result": {"decision": "cancel"}}),
+                json!({"id": 5, "method": "turn/interrupt", "params": {"threadId": "t-9", "turnId": "u1"}}),
+            ]
+        );
+        assert!(!String::from_utf8_lossy(&bytes).contains("accept"));
+        assert_eq!(
+            turn_notes(&dir, "cx"),
+            ["item/commandExecution/requestApproval: VibeConsole answered cancel at stop"]
+        );
+        let mut events = turn_events(dir.clone(), "cx".into(), Arc::new(Shared::default()));
+        events(
+            kept(r#"{"method":"turn/started","params":{"threadId":"t-9","turn":{"id":"u2"}}}"#)
+                .unwrap(),
+        );
+        assert!(turn_notes(&dir, "cx").is_empty());
+
+        // Any other request: an error reply, never a decision.
+        let (sink, from) = answers(r#"{"id":5,"result":{}}"#);
+        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        let cx = stand_in(&dir, child, from, None, &sink);
+        (cx.shared.pending.lock().unwrap())
+            .insert("3".into(), (json!(3), "item/tool/requestUserInput".into()));
+        assert_eq!(
+            stop(
+                BTreeMap::from([("cx".to_owned(), cx)]),
+                Duration::from_millis(300)
+            ),
+            []
+        );
+        let sent: Value = serde_json::from_slice(&sink.0.lock().unwrap()).unwrap();
+        assert_eq!(
+            sent,
+            json!({"id": 3, "error": {"code": -32000, "message": "cancelled by VibeConsole"}})
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
