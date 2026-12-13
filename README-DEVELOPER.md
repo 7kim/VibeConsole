@@ -23,7 +23,7 @@ This guide describes **v7**, the terminal edition. `vibeconsole --version` names
 | Path | What it holds |
 |---|---|
 | `core/` | Library crate `vibeconsole-core`: MIDI (`midir`), gamepad (`gilrs`), keyboard state machine, mappings and config, actions, status sources, Akai feedback, motion, recording |
-| `src/` | The `vibeconsole` binary: CLI (`main.rs`), runtime and login service (`runtime.rs`), terminal UI and its scripted menu tests (`terminal.rs`) |
+| `src/` | The `vibeconsole` binary: CLI (`main.rs`), runtime and login service (`runtime.rs`), terminal UI and its scripted menu tests (`terminal/`) |
 | `extension/` | GNOME Shell extension: window state, minimize/close/restore, focused app for app profiles |
 | `scripts/` | `install.sh` (build, stop, install, restart service), PTY and installation checks |
 | `assets/devices/` | Blender scripts and renders of the 3D device models used by the v8 app |
