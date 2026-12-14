@@ -826,9 +826,21 @@ fn stop(sessions: BTreeMap<String, Session>, kill_after: Duration) -> Vec<(Strin
         let _ = std::fs::remove_file(waiting_path(&s.dir, agent));
         let alive = matches!(s.child.try_wait(), Ok(None));
         let cancelled = alive && !open.is_empty();
+        let turn = s
+            .shared
+            .turn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         for (id, method) in open.into_values().filter(|_| alive) {
             let reply = if method.ends_with("/requestApproval") {
                 json!({"id": id, "result": {"decision": "cancel"}})
+            } else if method == "item/tool/requestUserInput" && turn.is_some() {
+                // Ticket 316: ToolRequestUserInputResponse with no answers, what Codex's TUI
+                // sends for an unanswered question (rust-v0.177.4, codex-rs/tui/src/bottom_pane/
+                // request_user_input/mod.rs); the model goes on without one, so only when the
+                // turn's interrupt follows (its id known). Never an answer.
+                json!({"id": id, "result": {"answers": {}}})
             } else {
                 json!({"id": id, "error": {"code": -32000, "message": "cancelled by VibeConsole"}})
             };
@@ -848,12 +860,6 @@ fn stop(sessions: BTreeMap<String, Session>, kill_after: Duration) -> Vec<(Strin
                 Err(e) => errors.push((agent.clone(), e.to_string())),
             }
         }
-        let turn = s
-            .shared
-            .turn
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
         let Some(turn) = turn else {
             if s.shared.running.load(Ordering::SeqCst) {
                 let e = "turn/interrupt: the turn hasn't reported its id yet; not interrupted";
@@ -2016,8 +2022,9 @@ mod tests {
     }
 
     /// v7.9 ticket 145: a request still open at stop is answered `cancel` (an approval's
-    /// decision; any other request an error), before the turn's interrupt, and Live says so
-    /// until the next turn starts. No reply ever carries accept.
+    /// decision; ticket 316: a question no answers; any other request an error), before the
+    /// turn's interrupt, and Live says so until the next turn starts. No reply ever carries
+    /// accept.
     #[test]
     fn an_open_request_is_answered_cancel_at_stop() {
         let dir = folder("app-server-cancel-request");
@@ -2057,24 +2064,39 @@ mod tests {
         );
         assert!(turn_notes(&dir, "cx").is_empty());
 
-        // Any other request: an error reply, never a decision.
-        let (sink, from) = answers(r#"{"id":5,"result":{}}"#);
-        let child = Command::new("sleep").arg("60").spawn().unwrap();
-        let cx = stand_in(&dir, child, from, None, &sink);
-        (cx.shared.pending.lock().unwrap())
-            .insert("3".into(), (json!(3), "item/tool/requestUserInput".into()));
-        assert_eq!(
+        // Ticket 316: a question gets Codex's own no-answer reply (ToolRequestUserInputResponse
+        // with no answers, as its TUI sends when one times out), only when the turn's interrupt
+        // follows; with no turn id yet, or any other request, an error reply, never a decision.
+        let error =
+            json!({"id": 3, "error": {"code": -32000, "message": "cancelled by VibeConsole"}});
+        let interrupt = json!({"id": 5, "method": "turn/interrupt", "params": {"threadId": "t-9", "turnId": "u1"}});
+        for (method, turn, replies) in [
+            (
+                "item/tool/requestUserInput",
+                Some("u1"),
+                vec![
+                    json!({"id": 3, "result": {"answers": {}}}),
+                    interrupt.clone(),
+                ],
+            ),
+            ("item/tool/requestUserInput", None, vec![error.clone()]),
+            ("mcpServer/elicitation/request", None, vec![error.clone()]),
+        ] {
+            let (sink, from) = answers(r#"{"id":5,"result":{}}"#);
+            let child = Command::new("sleep").arg("60").spawn().unwrap();
+            let cx = stand_in(&dir, child, from, turn, &sink);
+            (cx.shared.pending.lock().unwrap()).insert("3".into(), (json!(3), method.into()));
             stop(
                 BTreeMap::from([("cx".to_owned(), cx)]),
-                Duration::from_millis(300)
-            ),
-            []
-        );
-        let sent: Value = serde_json::from_slice(&sink.0.lock().unwrap()).unwrap();
-        assert_eq!(
-            sent,
-            json!({"id": 3, "error": {"code": -32000, "message": "cancelled by VibeConsole"}})
-        );
+                Duration::from_millis(300),
+            );
+            let bytes = sink.0.lock().unwrap().clone();
+            let sent: Vec<Value> = serde_json::Deserializer::from_slice(&bytes)
+                .into_iter::<Value>()
+                .map(|v| v.unwrap())
+                .collect();
+            assert_eq!(sent, replies, "{method} {turn:?}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
