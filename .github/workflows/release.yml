@@ -62,7 +62,7 @@ jobs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
       appimage: ${{ steps.meta.outputs.appimage }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - id: meta
         name: Read the version and tag
         env:
@@ -103,7 +103,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       # The Rust version mise.toml pins; the build itself runs in a Debian 12 container.
       - uses: ./.github/actions/setup-rust
         with:
@@ -137,7 +137,7 @@ jobs:
     outputs:
       glibc: ${{ steps.pack.outputs.glibc }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       # The Rust version mise.toml pins, and the ALSA and udev libraries the build links.
       - uses: ./.github/actions/setup-rust
         with:
@@ -204,7 +204,7 @@ jobs:
       GLIBC: ${{ needs.appimage.outputs.glibc }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # every tag and commit, for the notes
       - uses: actions/download-artifact@v8
