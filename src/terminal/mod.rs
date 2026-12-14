@@ -395,7 +395,7 @@ trait Devices {
     }
     /// v7.9 ticket 32: the hard-press meter: `on` starts listening (presses fire nothing),
     /// off stops; `next_hit` gives each new pad or key press's velocity.
-    fn meter_mode(&mut self, _on: bool) -> Result<()> {
+    fn meter_mode(&mut self, _on: bool, _device: Option<&str>) -> Result<()> {
         Ok(())
     }
     fn next_hit(&mut self) -> Result<Option<u8>> {
@@ -3859,6 +3859,7 @@ impl Terminal {
             4 => vec![(
                 "Devices · each connected device and its own checks".into(),
                 vec![
+                    one("Hard-press level".into(), Some(SETTING + 15)),
                     head("Akai MPK mini 3"),
                     one("/prog-select".into(), Some(10)),
                     one("/program-name".into(), Some(14)),
@@ -10973,8 +10974,11 @@ impl Devices for Terminal {
     fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
         crate::gamepad::xbox_link(std::path::Path::new("/sys"))
     }
-    fn meter_mode(&mut self, on: bool) -> Result<()> {
+    fn meter_mode(&mut self, on: bool, device: Option<&str>) -> Result<()> {
         if on {
+            if self.device.as_deref() != device {
+                return Err("MIDI device: restart VibeConsole to use the selected device before calibrating".into());
+            }
             if self.input.is_none() && !self.scripted() {
                 self.input = Some(self.open_input()?);
             }
@@ -13730,7 +13734,7 @@ fn hard_level_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
     let device = config.midi_active.clone().unwrap_or_else(|| "Akai".into());
     let level = config.hard_level();
-    ui.meter_mode(true)?;
+    ui.meter_mode(true, config.midi_active.as_deref())?;
     let mut hits = Vec::new();
     let done = loop {
         while let Some(hit) = ui.next_hit()? {
@@ -13756,7 +13760,7 @@ fn hard_level_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
             _ => {}
         }
     };
-    ui.meter_mode(false)?;
+    ui.meter_mode(false, config.midi_active.as_deref())?;
     if !done {
         return Ok(());
     }
@@ -22256,7 +22260,7 @@ fn learn_target(
         });
         let title = match hard_hit {
             Some((velocity, level)) => format!(
-                "{}: which press? You hit it at {velocity}, at or above the hard-press level {level} (Settings › Hard-press level).",
+                "{}: which press? You hit it at {velocity}, at or above the hard-press level {level} (5 Devices › Hard-press level).",
                 control.label()
             ),
             None => format!("{}: which pull?", control.label()),

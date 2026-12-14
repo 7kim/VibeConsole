@@ -4268,7 +4268,8 @@ fn a_walk_of_the_tabs_opens_every_old_command_and_settings_row() {
     // v7.8 ticket 47: 13 is 3 Agents › Agent installer.
     // v7.9 ticket 33: 16 is 8 System › Hold to talk › Push-to-talk shortcut. Ticket 36: 17 is
     // 3 Agents › My tmux agents are shown in. 18 (ticket 106) is 8 System › Hold to talk › Dictation app.
-    let settings = [0, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 16, 17, 18].map(|row| SETTING + row);
+    let settings =
+        [0, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 18].map(|row| SETTING + row);
     // Each agent, then Add agent, a hooks row per agent tool and Status lights; no prompts,
     // sequences or profiles, so each of those lists is its "New …" row.
     let agents = mappings::load_config(&dir.join("mappings.tsv"))
@@ -13339,6 +13340,23 @@ fn the_hard_press_meter_shows_hits_and_suggests_a_level() {
         "{meter}"
     );
     assert_eq!(config_bytes(&path), before);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn hard_press_meter_requires_the_selected_midi_device_to_be_active() {
+    let (dir, mut ui, _ran, _) = configure_session("meter-midi-device");
+    let path = dir.join("mappings.tsv");
+    let mut config = mappings::load_config(&path).unwrap();
+    config.midi_devices = vec!["Other MIDI".into()];
+    config.midi_active = Some("Other MIDI".into());
+    mappings::save_config(&path, &config).unwrap();
+    let before = config_bytes(&path);
+
+    let error = hard_level_menu(&mut ui, &path).unwrap_err();
+    assert!(error.to_string().contains("restart VibeConsole"));
+    assert_eq!(config_bytes(&path), before);
+    assert!(!ui.detecting);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
