@@ -1,13 +1,13 @@
 # Weekly early warning: things that can break VibeConsole without anyone changing its code.
 #
-# Runs Thursday 23:41 UTC = Friday 03:41 Dubai, so the result is waiting for Friday's 06:07
-# code review and the weekend is free to act on it. GitHub cron is UTC and can start late.
+# Runs Wednesday 23:41 UTC = Thursday 03:41 Dubai, so a fresh result is waiting for Thursday's
+# 06:07 code review and the 09:20 release check. GitHub cron is UTC and can start late.
 # A red run here doesn't block anything; it shows what's coming before it lands on master.
 name: Weekly canary
 
 on:
   schedule:
-    - cron: "41 23 * * 4"
+    - cron: "41 23 * * 3"
   workflow_dispatch:
 
 permissions:
