@@ -125,10 +125,34 @@ pub fn state_dir() -> Result<PathBuf> {
     if let Some(root) = crate::stand_in() {
         return Ok(root.join("runtime/vibeconsole"));
     }
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .ok_or("XDG_RUNTIME_DIR is not set")?;
-    Ok(PathBuf::from(runtime).join("vibeconsole"))
+    // v7.9 ticket 318: every other test (core's, the cli's) gets a folder of its own process,
+    // never the real one: a test can't read or overwrite a running agent's state.
+    // Made fresh and owner-only once per process, so a reused pid reads nothing left behind.
+    // ponytail: left in the temp folder at exit; tests share it, so they use agent names of
+    // their own.
+    #[cfg(any(test, feature = "fakes"))]
+    {
+        static DIR: std::sync::OnceLock<std::result::Result<PathBuf, String>> =
+            std::sync::OnceLock::new();
+        let dir = DIR.get_or_init(|| {
+            use std::os::unix::fs::DirBuilderExt;
+            let process = format!("vibeconsole-state-{}", std::process::id());
+            let dir = std::env::temp_dir().join(process);
+            // Removes a symlink itself, never what it points to.
+            let _ = std::fs::remove_dir_all(&dir);
+            (std::fs::DirBuilder::new().mode(0o700).create(&dir))
+                .map(|()| dir)
+                .map_err(|e| format!("test state folder: {e}"))
+        });
+        return dir.clone().map_err(Into::into);
+    }
+    #[cfg(not(any(test, feature = "fakes")))]
+    {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .ok_or("XDG_RUNTIME_DIR is not set")?;
+        Ok(PathBuf::from(runtime).join("vibeconsole"))
+    }
 }
 
 /// Write a validated state for a caller that already checked the configured agent.

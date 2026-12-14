@@ -29101,3 +29101,31 @@ fn long_lists_show_hidden_rows_above_and_below() {
     assert!(short.lines().count() <= 14 - 8, "{short}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// v7.9 ticket 318: a refresh in tests reads a state folder of this test process, never
+/// `$XDG_RUNTIME_DIR/vibeconsole`, so a test can't read or overwrite a real agent's state.
+#[test]
+fn a_refresh_in_tests_reads_a_temp_state_folder_never_the_real_one() {
+    let dir = crate::status::state_dir().unwrap();
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        assert!(!dir.starts_with(&runtime), "the real state folder: {dir:?}");
+    }
+    assert!(dir.starts_with(std::env::temp_dir()), "{dir:?}");
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700, "owner-only");
+    let (config_dir, mut ui, _ran, _) = configure_session("state-isolated");
+    let path = config_dir.join("mappings.tsv");
+    let mut config = mappings::load_config(&path).unwrap();
+    config.agents = vec![mappings::Agent::new("iso318", "claude", "iso318").unwrap()];
+    mappings::save_config(&path, &config).unwrap();
+    crate::status::write("iso318", AgentState::Idle).unwrap();
+    ui.refresh_agent_states();
+    assert_eq!(
+        ui.agent_states[0].2,
+        AgentState::Idle,
+        "read from the temp folder"
+    );
+    assert!(dir.join("agent-iso318").exists());
+    std::fs::remove_dir_all(config_dir).unwrap();
+}
