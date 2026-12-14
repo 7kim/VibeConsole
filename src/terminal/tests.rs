@@ -7808,8 +7808,11 @@ fn a_pad_deciding_during_a_transition_fires_nothing() {
             .map(|(key, _)| *key)
             .collect::<Vec<_>>()
     };
+    // The session's time moves only when the test moves it: a busy test machine can't
+    // stretch a tap into a hold.
+    let clock = stop_clock(&mut ui);
     let wait = |ui: &mut Terminal, ms: u64| {
-        std::thread::sleep(Duration::from_millis(ms));
+        clock.advance(Duration::from_millis(ms));
         ui.tick().unwrap();
     };
     let send = |ui: &mut Terminal, midi: &midi::FakeMidi, message| {
