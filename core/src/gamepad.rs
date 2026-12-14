@@ -2212,7 +2212,7 @@ fn switch_stages(
     }
     // v7.9 ticket 245: xone bound the interfaces but the controller may not announce itself
     // (no GIP client, seen 10 Dec 2026). Re-enumerate its own USB device, as a replug would.
-    if driver == "xone" && !gip_client(usb, to, &held) {
+    if driver == "xone" && !gip_client(usb, to, &held, ANNOUNCE_TRIES) {
         let devices = usb.parent().unwrap_or(usb).join("devices");
         let mut ports = (held.iter())
             .filter_map(|i| i.split(':').next())
@@ -2223,7 +2223,7 @@ fn switch_stages(
             "{to} holds {} but no controller announced itself; replug the controller{note}",
             held.join(", ")
         );
-        for port in ports {
+        for &port in &ports {
             stage(&format!("re-enumerate USB device {port}"));
             let authorized = devices.join(port).join("authorized");
             let off = std::fs::write(&authorized, "0");
@@ -2235,27 +2235,125 @@ fn switch_stages(
             }
             let _ = run(&["udevadm", "settle", "--timeout=5"]);
         }
-        if !gip_client(usb, to, &held) {
+        if gip_client(usb, to, &held, ANNOUNCE_TRIES) {
             return Ok(format!(
-                "Asked for {driver} (saved), re-enumerated the controller, but {missing}"
+                "Xbox driver switched to {driver} (the controller was re-enumerated so {driver} picked it up){note}"
             ));
         }
+        // v7.9 ticket 296: re-enumerating wasn't enough (13 Dec 2026, CLI and page): switch the
+        // controller's own hub port off and on, as a replug would (the kernel's port `disable`;
+        // power too, on hubs that switch it). Always switched on again.
+        // Every way out is Ok: xone is loaded, bound and saved by now, so a port that can't
+        // be switched is named, never "not switched".
+        let asked = format!("Asked for {driver} (saved)");
+        let mut cycled = Vec::new();
+        for &port in &ports {
+            let Some(dir) = hub_port(&devices, port).filter(|d| d.join("disable").exists()) else {
+                stage(&format!(
+                    "USB port of {port}: no port control here; skipped"
+                ));
+                continue;
+            };
+            let name = dir
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let disable = dir.join("disable");
+            stage(&format!("switch USB port {name} off and on"));
+            if let Err(e) = std::fs::write(&disable, "1") {
+                return Ok(format!(
+                    "{asked}, re-enumerated the controller, but {missing} (its USB port {name} \
+                     couldn't be switched off: {e})"
+                ));
+            }
+            let _ = run(&["udevadm", "settle", "--timeout=5"]);
+            // Off long enough for the controller to notice, as a replug would.
+            std::thread::sleep(PORT_OFF);
+            // Always switched on again: a port left off stays off across a replug.
+            let mut on = std::fs::write(&disable, "0");
+            for _ in 0..2 {
+                if on.is_ok() {
+                    break;
+                }
+                let _ = run(&["udevadm", "settle", "--timeout=5"]);
+                on = std::fs::write(&disable, "0");
+            }
+            if let Err(e) = on {
+                stage(&format!("USB port {name} stays off: {e}"));
+                return Ok(format!(
+                    "{asked}, but its USB port {name} is still switched off ({e}), so a replug \
+                     won't bring the controller back: as root, write 0 to {}, or restart the \
+                     computer",
+                    disable.display()
+                ));
+            }
+            let _ = run(&["udevadm", "settle", "--timeout=5"]);
+            cycled.push((port, name));
+        }
+        if cycled.is_empty() {
+            return Ok(format!(
+                "{asked}, re-enumerated the controller, but {missing}"
+            ));
+        }
+        stage("wait for the controller to announce itself");
+        if !gip_client(usb, to, &held, PORT_TRIES) {
+            // A hub that only disconnects (no power switching) may not see it come back.
+            let gone = (cycled.iter())
+                .filter(|(port, _)| !devices.join(port).exists())
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>();
+            return Ok(match gone.is_empty() {
+                true => format!("{asked}, switched its USB port off and on, but {missing}"),
+                false => format!(
+                    "{asked}, switched its USB port {} off and on, but the controller didn't \
+                     come back on it; replug the controller{note}",
+                    gone.join(", ")
+                ),
+            });
+        }
         return Ok(format!(
-            "Xbox driver switched to {driver} (the controller was re-enumerated so {driver} picked it up){note}"
+            "Xbox driver switched to {driver} (its USB port was switched off and on so {driver} picked the controller up){note}"
         ));
     }
     Ok(format!("Xbox driver switched to {driver}{note}"))
 }
+/// v7.9 ticket 245: tries of 100 ms for the controller to announce itself (2 s); ticket 296:
+/// after its port was switched off and on, 8 s (it enumerates again first). Short in tests.
+const ANNOUNCE_TRIES: u32 = if cfg!(test) { 2 } else { 20 };
+const PORT_TRIES: u32 = if cfg!(test) { 2 } else { 80 };
+/// v7.9 ticket 296: how long the controller's port stays off before it is switched on again.
+const PORT_OFF: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 0 } else { 1000 });
+/// v7.9 ticket 296: the hub port a USB device (`3-4.1`, or `3-4` on a root hub) is plugged
+/// into, under `devices` (/sys/bus/usb/devices): `3-4:1.0/3-4-port1`, `3-0:1.0/usb3-port4`.
+pub fn hub_port(devices: &std::path::Path, device: &str) -> Option<std::path::PathBuf> {
+    let (hub, port) = match device.rsplit_once('.') {
+        Some((hub, port)) => (hub.to_owned(), port),
+        None => {
+            let (bus, port) = device.split_once('-')?;
+            (format!("{bus}-0"), port)
+        }
+    };
+    if !port.chars().all(|c| c.is_ascii_digit()) || port.is_empty() {
+        return None;
+    }
+    let name = match hub.strip_suffix("-0") {
+        Some(bus) => format!("usb{bus}-port{port}"),
+        None => format!("{hub}-port{port}"),
+    };
+    Some(devices.join(format!("{hub}:1.0")).join(name))
+}
 /// v7.9 ticket 245: whether a GIP client (`gip0/gip0.0`) sits under any of these interfaces of
-/// `driver` in `usb` (/sys/bus/usb/drivers), waiting up to 2 s for the controller to announce.
-fn gip_client(usb: &std::path::Path, driver: &str, interfaces: &[String]) -> bool {
+/// `driver` in `usb` (/sys/bus/usb/drivers), waiting up to `tries` × 100 ms to announce.
+fn gip_client(usb: &std::path::Path, driver: &str, interfaces: &[String], tries: u32) -> bool {
     let gip = |dir: &std::path::Path| {
         (std::fs::read_dir(dir).into_iter().flatten().flatten())
             .filter(|e| e.file_name().to_string_lossy().starts_with("gip"))
             .map(|e| e.path())
             .collect::<Vec<_>>()
     };
-    for _ in 0..20 {
+    for _ in 0..tries {
         let found = interfaces.iter().any(|i| {
             gip(&usb.join(driver).join(i)).iter().any(|adapter| {
                 (gip(adapter).iter()).any(|c| {
@@ -5530,6 +5628,189 @@ mod tests {
         let now = std::fs::read_to_string(device.join("authorized")).unwrap();
         assert_eq!(now, "untouched");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// v7.9 ticket 296: xone bound both interfaces and the re-enumeration brought no GIP client
+    /// (seen 13 Dec 2026, CLI and page). The controller's hub port is switched off and on, as
+    /// a replug would; a controller that announces itself only then (late) is reported held,
+    /// one that never does says so and asks for a replug. Every stage is logged first.
+    #[test]
+    fn xone_silent_after_re_enumerating_power_cycles_its_hub_port() {
+        let root = std::env::temp_dir().join(format!("vibeconsole-296-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (etc, usb, devices) = (root.join("etc"), root.join("usb"), root.join("devices"));
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::create_dir_all(devices.join("3-4.1")).unwrap();
+        std::fs::write(devices.join("3-4.1/authorized"), "1\n").unwrap();
+        let port = devices.join("3-4:1.0/3-4-port1");
+        let other_port = devices.join("3-4:1.0/3-4-port2");
+        for dir in [&port, &other_port] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("disable"), "0\n").unwrap();
+        }
+        let interfaces = ["3-4.1:1.0", "3-4.1:1.1"];
+        // The stand-in kernel: xone_wired takes both interfaces (adapter gip0); the controller
+        // announces itself (gip0.0) only after its port was off, when `announces`. `breaks`:
+        // while the port is off, "on" can't be written, or the controller leaves for good.
+        let switch = |announces: bool, breaks: Option<&str>| {
+            let _ = std::fs::remove_dir_all(&usb);
+            for dir in ["xone-wired", "xpad"] {
+                std::fs::create_dir_all(usb.join(dir)).unwrap();
+            }
+            for interface in interfaces {
+                std::fs::write(usb.join("xpad").join(interface), "").unwrap();
+            }
+            let disable = port.join("disable");
+            let (kernel, mut was_off, mut ran) = (usb.clone(), false, Vec::new());
+            let mut stub = |args: &[&str]| -> crate::Result<String> {
+                let now = std::fs::read_to_string(&disable).unwrap_or_default();
+                ran.push(format!("{} (port off {})", args.join(" "), now.trim()));
+                if args == ["modprobe", "xone_wired"] {
+                    for interface in interfaces {
+                        std::fs::create_dir_all(kernel.join("xone-wired").join(interface)).unwrap();
+                    }
+                    std::fs::create_dir_all(kernel.join("xone-wired/3-4.1:1.0/gip0")).unwrap();
+                }
+                if now.trim() == "1" {
+                    match breaks {
+                        Some("on") => {
+                            std::fs::remove_file(&disable).unwrap();
+                            std::fs::create_dir(&disable).unwrap();
+                        }
+                        Some("gone") => {
+                            let _ = std::fs::remove_dir_all(devices.join("3-4.1"));
+                        }
+                        _ => {}
+                    }
+                }
+                was_off |= now.trim() == "1";
+                if announces && was_off && now.trim() == "0" {
+                    std::fs::create_dir_all(kernel.join("xone-wired/3-4.1:1.0/gip0/gip0.0"))
+                        .unwrap();
+                }
+                Ok(String::new())
+            };
+            let mut stages = Vec::new();
+            let done = switch_driver(
+                "xone",
+                &etc,
+                &usb,
+                "xpad 1 0 - Live\n",
+                true,
+                &mut stub,
+                &mut |line| stages.push(line.to_owned()),
+            )
+            .unwrap();
+            (done, ran, stages)
+        };
+
+        // Late: only the port switched off and on brings the controller back.
+        let (done, ran, stages) = switch(true, None);
+        assert_eq!(
+            done,
+            "Xbox driver switched to xone (its USB port was switched off and on so xone picked \
+             the controller up)"
+        );
+        assert_eq!(
+            ran[ran.len() - 2..],
+            [
+                "udevadm settle --timeout=5 (port off 1)",
+                "udevadm settle --timeout=5 (port off 0)",
+            ]
+        );
+        assert!(
+            stages.contains(
+                &"Xbox driver switch to xone: switch USB port 3-4-port1 off and on".into()
+            ),
+            "{stages:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(other_port.join("disable")).unwrap(),
+            "0\n",
+            "only the controller's own port"
+        );
+
+        // Times out: still no controller after the port came back; the port is on again.
+        let (done, _, stages) = switch(false, None);
+        assert!(
+            done.starts_with("Asked for xone (saved), switched its USB port off and on, but ")
+                && done.contains("no controller announced itself; replug the controller"),
+            "{done}"
+        );
+        assert_eq!(std::fs::read_to_string(port.join("disable")).unwrap(), "0");
+        assert!(
+            (stages.last().unwrap()).starts_with("Xbox driver switch to xone: read back: Asked"),
+            "{stages:?}"
+        );
+
+        // The controller doesn't come back on the port (a hub that only disconnects): named.
+        let (done, _, _) = switch(false, Some("gone"));
+        assert!(
+            done.contains("switched its USB port 3-4-port1 off and on, but the controller didn't come back on it; replug the controller"),
+            "{done}"
+        );
+        std::fs::create_dir_all(devices.join("3-4.1")).unwrap();
+
+        // "On" can't be written: still Ok (xone is saved), retried, and the port is named as
+        // still off with how to switch it on; never "replug", which wouldn't help.
+        let (done, ran, _) = switch(false, Some("on"));
+        assert!(
+            done.starts_with(
+                "Asked for xone (saved), but its USB port 3-4-port1 is still switched off"
+            ) && done.contains("write 0 to")
+                && !done.contains("replug the controller"),
+            "{done}"
+        );
+        let off = ran
+            .iter()
+            .position(|r| r.ends_with("(port off 1)"))
+            .unwrap();
+        let settles = (ran[off..].iter())
+            .filter(|r| r.starts_with("udevadm"))
+            .count();
+        assert_eq!(settles, 3, "one after off, then two retries: {ran:?}");
+        std::fs::remove_dir(port.join("disable")).unwrap();
+        std::fs::write(port.join("disable"), "0\n").unwrap();
+
+        // "Off" can't be written: still Ok, the port named.
+        std::fs::remove_file(port.join("disable")).unwrap();
+        std::fs::create_dir(port.join("disable")).unwrap();
+        let (done, _, _) = switch(false, None);
+        assert!(
+            done.starts_with("Asked for xone (saved), re-enumerated the controller, but")
+                && done.contains("its USB port 3-4-port1 couldn't be switched off"),
+            "{done}"
+        );
+
+        // No port control (a hub without it): skipped and named, nothing written.
+        std::fs::remove_dir_all(devices.join("3-4:1.0")).unwrap();
+        let (done, _, stages) = switch(false, None);
+        assert!(done.contains("no controller announced itself"), "{done}");
+        assert!(
+            stages.contains(
+                &"Xbox driver switch to xone: USB port of 3-4.1: no port control here; skipped"
+                    .into()
+            ),
+            "{stages:?}"
+        );
+        assert!(!devices.join("3-4:1.0").exists(), "nothing created");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The hub port behind a USB device: `3-4.1` is port 1 of hub `3-4`; `3-4` is port 4 of
+    /// root hub `usb3` (both shapes read from this machine's /sys, 14 Dec 2026).
+    #[test]
+    fn a_usb_device_names_its_hub_port() {
+        let devices = std::path::Path::new("/sys/bus/usb/devices");
+        assert_eq!(
+            hub_port(devices, "3-4.1"),
+            Some(devices.join("3-4:1.0/3-4-port1"))
+        );
+        assert_eq!(
+            hub_port(devices, "3-4"),
+            Some(devices.join("3-0:1.0/usb3-port4"))
+        );
+        assert_eq!(hub_port(devices, "usb3"), None);
     }
 
     /// v7.9 ticket 243: after a switch the new driver's /sys folder is read back. When it holds

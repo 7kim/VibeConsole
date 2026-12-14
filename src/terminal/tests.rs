@@ -259,6 +259,8 @@ struct Script {
     /// v7.9 ticket 243: a working switch leaves the controller gone this long before the
     /// new driver holds it (the script's clock: one second per key).
     switch_after: Option<Duration>,
+    /// v7.9 ticket 296: what the root side of a pkexec driver switch prints (its read-back).
+    switch_said: Option<&'static str>,
     arrives: Option<(Duration, &'static str)>,
     /// v7.9 ticket 32: the learning press was hard: (velocity, level).
     hard_hit: Option<(u8, u8)>,
@@ -447,6 +449,9 @@ impl Host for Script {
             }
         }
         self.argv.push(args.iter().map(|a| a.to_string()).collect());
+        if let (Some(said), Some(&"pkexec")) = (self.switch_said, args.first()) {
+            return Ok(said.into());
+        }
         if let (Some(answer), ["gsettings", "get", schema, key]) = (self.gsettings, args) {
             return answer(schema, key).ok_or_else(|| "No such key".into());
         }
@@ -11752,20 +11757,34 @@ fn a_driver_switch_waits_drawing_and_answering_keys_then_names_what_it_read_back
     );
 
     // Never comes back: after the bounded wait, names what it read back; no "Switched".
+    // v7.9 ticket 296: the module switch succeeding (the root side's read-back) is not
+    // usable input: the result names both stages, and the journal has it.
     let mut ui = Script {
         keys: switch(&[Down; 10]).into(),
         driver: Some("xpad"),
         switch_works: true,
         switch_after: Some(Duration::from_secs(600)),
+        switch_said: Some("Xbox driver switched to xone\n"),
         ..Default::default()
     };
     settings_menu(&mut ui, &path).unwrap();
     assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
     assert_eq!(waiting(&ui), 10, "a bounded wait");
     let result = (ui.screens.iter())
-        .find(|s| s.contains("Asked for xone, but no driver holds the controller after 10 s"))
+        .find(|s| s.contains("Asked for xone, but the controller has no input device after 10 s"))
         .unwrap_or_else(|| panic!("{:?}", ui.screens));
-    assert!(result.contains("Replug the controller"), "{result}");
+    let result = result.split_whitespace().collect::<Vec<_>>().join(" "); // unwrapped
+    assert!(
+        result.contains("The switch read back: Xbox driver switched to xone.")
+            && result.contains("Replug the controller"),
+        "{result}"
+    );
+    assert!(
+        (ui.journal.iter()).any(|l| l.contains("no input device after 10 s")
+            && l.contains("The switch read back: Xbox driver switched to xone.")),
+        "{:?}",
+        ui.journal
+    );
     assert!(
         !ui.screens.iter().any(|s| s.contains("Switched")),
         "{:?}",
@@ -11784,7 +11803,7 @@ fn a_driver_switch_waits_drawing_and_answering_keys_then_names_what_it_read_back
     assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
     assert!(
         (ui.screens.iter())
-            .any(|s| s.contains("Asked for xone, but no driver holds the controller after 1 s")),
+            .any(|s| s.contains("Asked for xone, but the controller has no input device after 1 s")),
         "{:?}",
         ui.screens
     );

@@ -16299,7 +16299,7 @@ fn run_and_read_back(ui: &mut impl Ui, driver: &str) -> Result<String> {
                 error.to_string()
             }
         ),
-        Ok(_) => {
+        Ok(said) => {
             // v7.9 ticket 243: the controller leaves and may come back on the new driver; the
             // page keeps drawing and reading keys (the session's tick runs in `key`) meanwhile.
             let start = ui.clock();
@@ -16320,18 +16320,25 @@ fn run_and_read_back(ui: &mut impl Ui, driver: &str) -> Result<String> {
                     break (ui.xbox_link().1, ui.clock().saturating_sub(start));
                 }
             };
+            // v7.9 ticket 296: the driver is read from the controller's input device, so
+            // none means no usable input yet, whatever the module switch itself reported.
             let holds = match found {
                 Some(found) if found == driver => None,
-                Some(found) => Some(format!("{found} still holds")),
-                None => Some("no driver holds".into()),
+                Some(found) => Some(format!("{found} still holds the controller")),
+                None => Some("the controller has no input device".into()),
+            };
+            let said = said.trim().trim_end_matches('.');
+            let said = match said.is_empty() {
+                true => String::new(),
+                false => format!(" The switch read back: {said}."),
             };
             match holds {
                 None => {
                     format!("Switched: {driver} holds the controller (read back from the system).")
                 }
                 Some(holds) => format!(
-                    "Asked for {driver}, but {holds} the controller after {} s (read back from \
-                     the system). Replug the controller so {driver} picks it up.",
+                    "Asked for {driver}, but {holds} after {} s (read back from the \
+                     system).{said} Replug the controller so {driver} picks it up.",
                     waited.as_secs()
                 ),
             }
