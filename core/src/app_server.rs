@@ -1360,6 +1360,79 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v7.9 ticket 317 (ticket 145's review fix): a request Codex sends while the start waits
+    /// on initialize is left unanswered, and the start's error names its stage and the method.
+    #[test]
+    fn a_request_during_the_start_is_named_in_its_error() {
+        let dir = folder("app-server-start-request");
+        let socket = socket_path(&dir, "cx");
+        let spawned = dir.join("spawned");
+        // The stand-in program marks its start (after start removed any old socket) and stays.
+        let mut program = Command::new("sh");
+        program.args(["-c", &format!("touch {}; exec sleep 60", spawned.display())]);
+        let server = std::thread::spawn(move || {
+            while !spawned.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                .unwrap();
+            let out = Mutex::new(stream.try_clone().unwrap());
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let initialize = read_message(&mut stream, &out).unwrap().unwrap();
+            assert!(
+                initialize.contains(r#""method":"initialize""#),
+                "{initialize}"
+            );
+            for line in [
+                r#"{"id":0,"method":"item/tool/requestUserInput","params":{"threadId":"t-9","turnId":"u1","itemId":"i1","questions":[],"isBlocking":true}}"#,
+                r#"{"id":1,"error":{"code":-32600,"message":"not logged in"}}"#,
+            ] {
+                stream
+                    .write_all(&frame(0x1, line.as_bytes(), false))
+                    .unwrap();
+            }
+            // Everything the client sends until the start has failed (its reader keeps the
+            // connection open, so a read timeout ends the wait).
+            stream
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let mut sent = Vec::new();
+            while let Ok(Some(message)) = read_message(&mut stream, &out) {
+                sent.push(message);
+            }
+            sent
+        });
+        let error = start(program, "cx", dir.to_str().unwrap(), &dir, &|| false)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            r#"initialize: "codex error -32600"; codex asked for item/tool/requestUserInput during the start"#
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            Vec::<String>::new(),
+            "left unanswered"
+        );
+        assert!(
+            turn_notes(&dir, "cx").is_empty(),
+            "Live keeps no waiting note"
+        );
+        assert!(!socket_path(&dir, "cx").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn state(dir: &Path) -> String {
         std::fs::read_to_string(dir.join("agent-cx"))
             .unwrap_or_default()
