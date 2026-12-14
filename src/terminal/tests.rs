@@ -2022,6 +2022,106 @@ fn guide_hold_on(layer: u8) -> Mapping {
     m
 }
 
+/// v7.9 ticket 315: after the update (a settings.json v7 file), a config whose Xbox button
+/// has only a tap mapped is told once that a hold now locks; a hold mapped, or nothing
+/// mapped, is told nothing; a new config never is.
+#[test]
+fn tap_only_xbox_button_is_told_once_that_a_hold_locks() {
+    let dir = std::env::temp_dir().join(format!("vibeconsole-guide-315-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    // Written as the older build left it, in a folder this process hasn't loaded yet.
+    let before_update = |mappings: Vec<Mapping>, case: usize| {
+        let config = mappings::Config {
+            mappings,
+            ..mappings::Config::default()
+        };
+        mappings::save_config(&path, &config).unwrap();
+        let old = dir.join(format!("case-{case}"));
+        std::fs::create_dir_all(&old).unwrap();
+        for file in vibeconsole_core::config::FILES {
+            if let Ok(text) = std::fs::read_to_string(dir.join(file)) {
+                std::fs::write(old.join(file), text).unwrap();
+            }
+        }
+        let settings = old.join("settings.json");
+        let text = std::fs::read_to_string(&settings).unwrap();
+        let v7 = text
+            .replace(
+                &format!(
+                    "\"version\": {}",
+                    vibeconsole_core::config::SETTINGS_VERSION
+                ),
+                "\"version\": 7",
+            )
+            .replace("\"seen_xbox_lock\": true,", "");
+        assert_ne!(text, v7, "{text}");
+        std::fs::write(&settings, v7).unwrap();
+        old.join("mappings.tsv")
+    };
+    let hold = |layer| Mapping {
+        label: "hold".into(),
+        ..guide_hold_on(layer)
+    };
+    let mut profile_tap = guide_on(1);
+    profile_tap.control =
+        crate::gamepad::with_press(profile_tap.control, crate::gamepad::Press::Double);
+    for (case, (mappings, told)) in [
+        (vec![guide_on(1)], true),
+        (vec![guide_on(1), hold(2)], true), // layer 1's hold still locks
+        (vec![guide_on(1), hold(1)], false),
+        (vec![guide_hold_on(1)], false),
+        (Vec::new(), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = before_update(mappings.clone(), case);
+        let first = xbox_lock_notice_once(&path).unwrap();
+        assert_eq!(first.is_some(), told, "{mappings:?}");
+        if let Some(notice) = first {
+            assert!(
+                notice.contains("hold") && notice.contains("lock"),
+                "{notice}"
+            );
+        }
+        assert!(mappings::load_config(&path).unwrap().look.seen_xbox_lock);
+        assert_eq!(xbox_lock_notice_once(&path).unwrap(), None, "only once");
+    }
+    // A profile's double-tap alone keeps the lock too, unless Default maps the hold there:
+    // the profile takes it.
+    let mut config = mappings::Config::default();
+    config.profiles.push(mappings::Profile {
+        name: "Editor".into(),
+        apps: vec!["org.gnome.TextEditor".into()],
+        mappings: vec![profile_tap],
+    });
+    mappings::save_config(&path, &config).unwrap();
+    assert_eq!(xbox_lock_notice_once(&path).unwrap(), None, "a new config");
+    config.look.seen_xbox_lock = false;
+    mappings::save_config(&path, &config).unwrap();
+    assert!(xbox_lock_notice_once(&path).unwrap().is_some());
+    config.mappings.push(hold(1));
+    config.look.seen_xbox_lock = false;
+    mappings::save_config(&path, &config).unwrap();
+    assert_eq!(
+        xbox_lock_notice_once(&path).unwrap(),
+        None,
+        "Default's hold"
+    );
+    // A value loaded as its default (a newer build's theme) isn't saved over.
+    let path = before_update(vec![guide_on(1)], 9);
+    let settings = path.with_file_name("settings.json");
+    let text = std::fs::read_to_string(&settings).unwrap();
+    let newer = text.replace("\"theme\": \"Tokyo Night\"", "\"theme\": \"Newer Theme\"");
+    assert_ne!(text, newer);
+    std::fs::write(&settings, &newer).unwrap();
+    assert!(xbox_lock_notice_once(&path).unwrap().is_some());
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), newer);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.9 tickets 64 and 118: Review says what Remove brings back for the Xbox button.
 #[test]
 fn saving_the_xbox_button_says_what_remove_brings_back() {

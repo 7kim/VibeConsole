@@ -24319,6 +24319,23 @@ fn what_moved_once(ui: &mut impl Ui, path: &Path) -> Result<Option<usize>> {
     mappings::save_config(path, &config)?;
     Ok(picked)
 }
+/// v7.9 ticket 315: the first start after the update marks it seen (an atomic save; a failed
+/// save tries again next time) and, when the Xbox button's tap is mapped without its hold,
+/// says a hold now locks. A config that loaded a value as its default (`look.notice`) isn't
+/// saved over: it tries again next time.
+fn xbox_lock_notice_once(path: &Path) -> Result<Option<&'static str>> {
+    let mut config = mappings::load_config(path)?;
+    if config.look.seen_xbox_lock {
+        return Ok(None);
+    }
+    config.look.seen_xbox_lock = true;
+    if config.look.notice.is_none() {
+        mappings::save_config(path, &config)?;
+    }
+    Ok(mappings::xbox_tap_keeps_lock(&config).then_some(
+        "Xbox button: holding it 1 s now locks the profile even with its tap mapped; map its hold to turn the lock off",
+    ))
+}
 /// Tabs that start a group: `1 Live │ 2–4 │ 5–7 │ 8–0`.
 const TAB_GROUPS: [usize; 3] = [1, 4, 7];
 
@@ -24551,6 +24568,20 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
     ui.follow_programs = true;
     ui.use_device(&config, &current)?;
     ui.open_gamepad();
+    // v7.9 ticket 315: kept in front of later status notices, as the controller's own is.
+    let lock = match xbox_lock_notice_once(path) {
+        Ok(lock) => lock.map(str::to_owned),
+        Err(error) => Some(format!(
+            "config: {error}; the Xbox lock notice shows next time"
+        )),
+    };
+    if let Some(lock) = lock {
+        ui.notice = match ui.notice.as_str() {
+            "" => lock,
+            ready => format!("{ready} · {lock}"),
+        };
+        ui.xbox_notice = ui.notice.clone();
+    }
     ui.follow_apps = true;
     let xbox = std::mem::take(&mut ui.notice);
     let flow_ready = match ui.startup_flow() {
@@ -24585,7 +24616,13 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
     match what_moved_once(&mut ui, path) {
         Ok(Some(tab)) => ui.tab = tab,
         Ok(None) => {}
-        Err(error) => ui.notice = format!("config: {error}; What moved shows again next time"),
+        // v7.9 ticket 315: after, not over, the start's notices (the Xbox lock one shows once).
+        Err(error) => {
+            ui.notice = format!(
+                "config: {error}; What moved shows again next time · {}",
+                ui.notice
+            )
+        }
     }
     session_loop(&mut ui, path, current)
 }

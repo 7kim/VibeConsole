@@ -17,7 +17,7 @@ pub const VERSION: u64 = 1;
 /// (v7.9 ticket 36) adds `tmux_app`, the app tmux agents are shown in; older files have none.
 /// v5 (v7.9 ticket 106) adds `dictation`, the app Hold to talk drives; older files: Wispr Flow.
 /// v6 (v7.9 ticket 108) adds OpenWhispr to the dictation app choices; v7 (ticket 109) Vocalinux.
-pub const SETTINGS_VERSION: u64 = 7;
+pub const SETTINGS_VERSION: u64 = 8;
 /// v7.7 ticket 209: lights.json's own version: 2 holds the keyboard RGB brightness per
 /// state; a version 1 file's single brightness loads into all four. Ticket 212: 3 holds
 /// `rgb_in_step`; older files load it on (the shipped default). Ticket 237: 4 holds
@@ -683,6 +683,7 @@ fn settings(config: &Config) -> Value {
         "agents_view": if look.agent_cards { "gallery" } else { "table" },
         "share_usage": look.share_usage,
         "seen_7_7": look.seen_moved,
+        "seen_xbox_lock": look.seen_xbox_lock,
         "start_flow": config.start_flow,
         "env": pairs_json(&config.env),
         "spoken": look.spoken.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
@@ -698,6 +699,7 @@ fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
         "agents_view",
         "share_usage",
         "seen_7_7",
+        "seen_xbox_lock",
         "start_flow",
         "env",
         "spoken",
@@ -741,6 +743,8 @@ fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
     }
     look.share_usage = at.bool("share_usage")?;
     look.seen_moved = at.bool("seen_7_7")?;
+    // v7.9 ticket 315: older files start once more after the update, to show its notice.
+    look.seen_xbox_lock = at.int::<u64>("version")? >= 8 && at.bool("seen_xbox_lock")?;
     if !unknown.is_empty() {
         look.notice = Some(format!("settings.json: unknown {}", unknown.join(", ")));
     }
@@ -2123,6 +2127,7 @@ mod tests {
         config.look.agent_cards = true;
         config.look.share_usage = true;
         config.look.seen_moved = false;
+        config.look.seen_xbox_lock = false;
         config.start_flow = false;
         config.env = vec![("EDITOR".into(), "hx".into()), ("A_1".into(), "x y".into())];
         config

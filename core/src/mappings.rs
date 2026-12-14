@@ -217,6 +217,28 @@ pub fn xbox_program(context: u8) -> Option<(u8, u8)> {
         (n / (XBOX_LAYERS - 2) + 1, n % (XBOX_LAYERS - 2) + 3)
     })
 }
+/// v7.9 ticket 315: some program, layer or profile maps the Xbox button's tap or double-tap
+/// but not its hold there, so holding it locks the profile (since ticket 31). A profile takes
+/// the program's hold where it maps none (`overlay`).
+pub fn xbox_tap_keeps_lock(config: &Config) -> bool {
+    use crate::gamepad::{Press, is_guide_press, with_press};
+    let hold_in = |list: &[Mapping], m: &Mapping| {
+        let hold = with_press(m.control, Press::Hold);
+        list.iter()
+            .any(|h| h.context == m.context && h.control == hold)
+    };
+    (std::iter::once(&config.mappings).chain(config.profiles.iter().map(|p| &p.mappings))).any(
+        |list| {
+            list.iter().any(|m| {
+                gamepad_context(m.context)
+                    && is_guide_press(m.control)
+                    && m.control.direction != 2
+                    && !hold_in(list, m)
+                    && !hold_in(&config.mappings, m)
+            })
+        },
+    )
+}
 pub fn gamepad_context(context: u8) -> bool {
     xbox_program(context).is_some()
 }
@@ -954,6 +976,9 @@ pub struct Look {
     pub share_usage: bool,
     /// "What moved in 7.7" was shown; false after loading a v32 or older file.
     pub seen_moved: bool,
+    /// v7.9 ticket 315 (settings.json v8): the start after the update that made a hold of a
+    /// tap-only Xbox button lock has passed; false after loading a v7 or older file.
+    pub seen_xbox_lock: bool,
     /// One of [`AGENT_NAMES`].
     pub default_agent: String,
     /// v7.7 ticket 175: the model Ollama runs when it is the default agent (saved as
@@ -3424,6 +3449,7 @@ impl Config {
                 agent_cards: false,
                 share_usage: false,
                 seen_moved: false,
+                seen_xbox_lock: false,
                 default_agent: String::new(),
                 agent_model: String::new(),
                 agent_installer: Installer::Auto,
@@ -6656,6 +6682,7 @@ mod tests {
                 agent_cards: true,
                 share_usage: true,
                 seen_moved: false,
+                seen_xbox_lock: true,
                 default_agent: "Codex".into(),
                 agent_model: String::new(),
                 agent_installer: Installer::Auto,
