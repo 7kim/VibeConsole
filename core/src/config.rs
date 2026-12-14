@@ -70,7 +70,8 @@ pub const MAPPINGS_VERSION: u64 = 20;
 /// held one, and an empty list in them is refused.
 /// v11 adds `combo_ms`; older files load 50 ms.
 /// v12 (v7.9 ticket 40) adds locally authorized button devices.
-pub const DEVICES_VERSION: u64 = 12;
+/// v13 (v7.9 ticket 301) saves the startup Xbox program; older files start at Program 1.
+pub const DEVICES_VERSION: u64 = 13;
 /// agents.json: v2 (v7.8 ticket 47) adds `agent_installer`; v1 files load Auto. v3 (v7.9
 /// ticket 141) adds host `app-server`; v2 files load unchanged.
 pub const AGENTS_VERSION: u64 = 3;
@@ -844,6 +845,7 @@ fn devices(config: &Config) -> Value {
         "hard_press": config.hard_levels.iter().map(|(d, l)| (d.clone(), json!(l))).collect::<Map<_, _>>(),
         "idle": idle_json(config.idle),
         "program_idle": programs,
+        "xbox_startup_program": config.xbox_startup_program,
         "xbox_programs": config.xbox_names,
         "xbox_mouse": config.xbox_mouse.map(mappings::MouseStick::text),
         "sound_combos": config.sound_combos.iter().map(|c| json!({
@@ -884,6 +886,7 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
         "idle",
         "program_idle",
         "xbox_programs",
+        "xbox_startup_program",
         "xbox_mouse",
         "sound_combos",
         "tuning",
@@ -1090,6 +1093,16 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
     config.idle = idle_settings;
     config.program_idle = program_idle;
     config.xbox_names = xbox_names;
+    config.xbox_startup_program = if version >= 13 {
+        let program: u64 = at.int("xbox_startup_program")?;
+        if (1..=u64::from(mappings::XBOX_PROGRAMS)).contains(&program) {
+            program as u8
+        } else {
+            1
+        }
+    } else {
+        1
+    };
     Ok(())
 }
 
@@ -1969,7 +1982,9 @@ mod tests {
     }
 
     fn before_v12(devices: &mut Value) {
-        devices.as_object_mut().unwrap().remove("button_devices");
+        let devices = devices.as_object_mut().unwrap();
+        devices.remove("button_devices");
+        devices.remove("xbox_startup_program");
     }
 
     fn folder(name: &str) -> PathBuf {

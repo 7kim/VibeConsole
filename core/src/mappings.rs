@@ -889,6 +889,7 @@ pub struct Config {
     pub hard_levels: Vec<(String, u8)>,
     /// The MIDI device the session uses: None is the Akai.
     pub midi_active: Option<String>,
+    pub xbox_startup_program: u8,
     /// v7 ticket 115 (config v24): the Xbox programs' names; empty means "Program N".
     pub xbox_names: [String; XBOX_PROGRAMS as usize],
     /// v7.9 ticket 10 (devices.json v6): the stick each Xbox program moves the pointer with.
@@ -3406,6 +3407,7 @@ impl Config {
             button_devices: Vec::new(),
             hard_levels: Vec::new(),
             midi_active: None,
+            xbox_startup_program: 1,
             xbox_names: Default::default(),
             xbox_mouse: Default::default(),
             profiles: Vec::new(),
@@ -4887,6 +4889,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         midi_devices,
         button_devices: Vec::new(),
         midi_active,
+        xbox_startup_program: 1, // The legacy TSV never saved the Xbox selection.
         xbox_names,
         xbox_mouse,
         profiles,

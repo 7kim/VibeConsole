@@ -4363,6 +4363,10 @@ fn tab_contents_empty_rows_primary_danger_and_xbox_programs() {
     });
     ui.pick_xbox_program().unwrap();
     assert_eq!(ui.xbox_program, 2);
+    assert_eq!(
+        mappings::load_config(&path).unwrap().xbox_startup_program,
+        2
+    );
     let recorded = &ui.output.as_ref().unwrap().recorded;
     assert!(
         recorded

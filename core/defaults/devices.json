@@ -1,5 +1,5 @@
 {
-  "version": 12,
+  "version": 13,
   "midi_devices": [],
   "button_devices": [],
   "midi_active": null,
@@ -46,6 +46,7 @@
       "arp": null
     }
   },
+  "xbox_startup_program": 1,
   "xbox_programs": [
     "",
     "",

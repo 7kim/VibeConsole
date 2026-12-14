@@ -8206,8 +8206,16 @@ impl Terminal {
         self.notice = xbox_header(&name, self.xbox_program, "");
         Ok(())
     }
+    fn remember_xbox_program(&mut self, program: u8) -> Result<()> {
+        let mut config = mappings::load_config(&self.path)?;
+        if config.xbox_startup_program != program {
+            config.xbox_startup_program = program;
+            mappings::save_config(&self.path, &config)?;
+        }
+        self.set_xbox_program(program)
+    }
     /// v7.7 ticket 152: Devices' `/prog-select (Xbox)`: the 8 programs by name; picking one
-    /// switches through [`Self::set_xbox_program`] (a transition: held keys released).
+    /// switches through [`Self::remember_xbox_program`] (a transition: held keys released).
     fn pick_xbox_program(&mut self) -> Result<()> {
         let config = mappings::load_config(&self.path)?;
         let names = (1..=mappings::XBOX_PROGRAMS)
@@ -8218,7 +8226,7 @@ impl Terminal {
             choose_at(ui, "/prog-select (Xbox): which Xbox program?", &names, at)
         })?;
         match picked {
-            Some(at) => self.set_xbox_program(u8::try_from(at + 1)?),
+            Some(at) => self.remember_xbox_program(u8::try_from(at + 1)?),
             None => Ok(()),
         }
     }
@@ -8808,7 +8816,7 @@ impl Terminal {
         let picked = self.menu_fires(true, |ui| program_select(ui, &akai, &xbox, at))?;
         let xbox_notice = match picked {
             Some(Picked::Xbox(program)) => {
-                self.set_xbox_program(program)?;
+                self.remember_xbox_program(program)?;
                 Some(format!("Xbox · {}", xbox[usize::from(program - 1)]))
             }
             Some(Picked::Akai(context)) => {
@@ -23656,6 +23664,7 @@ fn configure_steps(
 pub fn daemon(path: &Path, current: Vec<Mapping>) -> Result<()> {
     let mut ui = Terminal::open_mode(path, true)?;
     let config = mappings::load_config(path)?;
+    ui.xbox_program = config.xbox_startup_program;
     ui.idle = config.idle;
     ui.dictation.set_start_enabled(config.start_flow);
     ui.run_mappings = current.iter().filter(|m| m.context == 0).cloned().collect();
@@ -24345,6 +24354,7 @@ pub fn start(path: &Path, current: Vec<Mapping>, initial: &str) -> Result<()> {
 fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> {
     let mut ui = Terminal::open(path)?;
     let config = mappings::load_config(path)?;
+    ui.xbox_program = config.xbox_startup_program;
     // v7.7 ticket 149: a saved value this build doesn't know loaded as its default.
     let look_notice = config.look.notice.clone();
     if let Some(notice) = &look_notice {
