@@ -7216,15 +7216,18 @@ fn share_and_the_xbox_button_tap_hold_and_double_tap_with_the_global_times() {
         }
         mappings::save_config(&path, &config).unwrap();
     };
+    // The session's time moves only when the test moves it: a busy test machine can't
+    // stretch a press past a time limit.
+    let clock = stop_clock(&mut ui);
     // What `button` sent (keys down) once the double-tap time is over.
     let gesture = |ui: &mut Terminal, button: Control, steps: &[(bool, u64)]| {
         let before = ui.output.as_ref().unwrap().recorded.len();
         for &(down, wait) in steps {
             xbox(ui, button, down);
-            std::thread::sleep(Duration::from_millis(wait));
+            clock.advance(Duration::from_millis(wait));
             ui.tick().unwrap();
         }
-        std::thread::sleep(Duration::from_millis(350));
+        clock.advance(Duration::from_millis(350));
         ui.tick().unwrap();
         let recorded = &ui.output.as_ref().unwrap().recorded[before..];
         (recorded.iter())
@@ -7313,11 +7316,11 @@ fn share_and_the_xbox_button_tap_hold_and_double_tap_with_the_global_times() {
     xbox(&mut ui, right, true);
     xbox(&mut ui, right, false);
     for _ in 0..6 {
-        std::thread::sleep(Duration::from_millis(100));
+        clock.advance(Duration::from_millis(100));
         ui.tick().unwrap();
     }
     xbox(&mut ui, guide, false);
-    std::thread::sleep(Duration::from_millis(350));
+    clock.advance(Duration::from_millis(350));
     ui.tick().unwrap();
     let recorded = &ui.output.as_ref().unwrap().recorded[before..];
     assert!(recorded.is_empty(), "{recorded:?}");
@@ -7333,16 +7336,24 @@ fn share_and_the_xbox_button_tap_hold_and_double_tap_with_the_global_times() {
         (guide, Press::Double, "F7"),
     ]);
     ui.reload_keyboard().unwrap();
-    // Saved in Xbox tuning, as its page does; the session reads it on reload.
+    // Saved in Xbox tuning, as its page does; the session reads it at its next status
+    // refresh, as the running session does every 500 ms.
     let times = |ui: &mut Terminal, hold: u16, double: u16| {
         let mut config = mappings::load_config(&path).unwrap();
         (config.tuning.hold_ms, config.tuning.double_ms) = (hold, double);
         mappings::save_config(&path, &config).unwrap();
         ui.reload_keyboard().unwrap();
+        ui.status_at = Instant::now() - Duration::from_secs(1);
+        ui.tick().unwrap();
+        let tuning = &ui.gamepad.as_ref().unwrap().tuning;
+        assert_eq!((tuning.hold_ms, tuning.double_ms), (hold, double));
     };
     let held = [(true, 450), (false, 0)];
     // Second press 200 ms after the first let go: a double-tap at 300 ms, two taps at 150.
     let slow = [(true, 50), (false, 200), (true, 50), (false, 0)];
+    // Held `ms`, then let go; a second press `ms` after the first let go.
+    let held_for = |ms| [(true, ms), (false, 0)];
+    let again_after = |ms| [(true, 50), (false, ms), (true, 50), (false, 0)];
     for button in [a, guide] {
         assert_eq!(
             gesture(&mut ui, button, &held),
@@ -7354,6 +7365,27 @@ fn share_and_the_xbox_button_tap_hold_and_double_tap_with_the_global_times() {
             [K::KEY_F7],
             "{button:?} 300 ms"
         );
+        // Each time is the first moment that counts: 1 ms short is still the other gesture.
+        assert_eq!(
+            gesture(&mut ui, button, &held_for(399)),
+            [K::KEY_F5],
+            "{button:?} held 399 of 400 ms"
+        );
+        assert_eq!(
+            gesture(&mut ui, button, &held_for(400)),
+            [K::KEY_F6],
+            "{button:?} held 400 of 400 ms"
+        );
+        assert_eq!(
+            gesture(&mut ui, button, &again_after(299)),
+            [K::KEY_F7],
+            "{button:?} again 299 of 300 ms"
+        );
+        assert_eq!(
+            gesture(&mut ui, button, &again_after(300)),
+            [K::KEY_F5, K::KEY_F5],
+            "{button:?} again 300 of 300 ms"
+        );
     }
     times(&mut ui, 700, 300);
     for button in [a, guide] {
@@ -7362,11 +7394,31 @@ fn share_and_the_xbox_button_tap_hold_and_double_tap_with_the_global_times() {
             [K::KEY_F5],
             "{button:?} 700 ms"
         );
+        assert_eq!(
+            gesture(&mut ui, button, &held_for(699)),
+            [K::KEY_F5],
+            "{button:?} held 699 of 700 ms"
+        );
+        assert_eq!(
+            gesture(&mut ui, button, &held_for(700)),
+            [K::KEY_F6],
+            "{button:?} held 700 of 700 ms"
+        );
     }
     times(&mut ui, 400, 150);
     for button in [a, guide] {
         let taps = gesture(&mut ui, button, &slow);
         assert_eq!(taps, [K::KEY_F5, K::KEY_F5], "{button:?} 150 ms");
+        assert_eq!(
+            gesture(&mut ui, button, &again_after(149)),
+            [K::KEY_F7],
+            "{button:?} again 149 of 150 ms"
+        );
+        assert_eq!(
+            gesture(&mut ui, button, &again_after(150)),
+            [K::KEY_F5, K::KEY_F5],
+            "{button:?} again 150 of 150 ms"
+        );
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -7756,8 +7808,11 @@ fn a_pad_deciding_during_a_transition_fires_nothing() {
             .map(|(key, _)| *key)
             .collect::<Vec<_>>()
     };
+    // The session's time moves only when the test moves it: a busy test machine can't
+    // stretch a tap into a hold.
+    let clock = stop_clock(&mut ui);
     let wait = |ui: &mut Terminal, ms: u64| {
-        std::thread::sleep(Duration::from_millis(ms));
+        clock.advance(Duration::from_millis(ms));
         ui.tick().unwrap();
     };
     let send = |ui: &mut Terminal, midi: &midi::FakeMidi, message| {
@@ -26441,6 +26496,15 @@ fn stand_in(ui: &mut Terminal) {
     ui.use_gamepad(crate::gamepad::Pad::stand_in());
     ui.reload_keyboard().unwrap();
     assert!(ui.output.as_ref().unwrap().keyboard.running());
+}
+/// Stops the session's clock (and the stand-in's): Xbox button gestures then take only the
+/// time the test moves it on.
+fn stop_clock(ui: &mut Terminal) -> crate::gamepad::Clock {
+    ui.clock = crate::gamepad::Clock::stopped();
+    if let Some(pad) = &mut ui.gamepad {
+        pad.time = ui.clock.clone();
+    }
+    ui.clock.clone()
 }
 /// The stand-in's `button` goes down or up; the session's next tick reads it.
 fn xbox(ui: &mut Terminal, button: Control, down: bool) {

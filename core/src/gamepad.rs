@@ -228,6 +228,56 @@ impl ComboWait {
     }
 }
 
+/// The time a session decides button gestures by: the system clocks, or in tests a stopped
+/// clock that moves only when the test moves it, so a slow test machine can't stretch a tap
+/// into a hold. Clones share the same time.
+#[derive(Clone, Debug, Default)]
+pub struct Clock(Option<std::sync::Arc<Stopped>>);
+#[derive(Debug)]
+struct Stopped {
+    instant: std::time::Instant,
+    wall: std::time::SystemTime,
+    ms: std::sync::atomic::AtomicU64,
+}
+impl Clock {
+    pub fn now(&self) -> std::time::Instant {
+        match &self.0 {
+            None => std::time::Instant::now(),
+            Some(stopped) => stopped.instant + stopped.moved(),
+        }
+    }
+    /// The wall time that goes with [`Clock::now`], as a controller report carries it.
+    pub fn wall(&self) -> std::time::SystemTime {
+        match &self.0 {
+            None => std::time::SystemTime::now(),
+            Some(stopped) => stopped.wall + stopped.moved(),
+        }
+    }
+    /// A clock stopped at the current time.
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn stopped() -> Self {
+        Self(Some(std::sync::Arc::new(Stopped {
+            instant: std::time::Instant::now(),
+            wall: std::time::SystemTime::now(),
+            ms: Default::default(),
+        })))
+    }
+    /// Moves a stopped clock (and its clones) on by `by`.
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn advance(&self, by: std::time::Duration) {
+        let stopped = self.0.as_ref().expect("a stopped clock");
+        let ms = u64::try_from(by.as_millis()).expect("a test's time");
+        stopped
+            .ms
+            .fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+impl Stopped {
+    fn moved(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.ms.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 /// Recognizes two physical presses before their individual gesture decisions. After
 /// recognition either release ends the combo, and both individual releases are swallowed.
 #[derive(Default)]
@@ -327,9 +377,14 @@ impl ButtonCombos {
     }
 
     pub fn cancel(&mut self) {
+        self.cancel_at(std::time::Instant::now());
+    }
+
+    /// [`ButtonCombos::cancel`] at the session's time `now`.
+    pub fn cancel_at(&mut self, now: std::time::Instant) {
         self.waiting.clear();
         self.matched.clear();
-        self.cleared_at = Some(std::time::Instant::now());
+        self.cleared_at = Some(now);
     }
 
     pub fn deciding(&self, button: Control) -> bool {
@@ -2794,6 +2849,9 @@ pub struct Pad {
     /// v7 ticket 76: stick gestures, timed from `clock`.
     gestures: Gestures,
     clock: std::time::Instant,
+    /// The time the stand-in stamps its reports with; the session's own [`Clock`].
+    #[cfg(any(test, feature = "fakes"))]
+    pub time: Clock,
     /// The kernel report time for the last edge of each button. Detect takes press times,
     /// and combo decisions also use release times when replaying a solo gesture.
     pub button_reported_at: std::collections::HashMap<Control, std::time::SystemTime>,
@@ -2834,6 +2892,8 @@ impl Pad {
             pending: Vec::new().into_iter(),
             gestures: Gestures::default(),
             clock: std::time::Instant::now(),
+            #[cfg(any(test, feature = "fakes"))]
+            time: Clock::default(),
             button_reported_at: std::collections::HashMap::new(),
             reports: None,
         }
@@ -2892,7 +2952,7 @@ impl Pad {
     fn stand_in_push(&mut self, raw: Raw) {
         let input = Input {
             raw,
-            time: std::time::SystemTime::now(),
+            time: self.time.wall(),
             name: STAND_IN_NAME.into(),
         };
         self.queued.as_mut().expect("a stand-in").push_back(input);
