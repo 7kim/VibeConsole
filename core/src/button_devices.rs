@@ -420,8 +420,24 @@ impl Enrollment {
 
     fn key_events(&mut self) -> Result<Vec<(usize, KeyCode, i32)>> {
         let mut presses = Vec::new();
+        let mut gone = Vec::new();
         for (i, device) in self.devices.iter_mut().enumerate() {
-            for event in device.input.read()? {
+            let events = match device.input.read() {
+                Ok(events) => events,
+                // Unplugged: dropped, as `Owned::drain` does; enrollment goes on with the rest.
+                Err(error) if matches!(error.raw_os_error(), Some(libc::ENODEV | libc::ENXIO)) => {
+                    gone.push(i);
+                    continue;
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "button device selection: read {}: {error}",
+                        device.identity.name
+                    )
+                    .into());
+                }
+            };
+            for event in events {
                 if event.event_type() == EventType::SYNCHRONIZATION && event.code() == 3 {
                     return Err(
                         "button device selection: input overflow; reopen Add a button device"
@@ -434,10 +450,45 @@ impl Enrollment {
             }
         }
         presses.sort_by_key(|(time, ..)| *time);
+        self.forget(&gone)?;
+        let moved = |i: usize| i - gone.iter().filter(|&&g| g < i).count();
         Ok(presses
             .into_iter()
-            .map(|(_, i, code, value)| (i, code, value))
+            .map(|(_, i, code, value)| (moved(i), code, value))
             .collect())
+    }
+
+    /// Drops the unplugged devices at `gone` (ascending), keeping the selection and the
+    /// confirmation on the devices they named. The selected device gone, or every button
+    /// device, ends enrollment with a message that says so.
+    fn forget(&mut self, gone: &[usize]) -> Result<()> {
+        if gone.is_empty() {
+            return Ok(());
+        }
+        if let Some(selected) = self.selected
+            && gone.contains(&selected)
+        {
+            return Err(format!(
+                "button device selection: {} was unplugged; reopen Add a button device",
+                self.devices[selected].identity.name
+            )
+            .into());
+        }
+        let moved = |i: usize| i - gone.iter().filter(|&&g| g < i).count();
+        self.selected = self.selected.map(moved);
+        self.confirming = (self.confirming)
+            .filter(|(i, _)| !gone.contains(i))
+            .map(|(i, key)| (moved(i), key));
+        for &i in gone.iter().rev() {
+            self.devices.remove(i);
+        }
+        if self.selected.is_none() && !self.devices.iter().any(|d| d.button_device) {
+            return Err(
+                "button device selection: no button device is left; reopen Add a button device"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     pub fn clear_pending(&mut self) -> Result<()> {
@@ -814,6 +865,33 @@ mod tests {
         keyboard.key(KeyCode::KEY_ENTER, false);
         assert!(matches!(setup.poll(&[]).unwrap(), Selection::Confirmed(id) if id == pad.identity));
         assert!(pad.transitions().is_empty());
+    }
+
+    /// An unrelated device unplugged mid-enrollment is dropped and enrollment goes on with the
+    /// right devices; the selected device unplugged ends it with a message that says so.
+    #[test]
+    fn enrollment_survives_an_unrelated_device_unplugging() {
+        let other = Fixture::new("Macro pad", "usb0", "event0", false);
+        let pad = Fixture::new("Numpad", "usb1", "event1", false);
+        let keyboard = Fixture::new("Keyboard", "usb2", "event2", true);
+        let mut setup = Enrollment::new(vec![other.open(), pad.open(), keyboard.open()]).unwrap();
+        pad.key(KeyCode::KEY_KP7, true);
+        assert!(
+            matches!(setup.poll(&[]).unwrap(), Selection::Picked(name) if name.contains("Numpad"))
+        );
+        other.unplug();
+        keyboard.key(KeyCode::KEY_ENTER, true);
+        assert!(matches!(setup.poll(&[]).unwrap(), Selection::Waiting));
+        keyboard.key(KeyCode::KEY_ENTER, false);
+        assert!(matches!(setup.poll(&[]).unwrap(), Selection::Confirmed(id) if id == pad.identity));
+
+        let other = Fixture::new("Macro pad", "usb0", "event0", false);
+        let mut setup = Enrollment::new(vec![other.open(), pad.open(), keyboard.open()]).unwrap();
+        pad.key(KeyCode::KEY_KP7, true);
+        assert!(matches!(setup.poll(&[]).unwrap(), Selection::Picked(_)));
+        pad.unplug();
+        let error = setup.poll(&[]).err().unwrap().to_string();
+        assert!(error.contains("Numpad was unplugged"), "{error}");
     }
 
     #[test]
