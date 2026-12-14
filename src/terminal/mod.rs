@@ -5456,12 +5456,21 @@ impl Terminal {
     }
 
     fn release_all(&mut self) -> Result<()> {
+        self.release(true)
+    }
+    /// A transition: held keys released, gestures and queued input dropped. `cancel`: queued
+    /// and running actions too (every transition but a layer change, which drops only the
+    /// queued ones).
+    fn release(&mut self, cancel: bool) -> Result<()> {
         self.refuse_control_socket("session is transitioning");
         // v7.7 ticket 214: running Flow work isn't cancelled by a release (letting go of LB
         // after its 1 s hold changed the layer and cancelled the repair it had started);
         // pause and Esc still cancel it. Output is paused meanwhile, so nothing else is queued.
-        if !self.dictation.pending() {
+        if self.dictation.pending() {
+        } else if cancel {
             self.cancel_actions();
+        } else {
+            self.actions.drop_queued(); // presses queued behind the running one never run
         }
         self.holds.clear();
         self.guide.cancel();
@@ -8219,7 +8228,9 @@ impl Terminal {
         if self.layer == layer {
             return Ok(());
         }
-        self.release_all()?;
+        // v7.9 ticket 298: letting go of LB right after a layer-2 press cancelled the paste
+        // it fired, and its single-use prompt was never used up. Held keys still go.
+        self.release(false)?;
         self.answer = None; // v7.9 ticket 36: a layer change leaves answer mode
         self.layer = layer;
         self.reload_keyboard()?;

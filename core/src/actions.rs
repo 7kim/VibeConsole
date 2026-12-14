@@ -3866,6 +3866,8 @@ struct Job {
     action: Action,
     node: Option<PathBuf>,
     epoch: u64,
+    /// v7.9 ticket 298: `Dispatcher::drop_queued`'s count when it was queued.
+    queued: u64,
     /// The sequence's re-press key, held in `sequences` while queued or running.
     key: Option<String>,
     /// v7.9 ticket 156: Go to's own job, not a pad's (`submit_own`).
@@ -3887,6 +3889,8 @@ pub struct Dispatcher {
     /// Sequences queued or running; a re-press of the same sequence is ignored.
     sequences: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     epoch: Arc<AtomicU64>,
+    /// v7.9 ticket 298: bumped to drop the jobs still queued, not the running one.
+    queued: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     /// v7.7 ticket 214: an action is running on the worker (a cancelled one until it returns).
     busy: Arc<AtomicBool>,
@@ -3915,6 +3919,8 @@ impl Dispatcher {
         let stop = Arc::new(AtomicBool::new(false));
         let sequences = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         let e = epoch.clone();
+        let queued = Arc::new(AtomicU64::new(0));
+        let q = queued.clone();
         let s = stop.clone();
         let running = sequences.clone();
         let busy = Arc::new(AtomicBool::new(false));
@@ -3928,7 +3934,7 @@ impl Dispatcher {
                 };
                 let cancelled =
                     || s.load(Ordering::Acquire) || e.load(Ordering::Acquire) != job.epoch;
-                let result = if cancelled() {
+                let result = if cancelled() || q.load(Ordering::Acquire) != job.queued {
                     None
                 } else {
                     working.store(true, Ordering::Release);
@@ -3957,6 +3963,7 @@ impl Dispatcher {
             taps: None,
             sequences,
             epoch,
+            queued,
             stop,
             busy,
             worker: Some(worker),
@@ -4007,6 +4014,7 @@ impl Dispatcher {
                 action,
                 node,
                 epoch: self.epoch.load(Ordering::Acquire),
+                queued: self.queued.load(Ordering::Acquire),
                 key: sequence.clone(),
                 own,
             })
@@ -4054,6 +4062,10 @@ impl Dispatcher {
     }
     pub fn cancel(&self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+    /// v7.9 ticket 298: drop the jobs not yet started; the running one finishes and reports.
+    pub fn drop_queued(&self) {
+        self.queued.fetch_add(1, Ordering::AcqRel);
     }
 }
 

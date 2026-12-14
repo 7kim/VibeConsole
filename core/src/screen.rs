@@ -763,9 +763,16 @@ impl Screen {
             let notice = &notice[..notice.len().min(3) * usize::from(!self.notice.is_empty())];
             let mut body = height.saturating_sub(rows.len() + hints.len() + notice.len());
             for (index, p) in self.panes.iter().enumerate() {
-                // Each pane after this one keeps at least its borders and one row.
-                let reserve = 3 * (self.panes.len() - index - 1);
-                let size = (p.rows.len() + 2).min(body.saturating_sub(reserve));
+                // Each pane after this one keeps up to 3 rows when they fit (v7.9 ticket 298:
+                // 4 Prompts' Commands showed only "New prompt", hiding Done), else its
+                // borders and one row; this one scrolls.
+                let later = &self.panes[index + 1..];
+                let full: usize = later.iter().map(|p| (p.rows.len() + 2).min(5)).sum();
+                let room = match body >= full + 3 {
+                    true => body - full,
+                    false => body.saturating_sub(3 * later.len()),
+                };
+                let size = (p.rows.len() + 2).min(room);
                 if size >= 3 {
                     rows.extend(pane(
                         &p.title,

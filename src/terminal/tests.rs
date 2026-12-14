@@ -24620,6 +24620,110 @@ fn a_single_use_prompt_sent_once_moves_to_done_with_its_note() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v7.9 ticket 298: a single-use prompt on Xbox layer 2 (LB held), pasted into the focused
+/// window, is used up although LB is let go while the paste still runs: the layer change
+/// releases held keys and drops presses queued behind it, but never cancels the send that
+/// runs. It moves to Done, its button is cleared and a second press sends nothing.
+#[test]
+fn a_layer_2_single_use_prompt_survives_letting_go_of_its_layer() {
+    use crate::actions::{Action, Target};
+    let (dir, mut ui, _ran, _) = configure_session("once-layer");
+    let path = dir.join("mappings.tsv");
+    let prompts = dir.join("prompts");
+    std::fs::create_dir_all(&prompts).unwrap();
+    std::fs::write(prompts.join("jjj"), "Count the tokens.\n").unwrap();
+    let (lb, rs, x) = (Control::button(4), Control::button(12), Control::button(2));
+    let mut config = mappings::load_config(&path).unwrap();
+    let mut mute = Mapping::new_action(x, mappings::Input::Pad, Action::OutputMute).unwrap();
+    mute.context = mappings::xbox_context(1, 2);
+    config.mappings.push(mute);
+    let mut once = Mapping::new_action(
+        rs,
+        mappings::Input::Pad,
+        Action::Prompt {
+            file: "jjj".into(),
+            target: Target::Focused { shift: false },
+            enter: true,
+        },
+    )
+    .unwrap();
+    once.context = mappings::xbox_context(1, 2);
+    config.mappings.push(once);
+    config.single_use = vec!["jjj".into()];
+    mappings::save_config(&path, &config).unwrap();
+    // The paste runs until the test lets it finish, as a real one waits on the clipboard.
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (sent, ran) = std::sync::mpsc::channel();
+    ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
+        sent.send(action.clone()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        Ok("Prompt jjj pasted into the focused window".into())
+    });
+    stand_in(&mut ui);
+    xbox(&mut ui, lb, true);
+    assert_eq!(ui.layer, 2);
+    xbox(&mut ui, rs, true);
+    xbox(&mut ui, rs, false);
+    ran.recv_timeout(Duration::from_secs(2)).expect("pasting");
+    // Pressed behind it while it pastes: queued, and dropped by the layer change.
+    xbox(&mut ui, x, true);
+    xbox(&mut ui, x, false);
+    xbox(&mut ui, lb, false); // let go while it pastes
+    assert_eq!(ui.layer, 1);
+    go.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !ui.notice.contains("Done") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        ui.tick().unwrap();
+    }
+    assert!(
+        ui.notice
+            .ends_with("single use: moved to Prompts › Done as jjj, 1 assignment(s) cleared"),
+        "{}",
+        ui.notice
+    );
+    assert!(!prompts.join("jjj").exists() && prompts.join("done/jjj").is_file());
+    let saved = mappings::load_config(&path).unwrap();
+    assert!(saved.single_use.is_empty());
+    assert!(saved.mappings.iter().all(|m| m.control != rs));
+    assert!(
+        ran.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the press queued behind the paste never ran"
+    );
+    // Pressed again on layer 2: nothing is sent.
+    xbox(&mut ui, lb, true);
+    xbox(&mut ui, rs, true);
+    xbox(&mut ui, rs, false);
+    xbox(&mut ui, lb, false);
+    assert!(ran.recv_timeout(Duration::from_millis(300)).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v7.9 ticket 298: on a 110×30 terminal, 4 Prompts with 17 saved prompts still shows every
+/// Commands row, Done included (the long prompt list scrolls instead).
+#[test]
+fn prompts_tab_shows_done_beside_a_long_prompt_list() {
+    let (dir, mut ui, _ran, _) = configure_session("done-row");
+    let prompts = dir.join("prompts");
+    std::fs::create_dir_all(&prompts).unwrap();
+    for n in 0..17 {
+        std::fs::write(prompts.join(format!("prompt-{n:02}")), "Hi.\n").unwrap();
+    }
+    ui.at_menu = true;
+    ui.tab = 3;
+    ui.read_view(None);
+    let frame = ui.screen("").render(110, 30, false);
+    for row in [
+        "New prompt · write it here",
+        "New sequence · pick prompts in order",
+        "Done · single-use prompts once sent, with their notes",
+    ] {
+        assert!(frame.contains(row), "{row}:\n{frame}");
+    }
+    assert!(frame.contains("prompt-00"), "{frame}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.9 ticket 270: a single-use prompt whose use-up fails, at the config save (a
 /// read-only config folder) or at the move into Done (a read-only Done folder), leaves the
 /// prompt, its pad, its single-use flag and Done exactly as they were, with no note, and
