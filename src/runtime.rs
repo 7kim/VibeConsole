@@ -1830,11 +1830,14 @@ fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> S
     use crate::actions::Action;
     let mapped = |action: Action| config.mappings.iter().any(|m| m.action == action);
     let gamepad = here.gamepad;
-    let click = config.mappings.iter().any(|m| {
-        m.action == Action::Shortcut
-            && crate::mappings::gamepad_context(m.context)
-            && m.keys.iter().any(|k| k == "MouseLeft")
-    });
+    // A stick moves the pointer in an Xbox program, and a button in that same program clicks.
+    let click = |program: u8| {
+        config.mappings.iter().any(|m| {
+            m.action == Action::Shortcut
+                && crate::mappings::xbox_program(m.context).is_some_and(|(p, _)| p == program)
+                && m.keys.iter().any(|k| k == "MouseLeft")
+        })
+    };
     let basics = [
         (
             gamepad || here.button_device,
@@ -1858,7 +1861,10 @@ fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> S
         (false, false) => Err("spoken feedback (spd-say not found)"),
         (true, _) => Err("spoken feedback"),
     };
-    let pointer = gamepad && config.xbox_mouse.iter().any(|s| s.side().is_some()) && click;
+    let pointer = gamepad
+        && (1..)
+            .zip(&config.xbox_mouse)
+            .any(|(program, stick)| stick.side().is_some() && click(program));
     let extras = [
         talk,
         if pointer {
@@ -2254,6 +2260,18 @@ mod tests {
             }
         }
         assert!(keyboard_free_line(&silenced, all).contains("missing: pointer and click"));
+        // The stick and the click must be in the same Xbox program: a stick in Program 2 and a
+        // click in Program 1 never work together.
+        let mut split = config.clone();
+        split.xbox_mouse[0] = MouseStick::Off;
+        split.xbox_mouse[1] = MouseStick::Right;
+        assert!(keyboard_free_line(&split, all).contains("missing: pointer and click"));
+        for m in &mut split.mappings {
+            if m == &click {
+                m.context = crate::mappings::xbox_context(2, 3);
+            }
+        }
+        assert!(keyboard_free_line(&split, all).starts_with("Keyboard-free: ready:"));
         // A plugged-in button device counts as a device but can't confirm, cancel or pause.
         let line = keyboard_free_line(
             &Config::default(),
