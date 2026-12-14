@@ -7675,6 +7675,107 @@ fn an_xbox_layer_button_taps_only_if_released_without_another_press() {
 }
 
 #[test]
+fn xbox_learn_offers_overlapping_buttons_and_keeps_single_taps() {
+    use Key::*;
+    let (dir, mut ui, _ran, _) = configure_session("learn-overlapping-xbox");
+    stand_in(&mut ui);
+    stop_clock(&mut ui);
+    let (x, y, lb, view) = (
+        Control::button(2),
+        Control::button(3),
+        Control::button(4),
+        Control::button(8),
+    );
+    let combo = crate::gamepad::button_combo(x, y).unwrap();
+    let before = config_bytes(&ui.path);
+    let batch = |edges| Step::XboxEdges(edges, Duration::ZERO);
+    let select = || [Step::Key(Down), Step::Key(Enter), Step::Key(Enter)];
+
+    for (edges, expected) in [
+        (vec![(x, true), (y, true), (x, false), (y, false)], combo),
+        (vec![(y, true), (x, true), (y, false), (x, false)], combo),
+        (vec![(x, true), (x, false), (y, true), (y, false)], x),
+        (vec![(x, true), (lb, true), (x, false), (lb, false)], x),
+        (vec![(x, true), (view, true), (x, false), (view, false)], x),
+    ] {
+        ui.rows_left.clear();
+        ui.script = Some(Play {
+            steps: std::iter::once(batch(edges)).chain(select()).collect(),
+            ..Play::default()
+        });
+        let target = learn_target(&mut ui, 4, &[], None)
+            .unwrap()
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {expected:?}: {}",
+                    ui.script.as_ref().unwrap().screens.join("\n")
+                )
+            });
+        assert_eq!(target.control, expected);
+        assert_eq!(target.context, mappings::GAMEPAD_CONTEXT);
+        let shown = ui.script.as_ref().unwrap().screens.join("\n");
+        assert_eq!(
+            shown.contains("Observed Xbox combo: X + Y"),
+            expected == combo,
+            "{shown}"
+        );
+    }
+
+    ui.rows_left.clear();
+    ui.script = Some(Play {
+        steps: [
+            batch(vec![(x, true)]),
+            Step::XboxEdges(
+                vec![(y, true), (x, false), (y, false)],
+                Duration::from_millis(51),
+            ),
+        ]
+        .into_iter()
+        .chain(select())
+        .collect(),
+        ..Play::default()
+    });
+    assert_eq!(
+        learn_target(&mut ui, 4, &[], None)
+            .unwrap()
+            .unwrap()
+            .control,
+        x
+    );
+
+    // A press queued before entering Learn was held when the fresh Y press arrived.
+    ui.gamepad.as_mut().unwrap().stand_in_button(x, true);
+    ui.rows_left.clear();
+    ui.script = Some(Play {
+        steps: std::iter::once(batch(vec![(y, true), (x, false), (y, false)]))
+            .chain(select())
+            .collect(),
+        ..Play::default()
+    });
+    assert_eq!(
+        learn_target(&mut ui, 4, &[], None)
+            .unwrap()
+            .unwrap()
+            .control,
+        y
+    );
+
+    ui.rows_left.clear();
+    ui.script = Some(Play {
+        steps: [
+            batch(vec![(x, true), (y, true), (x, false), (y, false)]),
+            Step::Key(Escape),
+        ]
+        .into(),
+        ..Play::default()
+    });
+    assert!(learn_target(&mut ui, 4, &[], None).unwrap().is_none());
+    assert_eq!(config_bytes(&ui.path), before);
+    assert!(ui.output.as_ref().unwrap().recorded.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn learning_an_xbox_combo_saves_its_pair_layer_and_window() {
     use Key::*;
     let (dir, _terminal, _ran, _) = configure_session("learn-button-combo");
@@ -26963,6 +27064,7 @@ pub(super) enum Step {
     /// v7.9 ticket 57: the stand-in controller's button pressed and let go; the session's
     /// next tick reads both.
     XboxTap(Control),
+    XboxEdges(Vec<(Control, bool)>, Duration),
     /// v7.9 ticket 211: reading the MIDI input fails ("device disconnected"), as `tick`
     /// meets an unplugged device; it stays gone until `MidiBack`.
     MidiLost,
@@ -27065,6 +27167,14 @@ impl Terminal {
                     && let Some(capture) = &mut self.capture
                 {
                     capture.extend(messages);
+                }
+                Ok(None)
+            }
+            Step::XboxEdges(edges, elapsed) => {
+                self.clock.advance(elapsed);
+                let pad = self.gamepad.as_mut().expect("a stand-in controller");
+                for (button, down) in edges {
+                    pad.stand_in_button(button, down);
                 }
                 Ok(None)
             }

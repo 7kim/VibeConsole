@@ -145,6 +145,43 @@ enum Learned {
     Motion(Control, mappings::Input, String),
 }
 
+#[derive(Clone, Copy)]
+enum XboxLearn {
+    Waiting(Instant),
+    Pressed(Control, Instant),
+    Chosen(Control),
+}
+
+impl XboxLearn {
+    fn event(&mut self, event: &Event, at: Instant, window: Duration, layers: &[u8]) {
+        match (*self, event) {
+            (Self::Waiting(since), Event::Press(button)) if at >= since => {
+                *self = Self::Pressed(*button, at);
+            }
+            (Self::Pressed(first, down_at), Event::Press(second))
+                if at.saturating_duration_since(down_at) <= window
+                    && !layers.contains(&first.id)
+                    && !layers.contains(&second.id) =>
+            {
+                if let Some(combo) = crate::gamepad::button_combo(first, *second) {
+                    *self = Self::Chosen(combo);
+                }
+            }
+            (Self::Pressed(first, _), Event::Release(button, _)) if first == *button => {
+                *self = Self::Chosen(first);
+            }
+            _ => {}
+        }
+    }
+
+    fn control(self) -> Option<Control> {
+        match self {
+            Self::Waiting(_) => None,
+            Self::Pressed(control, _) | Self::Chosen(control) => Some(control),
+        }
+    }
+}
+
 /// v7.8 ticket 19: an Xbox control's name in the hints: Ⓐ Ⓑ Ⓧ Ⓨ, LB, RB, LT, RT, View,
 /// Menu, D-pad (any direction), LS and RS; others (stick directions) by their label.
 /// v7.9 ticket 94: a View or Menu tap fires on release (`gamepad::ProgramKeys`): said so.
@@ -916,6 +953,7 @@ struct Terminal {
     error: String,
     notice: String,
     last_press: Option<Control>,
+    xbox_learn: Option<XboxLearn>,
     last_event: String,
     input_flash: Option<Instant>,
     note_flashes: BTreeMap<Control, Instant>,
@@ -2347,6 +2385,7 @@ impl Terminal {
             error: String::new(),
             notice: String::new(),
             last_press: None,
+            xbox_learn: None,
             last_event: String::new(),
             input_flash: None,
             note_flashes: BTreeMap::new(),
@@ -7934,6 +7973,10 @@ impl Terminal {
                 pad.reports = None;
             }
         }
+        if self.xbox_learn.is_some() {
+            self.xbox_learn = Some(XboxLearn::Waiting(self.clock.now()));
+            self.last_press = None;
+        }
         self.xbox_notice = notice.clone();
         self.notice = notice;
         Ok(())
@@ -9528,6 +9571,24 @@ impl Terminal {
             if matches!(change, crate::gamepad::Change::Event(_)) && self.menu_pad(event) {
                 return Ok(());
             }
+            if self.xbox_learn.is_some() {
+                let now = self.clock.now();
+                let at = self.xbox_report_time(event, now);
+                // An edge first seen after an empty drain can have a driver timestamp older than it.
+                let at = if self
+                    .gamepad_read_through
+                    .is_some_and(|drained| at < drained)
+                {
+                    now
+                } else {
+                    at
+                };
+                let window = Duration::from_millis(self.combo_time().into());
+                if let (Some(learn), Some(pad)) = (&mut self.xbox_learn, &self.gamepad) {
+                    learn.event(event, at, window, &pad.tuning.layers);
+                }
+                return self.handle_events(vec![event.clone()]);
+            }
             // v7 ticket 115: View/Menu held + LB/LT/RB/RT picks an Xbox program; a tap of
             // View or Menu alone fires its own mapping on release.
             let program = if matches!(change, crate::gamepad::Change::Event(_)) {
@@ -9624,7 +9685,7 @@ impl Terminal {
     }
     /// Give a mapped combo first use of its buttons, then decide any individual gestures.
     fn xbox_gesture(&mut self, event: Event) -> Result<()> {
-        let (wall, now) = (self.clock.wall(), self.clock.now());
+        let now = self.clock.now();
         if self.detecting
             || self.speed.is_some()
             || self.prompt_page
@@ -9644,20 +9705,7 @@ impl Terminal {
         } else {
             Vec::new()
         };
-        // Compare report times even if the press and release edges were buffered.
-        let at = match &event {
-            Event::Press(button) | Event::Release(button, _)
-                if crate::gamepad::takes_combo(*button) =>
-            {
-                self.gamepad
-                    .as_mut()
-                    .and_then(|pad| pad.button_reported_at.remove(button))
-                    .and_then(|stamp| wall.duration_since(stamp).ok())
-                    .and_then(|age| now.checked_sub(age))
-                    .unwrap_or(now)
-            }
-            _ => now,
-        };
+        let at = self.xbox_report_time(&event, now);
         // Drivers can report an edge with a timestamp older than a drain that saw no
         // such edge. Keep buffered reports in order without backdating a newly seen one.
         let at = if self
@@ -9674,6 +9722,24 @@ impl Terminal {
             .button_combos
             .event(event, at, self.combo_time(), &combos);
         self.handle_gestures(events)
+    }
+
+    fn xbox_report_time(&mut self, event: &Event, now: Instant) -> Instant {
+        let wall = self.clock.wall();
+        // Compare report times even if the press and release edges were buffered.
+        match event {
+            Event::Press(button) | Event::Release(button, _)
+                if crate::gamepad::takes_combo(*button) =>
+            {
+                self.gamepad
+                    .as_mut()
+                    .and_then(|pad| pad.button_reported_at.remove(button))
+                    .and_then(|stamp| wall.duration_since(stamp).ok())
+                    .and_then(|age| now.checked_sub(age))
+                    .unwrap_or(now)
+            }
+            _ => now,
+        }
     }
 
     fn combo_time(&self) -> u16 {
@@ -10670,7 +10736,7 @@ Changing musical settings while running is unsupported.",
         learned
     }
 
-    fn learn_note(&mut self, piano: bool, title: &str) -> Result<Option<Control>> {
+    fn learn_note(&mut self, piano: bool, xbox: bool, title: &str) -> Result<Option<Control>> {
         if self.input.is_none() && !self.scripted() {
             match self.open_input() {
                 Ok(input) => self.input = Some(input),
@@ -10681,6 +10747,12 @@ Changing musical settings while running is unsupported.",
         }
         self.tick()?;
         self.last_press = None;
+        self.xbox_learn = xbox.then(|| XboxLearn::Waiting(self.clock.now()));
+        let instructions = if xbox {
+            "press then release one control, or press two buttons together and release both"
+        } else {
+            "press then release one control (or move a knob or the joystick)"
+        };
         // v7 ticket 45: a knob or the joystick moved here goes to its own page.
         let (cc_before, bend_before) = (self.cc_values.clone(), self.bend);
         let mut learned = None;
@@ -10694,7 +10766,7 @@ Changing musical settings while running is unsupported.",
                 };
                 self.draw(&format!("{title}: {device} is disconnected; waiting for it to come back. Esc cancels.{xbox}"))?;
             } else {
-                self.draw(&format!("{title}: press then release one control (or move a knob or the joystick).\nTurn arpeggiator OFF for piano input; hold/release must be observed.\nCC/Program Change pad mode is unsupported. Esc cancels.\n{}", self.last_event))?;
+                self.draw(&format!("{title}: {instructions}.\nTurn arpeggiator OFF for piano input; hold/release must be observed.\nCC/Program Change pad mode is unsupported. Esc cancels.\n{}", self.last_event))?;
             }
             // v7.9 ticket 211: a lost device with a reconnect pending is waited for.
             if self.input.is_none()
@@ -10704,7 +10776,13 @@ Changing musical settings while running is unsupported.",
             {
                 return Err(self.error.clone().into());
             }
-            if learned.is_none() {
+            if xbox {
+                learned = self.xbox_learn.and_then(XboxLearn::control).or_else(|| {
+                    learned
+                        .or_else(|| self.last_press.take())
+                        .filter(|control| control.message != crate::Message::Button)
+                });
+            } else if learned.is_none() {
                 learned = self.last_press.take();
             }
             if learned.is_none() {
@@ -10739,29 +10817,37 @@ Changing musical settings while running is unsupported.",
                 } else {
                     control
                 };
+                let pair = crate::gamepad::combo_buttons(control);
                 let held = self.detector.down.contains(&physical)
-                    || self
-                        .gamepad
-                        .as_ref()
-                        .is_some_and(|pad| pad.down.contains(&physical));
+                    || self.gamepad.as_ref().is_some_and(|pad| {
+                        pair.unwrap_or([physical; 2])
+                            .iter()
+                            .any(|button| pad.down.contains(button))
+                    });
                 if !held {
                     self.detecting = false; // v7 ticket 112: detection is over; a menu again
-                    if choose(
-                        self,
-                        &format!(
-                            "Observed press/release: {} (channel {} {} {}).\nConfirm this control. Identical pad/piano messages cannot be separate assignments.",
-                            mappings::control_name(
-                                control,
-                                piano.then_some(mappings::Input::Piano),
-                                self.context,
-                                self.program().as_ref()
-                            ),
+                    self.xbox_learn = None;
+                    let name = mappings::control_name(
+                        control,
+                        piano.then_some(mappings::Input::Piano),
+                        self.context,
+                        self.program().as_ref(),
+                    );
+                    let review = if pair.is_some() {
+                        format!(
+                            "Observed Xbox combo: {}",
+                            control.label().trim_start_matches("Xbox ")
+                        )
+                    } else {
+                        format!(
+                            "Observed press/release: {name} (channel {} {} {}).\nConfirm this control. Identical pad/piano messages cannot be separate assignments.",
                             control.channel,
                             control.message.text(),
-                            control.id,
-                        ),
-                        &strings(&["Cancel", "Use observed control"]),
-                    )? == Some(1)
+                            control.id
+                        )
+                    };
+                    if question(self, &review, &strings(&["Cancel", "Use observed control"]))?
+                        == Some(1)
                     {
                         return Ok(Some(control));
                     }
@@ -11230,13 +11316,15 @@ Labels assigned to other controls in this program are omitted.",
         self.detecting(|ui| ui.learn_motion(false))
     }
     fn learn(&mut self) -> Result<Option<Control>> {
-        self.detecting(|ui| ui.learn_note(false, "Learn a pad in either bank"))
+        self.detecting(|ui| ui.learn_note(false, false, "Learn a pad in either bank"))
     }
     fn learn_button(&mut self) -> Result<Option<Control>> {
-        self.detecting(|ui| ui.learn_note(false, "Learn an Xbox button"))
+        let result = self.detecting(|ui| ui.learn_note(false, true, "Learn an Xbox button"));
+        self.xbox_learn = None;
+        result
     }
     fn learn_piano(&mut self) -> Result<Option<Control>> {
-        self.detecting(|ui| ui.learn_note(true, "Learn a piano key"))
+        self.detecting(|ui| ui.learn_note(true, false, "Learn a piano key"))
     }
 }
 impl Host for Terminal {
@@ -22258,6 +22346,24 @@ fn learn_target(
                 .unwrap_or_else(|| "free".into())
         };
         let program = ui.xbox_program();
+        let combo_layer = |ui: &mut _, combo: Control| {
+            let rows = (1..=layer_buttons.len() + 1)
+                .map(|n| {
+                    let context = mappings::xbox_context(program, n as u8);
+                    format!("Layer {n}: {}", now(combo, context))
+                })
+                .collect::<Vec<_>>();
+            choose(ui, &format!("Which layer is {} on?", combo.label()), &rows)
+                .map(|layer| layer.map(|n| mappings::xbox_context(program, (n + 1) as u8)))
+        };
+        if crate::gamepad::combo_buttons(control).is_some() {
+            return Ok(combo_layer(ui, control)?.map(|context| Target {
+                page,
+                control,
+                context,
+                motion,
+            }));
+        }
         if let Some(layer) = crate::gamepad::layer_of(control, &layer_buttons) {
             let context = mappings::xbox_context(program, 1);
             let row = format!("Tap on release: {}", now(control, context));
@@ -22336,21 +22442,10 @@ fn learn_target(
                     return Ok(None);
                 };
                 control = pairs[pair];
-                let rows = (1..=count)
-                    .map(|n| {
-                        let context = mappings::xbox_context(program, n as u8);
-                        format!("Layer {n}: {}", now(control, context))
-                    })
-                    .collect::<Vec<_>>();
-                let Some(layer) = choose(
-                    ui,
-                    &format!("Which layer is {} on?", control.label()),
-                    &rows,
-                )?
-                else {
+                let Some(context) = combo_layer(ui, control)? else {
                     return Ok(None);
                 };
-                mappings::xbox_context(program, u8::try_from(layer + 1)?)
+                context
             }
             Some(i) if i == answer_row => mappings::ANSWER_CONTEXT,
             Some(i) if i < count => mappings::xbox_context(program, u8::try_from(i + 1)?),
