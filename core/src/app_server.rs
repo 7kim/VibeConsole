@@ -300,8 +300,38 @@ impl FilterNull for Value {
     }
 }
 
-/// Ticket 145: the server requests left open for Codex's terminal, by id: the id and method.
-type Pending = BTreeMap<String, (Value, String)>;
+/// Ticket 145: the server requests left open for Codex's terminal, in the order they arrived:
+/// each one's id key, id and method. Kept in arrival order, never sorted by the id's text
+/// (that put request 10 before request 9), so the first is the one that has waited longest.
+#[derive(Default)]
+struct Pending(Vec<(String, (Value, String))>);
+impl Pending {
+    /// A request with an id already open replaces it in place and keeps its place.
+    fn insert(&mut self, key: String, request: (Value, String)) {
+        match self.0.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, open)) => *open = request,
+            None => self.0.push((key, request)),
+        }
+    }
+    fn remove(&mut self, key: &str) -> Option<(Value, String)> {
+        let at = self.0.iter().position(|(k, _)| k == key)?;
+        Some(self.0.remove(at).1)
+    }
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+    /// The open requests, oldest first.
+    fn values(&self) -> impl Iterator<Item = &(Value, String)> {
+        self.0.iter().map(|(_, open)| open)
+    }
+    /// The open requests, oldest first.
+    fn into_values(self) -> impl Iterator<Item = (Value, String)> {
+        self.0.into_iter().map(|(_, open)| open)
+    }
+}
 /// Live's waiting note: the method of the oldest request still open, or none.
 fn show_waiting(waiting: &Path, pending: &Pending, agent: &str) {
     let oldest = pending.values().next();
@@ -1430,6 +1460,39 @@ mod tests {
             "Live keeps no waiting note"
         );
         assert!(!socket_path(&dir, "cx").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Live names the request that has waited longest, whatever its id: request 9 arrived
+    /// before request 10, so Live names 9's method until it's settled, then 10's.
+    #[test]
+    fn live_names_the_request_that_has_waited_longest() {
+        let dir = folder("app-server-oldest-request");
+        let mut events = turn_events(dir.clone(), "cx".into(), Arc::new(Shared::default()));
+        events(
+            kept(r#"{"id":9,"method":"item/commandExecution/requestApproval","params":{}}"#)
+                .unwrap(),
+        );
+        events(
+            kept(r#"{"id":10,"method":"item/fileChange/requestApproval","params":{}}"#).unwrap(),
+        );
+        assert_eq!(
+            turn_notes(&dir, "cx"),
+            [
+                "waiting: item/commandExecution/requestApproval; answer it in Codex's terminal (Go to)"
+            ]
+        );
+        events(
+            kept(
+                r#"{"method":"serverRequest/resolved","params":{"threadId":"t-9","requestId":9}}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            turn_notes(&dir, "cx"),
+            ["waiting: item/fileChange/requestApproval; answer it in Codex's terminal (Go to)"]
+        );
+        assert_eq!(state(&dir), "needs-input", "request 10 is still open");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
