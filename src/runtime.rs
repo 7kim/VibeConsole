@@ -1419,7 +1419,9 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     "uinput permission/device failure: {e}; see README permission commands"
                 )),
             }
-            out.push(midi_line(crate::input_port()));
+            let akai_port = crate::input_port();
+            let akai = akai_port.is_ok();
+            out.push(midi_line(akai_port));
             // v7.7 ticket 250: the same open says whether a terminal run's Xbox wake works.
             let controllers = crate::gamepad::Pad::open()
                 .map(|pad| pad.connection_info())
@@ -1647,6 +1649,8 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     out.extend(keyboard_keys_line(&config, || {
                         crate::actions::running_extension_version(crate::actions::gdbus_output)
                     }));
+                    // Listed only, never opened.
+                    let midi = crate::midi::other_devices().unwrap_or_default();
                     let here = KeyboardFree {
                         gamepad: controllers.as_deref().is_ok_and(|p| !p.is_empty()),
                         button_device: (config.button_devices.iter()).any(|id| {
@@ -1654,6 +1658,8 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                                 .iter()
                                 .any(|d| d.matches(id))
                         }),
+                        akai,
+                        midi: &midi,
                         dictation: out
                             .iter()
                             .any(|l| l.starts_with("Dictation app") && l.ends_with("(running)")),
@@ -1811,10 +1817,14 @@ fn controllers_line(controllers: std::result::Result<&[ControllerConnection], &S
 
 /// v7.9 ticket 45: what the Keyboard-free line reads from this machine now.
 #[derive(Clone, Copy, Default)]
-struct KeyboardFree {
+struct KeyboardFree<'a> {
     gamepad: bool,
     /// A saved button device is plugged in.
     button_device: bool,
+    /// The Akai's MIDI port is here.
+    akai: bool,
+    /// The other MIDI devices connected now, by name.
+    midi: &'a [String],
     /// The dictation app Hold to talk drives is running.
     dictation: bool,
     /// `spd-say` is on PATH.
@@ -1826,9 +1836,29 @@ struct KeyboardFree {
 /// an extra is, ready otherwise; always the login-screen note. Only Default's assignments
 /// count: a profile's work only while its app is in front. A button device's keys are
 /// swallowed, never assigned (ticket 40), so only a gamepad confirms, cancels and pauses.
+/// An assignment counts only when it can be pressed now: an Xbox one with a gamepad here, a
+/// MIDI one when its device is the one the session uses and is connected.
 fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> String {
     use crate::actions::Action;
-    let mapped = |action: Action| config.mappings.iter().any(|m| m.action == action);
+    use crate::mappings::{ANSWER_CONTEXT, DEVICE_CONTEXT, gamepad_context};
+    let pressable = |context: u8| {
+        if gamepad_context(context) || context == ANSWER_CONTEXT {
+            here.gamepad
+        } else if context >= DEVICE_CONTEXT {
+            (config
+                .midi_devices
+                .get(usize::from(context - DEVICE_CONTEXT)))
+            .is_some_and(|name| {
+                config.midi_active.as_ref() == Some(name) && here.midi.contains(name)
+            })
+        } else {
+            // The Akai's Programs 1–8; a legacy context is never reached.
+            context < 8 && config.midi_active.is_none() && here.akai
+        }
+    };
+    let mapped = |action: Action| {
+        (config.mappings.iter()).any(|m| m.action == action && pressable(m.context))
+    };
     let gamepad = here.gamepad;
     // A stick moves the pointer in an Xbox program, and a button in that same program clicks.
     let click = |program: u8| {
@@ -2244,7 +2274,42 @@ mod tests {
                 ..all
             },
         );
-        assert!(line.contains("missing: a gamepad or button device · confirm and cancel · pause and panic (View + Menu) · pointer and click ·"), "{line}");
+        assert!(line.contains("missing: a gamepad or button device · confirm and cancel · pause and panic (View + Menu) · Hold to talk · pointer and click · answer agents ·"), "{line}");
+        // Hold to talk and Answer on a MIDI device count only while that device is the one in
+        // use and connected: a Launchkey not plugged in, or the Akai unplugged, presses nothing.
+        let mut midi = config.clone();
+        midi.midi_devices = vec!["Launchkey".into()];
+        midi.midi_active = Some("Launchkey".into());
+        for m in &mut midi.mappings {
+            if matches!(m.action, Action::HoldToTalk | Action::Answer) {
+                m.context = crate::mappings::DEVICE_CONTEXT;
+            }
+        }
+        let missing = "missing: Hold to talk · answer agents · ready:";
+        assert!(
+            keyboard_free_line(&midi, all).contains(missing),
+            "not connected"
+        );
+        let launchkey = ["Launchkey".to_owned()];
+        let plugged = KeyboardFree {
+            midi: &launchkey,
+            ..all
+        };
+        assert!(keyboard_free_line(&midi, plugged).starts_with("Keyboard-free: ready:"));
+        let mut other = midi.clone();
+        other.midi_active = None;
+        assert!(
+            keyboard_free_line(&other, plugged).contains(missing),
+            "connected, but the session uses the Akai"
+        );
+        for m in &mut other.mappings {
+            if matches!(m.action, Action::HoldToTalk | Action::Answer) {
+                m.context = 0;
+            }
+        }
+        assert!(keyboard_free_line(&other, all).contains(missing), "no Akai");
+        let akai = KeyboardFree { akai: true, ..all };
+        assert!(keyboard_free_line(&other, akai).starts_with("Keyboard-free: ready:"));
         let mut profiled = config.clone();
         profiled.mappings.retain(|m| m != &click);
         profiled.profiles.push(crate::mappings::Profile {
