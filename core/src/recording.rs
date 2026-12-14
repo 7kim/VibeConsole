@@ -86,6 +86,14 @@ impl Typing {
         Ok(())
     }
 
+    pub fn preview(&self) -> &[Step] {
+        match self.steps.split_last() {
+            // A bare Enter may still be the first half of the stop gesture.
+            Some((Step::Keys(keys), before)) if keys == &["Enter"] => before,
+            _ => &self.steps,
+        }
+    }
+
     pub fn idle(&mut self, now: Instant) -> Result<Option<Vec<Step>>> {
         if self.ending_on_release.is_none()
             && self
@@ -199,6 +207,10 @@ impl Capture {
             deadline: now + Duration::from_secs(60),
         })
     }
+    pub fn preview(&self) -> &[Step] {
+        self.typing.preview()
+    }
+
     pub fn poll(&mut self) -> Result<Option<Vec<Step>>> {
         let now = Instant::now();
         if now >= self.deadline {

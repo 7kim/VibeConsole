@@ -3967,6 +3967,8 @@ fn recording_saves_typed_chords_on_idle_or_two_enters() {
     let expected = vec![keys(&["Shift", "T"]), keys(&["Shift", "H"]), keys(&["E"])];
     for enter_twice in [false, true] {
         let mut typing = crate::recording::Typing::new(Default::default(), now);
+        let mut ui = Script::default();
+        let mut shown = 0;
         for (key, value) in [
             (KeyCode::KEY_LEFTSHIFT, 1),
             (KeyCode::KEY_T, 1),
@@ -3979,6 +3981,16 @@ fn recording_saves_typed_chords_on_idle_or_two_enters() {
             (KeyCode::KEY_E, 0),
         ] {
             assert!(typing.event(0, key, value, now).unwrap().is_none());
+            let preview = typing.preview();
+            if preview.len() != shown {
+                draw_recording(&mut ui, preview).unwrap();
+                shown = preview.len();
+            }
+        }
+        let previews = ["Shift+T", "Shift+T, Shift+H", "Shift+T, Shift+H, E"];
+        assert_eq!(ui.screens.len(), previews.len());
+        for (screen, preview) in ui.screens.iter().zip(previews) {
+            assert_eq!(screen.lines().nth(1), Some(preview));
         }
         let steps = if enter_twice {
             for value in [1, 2, 0, 1] {
@@ -3987,6 +3999,11 @@ fn recording_saves_typed_chords_on_idle_or_two_enters() {
                         .event(0, KeyCode::KEY_ENTER, value, now)
                         .unwrap()
                         .is_none()
+                );
+                assert_eq!(
+                    typing.preview(),
+                    expected,
+                    "Enter is pending or confirms stop"
                 );
             }
             typing.event(0, KeyCode::KEY_ENTER, 0, now).unwrap()
@@ -3999,16 +4016,17 @@ fn recording_saves_typed_chords_on_idle_or_two_enters() {
             );
             typing.idle(now + Duration::from_secs(2)).unwrap()
         };
-        let mut ui = Script {
-            keys: [Key::Down, Key::Enter, Key::Enter].into(),
-            recordings: [Ok(steps.unwrap())].into(),
-            ..Default::default()
-        };
+        ui.keys = [Key::Down, Key::Enter, Key::Enter].into();
+        ui.recordings.push_back(Ok(steps.unwrap()));
         let pad = Control::from_note(10, 36).unwrap();
         let mapping = shortcut_mapping(&mut ui, pad, mappings::Input::Pad, None)
             .unwrap()
             .unwrap();
-        assert!(ui.screens.iter().any(|s| s.contains("Shift+T, Shift+H, E")));
+        assert!(
+            ui.screens[previews.len()..]
+                .iter()
+                .any(|s| s.contains("Captured: Shift+T, Shift+H, E"))
+        );
         assert_eq!(mapping.action, Action::Sequence(expected.clone()));
         assert!(ui.keys.is_empty());
     }

@@ -11161,13 +11161,19 @@ impl Devices for Terminal {
     }
     fn record(&mut self) -> Result<Vec<crate::actions::Step>> {
         self.detecting(|ui| {
-            ui.draw("Release all keys, then type. Stop after 2 seconds of quiet or press Enter twice.\nPhysical shortcuts also reach the desktop. Escape is recordable. Ctrl+C quits (use Select keys for it).\nCapture closes before Use / Record again / Back.")?;
+            draw_recording(ui, &[])?;
             let result = (|| {
                 let mut capture = crate::recording::Capture::open()?;
+                let mut shown = 0;
                 loop {
                     ui.tick()?;
                     if let Some(keys) = capture.poll()? {
                         return Ok(keys);
+                    }
+                    let preview = capture.preview();
+                    if preview.len() != shown {
+                        draw_recording(ui, preview)?;
+                        shown = preview.len();
                     }
                     ui.byte(20)?; // discard terminal text; physical events supply identities
                 }
@@ -19860,6 +19866,38 @@ enum ShortcutInput {
     Recorded(Vec<crate::actions::Step>),
 }
 
+fn shortcut_chords(steps: &[crate::actions::Step]) -> String {
+    steps
+        .iter()
+        .filter_map(|step| match step {
+            crate::actions::Step::Keys(keys) => Some(keys.join("+")),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn draw_recording(ui: &mut impl Screen, steps: &[crate::actions::Step]) -> Result<()> {
+    const INSTRUCTIONS: &str = "Release all keys, then type. Stop after 2 seconds of quiet or press Enter twice.\nPhysical shortcuts also reach the desktop. Escape is recordable. Ctrl+C quits (use Select keys for it).\nCapture closes before Use / Record again / Back.";
+    let width = ui.width().saturating_sub(5);
+    let preview = if steps.is_empty() {
+        "Waiting for keys…".into()
+    } else {
+        shortcut_chords(steps)
+    };
+    let rows = crate::screen::wrap(&preview, width);
+    let available = ui
+        .height()
+        .saturating_sub(DETAILS_CHROME_ROWS + 2 + crate::screen::wrap(INSTRUCTIONS, width).len())
+        .max(1);
+    let first = rows.len().saturating_sub(available);
+    let earlier = if first == 0 { "" } else { "…\n" };
+    ui.draw(&format!(
+        "Recording\n{earlier}{}\n{INSTRUCTIONS}",
+        rows[first..].join("\n")
+    ))
+}
+
 fn shortcut(ui: &mut impl Ui, saved: &[String]) -> Result<Option<ShortcutInput>> {
     let saved_line = if saved.is_empty() {
         String::new()
@@ -19891,14 +19929,7 @@ fn shortcut(ui: &mut impl Ui, saved: &[String]) -> Result<Option<ShortcutInput>>
                         break;
                     }
                 };
-                let captured = steps
-                    .iter()
-                    .filter_map(|step| match step {
-                        crate::actions::Step::Keys(keys) => Some(keys.join("+")),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let captured = shortcut_chords(&steps);
                 match question(
                     ui,
                     &format!("Captured: {captured}{saved_line}"),
