@@ -433,6 +433,7 @@ struct HookEvent {
     state: AgentState,
     session_id: String,
     cwd: String,
+    starts_turn: bool,
 }
 
 fn valid_session_id(id: &str) -> bool {
@@ -493,6 +494,7 @@ fn read_bounded(input: impl std::io::Read, events: &Events, limit: u64) -> Resul
         state,
         session_id: session_id.into(),
         cwd: cwd.into(),
+        starts_turn: name == "UserPromptSubmit",
     })
 }
 
@@ -511,15 +513,29 @@ pub fn event_command(args: &[String]) -> Result<()> {
     }
     let event = read_event(std::io::stdin(), tool.events)?;
     let dir = state_dir().map_err(|e| format!("agent-event: finding the state folder: {e}"))?;
-    let (pid, _) = agent_process();
+    let (pid, kind) = agent_process();
     let pane = std::env::var("ORCA_AGENT_PANE").ok();
     let session = || write_session(&dir, &event, pid, tool.program, pane.as_deref());
-    let reported = match std::env::var(AGENT_ENV) {
-        Ok(agent) if !agent.is_empty() => {
-            report_named(&agent, event.state, true, Some(&event.session_id), session)
+    let reported = (|| {
+        if tool.program == "codex"
+            && kind == "codex"
+            && crate::app_server::report_hook(
+                &dir,
+                pid,
+                &event.session_id,
+                event.state,
+                event.starts_turn,
+            )?
+        {
+            return Ok(());
         }
-        _ => session(),
-    }
+        match std::env::var(AGENT_ENV) {
+            Ok(agent) if !agent.is_empty() => {
+                report_named(&agent, event.state, true, Some(&event.session_id), session)
+            }
+            _ => session(),
+        }
+    })()
     .map_err(|e| format!("agent-event: recording the state: {e}"));
     if reported.is_ok() {
         // Best effort, as in `command`: only Agents' "last report" is older on failure.
@@ -577,6 +593,7 @@ fn session_report_at(
         state,
         session_id: id.into(),
         cwd: cwd.into(),
+        starts_turn: false,
     };
     write_session(dir, &event, pid, kind, pane)
 }

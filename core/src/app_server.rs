@@ -12,8 +12,9 @@ use crate::status::AgentState;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,6 +113,68 @@ pub fn turn_notes(dir: &Path, agent: &str) -> Vec<String> {
 pub fn saved_thread(dir: &Path, agent: &str) -> Option<String> {
     let text = std::fs::read_to_string(thread_path(dir, agent)).ok()?;
     Some(text.trim().to_owned()).filter(|id| valid_thread(id))
+}
+
+struct HookRoute {
+    registration: PathBuf,
+    socket: PathBuf,
+}
+
+impl HookRoute {
+    fn remove(&self) {
+        let _ = std::fs::remove_file(&self.registration);
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+/// The process start time (field 22 of proc stat) distinguishes a reused PID after a crash.
+fn hook_route(dir: &Path, pid: u32) -> Option<HookRoute> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let started = stat
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse::<u64>()
+        .ok()?;
+    Some(HookRoute {
+        registration: dir.join(format!("hook-server-{pid}-{started}")),
+        socket: dir.join(format!("h{pid:x}-{started:x}")),
+    })
+}
+
+/// Report only the registered server's own thread. Other hooks keep the session path.
+pub(crate) fn report_hook(
+    dir: &Path,
+    pid: u32,
+    thread: &str,
+    state: AgentState,
+    starts_turn: bool,
+) -> Result<bool> {
+    let Some(route) = hook_route(dir, pid) else {
+        return Ok(false);
+    };
+    let Ok(saved) = std::fs::read_to_string(route.registration) else {
+        return Ok(false);
+    };
+    if saved.trim_end() != thread || !valid_thread(thread) {
+        return Ok(false);
+    }
+    let hook = UnixDatagram::unbound()?;
+    hook.set_nonblocking(true)?;
+    let word = if starts_turn { "start" } else { state.as_str() };
+    match hook.send_to(word.as_bytes(), route.socket) {
+        Ok(_) => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// `initialize`, `initialized`, then `thread/start` in `cwd` (workspace-write, never asks,
@@ -266,6 +329,8 @@ fn turn_events(
 ) -> impl FnMut(Value) + Send + 'static {
     // The thread's token total since this turn started; None until a tokenUsage reports it.
     let mut tokens = None;
+    let mut hook_state = AgentState::Idle;
+    let mut native_completed = false;
     move |message| {
         let mut turn = shared.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let mut pending = shared
@@ -301,14 +366,40 @@ fn turn_events(
                 if shared.running.load(Ordering::SeqCst) {
                     AgentState::Thinking
                 } else {
-                    AgentState::Idle
+                    match hook_state {
+                        AgentState::Thinking | AgentState::NeedsInput => AgentState::Thinking,
+                        state => state,
+                    }
                 }
             }
             Some("thread/tokenUsage/updated") => {
                 tokens = message["params"]["tokenUsage"]["total"]["totalTokens"].as_u64();
                 return;
             }
+            Some(HOOK) => {
+                let word = message["state"].as_str().unwrap_or_default();
+                let state = match word {
+                    "start" => {
+                        native_completed = false;
+                        let _ = std::fs::remove_file(failed_path(&dir, &agent));
+                        let _ = std::fs::remove_file(cancelled_path(&dir, &agent));
+                        AgentState::Thinking
+                    }
+                    // SessionEnd concerns the TUI client. Reader close reflects server exit.
+                    _ if native_completed => return,
+                    "thinking" => AgentState::Thinking,
+                    "needs-input" => AgentState::NeedsInput,
+                    "finished" => AgentState::Finished,
+                    _ => return,
+                };
+                hook_state = state;
+                if !pending.is_empty() {
+                    return;
+                }
+                state
+            }
             Some("turn/started") => {
+                native_completed = false;
                 tokens = None;
                 let id = message["params"]["turn"]["id"].as_str();
                 *turn = id.filter(|id| valid_thread(id)).map(str::to_owned);
@@ -317,6 +408,9 @@ fn turn_events(
                 AgentState::Thinking
             }
             Some(CLOSED) => {
+                if let Some(route) = &shared.hook {
+                    route.remove();
+                }
                 shared.running.store(false, Ordering::SeqCst);
                 *turn = None;
                 pending.clear();
@@ -328,6 +422,8 @@ fn turn_events(
                 return;
             }
             Some("turn/completed") => {
+                hook_state = AgentState::Idle;
+                native_completed = true;
                 shared.running.store(false, Ordering::SeqCst);
                 *turn = None;
                 pending.clear();
@@ -456,6 +552,8 @@ impl Session {
 /// What the session and its reader thread share.
 #[derive(Default)]
 struct Shared {
+    /// The live process and thread identity shared with its `agent-event` hook commands.
+    hook: Option<HookRoute>,
     /// A turn was sent and hasn't ended.
     running: AtomicBool,
     /// The running turn's id, from `turn/started`.
@@ -567,12 +665,31 @@ fn start(
     let mut child = program
         .args(["app-server", "--listen", &url])
         .current_dir(folder)
+        .env_remove(crate::status::AGENT_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| stage(&e))?;
-    let shared = Arc::new(Shared::default());
+    let (hook, hook_socket) = hook_route(dir, child.id())
+        .and_then(|route| {
+            // A socket or registration left by a dead process has no owner.
+            route.remove();
+            match UnixDatagram::bind(&route.socket) {
+                Ok(socket) => Some((route, socket)),
+                Err(e) => {
+                    crate::note(format_args!(
+                        "app-server agent {agent}: listening for hook reports: {e}"
+                    ));
+                    None
+                }
+            }
+        })
+        .unzip();
+    let shared = Arc::new(Shared {
+        hook,
+        ..Shared::default()
+    });
     let started = (|| -> Result<(String, Frames, Receiver<io::Result<String>>)> {
         let since = Instant::now();
         let (mut to, from) = loop {
@@ -585,7 +702,7 @@ fn start(
                 return Err(stage(&"cancelled").into());
             }
             let events = turn_events(dir.to_owned(), agent.to_owned(), shared.clone());
-            match connect(&socket, LIMIT, events) {
+            match connect_with_hook(&socket, LIMIT, hook_socket.as_ref(), events) {
                 Ok(connection) => break connection,
                 Err(e) if since.elapsed() >= LIMIT => {
                     return Err(stage(&format!("no socket in {} s: {e}", LIMIT.as_secs())).into());
@@ -596,6 +713,17 @@ fn start(
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| stage(&e))?;
         let thread = start_thread(agent, folder, dir, &from, &mut to, LIMIT, cancelled)?;
+        // Serialize registration with disconnect so there is no hook route to a closed reader.
+        let _turn = shared.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        if !shared.closed.load(Ordering::SeqCst)
+            && let Some(route) = &shared.hook
+            && let Err(e) =
+                crate::actions::write_atomic(&route.registration, &format!("{thread}\n"))
+        {
+            crate::note(format_args!(
+                "app-server agent {agent}: registering hook reports: {e}"
+            ));
+        }
         Ok((thread, to, from))
     })();
     match started {
@@ -612,6 +740,9 @@ fn start(
             let _ = child.kill();
             let _ = child.wait();
             let _ = std::fs::remove_file(&socket);
+            if let Some(route) = &shared.hook {
+                route.remove();
+            }
             // Ticket 145: a request during the start is left unanswered; the error names it.
             let open = std::mem::take(
                 &mut *shared
@@ -785,6 +916,9 @@ fn stop(sessions: BTreeMap<String, Session>, kill_after: Duration) -> Vec<(Strin
         while !s.shared.closed.load(Ordering::SeqCst) && Instant::now() < read {
             std::thread::sleep(Duration::from_millis(10));
         }
+        if let Some(route) = &s.shared.hook {
+            route.remove();
+        }
         let _ = std::fs::remove_file(socket_path(&s.dir, agent));
         crate::status::forget_in(&s.dir, agent);
     }
@@ -816,6 +950,15 @@ impl Write for Frames {
 pub fn connect(
     socket: &Path,
     limit: Duration,
+    notify: impl FnMut(Value) + Send + 'static,
+) -> io::Result<(Frames, Receiver<io::Result<String>>)> {
+    connect_with_hook(socket, limit, None, notify)
+}
+
+fn connect_with_hook(
+    socket: &Path,
+    limit: Duration,
+    hook: Option<&UnixDatagram>,
     mut notify: impl FnMut(Value) + Send + 'static,
 ) -> io::Result<(Frames, Receiver<io::Result<String>>)> {
     let mut stream = UnixStream::connect(socket)?;
@@ -846,9 +989,15 @@ pub fn connect(
     let out = Arc::new(Mutex::new(stream.try_clone()?));
     let (tx, rx) = std::sync::mpsc::channel();
     let pong = out.clone();
+    let hook = hook.map(UnixDatagram::try_clone).transpose()?;
     std::thread::spawn(move || {
         loop {
-            let text = match read_message(&mut stream, &pong) {
+            let mut reader = HookReader {
+                stream: &mut stream,
+                hook: hook.as_ref(),
+                notify: &mut notify,
+            };
+            let text = match read_message(&mut reader, &pong) {
                 Ok(Some(text)) => text,
                 Ok(None) => break,
                 Err(e) => {
@@ -858,6 +1007,9 @@ pub fn connect(
             };
             let Some(message) = kept(&text) else { continue };
             drop(text);
+            if message["method"] == HOOK {
+                continue;
+            }
             // Notifications and server requests (ticket 145) go to `notify`; replies to calls.
             if message.get("id").is_none() || message.get("method").is_some() {
                 notify(message);
@@ -875,6 +1027,62 @@ pub fn connect(
         rx,
     ))
 }
+
+/// Poll on each stream read so pings and partial frames cannot starve status hooks.
+struct HookReader<'a, F> {
+    stream: &'a mut UnixStream,
+    hook: Option<&'a UnixDatagram>,
+    notify: &'a mut F,
+}
+
+impl<F: FnMut(Value)> Read for HookReader<'_, F> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        if let Some(hook) = self.hook {
+            take_hooks(hook, self.stream, self.notify)?;
+        }
+        self.stream.read(output)
+    }
+}
+
+/// Apply readable hooks on the same reader as native notifications. An external hook
+/// has no lock that could hold the reader or shutdown open.
+fn take_hooks(
+    hook: &UnixDatagram,
+    stream: &UnixStream,
+    notify: &mut impl FnMut(Value),
+) -> io::Result<()> {
+    let mut fds = [hook.as_raw_fd(), stream.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    loop {
+        // SAFETY: fds holds two valid descriptors for the duration of poll.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if fds[0].revents & libc::POLLIN != 0 {
+            let mut body = [0; 32];
+            let len = hook.recv(&mut body)?;
+            if let Ok(word) = std::str::from_utf8(&body[..len]) {
+                notify(json!({"method": HOOK, "state": word}));
+            }
+        }
+        if fds[1].revents != 0 {
+            return Ok(());
+        }
+    }
+}
+
+/// Private reader message for a matched Codex hook; it never comes from the WebSocket.
+const HOOK: &str = "vibeconsole/hook";
 
 /// What the reader hands `notify` last: the connection ended (ticket 144). Not a Codex method.
 const CLOSED: &str = "vibeconsole/closed";
@@ -1151,6 +1359,63 @@ mod tests {
             .unwrap_or_default()
             .trim()
             .to_owned()
+    }
+
+    #[test]
+    fn terminal_hooks_report_only_for_their_own_app_server_thread() {
+        let dir = folder("app-server-terminal-hooks");
+        let pid = std::process::id();
+        let route = hook_route(&dir, pid).unwrap();
+        let registration = route.registration.clone();
+        let hook = UnixDatagram::bind(&route.socket).unwrap();
+        crate::actions::write_atomic(&registration, "t-9\n").unwrap();
+        let shared = Arc::new(Shared {
+            hook: Some(route),
+            ..Shared::default()
+        });
+        let mut events = turn_events(dir.clone(), "cx".into(), shared);
+        let report =
+            |id, state, starts_turn| report_hook(&dir, pid, id, state, starts_turn).unwrap();
+        let (mut signal, mut reader) = UnixStream::pair().unwrap();
+        let mut read_hook = |events: &mut _| {
+            signal.write_all(b"X").unwrap();
+            take_hooks(&hook, &reader, events).unwrap();
+            reader.read_exact(&mut [0]).unwrap();
+        };
+        assert!(!report("other-thread", AgentState::Thinking, true));
+        assert!(!report_hook(&dir, 0, "t-9", AgentState::Thinking, true).unwrap());
+        assert!(!dir.join("agent-cx").exists());
+
+        assert!(report("t-9", AgentState::Thinking, true));
+        read_hook(&mut events);
+        assert_eq!(state(&dir), "thinking");
+        events(json!({"id": 42, "method": "item/tool/requestUserInput"}));
+        assert!(report("t-9", AgentState::Thinking, false));
+        read_hook(&mut events);
+        assert_eq!(state(&dir), "needs-input");
+        events(json!({"method": "serverRequest/resolved", "params": {"requestId": 42}}));
+        assert_eq!(state(&dir), "thinking");
+
+        events(json!({"id": 43, "method": "item/tool/requestUserInput"}));
+        assert!(report("t-9", AgentState::Finished, false));
+        read_hook(&mut events);
+        assert_eq!(state(&dir), "needs-input");
+        events(json!({"method": "serverRequest/resolved", "params": {"requestId": 43}}));
+        assert_eq!(state(&dir), "finished");
+        assert!(!dir.join("session-t-9").exists());
+        events(json!({"method": "turn/completed", "params": {"turn": {"status": "interrupted"}}}));
+        assert!(report("t-9", AgentState::Finished, false));
+        read_hook(&mut events);
+        assert_eq!(state(&dir), "idle");
+
+        assert!(report("t-9", AgentState::Thinking, true));
+        read_hook(&mut events);
+        assert_eq!(state(&dir), "thinking");
+        events(json!({"method": CLOSED}));
+        assert!(!registration.exists());
+        assert!(!report("t-9", AgentState::Finished, false));
+        assert!(!dir.join("agent-cx").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// v7.9 ticket 153: each turn's duration and the thread's token total are kept (the
