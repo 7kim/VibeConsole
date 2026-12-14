@@ -8,7 +8,9 @@ Run: uv run scripts/emulate/check-codex-hooks-note.py (VIBECONSOLE_BINARY=… fo
 Checks, in drive.py's sandbox (--emulated, bwrap; no emulator started, nothing sent, no Codex run):
 an app-server agent with no ~/.codex/hooks.json in the emulated home shows, under Live's agents,
 that turns typed in Codex's terminal aren't seen; after Agents › Codex › Install (merge, with
-backup) writes the hooks there, Live shows no such note.
+backup) writes the hooks there, Live says they're unavailable until Codex reports (ticket 322:
+Codex runs them only once trusted); after a report from Codex (written as `agent-event codex`
+would, in the emulated state folder), no note.
 """
 from pathlib import Path
 import sys
@@ -41,10 +43,17 @@ def main():
         hooks = d.run.dir / ".codex/hooks.json"
         assert hooks.is_file(), f"not installed:\n{chr(10).join(d.screen())}"
         d.type("esc", "1")
+        waiting = "cx-319: turns typed in Codex's terminal: unavailable until Codex reports"
+        d.wait(waiting, 10)
+        assert NOTE not in flat(d), f"still not seen:\n{chr(10).join(d.screen())}"
+        print(f"ok: hooks installed ({hooks.name} in the emulated home), no report: unavailable until Codex reports")
+        report = d.run.dir / "run/vibeconsole/report-codex"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text("finished\n")
         time.sleep(2)  # a refresh or two
-        assert "1 Live" in flat(d) and NOTE not in flat(d), f"note still shown:\n{chr(10).join(d.screen())}"
-        assert "Codex's terminal" not in flat(d), flat(d)
-        print(f"ok: hooks installed ({hooks.name} in the emulated home): no note")
+        assert "1 Live" in flat(d) and "Codex's terminal" not in flat(d), \
+            f"note still shown:\n{chr(10).join(d.screen())}"
+        print("ok: a report from Codex newer than the hooks: no note")
 
 
 if __name__ == "__main__":

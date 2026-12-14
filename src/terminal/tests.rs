@@ -29165,9 +29165,42 @@ fn live_says_terminal_turns_are_not_seen_while_codex_hooks_are_missing() {
     std::fs::write(&file, one_hook).unwrap();
     let shown = live(&mut ui);
     assert!(shown.contains(missing), "incomplete: {shown}");
+    // Ticket 322: installed, but Codex runs them only once trusted: unavailable until a
+    // report from Codex newer than the hooks file proves it; an older report proves nothing.
+    let report = dir.join("run/report-codex");
+    std::fs::create_dir_all(dir.join("run")).unwrap();
+    std::fs::write(&report, "finished\n").unwrap();
     std::fs::write(&file, crate::status::TOOLS[1].hooks()).unwrap();
+    let written = std::time::SystemTime::now();
+    let at = |time| {
+        let report = std::fs::File::options().write(true).open(&report);
+        report.unwrap().set_modified(time).unwrap();
+    };
+    at(written - Duration::from_secs(60));
     let shown = live(&mut ui);
-    assert!(!shown.contains("Codex's terminal"), "installed: {shown}");
+    assert!(
+        shown.contains("cx-319: turns typed in Codex's terminal: unavailable until Codex reports")
+            && shown.contains("trust"),
+        "installed, older report: {shown}"
+    );
+    at(written + Duration::from_secs(1));
+    let shown = live(&mut ui);
+    assert!(
+        !shown.contains("Codex's terminal"),
+        "a newer report: {shown}"
+    );
+    // Hooks copied in keeping an old modified time (`cp -a`): changed now, so unavailable.
+    std::fs::write(&file, crate::status::TOOLS[1].hooks()).unwrap();
+    let hooks = std::fs::File::options().write(true).open(&file).unwrap();
+    hooks
+        .set_modified(written - Duration::from_secs(3600))
+        .unwrap();
+    at(std::time::SystemTime::now() - Duration::from_secs(1)); // the report before the copy
+    let shown = live(&mut ui);
+    assert!(
+        shown.contains("unavailable until Codex reports"),
+        "an old copy: {shown}"
+    );
     std::fs::write(&file, "{").unwrap();
     let shown = live(&mut ui);
     assert!(

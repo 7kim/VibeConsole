@@ -3636,12 +3636,34 @@ impl Terminal {
     /// v7.9 ticket 319: turns typed in Codex's terminal reach Live only through Codex's
     /// status hooks (ticket 146): what an app-server agent's note says while they aren't
     /// installed, "unavailable" when the check can't tell, nothing when they are.
+    /// Ticket 322: installed hooks run only once trusted in Codex, so only a report from
+    /// Codex newer than the hooks file proves they do. Codex trusts each user hook by a hash
+    /// of its entry, in every folder (codex-rs/hooks/src/engine/discovery.rs, 15 Dec 2026), so
+    /// one report covers every app-server agent.
     fn codex_hooks_note(&self) -> Option<String> {
         let tool = *crate::status::TOOLS.iter().find(|t| t.program == "codex")?;
-        match self.hooks_file(tool).map(|path| tool.hooks_summary(&path)) {
+        let file = self.hooks_file(tool);
+        match file.as_ref().map(|path| tool.hooks_summary(path)) {
             // Old entries still report.
             Ok(hooks) if hooks == "hooks installed" || hooks.starts_with("hooks out of date") => {
-                None
+                // Its change time: a copy that keeps an old mtime (`cp -a`, a restored backup)
+                // is still newer than the last report.
+                let written = (file.ok())
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .map(|m| {
+                        use std::os::unix::fs::MetadataExt;
+                        let since = Duration::new(m.ctime().max(0) as u64, m.ctime_nsec() as u32);
+                        std::time::UNIX_EPOCH + since
+                    });
+                let reported = (self.reports_dir().ok())
+                    .and_then(|dir| crate::status::last_report(&dir, tool.program));
+                match (written, reported) {
+                    (Some(written), Some((at, _))) if at > written => None,
+                    _ => Some(
+                        ": unavailable until Codex reports (trust VibeConsole's hooks in Codex)"
+                            .into(),
+                    ),
+                }
             }
             Ok(hooks) if hooks == "hooks unreadable" => {
                 Some(": unavailable (Codex status hooks unreadable)".into())
@@ -3652,15 +3674,16 @@ impl Terminal {
             Err(error) => Some(format!(": unavailable ({error})")),
         }
     }
-    fn reporting_rows(&self) -> [String; crate::status::TOOLS.len()] {
+    /// Where hooks' last reports are kept; in tests, under `lookup_home`.
+    fn reports_dir(&self) -> Result<PathBuf> {
         #[cfg(test)]
-        let test_home = self.lookup_home.clone();
-        #[cfg(not(test))]
-        let test_home: Option<PathBuf> = None;
-        let dir = match &test_home {
-            Some(home) => Ok(home.join("run")),
-            None => crate::status::state_dir(),
-        };
+        if let Some(home) = &self.lookup_home {
+            return Ok(home.join("run"));
+        }
+        crate::status::state_dir()
+    }
+    fn reporting_rows(&self) -> [String; crate::status::TOOLS.len()] {
+        let dir = self.reports_dir();
         let now = std::time::SystemTime::now();
         crate::status::TOOLS.map(|tool| {
             let found = mappings::AGENT_TABLE
