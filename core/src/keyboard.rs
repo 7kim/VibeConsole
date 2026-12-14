@@ -1073,6 +1073,10 @@ impl RgbKeyboards {
         self.resting = Some(self.rest);
         Ok(())
     }
+    /// Drop ownership after a probe confirms none of the accessory's effect files are usable.
+    pub fn disconnected(mut self) {
+        self.boards.clear();
+    }
     /// The resting effect and each keyboard's own brightness back, once something was shown
     /// (or a resting effect VibeConsole wrote has since changed). Pause, quit and error.
     pub fn restore(&mut self) {

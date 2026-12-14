@@ -627,6 +627,11 @@ enum VoicePhase {
     Released,
 }
 
+struct StatusProbe {
+    mappings: BTreeMap<Control, Option<bool>>,
+    speakers: Option<std::result::Result<crate::keyboard::RgbKeyboards, String>>,
+}
+
 struct Terminal {
     context: u8,
     /// v7.9 ticket 36: Answer the waiting agent's answer mode, while it lasts.
@@ -699,6 +704,7 @@ struct Terminal {
     /// v7.7 ticket 189: the Razer speakers and mousepad, in `status::ACCESSORIES` order.
     accessories: [Option<crate::keyboard::RgbKeyboards>; 2],
     accessories_failed: [bool; 2],
+    speakers_unavailable: Option<String>,
     /// v7.7 ticket 190: the Logitech G502's logo light through logirgb, started when a state
     /// is first due; ticket 191: on its own thread.
     mouse: Option<crate::keyboard::MouseWorker>,
@@ -766,7 +772,7 @@ struct Terminal {
     /// v7 ticket 54: the Xbox layout's status buttons on the current layer and profile.
     xbox_status: Vec<Mapping>,
     /// A background status probe in flight: tmux/gdbus/proc never block the session loop.
-    probe: Option<std::sync::mpsc::Receiver<BTreeMap<Control, Option<bool>>>>,
+    probe: Option<std::sync::mpsc::Receiver<StatusProbe>>,
     /// v7.9 ticket 25: View + Menu asked to resume; done on the main screen, as Flow's.
     combo_resume: bool,
     /// (agent, tmux window, state), refreshed every `STATUS_EVERY`.
@@ -2206,6 +2212,7 @@ impl Terminal {
             macro_missing: false,
             accessories: [None, None],
             accessories_failed: [false; 2],
+            speakers_unavailable: None,
             mouse: None,
             profile: None,
             follow_apps: false,
@@ -2417,7 +2424,30 @@ impl Terminal {
     fn probe_status(&mut self) {
         if let Some(probe) = &self.probe {
             match probe.try_recv() {
-                Ok(probed) => self.probed = probed,
+                Ok(probed) => {
+                    self.probed = probed.mappings;
+                    if let Some(speakers) = probed.speakers
+                        && self.speakers_on()
+                    {
+                        match speakers {
+                            Ok(rgb) => {
+                                if self.speakers_unavailable.take().is_some() {
+                                    self.accessories_failed[0] = false;
+                                }
+                                if self.accessories[0].is_none() && !self.accessories_failed[0] {
+                                    self.accessories[0] = Some(rgb);
+                                }
+                            }
+                            Err(error) => {
+                                self.speakers_unavailable = Some(error);
+                                if let Some(rgb) = self.accessories[0].take() {
+                                    rgb.disconnected();
+                                }
+                            }
+                        }
+                        self.refresh_speaker_problem();
+                    }
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
@@ -2428,7 +2458,8 @@ impl Terminal {
             .status_mappings()
             .map(|m| (m.control, m.action.clone()))
             .collect::<Vec<_>>();
-        if pads.is_empty() {
+        let speakers_on = !cfg!(test) && self.speakers_on();
+        if pads.is_empty() && !speakers_on {
             return;
         }
         // Sequences are answered here: the dispatcher knows what it has queued.
@@ -2450,7 +2481,20 @@ impl Terminal {
                     .entry(pad)
                     .or_insert_with(|| crate::actions::running(&action, &agents));
             }
-            let _ = sender.send(probed);
+            let speakers = speakers_on.then(|| {
+                let (_, label, model) = crate::status::ACCESSORIES[0];
+                crate::keyboard::RgbKeyboards::open_accessory(
+                    Path::new(crate::keyboard::RAZER_ACCESSORY),
+                    crate::status::Rgb::Off,
+                    label,
+                    model,
+                )
+                .map_err(|error| error.to_string())
+            });
+            let _ = sender.send(StatusProbe {
+                mappings: probed,
+                speakers,
+            });
         });
         self.probe = Some(receiver);
     }
@@ -3052,6 +3096,38 @@ impl Terminal {
         self.notice = format!("Starting {name} in tmux.");
         Ok(())
     }
+    fn speakers_on(&self) -> bool {
+        self.device_lights
+            .as_ref()
+            .is_some_and(|lights| lights.rgb_devices[1].on)
+    }
+    fn refresh_speaker_problem(&mut self) {
+        let label = "Speakers RGB";
+        let message = if self.accessories_failed[0] {
+            Some("Speakers RGB: a lighting effect could not be written")
+        } else {
+            self.speakers_unavailable.as_deref()
+        };
+        let existing = self
+            .problems
+            .iter()
+            .position(|problem| problem.stage == label);
+        match (existing, message.filter(|_| self.speakers_on())) {
+            (Some(index), Some(message)) => {
+                if self.problems[index].message != message {
+                    self.problems[index].message = message.into();
+                }
+            }
+            (Some(index), None) => {
+                self.problems.remove(index);
+            }
+            (None, Some(message)) => {
+                self.problems
+                    .push(crate::runtime::light_problem(label, message.into()));
+            }
+            (None, None) => {}
+        }
+    }
     /// v7.7 ticket 157: doctor's problems, probed now (the extension through the runner).
     fn read_problems(&mut self) {
         let extension =
@@ -3073,7 +3149,7 @@ impl Terminal {
                 self.lock_failed,
                 self.macro_missing,
                 self.rgb_failed,
-                self.accessories_failed[0],
+                false, // The background speaker probe refreshes its own row.
                 self.accessories_failed[1],
                 mouse,
             ];
@@ -3118,6 +3194,7 @@ impl Terminal {
                 fix: crate::runtime::Fix::Flow,
             });
         }
+        self.refresh_speaker_problem();
         self.problems_at = Some(Instant::now());
     }
     /// v7.7 ticket 157: Enter on a problem: a fixed command asks first and runs through the
@@ -4907,7 +4984,8 @@ impl Terminal {
             let label = label.split(" (").next().unwrap_or(label);
             let missing = match j {
                 0 => self.rgb_failed,
-                1 | 2 => self.accessories_failed[j - 1],
+                1 => self.accessories_failed[0] || self.speakers_unavailable.is_some(),
+                2 => self.accessories_failed[1],
                 _ => self.mouse.as_ref().is_some_and(|m| m.unavailable()),
             };
             if !d.rgb_devices[j].on {
@@ -7473,6 +7551,7 @@ impl Terminal {
             began,
             "RGB keyboard",
         );
+        let speaker_failed = self.accessories_failed[0];
         for (i, (_, label, model)) in crate::status::ACCESSORIES.iter().enumerate() {
             let accessory = lights
                 .as_ref()
@@ -7490,7 +7569,7 @@ impl Terminal {
                 accessory.is_some(),
                 // Brightness is left alone on accessories (RgbKeyboards::open_accessory).
                 accessory
-                    .filter(|_| running)
+                    .filter(|_| running && (i != 0 || open))
                     .map(|set| (step(crate::status::rgb_for(states, &set)), 255, set.rest)),
                 accessory.map(|set| set.rest),
                 |rest| {
@@ -7500,6 +7579,10 @@ impl Terminal {
                 label,
             );
             slow_frame(&mut self.notice, open && frame && running, began, label);
+        }
+        let cleared = !self.speakers_on() && self.speakers_unavailable.take().is_some();
+        if speaker_failed != self.accessories_failed[0] || cleared {
+            self.refresh_speaker_problem();
         }
         self.show_mouse(&followed[3], running);
     }

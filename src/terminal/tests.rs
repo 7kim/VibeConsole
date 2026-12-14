@@ -19490,6 +19490,84 @@ fn keyboard_lights_menu_chooses_leds_and_names_g_and_rgb_unavailable() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn the_system_tab_refreshes_speaker_availability_and_keeps_other_errors() {
+    let (dir, mut ui, _ran, _) = configure_session("speaker-availability");
+    let mut patterns = crate::status::DevicePatterns::default();
+    patterns.rgb_devices[1].on = true;
+    patterns.rgb_shared.rest = crate::status::Rgb::Off;
+    ui.device_lights = Some(patterns);
+    ui.tab = 7;
+    ui.read_problems();
+    ui.problems.push(crate::runtime::light_problem(
+        "Mousepad RGB",
+        "Mousepad RGB: separate failure".into(),
+    ));
+    let displayed = |ui: &Terminal| {
+        ui.tab_panes(7, 120, usize::MAX)
+            .into_iter()
+            .flat_map(|(_, entries)| entries.into_iter().flat_map(|(lines, _)| lines))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let probe = |ui: &mut Terminal, speakers| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        assert!(
+            sender
+                .send(StatusProbe {
+                    mappings: BTreeMap::new(),
+                    speakers: Some(speakers),
+                })
+                .is_ok()
+        );
+        ui.probe = Some(receiver);
+        ui.probe_status();
+    };
+    let offline = || Err("Speakers RGB: unavailable: Nommo not found".into());
+    let speaker = dir.join("speaker");
+    std::fs::create_dir(&speaker).unwrap();
+    std::fs::write(speaker.join("device_type"), "Razer Nommo Chroma").unwrap();
+    let effect = speaker.join("matrix_effect_none");
+    std::fs::write(&effect, "").unwrap();
+    let online = || {
+        Ok(crate::keyboard::RgbKeyboards::open_accessory(
+            &dir,
+            crate::status::Rgb::Off,
+            "Speakers RGB",
+            "Nommo",
+        )
+        .unwrap())
+    };
+
+    probe(&mut ui, offline());
+    assert!(displayed(&ui).contains("Speakers RGB: unavailable"));
+    probe(&mut ui, online());
+    assert!(!displayed(&ui).contains("Speakers RGB: unavailable"));
+    assert!(ui.accessories[0].is_some());
+    probe(&mut ui, offline());
+    assert!(displayed(&ui).contains("Speakers RGB: unavailable"));
+    assert!(ui.accessories[0].is_none());
+
+    probe(&mut ui, online());
+    std::fs::remove_file(&effect).unwrap();
+    std::fs::create_dir(&effect).unwrap();
+    ui.show_rgb();
+    assert!(displayed(&ui).contains("Speakers RGB: a lighting effect could not be written"));
+    std::fs::remove_dir(&effect).unwrap();
+    std::fs::write(&effect, "").unwrap();
+    probe(&mut ui, online());
+    assert!(displayed(&ui).contains("Speakers RGB: a lighting effect could not be written"));
+    assert!(displayed(&ui).contains("Mousepad RGB: separate failure"));
+    assert!(ui.accessories[0].is_none());
+    probe(&mut ui, offline());
+    probe(&mut ui, online());
+    assert!(!displayed(&ui).contains("Speakers RGB:"));
+    ui.show_rgb();
+    assert_eq!(std::fs::read(effect).unwrap(), b"1");
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.7 ticket 189: while running, the speakers (fake `razeraccessory` files) show the
 /// most urgent state's own effect and, idle, their resting effect; an effect they lack is
 /// named, not written; the switched-off mousepad gets nothing; brightness is never
