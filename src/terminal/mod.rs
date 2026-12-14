@@ -5028,6 +5028,7 @@ impl Terminal {
             // turn, or idle); never into a question or permission, never while it works, never
             // queued for later.
             crate::motion::Dialed::Slash {
+                control,
                 agent,
                 line,
                 zone,
@@ -5069,8 +5070,9 @@ impl Terminal {
                     text: line,
                 };
                 // v7.9 ticket 183: its own job, so its result says what it typed (take_results).
-                if let Err(error) = self.actions.submit_own(action) {
-                    self.error = format!("{what} not sent: {error}");
+                match self.actions.submit_own(action) {
+                    Ok(()) => self.motion.sent(control, zone),
+                    Err(error) => self.error = format!("{what} not sent: {error}"),
                 }
             }
             crate::motion::Dialed::Write(path, text) => {
@@ -5486,7 +5488,7 @@ impl Terminal {
         {
             return Err("keyboard output: test device disconnected during release".into());
         }
-        self.motion = crate::motion::Motion::new(&self.run_mappings)?;
+        self.motion.renew(&self.run_mappings)?;
         if let Some(resolver) = &mut self.resolver
             && let Some(settings) = resolver.clear()?
             && let Some(controller) = &mut self.controller
@@ -10223,6 +10225,7 @@ Changing musical settings while running is unsupported.",
                 output.keyboard.resume();
             }
         }
+        // v7.9 ticket 297: a reconnected knob's position is unknown again; its next rest sends.
         self.motion = crate::motion::Motion::new(&self.run_mappings)?;
         self.connecting = false;
         self.error = if !self.context_verified {

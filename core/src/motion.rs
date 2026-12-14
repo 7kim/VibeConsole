@@ -14,10 +14,25 @@ struct Dial {
     action: Action,
     /// Zone whose prompt was last sent.
     sent: Option<usize>,
-    /// Zone entered and when, not yet settled.
-    pending: Option<(usize, Instant)>,
+    /// v7.9 ticket 297: the zone the knob is in (a border is crossed only by `margin`) and
+    /// its last position; a repeated value is no movement.
+    at: Option<(usize, u8)>,
+    /// Where it rests, not yet sent.
+    rest: Option<Rest>,
     /// Last value written.
     written: Option<i64>,
+}
+
+/// v7.9 ticket 297: a knob resting in `zone`, its positions within `lo..=hi` (at most
+/// `REST` apart: jitter), unchanged since `since`. `tried`: its line was refused; only a
+/// move beyond this rest tries again.
+#[derive(Clone, Copy)]
+struct Rest {
+    zone: usize,
+    since: Instant,
+    lo: u8,
+    hi: u8,
+    tried: bool,
 }
 
 /// What a dial asks the session to do.
@@ -29,6 +44,8 @@ pub enum Dialed {
     Write(String, String),
     /// v7.9 ticket 107: type `line` and Enter into `agent`; zone of count for the notice.
     Slash {
+        /// v7.9 ticket 297: the knob, told by `Motion::sent` once the line went.
+        control: Control,
         agent: String,
         line: String,
         zone: usize,
@@ -39,6 +56,25 @@ pub enum Dialed {
 /// Zone 0..count for a 0..=127 position, equal-width.
 pub fn zone(position: u8, count: usize) -> usize {
     usize::from(position.min(127)) * count / 128
+}
+
+/// v7.9 ticket 297: how far past a border a knob must go to leave its zone (3 of 128
+/// for up to 10 zones), and how far it may wander while resting (1: the Akai's jitter).
+// ponytail: fixed margins for the Akai's pots; a noisier knob would need its own.
+fn margin(count: usize) -> u8 {
+    (128 / count / 4).min(3) as u8
+}
+const REST: u8 = 1;
+
+/// The zone for `position`, staying in `at` until `margin` past its border.
+fn sticky(position: u8, count: usize, at: Option<usize>) -> usize {
+    let new = zone(position, count);
+    let m = margin(count);
+    match at {
+        Some(at) if new > at && zone(position.saturating_sub(m), count) <= at => at,
+        Some(at) if new < at && zone(position.saturating_add(m).min(127), count) >= at => at,
+        _ => new,
+    }
 }
 
 /// min..max (scaled) for a 0..=127 position, rounded to the nearest step.
@@ -74,7 +110,8 @@ impl Motion {
                     control: mapping.control,
                     action: mapping.action.clone(),
                     sent: None,
-                    pending: None,
+                    at: None,
+                    rest: None,
                     written: None,
                 });
             } else if matches!(
@@ -135,12 +172,38 @@ impl Motion {
             };
             match &dial.action {
                 _ if zones > 0 => {
-                    let zone = zone(position, zones);
-                    if dial.sent == Some(zone) {
-                        dial.pending = None;
-                    } else if dial.pending.map(|(z, _)| z) != Some(zone) {
-                        dial.pending = Some((zone, now));
+                    // v7.9 ticket 297: a zone is sent once the knob rests in it, not once it
+                    // has been in it a while (a slow turn sent each level on the way). A new
+                    // position restarts the wait; one it already took at this rest (jitter)
+                    // doesn't.
+                    if dial.at.is_some_and(|(_, last)| last == position) {
+                        continue;
                     }
+                    let zone = sticky(position, zones, dial.at.map(|(z, _)| z));
+                    dial.at = Some((zone, position));
+                    let fresh = Rest {
+                        zone,
+                        since: now,
+                        lo: position,
+                        hi: position,
+                        tried: false,
+                    };
+                    dial.rest = match dial.rest {
+                        _ if dial.sent == Some(zone) => None,
+                        Some(r) if r.zone == zone && (r.lo..=r.hi).contains(&position) => Some(r),
+                        Some(r)
+                            if r.zone == zone
+                                && r.hi.max(position) - r.lo.min(position) <= REST =>
+                        {
+                            Some(Rest {
+                                since: now,
+                                lo: r.lo.min(position),
+                                hi: r.hi.max(position),
+                                ..r
+                            })
+                        }
+                        _ => Some(fresh),
+                    };
                 }
                 Action::Value {
                     path,
@@ -167,23 +230,28 @@ impl Motion {
     pub fn settle(&mut self, now: Instant) -> Vec<Dialed> {
         let mut out = Vec::new();
         for dial in &mut self.dials {
-            let Some((zone, since)) = dial.pending else {
+            let Some(rest) = dial.rest.as_mut().filter(|r| !r.tried) else {
                 continue;
             };
-            if now.saturating_duration_since(since) < SETTLE {
+            if now.saturating_duration_since(rest.since) < SETTLE {
                 continue;
             }
-            dial.pending = None;
-            dial.sent = Some(zone);
+            let zone = rest.zone;
+            rest.tried = true;
             match &dial.action {
                 Action::Choice(choices) => {
+                    dial.sent = Some(zone);
+                    dial.rest = None;
                     out.push(Dialed::Send(choices[zone].clone(), zone, choices.len()))
                 }
+                // v7.9 ticket 297: sent once the session queued it (`sent`); a refused line
+                // goes when the knob next moves beyond this rest, never by itself or on jitter.
                 Action::AgentKnob {
                     agent,
                     slash,
                     choices,
                 } => out.push(Dialed::Slash {
+                    control: dial.control,
                     agent: agent.clone(),
                     line: format!("/{slash} {}", choices[zone]),
                     zone,
@@ -193,6 +261,32 @@ impl Motion {
             }
         }
         out
+    }
+
+    /// v7.9 ticket 297: the agent knob on `control` had its `zone` line queued.
+    pub fn sent(&mut self, control: Control, zone: usize) {
+        for dial in self.dials.iter_mut().filter(|d| d.control == control) {
+            dial.sent = Some(zone);
+            dial.rest = None;
+        }
+    }
+
+    /// v7.9 ticket 297: rebuilt at a transition, a knob whose mapping is unchanged keeps what
+    /// it sent, where it is and a refused rest, so it doesn't send its level again; a zone it
+    /// was settling into is dropped, like any queued event.
+    pub fn renew(&mut self, mappings: &[Mapping]) -> Result<()> {
+        let mut next = Self::new(mappings)?;
+        for dial in &mut next.dials {
+            if let Some(old) = (self.dials.iter())
+                .find(|old| old.control == dial.control && old.action == dial.action)
+            {
+                dial.sent = old.sent;
+                dial.at = old.at;
+                dial.rest = old.rest.filter(|r| r.tried); // a refusal stays refused
+            }
+        }
+        *self = next;
+        Ok(())
     }
 
     pub fn observe(&mut self, bytes: [u8; 3]) -> Result<Vec<Event>> {
@@ -698,17 +792,21 @@ mod tests {
             assert!(motion.dial([0xb0, 71, v], ms(i as u64 * 100)).is_empty());
             assert!(motion.settle(ms(i as u64 * 100 + 50)).is_empty());
         }
-        let slash = |line: &str, zone, count| Dialed::Slash {
+        let slash = |id, line: &str, zone, count| Dialed::Slash {
+            control: cc(id),
             agent: "claude".into(),
             line: line.into(),
             zone,
             count,
         };
         // Resting on 70 (zone 2 of 5): once.
-        assert_eq!(motion.settle(ms(700)), [slash("/effort high", 2, 5)]);
+        assert_eq!(motion.settle(ms(700)), [slash(71, "/effort high", 2, 5)]);
         assert!(motion.settle(ms(5000)).is_empty());
         motion.dial([0xb0, 72, 127], ms(6000));
-        assert_eq!(motion.settle(ms(6300)), [slash("/model opus[1m]", 2, 3)]);
+        assert_eq!(
+            motion.settle(ms(6300)),
+            [slash(72, "/model opus[1m]", 2, 3)]
+        );
         // Config words and validation.
         for action in [&effort, &model] {
             assert_eq!(&Action::parse(&action.encode()).unwrap(), action);

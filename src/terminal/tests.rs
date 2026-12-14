@@ -15804,6 +15804,127 @@ fn effort_knob_types_into_a_waiting_agent_only() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v7.9 ticket 297: the Effort knob sends a level only once it rests there. A slow turn
+/// from low to high, repeated values, jitter at a zone border and a transition (focus or
+/// profile change) send nothing more: `/effort high` goes once and its notice says so. A
+/// level refused because Claude works isn't sent later by itself, on jitter or after a
+/// transition: a move beyond that rest while Claude waits sends it, once. Turning away and
+/// back sends it again, deliberately.
+#[test]
+fn effort_knob_sends_the_level_it_rests_on_once() {
+    use crate::actions::{Action, EFFORTS};
+    let dir = std::env::temp_dir().join(format!("vibeconsole-effort-297-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    let knob = Control {
+        message: crate::Message::Cc,
+        channel: 1,
+        id: 70,
+        direction: 1,
+    };
+    let effort = Action::AgentKnob {
+        agent: "claude".into(),
+        slash: "effort".into(),
+        choices: EFFORTS.iter().map(|e| e.to_string()).collect(),
+    };
+    let mapping = Mapping::new_action(knob, mappings::Input::Knob { step: 4 }, effort).unwrap();
+    mappings::save(&path, &[mapping]).unwrap();
+    let mut ui = Terminal::open_mode(&path, true).unwrap();
+    let (sent, ran) = std::sync::mpsc::channel();
+    ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
+        let Action::PromptOwn { file, text, .. } = action else {
+            panic!("{action:?}");
+        };
+        sent.send(text.clone()).unwrap();
+        Ok(format!(
+            "Prompt {file} sent to claude; tmux attach -t vibe (Edited in this sequence)"
+        ))
+    });
+    let saved = mappings::load_config(&path).unwrap().mappings;
+    ui.run_mappings = ui.context_mappings(&saved);
+    ui.motion = crate::motion::Motion::new(&ui.run_mappings).unwrap();
+    let t = Instant::now();
+    let mut clock = 0;
+    // The Akai's values, `every` ms apart, through the session as the MIDI loop and each
+    // tick pass them on (a tick between messages too).
+    let mut turn = |ui: &mut Terminal, values: &[u8], every: u64| {
+        for &value in values {
+            clock += every;
+            let at = t + Duration::from_millis(clock);
+            for dialed in ui.motion.dial([0xb0, 70, value], at) {
+                ui.dialed(dialed);
+            }
+            for half in [at, at + Duration::from_millis(every / 2)] {
+                for dialed in ui.motion.settle(half) {
+                    ui.dialed(dialed);
+                }
+            }
+        }
+    };
+    // The lines typed so far, and the finished notice.
+    let typed = |ui: &mut Terminal| {
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut lines = Vec::new();
+        while Instant::now() < deadline {
+            lines.extend(ran.try_iter());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ui.take_results();
+        lines
+    };
+    ui.agent_states = vec![("claude".into(), "w".into(), AgentState::Finished)];
+    // From rest on low: low once.
+    turn(&mut ui, &[0, 0, 0, 0, 0], 100);
+    assert_eq!(typed(&mut ui), ["/effort low"]);
+    // A slow turn, one value every 50 ms (3.5 s), then rest on 70: high once, nothing on
+    // the way.
+    turn(&mut ui, &(1..=70).collect::<Vec<_>>(), 50);
+    turn(&mut ui, &[70, 70, 70, 70], 100);
+    assert_eq!(typed(&mut ui), ["/effort high"], "slow turn");
+    assert_eq!(ui.notice, "/effort high sent to claude");
+    // Held there: repeated values, jitter across the medium/high border (51|52), a
+    // transition, and jitter again: nothing.
+    turn(&mut ui, &[70; 20], 100);
+    turn(&mut ui, &[52, 50, 53, 50, 51, 52, 50, 53].repeat(4), 100);
+    ui.release_all().unwrap();
+    turn(&mut ui, &[51, 52, 51, 50, 52].repeat(4), 100);
+    assert_eq!(typed(&mut ui), Vec::<String>::new(), "held on high");
+    // Turned away to medium and held at its border: medium once.
+    turn(&mut ui, &[40, 40, 40, 40], 100);
+    turn(&mut ui, &[51, 52, 53, 52, 51, 53].repeat(4), 100);
+    assert_eq!(
+        typed(&mut ui),
+        ["/effort medium"],
+        "medium, then its border"
+    );
+    // Back to high while Claude works: refused and said; nothing typed, nothing queued.
+    ui.agent_states = vec![("claude".into(), "w".into(), AgentState::Thinking)];
+    turn(&mut ui, &[60, 70, 70, 70, 70], 100);
+    assert_eq!(ui.notice, "Effort not sent: claude is working");
+    ui.notice.clear();
+    turn(&mut ui, &[71, 70, 71, 70, 71, 70, 70], 200);
+    assert_eq!(ui.notice, "", "jitter doesn't retry a refused level");
+    ui.agent_states = vec![("claude".into(), "w".into(), AgentState::Finished)];
+    turn(&mut ui, &[70, 70, 71, 70, 71, 70, 70], 200);
+    ui.release_all().unwrap();
+    turn(&mut ui, &[71, 70, 71, 70], 200);
+    assert_eq!(
+        typed(&mut ui),
+        Vec::<String>::new(),
+        "no replay of a refused send"
+    );
+    // Moved while Claude waits: high, once.
+    turn(&mut ui, &[73, 73, 73, 73, 73], 100);
+    assert_eq!(typed(&mut ui), ["/effort high"], "a new touch sends it");
+    assert_eq!(ui.notice, "/effort high sent to claude");
+    // A very slow turn, one value every 200 ms, through xhigh to max: max only.
+    turn(&mut ui, &(74..=110).collect::<Vec<_>>(), 200);
+    turn(&mut ui, &[110; 4], 100);
+    assert_eq!(typed(&mut ui), ["/effort max"], "very slow turn");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.9 tickets 183 and 184: a settled Effort knob's finished notice says what it typed
 /// ("/effort high sent to claude", "… in Orca"), never the inline prompt's wording, which a
 /// sequence step's own text keeps. An idle tmux agent gets the line only while its window
