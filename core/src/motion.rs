@@ -23,6 +23,26 @@ struct Dial {
     written: Option<i64>,
 }
 
+impl Dial {
+    /// v7.9 ticket 320: this is the agent knob on `control` whose `zone` types `line` into
+    /// `agent` (after a transition the control may do something else).
+    fn says(&self, control: Control, agent: &str, line: &str, zone: usize) -> bool {
+        let Action::AgentKnob {
+            agent: to,
+            slash,
+            choices,
+        } = &self.action
+        else {
+            return false;
+        };
+        self.control == control
+            && to == agent
+            && choices
+                .get(zone)
+                .is_some_and(|c| format!("/{slash} {c}") == line)
+    }
+}
+
 /// v7.9 ticket 297: a knob resting in `zone`, its positions within `lo..=hi` (at most
 /// `REST` apart: jitter), unchanged since `since`. `tried`: its line was refused; only a
 /// move beyond this rest tries again.
@@ -263,11 +283,35 @@ impl Motion {
         out
     }
 
-    /// v7.9 ticket 297: the agent knob on `control` had its `zone` line queued.
-    pub fn sent(&mut self, control: Control, zone: usize) {
-        for dial in self.dials.iter_mut().filter(|d| d.control == control) {
+    /// v7.9 ticket 297: the agent knob on `control` had its `zone` line queued. Ticket 320:
+    /// also its late success after a transition; a rest in another zone stays.
+    pub fn sent(&mut self, control: Control, agent: &str, line: &str, zone: usize) {
+        for dial in (self.dials.iter_mut()).filter(|d| d.says(control, agent, line, zone)) {
             dial.sent = Some(zone);
-            dial.rest = None;
+            dial.rest = dial.rest.filter(|r| r.zone != zone);
+        }
+    }
+
+    /// v7.9 ticket 320: the queued `zone` line of the agent knob on `control` failed or was
+    /// cancelled: unsent. Like a refused line, it goes again only when the knob next moves
+    /// beyond where it rests, never by itself or on jitter. A knob that has since moved to
+    /// another level keeps settling there.
+    pub fn unsent(&mut self, control: Control, agent: &str, line: &str, zone: usize) {
+        let dials = (self.dials.iter_mut())
+            .filter(|d| d.sent == Some(zone) && d.says(control, agent, line, zone));
+        for dial in dials {
+            dial.sent = None;
+            if let Some((at_zone, at)) = dial.at
+                && at_zone == zone
+            {
+                dial.rest = Some(Rest {
+                    zone,
+                    since: Instant::now(),
+                    lo: at,
+                    hi: at,
+                    tried: true,
+                });
+            }
         }
     }
 
@@ -827,6 +871,56 @@ mod tests {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
         assert!(Mapping::new_action(cc(73), Input::RelativeKnob { step: 1 }, effort).is_err());
+    }
+
+    /// v7.9 ticket 320: a failed line is unsent only on the knob that sent it, and only
+    /// where it rests: one for another agent or slash word changes nothing; a knob already
+    /// settling on a newer level still sends that; a touch beyond the rest retries.
+    #[test]
+    fn an_unsent_knob_line_keeps_a_newer_level_and_retries_on_a_touch() {
+        use crate::actions::EFFORTS;
+        let cc = Control {
+            message: Message::Cc,
+            channel: 1,
+            id: 71,
+            direction: 1,
+        };
+        let effort = Action::AgentKnob {
+            agent: "claude".into(),
+            slash: "effort".into(),
+            choices: EFFORTS.iter().map(|c| c.to_string()).collect(),
+        };
+        let mapping = Mapping::new_action(cc, Input::Knob { step: 4 }, effort).unwrap();
+        let mut motion = Motion::new(&[mapping]).unwrap();
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let lines = |out: Vec<Dialed>| {
+            out.into_iter()
+                .map(|d| match d {
+                    Dialed::Slash { line, .. } => line,
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        motion.dial([0xb0, 71, 70], ms(0));
+        assert_eq!(lines(motion.settle(ms(300))), ["/effort high"]);
+        motion.sent(cc, "claude", "/effort high", 2);
+        // Another agent's or slash word's line: still sent.
+        motion.unsent(cc, "codex", "/effort high", 2);
+        motion.unsent(cc, "claude", "/model high", 2);
+        motion.dial([0xb0, 71, 73], ms(400));
+        assert!(motion.settle(ms(800)).is_empty(), "still sent");
+        // Its own failure while resting there: nothing by itself or on jitter; a touch sends.
+        motion.unsent(cc, "claude", "/effort high", 2);
+        motion.dial([0xb0, 71, 74], ms(900));
+        assert!(motion.settle(ms(1300)).is_empty(), "jitter");
+        motion.dial([0xb0, 71, 77], ms(1400));
+        assert_eq!(lines(motion.settle(ms(1700))), ["/effort high"], "touch");
+        motion.sent(cc, "claude", "/effort high", 2);
+        // Turned to low, then high's late failure: low still settles and goes.
+        motion.dial([0xb0, 71, 0], ms(2000));
+        motion.unsent(cc, "claude", "/effort high", 2);
+        assert_eq!(lines(motion.settle(ms(2300))), ["/effort low"]);
     }
 
     /// v7.9 ticket 33: a sustain pedal (a CC: pressed at 64 or above) presses and releases

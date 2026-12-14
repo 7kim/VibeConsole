@@ -29176,3 +29176,143 @@ fn live_says_terminal_turns_are_not_seen_while_codex_hooks_are_missing() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// v7.9 ticket 320: an Effort knob line that fails after it was queued, or that a transition
+/// cancels, counts as unsent: the next touch at that level sends it once more. A success is
+/// still never repeated, and nothing is sent by itself.
+#[test]
+fn a_failed_or_cancelled_knob_line_is_sent_again_on_the_next_touch() {
+    use crate::actions::{Action, EFFORTS};
+    let dir = std::env::temp_dir().join(format!("vibeconsole-effort-320-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    let knob = Control {
+        message: crate::Message::Cc,
+        channel: 1,
+        id: 70,
+        direction: 1,
+    };
+    let effort = Action::AgentKnob {
+        agent: "claude".into(),
+        slash: "effort".into(),
+        choices: EFFORTS.iter().map(|e| e.to_string()).collect(),
+    };
+    let mapping = Mapping::new_action(knob, mappings::Input::Knob { step: 4 }, effort).unwrap();
+    mappings::save(&path, &[mapping]).unwrap();
+    let mut ui = Terminal::open_mode(&path, true).unwrap();
+    // What the injected sender does with each line: fail, succeed, or run until cancelled.
+    let plan = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let (sent, ran) = std::sync::mpsc::channel();
+    let script = plan.clone();
+    ui.actions = crate::actions::Dispatcher::with(move |action, _, cancelled| {
+        let Action::PromptOwn { file, text, .. } = action else {
+            panic!("{action:?}");
+        };
+        sent.send(text.clone()).unwrap();
+        match script.lock().unwrap().pop_front().unwrap_or("ok") {
+            "fail" => Err("tmux send-keys: no such window".into()),
+            "until cancelled" => {
+                while !cancelled() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err("prompt cancelled".into())
+            }
+            _ => Ok(format!("Prompt {file} sent to claude")),
+        }
+    });
+    let saved = mappings::load_config(&path).unwrap().mappings;
+    ui.run_mappings = ui.context_mappings(&saved);
+    ui.motion = crate::motion::Motion::new(&ui.run_mappings).unwrap();
+    let t = Instant::now();
+    let mut clock = 0;
+    let mut turn = |ui: &mut Terminal, values: &[u8]| {
+        for &value in values {
+            clock += 100;
+            let at = t + Duration::from_millis(clock);
+            for dialed in ui.motion.dial([0xb0, 70, value], at) {
+                ui.dialed(dialed);
+            }
+            for dialed in ui.motion.settle(at + Duration::from_millis(50)) {
+                ui.dialed(dialed);
+            }
+        }
+    };
+    let typed = |ui: &mut Terminal| {
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut lines = Vec::new();
+        while Instant::now() < deadline {
+            lines.extend(ran.try_iter());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ui.take_results();
+        lines
+    };
+    ui.agent_states = vec![("claude".into(), "w".into(), AgentState::Finished)];
+    // Fails after it was queued: said with its stage; nothing more by itself.
+    plan.lock().unwrap().push_back("fail");
+    turn(&mut ui, &[70, 70, 70, 70]);
+    assert_eq!(typed(&mut ui), ["/effort high"]);
+    assert!(
+        ui.error.contains("/effort high not sent") && ui.error.contains("tmux send-keys"),
+        "{}",
+        ui.error
+    );
+    turn(&mut ui, &[70, 70, 70]);
+    assert_eq!(typed(&mut ui), Vec::<String>::new(), "never sent by itself");
+    // A touch at the same level sends it once; the success is never repeated.
+    turn(&mut ui, &[73, 73, 73, 73]);
+    assert_eq!(typed(&mut ui), ["/effort high"], "the touch retries");
+    assert_eq!(ui.notice, "/effort high sent to claude");
+    turn(&mut ui, &[75, 75, 75, 75]);
+    assert_eq!(
+        typed(&mut ui),
+        Vec::<String>::new(),
+        "a success isn't repeated"
+    );
+    // Low, cancelled by a transition while it runs: unsent; the next touch sends it once.
+    plan.lock().unwrap().push_back("until cancelled");
+    turn(&mut ui, &[0, 0, 0, 0]);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut lines = Vec::new();
+    while lines.is_empty() && Instant::now() < deadline {
+        lines.extend(ran.try_iter());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(lines, ["/effort low"], "running");
+    ui.release_all().unwrap();
+    assert_eq!(
+        typed(&mut ui),
+        Vec::<String>::new(),
+        "no replay after the cancel"
+    );
+    turn(&mut ui, &[3, 3, 3, 3]);
+    assert_eq!(typed(&mut ui), ["/effort low"], "the touch after a cancel");
+    turn(&mut ui, &[5, 5, 5, 5]);
+    assert_eq!(typed(&mut ui), Vec::<String>::new());
+    // Medium, cancelled by a pause while it runs: the same.
+    plan.lock().unwrap().push_back("until cancelled");
+    turn(&mut ui, &[40, 40, 40, 40]);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut lines = Vec::new();
+    while lines.is_empty() && Instant::now() < deadline {
+        lines.extend(ran.try_iter());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(lines, ["/effort medium"], "running");
+    ui.suspend().unwrap();
+    ui.suspended = false;
+    ui.release_all().unwrap(); // resumed: a transition rebuilds the knobs
+    assert_eq!(
+        typed(&mut ui),
+        Vec::<String>::new(),
+        "no replay after the pause"
+    );
+    turn(&mut ui, &[43, 43, 43, 43]);
+    assert_eq!(
+        typed(&mut ui),
+        ["/effort medium"],
+        "the touch after a pause"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

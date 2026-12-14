@@ -3870,8 +3870,8 @@ struct Job {
     queued: u64,
     /// The sequence's re-press key, held in `sequences` while queued or running.
     key: Option<String>,
-    /// v7.9 ticket 156: Go to's own job, not a pad's (`submit_own`).
-    own: bool,
+    /// v7.9 ticket 156: Go to's own job, not a pad's (`submit_own`); ticket 320: its id.
+    own: Option<u64>,
 }
 /// Keys the worker asks the session to tap on its virtual keyboard, with the reply channel.
 pub type TapRequest = (
@@ -3883,7 +3883,9 @@ pub const QUEUE_FULL: &str = "action queue full; request skipped";
 
 pub struct Dispatcher {
     requests: mpsc::SyncSender<Job>,
-    notices: mpsc::Receiver<(u64, Action, bool, String, bool)>,
+    notices: mpsc::Receiver<(u64, Action, bool, String, Option<u64>)>,
+    /// v7.9 ticket 320: the last own job's id.
+    ids: AtomicU64,
     /// Each with the epoch it was asked in: one asked before a cancel is refused, not typed.
     taps: Option<mpsc::Receiver<(u64, TapRequest)>>,
     /// Sequences queued or running; a re-press of the same sequence is ignored.
@@ -3966,6 +3968,7 @@ impl Dispatcher {
             queued,
             stop,
             busy,
+            ids: AtomicU64::new(0),
             worker: Some(worker),
         }
     }
@@ -3985,15 +3988,16 @@ impl Dispatcher {
         dispatcher
     }
     pub fn submit(&self, action: Action, node: Option<PathBuf>) -> Result<()> {
-        self.queue(action, node, false)
+        self.queue(action, node, false).map(|_| ())
     }
     /// v7.9 ticket 156: a job that is no pad's (Go to's Ensure agent step): its re-press key
     /// is its own, so a pad's same step queued or running doesn't swallow it, and its result
-    /// says `own`, so no pad's status takes it.
-    pub fn submit_own(&self, action: Action) -> Result<()> {
+    /// says `own`, so no pad's status takes it. Ticket 320: the job's id, which its result
+    /// carries (none for a re-press ignored while the same sequence is queued or running).
+    pub fn submit_own(&self, action: Action) -> Result<Option<u64>> {
         self.queue(action, None, true)
     }
-    fn queue(&self, action: Action, node: Option<PathBuf>, own: bool) -> Result<()> {
+    fn queue(&self, action: Action, node: Option<PathBuf>, own: bool) -> Result<Option<u64>> {
         if let Action::DictatedPrompt { agent, text } = &action {
             if !crate::mappings::simple_name(agent) {
                 return Err("dictation needs a simple agent name".into());
@@ -4007,8 +4011,9 @@ impl Dispatcher {
         if let Some(key) = &sequence
             && !self.sequences.lock().unwrap().insert(key.clone())
         {
-            return Ok(()); // already queued or running: re-press ignored
+            return Ok(None); // already queued or running: re-press ignored
         }
+        let id = own.then(|| self.ids.fetch_add(1, Ordering::AcqRel) + 1);
         self.requests
             .try_send(Job {
                 action,
@@ -4016,7 +4021,7 @@ impl Dispatcher {
                 epoch: self.epoch.load(Ordering::Acquire),
                 queued: self.queued.load(Ordering::Acquire),
                 key: sequence.clone(),
-                own,
+                own: id,
             })
             .map_err(|error| {
                 if let Some(key) = &sequence {
@@ -4030,6 +4035,7 @@ impl Dispatcher {
                 }
                 .into()
             })
+            .map(|()| id)
     }
     /// Key taps the worker is waiting on; the session answers each on its keyboard.
     pub fn tap_requests(&self) -> Vec<TapRequest> {
@@ -4051,8 +4057,8 @@ impl Dispatcher {
     pub fn sequence_running(&self, action: &Action) -> bool {
         self.sequences.lock().unwrap().contains(&action.encode())
     }
-    /// A finished action: it, whether it succeeded, its text, and whether it was `own`.
-    pub fn notice(&self) -> Option<(Action, bool, String, bool)> {
+    /// A finished action: it, whether it succeeded, its text, and its id if it was `own`.
+    pub fn notice(&self) -> Option<(Action, bool, String, Option<u64>)> {
         while let Ok((epoch, action, ok, notice, own)) = self.notices.try_recv() {
             if epoch == self.epoch.load(Ordering::Acquire) {
                 return Some((action, ok, notice, own));
@@ -6885,7 +6891,7 @@ mod tests {
         let mut own = Vec::new();
         while own.len() < 2 {
             assert!(Instant::now() < deadline);
-            own.extend(dispatch.notice().map(|(_, _, _, own)| own));
+            own.extend(dispatch.notice().map(|(_, _, _, own)| own.is_some()));
         }
         assert_eq!(own, [false, true]);
     }

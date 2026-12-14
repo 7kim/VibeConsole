@@ -818,6 +818,9 @@ struct Terminal {
     /// failed) as Live shows it, "cx: last turn 2.1 s · thread 9025 tokens"; refreshed with
     /// the states.
     turn_notes: Vec<String>,
+    /// v7.9 ticket 320: each agent knob's latest queued line, until answered: its job id,
+    /// agent, line and level. An older line's result changes nothing.
+    knob_lines: std::collections::HashMap<Control, (u64, String, String, usize)>,
     /// Status lights' own state and Test the lights (`lights.rs`).
     lights: Lights,
     /// v7.7 ticket 212: the busy state the RGB lights show and when it began: in-step frames
@@ -2296,6 +2299,7 @@ impl Terminal {
             probe: None,
             agent_states: Vec::new(),
             turn_notes: Vec::new(),
+            knob_lines: Default::default(),
             lights: Lights::default(),
             rgb_step: (None, Instant::now()),
             pointer_moving: false,
@@ -5217,13 +5221,18 @@ impl Terminal {
                 self.notice = format!("{what} {}/{count}: {line} → {agent}", zone + 1);
                 let action = crate::actions::Action::PromptOwn {
                     file: what.to_lowercase(),
-                    target: crate::actions::Target::Agent(agent),
+                    target: crate::actions::Target::Agent(agent.clone()),
                     enter: true,
-                    text: line,
+                    text: line.clone(),
                 };
                 // v7.9 ticket 183: its own job, so its result says what it typed (take_results).
                 match self.actions.submit_own(action) {
-                    Ok(()) => self.motion.sent(control, zone),
+                    Ok(id) => {
+                        self.motion.sent(control, &agent, &line, zone);
+                        if let Some(id) = id {
+                            self.knob_lines.insert(control, (id, agent, line, zone));
+                        }
+                    }
                     Err(error) => self.error = format!("{what} not sent: {error}"),
                 }
             }
@@ -5298,8 +5307,20 @@ impl Terminal {
         }
         self.original.is_none()
     }
+    /// v7.9 ticket 320: knob lines not yet answered may never run: unsent, so the knob's
+    /// next touch at that level sends them again.
+    fn unsend_knob_lines(&mut self) {
+        for (&control, (_, agent, line, zone)) in &self.knob_lines {
+            self.motion.unsent(control, agent, line, *zone);
+        }
+    }
     fn cancel_actions(&mut self) {
         self.actions.cancel();
+        // v7.9 ticket 320: no cancelled job answers.
+        // ponytail: a line that ran before the cancel is unsent too; its next touch sends it
+        // again. The dispatcher would have to report a cancelled job's result.
+        self.unsend_knob_lines();
+        self.knob_lines.clear();
         // v7.9 ticket 143: their results are dropped; nothing opens later.
         self.codex_go_to.clear();
         // v7.7 ticket 214: the service has no Run: it resumes once the work has stopped.
@@ -5623,6 +5644,8 @@ impl Terminal {
             self.cancel_actions();
         } else {
             self.actions.drop_queued(); // presses queued behind the running one never run
+            // v7.9 ticket 320: only the running one still answers (a late success counts).
+            self.unsend_knob_lines();
         }
         self.holds.clear();
         self.guide.cancel();
@@ -9478,7 +9501,19 @@ impl Terminal {
     /// Finished actions: their status phase, Flow's state, and their text (v7 ticket 103: a
     /// result is a notice and clears an old error; a failure is the error).
     fn take_results(&mut self) {
-        while let Some((action, ok, notice, own)) = self.actions.notice() {
+        while let Some((action, ok, notice, job)) = self.actions.notice() {
+            let own = job.is_some();
+            // v7.9 ticket 320: a knob's latest line: a failure is unsent, a success sent.
+            let knob = (self.knob_lines.iter()).find(|(_, (id, ..))| job == Some(*id));
+            if let Some((&control, _)) = knob
+                && let Some((_, agent, line, zone)) = self.knob_lines.remove(&control)
+            {
+                if ok {
+                    self.motion.sent(control, &agent, &line, zone);
+                } else {
+                    self.motion.unsent(control, &agent, &line, zone);
+                }
+            }
             // v7.9 ticket 156: Go to's own job is no pad's.
             let done = self
                 .status_mappings()
