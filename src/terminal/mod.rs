@@ -363,6 +363,14 @@ trait Devices {
     fn xbox_connected(&self) -> bool {
         false
     }
+    /// v7.9 ticket 41: whether a button device is added (Configure then offers its keys).
+    fn button_devices_added(&self) -> bool {
+        false
+    }
+    /// v7.9 ticket 41: "Learn a button-device key": a key pressed and let go on an added device.
+    fn learn_key(&mut self) -> Result<Option<Control>> {
+        self.learn()
+    }
     /// v7.8 ticket 23: the layer buttons (Xbox tuning; LB for layer 2 by default; v7.9 ticket
     /// 11: index 0 for layer 2 up to index 6 for layer 8), as `gamepad::BUTTONS` indexes.
     fn layer_buttons(&self) -> Vec<u8> {
@@ -5457,6 +5465,7 @@ impl Terminal {
         self.guide.cancel();
         self.taps.cancel();
         self.button_combos.cancel_at(self.clock.now());
+        self.button_devices.discard(); // v7.9 ticket 41: keys queued before this never fire
         self.layer_tap_press = None;
         if let Some(pad) = &mut self.gamepad {
             pad.cancel_trigger_pulls();
@@ -6401,6 +6410,13 @@ impl Terminal {
         if self.gamepad.is_some() {
             all.extend(self.xbox_layout()?);
         }
+        // v7.9 ticket 41: the added button devices' keys, beside whichever MIDI program.
+        if !self.approved_buttons.is_empty() {
+            let config = mappings::load_config(&self.path)?;
+            all.extend(
+                (config.mappings.into_iter()).filter(|m| m.context == mappings::BUTTON_CONTEXT),
+            );
+        }
         // v7.9 ticket 33: Hold to talk holds Flow's recorded shortcut, so the keyboard lets it
         // go on release and on every transition like any held key. None recorded: it stays an
         // action with no keys, refused at the press (`talk_refused`).
@@ -6892,6 +6908,12 @@ impl Terminal {
                 .into_iter()
                 .find(|m| m.control == control));
         }
+        if let crate::Message::Key(_) = control.message {
+            return Ok(mappings::load_config(&self.path)?
+                .mappings
+                .into_iter()
+                .find(|m| m.context == mappings::BUTTON_CONTEXT && m.control == control));
+        }
         Ok(self
             .run_mappings
             .iter()
@@ -6915,6 +6937,7 @@ impl Terminal {
     fn reload_keyboard(&mut self) -> Result<()> {
         self.layer_tap_press = None;
         self.button_combos.cancel_at(self.clock.now());
+        self.button_devices.discard();
         self.refuse_control_socket("session is transitioning");
         self.refresh_xbox_status();
         if let Some(pad) = &mut self.gamepad {
@@ -7509,14 +7532,17 @@ impl Terminal {
     /// over with the full set. Only on the command list, as every resume.
     fn gamepad_only(&mut self, connected: bool) -> Result<()> {
         let idle = self.output.is_none() || self.suspended;
-        if !(connected && idle && self.wanted_run && self.at_menu)
+        // v7.9 ticket 41: taken-over button devices run on their own as well.
+        let keys = !self.button_devices.is_empty();
+        if !((connected || keys) && idle && self.wanted_run && self.at_menu)
             || self.context_verified
             || self.dictation.pending()
         {
             return Ok(());
         }
         self.refuse_control_socket("session is not running");
-        let layout = self.xbox_layout()?;
+        // Unverified, this is the Xbox layout and the keys, never the pads (ticket 40).
+        let layout = self.with_gamepad(&self.run_mappings)?;
         match &mut self.output {
             Some(output) => output.keyboard.replace(&layout)?,
             None => self.output = Some(crate::keyboard::Output::new(&layout)?),
@@ -7531,17 +7557,19 @@ impl Terminal {
         self.suspended = false;
         // v7.7 ticket 265: keep why the pads wait (e.g. ticket 253's recovery hint), once.
         const ALONE: &str = "No verified MIDI program: the Xbox controller runs on its own; pads wait for their program.";
+        const KEYS: &str = "No verified MIDI program: button devices run on their own; pads wait for their program.";
+        let alone = if connected { ALONE } else { KEYS };
         let why = self
             .notice
-            .split(ALONE)
+            .split(alone)
             .next()
             .unwrap_or_default()
             .trim()
             .to_owned();
         self.notice = if why.is_empty() {
-            ALONE.into()
+            alone.into()
         } else {
-            format!("{why} {ALONE}")
+            format!("{why} {alone}")
         };
         Ok(())
     }
@@ -7562,26 +7590,117 @@ impl Terminal {
             return Ok(());
         }
         let mut owned = std::mem::take(&mut self.button_devices);
-        let result = (|| -> Result<()> {
-            owned.drain(|| self.release_all())?;
+        let saved = self.approved_buttons.clone();
+        let mut moved = false;
+        let result = (|| -> Result<Vec<(u8, u16, bool)>> {
+            let keys = owned.drain(&saved, || {
+                moved = true;
+                self.release_all()
+            })?;
             if self
                 .button_scan_at
                 .is_none_or(|at| at.elapsed() >= Duration::from_millis(200))
             {
                 self.button_scan_at = Some(Instant::now());
-                let saved = self.approved_buttons.clone();
                 let devices = (self.button_source)()?;
                 // A topology change releases other mapped output before changing the grab.
-                owned.sync(&saved, devices, || self.release_all())?;
+                owned.sync(&saved, devices, || {
+                    moved = true;
+                    self.release_all()
+                })?;
             }
-            Ok(())
+            Ok(keys)
         })();
+        if moved {
+            owned.discard(); // what came before the transition never fires
+        }
         self.button_devices = owned;
-        if let Err(error) = result {
-            self.pause("button device input failed")?;
-            self.error = format!("button device: {error}");
+        match result {
+            Err(error) => {
+                self.pause("button device input failed")?;
+                self.error = format!("button device: {error}");
+            }
+            Ok(keys) if !moved => {
+                for (slot, code, down) in keys {
+                    let key = Control::key(slot, code);
+                    let event = match down {
+                        true => Event::Press(key),
+                        false => Event::Release(key, crate::ReleaseType::ButtonUp),
+                    };
+                    let cleared = self.button_combos.cleared_at();
+                    self.key_event(event)?;
+                    if self.button_combos.cleared_at() != cleared {
+                        break; // a transition drops the rest of the batch
+                    }
+                }
+            }
+            Ok(_) => {}
         }
         Ok(())
+    }
+
+    /// v7.9 ticket 41: a button-device key takes the Xbox buttons' path: a combo with another
+    /// key on its device first, then its hold or double-tap.
+    fn key_event(&mut self, event: Event) -> Result<()> {
+        let now = self.clock.now();
+        if self.detecting
+            || self.speed.is_some()
+            || self.prompt_page
+            || self.answer.is_some()
+            || self.suspended
+            || !self.wanted_run
+        {
+            return self.handle_gestures(vec![(event, now)]);
+        }
+        let combos = match &event {
+            Event::Press(_) => (mappings::load_config(&self.path)?.mappings.into_iter())
+                .filter(|m| m.context == mappings::BUTTON_CONTEXT)
+                .map(|m| m.control)
+                .filter(|&control| crate::gamepad::combo_buttons(control).is_some())
+                .collect(),
+            _ => Vec::new(),
+        };
+        // shortcut: without an Xbox controller the combo time is the default, not the saved
+        // one; read the saved tuning here if a key-only setup needs another time.
+        let events = (self.button_combos).event(event, now, self.combo_time(), &combos);
+        self.handle_gestures(events)
+    }
+
+    /// v7.9 ticket 41: takes over the added button devices until one key is pressed and let
+    /// go, then gives them back. Esc here, losing focus or 45 seconds cancels.
+    fn learn_device_key(&mut self) -> Result<Option<Control>> {
+        let saved = self.approved_buttons.clone();
+        let mut owned = vibeconsole_core::button_devices::Owned::default();
+        let devices = (self.button_source)()?;
+        owned.sync(&saved, devices, || self.release_all())?;
+        if owned.is_empty() {
+            choose(
+                self,
+                "No added button device is connected with its keys up.",
+                &strings(&["Back"]),
+            )?;
+            return Ok(None);
+        }
+        self.draw(
+            "Learn a button-device key\nPress a key on an added button device. Esc cancels.",
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut pressed = None;
+        while Instant::now() < deadline && !owned.is_empty() {
+            if self.key()? == Some(Key::Escape) || self.terminal_focus == Some(false) {
+                return Ok(None);
+            }
+            for (slot, code, down) in owned.drain(&saved, || Ok(()))? {
+                let key = Control::key(slot, code);
+                match pressed {
+                    None if down => pressed = Some(key),
+                    // Given back only once it is up, so its release never reaches the desktop.
+                    Some(first) if first == key && !down => return Ok(Some(key)),
+                    _ => {}
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn add_button_device(&mut self, path: &Path) -> Result<()> {
@@ -7679,13 +7798,17 @@ impl Terminal {
         if let Some(i) = choose(self, "Remove which button device?", &labels)?
             && i < config.button_devices.len()
         {
-            let id = config.button_devices.remove(i);
+            let id = mappings::remove_button_device(&mut config, i);
             mappings::save_config(path, &config).map_err(stage("file I/O"))?;
             self.approved_buttons = config.button_devices;
             let released = self.release_all();
             self.button_devices.remove(&id);
             self.button_scan_at = None;
             released?;
+            // Later devices' keys moved down a place: the keyboard takes the saved set.
+            if self.output.is_some() {
+                self.reload_keyboard()?;
+            }
             self.notice = format!(
                 "Removed {}. Its keys are available to the desktop when connected.",
                 id.name
@@ -10920,6 +11043,12 @@ impl Devices for Terminal {
         self.gamepad
             .as_ref()
             .is_some_and(|pad| !pad.connected().is_empty())
+    }
+    fn button_devices_added(&self) -> bool {
+        !self.approved_buttons.is_empty()
+    }
+    fn learn_key(&mut self) -> Result<Option<Control>> {
+        self.detecting(Terminal::learn_device_key)
     }
     fn record(&mut self) -> Result<Vec<crate::actions::Step>> {
         self.detecting(|ui| {
@@ -20658,7 +20787,11 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
         "Edit saved assignment",
         "Remove saved assignment",
         "Finish",
+        "Learn a button-device key",
     ];
+    // v7.9 ticket 41: offered once a button device is added, after Finish so the rest keep
+    // their places.
+    let count = if ui.button_devices_added() { 9 } else { 8 };
     let mut cursor: usize = 0;
     loop {
         let width = ui.width().saturating_sub(5);
@@ -20673,7 +20806,7 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
         if ui.height() < 18 {
             let visible = ui.height().saturating_sub(10).max(1);
             let first = cursor.saturating_sub(visible - 1);
-            rows.extend((first..8).take(visible).map(item));
+            rows.extend((first..count).take(visible).map(item));
         } else if width >= 66 && ui.height() >= 19 {
             let left = (width - 3) / 2;
             let right = width - left - 3;
@@ -20696,6 +20829,10 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
                     crate::screen::fit(&format!(" {b}"), right - 2)
                 ));
             }
+            if count == 9 {
+                let key = crate::screen::fit(&format!(" {}", item(8)), left - 2);
+                rows.push(format!("│{key}│   │{}│", " ".repeat(right - 2)));
+            }
             rows.push(format!("╰{}╯   ╰{}╯", border(left), border(right)));
         } else {
             if ui.height() >= 22 {
@@ -20704,6 +20841,9 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
             rows.extend((0..4).map(item));
             rows.push("─ Xbox controller ─".into());
             rows.push(item(4));
+            if count == 9 {
+                rows.push(item(8));
+            }
             rows.push("─ Saved assignments ─".into());
             rows.extend((5..7).map(item));
         }
@@ -20719,8 +20859,8 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
         rows.push("Tab / Left / Right: switch pane".into());
         ui.draw(&rows.join("\n"))?;
         match ui.key()? {
-            Some(Key::Up) => cursor = (cursor + 7) % 8,
-            Some(Key::Down) => cursor = (cursor + 1) % 8,
+            Some(Key::Up) => cursor = (cursor + count - 1) % count,
+            Some(Key::Down) => cursor = (cursor + 1) % count,
             Some(Key::Tab) => {
                 cursor = if cursor < 5 {
                     5
@@ -21801,6 +21941,7 @@ fn lock_on(profile: Option<&str>) -> mappings::Lock {
 /// v7.7 ticket 267: the Akai's program in use, and the Xbox program in use (both layers).
 fn listed(mapping: &Mapping, context: u8, xbox_program: u8) -> bool {
     mapping.context == context
+        || mapping.context == mappings::BUTTON_CONTEXT // v7.9 ticket 41: beside every program
         || mappings::xbox_program(mapping.context).is_some_and(|(p, _)| p == xbox_program)
 }
 /// The saved list with favourites first (v7 ticket 24), each flagged for its ★.
@@ -22286,6 +22427,12 @@ fn settle(
         let name = mappings::control_name(control, None, ui.context(), program.as_ref());
         let next = match control.message {
             Message::Button => 4,
+            Message::Key(_) => {
+                return Err(format!(
+                    "validation: {name}: use Learn a button-device key for a button device"
+                )
+                .into());
+            }
             Message::Note => match &program {
                 Some((_, payload)) if mappings::pad_controls(payload).contains(&Some(control)) => 0,
                 Some(_) => 1,
@@ -22322,6 +22469,51 @@ fn settle(
         };
         return Ok(Some((next, learned)));
     }
+}
+
+/// v7.9 ticket 41: a button-device key and its gesture: its press, hold, double-tap, or a
+/// combo with another key on the same device. None: cancelled.
+fn learn_key_target(ui: &mut impl Ui, current: &[Mapping]) -> Result<Option<Control>> {
+    use crate::gamepad::{Press, with_press};
+    let Some(key) = ui.learn_key()? else {
+        return Ok(None);
+    };
+    let now = |control| {
+        (current.iter())
+            .find(|m| m.context == mappings::BUTTON_CONTEXT && m.control == control)
+            .map_or_else(|| "free".to_string(), Mapping::action_label)
+    };
+    let rows = [
+        format!("Press: {}", now(key)),
+        format!("Hold: {}", now(with_press(key, Press::Hold))),
+        format!("Double-tap: {}", now(with_press(key, Press::Double))),
+        "Two-key combo (another key on the same device)".into(),
+    ];
+    let title = format!(
+        "{}: which gesture? With a hold or double-tap a press waits to tell them apart (Xbox tuning sets the times).",
+        key.label()
+    );
+    Ok(match choose(ui, &title, &rows)? {
+        Some(0) => Some(key),
+        Some(1) => Some(with_press(key, Press::Hold)),
+        Some(2) => Some(with_press(key, Press::Double)),
+        Some(_) => {
+            let Some(other) = ui.learn_key()? else {
+                return Ok(None);
+            };
+            let combo = crate::gamepad::button_combo(key, other);
+            if combo.is_none() {
+                let why = format!(
+                    "{} and {} can't be a combo: press two different keys on the same device.",
+                    key.label(),
+                    other.label()
+                );
+                choose(ui, &why, &strings(&["Back"]))?;
+            }
+            combo
+        }
+        None => None,
+    })
 }
 
 /// v7 ticket 76: a stick in angle mode pushed on a Learn page is that range, or one of the
@@ -22879,6 +23071,19 @@ fn configure_steps(
             page = target.page;
             motion = target.motion;
             Some((target.control, target.context))
+        } else if page == 8 {
+            if profile.is_some() {
+                choose(
+                    ui,
+                    "Button-device keys are set in Default only.",
+                    &strings(&["Back"]),
+                )?;
+                continue;
+            }
+            let Some(control) = learn_key_target(ui, current)? else {
+                continue;
+            };
+            Some((control, mappings::BUTTON_CONTEXT))
         } else {
             None
         };

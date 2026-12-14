@@ -154,7 +154,8 @@ impl Resolver {
     }
     pub fn transition(&mut self, pad: crate::Control, active: bool) -> Result<Option<Settings>> {
         // v7 ticket 43: Xbox buttons have no Akai lights; they never own feedback here.
-        if pad.message == crate::Message::Button {
+        // v7.9 ticket 41: nor do button-device keys.
+        if matches!(pad.message, crate::Message::Button | crate::Message::Key(_)) {
             return Ok(None);
         }
         self.order.retain(|p| *p != pad);
@@ -1638,6 +1639,10 @@ mod tests {
             Some(false)
         );
         assert_eq!(resolver.clear().unwrap().unwrap(), idle);
+        // v7.9 ticket 41: a button-device key never owns the Akai's lights.
+        let key = crate::Control::key(0, 71);
+        assert_eq!(resolver.transition(key, true).unwrap(), None);
+        assert_eq!(resolver.transition(key, false).unwrap(), None);
         let mut boundary = Resolver::new(
             &[first],
             State {

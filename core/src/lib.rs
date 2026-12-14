@@ -169,6 +169,9 @@ pub enum Message {
     Bend,
     /// An Xbox controller button (v7 ticket 07); `id` indexes `gamepad::BUTTONS`.
     Button,
+    /// v7.9 ticket 41: a button-device key, by its Linux key code. The channel is the device's
+    /// place in the saved list plus one; a combo keeps its second key in `id` and `direction`.
+    Key(u16),
 }
 impl Message {
     pub fn text(self) -> &'static str {
@@ -177,6 +180,14 @@ impl Message {
             Self::Cc => "cc",
             Self::Bend => "bend",
             Self::Button => "button",
+            Self::Key(_) => "key",
+        }
+    }
+    /// The saved message field: a key keeps its code ("key:71").
+    pub fn field(self) -> String {
+        match self {
+            Self::Key(code) => format!("key:{code}"),
+            _ => self.text().into(),
         }
     }
 }
@@ -214,11 +225,20 @@ impl Control {
             direction: 0,
         }
     }
+    /// v7.9 ticket 41: key `code` on the button device saved at `slot` (0–3).
+    pub fn key(slot: u8, code: u16) -> Self {
+        Self {
+            channel: slot + 1,
+            id: 0,
+            message: Message::Key(code),
+            direction: 0,
+        }
+    }
     pub fn validate(self) -> Result<()> {
         // Xbox controls are bounded by `gamepad::CONTROLS` (gestures go past 127, v7 ticket
         // 76); MIDI ids are 7-bit.
         if !(1..=16).contains(&self.channel)
-            || (self.message != Message::Button && self.id > 127)
+            || (!matches!(self.message, Message::Button | Message::Key(_)) && self.id > 127)
             || match self.message {
                 // 1: hard press (ticket 32); 2, 3: hold, double-tap (ticket 28)
                 Message::Note => !(0..=3).contains(&self.direction),
@@ -229,6 +249,14 @@ impl Control {
                             || gamepad::press_of(self).is_some()
                             || gamepad::combo_buttons(self).is_some())
                         || usize::from(self.id) >= gamepad::CONTROLS
+                }
+                // 2, 3: hold, double-tap; 4–6: a combo with a second key on the same device
+                Message::Key(code) => {
+                    usize::from(self.channel) > button_devices::LIMIT
+                        || !(1..=button_devices::KEY_MAX).contains(&code)
+                        || !((self.id == 0
+                            && (self.direction == 0 || gamepad::press_of(self).is_some()))
+                            || gamepad::combo_buttons(self).is_some())
                 }
                 // 2, 3: a pedal's hold, double-tap (ticket 272)
                 Message::Cc => !(-1..=3).contains(&self.direction) || self.direction == 0,
@@ -258,6 +286,32 @@ impl Control {
                 }
             };
             return format!("Xbox {}{press}", gamepad::button_name(self.id));
+        }
+        if let Message::Key(code) = self.message {
+            // Keys on a second device and later name it, so two numpads stay apart.
+            let device = match self.channel {
+                1 => String::new(),
+                n => format!("Device {n} "),
+            };
+            let key = button_devices::key_name(code);
+            if let Some(
+                [
+                    _,
+                    Self {
+                        message: Message::Key(other),
+                        ..
+                    },
+                ],
+            ) = gamepad::combo_buttons(self)
+            {
+                return format!("{device}{key} + {}", button_devices::key_name(other));
+            }
+            let press = match gamepad::press_of(self) {
+                Some(gamepad::Press::Hold) => " hold",
+                Some(gamepad::Press::Double) => " double-tap",
+                _ => "",
+            };
+            return format!("{device}{key}{press}");
         }
         if self.message != Message::Note {
             return format!(

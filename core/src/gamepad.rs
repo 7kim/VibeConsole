@@ -149,6 +149,8 @@ pub fn takes_presses(button: Control) -> bool {
     match button.message {
         crate::Message::Note => return button.direction == 0,
         crate::Message::Cc => return button.direction == 1,
+        // v7.9 ticket 41: a button-device key.
+        crate::Message::Key(_) => return button.direction == 0 && button.id == 0,
         _ => {}
     }
     button.message == crate::Message::Button
@@ -181,10 +183,16 @@ pub fn with_press(button: Control, press: Press) -> Control {
 /// Digital Xbox buttons that may form a combo. View and Menu have their own combo,
 /// Xbox has its own gestures, and triggers decide between normal and hard pulls.
 pub fn takes_combo(button: Control) -> bool {
-    button.message == crate::Message::Button
-        && button.channel == 1
-        && button.direction == 0
-        && matches!(button.id, 0..=5 | 11..=16 | SHARE)
+    match button.message {
+        // v7.9 ticket 41: any button-device key, paired with a key on the same device.
+        crate::Message::Key(_) => button.direction == 0 && button.id == 0,
+        _ => {
+            button.message == crate::Message::Button
+                && button.channel == 1
+                && button.direction == 0
+                && matches!(button.id, 0..=5 | 11..=16 | SHARE)
+        }
+    }
 }
 
 // A combo is a button mapping with the lower id in `id` and the other in
@@ -192,6 +200,23 @@ pub fn takes_combo(button: Control) -> bool {
 const COMBO_DIRECTION: i8 = 4;
 pub fn button_combo(a: Control, b: Control) -> Option<Control> {
     if !takes_combo(a) || !takes_combo(b) || a == b {
+        return None;
+    }
+    // v7.9 ticket 41: keys keep the lower code and put the higher one in `id` (its low byte)
+    // and `direction` (4 plus its high byte).
+    if let (crate::Message::Key(x), crate::Message::Key(y)) = (a.message, b.message) {
+        if a.channel != b.channel {
+            return None;
+        }
+        let [low, high] = (x.max(y)).to_le_bytes();
+        return Some(Control {
+            id: low,
+            direction: COMBO_DIRECTION + i8::try_from(high).ok()?,
+            message: crate::Message::Key(x.min(y)),
+            channel: a.channel,
+        });
+    }
+    if a.message != b.message {
         return None;
     }
     let (first, second) = if a < b { (a, b) } else { (b, a) };
@@ -208,6 +233,14 @@ pub fn button_combo(a: Control, b: Control) -> Option<Control> {
 
 pub fn combo_buttons(combo: Control) -> Option<[Control; 2]> {
     let slot = u8::try_from(combo.direction.checked_sub(COMBO_DIRECTION)?).ok()?;
+    if let crate::Message::Key(low) = combo.message {
+        let high = u16::from_le_bytes([combo.id, slot]);
+        let device = combo.channel.checked_sub(1)?;
+        let keys = [Control::key(device, low), Control::key(device, high)];
+        return ((1..=crate::button_devices::KEY_MAX).contains(&high)
+            && button_combo(keys[0], keys[1]) == Some(combo))
+        .then_some(keys);
+    }
     if slot > STICK_BASE {
         return None;
     }

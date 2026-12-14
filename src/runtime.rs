@@ -1109,6 +1109,15 @@ fn checklist(
             }
         }
     }
+    // v7.9 ticket 41: each added button device.
+    for text in said("Button device") {
+        let mark = match text {
+            t if t.starts_with("connected") => "🟢",
+            t if t.starts_with("not connected") => "🟡",
+            _ => "🔴",
+        };
+        out.push(row(mark, "Button device", text.into()));
+    }
     // Xbox headset, uinput, window extension, sound: one check each.
     for (prefix, label, missing) in [
         ("Xbox headset audio", "Xbox headset audio", "🟡"),
@@ -1621,25 +1630,29 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 }
             ));
             // v7.9 ticket 45: working without a keyboard, from the saved config and the pads.
-            out.push(
-                match crate::mappings::load_config(&crate::mappings::config_path()?) {
-                    Ok(config) => {
-                        // Scanned only (read from /sys, never grabbed).
-                        let devices = vibeconsole_core::button_devices::scan().unwrap_or_default();
-                        let here = KeyboardFree {
-                            gamepad: controllers.as_deref().is_ok_and(|p| !p.is_empty()),
-                            button_device: (config.button_devices.iter())
-                                .any(|id| devices.iter().any(|d| d.matches(id))),
-                            dictation: out.iter().any(|l| {
-                                l.starts_with("Dictation app") && l.ends_with("(running)")
-                            }),
-                            speech: crate::mappings::executable_on_path(&path, "spd-say"),
-                        };
-                        keyboard_free_line(&config, here)
-                    }
-                    Err(e) => format!("Keyboard-free: unavailable: config: {e}"),
-                },
-            );
+            match crate::mappings::load_config(&crate::mappings::config_path()?) {
+                Ok(config) => {
+                    // Scanned only (read from /sys, never grabbed).
+                    let devices = vibeconsole_core::button_devices::scan();
+                    // v7.9 ticket 41: each added button device and whether it is connected.
+                    let scanned = devices.as_deref().map_err(ToString::to_string);
+                    out.extend(button_device_lines(&config.button_devices, scanned));
+                    let here = KeyboardFree {
+                        gamepad: controllers.as_deref().is_ok_and(|p| !p.is_empty()),
+                        button_device: (config.button_devices.iter()).any(|id| {
+                            (devices.as_deref().unwrap_or_default())
+                                .iter()
+                                .any(|d| d.matches(id))
+                        }),
+                        dictation: out
+                            .iter()
+                            .any(|l| l.starts_with("Dictation app") && l.ends_with("(running)")),
+                        speech: crate::mappings::executable_on_path(&path, "spd-say"),
+                    };
+                    out.push(keyboard_free_line(&config, here));
+                }
+                Err(e) => out.push(format!("Keyboard-free: unavailable: config: {e}")),
+            }
             // v7.8 ticket 08: a checklist by default; every line with --all.
             match flags {
                 [] => println!(
@@ -1657,6 +1670,31 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
         _ => return Err("unknown setup command".into()),
     }
     Ok(())
+}
+
+/// v7.9 ticket 41: one `doctor` line per added button device: connected (taken over while
+/// running), not connected, or unavailable (the scan failed, or why it is never taken over).
+fn button_device_lines(
+    saved: &[vibeconsole_core::button_devices::Identity],
+    scanned: std::result::Result<&[vibeconsole_core::button_devices::Device], String>,
+) -> Vec<String> {
+    (saved.iter())
+        .map(|id| {
+            let state = match &scanned {
+                Err(e) => format!("unavailable: {e}"),
+                Ok(devices) => {
+                    match vibeconsole_core::button_devices::connection(devices, id, saved) {
+                        Ok(false) => "not connected".into(),
+                        Ok(true) => {
+                            "connected (its keys are controls while VibeConsole runs)".into()
+                        }
+                        Err(why) => format!("unavailable: {why}"),
+                    }
+                }
+            };
+            format!("Button device: {state} · {}", id.label())
+        })
+        .collect()
 }
 
 /// v7.8 ticket 71: one line per Orca agent: the live pane it matched, or why none did,
@@ -2325,6 +2363,32 @@ mod tests {
         assert_eq!(line, "MIDI identity: MPK mini 3 20:0 (no input opened)");
         let rows = checklist(&[line], &None, Ok(&[]));
         assert!(rows.contains(&format!("🟢 {:<21} connected", "Akai MPK mini 3")));
+    }
+
+    #[test]
+    fn doctor_lists_each_button_device_and_its_connection() {
+        use vibeconsole_core::button_devices::stand_in::Fixture;
+        let pad = Fixture::new("Numpad", "usb1", "event1", false);
+        let pedal = Fixture::new("Pedal", "usb2", "event2", false);
+        let saved = [pad.identity.clone(), pedal.identity.clone()];
+        let lines = button_device_lines(&saved, Ok(&[pad.open()]));
+        let rows = checklist(&lines, &None, Ok(&[]));
+        let row = |mark: &str, text: &str| format!("{mark} {:<21} {text}", "Button device");
+        assert!(rows.contains(&row(
+            "🟢",
+            "connected (its keys are controls while VibeConsole runs) · Numpad · USB 0001:0002"
+        )));
+        assert!(rows.contains(&row("🟡", "not connected · Pedal · USB 0001:0002")));
+        let twins = button_device_lines(&saved[..1], Ok(&[pad.open(), pad.open()]));
+        let failed = button_device_lines(&saved[..1], Err("permission denied".into()));
+        for (lines, why) in [
+            (twins, "can't tell it from an identical device"),
+            (failed, "permission denied"),
+        ] {
+            let rows = checklist(&lines, &None, Ok(&[]));
+            let text = format!("unavailable: {why} · Numpad · USB 0001:0002");
+            assert!(rows.contains(&row("🔴", &text)), "{rows:?}");
+        }
     }
 
     #[test]

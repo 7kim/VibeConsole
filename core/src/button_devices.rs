@@ -7,6 +7,30 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub const LIMIT: usize = 4;
+/// The highest Linux key code (`KEY_MAX`).
+pub const KEY_MAX: u16 = 0x2ff;
+
+/// v7.9 ticket 41: a key's name as the user reads it: `KEY_KP7` is "Numpad 7".
+pub fn key_name(code: u16) -> String {
+    let raw = format!("{:?}", KeyCode(code));
+    let Some(name) = raw
+        .strip_prefix("KEY_")
+        .or_else(|| raw.strip_prefix("BTN_"))
+    else {
+        return format!("Key {code}");
+    };
+    let (numpad, name) = match name.strip_prefix("KP") {
+        Some(rest) if !rest.is_empty() => ("Numpad ", rest),
+        _ => ("", name),
+    };
+    let mut chars = name.chars();
+    let first = chars.next().map(|c| c.to_ascii_uppercase());
+    let rest = chars.as_str().to_ascii_lowercase();
+    format!(
+        "{numpad}{}{rest}",
+        first.map(String::from).unwrap_or_default()
+    )
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Identity {
@@ -253,6 +277,25 @@ fn is_unique(devices: &[Device], i: usize) -> bool {
     })
 }
 
+/// v7.9 ticket 41: whether added device `id` is connected and would be taken over (Ok(true)),
+/// is not connected (Ok(false)), or is connected but never taken over (Err: why).
+pub fn connection(
+    devices: &[Device],
+    id: &Identity,
+    saved: &[Identity],
+) -> std::result::Result<bool, &'static str> {
+    let Some(i) = devices.iter().position(|d| d.matches(id)) else {
+        return Ok(false);
+    };
+    if !is_unique(devices, i) {
+        return Err("can't tell it from an identical device");
+    }
+    if !fallback(devices, &devices[i], saved) {
+        return Err("it is the only readable letter keyboard, so it is never taken over");
+    }
+    Ok(true)
+}
+
 pub struct Enrollment {
     devices: Vec<Device>,
     selected: Option<usize>,
@@ -394,24 +437,59 @@ impl Owned {
         self.0.retain(|d| d.identity != *id);
     }
 
-    pub fn drain(&mut self, mut transition: impl FnMut() -> Result<()>) -> Result<()> {
+    /// v7.9 ticket 41: the key presses and releases read since the last call, as (the device's
+    /// place in `saved`, key code, down). Auto-repeats are skipped. A device that is gone or
+    /// lost events is a transition, and everything read in that batch is dropped.
+    pub fn drain(
+        &mut self,
+        saved: &[Identity],
+        mut transition: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<(u8, u16, bool)>> {
         let mut gone = Vec::new();
+        let mut lost = false;
+        let mut keys = Vec::new();
         for (i, device) in self.0.iter_mut().enumerate() {
-            match device.input.read() {
-                Ok(_) => {}
+            let events = match device.input.read() {
+                Ok(events) => events,
                 Err(error) if matches!(error.raw_os_error(), Some(libc::ENODEV | libc::ENXIO)) => {
-                    gone.push(i)
+                    gone.push(i);
+                    continue;
                 }
                 Err(error) => return Err(format!("read {}: {error}", device.identity.name).into()),
+            };
+            let Some(slot) = saved.iter().position(|id| *id == device.identity) else {
+                continue;
+            };
+            for event in events {
+                match (event.event_type(), event.code(), event.value()) {
+                    (EventType::SYNCHRONIZATION, 3, _) => lost = true, // SYN_DROPPED
+                    (EventType::KEY, code, value @ (0 | 1)) => {
+                        keys.push((event.timestamp(), u8::try_from(slot)?, code, value == 1))
+                    }
+                    _ => {}
+                }
             }
         }
-        if !gone.is_empty() {
+        if !gone.is_empty() || lost {
             transition()?;
             for i in gone.into_iter().rev() {
                 self.0.remove(i);
             }
+            return Ok(Vec::new());
         }
-        Ok(())
+        keys.sort_by_key(|(time, ..)| *time);
+        Ok(keys
+            .into_iter()
+            .map(|(_, slot, code, down)| (slot, code, down))
+            .collect())
+    }
+
+    /// v7.9 ticket 41: a transition drops whatever the devices queued before it.
+    pub fn discard(&mut self) {
+        for device in &mut self.0 {
+            // A read error here is the device going away: the next `drain` reports it.
+            let _ = device.input.read();
+        }
     }
 
     pub fn sync(
@@ -422,13 +500,10 @@ impl Owned {
     ) -> Result<()> {
         let mut wanted = Vec::new();
         for id in saved {
-            if let Some(i) = devices
-                .iter()
-                .position(|d| d.button_device && *id == d.identity)
-                && is_unique(&devices, i)
-                && fallback(&devices, &devices[i], saved)
+            if connection(&devices, id, saved) == Ok(true)
+                && let Some(device) = devices.iter().find(|d| d.matches(id))
             {
-                wanted.push(devices[i].node.clone());
+                wanted.push(device.node.clone());
             }
         }
         let keep = |d: &Device| {

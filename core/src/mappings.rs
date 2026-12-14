@@ -190,6 +190,9 @@ const XBOX_LOWEST: u8 = XBOX_TWO_LAYERS - (XBOX_LAYERS - 2) * XBOX_PROGRAMS;
 /// v7.9 ticket 36 (mappings.json v13): the answer layer, the Xbox buttons while Answer the
 /// waiting agent runs: one set for every program, just below the lowest Xbox layer.
 pub const ANSWER_CONTEXT: u8 = XBOX_LOWEST - 1;
+/// v7.9 ticket 41 (mappings.json v20): every button device's keys, one set beside whichever
+/// MIDI context; the control's channel says which saved device.
+pub const BUTTON_CONTEXT: u8 = ANSWER_CONTEXT - 1;
 /// The context of Xbox `program` (1–8), `layer` (1–8).
 pub fn xbox_context(program: u8, layer: u8) -> u8 {
     let (program, layer) = (
@@ -229,6 +232,8 @@ pub fn program_label(context: u8) -> String {
         }
     } else if context == ANSWER_CONTEXT {
         "Answer layer".into()
+    } else if context == BUTTON_CONTEXT {
+        "Button devices".into()
     } else if context >= DEVICE_CONTEXT {
         format!("Other MIDI device {}", context - DEVICE_CONTEXT + 1)
     } else if context < 8 {
@@ -268,7 +273,7 @@ pub fn physical_name(
         ),
         crate::Message::Cc => format!("CC ch{} #{}{side}", control.channel, control.id),
         crate::Message::Bend => return Ok(format!("Joystick X{side}")),
-        crate::Message::Button => return Ok(control.label()),
+        crate::Message::Button | crate::Message::Key(_) => return Ok(control.label()),
     };
     if input == Some(Input::Piano) {
         const NOTES: [&str; 12] = [
@@ -394,10 +399,10 @@ impl Mapping {
             input: Input::Pad,
             // v7 ticket 42: an Xbox button starts in the Xbox context (layer 1) so it validates
             // like one; the caller may move it to layer 2. MIDI controls start in context 0.
-            context: if pad.message == crate::Message::Button {
-                GAMEPAD_CONTEXT
-            } else {
-                0
+            context: match pad.message {
+                crate::Message::Button => GAMEPAD_CONTEXT,
+                crate::Message::Key(_) => BUTTON_CONTEXT,
+                _ => 0,
             },
             label: pad.label(),
             action: crate::actions::Action::Shortcut,
@@ -460,8 +465,10 @@ impl Mapping {
             .into());
         }
         let xbox = gamepad_context(self.context) || self.context == ANSWER_CONTEXT;
-        if (self.context > 16 && self.context < ANSWER_CONTEXT)
+        let key = matches!(self.control.message, crate::Message::Key(_));
+        if (self.context > 16 && self.context < BUTTON_CONTEXT)
             || xbox != (self.control.message == crate::Message::Button)
+            || key != (self.context == BUTTON_CONTEXT)
             // v7.8 ticket 23: the layer button is tuning's, checked with the whole config.
             // v7.9 ticket 19: the Xbox button is mappable.
             || self.label.is_empty()
@@ -477,8 +484,10 @@ impl Mapping {
         let valid = (!pedal_press || self.input == Input::Pedal)
             && match self.input {
                 Input::Pad => {
-                    matches!(self.control.message, Message::Note | Message::Button)
-                        && self.behavior != Behavior::Pulse
+                    matches!(
+                        self.control.message,
+                        Message::Note | Message::Button | Message::Key(_)
+                    ) && self.behavior != Behavior::Pulse
                 }
                 Input::Piano => {
                     self.control.message == Message::Note && self.behavior != Behavior::Pulse
@@ -559,26 +568,26 @@ impl Mapping {
     /// What kind of control this is, as listed: an Xbox control by its kind (v7 ticket 110),
     /// else the MIDI input.
     pub fn input_description(&self) -> String {
-        if self.control.message == crate::Message::Button {
-            crate::gamepad::kind(self.control.id).into()
-        } else {
-            self.input.description()
+        match self.control.message {
+            crate::Message::Button => crate::gamepad::kind(self.control.id).into(),
+            crate::Message::Key(_) => "key".into(),
+            _ => self.input.description(),
         }
     }
 }
 impl fmt::Display for Mapping {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let device = if self.control.message == crate::Message::Button {
-            "Xbox controller".to_string()
-        } else {
-            format!("USB {DEVICE}")
+        let device = match self.control.message {
+            crate::Message::Button => "Xbox controller".to_string(),
+            crate::Message::Key(_) => "Button device".to_string(),
+            _ => format!("USB {DEVICE}"),
         };
         write!(
             f,
             "{} | {} | {device} | {} channel {} id {} direction {} | {} | {} | {} | Feedback: {}",
             program_label(self.context),
             self.label,
-            self.control.message.text(),
+            self.control.message.field(),
             self.control.channel,
             self.control.id,
             self.control.direction,
@@ -1279,7 +1288,7 @@ pub fn favourite_key(mapping: &Mapping) -> String {
     format!(
         "{}:{}:{}:{}:{}",
         mapping.context,
-        c.message.text(),
+        c.message.field(),
         c.channel,
         c.id,
         c.direction
@@ -2938,7 +2947,11 @@ fn safe_file_name(name: &str, extension: &str) -> String {
 /// preset doesn't have is dropped.
 pub fn apply_preset(config: &Config, preset: &Config) -> Config {
     let mut next = config.clone();
-    next.mappings = preset.mappings.clone();
+    // v7.9 ticket 41: a preset never carries button devices, so this setup's keys stay.
+    next.mappings = (preset.mappings.iter())
+        .chain((config.mappings.iter()).filter(|m| m.context == BUTTON_CONTEXT))
+        .cloned()
+        .collect();
     next.profiles = preset.profiles.clone();
     next.midi_devices = preset.midi_devices.clone();
     if next
@@ -2954,6 +2967,33 @@ pub fn apply_preset(config: &Config, preset: &Config) -> Config {
         next.lock = None;
     }
     next
+}
+
+/// v7.9 ticket 41: removes saved button device `i` with its keys. Later devices' keys (with
+/// their names and ★) move down a place, so no other device's assignment changes.
+pub fn remove_button_device(config: &mut Config, i: usize) -> crate::button_devices::Identity {
+    let mut moved = Vec::new();
+    config.mappings.retain_mut(|m| {
+        if m.context != BUTTON_CONTEXT || usize::from(m.control.channel) <= i {
+            return true;
+        }
+        let old = favourite_key(m);
+        let kept = usize::from(m.control.channel) > i + 1;
+        if kept {
+            m.control.channel -= 1;
+            m.label = m.control.label();
+        }
+        moved.push((old, kept.then(|| favourite_key(m))));
+        kept
+    });
+    // Matched against the old keys only, so a renamed ★ is never renamed again.
+    config.favourites = (config.favourites.drain(..))
+        .filter_map(|f| match moved.iter().find(|(old, _)| *old == f) {
+            Some((_, new)) => new.clone(),
+            None => Some(f),
+        })
+        .collect();
+    config.button_devices.remove(i)
 }
 
 /// One context's mappings with a profile's overrides on top (v7 ticket 12).
@@ -3335,6 +3375,7 @@ impl Default for Config {
 pub(crate) fn device_field(context: u8) -> &'static str {
     match context {
         c if gamepad_context(c) => "xbox",
+        BUTTON_CONTEXT => "button",
         c if c >= DEVICE_CONTEXT => "midi",
         _ => DEVICE,
     }
@@ -3787,7 +3828,10 @@ pub(crate) fn parse_mapping_line(
             "cc" => crate::Message::Cc,
             "bend" => crate::Message::Bend,
             "button" if version >= 16 => crate::Message::Button,
-            _ => return Err("unsupported MIDI message type".into()),
+            other => match other.strip_prefix("key:").map(str::parse) {
+                Some(Ok(code)) => crate::Message::Key(code),
+                _ => return Err("unsupported MIDI message type".into()),
+            },
         };
         let control = Control {
             channel: channel.parse()?,
@@ -5147,10 +5191,12 @@ fn combos_fit(mappings: &[Mapping], layers: &[u8]) -> Result<()> {
         let Some(buttons) = crate::gamepad::combo_buttons(m.control) else {
             continue;
         };
-        if !gamepad_context(m.context) {
+        if !gamepad_context(m.context) && m.context != BUTTON_CONTEXT {
             return Err(format!("{} needs an Xbox program layer", m.control.label()).into());
         }
-        if let Some(button) = buttons.into_iter().find(|b| layers.contains(&b.id)) {
+        if let Some(button) = (buttons.into_iter())
+            .find(|b| b.message == crate::Message::Button && layers.contains(&b.id))
+        {
             return Err(format!(
                 "{} is a layer button: it takes no combo ({} in {})",
                 button.label(),
@@ -5193,7 +5239,7 @@ pub(crate) fn mapping_line(mapping: &Mapping) -> Result<String> {
         mapping.context,
         mapping.label,
         mapping.input,
-        mapping.control.message.text(),
+        mapping.control.message.field(),
         mapping.control.channel,
         mapping.control.id,
         mapping.control.direction,
@@ -5216,6 +5262,21 @@ pub(crate) fn mapping_line(mapping: &Mapping) -> Result<String> {
 pub(crate) const CONFIG_VERSION: u32 = 37;
 pub fn serialize_config(config: &Config) -> Result<String> {
     crate::button_devices::validate(&config.button_devices)?;
+    // v7.9 ticket 41: keys belong to an added button device, and to Default only.
+    if let Some(m) = (config.mappings.iter()).find(|m| {
+        m.context == BUTTON_CONTEXT && usize::from(m.control.channel) > config.button_devices.len()
+    }) {
+        return Err(format!("{}: its button device isn't added", m.label).into());
+    }
+    if let Some(p) =
+        (config.profiles.iter()).find(|p| p.mappings.iter().any(|m| m.context == BUTTON_CONTEXT))
+    {
+        return Err(format!(
+            "profile {}: button-device keys are set in Default only",
+            p.name
+        )
+        .into());
+    }
     config.idle.validate()?;
     flow_shortcut_valid(&config.flow_shortcut)?;
     flow_rules(&config.flow_shortcut)?;

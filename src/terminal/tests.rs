@@ -180,6 +180,8 @@ struct Script {
     lookup: (String, Option<PathBuf>, Option<PathBuf>),
     keys: VecDeque<Key>,
     pads: VecDeque<Control>,
+    /// v7.9 ticket 41: a button device is added (Learn a button-device key is offered).
+    button_devices: bool,
     recordings: VecDeque<Result<Vec<crate::actions::Step>>>,
     screens: Vec<String>,
     /// Knob/joystick learning results, in order; empty means learning fails.
@@ -341,6 +343,9 @@ impl Devices for Script {
     }
     fn xbox_connected(&self) -> bool {
         self.xbox
+    }
+    fn button_devices_added(&self) -> bool {
+        self.button_devices
     }
     fn applied(&mut self) -> Result<()> {
         self.applied += 1;
@@ -9628,6 +9633,49 @@ fn learning_an_xbox_button_asks_its_layer_first_and_replaces_only_that_layer() {
     );
     assert!(screens.contains("Already assigned:"), "{screens}");
     assert_eq!(config_bytes(&path), before, "Cancel changes nothing");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v7.9 ticket 41: a button-device key is learned with its gesture and saved beside every
+/// program, in Default only.
+#[test]
+fn learning_a_button_device_key_saves_its_hold() {
+    use Key::*;
+    let dir = std::env::temp_dir().join(format!("vibeconsole-learn-key-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    let pad = vibeconsole_core::button_devices::stand_in::Fixture::new("Numpad", "u", "e", false);
+    let mut config = mappings::load_config(&path).unwrap();
+    config.button_devices.push(pad.identity);
+    mappings::save_config(&path, &config).unwrap();
+    let kp7 = Control::key(0, evdev::KeyCode::KEY_KP7.0);
+    let mut keys = vec![Up, Enter, Down, Enter]; // Learn a button-device key, its hold
+    keys.extend([Down, Down, Enter, Down, Down, Enter]); // Music & Sound, Output mute
+    keys.extend([Enter, Enter, Tab, Tab, Enter]); // fire when, save, finish
+    let mut ui = Script {
+        keys: keys.into(),
+        pads: [kp7].into(),
+        button_devices: true,
+        ..Default::default()
+    };
+    let mut current = Vec::new();
+    configure(&mut ui, &path, &mut current).unwrap();
+    let screens = ui.screens.join("\n----\n");
+    assert!(screens.contains("> Learn a button-device key"), "{screens}");
+    assert!(screens.contains("Numpad 7: which gesture?"), "{screens}");
+    let saved = mappings::load_config(&path).unwrap().mappings;
+    let hold = crate::gamepad::with_press(kp7, crate::gamepad::Press::Hold);
+    assert!(
+        saved.iter().any(|m| m.context == mappings::BUTTON_CONTEXT
+            && m.control == hold
+            && m.action == crate::actions::Action::OutputMute),
+        "{saved:?}\n{screens}"
+    );
+    ui.keys = [Up, Enter, Enter, Escape].into(); // Learn a button-device key in a profile
+    ui.screens.clear();
+    configure_for(&mut ui, &path, &mut current, Some("Editor")).unwrap();
+    assert!(ui.screens.join("\n").contains("set in Default only"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -20407,6 +20455,76 @@ fn the_listening_notice_is_cleared_by_state_not_by_its_text() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v7.9 ticket 41: a button-device key fires its mapping; unplugging releases what it holds,
+/// queued keys never replay, and the first fresh press after a replug fires. With no verified
+/// MIDI program, the keys run on their own.
+#[test]
+fn button_key_releases_on_unplug_and_fires_on_first_fresh_press() {
+    use evdev::KeyCode;
+    use vibeconsole_core::button_devices::stand_in::Fixture;
+
+    let (dir, mut ui, _, _) = configure_session("button-key-replug");
+    let pad = Fixture::new("Numpad", "usb1", "event1", false);
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    config.button_devices.push(pad.identity.clone());
+    let key = Control::key(0, KeyCode::KEY_KP7.0);
+    config
+        .mappings
+        .push(Mapping::new(key, "Shift", "hold").unwrap());
+    mappings::save_config(&ui.path, &config).unwrap();
+    ui.approved_buttons = config.button_devices;
+    ui.context_verified = true;
+    ui.reload_keyboard().unwrap();
+    let connect = |ui: &mut Terminal, pad: &Fixture| {
+        let opening = pad.clone();
+        ui.button_source = Box::new(move || Ok(vec![opening.open()]));
+        ui.button_scan_at = None;
+        ui.poll_button_devices().unwrap();
+        assert!(!ui.button_devices.is_empty(), "taken over");
+    };
+    let shift_up = |ui: &Terminal| {
+        ui.output.as_ref().unwrap().recorded.last() == Some(&(KeyCode::KEY_LEFTSHIFT, false))
+    };
+    connect(&mut ui, &pad);
+    pad.key(KeyCode::KEY_KP7, true);
+    ui.poll_button_devices().unwrap();
+    assert_eq!(shifts(&ui), 1, "the key fires its mapping");
+    assert!(!shift_up(&ui), "held while the key is down");
+
+    pad.unplug();
+    ui.button_source = Box::new(|| Ok(Vec::new()));
+    ui.poll_button_devices().unwrap();
+    assert!(shift_up(&ui), "unplugging releases what the key held");
+    assert!(ui.wanted_run && ui.button_devices.is_empty());
+
+    let again = Fixture::new("Numpad", "usb2", "event2", false);
+    connect(&mut ui, &again);
+    again.key(KeyCode::KEY_KP7, false); // a release whose press wasn't seen
+    again.key(KeyCode::KEY_KP7, true);
+    again.key(KeyCode::KEY_KP7, false);
+    ui.release_all().unwrap(); // a transition while those wait
+    ui.poll_button_devices().unwrap();
+    assert_eq!(shifts(&ui), 1, "nothing queued before a transition replays");
+    again.key(KeyCode::KEY_KP7, true);
+    ui.poll_button_devices().unwrap();
+    assert_eq!(shifts(&ui), 2, "the first fresh press fires");
+    again.key(KeyCode::KEY_KP7, false);
+    ui.poll_button_devices().unwrap();
+    assert!(shift_up(&ui));
+
+    ui.context_verified = false;
+    ui.at_menu = true;
+    ui.suspend().unwrap(); // gives the device back; at the menu it is taken over again
+    connect(&mut ui, &again);
+    ui.gamepad_only(false).unwrap();
+    assert!(!ui.suspended, "{}", ui.notice);
+    assert!(ui.notice.contains("button devices run on their own"));
+    again.key(KeyCode::KEY_KP7, true);
+    ui.poll_button_devices().unwrap();
+    assert_eq!(shifts(&ui), 3, "keys fire without a verified MIDI program");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn button_devices_wait_for_release_and_are_given_back_on_pause_unplug_and_removal() {
     use evdev::KeyCode;
@@ -20472,8 +20590,15 @@ fn button_devices_wait_for_release_and_are_given_back_on_pause_unplug_and_remova
     let other = Fixture::new("Other numpad", "usb4", "event4", false);
     let mut config = mappings::load_config(&path).unwrap();
     config.button_devices.push(other.identity.clone());
+    // v7.9 ticket 41: Numpad 7 on each device does something different.
+    let kp7 = KeyCode::KEY_KP7.0;
+    config.mappings.extend([
+        Mapping::new(Control::key(0, kp7), "Ctrl", "hold").unwrap(),
+        Mapping::new(Control::key(1, kp7), "Shift", "hold").unwrap(),
+    ]);
     mappings::save_config(&path, &config).unwrap();
     ui.approved_buttons = config.button_devices;
+    ui.reload_keyboard().unwrap(); // the keyboard holds both devices' keys in their places
     let opening = replug.clone();
     let second = other.clone();
     ui.button_source = Box::new(move || Ok(vec![opening.open(), second.open()]));
@@ -20496,6 +20621,24 @@ fn button_devices_wait_for_release_and_are_given_back_on_pause_unplug_and_remova
         "removing one device preserves another grab"
     );
     assert!(ui.button_devices.contains(&other.identity));
+    // The other device took the first place: its Numpad 7 still does its own action.
+    let saved = mappings::load_config(&path).unwrap().mappings;
+    let moved = saved.iter().find(|m| m.context == mappings::BUTTON_CONTEXT);
+    assert_eq!(
+        moved.map(|m| (m.control, m.keys.clone())),
+        Some((Control::key(0, kp7), vec!["Shift".into()]))
+    );
+    let before = shifts(&ui);
+    other.key(KeyCode::KEY_KP7, true);
+    ui.poll_button_devices().unwrap();
+    assert_eq!(shifts(&ui), before + 1, "removal reloads the keys' places");
+    assert!(
+        !(ui.output.as_ref().unwrap().recorded.iter())
+            .any(|(key, down)| *key == KeyCode::KEY_LEFTCTRL && *down),
+        "the removed device's key never fires"
+    );
+    other.key(KeyCode::KEY_KP7, false);
+    ui.poll_button_devices().unwrap();
     drop(ui);
     assert_eq!(other.transitions(), [true, false]);
     std::fs::remove_dir_all(dir).unwrap();

@@ -53,7 +53,8 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// v18 (v7.9 ticket 272) may hold a pedal's hold and double-tap (a CC with direction 2 or 3);
 /// older files have none.
 /// v19 (v7.9 ticket 35) adds the held Tell an agent action.
-pub const MAPPINGS_VERSION: u64 = 19;
+/// v20 (v7.9 ticket 41) adds button-device keys; older files have none.
+pub const MAPPINGS_VERSION: u64 = 20;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -635,12 +636,13 @@ fn pairs(at: &Obj, key: &str) -> Result<Vec<(String, String)>> {
 pub fn preset_text(config: &Config) -> Result<String> {
     mappings::refuse_pasted_words(config).map_err(|e| format!("validation: {e}"))?;
     mappings::serialize_config(config).map_err(|e| format!("validation: {e}"))?;
+    // Button devices and their keys belong to this machine (v7.9 tickets 40, 41).
+    let mut config = config.clone();
+    config.button_devices.clear();
+    (config.mappings).retain(|m| m.context != mappings::BUTTON_CONTEXT);
     let mut files = Map::new();
     for file in FILES {
-        let mut value: Value = serde_json::from_str(&text(file, config)?)?;
-        if file == "devices.json" {
-            value["button_devices"] = json!([]);
-        }
+        let value: Value = serde_json::from_str(&text(file, &config)?)?;
         files.insert(file.into(), value);
     }
     let preset = json!({"version": VERSION, "files": files});
@@ -1327,6 +1329,7 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
     let allow_assistant = at.int::<u64>("version")? >= 17;
     let allow_pedal_presses = at.int::<u64>("version")? >= 18;
     let allow_tell_agent = at.int::<u64>("version")? >= 19;
+    let allow_keys = at.int::<u64>("version")? >= 20;
     // v7.9 ticket 79: a file from before v9 loads newly held actions held.
     let hold_old = at.int::<u64>("version")? < 9;
     let read = |at: &Obj, key: &str| -> Result<Vec<mappings::Mapping>> {
@@ -1338,6 +1341,9 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
                 if !allow_tell_agent && matches!(m.action, crate::actions::Action::TellAgent { .. })
                 {
                     return Err(row.err("action", "Tell an agent needs version 19"));
+                }
+                if !allow_keys && matches!(m.control.message, crate::Message::Key(_)) {
+                    return Err(row.err("message", "a button-device key needs version 20"));
                 }
                 if !allow_assistant && m.action == crate::actions::Action::OpenWhisprAssistant {
                     return Err(
@@ -1972,6 +1978,98 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn button_device_keys_round_trip_stay_local_and_follow_their_device() {
+        use crate::{Control, button_devices::Identity, gamepad, mappings::Mapping};
+        let id = |name: &str| Identity {
+            name: name.into(),
+            bus: 3,
+            vendor: 1,
+            product: 2,
+            serial: Some(name.into()),
+        };
+        let mut config = Config::default();
+        config.button_devices = vec![id("Left"), id("Right")];
+        let (kp7, ok) = (Control::key(0, 71), Control::key(1, 352)); // KEY_KP7, KEY_OK (>255)
+        let combo = gamepad::button_combo(kp7, Control::key(0, 352)).unwrap();
+        for control in [
+            kp7,
+            gamepad::with_press(kp7, gamepad::Press::Hold),
+            combo,
+            ok,
+        ] {
+            config
+                .mappings
+                .push(Mapping::new(control, "Shift", "tap").unwrap());
+        }
+        assert_eq!(kp7.label(), "Numpad 7");
+        assert_eq!(combo.label(), "Numpad 7 + Ok");
+        assert_eq!(
+            gamepad::combo_buttons(combo),
+            Some([kp7, Control::key(0, 352)])
+        );
+        assert!(
+            gamepad::button_combo(kp7, ok).is_none(),
+            "keys on two devices"
+        );
+        assert_eq!(ok.label(), "Device 2 Ok", "a second device's keys name it");
+        // Both devices' keys starred: the removed one's ★ goes, the other's follows its key.
+        config.favourites = vec![
+            mappings::favourite_key(&config.mappings[0]),
+            mappings::favourite_key(&config.mappings[3]),
+        ];
+        let dir = folder("button-keys");
+        let path = dir.join("mappings.tsv");
+        mappings::save_config(&path, &config).unwrap();
+        let loaded = mappings::load_config(&path).unwrap();
+        assert_eq!(loaded.mappings.len(), 4);
+        assert!(loaded.mappings.iter().any(|m| m.control == combo));
+
+        let saved = fs::read_to_string(dir.join("mappings.json")).unwrap();
+        let older = saved.replace("\"version\": 20", "\"version\": 19");
+        fs::write(dir.join("mappings.json"), older).unwrap();
+        let refused = mappings::load_config(&path).unwrap_err().to_string();
+        assert!(refused.contains("needs version 20"), "{refused}");
+        fs::write(dir.join("mappings.json"), saved).unwrap();
+
+        let preset = from_preset(&preset_text(&loaded).unwrap()).unwrap();
+        assert!(preset.button_devices.is_empty() && preset.mappings.is_empty());
+        let applied = mappings::apply_preset(&loaded, &preset);
+        assert_eq!(
+            applied.mappings, loaded.mappings,
+            "the preset keeps local keys"
+        );
+
+        let mut fewer = loaded.clone();
+        assert_eq!(mappings::remove_button_device(&mut fewer, 0), id("Left"));
+        let moved = Mapping {
+            control: Control::key(0, 352),
+            label: "Ok".into(),
+            ..loaded
+                .mappings
+                .iter()
+                .find(|m| m.control == ok)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(fewer.mappings, [moved.clone()]);
+        assert_eq!(fewer.favourites, [mappings::favourite_key(&moved)]);
+        mappings::save_config(&path, &fewer).unwrap();
+
+        let mut orphan = fewer.clone();
+        orphan.button_devices.clear();
+        assert!(mappings::save_config(&path, &orphan).is_err());
+        let mut profiled = fewer;
+        profiled.profiles.push(mappings::Profile {
+            name: "Editor".into(),
+            apps: vec!["org.gnome.TextEditor.desktop".into()],
+            mappings: vec![moved],
+        });
+        profiled.mappings.clear();
+        assert!(mappings::save_config(&path, &profiled).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// A v15 file (from the mappings tests) with Flow off and one startup variable: older
