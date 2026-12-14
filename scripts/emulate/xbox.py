@@ -87,7 +87,7 @@ UI_BEGIN_FF_ERASE, UI_END_FF_ERASE = (3 << 30) | _iow(202, ERASE), _iow(203, ERA
 
 # The first commit whose VibeConsole skips an emulated gamepad (by its kernel name: gilrs's
 # name() is the SDL mapping's for these ids, which ticket 01's filter read).
-SKIPS_EMULATORS = "d5f55aa"  # v7.9 ticket 18: Share's evdev read (was 7d505be)
+SKIPS_EMULATORS = "85ee077"  # v7.9 ticket 18: Share's evdev read (d5f55aa before history was rewritten; was 7d505be)
 REPO = Path(__file__).resolve().parents[2]
 KEY_F12 = 88
 RULE_FILE = Path("/etc/udev/rules.d/70-vibeconsole-emulator.rules")
