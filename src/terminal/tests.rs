@@ -22056,6 +22056,7 @@ fn the_dictation_app_is_picked_in_settings() {
         "{}",
         ui.screens[0]
     );
+    assert!(ui.screens[0].contains("set OpenWhispr's Activation Mode to toggle"));
     let saved = mappings::load_config(&path).unwrap().dictation;
     assert_eq!(saved, mappings::Dictation::Handy);
     ui.keys = [Enter].into(); // Wispr Flow again

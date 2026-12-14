@@ -13677,7 +13677,7 @@ fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
 fn dictation_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
     let title = format!(
-        "Dictation app: {}\nWispr Flow uses its recorded push-to-talk shortcut. Handy and OpenWhispr toggle recording on press and release. OpenWhispr is toggle only. VibeConsole can't tell if you started OpenWhispr by hand, so leave it idle before pressing the control. Vocalinux starts on the press and stops on the release; turn on External Activation in Vocalinux (Settings → Shortcuts), and on GNOME set its Clipboard Paste Shortcut to Ctrl+Shift+V.",
+        "Dictation app: {}\nWispr Flow uses its recorded push-to-talk shortcut. Handy and OpenWhispr toggle recording on press and release. On GNOME, set OpenWhispr's Activation Mode to toggle for controller Hold to talk. Leave OpenWhispr idle before pressing the control. Vocalinux starts on the press and stops on the release; turn on External Activation in Vocalinux (Settings → Shortcuts), and on GNOME set its Clipboard Paste Shortcut to Ctrl+Shift+V.",
         config.dictation.name()
     );
     let mut rows: Vec<String> = mappings::Dictation::ALL
