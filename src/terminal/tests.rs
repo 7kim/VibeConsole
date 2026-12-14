@@ -939,7 +939,7 @@ fn a_starter_pack_shows_its_changes_and_installs_only_on_install() {
     let screens = ui.screens.join("\n----\n");
     assert!(ui.keys.is_empty(), "{screens}");
     assert!(
-        screens.contains("Starter packs (Text editing, Desktop, Browser, Media)"),
+        screens.contains("Starter packs (Text editing, Desktop, Browser, Media, Coding)"),
         "{screens}"
     );
     assert!(
@@ -1081,6 +1081,131 @@ fn a_starter_pack_warns_before_it_takes_away_enter_or_escape() {
         "Cancel: nothing saved"
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v7.9 ticket 43: the Coding pack installs into the program picked for the agent picked:
+/// its prompts are written as saved prompts (one the user already has is kept), Push and
+/// Undo need the one-second hold, and Hold to talk and Tell an agent are left out, named,
+/// while no Wispr Flow shortcut is recorded. The saved file validates.
+#[test]
+fn the_coding_pack_installs_for_a_chosen_agent_into_a_chosen_program() {
+    use crate::actions::{Action, Target};
+    use Key::*;
+    let dir = std::env::temp_dir().join(format!("vibeconsole-packs-43-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("prompts")).unwrap();
+    std::fs::write(
+        dir.join("prompts/coding-commit"),
+        "Commit with a short message.\n",
+    )
+    .unwrap();
+    let path = dir.join("mappings.tsv");
+    let mut config = mappings::Config::default();
+    config.agents = vec![
+        mappings::Agent::new("claude", "claude", "claude").unwrap(),
+        mappings::Agent::new("codex", "codex", "codex").unwrap(),
+    ];
+    mappings::save_config(&path, &config).unwrap();
+    // Presets › Starter packs › Coding › codex › Program 3 › Install › Back.
+    let install = [
+        Down, Down, Enter, Down, Down, Down, Down, Enter, Down, Enter, Down, Down, Enter, Down,
+        Enter, Enter, Escape,
+    ];
+    let mut ui = Script {
+        keys: install.into(),
+        rows: Some(60), // every change on one page
+        ..Default::default()
+    };
+    presets_menu(&mut ui, &path).unwrap();
+    let screens = ui.screens.join("\n----\n");
+    assert!(ui.keys.is_empty(), "{screens}");
+    assert!(
+        screens.contains("Coding pack: which agent do its prompts and Tell an agent go to?"),
+        "{screens}"
+    );
+    let page = (ui.screens.iter())
+        .find(|s| s.starts_with("Install Coding into Program 3 (layer 1)?"))
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")) // unwrapped
+        .unwrap_or_else(|| panic!("no Install page:\n{screens}"));
+    for row in [
+        "Replaces: Xbox X: Backspace (default) → Prompt coding-continue → codex + Enter",
+        "Left out: Tell an agent: no Wispr Flow push-to-talk shortcut recorded (8 System › Hold to talk) Hold to talk: no Wispr Flow",
+        "Prompts: coding-continue: new",
+        "coding-commit: yours, kept as it is",
+    ] {
+        assert!(page.contains(row), "{row}\n{page}");
+    }
+    assert!(
+        screens.contains("Installed Coding into Program 3"),
+        "{screens}"
+    );
+    let saved = mappings::load_config(&path).unwrap();
+    let in_pack = |label: &str| in_pack_of(&saved, label);
+    let prompt = |m: &Mapping| match &m.action {
+        Action::Prompt {
+            file,
+            target,
+            enter,
+        } => {
+            assert_eq!(*target, Target::Agent("codex".into()));
+            assert!(*enter);
+            (file.clone(), m.risky)
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        prompt(&in_pack("Xbox X")),
+        ("coding-continue".into(), false)
+    );
+    assert_eq!(
+        prompt(&in_pack("Xbox Y")),
+        ("coding-explain-this".into(), false)
+    );
+    assert_eq!(
+        prompt(&in_pack("Xbox Right stick press")),
+        ("coding-push".into(), true)
+    );
+    assert_eq!(
+        prompt(&in_pack("Xbox D-pad left")),
+        ("coding-undo".into(), true)
+    );
+    assert_eq!(in_pack("Xbox RB").action, Action::Answer);
+    assert!(
+        !(saved.mappings.iter())
+            .any(|m| matches!(m.action, Action::HoldToTalk | Action::TellAgent { .. })),
+        "no shortcut recorded: left out"
+    );
+    let read = |file: &str| std::fs::read_to_string(dir.join("prompts").join(file)).unwrap();
+    assert_eq!(read("coding-explain-this"), "Explain this: ${SELECTION}\n");
+    assert_eq!(read("coding-fix-error"), "Fix this error: ${SELECTION}\n");
+    assert_eq!(
+        read("coding-commit"),
+        "Commit with a short message.\n",
+        "kept"
+    );
+    // With Flow's shortcut recorded, the voice controls are in the pack too.
+    let mut config = saved;
+    config.flow_shortcut = vec!["Ctrl".into(), "Meta".into()];
+    mappings::save_config(&path, &config).unwrap();
+    ui.keys = install.into();
+    presets_menu(&mut ui, &path).unwrap();
+    let saved = mappings::load_config(&path).unwrap();
+    assert_eq!(
+        in_pack_of(&saved, "Xbox LT").action,
+        Action::TellAgent {
+            agent: "codex".into(),
+            selection: false,
+            review: true
+        }
+    );
+    assert_eq!(in_pack_of(&saved, "Xbox RT").action, Action::HoldToTalk);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+fn in_pack_of(config: &mappings::Config, label: &str) -> Mapping {
+    (config.mappings.iter())
+        .find(|m| m.context == mappings::xbox_context(3, 1) && m.control.label() == label)
+        .unwrap_or_else(|| panic!("{label}: {:?}", config.mappings))
+        .clone()
 }
 
 #[test]
@@ -22376,7 +22501,7 @@ fn presets_keep_their_existing_frame_on_24_and_40_line_terminals() {
     let (dir, mut ui, _ran, _) = configure_session("presets-menu-frame");
     ui.at_menu = false;
     let body = format!(
-        "Presets ({})\n\n> Save Program Preset (Program 1)\n  Save All Programs Preset\n  Starter packs (Text editing, Desktop, Browser, Media)",
+        "Presets ({})\n\n> Save Program Preset (Program 1)\n  Save All Programs Preset\n  Starter packs (Text editing, Desktop, Browser, Media, Coding)",
         dir.join("presets").display()
     );
     for height in [24, 40] {

@@ -14286,6 +14286,22 @@ fn starter_packs(ui: &mut impl Ui, path: &Path) -> Result<()> {
         Browser::Firefox
     };
     let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    // v7.9 ticket 43: the Coding pack's prompts and Tell an agent go to one agent.
+    let mut agent = String::new();
+    if pack == 4 {
+        let agents = (config.agents.iter())
+            .filter(|a| a.host != mappings::Host::Herdr)
+            .map(|a| a.name.clone())
+            .collect::<Vec<_>>();
+        if agents.is_empty() {
+            return Err("validation: add a supported agent in 3 Agents first".into());
+        }
+        let title = "Coding pack: which agent do its prompts and Tell an agent go to?";
+        match choose(ui, title, &agents)? {
+            Some(i) => agent.clone_from(&agents[i]),
+            None => return Ok(()),
+        }
+    }
     let programs = (1..=mappings::XBOX_PROGRAMS)
         .map(|p| mappings::xbox_program_name(&config, p))
         .collect::<Vec<_>>();
@@ -14309,8 +14325,31 @@ fn starter_packs(ui: &mut impl Ui, path: &Path) -> Result<()> {
     // The Desktop pack reads GNOME's own shortcuts (identifiers, through the injected runner).
     let mut read = |schema: &str, key: &str| ui.run(&["gsettings", "get", schema, key]).ok();
     let (pack_mappings, left_out) =
-        mappings::starter_pack(pack, program, &config.tuning.layers, browser, &mut read)
+        mappings::starter_pack(pack, program, &config, browser, &agent, &mut read)
             .map_err(|e| format!("validation: {name} pack: {e}; nothing saved"))?;
+    // v7.9 ticket 43: the prompts it sends, saved on Install; one already saved is kept.
+    let prompts_dir = crate::actions::prompts_dir_for(path).map_err(stage("file I/O"))?;
+    let new_prompts = (mappings::CODING_PROMPTS.iter())
+        .filter(|(file, _)| {
+            pack_mappings
+                .iter()
+                .any(|m| m.action.prompt_files().contains(file))
+                && !prompts_dir.join(file).exists()
+        })
+        .collect::<Vec<_>>();
+    let prompt_rows = (mappings::CODING_PROMPTS.iter())
+        .filter(|(file, _)| {
+            pack_mappings
+                .iter()
+                .any(|m| m.action.prompt_files().contains(file))
+        })
+        .map(
+            |(file, _)| match new_prompts.iter().any(|(f, _)| f == file) {
+                true => format!("{file}: new"),
+                false => format!("{file}: yours, kept as it is"),
+            },
+        )
+        .collect::<Vec<_>>();
     let (next, added, replaced) = mappings::install_pack(&config, &pack_mappings)
         .map_err(|e| format!("validation: {name} pack refused: {e}; nothing saved"))?;
     let mut text = format!("Install {name} into {} (layer 1)?", programs[at]);
@@ -14336,6 +14375,7 @@ fn starter_packs(ui: &mut impl Ui, path: &Path) -> Result<()> {
         ("Adds", &added),
         ("Replaces", &replaced),
         ("Left out", &left_out),
+        ("Prompts", &prompt_rows),
     ] {
         if !rows.is_empty() {
             text += &format!("\n{heading}:\n  {}", rows.join("\n  "));
@@ -14353,6 +14393,7 @@ fn starter_packs(ui: &mut impl Ui, path: &Path) -> Result<()> {
         ("Adds", &added),
         ("Replaces", &replaced),
         ("Left out", &left_out),
+        ("Prompts", &prompt_rows),
     ]
     .iter()
     .flat_map(|(heading, rows)| rows.iter().map(move |r| format!("{heading} · {r}")))
@@ -14382,7 +14423,32 @@ fn starter_packs(ui: &mut impl Ui, path: &Path) -> Result<()> {
             _ => return Ok(()),
         }
     }
-    mappings::save_config(path, &next).map_err(stage("file I/O"))?;
+    // New prompts first (each renamed into place), then the config; a failure removes the
+    // prompts this install wrote, so nothing partial is left.
+    let mut written = Vec::new();
+    let saved = (|| -> Result<()> {
+        std::fs::create_dir_all(&prompts_dir)?;
+        for (file, text) in &new_prompts {
+            let scratch = prompts_dir.join(format!(".{file}.pack"));
+            std::fs::write(&scratch, format!("{text}\n"))?;
+            // A link never replaces: a prompt saved since the page was shown is kept.
+            let linked = std::fs::hard_link(&scratch, prompts_dir.join(file));
+            std::fs::remove_file(&scratch)?;
+            match linked {
+                Ok(()) => written.push(prompts_dir.join(file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        mappings::save_config(path, &next)
+    })();
+    if let Err(error) = saved {
+        let scratch = (new_prompts.iter()).map(|(f, _)| prompts_dir.join(format!(".{f}.pack")));
+        for file in written.into_iter().chain(scratch) {
+            let _ = std::fs::remove_file(file);
+        }
+        return Err(stage("file I/O")(error));
+    }
     choose(
         ui,
         &format!("Installed {name} into {}", programs[at]),

@@ -2703,23 +2703,38 @@ pub fn apply_program_preset(config: &Config, preset: &Config, context: u8) -> Re
     Ok(next)
 }
 /// v7.9 ticket 42: the starter packs (Settings › Presets › Starter packs), built in.
-pub const PACKS: [&str; 4] = ["Text editing", "Desktop", "Browser", "Media"];
+pub const PACKS: [&str; 5] = ["Text editing", "Desktop", "Browser", "Media", "Coding"];
+/// v7.9 ticket 43: the Coding pack's prompts, saved as prompts (file, text) when installed.
+pub const CODING_PROMPTS: [(&str, &str); 8] = [
+    ("coding-continue", "Continue"),
+    ("coding-run-tests", "Run the tests and fix what fails"),
+    ("coding-commit", "Commit"),
+    ("coding-push", "Push"),
+    ("coding-undo", "Undo your last change"),
+    ("coding-explain-last", "Explain what you just did"),
+    ("coding-explain-this", "Explain this: ${SELECTION}"),
+    ("coding-fix-error", "Fix this error: ${SELECTION}"),
+];
 /// v7.9 ticket 42: what a pack puts on one control.
 enum PackDoes {
     Keys(&'static str, &'static str),
     Act(crate::actions::Action),
     /// GNOME's own shortcut for this (schema, key), its first one; `risky`: a one-second hold.
     Desktop(&'static str, &'static str, &'static str, bool),
+    /// v7.9 ticket 43: a `CODING_PROMPTS` file sent to the pack's agent; `risky`: a 1 s hold.
+    Prompt(&'static str, bool),
 }
 /// v7.9 ticket 42: starter pack `pack` (a `PACKS` index) for Xbox `program`, layer 1: its
 /// mappings, and what it leaves out, each with why. `browser`: the Browser pack's. The
 /// Desktop pack reads GNOME's shortcuts with `gsettings(schema, key)` (its raw output; None
-/// when unreadable). A layer button is left out (it switches layers).
+/// when unreadable). A layer button is left out (it switches layers). `agent`: the Coding
+/// pack's, which leaves out the voice actions `config` can't run (no Flow shortcut).
 pub fn starter_pack(
     pack: usize,
     program: u8,
-    layers: &[u8],
+    config: &Config,
     browser: crate::actions::Browser,
+    agent: &str,
     gsettings: &mut dyn FnMut(&str, &str) -> Option<String>,
 ) -> Result<(Vec<Mapping>, Vec<String>)> {
     use crate::actions::{Action, BrowserDo, Media};
@@ -2730,6 +2745,8 @@ pub fn starter_pack(
     let wm = "org.gnome.desktop.wm.keybindings";
     let tiles = "org.gnome.mutter.keybindings";
     let browse = |what| Act(Action::Browser { browser, what });
+    let layers = &config.tuning.layers;
+    let mut left_out = Vec::new();
     let rows: Vec<(Control, PackDoes)> = match pack {
         0 => vec![
             (stick(0), Keys("Up", "hold")),
@@ -2809,9 +2826,45 @@ pub fn starter_pack(
             (b(West), Act(Action::OutputMute)),
             (b(North), Act(Action::MicrophoneMute)),
         ],
+        4 => {
+            let mut rows = vec![
+                (b(West), Prompt("coding-continue", false)),
+                (b(DPadUp), Prompt("coding-run-tests", false)),
+                (b(LeftThumb), Prompt("coding-commit", false)),
+                (b(RightThumb), Prompt("coding-push", true)),
+                (b(DPadLeft), Prompt("coding-undo", true)),
+                (b(DPadRight), Prompt("coding-explain-last", false)),
+                (b(North), Prompt("coding-explain-this", false)),
+                (b(DPadDown), Prompt("coding-fix-error", false)),
+                (b(RightTrigger), Act(Action::Answer)),
+            ];
+            // Both hold Flow's recorded shortcut (Hold to talk only when Flow dictates).
+            let no_shortcut = config.flow_shortcut.is_empty();
+            let why = "no Wispr Flow push-to-talk shortcut recorded (8 System › Hold to talk)";
+            let tell = Action::TellAgent {
+                agent: agent.into(),
+                selection: false,
+                review: true,
+            };
+            let talk = Action::HoldToTalk;
+            for (control, what, action, out) in [
+                (b(LeftTrigger2), "Tell an agent", tell, no_shortcut),
+                (
+                    b(RightTrigger2),
+                    "Hold to talk",
+                    talk,
+                    no_shortcut && config.dictation == Dictation::Flow,
+                ),
+            ] {
+                match out {
+                    true => left_out.push(format!("{what}: {why}")),
+                    false => rows.push((control, Act(action))),
+                }
+            }
+            rows
+        }
         _ => return Err("no such starter pack".into()),
     };
-    let mut left_out = Vec::new();
     if pack == 2 && browser != crate::actions::Browser::Firefox {
         left_out.push(format!(
             "Search tabs: {} has no shortcut for it",
@@ -2829,6 +2882,17 @@ pub fn starter_pack(
                     continue;
                 };
                 let mut m = Mapping::new(control, &keys, "tap")?;
+                m.risky = risky;
+                m
+            }
+            Prompt(file, risky) => {
+                let target = crate::actions::Target::Agent(agent.into());
+                let action = Action::Prompt {
+                    file: file.into(),
+                    target,
+                    enter: true,
+                };
+                let mut m = Mapping::new_action(control, Input::Pad, action)?;
                 m.risky = risky;
                 m
             }
@@ -8299,19 +8363,21 @@ mod pack_tests {
     #[test]
     fn every_starter_pack_loads_and_validates() {
         use crate::actions::Browser;
-        let layers = [crate::gamepad::LAYER_DEFAULT];
+        let mut config = Config::default();
+        config.agents = vec![Agent::new("claude", "claude", "claude").unwrap()];
         for (pack, name) in PACKS.iter().enumerate() {
             for browser in Browser::ALL {
-                let (mappings, _) = starter_pack(pack, 3, &layers, browser, &mut gnome_50).unwrap();
+                let (mappings, _) =
+                    starter_pack(pack, 3, &config, browser, "claude", &mut gnome_50).unwrap();
                 assert!(!mappings.is_empty(), "{name}");
                 assert!(mappings.iter().all(|m| m.context == xbox_context(3, 1)));
-                let (next, added, replaced) = install_pack(&Config::default(), &mappings).unwrap();
+                let (next, added, replaced) = install_pack(&config, &mappings).unwrap();
                 assert_eq!(added.len() + replaced.len(), mappings.len());
                 serialize_config(&next).unwrap();
             }
         }
         let (desktop, left_out) =
-            starter_pack(1, 1, &layers, Browser::Firefox, &mut gnome_50).unwrap();
+            starter_pack(1, 1, &config, Browser::Firefox, "claude", &mut gnome_50).unwrap();
         let keys = |label: &str| {
             desktop
                 .iter()
@@ -8345,20 +8411,22 @@ mod pack_tests {
                 .then(|| gnome_50(schema, key))
                 .flatten()
         };
-        let (_, left_out) = starter_pack(1, 1, &layers, Browser::Firefox, &mut no_max).unwrap();
+        let (_, left_out) =
+            starter_pack(1, 1, &config, Browser::Firefox, "claude", &mut no_max).unwrap();
         assert!(
             left_out.contains(&"Maximize or restore: GNOME has no shortcut for it here".into())
         );
         // Text editing: LB is the layer 2 button, so its word jump is left out.
         let (text, left_out) =
-            starter_pack(0, 1, &layers, Browser::Firefox, &mut gnome_50).unwrap();
+            starter_pack(0, 1, &config, Browser::Firefox, "claude", &mut gnome_50).unwrap();
         assert_eq!(left_out, ["Xbox LB: it is the layer 2 button"]);
         assert!(
             text.iter()
                 .any(|m| m.control.label() == "Xbox RB" && m.keys == ["Ctrl", "Right"])
         );
         // Chrome has no tab search.
-        let (_, left_out) = starter_pack(2, 1, &layers, Browser::Chrome, &mut gnome_50).unwrap();
+        let (_, left_out) =
+            starter_pack(2, 1, &config, Browser::Chrome, "claude", &mut gnome_50).unwrap();
         assert_eq!(
             left_out,
             ["Search tabs: Google Chrome has no shortcut for it"]
