@@ -6673,8 +6673,7 @@ impl Terminal {
         crate::screen::fit(&format!("{mark}{name} {label}"), width.saturating_sub(1)) + " "
     }
     /// v7.7 ticket 160: the controller map's rows: the Akai's shown bank (Pads 5–8 over 1–4,
-    /// then the knobs) and the Xbox laid out like the controller on an 8 × 5 grid; below
-    /// 95 columns only the device used last. Labels come from the shown bank and layer.
+    /// then the knobs) and the Xbox's grouped pins. Below 90 columns only the device used last is shown. Labels come from the shown bank and layer.
     fn map_rows(&self, config: &mappings::Config, width: usize) -> Vec<String> {
         let mut rows = Vec::new();
         let both = width >= 90;
@@ -6741,25 +6740,21 @@ impl Terminal {
                 None => "Layer 1".into(),
             };
             rows.push(format!("── Xbox · {layer}"));
-            let cell = width / 8;
-            for line in XBOX_GRID {
-                rows.push(
-                    line.iter()
-                        .map(|spot| match spot {
-                            Some((button, name)) => {
-                                let layers = &config.tuning.layers;
-                                self.map_cell(
-                                    name,
-                                    Some(Control::button(*button)),
-                                    &layout,
-                                    layers,
-                                    cell,
-                                )
-                            }
-                            None => " ".repeat(cell),
-                        })
-                        .collect(),
-                );
+            for (group, buttons) in XBOX_PIN_GROUPS {
+                let cell = width.saturating_sub(10) / buttons.len();
+                let pins = buttons
+                    .iter()
+                    .map(|&(button, name)| {
+                        self.map_cell(
+                            name,
+                            Some(Control::button(button)),
+                            &layout,
+                            &config.tuning.layers,
+                            cell,
+                        )
+                    })
+                    .collect::<String>();
+                rows.push(crate::screen::fit(group, 10) + &pins);
             }
         }
         rows
@@ -12752,60 +12747,22 @@ enum Clicked {
     Tab(usize),
     Entry(usize),
 }
-/// v7.7 ticket 160: where each Xbox control sits on the map, as on the controller (8 × 5):
-/// LT LB … RB RT; L3, View Xbox Menu, the Y X B A diamond; the D-pad cross; R3 bottom
-/// middle. (button index in `gamepad::BUTTONS`, short name). Layer 2 changes labels only.
-const XBOX_GRID: [[Option<(u8, &str)>; 8]; 5] = [
-    [
-        Some((6, "LT")),
-        Some((4, "LB")),
-        None,
-        None,
-        None,
-        None,
-        Some((5, "RB")),
-        Some((7, "RT")),
-    ],
-    [
-        Some((11, "L3")),
-        None,
-        None,
-        Some((8, "View")),
-        Some((10, "Xbox")),
-        Some((9, "Menu")),
-        Some((3, "Y")),
-        None,
-    ],
-    [
-        None,
-        Some((13, "↑")),
-        None,
-        None,
-        None,
-        Some((2, "X")),
-        None,
-        Some((1, "B")),
-    ],
-    [
-        Some((15, "←")),
-        None,
-        Some((16, "→")),
-        None,
-        None,
-        None,
-        Some((0, "A")),
-        None,
-    ],
-    [
-        None,
-        Some((14, "↓")),
-        None,
-        None,
-        Some((12, "R3")),
-        None,
-        None,
-        None,
-    ],
+/// Xbox controller-map pins, ordered by physical control group.
+const XBOX_PIN_GROUPS: [(&str, &[(u8, &str)]); 6] = [
+    ("Sticks", &[(11, "L3"), (12, "R3")]),
+    ("Face", &[(0, "A"), (1, "B"), (2, "X"), (3, "Y")]),
+    ("Triggers", &[(6, "LT"), (7, "RT")]),
+    ("Bumpers", &[(4, "LB"), (5, "RB")]),
+    (
+        "System",
+        &[
+            (10, "Xbox"),
+            (crate::gamepad::SHARE, "Share"),
+            (8, "View"),
+            (9, "Menu"),
+        ],
+    ),
+    ("D-pad", &[(13, "↑"), (14, "↓"), (15, "←"), (16, "→")]),
 ];
 /// What Enter does on a tab row (v7.7 tickets 150, 151).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21037,6 +20994,13 @@ fn commit_all(
         }
         None => mappings::load(path)?,
     };
+    let latest = next.iter().filter_map(|mapping| mapping.saved_at_ms).max();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|age| u64::try_from(age.as_millis()).ok())
+        .unwrap_or_default();
+    let saved_at = latest.map_or(now, |last| now.max(last.saturating_add(1)));
     for (pad, context, replacement) in changes {
         next.retain(|mapping| mapping.context != context || mapping.control != pad);
         if let Some(mapping) = &replacement
@@ -21057,7 +21021,10 @@ fn commit_all(
                 }
             }
         }
-        next.extend(replacement);
+        next.extend(replacement.map(|mut mapping| {
+            mapping.saved_at_ms = Some(saved_at);
+            mapping
+        }));
     }
     next.sort_by_key(|mapping| (mapping.context, mapping.control));
     match profile {
@@ -22245,7 +22212,7 @@ fn listed(mapping: &Mapping, context: u8, xbox_program: u8) -> bool {
         || mapping.context == mappings::BUTTON_CONTEXT // v7.9 ticket 41: beside every program
         || mappings::xbox_program(mapping.context).is_some_and(|(p, _)| p == xbox_program)
 }
-/// The saved list with favourites first (v7 ticket 24), each flagged for its ★.
+/// Saved assignments newest first, with favourites marked and legacy rows in a stable order.
 fn saved_list<'a>(
     current: &'a [Mapping],
     context: u8,
@@ -22257,7 +22224,7 @@ fn saved_list<'a>(
         .filter(|m| listed(m, context, xbox_program))
         .map(|m| (m, favourites.contains(&mappings::favourite_key(m))))
         .collect::<Vec<_>>();
-    list.sort_by_key(|(_, star)| !star);
+    list.sort_by_key(|(mapping, star)| (std::cmp::Reverse(mapping.saved_at_ms), !star));
     list
 }
 

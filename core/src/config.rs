@@ -54,7 +54,8 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// older files have none.
 /// v19 (v7.9 ticket 35) adds the held Tell an agent action.
 /// v20 (v7.9 ticket 41) adds button-device keys; older files have none.
-pub const MAPPINGS_VERSION: u64 = 20;
+/// v21 (v7.9 ticket 305) stores the last editor save time on dated assignments.
+pub const MAPPINGS_VERSION: u64 = 21;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -1208,6 +1209,9 @@ fn mapping_json(mapping: &mappings::Mapping) -> Result<Value> {
         };
         out.insert(column.to_string(), value);
     }
+    if let Some(saved_at) = mapping.saved_at_ms {
+        out.insert("saved_at_ms".into(), json!(saved_at));
+    }
     Ok(out.into())
 }
 /// A mapping object read back through the TSV record's own parser, so every rule stays.
@@ -1216,6 +1220,7 @@ fn mapping(
     midi_devices: &[String],
     allow_hard: bool,
     hold_old: bool,
+    allow_saved_at: bool,
 ) -> Result<mappings::Mapping> {
     let mut keys = COLUMNS
         .iter()
@@ -1224,6 +1229,9 @@ fn mapping(
         .collect::<Vec<_>>();
     if allow_hard {
         keys.push("hard");
+    }
+    if allow_saved_at {
+        keys.push("saved_at_ms");
     }
     at.only(&keys)?;
     let context: u8 = at.int("context")?;
@@ -1246,12 +1254,13 @@ fn mapping(
         fields.push(field);
     }
     let line = fields.join("\t");
-    mappings::parse_mapping_line(&line, mappings::CONFIG_VERSION, midi_devices, hold_old).map_err(
-        |e| {
-            let at = at.at.trim_end_matches('.');
-            format!("field `{at}`: {e}").into()
-        },
-    )
+    let mut mapping =
+        mappings::parse_mapping_line(&line, mappings::CONFIG_VERSION, midi_devices, hold_old)
+            .map_err(|e| format!("field `{}`: {e}", at.at.trim_end_matches('.')))?;
+    if at.map.contains_key("saved_at_ms") {
+        mapping.saved_at_ms = Some(at.int("saved_at_ms")?);
+    }
+    Ok(mapping)
 }
 
 fn mappings_json(config: &Config) -> Result<Value> {
@@ -1345,12 +1354,19 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
     let allow_keys = at.int::<u64>("version")? >= 20;
     // v7.9 ticket 79: a file from before v9 loads newly held actions held.
     let hold_old = at.int::<u64>("version")? < 9;
+    let allow_saved_at = at.int::<u64>("version")? >= 21;
     let read = |at: &Obj, key: &str| -> Result<Vec<mappings::Mapping>> {
         let mut list = Vec::new();
         for row in at.objects(key)? {
             let mut soft = None;
             if !allow_hard || row.map.len() != 1 || !row.map.contains_key("hard") {
-                let m = mapping(&row, &config.midi_devices, allow_hard, hold_old)?;
+                let m = mapping(
+                    &row,
+                    &config.midi_devices,
+                    allow_hard,
+                    hold_old,
+                    allow_saved_at,
+                )?;
                 if !allow_tell_agent && matches!(m.action, crate::actions::Action::TellAgent { .. })
                 {
                     return Err(row.err("action", "Tell an agent needs version 19"));
@@ -1400,7 +1416,13 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
             }
             if allow_hard && row.map.contains_key("hard") {
                 let hard_row = row.obj("hard")?;
-                let hard = mapping(&hard_row, &config.midi_devices, false, hold_old)?;
+                let hard = mapping(
+                    &hard_row,
+                    &config.midi_devices,
+                    false,
+                    hold_old,
+                    allow_saved_at,
+                )?;
                 if !allow_tell_agent
                     && matches!(hard.action, crate::actions::Action::TellAgent { .. })
                 {
@@ -2043,7 +2065,10 @@ mod tests {
         assert!(loaded.mappings.iter().any(|m| m.control == combo));
 
         let saved = fs::read_to_string(dir.join("mappings.json")).unwrap();
-        let older = saved.replace("\"version\": 20", "\"version\": 19");
+        let older = saved.replace(
+            &format!("\"version\": {MAPPINGS_VERSION}"),
+            "\"version\": 19",
+        );
         fs::write(dir.join("mappings.json"), older).unwrap();
         let refused = mappings::load_config(&path).unwrap_err().to_string();
         assert!(refused.contains("needs version 20"), "{refused}");

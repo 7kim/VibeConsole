@@ -3734,6 +3734,67 @@ fn edit_lists_xbox_and_midi_assignments_apart() {
 }
 
 #[test]
+fn edit_and_remove_use_saved_recency_without_losing_their_target() {
+    use Key::*;
+    let (dir, _terminal, _ran, _) = configure_session("assignment-recency");
+    let path = dir.join("mappings.tsv");
+    let [a, b, x, y] = [0, 1, 2, 3].map(Control::button);
+    let legacies = [
+        Mapping::new(a, "F1", "tap").unwrap(),
+        Mapping::new(b, "F2", "tap").unwrap(),
+    ];
+    let mut current = legacies.to_vec();
+    mappings::save(&path, &current).unwrap();
+    for (control, key) in [(x, "F8"), (y, "F9")] {
+        let replacement = Mapping::new(control, key, "tap").unwrap();
+        commit(
+            &path,
+            &mut current,
+            control,
+            mappings::GAMEPAD_CONTEXT,
+            Some(replacement),
+            None,
+        )
+        .unwrap();
+    }
+    current = mappings::load(&path).unwrap();
+    let shown_in_order = |ui: &Script| {
+        let list = ui
+            .screens
+            .iter()
+            .find(|s| s.starts_with("Saved assignments"))
+            .unwrap();
+        let positions = ["F9", "F8", "F1", "F2"].map(|key| list.find(key).unwrap());
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{list}");
+    };
+    let mut edit = Script {
+        keys: [Tab, Enter, Enter, Escape, Escape].into(),
+        ..Default::default()
+    };
+    configure(&mut edit, &path, &mut current).unwrap();
+    shown_in_order(&edit);
+    assert!(
+        edit.screens
+            .iter()
+            .any(|s| s.starts_with("Edit ") && s.contains("Xbox Y") && s.contains("F9"))
+    );
+
+    let mut remove = Script {
+        keys: [Tab, Down, Enter, Down, Enter, Down, Enter, Escape].into(),
+        ..Default::default()
+    };
+    configure(&mut remove, &path, &mut current).unwrap();
+    shown_in_order(&remove);
+    let saved = mappings::load(&path).unwrap();
+    assert_eq!(
+        saved.iter().map(|m| m.control).collect::<Vec<_>>(),
+        [a, b, y]
+    );
+    assert_eq!(&saved[..2], &legacies);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn configure_panes_keep_learning_order_and_keyboard_focus() {
     use Key::*;
     let mut ui = Script {
@@ -4214,7 +4275,7 @@ fn configure_action_families_cancel_and_save_without_dispatch() {
     assert_eq!(current[1].behavior, mappings::Behavior::Trigger);
     // Editing opens the family menu on the saved "Launch application"; one Down reaches system.
     ui.keys = [
-        Tab, Enter, Down, Enter, Enter, Down, Enter, Enter, Enter, Enter, Down, Enter,
+        Tab, Enter, Enter, Enter, Down, Enter, Enter, Enter, Enter, Down, Enter,
     ]
     .into();
     configure(&mut ui, &path, &mut current).unwrap();
@@ -6662,8 +6723,8 @@ fn agent_waits_sort_and_focus_lists_only_who_needs_you() {
 }
 
 /// v7.7 ticket 160: the controller map: the Akai's first row is Pads 5–8 with the
-/// fixture's labels per bank, the pressed pad is marked ◆, unmapped cells ·; every Xbox
-/// control sits at its grid place and Layer 2 changes labels, not places; the header's
+/// fixture's labels per bank, the pressed pad is marked ◆, unmapped cells ·; the Xbox
+/// pins stay in the same groups on every layer; the header's
 /// chip names the profile in use.
 #[test]
 fn controller_map_labels_marks_places_and_profile_chip() {
@@ -6721,13 +6782,20 @@ fn controller_map_labels_marks_places_and_profile_chip() {
         )
     };
     assert_eq!(place(&layer1), place(&layer2), "same place");
-    assert_eq!(place(&layer1).0, 3, "A is the diamond's bottom (row 4)");
-    assert!(layer1[3].contains(" A Enter") && layer2[3].contains(" A Space"));
-    for name in [
-        "LT", "LB", "RB", "RT", "View", "Xbox", "Menu", "Y", "X", "B", "R3", "L3",
-    ] {
-        assert!(layer1.iter().any(|r| r.contains(name)), "{name}");
+    assert_eq!(place(&layer1).0, 1, "A is in the face button row");
+    assert!(layer1[1].contains(" A Enter") && layer2[1].contains(" A Space"));
+    for (row, (heading, pins)) in layer1.iter().zip([
+        ("Sticks", &["L3", "R3"][..]),
+        ("Face", &["A", "B", "X", "Y"]),
+        ("Triggers", &["LT", "RT"]),
+        ("Bumpers", &["LB", "RB"]),
+        ("System", &["Xbox", "Share", "View", "Menu"]),
+        ("D-pad", &["↑", "↓", "←", "→"]),
+    ]) {
+        assert!(row.starts_with(heading), "{row}");
+        assert!(pins.iter().all(|pin| row.contains(pin)), "{row}");
     }
+    assert_eq!(layer1.len(), 6);
     ui.profile = Some("Orca".into());
     assert!(ui.screen("").header.contains("Orca profile · focused"));
     ui.profile = None;
@@ -10430,7 +10498,7 @@ fn change_mapped_input_moves_and_asks_before_replacing() {
 
     // To a used control (B, Enter): it asks; Cancel changes nothing.
     let before = config_bytes(&path);
-    let edit_c = [Tab, Enter, Down, Enter, Down, Enter]; // C is listed after B
+    let edit_c = [Tab, Enter, Enter, Down, Enter]; // The move made C the newest assignment.
     ui.screens.clear();
     ui.keys = [&edit_c[..], &[Enter, Escape]].concat().into();
     ui.pads = [b].into();
@@ -10524,6 +10592,9 @@ fn change_mapped_input_swaps_two_pads_in_one_transition() {
     assert_eq!(ui.applied, 1);
     std::mem::swap(&mut first.control, &mut second.control);
     std::mem::swap(&mut first.label, &mut second.label);
+    assert!(current[0].saved_at_ms.is_some());
+    first.saved_at_ms = current[0].saved_at_ms;
+    second.saved_at_ms = current[0].saved_at_ms;
     assert_eq!(current, [second, first]);
     assert_eq!(mappings::load(&path).unwrap(), current);
 
@@ -15421,8 +15492,8 @@ fn menus_save_both_banks_cancel_edit_remove_and_preserve_failed_save() {
         keys.extend(std::iter::repeat_n(Down, save_choice));
         keys.push(Enter);
     }
-    keys.extend([Tab, Enter, Enter, Escape]); // cancel edit after inspecting A
-    keys.extend([Tab, Down, Enter, Down, Enter, Down, Enter]); // remove B explicitly
+    keys.extend([Tab, Enter, Down, Enter, Escape]); // cancel edit after inspecting older A
+    keys.extend([Tab, Down, Enter, Enter, Down, Enter]); // remove newest B explicitly
     keys.extend([Tab, Tab, Enter]); // finish
     let mut ui = Script {
         keys: keys.into(),

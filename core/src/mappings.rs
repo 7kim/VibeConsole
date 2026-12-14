@@ -168,6 +168,8 @@ pub struct Mapping {
     pub risky: bool,
     /// Show sent/running/stopped/failed in the live pane (observable actions only).
     pub status: bool,
+    /// When last saved by the assignment editor, in milliseconds since the Unix epoch.
+    pub saved_at_ms: Option<u64>,
 }
 
 /// Other MIDI devices (v7) use contexts from here up, one per listed device, so their
@@ -411,6 +413,7 @@ impl Mapping {
             feedback: Feedback::default(),
             risky: false,
             status: false,
+            saved_at_ms: None,
         })
     }
     pub fn new_action(
