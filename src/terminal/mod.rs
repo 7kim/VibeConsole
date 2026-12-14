@@ -709,6 +709,10 @@ struct Terminal {
     taps: crate::gamepad::Taps,
     button_combos: crate::gamepad::ButtonCombos,
     gamepad_read_through: Option<Instant>,
+    /// The time taps, holds and double-tap waits (Xbox buttons and pads), the Xbox button's
+    /// lock and cycle, and View/Menu program picks are decided by: the system clock, or a
+    /// test's stopped clock.
+    clock: crate::gamepad::Clock,
     /// v7.9 ticket 28: the hold and double-tap times with no controller (read on a pad press).
     tap_times: (u16, u16),
     /// v7.9 ticket 44: spoken feedback (`speaker.rs`).
@@ -2203,6 +2207,7 @@ impl Terminal {
             taps: crate::gamepad::Taps::default(),
             button_combos: crate::gamepad::ButtonCombos::default(),
             gamepad_read_through: None,
+            clock: crate::gamepad::Clock::default(),
             tap_times: (400, 300),
             speaker: Speaker::default(),
             positions: crate::actions::Positions::default(),
@@ -5275,7 +5280,7 @@ impl Terminal {
         self.lights.stop_test();
         self.guide.cancel();
         self.taps.cancel();
-        self.button_combos.cancel();
+        self.button_combos.cancel_at(self.clock.now());
         self.layer_tap_press = None;
         self.program_keys.cancel();
         if let Some(lights) = &mut self.lock_lights {
@@ -5451,7 +5456,7 @@ impl Terminal {
         self.holds.clear();
         self.guide.cancel();
         self.taps.cancel();
-        self.button_combos.cancel();
+        self.button_combos.cancel_at(self.clock.now());
         self.layer_tap_press = None;
         if let Some(pad) = &mut self.gamepad {
             pad.cancel_trigger_pulls();
@@ -6909,7 +6914,7 @@ impl Terminal {
     /// keys are released, held pads and buttons wait for a fresh press.
     fn reload_keyboard(&mut self) -> Result<()> {
         self.layer_tap_press = None;
-        self.button_combos.cancel();
+        self.button_combos.cancel_at(self.clock.now());
         self.refuse_control_socket("session is transitioning");
         self.refresh_xbox_status();
         if let Some(pad) = &mut self.gamepad {
@@ -7233,6 +7238,10 @@ impl Terminal {
             self.xbox_notice = self.notice.clone();
         }
         self.xbox_link = link_text(&pad.details());
+        #[cfg(test)]
+        {
+            pad.time = self.clock.clone();
+        }
         self.gamepad = Some(pad);
     }
     /// v7.8 ticket 72: a status notice (detecting the program, waiting to detect it) keeps the
@@ -9294,7 +9303,7 @@ impl Terminal {
             // v7 ticket 115: View/Menu held + LB/LT/RB/RT picks an Xbox program; a tap of
             // View or Menu alone fires its own mapping on release.
             let program = if matches!(change, crate::gamepad::Change::Event(_)) {
-                self.program_keys.event(event, Instant::now())
+                self.program_keys.event(event, self.clock.now())
             } else {
                 crate::gamepad::ProgramStep::Pass
             };
@@ -9336,7 +9345,7 @@ impl Terminal {
             let (action, gesture) = if self.detecting || self.speed.is_some() {
                 (None, false)
             } else {
-                self.guide.event(event, Instant::now(), mapped, lock)
+                self.guide.event(event, self.clock.now(), mapped, lock)
             };
             if let Some(action) = action
                 && let Err(error) = self.guide_action(action)
@@ -9387,8 +9396,7 @@ impl Terminal {
     }
     /// Give a mapped combo first use of its buttons, then decide any individual gestures.
     fn xbox_gesture(&mut self, event: Event) -> Result<()> {
-        let wall = std::time::SystemTime::now();
-        let now = Instant::now();
+        let (wall, now) = (self.clock.wall(), self.clock.now());
         if self.detecting
             || self.speed.is_some()
             || self.prompt_page
@@ -9553,7 +9561,7 @@ impl Terminal {
             Ok(observed) => {
                 for event in observed {
                     // What was decided before a failure still goes out (releases included).
-                    match self.gestures(event, Instant::now()) {
+                    match self.gestures(event, self.clock.now()) {
                         Ok(decided) => events.extend(decided),
                         Err(error) => {
                             self.handle_events(events)?;
@@ -9572,7 +9580,7 @@ impl Terminal {
                 self.layer_tap_press = None;
             }
             self.akai_used(&event);
-            events.extend(self.gestures(event, Instant::now())?);
+            events.extend(self.gestures(event, self.clock.now())?);
         }
         self.handle_events(events)
     }
@@ -9815,7 +9823,7 @@ impl Terminal {
         }
         // Use the time before draining reports to settle gesture windows. A report that
         // arrives just after the drain can still be within the window on the next tick.
-        let gamepad_polled_at = Instant::now();
+        let gamepad_polled_at = self.clock.now();
         // Xbox controllers (v7 ticket 07): buttons take the same path as MIDI events.
         while let Some(change) = self
             .gamepad
@@ -9838,12 +9846,12 @@ impl Terminal {
         self.show_button_light();
         self.show_lock_light();
         self.show_rgb();
-        if let Some(action) = self.guide.tick(Instant::now())
+        if let Some(action) = self.guide.tick(self.clock.now())
             && let Err(error) = self.guide_action(action)
         {
             self.error = format!("Profile lock failed: {error}");
         }
-        if self.program_keys.tick(Instant::now()) {
+        if self.program_keys.tick(self.clock.now()) {
             self.combo_panic()?;
         }
         self.speak_changes();
