@@ -16,6 +16,10 @@
 # Linux only: evdev, uinput, udev (gilrs), ALSA (midir), gdbus and tmux are Linux pieces, so
 # there is no Windows or macOS build to make yet.
 #
+# CI gate: on a tag, the CI workflow (format, clippy, build, tests) runs on the tagged commit
+# alongside the packaging, and the draft release is made only when it passes. A dry run
+# skips the gate: the branch push already ran CI on its own.
+#
 # Dry run: a push to any branch that changes this file, the notes script, the packaging
 # scripts or packaging/ (or "Run workflow" in the Actions tab) builds and checks everything and
 # keeps the files and draft notes as workflow artifacts for 7 days, with no release.
@@ -100,13 +104,11 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
-      - name: Rust toolchain from mise.toml
-        run: |
-          toolchain=$(sed -n 's/^rust = { *version = "\([^"]*\)".*/\1/p' mise.toml)
-          [ -n "$toolchain" ] || { echo "::error file=mise.toml::Couldn't read the pinned Rust version"; exit 1; }
-          rustup toolchain install "$toolchain" --profile minimal
-          rustup default "$toolchain"
-          rustc --version
+      # The Rust version mise.toml pins; the build itself runs in a Debian 12 container.
+      - uses: ./.github/actions/setup-rust
+        with:
+          system-libs: "false"
+          cache: "false"
       - name: Packaging tools (rpmbuild; podman comes with the runner)
         run: |
           sudo apt-get update -qq
@@ -136,18 +138,12 @@ jobs:
       glibc: ${{ steps.pack.outputs.glibc }}
     steps:
       - uses: actions/checkout@v5
-      - name: Rust toolchain from mise.toml
-        run: |
-          toolchain=$(sed -n 's/^rust = { *version = "\([^"]*\)".*/\1/p' mise.toml)
-          [ -n "$toolchain" ] || { echo "::error file=mise.toml::Couldn't read the pinned Rust version"; exit 1; }
-          rustup toolchain install "$toolchain" --profile minimal
-          rustup default "$toolchain"
-          rustc --version
-      - name: Linux libraries (ALSA, udev)
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends libasound2-dev libudev-dev pkg-config
-          podman --version
+      # The Rust version mise.toml pins, and the ALSA and udev libraries the build links.
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache: "false"
+      - name: Container tool for the Arch check (podman comes with the runner)
+        run: podman --version
       # appimage.sh pins appimagetool and its runtime by SHA-256, builds the committed tree, then
       # runs --version and --help in a disposable Arch container.
       - id: pack
@@ -175,9 +171,26 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  ci:
+    name: CI on the tagged commit
+    # Tags only: a branch push (dry run) already ran CI itself.
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   release:
     name: Draft the GitHub release
-    needs: [prepare, packages, appimage]
+    needs: [prepare, packages, appimage, ci]
+    # The ci job is skipped on a dry run, which would skip this job too; so: every build job
+    # must pass, and CI must pass on a tag (skipped is fine only on a dry run).
+    if: >-
+      !cancelled()
+      && needs.prepare.result == 'success'
+      && needs.packages.result == 'success'
+      && needs.appimage.result == 'success'
+      && (needs.ci.result == 'success'
+          || (needs.ci.result == 'skipped' && needs.prepare.outputs.release != 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

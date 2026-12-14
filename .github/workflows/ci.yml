@@ -1,13 +1,16 @@
 # VibeConsole CI: format, clippy, build and tests on Linux.
 #
-# When it runs (GitHub cron is UTC and often starts 5 to 30 minutes late; Dubai is UTC+4):
+# When it runs:
 #   - Every push to any branch, so the 07:03 Dubai improvement branch is checked long before
-#     the 08:52 commits report.
+#     the 08:52 commits report. A push that changes only the files under paths-ignore (prose
+#     no build or test reads) is skipped. The agent guides, docs/ and the skills are read by
+#     tests, so they still run CI.
 #   - Pull requests from forks (a branch in this repo is already covered by its push run).
-#   - Daily at 01:23 UTC = 05:23 Dubai on master, so the 06:07 code review starts from a fresh
-#     green or red result even if GitHub starts it late. Odd minute on purpose: the top of the
-#     hour is GitHub's busiest cron slot.
+#   - From the Release workflow on a version tag (workflow_call), so no release is drafted
+#     from a commit that fails its checks.
 #   - By hand from the Actions tab (workflow_dispatch).
+# There is no daily schedule: master is checked on every push, and the Weekly canary covers
+# what changes without a push (new Rust, new crate versions, advisories).
 #
 # Linux only: evdev, udev (gilrs) and ALSA (midir) are Linux crates, so a Windows or macOS
 # build isn't a cheap check here.
@@ -16,18 +19,28 @@ name: CI
 on:
   push:
     branches: ["**"]
+    paths-ignore:
+      - README.md
+      - README-DEVELOPER.md
+      - GLOSSARY.md
+      - LICENSE
   pull_request:
-  schedule:
-    - cron: "23 1 * * *"
+    paths-ignore:
+      - README.md
+      - README-DEVELOPER.md
+      - GLOSSARY.md
+      - LICENSE
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to the same branch (or PR) cancels the older run. The schedule and manual runs
-# get their own group, so a push to master never cancels the 05:23 run.
+# A newer push to the same branch (or PR) cancels the older run. Manual runs get their own
+# group. github.workflow is the caller's name when Release calls this, so a release run never
+# cancels (or is cancelled by) the branch's own CI run.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:

@@ -16,7 +16,7 @@ inputs:
     required: false
     default: "true"
   cache:
-    description: Use Swatinem/rust-cache.
+    description: Use Swatinem/rust-cache (saved from master only, restored everywhere).
     required: false
     default: "true"
 outputs:
@@ -63,6 +63,10 @@ runs:
         sudo apt-get update -qq
         sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config
 
+    # Only master saves the cache; other branches and pull requests restore master's. Every
+    # branch saving its own copy fills GitHub's 10 GB cache limit, and then master's is dropped.
     - name: Cargo cache
       if: inputs.cache == 'true'
       uses: Swatinem/rust-cache@v2
+      with:
+        save-if: ${{ github.ref == 'refs/heads/master' }}
