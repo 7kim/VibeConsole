@@ -3621,6 +3621,33 @@ impl Terminal {
     /// v7.8 ticket 50: for each agent tool (v7.8 ticket 74: `status::TOOLS`), whether the
     /// CLI was found, whether its settings hold every VibeConsole hook, and the last report a
     /// hook sent from it.
+    /// The settings file `tool` reads its hooks from; in tests, under `lookup_home`.
+    fn hooks_file(&self, tool: crate::status::Tool) -> Result<PathBuf> {
+        #[cfg(test)]
+        if let Some(home) = &self.lookup_home {
+            return Ok(home.join(tool.folder).join(tool.file));
+        }
+        tool.hooks_file()
+    }
+    /// v7.9 ticket 319: turns typed in Codex's terminal reach Live only through Codex's
+    /// status hooks (ticket 146): what an app-server agent's note says while they aren't
+    /// installed, "unavailable" when the check can't tell, nothing when they are.
+    fn codex_hooks_note(&self) -> Option<String> {
+        let tool = *crate::status::TOOLS.iter().find(|t| t.program == "codex")?;
+        match self.hooks_file(tool).map(|path| tool.hooks_summary(&path)) {
+            // Old entries still report.
+            Ok(hooks) if hooks == "hooks installed" || hooks.starts_with("hooks out of date") => {
+                None
+            }
+            Ok(hooks) if hooks == "hooks unreadable" => {
+                Some(": unavailable (Codex status hooks unreadable)".into())
+            }
+            Ok(hooks) => Some(format!(
+                " aren't seen: Codex status {hooks}; Agents → Status hooks installs them"
+            )),
+            Err(error) => Some(format!(": unavailable ({error})")),
+        }
+    }
     fn reporting_rows(&self) -> [String; crate::status::TOOLS.len()] {
         #[cfg(test)]
         let test_home = self.lookup_home.clone();
@@ -3640,11 +3667,7 @@ impl Terminal {
                 Some(Some(_)) => "CLI found",
                 _ => "CLI not found",
             };
-            let file = match &test_home {
-                Some(home) => Ok(home.join(tool.folder).join(tool.file)),
-                None => tool.hooks_file(),
-            };
-            let hooks = match file {
+            let hooks = match self.hooks_file(tool) {
                 Ok(path) => tool.hooks_summary(&path),
                 Err(_) => "hooks unreadable".into(),
             };
@@ -4812,6 +4835,17 @@ impl Terminal {
                 notes.into_iter().map(|n| format!("{}: {n}", a.name))
             })
             .collect();
+        let app_server = (config.agents.iter()).filter(|a| a.host == mappings::Host::AppServer);
+        if let Some(note) = app_server
+            .clone()
+            .next()
+            .and_then(|_| self.codex_hooks_note())
+        {
+            for agent in app_server {
+                let line = format!("{}: turns typed in Codex's terminal{note}", agent.name);
+                self.turn_notes.push(line);
+            }
+        }
         self.agent_states = config
             .agents
             .into_iter()

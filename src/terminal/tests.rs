@@ -29129,3 +29129,50 @@ fn a_refresh_in_tests_reads_a_temp_state_folder_never_the_real_one() {
     assert!(dir.join("agent-iso318").exists());
     std::fs::remove_dir_all(config_dir).unwrap();
 }
+
+/// v7.9 ticket 319: turns typed in Codex's terminal reach Live only through Codex's status
+/// hooks (ticket 146). With them not set up or incomplete, the app-server agent's Live note
+/// says those turns aren't seen; installed, no note; a settings file it can't read: unavailable.
+#[test]
+fn live_says_terminal_turns_are_not_seen_while_codex_hooks_are_missing() {
+    let (dir, mut ui, _ran, _) = configure_session("codex-hooks-note");
+    ui.lookup_home = Some(dir.clone());
+    let path = dir.join("mappings.tsv");
+    let mut config = mappings::load_config(&path).unwrap();
+    config.agents = vec![mappings::Agent {
+        name: "cx-319".into(),
+        launch: "codex".into(),
+        window: "cx-319".into(),
+        dir: Some(std::env::temp_dir().to_str().unwrap().into()),
+        octave: 1,
+        host: mappings::Host::AppServer,
+    }];
+    mappings::save_config(&path, &config).unwrap();
+    let live = |ui: &mut Terminal| {
+        ui.refresh_agent_states();
+        (ui.live_panes(200, usize::MAX)[1].1.iter())
+            .map(|(lines, _)| lines.join("\n"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let missing = "cx-319: turns typed in Codex's terminal aren't seen";
+    let shown = live(&mut ui);
+    assert!(shown.contains(missing), "not set up: {shown}");
+    assert!(shown.contains("Agents → Status hooks"), "{shown}");
+    let file = dir.join(".codex/hooks.json");
+    std::fs::create_dir_all(dir.join(".codex")).unwrap();
+    let one_hook = r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "vibeconsole agent-event codex"}]}]}}"#;
+    std::fs::write(&file, one_hook).unwrap();
+    let shown = live(&mut ui);
+    assert!(shown.contains(missing), "incomplete: {shown}");
+    std::fs::write(&file, crate::status::TOOLS[1].hooks()).unwrap();
+    let shown = live(&mut ui);
+    assert!(!shown.contains("Codex's terminal"), "installed: {shown}");
+    std::fs::write(&file, "{").unwrap();
+    let shown = live(&mut ui);
+    assert!(
+        shown.contains("cx-319: turns typed in Codex's terminal: unavailable"),
+        "unreadable: {shown}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
