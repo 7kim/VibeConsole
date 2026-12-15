@@ -13,12 +13,20 @@ blocked, 5 Devices › /program-name (Xbox) (command 20) does the same. The conf
 Then, running again: the Akai going away while the Xbox runs shows "Error: MIDI input: device
 disconnected"; with the Akai alone, the same error while it waits for the device ("RUNNING
 (detecting program; actions inactive)"): a disconnect is a reconnect, not a pause.
+Last, command 8 on a device that isn't the Akai: a second emulated port with another name (offered,
+not the Akai), listed in devices.json and made the active device; 5 Devices › /feedback-check ›
+Use this intended Program 1 setup pauses with "PAUSED (validation failed)", and the port received
+nothing (the controller-write gate refused before any write). And command 9 with the controller
+lost: 5 Devices › /feedback-idle › Done, the Akai closed, then Save: the run names the loss as
+"MIDI input: device disconnected" and the restoration as unavailable, and waits for the device; no
+pause and no "operation failed" (the controller's own "controller I/O" poll error isn't reached).
 """
 from pathlib import Path
 import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import akai  # noqa: E402
 from drive import Drive  # noqa: E402
 
 FILES = ["settings.json", "devices.json", "lights.json", "mappings.json", "agents.json"]
@@ -87,6 +95,57 @@ def main():
         assert "actions inactive" in flat(d), flat(d)
         print("ok: the Akai alone, lost while running: 'Error: MIDI input: device disconnected', "
               "RUNNING (detecting program; actions inactive)")
+    other_device()
+    controller_lost()
+
+
+def controller_lost():
+    """Command 9, the Akai lost before Save: each error names its stage, nothing pauses."""
+    with Drive(akai=True, size=(160, 40)) as d:
+        d.wait("Pads fire on their next press", 15)
+        d.type("5")
+        d.pick("/feedback-idle")
+        d.pick("Done")
+        d.wait("Save idle feedback", 5)
+        d.akai.close()
+        time.sleep(0.5)
+        mark = d.mark()
+        d.pick("Save")
+        d.wait("MIDI input: device disconnected; hardware restoration unavailable on disconnected device", 8,
+               since=mark)
+        time.sleep(1.5)
+        screen = flat(d)
+        assert "operation failed" not in screen.lower() and "PAUSED" not in screen, screen
+        assert "RUNNING" in screen, screen
+        print("ok: 9 /feedback-idle, the Akai lost before Save: 'Error: MIDI input: device disconnected; "
+              "hardware restoration unavailable …', still RUNNING; no 'operation failed'")
+
+
+def other_device():
+    """Command 8 with a non-Akai device active: refused as validation, nothing written."""
+    name = "Emulated other keyboard"  # not "VibeConsole …" (never offered) and not the Akai
+    real, akai.NAME = akai.NAME, name
+    try:
+        other = akai.Akai()
+    finally:
+        akai.NAME = real
+    device = f"{name}:{name}"  # midi::device_name of "<client>:<port> <c>:<p>"
+    try:
+        with Drive(devices={"midi_devices": [device], "midi_active": device}, size=(160, 40)) as d:
+            d.wait(f"MIDI device {device}", 15)
+            d.type("5")
+            d.pick("/feedback-check")
+            d.pick("Use this intended Program 1 setup")
+            d.wait("Operation failed: validation: device-specific messages go only to the Akai", 8)
+            d.type("enter")  # Back
+            d.wait("PAUSED (validation failed)", 5)
+            time.sleep(0.5)
+            assert not other.received, other.received
+            print("ok: 8 /feedback-check on a non-Akai device: 'Operation failed: validation: …', "
+                  "PAUSED (validation failed); the device received nothing")
+    finally:
+        other.close()
+
 
 if __name__ == "__main__":
     main()
