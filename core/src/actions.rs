@@ -8,7 +8,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -3271,7 +3271,9 @@ pub fn open_terminal_running(tail: &[&str]) -> Result<()> {
 }
 
 fn read_prompt(path: &Path) -> Result<Vec<u8>> {
-    let contents = fs::read(path)?;
+    // 15 Dec 2026: a prompt whose file is gone names its stage and the prompt.
+    let contents =
+        fs::read(path).map_err(|e| format!("file I/O: prompt {}: {e}", path.display()))?;
     if contents.is_empty() || contents.iter().all(u8::is_ascii_whitespace) {
         return Err(format!("prompt {} is empty", path.display()).into());
     }
@@ -3307,6 +3309,20 @@ enum Reached {
     /// v7.9 ticket 141: its app-server thread id, and whether this call started it.
     AppServer(String, bool),
 }
+/// 15 Dec 2026: tmux and Orca agents are checked and started one at a time (two of the
+/// Dispatcher's lanes could both find no `vibe` session and both make it); the caller drops
+/// it before waiting for its agent to start. App-server and herdr ones don't take it.
+fn start_turn(cancelled: &dyn Fn() -> bool) -> Result<std::sync::MutexGuard<'static, ()>> {
+    static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    loop {
+        match START.try_lock() {
+            Ok(alone) => return Ok(alone),
+            Err(std::sync::TryLockError::Poisoned(alone)) => return Ok(alone.into_inner()),
+            Err(_) if cancelled() => return Err("cancelled".into()),
+            Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
 /// Make sure the agent runs in its host and say where to send to.
 fn reach_agent(agent_name: &str, cancelled: &dyn Fn() -> bool) -> Result<Reached> {
     let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
@@ -3317,7 +3333,9 @@ fn reach_agent(agent_name: &str, cancelled: &dyn Fn() -> bool) -> Result<Reached
         .ok_or("target agent was removed; edit this mapping")?;
     match agent.host {
         crate::mappings::Host::Tmux => {
+            let mut turn = Some(start_turn(cancelled)?);
             ensure_agent(&config, agent, &mut |args| tmux(args), &mut || {
+                turn.take(); // started: the next agent may start while this one settles
                 wait(AGENT_START, cancelled)
             })
             .map(|(window, id, started)| Reached::Tmux(window, id, started))
@@ -3326,11 +3344,15 @@ fn reach_agent(agent_name: &str, cancelled: &dyn Fn() -> bool) -> Result<Reached
             let folder = config.agent_directory(agent)?.ok_or_else(|| {
                 format!("Orca agent {agent_name} needs a folder; set one in Settings or Agents")
             })?;
+            let mut turn = Some(start_turn(cancelled)?);
             orca_reach(
                 &agent.launch,
                 &folder,
                 |args| command(&orca_program()?, args, &cancelled),
-                || wait(AGENT_START, cancelled),
+                || {
+                    turn.take(); // launched: the next agent may start while this one settles
+                    wait(AGENT_START, cancelled)
+                },
             )
             .map(Reached::Orca)
         }
@@ -3747,14 +3769,16 @@ fn deliver_prompt(
     let file_arg = path
         .map(|p| p.to_str().ok_or("prompt path is not UTF-8"))
         .transpose()?;
-    static NEXT_DICTATION_BUFFER: AtomicU64 = AtomicU64::new(0);
-    let voice_buffer = file_arg.is_none().then(|| {
-        format!(
-            "vibeconsole-dictation-{}-{}",
-            std::process::id(),
-            NEXT_DICTATION_BUFFER.fetch_add(1, Ordering::Relaxed)
-        )
-    });
+    // 15 Dec 2026: each send its own buffer, since two agents' prompts may now run at once
+    // (the Dispatcher's per-agent lanes); a shared name could paste one into the other.
+    static NEXT_BUFFER: AtomicU64 = AtomicU64::new(0);
+    let dictated = file_arg.is_none();
+    let buffer = format!(
+        "vibeconsole-{}-{}-{}",
+        if dictated { "dictation" } else { "prompt" },
+        std::process::id(),
+        NEXT_BUFFER.fetch_add(1, Ordering::Relaxed)
+    );
     let sent = prompt_into_window(
         file_arg.unwrap_or("-"),
         &window,
@@ -3766,13 +3790,13 @@ fn deliver_prompt(
                 .iter()
                 .map(|&arg| {
                     if arg == "vibeconsole-prompt" {
-                        voice_buffer.as_deref().unwrap_or(arg)
+                        buffer.as_str()
                     } else {
                         arg
                     }
                 })
                 .collect();
-            if voice_buffer.is_some() && args.first() == Some(&"load-buffer") {
+            if dictated && args.first() == Some(&"load-buffer") {
                 use std::io::Write;
                 let mut child = crate::program("tmux")
                     .args(&args)
@@ -3793,9 +3817,7 @@ fn deliver_prompt(
             }
         },
     );
-    if let Some(buffer) = voice_buffer
-        && sent.is_err()
-    {
+    if sent.is_err() {
         // Successful paste deletes its buffer. A cancelled or failed paste may not.
         let _ = tmux_status(&["delete-buffer", "-b", &buffer]);
     }
@@ -3872,6 +3894,8 @@ struct Job {
     key: Option<String>,
     /// v7.9 ticket 156: Go to's own job, not a pad's (`submit_own`); ticket 320: its id.
     own: Option<u64>,
+    /// Its place in the order jobs were queued (`Worker::wait_turn`).
+    place: u64,
 }
 /// Keys the worker asks the session to tap on its virtual keyboard, with the reply channel.
 pub type TapRequest = (
@@ -3883,6 +3907,8 @@ pub const QUEUE_FULL: &str = "action queue full; request skipped";
 
 pub struct Dispatcher {
     requests: mpsc::SyncSender<Job>,
+    /// Unbounded: with several workers, a burst of results must not drop one (a dropped one
+    /// leaves its pad, knob line or single-use prompt unsettled).
     notices: mpsc::Receiver<(u64, Action, bool, String, Option<u64>)>,
     /// v7.9 ticket 320: the last own job's id.
     ids: AtomicU64,
@@ -3894,9 +3920,134 @@ pub struct Dispatcher {
     /// v7.9 ticket 298: bumped to drop the jobs still queued, not the running one.
     queued: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
-    /// v7.7 ticket 214: an action is running on the worker (a cancelled one until it returns).
-    busy: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<()>>,
+    /// v7.7 ticket 214: how many actions are running (a cancelled one until it returns).
+    busy: Arc<AtomicUsize>,
+    /// 15 Dec 2026 (developer test 152): each agent's own jobs (`lane`) run on its own
+    /// worker, made on its first job, so one agent's slow start never holds up another's.
+    /// Held while a job is placed and queued, so each queue's order is the press order.
+    lanes: std::sync::Mutex<(
+        u64,
+        std::collections::HashMap<String, mpsc::SyncSender<Job>>,
+    )>,
+    work: Worker,
+    workers: std::sync::Mutex<Vec<thread::JoinHandle<()>>>,
+}
+/// The one action runner every worker shares.
+type Runner =
+    Arc<dyn Fn(&Action, Option<&Path>, &dyn Fn() -> bool) -> Result<String> + Send + Sync>;
+/// What each worker (the shared one, and each agent's) needs to run its jobs.
+#[derive(Clone)]
+struct Worker {
+    run: Runner,
+    notices: mpsc::Sender<(u64, Action, bool, String, Option<u64>)>,
+    /// Jobs queued or running, by place: whether each runs on an agent's lane.
+    order: Arc<(
+        std::sync::Mutex<std::collections::BTreeMap<u64, bool>>,
+        std::sync::Condvar,
+    )>,
+    sequences: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    epoch: Arc<AtomicU64>,
+    queued: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    busy: Arc<AtomicUsize>,
+}
+impl Worker {
+    /// Waits until every job queued before `job` that it must follow has finished: all of
+    /// them for a shared job, the shared ones for an agent's (other agents' run beside it).
+    /// So the press order holds as with one worker, except between two agents' own jobs.
+    /// ponytail: a shared job pressed between two agents' prompts chains them (the second
+    /// waits for the first's start); let it wait only on lanes it follows if that matters.
+    /// False when cancelled while waiting.
+    fn wait_turn(&self, job: &Job, lane: bool, cancelled: &dyn Fn() -> bool) -> bool {
+        let (jobs, finished) = &*self.order;
+        let mut jobs = jobs.lock().unwrap();
+        while jobs
+            .range(..job.place)
+            .any(|(_, &earlier)| !lane || !earlier)
+        {
+            if cancelled() {
+                return false;
+            }
+            jobs = finished
+                .wait_timeout(jobs, Duration::from_millis(20))
+                .unwrap()
+                .0;
+        }
+        !cancelled() // dropped as the earlier job ended
+    }
+    fn finished(&self, place: u64) {
+        let (jobs, finished) = &*self.order;
+        (jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .remove(&place);
+        finished.notify_all();
+    }
+    /// Runs the jobs `receiver` gets, in order, until the Dispatcher stops.
+    fn spawn(&self, receiver: mpsc::Receiver<Job>, lane: bool) -> thread::JoinHandle<()> {
+        let w = self.clone();
+        thread::spawn(move || {
+            while !w.stop.load(Ordering::Acquire) {
+                let job = match receiver.recv_timeout(Duration::from_millis(20)) {
+                    Ok(j) => j,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(_) => break,
+                };
+                let cancelled = || {
+                    w.stop.load(Ordering::Acquire) || w.epoch.load(Ordering::Acquire) != job.epoch
+                };
+                // Dropped (ticket 298) or cancelled while waiting its turn: it never runs.
+                let dropped = || cancelled() || w.queued.load(Ordering::Acquire) != job.queued;
+                let result = if dropped() || !w.wait_turn(&job, lane, &dropped) {
+                    None
+                } else {
+                    w.busy.fetch_add(1, Ordering::AcqRel);
+                    // A runner's panic is its job's error: the worker, and the jobs queued
+                    // behind it (their places in the order), live on.
+                    let run = || (w.run)(&job.action, job.node.as_deref(), &cancelled);
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+                        .unwrap_or_else(|_| Err("the action stopped on an internal error".into()));
+                    w.busy.fetch_sub(1, Ordering::AcqRel);
+                    Some(result)
+                };
+                if let Some(key) = &job.key {
+                    w.sequences.lock().unwrap().remove(key);
+                }
+                if let (Some(result), false) = (result, cancelled()) {
+                    let ok = result.is_ok();
+                    let _ = w.notices.send((
+                        job.epoch,
+                        job.action,
+                        ok,
+                        result.unwrap_or_else(|e| format!("Action failed: {e}")),
+                        job.own,
+                    ));
+                }
+                w.finished(job.place); // after its result: one waiting on it reports after it
+            }
+        })
+    }
+}
+/// The agent whose own lane runs `action`: a prompt or dictation to one agent, or Ensure agent
+/// alone (Go to's). Anything else, a sequence that also types keys among them, keeps the shared
+/// worker, so keys on the desktop stay in order.
+fn lane(action: &Action) -> Option<&str> {
+    match action {
+        Action::Prompt {
+            target: Target::Agent(agent),
+            ..
+        }
+        | Action::PromptOwn {
+            target: Target::Agent(agent),
+            ..
+        }
+        | Action::DictatedPrompt { agent, .. } => Some(agent),
+        Action::Sequence(steps) => match steps.as_slice() {
+            [Step::Agent(agent)] => Some(agent),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 impl Default for Dispatcher {
     fn default() -> Self {
@@ -3906,75 +4057,51 @@ impl Default for Dispatcher {
 
 impl Dispatcher {
     pub fn with(
-        run: impl FnMut(&Action, Option<&Path>, &dyn Fn() -> bool) -> Result<String> + Send + 'static,
+        run: impl Fn(&Action, Option<&Path>, &dyn Fn() -> bool) -> Result<String>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         Self::build(Arc::new(AtomicU64::new(0)), run)
     }
     fn build(
         epoch: Arc<AtomicU64>,
-        mut run: impl FnMut(&Action, Option<&Path>, &dyn Fn() -> bool) -> Result<String>
+        run: impl Fn(&Action, Option<&Path>, &dyn Fn() -> bool) -> Result<String>
         + Send
+        + Sync
         + 'static,
     ) -> Self {
         let (requests, receiver) = mpsc::sync_channel::<Job>(8);
-        let (tx, notices) = mpsc::sync_channel(16);
-        let stop = Arc::new(AtomicBool::new(false));
-        let sequences = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-        let e = epoch.clone();
-        let queued = Arc::new(AtomicU64::new(0));
-        let q = queued.clone();
-        let s = stop.clone();
-        let running = sequences.clone();
-        let busy = Arc::new(AtomicBool::new(false));
-        let working = busy.clone();
-        let worker = thread::spawn(move || {
-            while !s.load(Ordering::Acquire) {
-                let job = match receiver.recv_timeout(Duration::from_millis(20)) {
-                    Ok(j) => j,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(_) => break,
-                };
-                let cancelled =
-                    || s.load(Ordering::Acquire) || e.load(Ordering::Acquire) != job.epoch;
-                let result = if cancelled() || q.load(Ordering::Acquire) != job.queued {
-                    None
-                } else {
-                    working.store(true, Ordering::Release);
-                    let result = run(&job.action, job.node.as_deref(), &cancelled);
-                    working.store(false, Ordering::Release);
-                    Some(result)
-                };
-                if let Some(key) = &job.key {
-                    running.lock().unwrap().remove(key);
-                }
-                if let (Some(result), false) = (result, cancelled()) {
-                    let ok = result.is_ok();
-                    let _ = tx.try_send((
-                        job.epoch,
-                        job.action,
-                        ok,
-                        result.unwrap_or_else(|e| format!("Action failed: {e}")),
-                        job.own,
-                    ));
-                }
-            }
-        });
+        let (tx, notices) = mpsc::channel();
+        let work = Worker {
+            run: Arc::new(run),
+            notices: tx,
+            order: Arc::default(),
+            sequences: Arc::default(),
+            epoch: epoch.clone(),
+            queued: Arc::default(),
+            stop: Arc::default(),
+            busy: Arc::default(),
+        };
+        let worker = work.spawn(receiver, false);
         Self {
             requests,
             notices,
             taps: None,
-            sequences,
+            sequences: work.sequences.clone(),
             epoch,
-            queued,
-            stop,
-            busy,
+            queued: work.queued.clone(),
+            stop: work.stop.clone(),
+            busy: work.busy.clone(),
             ids: AtomicU64::new(0),
-            worker: Some(worker),
+            lanes: Default::default(),
+            workers: std::sync::Mutex::new(vec![worker]),
+            work,
         }
     }
     /// v7.7 ticket 214: whether an action (a cancelled one too) is still running.
     pub fn busy(&self) -> bool {
-        self.busy.load(Ordering::Acquire)
+        self.busy.load(Ordering::Acquire) > 0
     }
     pub fn new() -> Self {
         let (taps, tap_requests) = mpsc::sync_channel(4);
@@ -4014,7 +4141,23 @@ impl Dispatcher {
             return Ok(None); // already queued or running: re-press ignored
         }
         let id = own.then(|| self.ids.fetch_add(1, Ordering::AcqRel) + 1);
-        self.requests
+        let mut lanes = self.lanes.lock().unwrap();
+        let (next, lanes) = &mut *lanes;
+        let place = *next;
+        *next += 1;
+        // Go to's own jobs stay on the shared worker: two Go to's open in press order.
+        let on_lane = lane(&action).filter(|_| !own).map(str::to_owned);
+        let requests = match &on_lane {
+            None => &self.requests,
+            Some(agent) => lanes.entry(agent.clone()).or_insert_with(|| {
+                let (requests, receiver) = mpsc::sync_channel::<Job>(8);
+                (self.workers.lock().unwrap()).push(self.work.spawn(receiver, true));
+                requests
+            }),
+        };
+        let (jobs, _) = &*self.work.order;
+        jobs.lock().unwrap().insert(place, on_lane.is_some());
+        requests
             .try_send(Job {
                 action,
                 node,
@@ -4022,8 +4165,10 @@ impl Dispatcher {
                 queued: self.queued.load(Ordering::Acquire),
                 key: sequence.clone(),
                 own: id,
+                place,
             })
             .map_err(|error| {
+                self.work.finished(place);
                 if let Some(key) = &sequence {
                     self.sequences.lock().unwrap().remove(key);
                 }
@@ -4324,7 +4469,7 @@ impl Drop for Dispatcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.cancel();
-        if let Some(w) = self.worker.take() {
+        for w in self.workers.get_mut().unwrap().drain(..) {
             let _ = w.join();
         }
     }
@@ -4907,6 +5052,24 @@ mod tests {
         assert_eq!(
             Action::parse(&Action::AppQuit(path.into()).encode()).unwrap(),
             Action::AppQuit(path.into())
+        );
+    }
+
+    /// 15 Dec 2026: a prompt whose file is gone fails naming its stage and the prompt, never
+    /// a bare "No such file or directory"; nothing is sent (it fails before the agent).
+    #[test]
+    fn a_missing_prompt_file_names_its_stage() {
+        let gone =
+            std::env::temp_dir().join(format!("vibeconsole-gone-{}/ask", std::process::id()));
+        let error = send_prompt_at(&gone, "ask", "claude", true, &|| false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "file I/O: prompt {}: No such file or directory (os error 2)",
+                gone.display()
+            )
         );
     }
 
@@ -6894,6 +7057,140 @@ mod tests {
             own.extend(dispatch.notice().map(|(_, _, _, own)| own.is_some()));
         }
         assert_eq!(own, [false, true]);
+    }
+
+    /// Developer test 152 (15 Dec 2026, a real Codex): one agent's slow start held up another
+    /// agent's prompt, since every action ran on one worker. Now each agent's prompts and
+    /// Ensure agent run in that agent's own order, beside the others: while "slow" is stuck,
+    /// "fast" and a pad's start of "other" finish; slow's second prompt waits for its first,
+    /// and a shared job (a shortcut) for every job pressed before it.
+    #[test]
+    fn one_agents_slow_job_doesnt_hold_up_another_agents() {
+        let (started, runs) = mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        let go = release.clone();
+        let dispatch = Dispatcher::with(move |action, _, _| {
+            started.send(action.clone()).unwrap();
+            while action.agents() == ["slow"] && !go.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(action.encode())
+        });
+        // Dropped before `dispatch` (declared after it): a failing assert releases the stuck
+        // job, so the worker's join doesn't hang the test.
+        struct Release(Arc<AtomicBool>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _release = Release(release.clone());
+        let prompt = |agent: &str, file: &str| Action::Prompt {
+            file: file.into(),
+            target: Target::Agent(agent.into()),
+            enter: true,
+        };
+        let ensure = |agent: &str| Action::Sequence(vec![Step::Agent(agent.into())]);
+        dispatch.submit(prompt("slow", "one"), None).unwrap();
+        assert_eq!(
+            runs.recv_timeout(Duration::from_secs(1)).unwrap(),
+            prompt("slow", "one")
+        );
+        dispatch.submit(prompt("slow", "two"), None).unwrap();
+        dispatch.submit(prompt("fast", "one"), None).unwrap();
+        dispatch.submit(ensure("other"), None).unwrap(); // a pad's Ensure agent
+        dispatch.submit(Action::OutputMute, None).unwrap();
+        let finished = |count: usize| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut done = Vec::new();
+            while done.len() < count && Instant::now() < deadline {
+                done.extend(dispatch.notice().map(|(action, ..)| action));
+                thread::sleep(Duration::from_millis(1));
+            }
+            done
+        };
+        let mut done = finished(2);
+        done.sort_by_key(Action::encode);
+        let mut want = vec![prompt("fast", "one"), ensure("other")];
+        want.sort_by_key(Action::encode);
+        assert_eq!(done, want, "finished while slow's first job is stuck");
+        let started: Vec<_> = runs.try_iter().collect();
+        assert!(
+            !started.contains(&prompt("slow", "two")),
+            "slow's second waits"
+        );
+        assert!(
+            !started.contains(&Action::OutputMute),
+            "a shared job waits for all before it"
+        );
+        release.store(true, Ordering::Release);
+        assert_eq!(
+            finished(3),
+            [
+                prompt("slow", "one"),
+                prompt("slow", "two"),
+                Action::OutputMute
+            ],
+            "in press order"
+        );
+    }
+
+    /// Review of the per-agent lanes: a shared job dropped (ticket 298) while it waits for an
+    /// agent's job never runs; a job that panics frees its place, so later ones still run, and
+    /// `busy` comes back down.
+    #[test]
+    fn a_dropped_or_panicked_job_never_holds_the_order() {
+        let (started, runs) = mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        let go = release.clone();
+        let dispatch = Dispatcher::with(move |action, _, _| {
+            started.send(action.clone()).unwrap();
+            match action.agents().as_slice() {
+                ["slow"] => {
+                    while !go.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                ["broken"] => panic!("a runner's bug"),
+                _ => {}
+            }
+            Ok(action.encode())
+        });
+        let prompt = |agent: &str| Action::Prompt {
+            file: "p".into(),
+            target: Target::Agent(agent.into()),
+            enter: true,
+        };
+        dispatch.submit(prompt("slow"), None).unwrap();
+        assert_eq!(
+            runs.recv_timeout(Duration::from_secs(1)).unwrap(),
+            prompt("slow")
+        );
+        dispatch.submit(Action::OutputMute, None).unwrap(); // waits for slow's
+        thread::sleep(Duration::from_millis(50));
+        dispatch.drop_queued();
+        release.store(true, Ordering::Release);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            runs.try_iter().collect::<Vec<_>>(),
+            [],
+            "the dropped shortcut never ran"
+        );
+        dispatch.submit(prompt("broken"), None).unwrap();
+        assert_eq!(
+            runs.recv_timeout(Duration::from_secs(1)).unwrap(),
+            prompt("broken")
+        );
+        dispatch.submit(Action::OutputMute, None).unwrap();
+        assert_eq!(
+            runs.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Action::OutputMute
+        );
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while dispatch.busy() {
+            assert!(Instant::now() < deadline, "busy stayed up after the panic");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]

@@ -13654,6 +13654,67 @@ fn hard_press_meter_requires_the_selected_midi_device_to_be_active() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// 15 Dec 2026 (developer test 206's run): a session whose active MIDI device isn't the Akai
+/// starts running it at once, as Resume does: no program detection opens its input, so its
+/// pads used to stay dead until Pause and Resume. A start the device can't take pauses,
+/// naming its stage.
+#[test]
+fn a_non_akai_device_runs_from_the_start() {
+    let dir = std::env::temp_dir().join(format!("vibeconsole-device-start-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    let mut config = mappings::Config {
+        midi_devices: vec!["Other MIDI".into()],
+        midi_active: Some("Other MIDI".into()),
+        // Program 1's idle feedback (review): the device's own context has none.
+        idle: crate::feedback::Settings {
+            octave: Some(1),
+            ..Default::default()
+        },
+        ..mappings::Config::default()
+    };
+    let pad = Control::from_note(10, 40).unwrap();
+    let mut mapping = Mapping::new(pad, "F5", "tap").unwrap();
+    mapping.context = mappings::DEVICE_CONTEXT;
+    config.mappings = vec![mapping];
+    mappings::save_config(&path, &config).unwrap();
+    let start = |ui: &mut Terminal| {
+        ui.idle = config.idle; // as the session's start sets it
+        ui.use_device(&config, &config.mappings).unwrap();
+        ui.output = Some(crate::keyboard::Output::recording(&ui.run_mappings).unwrap());
+        ui.wanted_run = true; // as the session's start sets it
+        ui.start_device().unwrap();
+    };
+    let mut ui = Terminal::open_mode(&path, true).unwrap();
+    start(&mut ui);
+    // It opens the device's input at once (a test can't: it waits, retrying), as Resume does.
+    assert!(
+        ui.error
+            .starts_with("Waiting for MIDI (retry every second): MIDI input: "),
+        "{}",
+        ui.error
+    );
+    assert!(ui.retry.is_some() && ui.wanted_run && !ui.suspended);
+    // A start that can't run (the saved file changed under it) pauses with its stage.
+    let mut ui = Terminal::open_mode(&path, true).unwrap();
+    ui.use_device(&config, &config.mappings).unwrap();
+    mappings::save_config(
+        &path,
+        &mappings::Config {
+            mappings: vec![],
+            ..config.clone()
+        },
+    )
+    .unwrap();
+    ui.output = Some(crate::keyboard::Output::recording(&ui.run_mappings).unwrap());
+    ui.wanted_run = true;
+    ui.start_device().unwrap();
+    assert!(!ui.wanted_run, "paused");
+    assert!(ui.error.starts_with("validation: "), "{}", ui.error);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.9 ticket 28: learning a pad that already has an action offers, beside Replace, its
 /// hold and double-tap; the hold is saved beside the tap.
 #[test]
@@ -18103,8 +18164,9 @@ fn knob_steps_beyond_a_full_queue_are_skipped_but_pad_presses_still_fail() {
     let volume = crate::actions::Action::Volume { up: true, step: 5 };
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held); // the runner is shared by the workers
     ui.actions = crate::actions::Dispatcher::with(move |_, _, _| {
-        let _ = held.recv(); // every request waits until the test ends
+        let _ = held.lock().unwrap().recv(); // every request waits until the test ends
         Ok("done".into())
     });
     ui.run_mappings = vec![
@@ -20509,9 +20571,10 @@ fn going_to_an_app_server_agent_opens_codex_on_its_thread() {
     // The fake Ensure agent step waits for the test to say how it ended.
     let (sent, ran) = std::sync::mpsc::channel();
     let (finish, finished) = std::sync::mpsc::channel::<bool>();
+    let finished = std::sync::Mutex::new(finished); // the runner is shared by the workers
     ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
         sent.send(action.clone()).unwrap();
-        match finished.recv().unwrap() {
+        match finished.lock().unwrap().recv().unwrap() {
             true => Ok("started cx (app-server, thread t-9)".into()),
             false => Err("start codex app-server: it exited before its socket opened".into()),
         }
@@ -24946,10 +25009,10 @@ fn a_single_use_prompt_sent_once_moves_to_done_with_its_note() {
     ui.lookup_home = Some(dir.clone());
     // The worker: the first send fails, the next ones go.
     let (sent, ran) = std::sync::mpsc::channel();
-    let mut first = true;
+    let first = std::sync::atomic::AtomicBool::new(true);
     ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
         sent.send(action.clone()).unwrap();
-        match std::mem::take(&mut first) {
+        match first.swap(false, std::sync::atomic::Ordering::SeqCst) {
             true => Err("tmux: can't find window claude".into()),
             false => Ok("Prompt fix-bug sent to claude".into()),
         }
@@ -25044,10 +25107,14 @@ fn a_layer_2_single_use_prompt_survives_letting_go_of_its_layer() {
     mappings::save_config(&path, &config).unwrap();
     // The paste runs until the test lets it finish, as a real one waits on the clipboard.
     let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait); // the runner is shared by the workers
     let (sent, ran) = std::sync::mpsc::channel();
     ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
         sent.send(action.clone()).unwrap();
-        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        wait.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
         Ok("Prompt jjj pasted into the focused window".into())
     });
     stand_in(&mut ui);
@@ -25283,10 +25350,10 @@ fn a_step_sequence_uses_up_its_single_use_prompt() {
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     ui.lookup_home = Some(dir.clone());
     let (sent, ran) = std::sync::mpsc::channel();
-    let mut first = true;
+    let first = std::sync::atomic::AtomicBool::new(true);
     ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
         sent.send(action.clone()).unwrap();
-        match std::mem::take(&mut first) {
+        match first.swap(false, std::sync::atomic::Ordering::SeqCst) {
             true => Err("tmux: can't find window claude".into()),
             false => Ok("Sequence done".into()),
         }

@@ -11,7 +11,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import akai
 from run import BINARY, hide, screen, expose
-from drive import Drive
 import pyte
 
 NAME = "Emulated other keyboard"
@@ -119,14 +118,9 @@ class Real:
         for k in keys:
             os.write(self.master, K.get(k, k).encode()); time.sleep(0.15)
 
-    def pick(self, label):
-        Drive.pick(self, label)
-
     def connect(self):
-        """A non-Akai device's pads stay dead at start until Pause and Resume (found 15 Dec)."""
+        """The run is up and reading the device (its pads fire from the start since 15 Dec)."""
         self.wait("| RUNNING |", 20)
-        time.sleep(1)
-        self.pick("Pause"); time.sleep(1); self.pick("Resume")
         self.wait(f"MIDI 💡 ON connected {DEVICE}", 10)
 
     def quit(self):

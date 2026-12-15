@@ -8929,10 +8929,25 @@ impl Terminal {
             .ok_or("the active MIDI device isn't listed")?;
         self.device = Some(name);
         self.context = context;
+        self.idle = config.idle_for(context); // not Program 1's, which the start set
         self.context_verified = true;
         self.follow_programs = false;
         self.feedback_allowed = false;
         self.run_mappings = self.context_mappings(current);
+        Ok(())
+    }
+    /// A start that wants to run another device runs it now, as Resume does: no program
+    /// detection opens its input (found 15 Dec 2026: its pads stayed dead until Pause and
+    /// Resume). A run it can't take pauses, naming its stage, as Flow's startup does.
+    fn start_device(&mut self) -> Result<()> {
+        if !self.wanted_run || self.device.is_none() {
+            return Ok(());
+        }
+        let mappings = self.run_mappings.clone();
+        if let Err(error) = self.run(&mappings) {
+            self.pause("the MIDI device's start failed")?;
+            self.error = error.to_string();
+        }
         Ok(())
     }
 
@@ -23951,6 +23966,7 @@ pub fn daemon(path: &Path, current: Vec<Mapping>) -> Result<()> {
     }
     if flow_ready {
         ui.wanted_run = true;
+        ui.start_device()?;
     }
     ui.at_menu = true;
     let mut previous = String::new();
@@ -24693,9 +24709,13 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
         ui.wanted_run = true;
         // v7.8 ticket 72: after open_gamepad's notice (gilrs sends no Connected for a
         // controller already there, so it is the only one that says so).
-        ui.status_notice(
-            "Detecting the controller’s current program before enabling actions.".into(),
-        );
+        if ui.device.is_some() {
+            ui.start_device()?;
+        } else {
+            ui.status_notice(
+                "Detecting the controller’s current program before enabling actions.".into(),
+            );
+        }
     }
     if let Some(notice) = look_notice.filter(|n| !ui.notice.starts_with(n.as_str())) {
         ui.notice = if ui.notice.is_empty() {
