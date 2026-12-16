@@ -8396,8 +8396,10 @@ mod pack_tests {
     #[test]
     fn every_starter_pack_loads_and_validates() {
         use crate::actions::Browser;
-        let mut config = Config::default();
-        config.agents = vec![Agent::new("claude", "claude", "claude").unwrap()];
+        let config = Config {
+            agents: vec![Agent::new("claude", "claude", "claude").unwrap()],
+            ..Default::default()
+        };
         for (pack, name) in PACKS.iter().enumerate() {
             for browser in Browser::ALL {
                 let (mappings, _) =

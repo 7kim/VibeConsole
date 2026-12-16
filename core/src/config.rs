@@ -2031,8 +2031,10 @@ mod tests {
             product: 2,
             serial: Some(name.into()),
         };
-        let mut config = Config::default();
-        config.button_devices = vec![id("Left"), id("Right")];
+        let mut config = Config {
+            button_devices: vec![id("Left"), id("Right")],
+            ..Default::default()
+        };
         let (kp7, ok) = (Control::key(0, 71), Control::key(1, 352)); // KEY_KP7, KEY_OK (>255)
         let combo = gamepad::button_combo(kp7, Control::key(0, 352)).unwrap();
         for control in [
@@ -2098,7 +2100,7 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        assert_eq!(fewer.mappings, [moved.clone()]);
+        assert_eq!(fewer.mappings, std::slice::from_ref(&moved));
         assert_eq!(fewer.favourites, [mappings::favourite_key(&moved)]);
         mappings::save_config(&path, &fewer).unwrap();
 

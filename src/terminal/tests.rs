@@ -1105,11 +1105,13 @@ fn the_coding_pack_installs_for_a_chosen_agent_into_a_chosen_program() {
     )
     .unwrap();
     let path = dir.join("mappings.tsv");
-    let mut config = mappings::Config::default();
-    config.agents = vec![
-        mappings::Agent::new("claude", "claude", "claude").unwrap(),
-        mappings::Agent::new("codex", "codex", "codex").unwrap(),
-    ];
+    let config = mappings::Config {
+        agents: vec![
+            mappings::Agent::new("claude", "claude", "claude").unwrap(),
+            mappings::Agent::new("codex", "codex", "codex").unwrap(),
+        ],
+        ..Default::default()
+    };
     mappings::save_config(&path, &config).unwrap();
     // Presets › Starter packs › Coding › codex › Program 3 › Install › Back.
     let install = [
@@ -7463,14 +7465,17 @@ fn an_xbox_double_tap_fires_in_a_running_session_and_after_a_save() {
     };
     let press = |ui: &mut Terminal, down: bool| xbox(ui, x, down);
     // What X sent (keys down) once the double-tap time is over.
+    // v7.9 ticket 323: on the session's stopped clock (stop_clock): real sleeps let a busy CI
+    // runner stretch the 100 ms gap past the double-tap time (two taps, 14 Dec).
     let gesture = |ui: &mut Terminal, steps: &[(bool, u64)]| {
+        let clock = ui.clock.clone();
         let before = ui.output.as_ref().unwrap().recorded.len();
         for &(down, wait) in steps {
             press(ui, down);
-            std::thread::sleep(Duration::from_millis(wait));
+            clock.advance(Duration::from_millis(wait));
             ui.tick().unwrap(); // the session ticks while a button is held
         }
-        std::thread::sleep(Duration::from_millis(350));
+        clock.advance(Duration::from_millis(350));
         ui.tick().unwrap();
         let recorded = &ui.output.as_ref().unwrap().recorded[before..];
         recorded
@@ -7482,6 +7487,7 @@ fn an_xbox_double_tap_fires_in_a_running_session_and_after_a_save() {
     let double = [(true, 50), (false, 100), (true, 50), (false, 0)];
     save(&[(Press::Tap, "F5"), (Press::Hold, "F6")]);
     stand_in(&mut ui);
+    stop_clock(&mut ui);
     assert!(ui.output.as_ref().unwrap().keyboard.running());
     // No double-tap saved yet: two quick presses are two taps.
     assert_eq!(gesture(&mut ui, &double), [KEY_F5, KEY_F5]);
@@ -8008,6 +8014,9 @@ fn xbox_combo_keyboard_output_waits_cancels_and_releases() {
     }
     mappings::save_config(&path, &config).unwrap();
     stand_in(&mut ui);
+    // v7.9 ticket 323: the session's time moves only when the test moves it (15 Dec, CI: the
+    // combo of two presses in one tick recorded nothing).
+    let clock = stop_clock(&mut ui);
     let keys = |ui: &Terminal| {
         ui.output
             .as_ref()
@@ -8033,14 +8042,14 @@ fn xbox_combo_keyboard_output_waits_cancels_and_releases() {
     xbox(&mut ui, a, true);
     xbox(&mut ui, a, false);
     assert_eq!(keys(&ui).len(), 2);
-    std::thread::sleep(Duration::from_millis(120));
+    clock.advance(Duration::from_millis(120));
     ui.tick().unwrap();
     assert_eq!(keys(&ui)[2..], [(K::KEY_F5, true), (K::KEY_F5, false)]);
 
     xbox(&mut ui, a, true);
     ui.reload_keyboard().unwrap();
     xbox(&mut ui, a, false);
-    std::thread::sleep(Duration::from_millis(120));
+    clock.advance(Duration::from_millis(120));
     ui.tick().unwrap();
     assert_eq!(
         keys(&ui).len(),
@@ -8055,6 +8064,10 @@ fn xbox_combo_keyboard_output_waits_cancels_and_releases() {
         .unwrap()
         .risky = true;
     mappings::save_config(&path, &config).unwrap();
+    // The risky hold is timed by the keyboard against the real clock (Output's fire_due), so
+    // this part runs on real time again; its waits only need to be long enough.
+    ui.clock = crate::gamepad::Clock::default();
+    ui.gamepad.as_mut().unwrap().time = ui.clock.clone();
     ui.reload_keyboard().unwrap();
     both(&mut ui);
     assert_eq!(keys(&ui).len(), 4);

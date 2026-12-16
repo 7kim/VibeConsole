@@ -120,6 +120,8 @@ fn unknown_state(word: &str) -> String {
 pub const AGENT_ENV: &str = "VIBECONSOLE_AGENT";
 
 /// Where agent state and context files live (`$XDG_RUNTIME_DIR/vibeconsole`).
+// The test build's `return` is needless only because the real path below is compiled out.
+#[cfg_attr(any(test, feature = "fakes"), allow(clippy::needless_return))]
 pub fn state_dir() -> Result<PathBuf> {
     #[cfg(test)]
     if let Some(root) = crate::stand_in() {
