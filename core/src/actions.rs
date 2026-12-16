@@ -3859,7 +3859,8 @@ fn paste_into_tmux(
     run(&commands[1])?;
     if enter {
         // Enter after the paste has landed is a separate key, never part of the paste.
-        wait(PASTE_SETTLE, cancelled)?;
+        // v7.9 ticket 327: no cancel once pasted: the line would sit in the agent's input.
+        std::thread::sleep(PASTE_SETTLE);
         run(&commands[2])?;
     }
     Ok(())
@@ -3910,6 +3911,8 @@ pub struct Dispatcher {
     /// Unbounded: with several workers, a burst of results must not drop one (a dropped one
     /// leaves its pad, knob line or single-use prompt unsettled).
     notices: mpsc::Receiver<(u64, Action, bool, String, Option<u64>)>,
+    /// v7.9 ticket 327: own jobs a cancel overtook: their id and whether they succeeded.
+    late: std::sync::Mutex<Vec<(u64, bool)>>,
     /// v7.9 ticket 320: the last own job's id.
     ids: AtomicU64,
     /// Each with the epoch it was asked in: one asked before a cancel is refused, not typed.
@@ -4013,7 +4016,14 @@ impl Worker {
                 if let Some(key) = &job.key {
                     w.sequences.lock().unwrap().remove(key);
                 }
-                if let (Some(result), false) = (result, cancelled()) {
+                // Ticket 327: an own job a cancel overtook still says whether it succeeded.
+                let overtaken = cancelled(); // read once: a cancel between two reads lost both
+                if let (Some(_), true) = (job.own, overtaken) {
+                    let ok = matches!(result, Some(Ok(_)));
+                    let _ = w
+                        .notices
+                        .send((job.epoch, job.action, ok, String::new(), job.own));
+                } else if let (Some(result), false) = (result, overtaken) {
                     let ok = result.is_ok();
                     let _ = w.notices.send((
                         job.epoch,
@@ -4087,6 +4097,7 @@ impl Dispatcher {
         Self {
             requests,
             notices,
+            late: Default::default(),
             taps: None,
             sequences: work.sequences.clone(),
             epoch,
@@ -4208,8 +4219,15 @@ impl Dispatcher {
             if epoch == self.epoch.load(Ordering::Acquire) {
                 return Some((action, ok, notice, own));
             }
+            if let Some(id) = own {
+                self.late.lock().unwrap().push((id, ok));
+            }
         }
         None
+    }
+    /// v7.9 ticket 327: own jobs a cancel overtook, read by `notice`: id and success.
+    pub fn overtaken(&self) -> Vec<(u64, bool)> {
+        std::mem::take(&mut self.late.lock().unwrap())
     }
     pub fn cancel(&self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
@@ -5239,6 +5257,37 @@ mod tests {
         );
         // The screen reader's desktop ID is never taken for Orca IDE.
         assert!(!orca_in_front(Ok(Some("orca.desktop".into()))).unwrap());
+    }
+
+    /// v7.9 ticket 327: a cancel after tmux's paste still sends its Enter (never a line left
+    /// typed but unsent); a cancel before the paste sends neither. tmux is stood in.
+    #[test]
+    fn a_cancel_after_the_tmux_paste_still_sends_its_enter() {
+        for (cancel_after, sent, ok) in [("paste-buffer", 3, true), ("load-buffer", 1, false)] {
+            let cancelled = std::cell::Cell::new(false);
+            let mut calls = Vec::new();
+            let result = paste_into_tmux(
+                "/p",
+                "=vibe:=claude",
+                true,
+                &|| cancelled.get(),
+                &mut |args| {
+                    calls.push(args[0].to_owned());
+                    cancelled.set(cancelled.get() || args[0] == cancel_after);
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                calls.len(),
+                sent,
+                "cancelled after {cancel_after}: {calls:?}"
+            );
+            assert_eq!(
+                result.is_ok(),
+                ok,
+                "cancelled after {cancel_after}: {result:?}"
+            );
+        }
     }
 
     /// v7 ticket 94: a step's own text is what reaches the agent: the buffer tmux loads holds

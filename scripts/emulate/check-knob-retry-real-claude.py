@@ -16,8 +16,10 @@ Effort knob for claude.
 2. A touch (a move inside high) sends /effort high once; Claude says "Set effort level to high".
 3. A touch after that success sends nothing.
 4. Cancelled: the load is held, Pause cancels it before it typed, Resume; a touch on high sends
-   it once. (A Pause in the 200 ms between paste and Enter leaves the line typed but unsent, and
-   the next touch adds a second copy: paste_into_tmux, 16 Dec. Not what this checks.)
+   it once.
+5. Ticket 327: the paste is held, Pause lands while it pastes: its Enter still follows, so Claude
+   sets max once, nothing is left typed or sent by itself. (Resume reconnects, and a reconnected
+   knob's next rest sends its level: ticket 297.)
 Claude's effortLevel in ~/.claude/settings.json is put back as it was.
 """
 import json
@@ -53,8 +55,10 @@ def main():
     root = Path(tempfile.mkdtemp(prefix="vc-claude-"))
     home, work = root / "home", root / "work"
     log, fail, hold = home / "tmux-calls.log", home / "fail-next-paste", home / "hold-next-paste"
+    hold_paste = home / "hold-next-paste-buffer"
     agents = real_codex.claude(root, home, work, (
-        f'*paste-buffer*) [ -e {fail} ] && {{ rm {fail}; echo "test: paste refused" >&2; exit 1; }};;\n'
+        f'*paste-buffer*) [ -e {fail} ] && {{ rm {fail}; echo "test: paste refused" >&2; exit 1; }}; '
+        f'[ -e {hold_paste} ] && {{ rm {hold_paste}; sleep 3; }};;\n'
         f'*load-buffer*) [ -e {hold} ] && {{ rm {hold}; sleep 3; }};;\n'))
     r = real_codex.Real(home, agents, [KNOB], {})
     try:
@@ -122,6 +126,29 @@ def main():
         time.sleep(2)
         assert pane().count("Set effort level to high") == 2, pane()
         print("4 ok: after Resume a touch sent /effort high once more")
+
+        # 5. Ticket 327: Pause while it pastes; its Enter follows; the touch after sends nothing.
+        hold_paste.touch()
+        for v in range(70, 128, 5):
+            r.midi.knob(1, v)
+            time.sleep(0.02)
+        rest(r, 127, 0.6)
+        until("held paste", lambda: not hold_paste.exists(), 5)
+        pick(r, "❚❚ Pause")
+        until("paused", lambda: any("▶ Resume" in l for l in r.screen()), 5)
+        until("Claude max", lambda: "Set effort level to max" in pane(), 15)
+        time.sleep(2)
+        assert pane().count("Set effort level to max") == 1, pane()
+        assert "/effort max/effort" not in pane(), pane()
+        prompt = [l.strip() for l in pane().splitlines() if l.startswith("❯")][-1]
+        assert prompt == "❯" or prompt.startswith('❯ Try "'), prompt
+        print("5 paused mid-paste: Claude:", next(l.strip() for l in pane().splitlines() if "Set effort level to max" in l),
+              "; prompt empty")
+        n = len(pastes(log))
+        time.sleep(3)
+        assert len(pastes(log)) == n and pane().count("Set effort level to max") == 1, pastes(log)[n:]
+        print("5 ok: one /effort max, nothing more by itself while paused")
+        pick(r, "▶ Resume")
     except BaseException:
         print("\n".join(l for l in r.screen() if l.strip("│ ")), "\n--- claude pane:\n", pane()[-1500:])
         print("--- state folder:", {p.name: p.read_text()[:120] for p in (home / "run/vibeconsole").iterdir() if p.is_file()}

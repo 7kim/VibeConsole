@@ -821,6 +821,10 @@ struct Terminal {
     /// v7.9 ticket 320: each agent knob's latest queued line, until answered: its job id,
     /// agent, line and level. An older line's result changes nothing.
     knob_lines: std::collections::HashMap<Control, (u64, String, String, usize)>,
+    /// v7.9 ticket 327: knob lines a cancel overtook, by job id, until they say if they ran.
+    /// ponytail: one a layer change dropped never says (its line was unsent then) and stays
+    /// here; a touch in the few ms before a not-yet-run line says so needs one more touch.
+    overtaken_knob_lines: std::collections::HashMap<u64, (Control, String, String, usize)>,
     /// Status lights' own state and Test the lights (`lights.rs`).
     lights: Lights,
     /// v7.7 ticket 212: the busy state the RGB lights show and when it began: in-step frames
@@ -2300,6 +2304,7 @@ impl Terminal {
             agent_states: Vec::new(),
             turn_notes: Vec::new(),
             knob_lines: Default::default(),
+            overtaken_knob_lines: Default::default(),
             lights: Lights::default(),
             rgb_step: (None, Instant::now()),
             pointer_moving: false,
@@ -5339,11 +5344,11 @@ impl Terminal {
     }
     fn cancel_actions(&mut self) {
         self.actions.cancel();
-        // v7.9 ticket 320: no cancelled job answers.
-        // ponytail: a line that ran before the cancel is unsent too; its next touch sends it
-        // again. The dispatcher would have to report a cancelled job's result.
-        self.unsend_knob_lines();
-        self.knob_lines.clear();
+        // v7.9 ticket 327: a cancelled knob line counts as sent until its job says it didn't
+        // run (take_results): one pasted before the cancel is entered, never sent again.
+        for (control, (id, agent, line, zone)) in self.knob_lines.drain() {
+            (self.overtaken_knob_lines).insert(id, (control, agent, line, zone));
+        }
         // v7.9 ticket 143: their results are dropped; nothing opens later.
         self.codex_go_to.clear();
         // v7.7 ticket 214: the service has no Run: it resumes once the work has stopped.
@@ -9539,7 +9544,24 @@ impl Terminal {
     /// Finished actions: their status phase, Flow's state, and their text (v7 ticket 103: a
     /// result is a notice and clears an old error; a failure is the error).
     fn take_results(&mut self) {
-        while let Some((action, ok, notice, job)) = self.actions.notice() {
+        loop {
+            let next = self.actions.notice();
+            // v7.9 ticket 327: the knob lines a cancel overtook, before what came after them; a
+            // newer line on the same knob settles it instead.
+            for (id, ok) in self.actions.overtaken() {
+                if let Some((control, agent, line, zone)) = self.overtaken_knob_lines.remove(&id)
+                    && !self.knob_lines.contains_key(&control)
+                {
+                    if ok {
+                        self.motion.sent(control, &agent, &line, zone);
+                    } else {
+                        self.motion.unsent(control, &agent, &line, zone);
+                    }
+                }
+            }
+            let Some((action, ok, notice, job)) = next else {
+                break;
+            };
             let own = job.is_some();
             // v7.9 ticket 320: a knob's latest line: a failure is unsent, a success sent.
             let knob = (self.knob_lines.iter()).find(|(_, (id, ..))| job == Some(*id));

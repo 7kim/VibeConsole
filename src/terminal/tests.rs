@@ -29354,6 +29354,13 @@ fn a_failed_or_cancelled_knob_line_is_sent_again_on_the_next_touch() {
                 }
                 Err("prompt cancelled".into())
             }
+            // Ticket 327: pasted before the cancel, so its Enter follows: delivered.
+            "pasted, then cancelled" => {
+                while !cancelled() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(format!("Prompt {file} sent to claude"))
+            }
             _ => Ok(format!("Prompt {file} sent to claude")),
         }
     });
@@ -29449,6 +29456,26 @@ fn a_failed_or_cancelled_knob_line_is_sent_again_on_the_next_touch() {
         typed(&mut ui),
         ["/effort medium"],
         "the touch after a pause"
+    );
+    // v7.9 ticket 327: max, pasted when a transition (Esc, focus, profile) cancels it: its
+    // Enter followed, so it was sent; the next touch at max sends nothing. (A pause ends in
+    // Resume's reconnect, which starts the knobs fresh: ticket 297.)
+    plan.lock().unwrap().push_back("pasted, then cancelled");
+    turn(&mut ui, &[127, 127, 127, 127]);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut lines = Vec::new();
+    while lines.is_empty() && Instant::now() < deadline {
+        lines.extend(ran.try_iter());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(lines, ["/effort max"], "running");
+    ui.release_all().unwrap();
+    assert_eq!(typed(&mut ui), Vec::<String>::new(), "no replay");
+    turn(&mut ui, &[124, 124, 124, 124]);
+    assert_eq!(
+        typed(&mut ui),
+        Vec::<String>::new(),
+        "a line pasted before the cancel isn't sent again"
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
