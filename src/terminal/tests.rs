@@ -8368,10 +8368,12 @@ fn a_pads_risky_hold_waits_one_second() {
     wait(&mut ui, 50);
     assert_eq!(recorded(&ui, before), f6, "letting go adds nothing");
     // Let go after the hold time but within the second: nothing (no tap either).
+    // v7.9 ticket 323: 50 ms past the hold, not 300: real sleeps on a busy CI runner reached
+    // the risky second before the pause (16 Dec, e2083b5); 900 ms to spare now.
     let before = ui.output.as_ref().unwrap().recorded.len();
     ui.midi_message(on).unwrap();
     wait(&mut ui, 450);
-    wait(&mut ui, 300);
+    wait(&mut ui, 50);
     ui.midi_message(off).unwrap();
     wait(&mut ui, 1200);
     assert!(
@@ -8383,7 +8385,7 @@ fn a_pads_risky_hold_waits_one_second() {
     let before = ui.output.as_ref().unwrap().recorded.len();
     ui.midi_message(on).unwrap();
     wait(&mut ui, 450);
-    wait(&mut ui, 300);
+    wait(&mut ui, 50);
     ui.pause("test").unwrap();
     resume(&mut ui);
     wait(&mut ui, 1200);
