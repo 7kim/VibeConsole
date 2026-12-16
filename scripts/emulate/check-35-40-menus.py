@@ -53,7 +53,7 @@ def main():
         before = saved.read_bytes()
 
         # The sandbox shows no button input (the gamepad is never one), so Add is refused with
-        # its stage named, and nothing is saved (CLAUDE.md: errors name their stage).
+        # its stage named, and nothing is saved (AGENTS.md: errors name their stage).
         def add_device():
             d.type("5")
             mark = d.mark()

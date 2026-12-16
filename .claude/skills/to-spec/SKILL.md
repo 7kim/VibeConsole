@@ -11,7 +11,7 @@ The tracker is described in `docs/agents/issue-tracker.md`; read it first.
 
 1. Explore the repo to understand the current state of the codebase, if you haven't already. Use the domain vocabulary in `GLOSSARY.md` (if it exists) and respect any ADRs in `docs/adr/` in the area you're touching.
 
-2. Sketch the seams at which you're going to test the feature. Prefer the existing seams in CLAUDE.md's Testing seams; use the highest seam possible. If new seams are needed, propose them at the highest point you can. The fewer seams, the better; the ideal number is one.
+2. Sketch the seams at which you're going to test the feature. Prefer the existing seams in AGENTS.md's Testing seams; use the highest seam possible. If new seams are needed, propose them at the highest point you can. The fewer seams, the better; the ideal number is one.
 
 Check with the user that these seams match their expectations.
 
@@ -34,7 +34,7 @@ Status: ready-for-agent
 
 ## Safety Rules
 
-The rules from CLAUDE.md's Project rules that this spec relies on, restated. Name any rule this spec changes, and why the user agreed.
+The rules from AGENTS.md's Project rules that this spec relies on, restated. Name any rule this spec changes, and why the user agreed.
 
 ## Problem Statement
 

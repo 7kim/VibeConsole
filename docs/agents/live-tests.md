@@ -82,4 +82,4 @@ Follow the run order top to bottom: common setup once per sitting, then each tes
 
 ## When a skill or the user says "read the test results"
 
-Read the filled developer tests. Update only the ticket boxes supported by ticked observations, then close the ticket (CLAUDE.md, Closing a ticket). Partial or failed results stay open, and bugs get fixed before the test is rerun.
+Read the filled developer tests. Update only the ticket boxes supported by ticked observations, then close the ticket (AGENTS.md, Work and verify). Partial or failed results stay open, and bugs get fixed before the test is rerun.

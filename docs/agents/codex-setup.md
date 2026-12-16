@@ -114,5 +114,5 @@ today; add them with `codex mcp add` if wanted, else Codex reads official docs o
 ## Permissions
 
 Claude Code runs in auto mode (`permissions.defaultMode = "auto"`). Choose Codex's approval and
-sandbox settings to match; CLAUDE.md's confirms (risky root steps, controller writes, real
+sandbox settings to match; AGENTS.md's confirms (risky root steps, controller writes, real
 keyboard output) still apply whatever the mode.
