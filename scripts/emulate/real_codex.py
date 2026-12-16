@@ -120,7 +120,7 @@ class Real:
 
     def connect(self):
         """The run is up and reading the device (its pads fire from the start since 15 Dec)."""
-        self.wait("| RUNNING |", 20)
+        self.wait("| RUNNING", 20)
         self.wait(f"MIDI 💡 ON connected {DEVICE}", 10)
 
     def quit(self):

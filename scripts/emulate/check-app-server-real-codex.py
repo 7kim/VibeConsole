@@ -96,7 +96,7 @@ def check_316(root):
         r.close()
     r = real_codex.Real(home, agents, [pad(0, "ask", "cxa")], {"ask": ask})
     try:
-        r.wait("| RUNNING |", 20)
+        r.wait("| RUNNING", 20)
         r.wait("item/tool/requestUserInput: VibeConsole answered cancel at stop", 10)
         print("ok: next start: item/tool/requestUserInput: VibeConsole answered cancel at stop")
     finally:
