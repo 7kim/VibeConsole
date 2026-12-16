@@ -6,7 +6,7 @@ active device (pads only, no shortcut mapped, so its uinput keyboard types nothi
 real one with the real ~/.codex (its sessions land there), through a wrapper that logs each launch
 and may add one flag or delay one agent's start. The login service must be stopped first
 (`vibeconsole startup-stop`; the run refuses beside it), and started again after."""
-import json, os, pty, shutil, signal, subprocess, sys, tempfile, threading, time, fcntl, termios, struct
+import json, os, pty, re, shutil, signal, subprocess, sys, tempfile, threading, time, fcntl, termios, struct
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import akai
@@ -19,8 +19,9 @@ CODEX = shutil.which("codex")
 
 
 class Real:
-    def __init__(self, folder, agents, mappings, prompts, size=(160, 40), flag=True, slow=None):
-        """`folder`: the run's HOME, kept by the caller (a second run reuses its state)."""
+    def __init__(self, folder, agents, mappings, prompts, size=(160, 40), flag=True, slow=None, extra=None):
+        """`folder`: the run's HOME, kept by the caller (a second run reuses its state). `extra`:
+        more mappings.json fields (e.g. a newer version and single_use)."""
         self.size = size
         self.dir = Path(folder)
         cfg = self.dir / ".config/vibeconsole"
@@ -28,7 +29,8 @@ class Real:
         for name, text in prompts.items():
             (cfg / "prompts" / name).write_text(text)  # prompt files have no extension
         (cfg / "mappings.json").write_text(json.dumps({"version": 11, "vars": [], "mappings": mappings, "profiles": [],
-                                                       "lock": None, "favourites": [], "sequences": [], "step_sequences": []}))
+                                                       "lock": None, "favourites": [], "sequences": [], "step_sequences": []}
+                                                      | (extra or {})))
         (cfg / "agents.json").write_text(json.dumps({"version": 3, "default_agent": "Codex", "agent_model": "",
                                                      "agent_installer": "auto", "agent_dir": None, "agents": agents}))
         settings = json.loads(Path(__file__).resolve().parents[2].joinpath("core/defaults/settings.json").read_text())
@@ -38,7 +40,7 @@ class Real:
         run = self.dir / "run"
         run.mkdir(mode=0o700, exist_ok=True)
         bin_dir = self.dir / "bin"
-        bin_dir.mkdir(exist_ok=True)
+        bin_dir.mkdir(exist_ok=True)  # may hold the caller's own wrappers (claude(): tmux)
         (bin_dir / "lsusb").write_text("#!/bin/sh\nexit 1\n")
         extra = " --enable default_mode_request_user_input" if flag else ""
         # `slow`: this agent's real Codex starts 5 s late (its socket path names it).
@@ -149,3 +151,79 @@ def pad(ram, k=0):
             "tempo": None, "arp": None, "action": None, "risky": False, "status": False}
 
 
+
+
+def tmux(*args):
+    return subprocess.run(["tmux", *args], capture_output=True, text=True).stdout
+
+
+def pane():
+    return tmux("capture-pane", "-p", "-J", "-S", "-200", "-t", "=vibe:=claude")
+
+
+def until(what, ok, seconds):
+    end = time.monotonic() + seconds
+    while not ok():
+        assert time.monotonic() < end, f"timed out: {what}"
+        time.sleep(0.2)
+
+
+def pick(r, label, seconds=5):
+    """drive.py's pick: move the `> ` cursor to the first menu row with `label` (row_of), then
+    Enter. Never Enter elsewhere: on an agent's row Enter is Go to."""
+    from drive import row_of
+    end = time.monotonic() + seconds
+    while True:
+        rows = r.screen()
+        at = next((i for i, row in enumerate(rows) if re.search(r"(^|[│ ])> ", row)), None)
+        want = row_of(rows, label)
+        if at is not None and at == want:
+            return r.type("enter")
+        assert time.monotonic() < end, f"no row {label!r} under the cursor:\n" + "\n".join(rows)
+        if at is None:
+            time.sleep(0.1)
+            continue
+        r.type("down" if want is None or want > at else "up")
+
+
+def claude(root, home, work, cases=""):
+    """16 Dec 2026 (developer tests 320, 15): the real `claude` (real ~/.claude) in a tmux server
+    of the run's own (TMUX_TMPDIR=root), session vibe, window claude, in `work`; VibeConsole's tmux
+    goes through a wrapper logging each call to home/tmux-calls.log, `cases` its extra shell case
+    arms. Returns the agents list for Real. Call before Real (it inherits os.environ)."""
+    (home / "run").mkdir(parents=True, mode=0o700)
+    (home / "bin").mkdir()
+    work.mkdir()
+    real = shutil.which("tmux")
+    (home / "bin/tmux").write_text(f'#!/bin/sh\necho "$(date +%s.%N) $*" >> {home}/tmux-calls.log\n'
+                                   f'case "$*" in\n{cases}esac\nexec {real} "$@"\n')
+    (home / "bin/tmux").chmod(0o755)
+    # Not this shell's own Claude or Orca: their variables would point the test Claude's hooks
+    # (and Orca's) at the pane the script runs in, and set its effort.
+    for name in [n for n in os.environ if n.startswith(("CLAUDE", "ORCA_", "TMUX"))]:
+        del os.environ[name]
+    os.environ["TMUX_TMPDIR"] = str(root)
+    # As VibeConsole's own start of the agent: its hooks name it and read the run's config.
+    env = os.environ | {"XDG_RUNTIME_DIR": str(home / "run"), "XDG_CONFIG_HOME": str(home / ".config"),
+                        "VIBECONSOLE_AGENT": "claude"}
+    subprocess.run(["tmux", "new-session", "-d", "-s", "vibe", "-n", "claude", "-c", str(work), "-x", "160",
+                    "-y", "40", "claude"], env=env, check=True)
+    return [{"name": "claude", "launch": "claude", "window": "claude", "dir": str(work), "octave": 1, "host": "tmux"}]
+
+
+def claude_ready(r, home):
+    """Past Claude's trust question, then one real turn: no hook reports a fresh Claude, its Stop
+    hook says finished. Waits until Live shows claude running."""
+    until("Claude's start", lambda: "trust" in pane().lower() or "❯" in pane(), 60)
+    time.sleep(1)
+    if "trust" in pane().lower():
+        tmux("send-keys", "-t", "=vibe:=claude", "Enter")
+    until("Claude's prompt", lambda: "trust" not in pane().lower() and "❯" in pane(), 60)
+    time.sleep(2)
+    tmux("send-keys", "-t", "=vibe:=claude", "-l", "Reply with the single word: ready")
+    time.sleep(0.5)
+    tmux("send-keys", "-t", "=vibe:=claude", "Enter")
+    state = home / "run/vibeconsole/agent-claude"
+    until("Claude's Stop hook", lambda: state.is_file() and state.read_text() == "finished\n", 90)
+    until("claude running on Live", lambda: any("claude" in l and "NOT RUNNING" not in l and "work" in l
+                                                for l in r.screen()), 15)
