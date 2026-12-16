@@ -12051,11 +12051,34 @@ fn a_driver_switch_waits_drawing_and_answering_keys_then_names_what_it_read_back
         ui.screens
     );
 
+    // v7.9 ticket 326: on 16 Dec a wired controller came back on xone 22 s after its port
+    // was switched on (8 s in the root side, then 14 s here): past the old 10 s, it was
+    // told to replug. Back after 20 s is still Switched.
+    let mut ui = Script {
+        keys: switch(&[Down; 20]).into(),
+        driver: Some("xpad"),
+        switch_works: true,
+        switch_after: Some(Duration::from_secs(20)),
+        ..Default::default()
+    };
+    settings_menu(&mut ui, &path).unwrap();
+    assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+    assert!(
+        (ui.screens.iter()).any(|s| s.contains("Switched: xone holds the controller")),
+        "{:?}",
+        ui.screens.last()
+    );
+    assert!(
+        !ui.screens.iter().any(|s| s.contains("Replug")),
+        "{:?}",
+        ui.screens.last()
+    );
+
     // Never comes back: after the bounded wait, names what it read back; no "Switched".
     // v7.9 ticket 296: the module switch succeeding (the root side's read-back) is not
     // usable input: the result names both stages, and the journal has it.
     let mut ui = Script {
-        keys: switch(&[Down; 10]).into(),
+        keys: switch(&[Down; 30]).into(),
         driver: Some("xpad"),
         switch_works: true,
         switch_after: Some(Duration::from_secs(600)),
@@ -12064,9 +12087,9 @@ fn a_driver_switch_waits_drawing_and_answering_keys_then_names_what_it_read_back
     };
     settings_menu(&mut ui, &path).unwrap();
     assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
-    assert_eq!(waiting(&ui), 10, "a bounded wait");
+    assert_eq!(waiting(&ui), 30, "a bounded wait");
     let result = (ui.screens.iter())
-        .find(|s| s.contains("Asked for xone, but the controller has no input device after 10 s"))
+        .find(|s| s.contains("Asked for xone, but the controller has no input device after 30 s"))
         .unwrap_or_else(|| panic!("{:?}", ui.screens));
     let result = result.split_whitespace().collect::<Vec<_>>().join(" "); // unwrapped
     assert!(
@@ -12075,7 +12098,7 @@ fn a_driver_switch_waits_drawing_and_answering_keys_then_names_what_it_read_back
         "{result}"
     );
     assert!(
-        (ui.journal.iter()).any(|l| l.contains("no input device after 10 s")
+        (ui.journal.iter()).any(|l| l.contains("no input device after 30 s")
             && l.contains("The switch read back: Xbox driver switched to xone.")),
         "{:?}",
         ui.journal

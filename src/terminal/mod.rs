@@ -16361,7 +16361,10 @@ fn profile_menu(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
 }
 
 /// v7.9 ticket 243: how long the driver page waits for the new driver to hold the controller.
-const SWITCH_WAIT: Duration = Duration::from_secs(10);
+/// Ticket 326: 30 s, was 10 s. On 16 Dec a wired controller came back on xone 22 s after its
+/// port was switched on (8 s in the root side's wait, then 14 s here).
+/// ponytail: one measured case; lengthen if a slower controller is seen. Escape stops it.
+const SWITCH_WAIT: Duration = Duration::from_secs(30);
 /// v7 ticket 129: switch the Xbox driver. Confirm first; the switch itself runs as root
 /// through pkexec (`vibeconsole xbox-driver <xpad|xone>`), which asks for the password.
 /// Afterwards it says which driver holds the controller now.
