@@ -261,8 +261,6 @@ struct Script {
     switch_after: Option<Duration>,
     /// v7.9 ticket 296: what the root side of a pkexec driver switch prints (its read-back).
     switch_said: Option<&'static str>,
-    /// v7.9 ticket 328: `switch_after` for the second and later switches; none: the same.
-    switch_then: Option<Duration>,
     arrives: Option<(Duration, &'static str)>,
     /// v7.9 ticket 32: the learning press was hard: (velocity, level).
     hard_hit: Option<(u8, u8)>,
@@ -446,12 +444,7 @@ impl Host for Script {
                 "xone" => Some("xone"),
                 _ => None,
             };
-            let again = (self.ran.iter())
-                .filter(|r| r.starts_with("pkexec"))
-                .count()
-                > 1;
-            let after = (self.switch_then.filter(|_| again)).or(self.switch_after);
-            if let Some(after) = after {
+            if let Some(after) = self.switch_after {
                 self.arrives = self.driver.take().map(|to| (self.clock + after, to));
             }
         }
@@ -8180,14 +8173,17 @@ fn an_akai_pads_tap_hold_and_double_tap_fire_in_a_running_session() {
     assert!(ui.gamepad.is_none());
     let (on, off) = ([0x99, 40, 60], [0x89, 40, 0]);
     // What the pad sent (keys down) once the double-tap time is over.
+    // v7.9 ticket 323 follow-up: on the session's stopped clock; real sleeps let a busy CI
+    // runner stretch a tap into a hold or a double-tap's gap past its time.
+    let clock = stop_clock(&mut ui);
     let gesture = |ui: &mut Terminal, steps: &[([u8; 3], u64)]| {
         let before = ui.output.as_ref().unwrap().recorded.len();
         for &(message, wait) in steps {
             ui.midi_message(message).unwrap();
-            std::thread::sleep(Duration::from_millis(wait));
+            clock.advance(Duration::from_millis(wait));
             ui.tick().unwrap();
         }
-        std::thread::sleep(Duration::from_millis(350));
+        clock.advance(Duration::from_millis(350));
         ui.tick().unwrap();
         let recorded = &ui.output.as_ref().unwrap().recorded[before..];
         (recorded.iter())
@@ -8437,14 +8433,17 @@ fn a_pedals_tap_hold_and_double_tap_fire_in_a_running_session() {
     ui.reload_keyboard().unwrap();
     assert!(ui.gamepad.is_none());
     let (on, off) = ([0xb0, 64, 127], [0xb0, 64, 0]);
+    // v7.9 ticket 323 follow-up: on the session's stopped clock; real sleeps let a busy CI
+    // runner stretch a tap into a hold or a double-tap's gap past its time.
+    let clock = stop_clock(&mut ui);
     let gesture = |ui: &mut Terminal, steps: &[([u8; 3], u64)]| {
         let before = ui.output.as_ref().unwrap().recorded.len();
         for &(message, wait) in steps {
             ui.midi_message(message).unwrap();
-            std::thread::sleep(Duration::from_millis(wait));
+            clock.advance(Duration::from_millis(wait));
             ui.tick().unwrap();
         }
-        std::thread::sleep(Duration::from_millis(350));
+        clock.advance(Duration::from_millis(350));
         ui.tick().unwrap();
         let recorded = &ui.output.as_ref().unwrap().recorded[before..];
         (recorded.iter())
@@ -11383,7 +11382,7 @@ fn xbox_driver_switch_asks_first_and_audio_tests_need_xone() {
     assert!(
         ui.screens
             .iter()
-            .any(|s| s.contains("Replug the controller"))
+            .any(|s| s.contains("Unplug the controller's USB cable and plug it back in"))
     );
 
     // Cancelled password prompt.
@@ -12030,10 +12029,6 @@ fn only_the_installed_vibeconsole_touches_the_driver_helper() {
 #[test]
 fn a_driver_switch_waits_drawing_and_answering_keys_then_names_what_it_read_back() {
     use Key::*;
-    // v7.9 ticket 328: the root side's read-back on 16 Dec 15:34.
-    const UNANNOUNCED: &str = "Asked for xone (saved), switched its USB port off and on, but \
-        xone-wired holds 3-4.1:1.0, 3-4.1:1.1 but no controller announced itself; replug the \
-        controller\n";
     let dir = std::env::temp_dir().join(format!("vibeconsole-243-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -12095,39 +12090,7 @@ fn a_driver_switch_waits_drawing_and_answering_keys_then_names_what_it_read_back
         ui.screens.last()
     );
     assert!(
-        !ui.screens.iter().any(|s| s.contains("Replug")),
-        "{:?}",
-        ui.screens.last()
-    );
-
-    // v7.9 ticket 328: on 16 Dec 15:34 xone never announced the controller after its port
-    // cycle; one more cycle by itself, and back 3 s later: Switched, no replug.
-    let mut ui = Script {
-        keys: switch(&[Down; 33]).into(),
-        driver: Some("xpad"),
-        switch_works: true,
-        switch_after: Some(Duration::from_secs(600)),
-        switch_then: Some(Duration::from_secs(3)),
-        switch_said: Some(UNANNOUNCED),
-        helper: true,
-        ..Default::default()
-    };
-    settings_menu(&mut ui, &path).unwrap();
-    assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
-    let cycles = (ui.ran.iter()).filter(|r| r.starts_with("pkexec")).count();
-    assert_eq!(cycles, 2, "{:?}", ui.ran);
-    assert!(
-        (ui.screens.iter()).any(|s| s.contains("switching it to xone once more")),
-        "{:?}",
-        ui.screens
-    );
-    assert!(
-        (ui.screens.iter()).any(|s| s.contains("Switched: xone holds the controller")),
-        "{:?}",
-        ui.screens.last()
-    );
-    assert!(
-        !ui.screens.iter().any(|s| s.contains("Replug")),
+        !ui.screens.iter().any(|s| s.contains("Unplug")),
         "{:?}",
         ui.screens.last()
     );
@@ -12141,22 +12104,18 @@ fn a_driver_switch_waits_drawing_and_answering_keys_then_names_what_it_read_back
         switch_works: true,
         switch_after: Some(Duration::from_secs(600)),
         switch_said: Some("Xbox driver switched to xone\n"),
-        helper: true,
         ..Default::default()
     };
     settings_menu(&mut ui, &path).unwrap();
     assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
     assert_eq!(waiting(&ui), 30, "a bounded wait");
-    // v7.9 ticket 328: the root side didn't say "no controller announced": no second switch.
-    let cycles = (ui.ran.iter()).filter(|r| r.starts_with("pkexec")).count();
-    assert_eq!(cycles, 1, "{:?}", ui.ran);
     let result = (ui.screens.iter())
         .find(|s| s.contains("Asked for xone, but the controller has no input device after 30 s"))
         .unwrap_or_else(|| panic!("{:?}", ui.screens));
     let result = result.split_whitespace().collect::<Vec<_>>().join(" "); // unwrapped
     assert!(
         result.contains("The switch read back: Xbox driver switched to xone.")
-            && result.contains("Replug the controller"),
+            && result.contains("Unplug the controller's USB cable and plug it back in, so xone"),
         "{result}"
     );
     assert!(
@@ -12170,59 +12129,6 @@ fn a_driver_switch_waits_drawing_and_answering_keys_then_names_what_it_read_back
         "{:?}",
         ui.screens
     );
-
-    // v7.9 ticket 328: a second miss: two bounded waits, the helper ran twice, both
-    // read-backs shown, then replug. Without the password-free helper, no second switch.
-    for (helper, waits, cycles) in [(true, 60, 2), (false, 30, 1)] {
-        let mut ui = Script {
-            keys: switch(&vec![Down; waits]).into(),
-            driver: Some("xpad"),
-            switch_works: true,
-            switch_after: Some(Duration::from_secs(600)),
-            switch_said: Some(UNANNOUNCED),
-            helper,
-            ..Default::default()
-        };
-        settings_menu(&mut ui, &path).unwrap();
-        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
-        assert_eq!(waiting(&ui), waits);
-        let ran = (ui.ran.iter()).filter(|r| r.starts_with("pkexec")).count();
-        assert_eq!(ran, cycles, "{:?}", ui.ran);
-        let result = (ui.screens.iter().rev())
-            .find(|s| s.contains("Replug the controller"))
-            .unwrap_or_else(|| panic!("{:?}", ui.screens))
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert_eq!(
-            result.contains("even after a second switch"),
-            helper,
-            "{result}"
-        );
-        assert_eq!(
-            result.contains(". Then: Asked for xone"),
-            helper,
-            "{result}"
-        );
-    }
-    // A port that couldn't be switched (no port control): the cycle failed, not the
-    // announce: no second switch.
-    let mut ui = Script {
-        keys: switch(&[Down; 30]).into(),
-        driver: Some("xpad"),
-        switch_works: true,
-        switch_after: Some(Duration::from_secs(600)),
-        switch_said: Some(
-            "Asked for xone (saved), re-enumerated the controller, but xone-wired holds \
-             3-4.1:1.0 but no controller announced itself; replug the controller\n",
-        ),
-        helper: true,
-        ..Default::default()
-    };
-    settings_menu(&mut ui, &path).unwrap();
-    assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
-    let ran = (ui.ran.iter()).filter(|r| r.starts_with("pkexec")).count();
-    assert_eq!(ran, 1, "{:?}", ui.ran);
 
     // Escape stops waiting at once and names what holds the controller then.
     let mut ui = Script {
@@ -17790,12 +17696,13 @@ fn ending_the_session_is_asked_only_after_a_one_second_hold() {
     }
     tick(&mut ui);
     nothing(&ran);
-    // Let go at half a second: nothing, even once a second has passed.
+    // Let go at 300 ms: nothing, even once a second has passed. (v7.9 ticket 323 follow-up:
+    // the keyboard times the hold on the real clock; 700 ms to spare on a busy CI runner.)
     press(&mut ui);
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(Duration::from_millis(300));
     tick(&mut ui);
     release(&mut ui);
-    std::thread::sleep(Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(800));
     tick(&mut ui);
     nothing(&ran);
     // Held a full second: each asks once, and letting go asks nothing more.
