@@ -16555,6 +16555,28 @@ fn switch_and_read_back(ui: &mut impl Ui, driver: &str) -> Result<String> {
     ui.journal_line(&format!("Xbox driver switch to {driver}: {outcome}"));
     result
 }
+/// v7.9 ticket 243: up to [`SWITCH_WAIT`] for `driver` to hold the controller, drawing and
+/// reading keys: what holds it then, how long it waited, and whether Escape stopped it.
+fn wait_for_driver(ui: &mut impl Ui, driver: &str) -> Result<(Option<String>, Duration, bool)> {
+    let start = ui.clock();
+    loop {
+        let found = ui.xbox_link().1;
+        let waited = ui.clock().saturating_sub(start);
+        if found.as_deref() == Some(driver) || waited >= SWITCH_WAIT {
+            return Ok((found, waited, false));
+        }
+        ui.draw(&format!(
+            "Switching to {driver}: waiting for {driver} to pick up the controller \
+             ({} s of {} s; now: {}).\nEscape stops waiting; the switch itself is done.",
+            waited.as_secs(),
+            SWITCH_WAIT.as_secs(),
+            found.as_deref().unwrap_or("no controller"),
+        ))?;
+        if ui.key()? == Some(Key::Escape) {
+            return Ok((ui.xbox_link().1, ui.clock().saturating_sub(start), true));
+        }
+    }
+}
 fn run_and_read_back(ui: &mut impl Ui, driver: &str) -> Result<String> {
     let exe = std::env::current_exe()?;
     let exe = exe
@@ -16576,12 +16598,15 @@ fn run_and_read_back(ui: &mut impl Ui, driver: &str) -> Result<String> {
         "Xbox driver switch to {driver}: starting pkexec{how}"
     ));
     // v7.9 ticket 244: once set up, pkexec runs the root-owned helper with no password.
-    let result = if helper {
-        let helper = crate::gamepad::driver_helper_path();
-        ui.run(&["pkexec", &helper.to_string_lossy(), driver])
-    } else {
-        ui.run(&["pkexec", &exe, "xbox-driver", driver])
+    let switch = |ui: &mut dyn FnMut(&[&str]) -> Result<String>| {
+        if helper {
+            let helper = crate::gamepad::driver_helper_path();
+            ui(&["pkexec", &helper.to_string_lossy(), driver])
+        } else {
+            ui(&["pkexec", &exe, "xbox-driver", driver])
+        }
     };
+    let result = switch(&mut |args| ui.run(args));
     let message = match result {
         Err(error) => format!(
             "Not switched: {}",
@@ -16594,24 +16619,46 @@ fn run_and_read_back(ui: &mut impl Ui, driver: &str) -> Result<String> {
         Ok(said) => {
             // v7.9 ticket 243: the controller leaves and may come back on the new driver; the
             // page keeps drawing and reading keys (the session's tick runs in `key`) meanwhile.
-            let start = ui.clock();
-            let (found, waited) = loop {
-                let found = ui.xbox_link().1;
-                let waited = ui.clock().saturating_sub(start);
-                if found.as_deref() == Some(driver) || waited >= SWITCH_WAIT {
-                    break (found, waited);
+            let (mut found, mut waited, escaped) = wait_for_driver(ui, driver)?;
+            // v7.9 ticket 328: xone may never announce the controller after its port cycle
+            // (16 Dec 15:34). When the root side said exactly that (its port cycled, xone holds
+            // the interfaces, no controller announced), the same switch once more
+            // re-enumerates and cycles the port again, by itself; never when the port control
+            // itself failed. Only through the password-free helper (no second password
+            // prompt); the root side rechecks the link itself (a dongle in use is refused there).
+            let mut said = said;
+            let mut again = String::new();
+            if driver == "xone"
+                && found.is_none()
+                && !escaped
+                && helper
+                && said.contains("switched its USB port off and on, but")
+                && said.contains("no controller announced itself")
+                // Rechecked right before it, as before the first switch: nothing came since.
+                && ui.xbox_link() == (None, None)
+            {
+                ui.draw(
+                    "xone didn't pick up the controller: switching it to xone once more (its \
+                     USB port may be switched off and on again)… The controller disconnects \
+                     again.",
+                )?;
+                ui.journal_line(&format!(
+                    "Xbox driver switch to {driver}: no input device after {} s; switching once \
+                     more",
+                    waited.as_secs()
+                ));
+                match switch(&mut |args| ui.run(args)) {
+                    Ok(second) => {
+                        again = ", even after a second switch,".into();
+                        said = format!("{}. Then: {second}", said.trim().trim_end_matches('.'));
+                        (found, waited, _) = wait_for_driver(ui, driver)?;
+                    }
+                    // E.g. the USB dongle in use: the root side refuses; the first switch stands.
+                    Err(e) => {
+                        again = format!(" (a second switch was refused: {e}; the first stands)")
+                    }
                 }
-                ui.draw(&format!(
-                    "Switching to {driver}: waiting for {driver} to pick up the controller \
-                     ({} s of {} s; now: {}).\nEscape stops waiting; the switch itself is done.",
-                    waited.as_secs(),
-                    SWITCH_WAIT.as_secs(),
-                    found.as_deref().unwrap_or("no controller"),
-                ))?;
-                if ui.key()? == Some(Key::Escape) {
-                    break (ui.xbox_link().1, ui.clock().saturating_sub(start));
-                }
-            };
+            }
             // v7.9 ticket 296: the driver is read from the controller's input device, so
             // none means no usable input yet, whatever the module switch itself reported.
             let holds = match found {
@@ -16629,7 +16676,7 @@ fn run_and_read_back(ui: &mut impl Ui, driver: &str) -> Result<String> {
                     format!("Switched: {driver} holds the controller (read back from the system).")
                 }
                 Some(holds) => format!(
-                    "Asked for {driver}, but {holds} after {} s (read back from the \
+                    "Asked for {driver}, but {holds} after {} s{again} (read back from the \
                      system).{said} Replug the controller so {driver} picks it up.",
                     waited.as_secs()
                 ),
