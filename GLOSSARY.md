@@ -5,8 +5,12 @@ VibeConsole turns MIDI pads, keys and knobs and an Xbox controller into desktop 
 ## Devices and where mappings live
 
 **Device**:
-A controller VibeConsole reads: the Akai MPK mini, another MIDI device, or the Xbox controller.
+A controller VibeConsole reads: the Akai MPK mini, another MIDI device, the Xbox controller, or a button device.
 _Avoid_: Gamepad, hardware, controller (for a MIDI device)
+
+**Button device**:
+A numpad, pedal, macro pad or presenter VibeConsole takes over from the desktop, up to 4, each key a control.
+_Avoid_: Macro pad (one kind of button device)
 
 **Program**:
 A numbered set of mappings on the Akai or the Xbox controller, in slots 1 to 8, which may belong to a project. Akai slot 8 is the piano. Other MIDI devices have no programs.
@@ -17,7 +21,7 @@ On the Xbox controller, one of up to 8 sets of mappings inside a program, chosen
 _Avoid_: Page, shift
 
 **Context**:
-Where a mapping applies: shared by all Akai programs, one Akai program, one other MIDI device, or one Xbox program and layer.
+Where a mapping applies: shared by all Akai programs, one Akai program, one other MIDI device, one Xbox program and layer, the Xbox answer layer, or the button devices.
 _Avoid_: Context number, mode
 
 **Shared mappings**:
@@ -81,7 +85,7 @@ Where an agent lives: tmux, Orca, herdr or a Codex app-server.
 _Avoid_: Backend, provider
 
 **Agent state**:
-What an agent is doing, one value per agent read by every page and light: needs a decision, needs input, thinking, finished, idle, not running or unknown.
+What an agent is doing, one value per agent read by every page and light: needs a decision, needs input, thinking, finished, idle, not running, in another folder or unknown.
 _Avoid_: Status (alone), agent mode
 
 **Hook report**:
