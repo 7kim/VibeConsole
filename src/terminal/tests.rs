@@ -16342,6 +16342,95 @@ fn effort_knob_sends_the_level_it_rests_on_once() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v7.9 ticket 329: ❚❚ Pause then ▶ Resume keeps the Effort knob's last sent level (the
+/// user's choice): a touch at it sends nothing; a level it was turned to while paused sends
+/// once it rests there after Resume, never by itself during the pause. A real reconnect
+/// (the Akai gone and back) still starts the knob fresh (ticket 297).
+#[test]
+fn resume_keeps_the_knobs_last_sent_level() {
+    use crate::actions::{Action, EFFORTS};
+    let dir = std::env::temp_dir().join(format!("vibeconsole-effort-329-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    let knob = Control {
+        message: crate::Message::Cc,
+        channel: 1,
+        id: 70,
+        direction: 1,
+    };
+    let effort = Action::AgentKnob {
+        agent: "claude".into(),
+        slash: "effort".into(),
+        choices: EFFORTS.iter().map(|e| e.to_string()).collect(),
+    };
+    let mapping = Mapping::new_action(knob, mappings::Input::Knob { step: 4 }, effort).unwrap();
+    mappings::save(&path, &[mapping]).unwrap();
+    let mut ui = Terminal::open_mode(&path, true).unwrap();
+    let (sent, ran) = std::sync::mpsc::channel();
+    ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
+        let Action::PromptOwn { file, text, .. } = action else {
+            panic!("{action:?}");
+        };
+        sent.send(text.clone()).unwrap();
+        Ok(format!("Prompt {file} sent to claude"))
+    });
+    let saved = mappings::load_config(&path).unwrap().mappings;
+    ui.run_mappings = ui.context_mappings(&saved);
+    ui.motion = crate::motion::Motion::new(&ui.run_mappings).unwrap();
+    // The Akai's values through the session's MIDI path, each followed by ticks' settles
+    // (the knob rests well past `SETTLE`).
+    let turn = |ui: &mut Terminal, values: &[u8]| {
+        for &value in values {
+            ui.midi_message([0xb0, 70, value]).unwrap();
+        }
+        std::thread::sleep(crate::motion::SETTLE + Duration::from_millis(50));
+        for dialed in ui.motion.settle(Instant::now()) {
+            ui.dialed(dialed);
+        }
+    };
+    let typed = |ui: &mut Terminal| {
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut lines = Vec::new();
+        while Instant::now() < deadline {
+            lines.extend(ran.try_iter());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ui.take_results();
+        lines
+    };
+    ui.agent_states = vec![("claude".into(), "w".into(), AgentState::Finished)];
+    turn(&mut ui, &[127]);
+    assert_eq!(typed(&mut ui), ["/effort max"]);
+    // Pause, Resume (its reconnect), a touch at max: nothing.
+    ui.suspend().unwrap();
+    ui.suspended = false; // as Resume does, before its reconnect
+    ui.prepare_connection().unwrap();
+    turn(&mut ui, &[124]);
+    assert_eq!(typed(&mut ui), Vec::<String>::new(), "max isn't sent again");
+    // Turned to low while paused: nothing then; after Resume, low once it rests there.
+    ui.suspend().unwrap();
+    turn(&mut ui, &[0]);
+    assert_eq!(typed(&mut ui), Vec::<String>::new(), "nothing while paused");
+    ui.suspended = false; // as Resume does, before its reconnect
+    ui.prepare_connection().unwrap();
+    turn(&mut ui, &[1]);
+    assert_eq!(typed(&mut ui), ["/effort low"], "the level it was moved to");
+    turn(&mut ui, &[2]);
+    assert_eq!(typed(&mut ui), Vec::<String>::new(), "once");
+    // The Akai unplugged and back: the knob starts fresh, its next rest sends.
+    ui.input_lost("MIDI input: device disconnected".into());
+    ui.suspended = false; // as Resume does, before its reconnect
+    ui.prepare_connection().unwrap();
+    turn(&mut ui, &[3]);
+    assert_eq!(
+        typed(&mut ui),
+        ["/effort low"],
+        "a real reconnect starts fresh"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.9 tickets 183 and 184: a settled Effort knob's finished notice says what it typed
 /// ("/effort high sent to claude", "… in Orca"), never the inline prompt's wording, which a
 /// sequence step's own text keeps. An idle tmux agent gets the line only while its window
@@ -29467,8 +29556,8 @@ fn a_failed_or_cancelled_knob_line_is_sent_again_on_the_next_touch() {
         "the touch after a pause"
     );
     // v7.9 ticket 327: max, pasted when a transition (Esc, focus, profile) cancels it: its
-    // Enter followed, so it was sent; the next touch at max sends nothing. (A pause ends in
-    // Resume's reconnect, which starts the knobs fresh: ticket 297.)
+    // Enter followed, so it was sent; the next touch at max sends nothing. (Resume keeps
+    // the sent level: ticket 329.)
     plan.lock().unwrap().push_back("pasted, then cancelled");
     turn(&mut ui, &[127, 127, 127, 127]);
     let deadline = Instant::now() + Duration::from_secs(2);

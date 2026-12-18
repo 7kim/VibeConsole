@@ -5513,7 +5513,7 @@ impl Terminal {
             pad.stop_rumble();
             pad.cancel_trigger_pulls();
         }
-        self.motion = crate::motion::Motion::default();
+        self.motion.pause(); // v7.9 ticket 329: Resume keeps each knob's sent level
         // Every step runs even after one fails, so owned feedback is always restored; the
         // first error is returned.
         let mut first: Result<()> = Ok(());
@@ -10518,8 +10518,9 @@ Changing musical settings while running is unsupported.",
                 output.keyboard.resume();
             }
         }
-        // v7.9 ticket 297: a reconnected knob's position is unknown again; its next rest sends.
-        self.motion = crate::motion::Motion::new(&self.run_mappings)?;
+        // v7.9 ticket 329: Resume keeps each knob's sent level; after `input_lost` (ticket
+        // 297) the motion was reset, so a reconnected knob's next rest sends.
+        self.motion.renew(&self.run_mappings)?;
         self.connecting = false;
         self.error = if !self.context_verified {
             "Reconnected but preset/input calibration is unverified; select /prog-select and confirm the matching preset before resuming.".into()
@@ -10544,6 +10545,9 @@ Changing musical settings while running is unsupported.",
         self.program_snapshot = None;
         let cleanup = self.suspend();
         self.suspended = true;
+        // v7.9 ticket 297: the device went away; whether the agent's level changed meanwhile
+        // can't be known, so the knobs start fresh.
+        self.motion = crate::motion::Motion::default();
         self.error = format!(
             "{error}{}; hardware restoration unavailable on disconnected device",
             cleanup

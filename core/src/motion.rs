@@ -117,6 +117,8 @@ struct State {
 pub struct Motion {
     states: Vec<State>,
     dials: Vec<Dial>,
+    /// v7.9 ticket 329: paused, knobs read nothing; their sent levels are kept for Resume.
+    paused: bool,
 }
 
 impl Motion {
@@ -166,13 +168,20 @@ impl Motion {
                 });
             }
         }
-        Ok(Self { states, dials })
+        Ok(Self {
+            states,
+            dials,
+            paused: false,
+        })
     }
 
     /// Feed a MIDI message to choice/value knobs; value changes are returned as writes.
     pub fn dial(&mut self, bytes: [u8; 3], now: Instant) -> Vec<Dialed> {
         let [status, id, raw] = bytes;
         let mut out = Vec::new();
+        if self.paused {
+            return out;
+        }
         for dial in &mut self.dials {
             let control = dial.control;
             if status & 0xf0 != 0xb0 || control.channel != (status & 15) + 1 || control.id != id {
@@ -249,6 +258,9 @@ impl Motion {
     /// Choice prompts whose knob has rested in a new zone for `SETTLE`.
     pub fn settle(&mut self, now: Instant) -> Vec<Dialed> {
         let mut out = Vec::new();
+        if self.paused {
+            return out;
+        }
         for dial in &mut self.dials {
             let Some(rest) = dial.rest.as_mut().filter(|r| !r.tried) else {
                 continue;
@@ -313,6 +325,18 @@ impl Motion {
                 });
             }
         }
+    }
+
+    /// v7.9 ticket 329: ❚❚ Pause. Held motion is dropped and knobs read nothing until
+    /// `renew` (Resume); each knob keeps the level it sent, so a touch there after Resume
+    /// sends nothing, while a level it was turned to meanwhile sends once it rests there.
+    pub fn pause(&mut self) {
+        self.states.clear();
+        for dial in &mut self.dials {
+            dial.at = None; // where it is now is unknown; its next rest decides
+            dial.rest = dial.rest.filter(|r| r.tried);
+        }
+        self.paused = true;
     }
 
     /// v7.9 ticket 297: rebuilt at a transition, a knob whose mapping is unchanged keeps what
