@@ -9,7 +9,7 @@ You were opened in a clone of https://github.com/7kim/vibeconsole (in `~/.local/
 
 ## The code
 
-- `src/` is the terminal app: `terminal.rs` (the ten tabs, menus, every Ask), `runtime.rs` (doctor, login service, skills install), `main.rs` (commands).
+- `src/` is the terminal app: `terminal/` (`mod.rs`: the ten tabs, menus, every Ask; `tests.rs`: the scripted menu tests), `runtime.rs` (doctor, login service, skills install), `main.rs` (commands).
 - `core/src/` is the library: `mappings.rs` (config format, validation, AI reply checks), `actions.rs` (every action and its dispatcher), `keyboard.rs` (pads and key output), `status.rs` (agent states and lights), `gamepad.rs` (Xbox), `feedback.rs` (Akai lights).
 - `.claude/skills/` holds the VibeConsole skills; `AGENTS.md` holds the project's rules (`CLAUDE.md` imports it and adds Claude's own parts).
 

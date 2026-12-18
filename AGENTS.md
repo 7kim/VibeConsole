@@ -26,7 +26,7 @@ Claude and Codex both read this file; Claude's `CLAUDE.md` imports it and adds o
 - Device-specific messages only through the spec's controller-write and restoration gates. Hardware feedback
   (pad lights, octave, tempo) only on a verified program, restored on exit or failure.
 - Report hardware and desktop effects only when seen. A build or simulated test isn't a pass; an emulator run
-  showing every box of a developer test is (agreed 25 Nov 2026). Record unsupported or inconclusive results honestly.
+  showing every box of a developer test is. Record unsupported or inconclusive results honestly.
 - Release held keys before every transition (start, pause, resume, reconnect, program change, quit, error).
   A pad fires on the first note-on after a transition: queued MIDI is drained during it, a release without a
   seen press is ignored, and nothing replays.
