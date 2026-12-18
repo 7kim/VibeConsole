@@ -46,10 +46,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
-  # Clippy warnings allowed in the workspace (16 on master on 13 Dec 2026, all in app code).
-  # Lower it as they're fixed; switch clippy to -D warnings when it reaches 0.
-  # See .github/scripts/clippy-budget.sh.
-  CLIPPY_WARNING_BUDGET: "16"
 
 jobs:
   fmt:
@@ -79,7 +75,7 @@ jobs:
           components: clippy
       # Fails on clippy's deny-level lints (likely bugs); warnings show in the log.
       - run: cargo clippy --locked --workspace --all-targets
-      # Fails only if there are more warnings than the budget above (a ratchet).
+      # Fails only if there are more warnings than the budget in Cargo.toml (a ratchet).
       - run: .github/scripts/clippy-budget.sh
 
   test:

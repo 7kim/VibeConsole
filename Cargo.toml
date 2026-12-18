@@ -8,6 +8,12 @@ license = "MIT"
 members = [".", "core"]
 default-members = [".", "core"]
 
+# Clippy warnings allowed in the workspace (16 on 13 Dec 2026, all in app code). The one place
+# for CI (.github/scripts/clippy-budget.sh) and cargo-gate. Lower it as they're fixed; switch
+# clippy to -D warnings when it reaches 0.
+[workspace.metadata.clippy]
+warning_budget = 16
+
 [dependencies]
 vibeconsole-core = { path = "core" }
 evdev = "0.13.2"

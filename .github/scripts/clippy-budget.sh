@@ -2,12 +2,16 @@
 # Clippy warning budget for CI (a ratchet, not -D warnings yet).
 # Master had 16 clippy warnings on 13 Dec 2026, all in app code (lib + bin); test code was
 # cleared to 0 in ticket 314. CI fails when the workspace (app and test code) has MORE
-# warnings than CLIPPY_WARNING_BUDGET, so no new warning lands, and asks to lower the budget
-# when there are fewer. Clippy's deny-level lints fail the earlier clippy step.
-# Run locally: CLIPPY_WARNING_BUDGET=16 .github/scripts/clippy-budget.sh
+# warnings than warning_budget in Cargo.toml ([workspace.metadata.clippy]), so no new warning
+# lands, and asks to lower the budget when there are fewer. Clippy's deny-level lints fail the earlier clippy step.
+# Run locally: .github/scripts/clippy-budget.sh (cargo-gate checks the same budget)
 set -euo pipefail
 
-budget="${CLIPPY_WARNING_BUDGET:?set CLIPPY_WARNING_BUDGET}"
+budget="$(cargo metadata --no-deps --format-version 1 | jq '.metadata.clippy.warning_budget')"
+if ! [[ "$budget" =~ ^[0-9]+$ ]]; then
+  echo "::error title=Clippy budget::No usable warning_budget under [workspace.metadata.clippy] in Cargo.toml (read: $budget)."
+  exit 1
+fi
 
 # One line per distinct warning (lint code and primary span), so a warning shared by the
 # bin and its test build counts once.
@@ -47,5 +51,5 @@ if [ "$all_count" -gt "$budget" ]; then
   exit 1
 fi
 if [ "$all_count" -lt "$budget" ]; then
-  echo "::notice title=Clippy budget::Down to $all_count clippy warnings. Lower CLIPPY_WARNING_BUDGET in .github/workflows/ci.yml to $all_count to lock that in."
+  echo "::notice title=Clippy budget::Down to $all_count clippy warnings. Lower warning_budget in Cargo.toml to $all_count to lock that in."
 fi
