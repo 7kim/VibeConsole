@@ -180,7 +180,7 @@ struct Script {
     lookup: (String, Option<PathBuf>, Option<PathBuf>),
     keys: VecDeque<Key>,
     pads: VecDeque<Control>,
-    /// v7.9 ticket 41: a button device is added (Learn a button-device key is offered).
+    /// v7.9 ticket 41: a button device is added (Learn a numpad or button key is offered).
     button_devices: bool,
     recordings: VecDeque<Result<Vec<crate::actions::Step>>>,
     screens: Vec<String>,
@@ -10078,6 +10078,56 @@ fn learning_an_xbox_button_asks_its_layer_first_and_replaces_only_that_layer() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn configure_adds_a_numpad_and_learns_seven() {
+    use evdev::KeyCode;
+    use vibeconsole_core::button_devices::stand_in::Fixture;
+    let (dir, mut ui, _ran, _) = configure_session("add-numpad");
+    let path = dir.join("mappings.tsv");
+    let pad = Fixture::new("USB Numpad", "usb", "pad", false);
+    let keyboard = Fixture::new("Keyboard", "other", "kbd", true);
+    let devices = (pad.clone(), keyboard.clone());
+    ui.button_source = Box::new(move || Ok(vec![devices.0.open(), devices.1.open()]));
+    ui.script = Some(Play {
+        focus: Some(ui.own_title.clone()),
+        steps: [
+            Step::Key(Key::Up),
+            Step::Key(Key::Enter),
+            Step::DeviceTap(pad.clone(), KeyCode::KEY_KP7),
+            Step::DeviceTap(keyboard, KeyCode::KEY_ENTER),
+            Step::DeviceTap(pad.clone(), KeyCode::KEY_KP7),
+            Step::Key(Key::Escape),
+            Step::Key(Key::Up), // Learn remains available beside Add.
+            Step::Key(Key::Up),
+            Step::Key(Key::Enter),
+            Step::Key(Key::Escape), // Cancel adding a second device.
+            Step::Key(Key::Escape),
+        ]
+        .into(),
+        ..Default::default()
+    });
+    let mut current = mappings::load_config(&path).unwrap().mappings;
+    ui.configure(&path, &mut current).unwrap();
+    let screens = &ui.script.as_ref().unwrap().screens;
+    assert!(screens[0].contains("Add a numpad"), "{}", screens[0]);
+    assert!(screens.iter().any(|s| s.contains("Add USB Numpad")));
+    assert!(
+        screens
+            .iter()
+            .any(|s| s.contains("Learn a numpad") && s.contains("> Add a numpad"))
+    );
+    assert!(
+        screens
+            .iter()
+            .any(|s| s.contains("Numpad 7: which gesture?"))
+    );
+    assert_eq!(
+        mappings::load_config(&path).unwrap().button_devices,
+        [pad.identity]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.9 ticket 41: a button-device key is learned with its gesture and saved beside every
 /// program, in Default only.
 #[test]
@@ -10092,7 +10142,7 @@ fn learning_a_button_device_key_saves_its_hold() {
     config.button_devices.push(pad.identity);
     mappings::save_config(&path, &config).unwrap();
     let kp7 = Control::key(0, evdev::KeyCode::KEY_KP7.0);
-    let mut keys = vec![Up, Enter, Down, Enter]; // Learn a button-device key, its hold
+    let mut keys = vec![Up, Enter, Down, Enter]; // Learn a numpad or button key, its hold
     keys.extend([Down, Down, Enter, Down, Down, Enter]); // Music & Sound, Output mute
     keys.extend([Enter, Enter, Tab, Tab, Enter]); // fire when, save, finish
     let mut ui = Script {
@@ -10104,7 +10154,10 @@ fn learning_a_button_device_key_saves_its_hold() {
     let mut current = Vec::new();
     configure(&mut ui, &path, &mut current).unwrap();
     let screens = ui.screens.join("\n----\n");
-    assert!(screens.contains("> Learn a button-device key"), "{screens}");
+    assert!(
+        screens.contains("> Learn a numpad or button key"),
+        "{screens}"
+    );
     assert!(screens.contains("Numpad 7: which gesture?"), "{screens}");
     let saved = mappings::load_config(&path).unwrap().mappings;
     let hold = crate::gamepad::with_press(kp7, crate::gamepad::Press::Hold);
@@ -10114,7 +10167,7 @@ fn learning_a_button_device_key_saves_its_hold() {
             && m.action == crate::actions::Action::OutputMute),
         "{saved:?}\n{screens}"
     );
-    ui.keys = [Up, Enter, Enter, Escape].into(); // Learn a button-device key in a profile
+    ui.keys = [Up, Enter, Enter, Escape].into(); // Learn a numpad or button key in a profile
     ui.screens.clear();
     configure_for(&mut ui, &path, &mut current, Some("Editor")).unwrap();
     assert!(ui.screens.join("\n").contains("set in Default only"));
@@ -27472,6 +27525,10 @@ pub(super) enum Step {
     /// v7.9 ticket 57: the stand-in controller's button pressed and let go; the session's
     /// next tick reads both.
     XboxTap(Control),
+    DeviceTap(
+        vibeconsole_core::button_devices::stand_in::Fixture,
+        evdev::KeyCode,
+    ),
     XboxEdges(Vec<(Control, bool)>, Duration),
     /// v7.9 ticket 211: reading the MIDI input fails ("device disconnected"), as `tick`
     /// meets an unplugged device; it stays gone until `MidiBack`.
@@ -27584,6 +27641,11 @@ impl Terminal {
                 for (button, down) in edges {
                     pad.stand_in_button(button, down);
                 }
+                Ok(None)
+            }
+            Step::DeviceTap(device, key) => {
+                device.key(key, true);
+                device.key(key, false);
                 Ok(None)
             }
             Step::XboxTap(button) => {
@@ -27988,7 +28050,7 @@ fn configure_follows_a_held_save_it_made() {
     keys.extend([Down, Down, Down, Enter]); // Save these steps by name
     keys.extend([Character(b'c'), Character(b't'), Character(b'l'), Enter]);
     keys.extend([Down, Enter, Down, Enter, Enter]); // Replace, Hold every pad that runs it, Back
-    keys.extend([Up, Enter, Escape, Up, Enter]); // Cancel (pad B), back, Finish
+    keys.extend([Up, Enter, Escape, Tab, Tab, Enter]); // Cancel (pad B), back, Finish
     steps.extend(keys.into_iter().map(Step::Key));
     ui.script = Some(Play {
         steps: steps.into(),
@@ -28064,7 +28126,7 @@ fn configure_refuses_a_save_over_an_outside_change() {
     keys.extend([Character(b'c'), Character(b't'), Character(b'l'), Enter]);
     keys.extend([Down, Enter, Down, Enter]); // Replace, Hold every pad that runs it
     keys.push(Enter); // Back on "Not saved"
-    keys.extend([Up, Enter, Escape, Up, Enter]); // Cancel (pad B), back, Finish
+    keys.extend([Up, Enter, Escape, Tab, Tab, Enter]); // Cancel (pad B), back, Finish
     steps.extend(keys.into_iter().map(Step::Key));
     ui.script = Some(Play {
         steps: steps.into(),

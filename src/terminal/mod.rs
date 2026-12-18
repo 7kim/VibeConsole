@@ -400,11 +400,14 @@ trait Devices {
     fn xbox_connected(&self) -> bool {
         false
     }
-    /// v7.9 ticket 41: whether a button device is added (Configure then offers its keys).
+    /// v7.9 ticket 41: whether Configure can learn a key without first adding a device.
     fn button_devices_added(&self) -> bool {
         false
     }
-    /// v7.9 ticket 41: "Learn a button-device key": a key pressed and let go on an added device.
+    fn enroll_button_device(&mut self, _path: &Path) -> Result<bool> {
+        Ok(false)
+    }
+    /// v7.9 ticket 41: "Learn a numpad or button key": a key pressed and let go on an added device.
     fn learn_key(&mut self) -> Result<Option<Control>> {
         self.learn()
     }
@@ -7908,7 +7911,7 @@ impl Terminal {
             return Ok(None);
         }
         self.draw(
-            "Learn a button-device key\nPress a key on an added button device. Esc cancels.",
+            "Learn a numpad or button key\nPress a key on an added button device. Esc cancels.",
         )?;
         let deadline = Instant::now() + Duration::from_secs(45);
         let mut pressed = None;
@@ -11382,6 +11385,11 @@ impl Devices for Terminal {
     }
     fn button_devices_added(&self) -> bool {
         !self.approved_buttons.is_empty()
+    }
+    fn enroll_button_device(&mut self, path: &Path) -> Result<bool> {
+        let before = self.approved_buttons.len();
+        self.add_button_device(path)?;
+        Ok(self.approved_buttons.len() > before)
     }
     fn learn_key(&mut self) -> Result<Option<Control>> {
         self.detecting(Terminal::learn_device_key)
@@ -21267,11 +21275,15 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
         "Edit saved assignment",
         "Remove saved assignment",
         "Finish",
-        "Learn a button-device key",
+        "Add a numpad or button device",
+        "Learn a numpad or button key",
     ];
-    // v7.9 ticket 41: offered once a button device is added, after Finish so the rest keep
-    // their places.
-    let count = if ui.button_devices_added() { 9 } else { 8 };
+    let added = ui.button_devices_added();
+    let count = if added {
+        labels.len()
+    } else {
+        labels.len() - 1
+    };
     let mut cursor: usize = 0;
     loop {
         let width = ui.width().saturating_sub(5);
@@ -21283,15 +21295,20 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
             )
         };
         let mut rows = vec!["Configure controls".to_string()];
-        if ui.height() < 18 {
+        if ui.height() < 21 {
             let visible = ui.height().saturating_sub(10).max(1);
+            if cursor == 0 && visible < count {
+                rows[0].push_str(" · ↑ numpad");
+            }
             let first = cursor.saturating_sub(visible - 1);
             rows.extend((first..count).take(visible).map(item));
-        } else if width >= 66 && ui.height() >= 19 {
+        } else if width >= 66 {
             let left = (width - 3) / 2;
             let right = width - left - 3;
             let border = |size| "─".repeat(size - 2);
-            rows.push(String::new());
+            if ui.height() >= 22 {
+                rows.push(String::new());
+            }
             rows.push(format!("╭{}╮   ╭{}╮", border(left), border(right)));
             // v7 ticket 109: the MIDI keyboard and the Xbox controller each have their own pane.
             for (a, b) in [
@@ -21302,6 +21319,11 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
                 (item(3), String::new()),
                 ("── Xbox controller ──".into(), String::new()),
                 (item(4), String::new()),
+                if added {
+                    (item(9), item(8))
+                } else {
+                    (item(8), String::new())
+                },
             ] {
                 rows.push(format!(
                     "│{}│   │{}│",
@@ -21309,25 +21331,21 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
                     crate::screen::fit(&format!(" {b}"), right - 2)
                 ));
             }
-            if count == 9 {
-                let key = crate::screen::fit(&format!(" {}", item(8)), left - 2);
-                rows.push(format!("│{key}│   │{}│", " ".repeat(right - 2)));
-            }
             rows.push(format!("╰{}╯   ╰{}╯", border(left), border(right)));
         } else {
-            if ui.height() >= 22 {
+            if ui.height() >= 22 + usize::from(added) {
                 rows.push("MIDI keyboard".into());
             }
             rows.extend((0..4).map(item));
             rows.push("─ Xbox controller ─".into());
             rows.push(item(4));
-            if count == 9 {
-                rows.push(item(8));
+            rows.extend((8..count).map(item));
+            if !added || ui.height() >= 22 {
+                rows.push("─ Saved assignments ─".into());
             }
-            rows.push("─ Saved assignments ─".into());
             rows.extend((5..7).map(item));
         }
-        if ui.height() >= 18 {
+        if ui.height() >= 21 {
             rows.resize(ui.height().saturating_sub(10), String::new());
             let finish = item(7);
             rows.push(format!(
@@ -21342,7 +21360,7 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
             Some(Key::Up) => cursor = (cursor + count - 1) % count,
             Some(Key::Down) => cursor = (cursor + 1) % count,
             Some(Key::Tab) => {
-                cursor = if cursor < 5 {
+                cursor = if cursor < 5 || cursor == count - 1 {
                     5
                 } else if cursor < 7 {
                     7
@@ -22916,7 +22934,7 @@ fn settle(
             Message::Button => 4,
             Message::Key(_) => {
                 return Err(format!(
-                    "validation: {name}: use Learn a button-device key for a button device"
+                    "validation: {name}: use Learn a numpad or button key for a button device"
                 )
                 .into());
             }
@@ -23558,13 +23576,16 @@ fn configure_steps(
             page = target.page;
             motion = target.motion;
             Some((target.control, target.context))
-        } else if page == 8 {
+        } else if matches!(page, 8 | 9) {
             if profile.is_some() {
                 choose(
                     ui,
                     "Button-device keys are set in Default only.",
                     &strings(&["Back"]),
                 )?;
+                continue;
+            }
+            if page == 8 && !ui.enroll_button_device(path)? {
                 continue;
             }
             let Some(control) = learn_key_target(ui, current)? else {
