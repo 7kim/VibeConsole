@@ -10521,6 +10521,7 @@ Changing musical settings while running is unsupported.",
         // v7.9 ticket 329: Resume keeps each knob's sent level; after `input_lost` (ticket
         // 297) the motion was reset, so a reconnected knob's next rest sends.
         self.motion.renew(&self.run_mappings)?;
+        self.motion.resume();
         self.connecting = false;
         self.error = if !self.context_verified {
             "Reconnected but preset/input calibration is unverified; select /prog-select and confirm the matching preset before resuming.".into()

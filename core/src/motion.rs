@@ -339,6 +339,11 @@ impl Motion {
         self.paused = true;
     }
 
+    /// v7.9 ticket 329: ▶ Resume; knobs read again.
+    pub fn resume(&mut self) {
+        self.paused = false;
+    }
+
     /// v7.9 ticket 297: rebuilt at a transition, a knob whose mapping is unchanged keeps what
     /// it sent, where it is and a refused rest, so it doesn't send its level again; a zone it
     /// was settling into is dropped, like any queued event.
@@ -353,6 +358,7 @@ impl Motion {
                 dial.rest = old.rest.filter(|r| r.tried); // a refusal stays refused
             }
         }
+        next.paused = self.paused; // v7.9 ticket 329: only Resume (`resume`) unpauses
         *self = next;
         Ok(())
     }

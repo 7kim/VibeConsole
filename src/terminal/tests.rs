@@ -16410,6 +16410,7 @@ fn resume_keeps_the_knobs_last_sent_level() {
     assert_eq!(typed(&mut ui), Vec::<String>::new(), "max isn't sent again");
     // Turned to low while paused: nothing then; after Resume, low once it rests there.
     ui.suspend().unwrap();
+    ui.release_all().unwrap(); // a focus or profile change while paused
     turn(&mut ui, &[0]);
     assert_eq!(typed(&mut ui), Vec::<String>::new(), "nothing while paused");
     ui.suspended = false; // as Resume does, before its reconnect
@@ -29543,7 +29544,7 @@ fn a_failed_or_cancelled_knob_line_is_sent_again_on_the_next_touch() {
     assert_eq!(lines, ["/effort medium"], "running");
     ui.suspend().unwrap();
     ui.suspended = false;
-    ui.release_all().unwrap(); // resumed: a transition rebuilds the knobs
+    ui.prepare_connection().unwrap(); // ▶ Resume's reconnect
     assert_eq!(
         typed(&mut ui),
         Vec::<String>::new(),
