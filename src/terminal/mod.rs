@@ -9739,7 +9739,7 @@ impl Terminal {
                 crate::gamepad::ProgramStep::Pass => {}
                 crate::gamepad::ProgramStep::Swallow => return Ok(()),
                 crate::gamepad::ProgramStep::Select(program) => {
-                    self.set_xbox_program(program)?;
+                    self.remember_xbox_program(program)?;
                     return Ok(());
                 }
                 crate::gamepad::ProgramStep::TogglePause => {

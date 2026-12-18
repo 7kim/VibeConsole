@@ -22974,6 +22974,42 @@ fn the_view_and_menu_combo_pauses_resumes_and_panics() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn xbox_program_combos_persist_in_terminal_and_service() {
+    use evdev::KeyCode;
+    let (dir, mut ui, _ran, _) = configure_session("program-handoff");
+    let path = dir.join("mappings.tsv");
+    let mut config = mappings::load_config(&path).unwrap();
+    let x = Control::button(2);
+    for (program, key) in [(7, "F7"), (3, "F3")] {
+        let mut mapping = Mapping::new(x, key, "hold").unwrap();
+        mapping.context = mappings::xbox_context(program, 1);
+        config.mappings.push(mapping);
+    }
+    mappings::save_config(&path, &config).unwrap();
+    ui.at_menu = true;
+    stand_in(&mut ui);
+    let [view, menu, rb] = [8, 9, 5].map(Control::button);
+    for (terminal, modifier, program, key) in [
+        (true, menu, 7, KeyCode::KEY_F7),
+        (false, view, 3, KeyCode::KEY_F3),
+    ] {
+        ui.terminal_run = terminal;
+        xbox(&mut ui, modifier, true);
+        xbox(&mut ui, rb, true);
+        xbox(&mut ui, rb, false);
+        xbox(&mut ui, modifier, false);
+        assert_eq!(
+            mappings::load_config(&path).unwrap().xbox_startup_program,
+            program
+        );
+        xbox(&mut ui, x, true);
+        assert!(ui.output.as_ref().unwrap().recorded.contains(&(key, true)));
+        xbox(&mut ui, x, false);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.9 ticket 89: with the Akai's program unverified, View + Menu pauses and resumes the
 /// Xbox (as startup runs it alone); an Xbox mapping fires after the resume, a pad doesn't.
 #[test]
