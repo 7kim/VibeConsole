@@ -1,5 +1,6 @@
 mod dictation;
 mod lights;
+mod pause;
 mod speaker;
 
 use crate::actions::strings;
@@ -11,6 +12,7 @@ use crate::{
 };
 use dictation::{Cancelled, Dictation};
 use lights::Lights;
+use pause::{Opener, PauseCause};
 use speaker::Speaker;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -856,7 +858,7 @@ struct Terminal {
     /// v7.7 ticket 225: the pointer stick is off centre, so the wait for a key is short.
     pointer_moving: bool,
     /// v7.7 ticket 204: why output was last paused (a key, a click, an event; never prompt text).
-    pause_cause: String,
+    pause_cause: Option<PauseCause>,
     /// v7.7 ticket 269: why the pads wait while the program is unverified (ticket 253's
     /// recovery, or why detection can't run), kept apart from later notices.
     waiting: String,
@@ -865,8 +867,8 @@ struct Terminal {
     xbox_notice: String,
     /// v7.7 ticket 255: what Quit did about the login service, printed once the screen is back.
     quit_note: String,
-    /// How the last Live row was opened: "Enter", "click", or "Find" (it put the cursor there).
-    opened_by: &'static str,
+    /// How the last Live row was opened: Enter, a click, or Find (it put the cursor there).
+    opened_by: Opener,
     /// v7.9 ticket 106: whether Handy is running (`actions::handy_running`; tests fake it).
     handy_running: fn() -> Result<bool>,
     dictation_capture: Option<(Control, DictationCapture)>,
@@ -1026,9 +1028,9 @@ impl Terminal {
     fn run_label(&self) -> String {
         if !self.wanted_run {
             // v7.7 ticket 204: with its cause.
-            match self.pause_cause.as_str() {
-                "" => "PAUSED".into(),
-                cause => format!("PAUSED ({cause})"),
+            match &self.pause_cause {
+                None => "PAUSED".into(),
+                Some(cause) => format!("PAUSED ({cause})"),
             }
         } else if !self.context_verified {
             "RUNNING (detecting program; actions inactive)".into()
@@ -1080,11 +1082,14 @@ impl Terminal {
             None => {
                 // v7.7 ticket 204: the cause first, then what went wrong (the error, which
                 // names its stage), else the notice.
-                let why = [&self.pause_cause, &self.error]
-                    .into_iter()
-                    .filter(|t| !t.is_empty())
-                    .map(String::as_str)
+                let mut why = self
+                    .pause_cause
+                    .iter()
+                    .map(ToString::to_string)
                     .collect::<Vec<_>>();
+                if !self.error.is_empty() {
+                    why.push(self.error.clone());
+                }
                 let why = match (why.is_empty(), self.notice.is_empty()) {
                     (false, _) => why.join(" · "),
                     (true, false) => self.notice.clone(),
@@ -2341,11 +2346,11 @@ impl Terminal {
             lights: Lights::default(),
             rgb_step: (None, Instant::now()),
             pointer_moving: false,
-            pause_cause: String::new(),
+            pause_cause: None,
             waiting: String::new(),
             xbox_notice: String::new(),
             quit_note: String::new(),
-            opened_by: "Enter",
+            opened_by: Opener::Enter,
             #[cfg(not(test))]
             handy_running: crate::actions::handy_running,
             #[cfg(test)]
@@ -3542,7 +3547,7 @@ impl Terminal {
         if let Some((tab, entry)) = picked {
             self.tab = tab;
             self.menu = entry;
-            self.opened_by = "Find"; // v7.7 ticket 204: Enter there pauses as /pause
+            self.opened_by = Opener::Find; // v7.7 ticket 204: Enter there pauses as /pause
             self.read_view(None);
         }
         Ok(())
@@ -5414,8 +5419,8 @@ impl Terminal {
     }
     /// v7.7 ticket 204: every pause names its cause, kept for the screen, the journal line
     /// (ticket 203) and the run state (ticket 224). Held keys are released (suspend) as before.
-    fn pause(&mut self, cause: &str) -> Result<()> {
-        self.pause_cause = cause.to_owned();
+    fn pause(&mut self, cause: PauseCause) -> Result<()> {
+        self.pause_cause = Some(cause);
         self.wanted_run = false;
         self.suspend()
     }
@@ -5439,7 +5444,7 @@ impl Terminal {
             return Ok(());
         }
         if self.wanted_run {
-            self.pause("View + Menu")?;
+            self.pause(PauseCause::Combo)?;
             self.notice = "Paused (View + Menu): press both again to resume".into();
         } else if std::mem::take(&mut self.combo_resume) {
             self.notice = "Resume cancelled (View + Menu): still paused".into();
@@ -5461,14 +5466,14 @@ impl Terminal {
             return Ok(());
         }
         self.combo_resume = false;
-        self.pause("panic hold (View + Menu, 2 s)")?;
+        self.pause(PauseCause::PanicHold)?;
         self.notice = "Panic: every key released, rumble stopped, lights restored; paused. View + Menu resumes.".into();
         Ok(())
     }
     /// Resume from `tick` without Run's questions (Flow's resume, v7.9 ticket 25's combo).
     /// Piano mappings need Run's confirmation: refused. A failed service resume pauses with
     /// `cause`.
-    fn resume_from_tick(&mut self, cause: &str) -> Result<std::result::Result<(), Resume>> {
+    fn resume_from_tick(&mut self, cause: PauseCause) -> Result<std::result::Result<(), Resume>> {
         // Piano mappings need an explicit Run confirmation; never prompt from tick.
         if self
             .run_mappings
@@ -5503,15 +5508,11 @@ impl Terminal {
         Ok(Ok(()))
     }
     /// v7.7 ticket 204: Live's ❚❚ Pause, named by the key, the click, or Find's /pause.
-    fn pause_by(&mut self, opened_by: &str) -> Result<()> {
-        self.pause(match opened_by {
-            "click" => "click on Live ❚❚ Pause",
-            "Find" => "/pause",
-            _ => "Enter on Live ❚❚ Pause",
-        })
+    fn pause_by(&mut self, opened_by: Opener) -> Result<()> {
+        self.pause(PauseCause::LivePause(opened_by))
     }
     fn reset_confirmed(&mut self, current: &mut Vec<Mapping>) -> Result<PathBuf> {
-        self.pause("Reset settings")?;
+        self.pause(PauseCause::ResetSettings)?;
         if let Some(mut controller) = self.controller.take() {
             self.resolver = None;
             controller.finish()?;
@@ -5775,7 +5776,7 @@ impl Terminal {
         // v7.7 ticket 241: a repair started by hand allows one automatic repair again.
         self.dictation.allow_auto_repair();
         let resume = self.wanted_run;
-        self.pause("Start or repair Wispr Flow")?;
+        self.pause(PauseCause::FlowRepair)?;
         self.retry = None;
         self.connecting = false;
         self.actions
@@ -5857,12 +5858,12 @@ impl Terminal {
                     continue;
                 }
             }
-            self.pause("automatic Flow startup failed")?;
+            self.pause(PauseCause::FlowStartupFailed)?;
             self.error = format!("Automatic Flow startup failed after {tries} tries: {error}");
             crate::note(&self.error);
             return Ok(false);
         }
-        self.pause("automatic Flow startup stopped")?;
+        self.pause(PauseCause::FlowStartupStopped)?;
         self.error = format!("Automatic Flow startup stopped after {tries} tries");
         crate::note(&self.error);
         Ok(false)
@@ -6209,7 +6210,7 @@ impl Terminal {
         }
         if let Err(error) = self.release_all() {
             self.output = None;
-            self.pause("release held keys before listening")?;
+            self.pause(PauseCause::BeforeListening)?;
             self.error = format!("Tell an agent: release before listening: {error}");
             return Ok(());
         }
@@ -7983,7 +7984,7 @@ impl Terminal {
         self.button_devices = owned;
         match result {
             Err(error) => {
-                self.pause("button device input failed")?;
+                self.pause(PauseCause::ButtonDeviceFailed)?;
                 self.error = format!("button device: {error}");
             }
             Ok(keys) if !moved => self.fire_keys(keys)?,
@@ -8239,7 +8240,7 @@ impl Terminal {
             Some("listening window is active")
         } else if self.suspended
             || self.detecting
-            || (!self.wanted_run && !self.pause_cause.is_empty())
+            || (!self.wanted_run && self.pause_cause.is_some())
         {
             Some("session paused")
         } else if !(self.wanted_run && self.output.as_ref().is_some_and(|o| o.keyboard.running())) {
@@ -8385,7 +8386,7 @@ impl Terminal {
             Ok(())
         })();
         if let Err(error) = result {
-            self.pause("control socket action failed")?;
+            self.pause(PauseCause::ControlSocketFailed)?;
             self.error = format!("control socket: {error}");
             return Err(error);
         }
@@ -8518,7 +8519,7 @@ impl Terminal {
                 match output.observe(event) {
                     Ok(Some((pad, active))) => {
                         if let Err(error) = self.transition(pad, active) {
-                            self.pause("action or feedback rejected")?;
+                            self.pause(PauseCause::ActionRejected)?;
                             self.error = format!("Action/feedback rejected: {error}; paused");
                         }
                     }
@@ -8526,7 +8527,7 @@ impl Terminal {
                     Err(error) => {
                         self.error = error.to_string();
                         self.output = None;
-                        self.pause("keyboard output failed")?;
+                        self.pause(PauseCause::KeyboardOutputFailed)?;
                         break;
                     }
                 }
@@ -9126,7 +9127,7 @@ impl Terminal {
         }
         let mappings = self.run_mappings.clone();
         if let Err(error) = self.run(&mappings) {
-            self.pause("the MIDI device's start failed")?;
+            self.pause(PauseCause::MidiStartFailed)?;
             self.error = error.to_string();
         }
         Ok(())
@@ -9668,7 +9669,7 @@ impl Terminal {
                 if piano && !service_piano {
                     self.wanted_run = false;
                     // v7.7 ticket 204: this pause names its cause too (suspend follows).
-                    self.pause_cause = "piano keys need Run confirmation".into();
+                    self.pause_cause = Some(PauseCause::PianoNeedsRun);
                 }
                 self.suspended = !self.wanted_run || service_piano;
                 let all = self.with_gamepad(&self.run_mappings)?;
@@ -10169,7 +10170,7 @@ impl Terminal {
                 }
             }
             Err(error) => {
-                self.pause("knob or joystick event rejected")?;
+                self.pause(PauseCause::KnobRejected)?;
                 self.error = error.to_string();
             }
         }
@@ -10239,7 +10240,7 @@ impl Terminal {
                 signal_hook::consts::SIGQUIT => "SIGQUIT",
                 _ => "a stop request",
             };
-            self.pause(&format!("stopped by {signal}"))?;
+            self.pause(PauseCause::Stopped(signal))?;
             // v7.7 ticket 226: held keys are released (above); then the journal gets the
             // pause and which signal stopped the run, once, before Drop's quit line.
             if self.drawn && !self.stop_journaled {
@@ -10283,7 +10284,7 @@ impl Terminal {
                     self.error = format!("Waiting for MIDI (retry every second): {error}");
                 }
                 Err(error) => {
-                    self.pause("MIDI reconnection failed")?;
+                    self.pause(PauseCause::MidiReconnectFailed)?;
                     self.midi_lost = false;
                     self.error = error.to_string();
                 }
@@ -10293,7 +10294,7 @@ impl Terminal {
             self.midi_lost = false;
         }
         if let Err(error) = self.retry_connection() {
-            self.pause("MIDI reconnection failed")?;
+            self.pause(PauseCause::MidiReconnectFailed)?;
             self.retry = None;
             self.connecting = false;
             self.error = error.to_string();
@@ -10349,7 +10350,7 @@ impl Terminal {
                 && let Ok(config) = mappings::load_config(&self.path)
                 && let Err(error) = self.follow_focus(&config)
             {
-                self.pause("app profile change failed")?;
+                self.pause(PauseCause::ProfileChangeFailed)?;
                 self.error = format!("Profile change failed: {error}; paused");
             }
         }
@@ -10358,7 +10359,7 @@ impl Terminal {
             self.error = format!("Answer mode: {error}");
         }
         if let Err(error) = self.status_lights() {
-            self.pause("status lights failed")?;
+            self.pause(PauseCause::LightsFailed)?;
             self.error = format!("Status lights failed: {error}; paused");
         }
         // Prompt pastes and sequence shortcuts: the worker waits for each answer.
@@ -10392,7 +10393,7 @@ impl Terminal {
             if let Some(why) = rescue {
                 notice = self.flow_rescued(&why);
             }
-            match self.resume_from_tick("resume after Flow failed")? {
+            match self.resume_from_tick(PauseCause::FlowResumeFailed)? {
                 Ok(()) => self.notice = notice,
                 Err(Resume::Refused(why)) => self.notice = format!("{notice} {why}."),
                 Err(Resume::Failed(error)) => {
@@ -10403,7 +10404,7 @@ impl Terminal {
         // v7.9 ticket 25: View + Menu's resume, on the main screen as Flow's.
         if self.combo_resume && !self.dictation.pending() && self.at_menu && !self.actions.busy() {
             self.combo_resume = false;
-            match self.resume_from_tick("View + Menu resume failed")? {
+            match self.resume_from_tick(PauseCause::ComboResumeFailed)? {
                 Ok(()) => self.notice = "Running again (View + Menu)".into(),
                 Err(Resume::Refused(why)) => self.notice = format!("Still paused: {why}."),
                 Err(Resume::Failed(error)) => {
@@ -10445,7 +10446,7 @@ impl Terminal {
             .as_ref()
             .is_some_and(|pad| !pad.connected().is_empty());
         if let Err(error) = self.gamepad_only(connected) {
-            self.pause("Xbox-only run failed")?;
+            self.pause(PauseCause::XboxOnlyFailed)?;
             self.error = format!("Xbox-only run failed: {error}; paused");
         }
         self.quit_holds();
@@ -10486,7 +10487,7 @@ impl Terminal {
             Some(Ok(fired)) => {
                 for (pad, active) in fired {
                     if let Err(error) = self.transition(pad, active) {
-                        self.pause("action or feedback rejected")?;
+                        self.pause(PauseCause::ActionRejected)?;
                         self.error = format!("Action/feedback rejected: {error}; paused");
                     }
                 }
@@ -10494,7 +10495,7 @@ impl Terminal {
             Some(Err(error)) => {
                 self.error = error.to_string();
                 self.output = None;
-                self.pause("keyboard output failed")?;
+                self.pause(PauseCause::KeyboardOutputFailed)?;
             }
             None => {}
         }
@@ -10523,13 +10524,13 @@ impl Terminal {
         if self.connecting
             && let Err(error) = self.prepare_connection()
         {
-            self.pause("MIDI connection failed")?;
+            self.pause(PauseCause::MidiConnectFailed)?;
             self.retry = None;
             self.connecting = false;
             self.error = format!("Connection remains paused: {error}");
         }
         self.poll_voice().or_else(|error| {
-            self.pause("listening keyboard output failed")?;
+            self.pause(PauseCause::ListeningOutputFailed)?;
             self.error = error.to_string();
             Ok::<_, Box<dyn std::error::Error>>(())
         })?;
@@ -11455,7 +11456,7 @@ impl Devices for Terminal {
             self.show_lock_light();
             self.show_rgb();
             if let Err(error) = self.status_lights() {
-                self.pause("status lights failed")?;
+                self.pause(PauseCause::LightsFailed)?;
                 self.error = format!("Status lights failed: {error}; paused");
             }
         }
@@ -24372,7 +24373,7 @@ pub fn daemon(path: &Path, current: Vec<Mapping>) -> Result<()> {
     if let Ok(file) = &state_file {
         let _ = std::fs::remove_file(file); // stopped: nothing to report
     }
-    ui.pause("the login service stopped")
+    ui.pause(PauseCause::ServiceStopped)
 }
 
 // Command pane groups (SPEC-UI). Numbers are the command ids `start` dispatches on.
@@ -24860,19 +24861,19 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
                 Some(Clicked::Tab(tab)) => Some(Key::Character(b"1234567890"[tab])),
                 Some(Clicked::Entry(entry)) => {
                     ui.menu = entry;
-                    ui.opened_by = "click";
+                    ui.opened_by = Opener::Click;
                     Some(Key::Enter)
                 }
                 None => None,
             },
-            Some(Key::Enter) if ui.opened_by != "Find" => {
-                ui.opened_by = "Enter";
+            Some(Key::Enter) if ui.opened_by != Opener::Find => {
+                ui.opened_by = Opener::Enter;
                 Some(Key::Enter)
             }
             Some(Key::Enter) => Some(Key::Enter),
             key => {
                 if key.is_some() {
-                    ui.opened_by = "Enter";
+                    ui.opened_by = Opener::Enter;
                 }
                 key
             }
@@ -25045,7 +25046,7 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
     let flow_ready = match ui.startup_flow() {
         Ok(()) => true,
         Err(error) => {
-            ui.pause("automatic Flow startup failed")?;
+            ui.pause(PauseCause::FlowStartupFailed)?;
             ui.error = format!("Automatic Flow startup failed: {error}");
             false
         }
@@ -25110,7 +25111,7 @@ fn dispatch_menu(
     command: usize,
 ) -> Result<bool> {
     // v7.7 ticket 204: how this command was opened, used once.
-    let opened_by = std::mem::replace(&mut ui.opened_by, "Enter");
+    let opened_by = std::mem::take(&mut ui.opened_by);
     ui.at_menu = false;
     if matches!(command, 11 | 21) {
         return quit_command(ui, command == 21);
@@ -25155,7 +25156,7 @@ fn dispatch_menu(
                 .collect::<Vec<_>>();
             choose(ui, "Saved assignments", &labels).map(|_| ())
         }
-        3 => ui.pause("pause command"),
+        3 => ui.pause(PauseCause::PauseCommand),
         5 => ui.release_all(),
         6 => (|| {
             while let Some(pad) = ui.learn()? {
@@ -25322,11 +25323,11 @@ impl Terminal {
         // (ticket 175: found by the stage, not the text).
         let (stage, detail) = vibeconsole_core::split_stage(&error, "validation");
         let cause = if stage == "MIDI input" {
-            "MIDI input lost".into()
+            PauseCause::MidiInputLost
         } else {
-            format!("{stage} failed")
+            PauseCause::StageFailed(stage.to_string())
         };
-        let cleanup = self.pause(&cause);
+        let cleanup = self.pause(cause);
         if self.stop.load(Ordering::Relaxed) {
             return Err(error);
         }
