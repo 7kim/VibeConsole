@@ -28,7 +28,7 @@ OpenAI and Work Louder made the **Codex Micro** for this: a $230, limited-editio
 
 ## ✨ What it does
 
-- 🎙️ **Hold a pad to talk.** Push-to-talk for Wispr Flow, so you dictate instead of typing.
+- 🎙️ **Hold a pad to talk.** Push-to-talk for Wispr Flow, Handy, OpenWhispr or Vocalinux, so you dictate instead of typing.
 - 🤖 **Drive your agents.** Send saved prompts to Claude Code or Codex, step through a prompt sequence one tap at a time, and run commands. Risky actions fire only after a one-second hold.
 - 🚦 **See what your agents are doing.** Controller lights show when an agent is thinking, needs you, or has finished.
 - ⌨️ **Shortcuts and apps.** Any key combo, app launcher, volume or mic mute on any pad, button, knob or stick.
