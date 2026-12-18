@@ -869,6 +869,7 @@ struct Terminal {
     /// refresh, never while drawing: the config, the prompt files, Xbox tuning's rows.
     view: Option<mappings::Config>,
     prompt_names: Vec<String>,
+    done_names: Vec<String>,
     /// Delete's dry run copies config. Reuse its counts until the view changes.
     prompt_sequence_use_counts: OnceCell<Vec<Option<usize>>>,
     tuning_rows: Vec<String>,
@@ -2330,6 +2331,7 @@ impl Terminal {
             pressed: None,
             view: None,
             prompt_names: Vec::new(),
+            done_names: Vec::new(),
             prompt_sequence_use_counts: OnceCell::new(),
             tuning_rows: Vec::new(),
             midi_used: false,
@@ -3538,9 +3540,13 @@ impl Terminal {
         let Some(config) = config.or_else(|| mappings::load_config(&self.path).ok()) else {
             return;
         };
-        self.prompt_names = crate::actions::prompts_dir_for(&self.path)
-            .and_then(|dir| prompt_files(&dir))
-            .unwrap_or_default();
+        if let Ok(dir) = crate::actions::prompts_dir_for(&self.path) {
+            self.prompt_names = prompt_files(&dir).unwrap_or_default();
+            self.done_names = done_files(&dir).unwrap_or_default();
+        } else {
+            self.prompt_names.clear();
+            self.done_names.clear();
+        }
         if self.tab == 6 {
             self.tuning_rows = tuning_items(self, &config);
         }
@@ -4004,9 +4010,20 @@ impl Terminal {
                         Some(SEQUENCE),
                     ));
                 }
+                let count = self.done_names.len();
+                let mut done = self
+                    .done_names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| one(name.clone(), Some(DONE_PROMPT + i)))
+                    .collect::<Vec<_>>();
+                if done.is_empty() {
+                    done.push(one("No completed single-use prompts yet".into(), None));
+                }
                 vec![
                     (format!("Saved prompts ({n})"), prompts),
                     (format!("Saved prompt sequences ({m})"), sequences),
+                    (format!("Done ({count})"), done),
                     (
                         "Commands".into(),
                         vec![
@@ -4017,11 +4034,6 @@ impl Terminal {
                             one(
                                 "New sequence · pick prompts in order".into(),
                                 Some(SEQUENCE + m),
-                            ),
-                            // v7.9 ticket 15: prompt_choice's row after Saved prompt sequences.
-                            one(
-                                "Done · single-use prompts once sent, with their notes".into(),
-                                Some(PROMPT + self.prompt_names.len() + 2),
                             ),
                         ],
                     ),
@@ -18981,44 +18993,106 @@ fn done_files(dir: &Path) -> Result<Vec<String>> {
 /// Prompts › Done: each one can be read, its note opened for the result, or restored as a
 /// normal prompt (refused if that name is taken). VibeConsole never reads the agent's reply.
 fn done_menu(ui: &mut impl Ui, dir: &Path) -> Result<()> {
-    let done = dir.join(DONE);
-    let notes = done.join("notes");
     loop {
         let files = done_files(dir)?;
         let title = format!("Done: single-use prompts once sent ({})", files.len());
         let Some(name) = choose(ui, &title, &files)?.and_then(|i| files.get(i)) else {
             return Ok(());
         };
-        let rows = [
-            "Read",
-            "Open the note (write the result)",
-            "Restore",
-            "Back",
-        ];
-        let result = match choose(ui, &format!("Done: {name}"), &strings(&rows))? {
-            Some(0) => {
-                let read = |p: &Path| {
-                    std::fs::read_to_string(p).unwrap_or_else(|e| format!("(unreadable: {e})"))
-                };
-                let text = format!(
-                    "{}\n\nNote:\n{}",
-                    read(&done.join(name)),
-                    read(&notes.join(name))
-                );
-                choose(ui, &format!("{name}\n\n{text}"), &strings(&["Back"])).map(|_| ())
-            }
-            Some(1) => edit_prompt(ui, &notes, name),
-            Some(2) if dir.join(name).exists() => Err(format!(
-                "validation: a prompt named {name} already exists; rename or delete it first"
-            )
-            .into()),
-            Some(2) => std::fs::rename(done.join(name), dir.join(name)).map_err(stage("file I/O")),
-            _ => Ok(()),
-        };
-        if let Err(error) = result {
-            not_saved(ui, &error)?;
-        }
+        done_action(ui, dir, name)?;
     }
+}
+
+fn done_action(ui: &mut impl Ui, dir: &Path, name: &str) -> Result<()> {
+    if !prompt_name(name) {
+        return Err(format!("validation: {PROMPT_NAME_RULE}").into());
+    }
+    let done = dir.join(DONE);
+    let notes = done.join("notes");
+    if done.is_symlink()
+        || notes.is_symlink()
+        || notes.join(name).is_symlink()
+        || done.join(name).is_symlink()
+        || !done.join(name).is_file()
+    {
+        return not_saved(ui, &"file I/O: Done prompt unavailable");
+    }
+    let rows = [
+        "Read",
+        "Open the note (write the result)",
+        "Restore",
+        "Delete",
+        "Back",
+    ];
+    let result = match choose(ui, &format!("Done: {name}"), &strings(&rows))? {
+        Some(0) => {
+            let read = |p: &Path| {
+                std::fs::read_to_string(p).unwrap_or_else(|e| format!("(unreadable: {e})"))
+            };
+            let text = format!(
+                "{}\n\nNote:\n{}",
+                read(&done.join(name)),
+                read(&notes.join(name))
+            );
+            choose(ui, &format!("{name}\n\n{text}"), &strings(&["Back"])).map(|_| ())
+        }
+        Some(1) => edit_prompt(ui, &notes, name),
+        Some(2) if dir.join(name).exists() => Err(format!(
+            "validation: a prompt named {name} already exists; rename or delete it first"
+        )
+        .into()),
+        Some(2) => std::fs::rename(done.join(name), dir.join(name)).map_err(stage("file I/O")),
+        Some(3)
+            if question(
+                ui,
+                &format!("Delete done prompt {name} and its note?"),
+                &strings(&["Cancel", "Delete"]),
+            )? == Some(1) =>
+        {
+            delete_done(ui, &done, name)
+        }
+        _ => Ok(()),
+    };
+    if let Err(error) = result {
+        not_saved(ui, &error)?;
+    }
+    Ok(())
+}
+
+fn delete_done(ui: &mut impl Ui, done: &Path, name: &str) -> Result<()> {
+    let remove = || -> std::io::Result<Option<PathBuf>> {
+        let prompt = done.join(name);
+        let note = done.join("notes").join(name);
+        if !note.try_exists()? {
+            return std::fs::remove_file(prompt).map(|_| None);
+        }
+        // Keep the prompt recoverable until its note is removed.
+        let pending = done.join(format!(".{name}.deleting"));
+        std::fs::hard_link(&prompt, &pending)?;
+        if let Err(error) = std::fs::remove_file(&prompt) {
+            std::fs::remove_file(pending)?;
+            return Err(error);
+        }
+        if let Err(error) = std::fs::remove_file(note) {
+            std::fs::hard_link(&pending, prompt)?;
+            std::fs::remove_file(pending)?;
+            return Err(error);
+        }
+        Ok(Some(pending))
+    };
+    if let Some(pending) = remove().map_err(stage("file I/O"))?
+        && let Err(error) = std::fs::remove_file(&pending)
+    {
+        choose(
+            ui,
+            &format!(
+                "Deleted {name} and its note. File cleanup failed for {} ({error})",
+                pending.display()
+            ),
+            &strings(&["Back"]),
+        )?;
+    }
+    Ok(())
 }
 
 /// v7.9 ticket 08 (ticket 54 reuses it): what a delete confirm says about `users`.
@@ -24093,6 +24167,8 @@ const ASK_IMPROVE: usize = 17 * ROWS;
 const DEFAULT_AGENT_SWITCH: usize = 18 * ROWS;
 /// v7.7 ticket 176: 3 Agents › Install agents, one row per `mappings::AGENT_TABLE` entry.
 const INSTALL_AGENT: usize = 19 * ROWS;
+/// Done has no list limit. Reserve the upper half of command IDs for its rows.
+const DONE_PROMPT: usize = usize::MAX / 2 + 1;
 /// Opens tab row `id` (`SETTING..`): one Settings row, or one row of the Agents, Prompts,
 /// Saved prompt sequences, App profiles or Xbox tuning lists, as those lists do.
 fn tab_row(ui: &mut impl Ui, path: &Path, id: usize) -> Result<()> {
@@ -24946,6 +25022,11 @@ fn dispatch_menu(
         17 => ui.menu_fires(false, |ui| agents_menu(ui, path)),
         ADD_BUTTON_DEVICE => ui.add_button_device(path),
         REMOVE_BUTTON_DEVICE => ui.remove_button_device(path),
+        id @ DONE_PROMPT.. => ui.menu_fires(false, |ui| {
+            let dir = crate::actions::prompts_dir_for(path)?;
+            let name = ui.done_names.get(id - DONE_PROMPT).ok_or("validation: Done prompt unavailable")?.clone();
+            done_action(ui, &dir, &name)
+        }),
         SETTING.. => {
             // v7 ticket 144: mapped controls fire in Settings, as in /configure; v7.7
             // ticket 150: each Settings row is a tab row of its own.

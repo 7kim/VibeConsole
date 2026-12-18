@@ -4461,7 +4461,6 @@ fn a_walk_of_the_tabs_opens_every_old_command_and_settings_row() {
         .map(|n| AGENT + n)
         .chain([
             PROMPT,
-            PROMPT + 2, // v7.9 ticket 15: Done (no prompts: after New prompt, Sequences)
             SEQUENCE,
             ASK_ABOUT,
             ASK_RECOMMENDATIONS,
@@ -25293,12 +25292,14 @@ fn a_layer_2_single_use_prompt_survives_letting_go_of_its_layer() {
 }
 
 /// v7.9 ticket 298: on a 110×30 terminal, 4 Prompts with 17 saved prompts still shows every
-/// Commands row, Done included (the long prompt list scrolls instead).
+/// Commands row and the Done pane (the long prompt list scrolls instead).
 #[test]
 fn prompts_tab_shows_done_beside_a_long_prompt_list() {
     let (dir, mut ui, _ran, _) = configure_session("done-row");
     let prompts = dir.join("prompts");
     std::fs::create_dir_all(&prompts).unwrap();
+    std::fs::create_dir(prompts.join("done")).unwrap();
+    std::fs::write(prompts.join("done/finished"), "Hi.").unwrap();
     for n in 0..17 {
         std::fs::write(prompts.join(format!("prompt-{n:02}")), "Hi.\n").unwrap();
     }
@@ -25309,7 +25310,8 @@ fn prompts_tab_shows_done_beside_a_long_prompt_list() {
     for row in [
         "New prompt · write it here",
         "New sequence · pick prompts in order",
-        "Done · single-use prompts once sent, with their notes",
+        "Done (1)",
+        "finished",
     ] {
         assert!(frame.contains(row), "{row}:\n{frame}");
     }
@@ -25928,6 +25930,39 @@ fn single_use_switches_on_a_prompts_edit_page() {
     assert_eq!(config_bytes(&path), before);
     assert_eq!(text(), "Plan it.\n!");
     assert!(!dir.join("prompts/.plan.edit").exists(), "no scratch left");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn deleting_a_done_prompt_asks_and_leaves_the_active_copy_alone() {
+    use Key::*;
+    let (dir, _, _, _) = configure_session("delete-done");
+    let prompts = dir.join("prompts");
+    let done = prompts.join("done");
+    std::fs::create_dir_all(done.join("notes")).unwrap();
+    for file in ["plan", "done/plan", "done/notes/plan"] {
+        std::fs::write(prompts.join(file), "Keep").unwrap();
+    }
+    for delete in [false, true] {
+        let mut keys = vec![Enter, Down, Down, Down, Enter];
+        if delete {
+            keys.push(Down);
+        }
+        keys.extend([Enter, Escape]);
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        done_menu(&mut ui, &prompts).unwrap();
+        assert!(
+            ui.screens
+                .iter()
+                .any(|s| s.contains("Delete") && s.contains("Cancel"))
+        );
+        assert_eq!(done.join("plan").exists(), !delete);
+        assert_eq!(done.join("notes/plan").exists(), !delete);
+        assert!(prompts.join("plan").is_file());
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
