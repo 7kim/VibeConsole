@@ -19264,6 +19264,14 @@ fn delete_done(ui: &mut impl Ui, done: &Path, name: &str) -> Result<()> {
         }
         // Keep the prompt recoverable until its note is removed.
         let pending = done.join(format!(".{name}.deleting"));
+        // A cleanup that failed before left its pending copy of an already deleted prompt.
+        // Only a plain file is removed; anything else stays and the link below names it.
+        match std::fs::symlink_metadata(&pending) {
+            Ok(meta) if meta.file_type().is_file() => std::fs::remove_file(&pending)?,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         std::fs::hard_link(&prompt, &pending)?;
         if let Err(error) = std::fs::remove_file(&prompt) {
             std::fs::remove_file(pending)?;

@@ -26363,6 +26363,53 @@ fn deleting_a_done_prompt_asks_and_leaves_the_active_copy_alone() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A leftover `.plan.deleting` from a cleanup that failed before doesn't stop the next delete
+/// of a done prompt named plan; a leftover that is a link is left alone and the delete is
+/// refused, with the file it points to untouched.
+#[test]
+fn deleting_a_done_prompt_clears_a_leftover_pending_file() {
+    use Key::*;
+    let (dir, _, _, _) = configure_session("delete-done-leftover");
+    let prompts = dir.join("prompts");
+    let done = prompts.join("done");
+    std::fs::create_dir_all(done.join("notes")).unwrap();
+    let leftover = done.join(".plan.deleting");
+    let outside = dir.join("outside");
+    std::fs::write(&outside, "Keep").unwrap();
+    for link in [false, true] {
+        for file in ["plan", "done/plan", "done/notes/plan"] {
+            std::fs::write(prompts.join(file), "Plan it.").unwrap();
+        }
+        match link {
+            false => std::fs::write(&leftover, "Old plan").unwrap(),
+            true => std::os::unix::fs::symlink(&outside, &leftover).unwrap(),
+        }
+        let mut keys = vec![Enter, Down, Down, Down, Enter, Down, Enter];
+        if link {
+            keys.extend([Enter, Escape]); // Back from "Not saved"
+        }
+        keys.push(Escape);
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        done_menu(&mut ui, &prompts).unwrap();
+        assert_eq!(done.join("plan").exists(), link, "deleted unless refused");
+        assert_eq!(done.join("notes/plan").exists(), link);
+        if link {
+            assert!(
+                ui.screens.iter().any(|s| s.contains("file I/O")),
+                "the refusal names its stage"
+            );
+            assert!(leftover.is_symlink(), "a link is left alone");
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "Keep");
+        } else {
+            assert!(!leftover.exists(), "nothing left behind");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.9 ticket 284: a Done note's edit page has no Single use switch; Ctrl+T does nothing.
 #[test]
 fn a_done_notes_edit_page_has_no_single_use_switch() {
