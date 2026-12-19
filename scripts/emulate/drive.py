@@ -33,6 +33,7 @@ import pyte
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run import Run, hide, real_config as real_folder  # noqa: E402
+from xbox import vibeconsoles  # noqa: E402
 
 KEYS = {"up": "\x1b[A", "down": "\x1b[B", "right": "\x1b[C", "left": "\x1b[D", "enter": "\r", "esc": "\x1b",
         "tab": "\t", "space": " ", "backspace": "\x7f"}
@@ -48,8 +49,7 @@ def row_of(rows, label):
 
 def emulated_left():
     """Pids of `vibeconsole --emulated` processes still running."""
-    pids = subprocess.run(["pgrep", "-x", "vibeconsole"], capture_output=True, text=True).stdout.split()
-    return [p for p in pids if b"--emulated" in Path(f"/proc/{p}/cmdline").read_bytes().split(b"\0")]
+    return [pid for pid, _, emulated in vibeconsoles() if emulated]
 
 
 class Drive:

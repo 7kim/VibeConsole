@@ -94,14 +94,25 @@ RULE_FILE = Path("/etc/udev/rules.d/70-vibeconsole-emulator.rules")
 RULE = 'SUBSYSTEM=="input", ATTRS{name}=="VibeConsole emulator*", ENV{LIBINPUT_IGNORE_DEVICE}="1"'
 
 
+def vibeconsoles():
+    """(pid, binary, whether it is an emulated run) of each running VibeConsole. One that ends
+    while it is read is skipped."""
+    pids = subprocess.run(["pgrep", "-x", "vibeconsole"], capture_output=True, text=True).stdout.split()
+    for pid in pids:
+        try:
+            emulated = b"--emulated" in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        yield pid, exe, emulated
+
+
 def running_builds():
     """(pid, binary, its --version) of each running VibeConsole but emulated runs (they read
     only emulators and send nothing to the desktop)."""
-    pids = subprocess.run(["pgrep", "-x", "vibeconsole"], capture_output=True, text=True).stdout.split()
-    for pid in pids:
-        if b"--emulated" in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0"):
+    for pid, exe, emulated in vibeconsoles():
+        if emulated:
             continue
-        exe = os.readlink(f"/proc/{pid}/exe")
         replaced = exe.endswith(" (deleted)")
         yield pid, exe, "" if replaced else subprocess.run([exe, "--version"], capture_output=True, text=True).stdout
 
@@ -388,4 +399,11 @@ if __name__ == "__main__":
             assert says in str(refused), refused
             assert ("uncommitted" in str(refused)) == bool(suffix), refused
     assert not opened, opened
+    # A VibeConsole that pgrep lists but that ends before it is read: skipped, not a crash.
+    ended = subprocess.Popen(["true"])
+    ended.wait()
+    real, subprocess.run = subprocess.run, lambda *_a, **_k: subprocess.CompletedProcess([], 0, f"{ended.pid}\n")
+    assert list(running_builds()) == []
+    subprocess.run = real
+    print("ok: a VibeConsole that just ended is skipped")
     print("ok: a dirty old build and a clean old one are refused, each with its own message, before any device")
