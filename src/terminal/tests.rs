@@ -176,6 +176,8 @@ struct Script {
     sound_calls: Vec<String>,
     /// v7.7 ticket 146: the usage log a recommendations ask reads.
     usage: Option<PathBuf>,
+    /// The runtime folder Test mic records into (None: `XDG_RUNTIME_DIR` isn't set).
+    runtime: Option<PathBuf>,
     /// v7.7 ticket 168: the PATH and home folder Set up agents looks in.
     lookup: (String, Option<PathBuf>, Option<PathBuf>),
     keys: VecDeque<Key>,
@@ -500,6 +502,9 @@ impl Host for Script {
     }
     fn usage_dir(&self) -> Option<PathBuf> {
         self.usage.clone()
+    }
+    fn runtime_dir(&self) -> Option<PathBuf> {
+        self.runtime.clone()
     }
     fn lookup_env(&self) -> (String, Option<PathBuf>, Option<PathBuf>) {
         self.lookup.clone()
@@ -11584,6 +11589,7 @@ fn xbox_driver_switch_asks_first_and_audio_tests_need_xone() {
         keys: [tuning(9, &[Enter]), tuning(10, &[Enter])].concat().into(),
         driver: Some("xone"),
         cards: cards.clone(),
+        runtime: Some(dir.join("run")),
         ..Default::default()
     };
     settings_menu(&mut ui, &path).unwrap();
@@ -11591,6 +11597,10 @@ fn xbox_driver_switch_asks_first_and_audio_tests_need_xone() {
     assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
     assert_eq!(ui.ran[0], "speaker-test -D plughw:Headset -c 2 -t wav -l 1");
     let file = ui.ran[1].rsplit(' ').next().unwrap().to_owned();
+    assert!(
+        file.starts_with(&dir.join("run").display().to_string()),
+        "{file}"
+    );
     assert_eq!(
         ui.ran[1],
         format!("arecord -D plughw:Headset -f S16_LE -r 48000 -c 1 -d 5 {file}")
@@ -23264,6 +23274,60 @@ fn xbox_program_combos_persist_in_terminal_and_service() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A config that can't be saved doesn't stop View + RB from switching the Xbox program: the
+/// switch happens, the new program's mapping fires, and the notice says the startup program
+/// wasn't saved.
+#[test]
+fn xbox_program_combo_switches_even_when_the_config_cannot_be_saved() {
+    use evdev::KeyCode;
+    let (dir, mut ui, _ran, _) = configure_session("program-unsaved");
+    let path = dir.join("mappings.tsv");
+    let mut config = mappings::load_config(&path).unwrap();
+    let x = Control::button(2);
+    let mut mapping = Mapping::new(x, "F3", "hold").unwrap();
+    mapping.context = mappings::xbox_context(3, 1);
+    config.mappings.push(mapping);
+    mappings::save_config(&path, &config).unwrap();
+    ui.at_menu = true;
+    stand_in(&mut ui);
+    // Another process writes over the config, so this session's save is refused.
+    let other = dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    config.xbox_startup_program = 5;
+    mappings::save_config(&other.join("mappings.tsv"), &config).unwrap();
+    for file in vibeconsole_core::config::FILES {
+        let _ = std::fs::copy(other.join(file), dir.join(file));
+    }
+    let [view, rb] = [8, 5].map(Control::button);
+    ui.terminal_run = false;
+    xbox(&mut ui, view, true);
+    xbox(&mut ui, rb, true);
+    xbox(&mut ui, rb, false);
+    xbox(&mut ui, view, false);
+    assert_eq!(ui.xbox_program, 3, "the program switched");
+    assert!(
+        ui.notice.contains("startup program not saved")
+            && ui.notice.contains("changed outside this session"),
+        "{}",
+        ui.notice
+    );
+    assert_eq!(
+        mappings::load_config(&path).unwrap().xbox_startup_program,
+        5,
+        "nothing saved over the other process's config"
+    );
+    xbox(&mut ui, x, true);
+    assert!(
+        ui.output
+            .as_ref()
+            .unwrap()
+            .recorded
+            .contains(&(KeyCode::KEY_F3, true))
+    );
+    xbox(&mut ui, x, false);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.9 ticket 89: with the Akai's program unverified, View + Menu pauses and resumes the
 /// Xbox (as startup runs it alone); an Xbox mapping fires after the resume, a pad doesn't.
 #[test]
@@ -26305,6 +26369,53 @@ fn deleting_a_done_prompt_asks_and_leaves_the_active_copy_alone() {
         assert_eq!(done.join("plan").exists(), !delete);
         assert_eq!(done.join("notes/plan").exists(), !delete);
         assert!(prompts.join("plan").is_file());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A leftover `.plan.deleting` from a cleanup that failed before doesn't stop the next delete
+/// of a done prompt named plan; a leftover that is a link is left alone and the delete is
+/// refused, with the file it points to untouched.
+#[test]
+fn deleting_a_done_prompt_clears_a_leftover_pending_file() {
+    use Key::*;
+    let (dir, _, _, _) = configure_session("delete-done-leftover");
+    let prompts = dir.join("prompts");
+    let done = prompts.join("done");
+    std::fs::create_dir_all(done.join("notes")).unwrap();
+    let leftover = done.join(".plan.deleting");
+    let outside = dir.join("outside");
+    std::fs::write(&outside, "Keep").unwrap();
+    for link in [false, true] {
+        for file in ["plan", "done/plan", "done/notes/plan"] {
+            std::fs::write(prompts.join(file), "Plan it.").unwrap();
+        }
+        match link {
+            false => std::fs::write(&leftover, "Old plan").unwrap(),
+            true => std::os::unix::fs::symlink(&outside, &leftover).unwrap(),
+        }
+        let mut keys = vec![Enter, Down, Down, Down, Enter, Down, Enter];
+        if link {
+            keys.extend([Enter, Escape]); // Back from "Not saved"
+        }
+        keys.push(Escape);
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        done_menu(&mut ui, &prompts).unwrap();
+        assert_eq!(done.join("plan").exists(), link, "deleted unless refused");
+        assert_eq!(done.join("notes/plan").exists(), link);
+        if link {
+            assert!(
+                ui.screens.iter().any(|s| s.contains("file I/O")),
+                "the refusal names its stage"
+            );
+            assert!(leftover.is_symlink(), "a link is left alone");
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "Keep");
+        } else {
+            assert!(!leftover.exists(), "nothing left behind");
+        }
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

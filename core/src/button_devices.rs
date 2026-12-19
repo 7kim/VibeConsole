@@ -52,15 +52,29 @@ impl Keyboards {
         Ok(found)
     }
 
-    /// The keys pressed and let go since the last call, as (key code, down).
+    /// The keys pressed and let go since the last call, as (key code, down). A keyboard that
+    /// can't be read (unplugged, or busy past what one read drains) is dropped and the others
+    /// keep going; the read fails only when no readable keyboard is left.
     pub fn poll(&mut self) -> Result<Vec<(u16, bool)>> {
         let mut keys = Vec::new();
-        for device in &mut self.0 {
-            for event in device.input.read()? {
-                if event.event_type() == EventType::KEY && matches!(event.value(), 0 | 1) {
-                    keys.push((event.timestamp(), event.code(), event.value() == 1));
+        let mut failed = None;
+        self.0.retain_mut(|device| match device.input.read() {
+            Ok(events) => {
+                for event in events {
+                    if event.event_type() == EventType::KEY && matches!(event.value(), 0 | 1) {
+                        keys.push((event.timestamp(), event.code(), event.value() == 1));
+                    }
                 }
+                true
             }
+            Err(error) => {
+                failed = Some(format!("{}: {error}", device.identity.name));
+                false
+            }
+        });
+        if self.0.is_empty() {
+            let why = failed.map_or(String::new(), |why| format!(" ({why})"));
+            return Err(format!("input: no readable keyboard left{why}").into());
         }
         keys.sort_by_key(|(time, ..)| *time);
         Ok(keys
@@ -756,6 +770,24 @@ mod tests {
             assert_eq!(own_output_in(&sys, node), own, "{node}");
         }
         fs::remove_dir_all(sys).unwrap();
+    }
+
+    /// Learning a key on your own keyboard goes on when one keyboard can't be read: that one
+    /// is dropped, a key on the other still counts, and only losing every keyboard fails.
+    #[test]
+    fn picking_a_key_skips_a_keyboard_that_cannot_be_read() {
+        let gone = Fixture::new("Unplugged keyboard", "usb1", "event1", true);
+        let working = Fixture::new("Keyboard", "usb2", "event2", true);
+        gone.unplug();
+        let mut boards = Keyboards::new(vec![gone.open(), working.open()]).unwrap();
+        working.key(KeyCode::KEY_KP7, true);
+        assert_eq!(boards.poll().unwrap(), [(KeyCode::KEY_KP7.0, true)]);
+        working.key(KeyCode::KEY_KP7, false);
+        assert_eq!(boards.poll().unwrap(), [(KeyCode::KEY_KP7.0, false)]);
+        working.unplug();
+        let error = boards.poll().unwrap_err().to_string();
+        assert!(error.contains("no readable keyboard left"), "{error}");
+        assert!(Keyboards::new(vec![gone.open()]).is_err());
     }
 
     #[test]
