@@ -12,6 +12,8 @@ npm = "latest"
 rust = { version = "1.98.1", components = "rustfmt,clippy" }
 # uv runs the Python checks; each script names its Python in a PEP 723 header.
 uv = "0.13.8"
+# .github/scripts/clippy-budget.sh, which the gate's plain-cargo fallback runs, needs jq.
+jq = "1.8.2"
 
 [tasks.install]
 description = "Build the release binary, stop VibeConsole, install it, start the login service again"
@@ -27,12 +29,23 @@ run = [
   "uv run scripts/emulate/check-xbox.py",
 ]
 
+[tasks.gate]
+description = "cargo-gate when it is installed, else its stages with plain cargo: fmt, check (no warnings), clippy's budget, test"
+# v7.9 ticket 325. The only copy of the fallback. The plain clippy run shows what a deny-level
+# lint says; the budget script (CI's own) only counts.
+run = '''
+if command -v cargo-gate >/dev/null; then exec cargo-gate; fi
+set -e
+cargo fmt --check
+CARGO_BUILD_WARNINGS=deny cargo check --locked --workspace --all-targets
+cargo clippy --locked --workspace --all-targets
+.github/scripts/clippy-budget.sh
+cargo test --locked
+'''
+
 [tasks.check]
-description = "cargo-gate when it is installed (else fmt, check and test), then the PTY checks"
-run = [
-  "if command -v cargo-gate >/dev/null; then cargo-gate; else cargo fmt --check && cargo check --locked && cargo test --locked; fi",
-  "mise run pty",
-]
+description = "The gate (mise run gate), then the PTY checks"
+run = ["mise run gate", "mise run pty"]
 
 [tasks.idle]
 description = "Release build, then its idle CPU and terminal bytes over 10 s (name two binaries to compare)"
@@ -80,7 +93,7 @@ exit "$first"
 '''
 
 [tasks.all]
-description = "Every check before a version ends: check (cargo-gate, pty), config-isolation, idle; stops at the first failure"
+description = "Every check before a version ends: check (gate, pty), config-isolation, idle; stops at the first failure"
 # mise ticket 08. Each step keeps its own isolation; this adds none.
 run = [
   "mise run check",

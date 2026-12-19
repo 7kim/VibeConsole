@@ -62,7 +62,7 @@ Implemented features and user-approved hardware/application behavior are disting
 
 ## 🚀 Build and start
 
-`mise install` installs the tools pinned in `mise.toml` (Rust 1.98.1 with rustfmt and clippy, through rustup; uv for the Python checks) and builds nothing. Connect the controller by USB, then run from the repository:
+`mise install` installs the tools pinned in `mise.toml` (Rust 1.98.1 with rustfmt and clippy, through rustup; uv for the Python checks; jq for `mise run gate` without cargo-gate) and builds nothing. Connect the controller by USB, then run from the repository:
 
 ```bash
 sudo dnf install alsa-lib-devel systemd-devel alsa-utils usbutils acl tmux wl-clipboard
@@ -478,12 +478,10 @@ Suspend/resume, forced-kill recovery, real output-backend failure recovery, and 
 
 ## ✅ Verification and acceptance
 
-Latest recorded software checks (2026-11-18, `mise run check`): **formatting, check, 190 + 173 Rust tests, the PTY terminal check and the installation check pass**, the last two under bwrap with the login service running. `mise run pty` refuses to start without bwrap (`scripts/needs-bwrap.sh`). Reproduce with `mise run check` (cargo-gate, or `cargo fmt --check`, `cargo check --locked` and `cargo test --locked`, then `mise run pty`), or step by step:
+Latest recorded software checks (2026-11-18, `mise run check`): **formatting, check, 190 + 173 Rust tests, the PTY terminal check and the installation check pass**, the last two under bwrap with the login service running. `mise run pty` refuses to start without bwrap (`scripts/needs-bwrap.sh`). Reproduce with `mise run check` (`mise run gate`: cargo-gate, or the same stages with plain cargo where it isn't installed; then `mise run pty`), or step by step:
 
 ```bash
-cargo fmt --check
-cargo check --locked
-cargo test --locked
+mise run gate
 cargo build --locked
 uv run scripts/check-terminal.py
 uv run scripts/check-installation.py

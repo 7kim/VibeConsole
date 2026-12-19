@@ -59,7 +59,7 @@ VibeConsole runs on Linux and needs [mise](https://mise.jdx.dev), which installs
 ```bash
 sudo dnf install alsa-lib-devel systemd-devel alsa-utils usbutils acl tmux wl-clipboard
 git clone https://github.com/7kim/VibeConsole.git && cd VibeConsole
-mise install             # the pinned Rust and uv; builds nothing
+mise install             # the pinned Rust, uv and jq; builds nothing
 mise run install         # builds and installs to ~/.local/bin
 vibeconsole doctor       # checks your setup
 vibeconsole              # plug in your controller and go

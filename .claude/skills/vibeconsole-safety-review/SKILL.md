@@ -19,4 +19,4 @@ Read the diff, then ask each question. A "no" is a finding; name the file and li
 10. Was input validation, config integrity or held-key cleanup simplified away?
 11. For every changed function a transition or a feedback write reaches: are all its callers listed (`incomingCalls` or `findReferences` where an LSP runs, and `grep`), and does each still pass 1 and 4?
 
-The rules in full: [Safety Rules](../vibeconsole/reference/safety-rules.md). Run `cargo-gate` (where it isn't installed: `cargo fmt --check`, `cargo check --locked` and `cargo test --locked`) before calling it reviewed.
+The rules in full: [Safety Rules](../vibeconsole/reference/safety-rules.md). Run `cargo-gate` (where it isn't installed: `mise run gate`, the same stages with plain cargo) before calling it reviewed.
