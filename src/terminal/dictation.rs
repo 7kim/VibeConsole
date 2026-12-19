@@ -31,6 +31,7 @@ pub(super) struct Dictation {
     hears: fn(&Path) -> Result<bool>,
     installed: fn() -> Result<bool>,
     running: fn() -> Result<bool>,
+    portal_helper: fn() -> Result<Option<bool>>,
     /// Where the service notes for `doctor` that Flow can't hear the keyboard (tests: a
     /// temporary folder, or None).
     marker: Option<PathBuf>,
@@ -70,6 +71,10 @@ impl Default for Dictation {
             #[cfg(test)]
             running: || Ok(false),
             #[cfg(not(test))]
+            portal_helper: crate::actions::flow_portal_helper,
+            #[cfg(test)]
+            portal_helper: || Ok(None),
+            #[cfg(not(test))]
             marker: crate::status::state_dir()
                 .ok()
                 .map(|d| d.join(super::FLOW_MARKER)),
@@ -101,6 +106,13 @@ impl Dictation {
     /// v7.9 ticket 33: whether Wispr Flow is running.
     pub fn running(&self) -> Result<bool> {
         (self.running)()
+    }
+    pub fn installed(&self) -> Result<bool> {
+        (self.installed)()
+    }
+    /// The official AppImage Flow now: `None` not running, else whether its helper runs.
+    pub fn portal_helper(&self) -> Result<Option<bool>> {
+        (self.portal_helper)()
     }
 
     /// v7.7 ticket 241: a repair started by hand allows one automatic repair again.
@@ -193,7 +205,7 @@ impl Dictation {
     }
 
     /// Keep (Some) or clear the note `doctor` shows about Flow.
-    fn mark(&self, text: Option<&str>) {
+    pub fn mark(&self, text: Option<&str>) {
         if let Some(marker) = &self.marker {
             let _ = match text {
                 Some(text) => crate::actions::write_atomic(marker, &format!("{text}\n")),
@@ -219,6 +231,9 @@ impl Dictation {
     }
     pub fn fake_running(&mut self, running: fn() -> Result<bool>) {
         self.running = running;
+    }
+    pub fn fake_portal_helper(&mut self, helper: fn() -> Result<Option<bool>>) {
+        self.portal_helper = helper;
     }
     pub fn set_marker(&mut self, marker: PathBuf) {
         self.marker = Some(marker);

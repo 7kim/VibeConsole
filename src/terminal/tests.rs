@@ -18615,6 +18615,133 @@ fn service_resumes_after_a_cancelled_flow_repair_and_names_the_cause() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The official AppImage Flow already running is left alone at startup, and a "can't hear"
+/// note kept from the RPM's days goes, so `doctor` stops showing it. Not running: Flow starts.
+#[test]
+fn startup_leaves_a_running_appimage_flow_alone_and_drops_the_old_note() {
+    let (dir, mut ui, ran, _) = configure_session("flow-startup-skip");
+    let marker = dir.join(FLOW_MARKER);
+    std::fs::write(&marker, "Flow can't hear VibeConsole's keyboard\n").unwrap();
+    ui.dictation.set_marker(marker.clone());
+    ui.dictation.fake_installed(|| Ok(true));
+    ui.dictation.fake_portal_helper(|| Ok(Some(true)));
+    ui.error = "Flow stage timed out".into(); // an earlier try's
+    ui.startup_flow().unwrap();
+    assert_eq!(
+        ui.error, "",
+        "a retry that finds Flow up drops the old failure"
+    );
+    assert!(
+        ui.notice.contains("already running; not restarted"),
+        "{}",
+        ui.notice
+    );
+    assert!(!ui.dictation.pending());
+    assert!(ran.try_recv().is_err(), "no Flow work started");
+    assert!(!marker.exists(), "the old note is gone");
+
+    ui.notice.clear();
+    ui.dictation.fake_portal_helper(|| Ok(None));
+    ui.startup_flow().unwrap();
+    assert_eq!(ran.try_recv().unwrap(), crate::actions::Action::Flow);
+    assert!(!ui.notice.contains("not restarted"), "{}", ui.notice);
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A session at startup beside an installed Flow, whose AppImage reads as `helper` says.
+fn flow_startup(
+    name: &str,
+    helper: fn() -> Result<Option<bool>>,
+) -> (
+    PathBuf,
+    Terminal,
+    std::sync::mpsc::Receiver<crate::actions::Action>,
+) {
+    let (dir, mut ui, ran, _) = configure_session(name);
+    ui.wanted_run = false;
+    ui.dictation.fake_installed(|| Ok(true));
+    ui.dictation.fake_portal_helper(helper);
+    (dir, ui, ran)
+}
+/// Longer than any test: these waits end by what is read, not by time.
+const LONG_GRACE: Duration = Duration::from_secs(60);
+
+/// A just-started AppImage Flow gets time for its helper; the session ticks meanwhile.
+#[test]
+fn startup_waits_for_the_appimage_flows_helper_while_the_session_runs() {
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let (dir, mut ui, ran) = flow_startup("flow-helper-later", || {
+        Ok(Some(READS.fetch_add(1, Ordering::SeqCst) >= 2))
+    });
+    ui.use_gamepad(crate::gamepad::Pad::stand_in());
+    let pad = ui.gamepad.as_mut().unwrap();
+    pad.stand_in_button(Control::button(5), true);
+    let before = ui.last_event.clone();
+    ui.startup_flow_within(LONG_GRACE).unwrap();
+    assert!(ran.try_recv().is_err(), "no Flow work started");
+    assert!(ui.notice.contains("not restarted"), "{}", ui.notice);
+    assert_ne!(ui.last_event, before, "the controller was read meanwhile");
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn startup_begins_flow_work_when_the_appimage_flows_helper_never_starts() {
+    let (dir, mut ui, ran) = flow_startup("flow-helper-never", || Ok(Some(false)));
+    let (started, grace) = (Instant::now(), Duration::from_millis(100));
+    ui.startup_flow_within(grace).unwrap();
+    assert!(started.elapsed() >= grace, "not before the grace");
+    assert_eq!(ran.try_recv().unwrap(), crate::actions::Action::Flow);
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn startup_begins_flow_work_when_the_appimage_flow_goes_away_during_the_wait() {
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let (dir, mut ui, ran) = flow_startup("flow-app-gone", || {
+        Ok((READS.fetch_add(1, Ordering::SeqCst) < 2).then_some(false))
+    });
+    ui.startup_flow_within(LONG_GRACE).unwrap();
+    assert_eq!(READS.load(Ordering::SeqCst), 3);
+    assert_eq!(ran.try_recv().unwrap(), crate::actions::Action::Flow);
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// SIGTERM during the wait, also just as the app goes away: Flow is neither started nor quit.
+#[test]
+fn a_stop_while_startup_waits_for_the_appimage_flows_helper_leaves_flow_alone() {
+    static STOP: std::sync::LazyLock<Arc<AtomicBool>> = std::sync::LazyLock::new(Arc::default);
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn stop_on_second(then: Option<bool>) -> Result<Option<bool>> {
+        if READS.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Ok(Some(false));
+        }
+        STOP.store(true, Ordering::SeqCst);
+        Ok(then)
+    }
+    type Helper = fn() -> Result<Option<bool>>;
+    let cases: [(&str, Helper); 2] = [
+        ("flow-helper-stop", || stop_on_second(Some(false))),
+        ("flow-gone-stop", || stop_on_second(None)),
+    ];
+    for (name, helper) in cases {
+        let (dir, mut ui, ran) = flow_startup(name, helper);
+        READS.store(0, Ordering::SeqCst);
+        STOP.store(false, Ordering::SeqCst);
+        ui.stop = Arc::clone(&STOP);
+        let result = ui.startup_flow_within(LONG_GRACE);
+        assert!(ran.try_recv().is_err(), "{name}: no Flow work started");
+        assert!(!ui.dictation.pending(), "{name}");
+        let error = result.unwrap_err().to_string();
+        assert_eq!(error, "session stopped during Flow startup", "{name}");
+        drop(ui);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// v7.7 ticket 224: the run state `startup-status` shows: running with its program, and
 /// paused after a cancelled Flow repair under the service with why.
 #[test]

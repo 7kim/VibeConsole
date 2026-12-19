@@ -1464,6 +1464,10 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     None => crate::actions::flow_running(),
                 };
                 out.push(dictation_line(config.dictation, running));
+                // Which Flow launcher VibeConsole starts (official AppImage first), when used.
+                if config.start_flow || config.dictation == crate::mappings::Dictation::Flow {
+                    out.push(crate::actions::flow_doctor());
+                }
             }
             // v7.7 ticket 192: each light's probe, then its switch in Status light patterns.
             let mut found: Vec<std::result::Result<String, String>> = Vec::new();

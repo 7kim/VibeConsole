@@ -5410,7 +5410,7 @@ impl Terminal {
                 self.error = "Flow work cancelled; output resumes once it has stopped".into()
             }
             Cancelled::Paused => {
-                self.error = "Flow work cancelled; output remains paused. If Flow was already quit, reopen it manually after VibeConsole's keyboard is ready, test physical Shift, then Run.".into()
+                self.error = "Flow work cancelled; output remains paused. If Flow was already quit, reopen it manually after VibeConsole's keyboard is ready, test your Flow push-to-talk key, then Run.".into()
             }
             Cancelled::Nothing => {}
         }
@@ -5788,6 +5788,13 @@ impl Terminal {
         Ok(())
     }
     fn startup_flow(&mut self) -> Result<()> {
+        // A just-started Flow's helper was seen about one second after its app; a busy login
+        // may be slower.
+        const FLOW_HELPER_GRACE: Duration = Duration::from_secs(5);
+        self.startup_flow_within(FLOW_HELPER_GRACE)
+    }
+    /// `grace`: how long a running AppImage Flow without its helper may take to start one.
+    fn startup_flow_within(&mut self, grace: Duration) -> Result<()> {
         if !self.dictation.start_enabled() {
             return Ok(());
         }
@@ -5795,10 +5802,30 @@ impl Terminal {
             self.notice = "Wispr Flow: not started in an emulated run.".into(); // v7.8 ticket 01
             return Ok(());
         }
-        if !crate::actions::flow_installed()? {
+        if !self.dictation.installed()? {
             self.dictation.set_missing();
             self.notice = "Wispr Flow not installed; automatic startup skipped.".into();
             return Ok(());
+        }
+        // The official AppImage takes keys through the desktop's shortcut portal, so a running
+        // one needs no restart for VibeConsole's new keyboard (the old RPM's helper did).
+        let started = Instant::now();
+        loop {
+            let helper = self.dictation.portal_helper()?;
+            if helper == Some(true) {
+                self.dictation.mark(None); // a "can't hear" from the RPM's days no longer applies
+                self.error.clear();
+                self.notice = "Wispr Flow already running; not restarted (it takes keys through the desktop's shortcut portal).".into();
+                return Ok(());
+            }
+            if self.stop.load(Ordering::Relaxed) {
+                return Err("session stopped during Flow startup".into());
+            }
+            if helper.is_none() || started.elapsed() >= grace {
+                break;
+            }
+            self.tick()?;
+            std::thread::sleep(Duration::from_millis(20));
         }
         self.start_flow()?;
         self.await_flow()
@@ -5815,9 +5842,9 @@ impl Terminal {
         if self.dictation.failed() {
             return Err(self.error.clone().into());
         }
+        // The notice is the Flow action's own result: helper capture (RPM) or helper started
+        // (AppImage, keys through the shortcut portal).
         self.error.clear();
-        self.notice =
-            "Flow helper opened the current keyboard; dictation remains unverified.".into();
         Ok(())
     }
     /// v8 ticket 118: the login service tries Flow again every `every` until `window` has
