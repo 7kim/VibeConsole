@@ -1914,6 +1914,10 @@ pub fn flow_installed() -> Result<bool> {
     Ok(flow_launcher()?.is_some())
 }
 
+/// How long a dispatched request may take.
+const DISPATCH_LIMIT: Duration = Duration::from_secs(5);
+/// Flow's quit request boots a second Electron; given up on too soon, Flow may close unreopened.
+const FLOW_QUIT_LIMIT: Duration = Duration::from_secs(20);
 // Only child dispatch requests are cancellable. Never kill the resulting application.
 fn command(program: &str, args: &[String], cancelled: &impl Fn() -> bool) -> Result<String> {
     dispatch(crate::program(program), args, cancelled)
@@ -1939,7 +1943,7 @@ impl std::fmt::Debug for DispatchFailure {
 impl std::error::Error for DispatchFailure {}
 
 fn dispatch(command: Command, args: &[String], cancelled: &impl Fn() -> bool) -> Result<String> {
-    let data = dispatch_bytes(command, args, cancelled, 65536)?;
+    let data = dispatch_bytes(command, args, cancelled, 65536, DISPATCH_LIMIT)?;
     Ok(String::from_utf8_lossy(&data).trim().to_string())
 }
 /// `dispatch` for a launcher, its output thrown away: the app it starts inherits stdout and
@@ -1959,18 +1963,19 @@ fn dispatch_unpiped(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    let status = wait_dispatch(&mut child, &program, cancelled, || Ok(()))?;
+    let status = wait_dispatch(&mut child, &program, cancelled, DISPATCH_LIMIT, || Ok(()))?;
     if !status.success() {
         return Err(format!("{program}: {status}").into());
     }
     Ok(())
 }
 /// Waits for a dispatched child, running `poll` each turn and once after its exit. Cancelled,
-/// past 5 s or a failed `poll`: the child is killed.
+/// past `time` or a failed `poll`: the child is killed.
 fn wait_dispatch(
     child: &mut Child,
     program: &str,
     cancelled: &impl Fn() -> bool,
+    time: Duration,
     mut poll: impl FnMut() -> Result<()>,
 ) -> Result<ExitStatus> {
     let started = Instant::now();
@@ -1981,7 +1986,7 @@ fn wait_dispatch(
                 "action cancelled; completed application/audio effects are preserved".into(),
             );
         }
-        if started.elapsed() > Duration::from_secs(5) {
+        if started.elapsed() > time {
             return Err(format!("{program} dispatch timed out").into());
         }
         if let Some(status) = child.try_wait()? {
@@ -1996,12 +2001,13 @@ fn wait_dispatch(
     }
     result
 }
-/// `dispatch`'s output as it came, up to `limit` bytes (more is an error).
+/// `dispatch`'s output as it came, up to `limit` bytes (more is an error), within `time`.
 fn dispatch_bytes(
     mut command: Command,
     args: &[String],
     cancelled: &impl Fn() -> bool,
     limit: usize,
+    time: Duration,
 ) -> Result<Vec<u8>> {
     let program = command.get_program().to_string_lossy().into_owned();
     if cancelled() {
@@ -2044,7 +2050,7 @@ fn dispatch_bytes(
         }
         Ok(())
     };
-    let status = wait_dispatch(&mut child, &program, cancelled, || {
+    let status = wait_dispatch(&mut child, &program, cancelled, time, || {
         drain(&mut out, &mut data)?;
         drain(&mut err, &mut errors)?;
         Ok(())
@@ -3768,7 +3774,13 @@ fn wl_paste(primary: bool, cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>> {
         args.push("--primary".into());
     }
     let limit = MAX_PASTED_CHARS * 4;
-    dispatch_bytes(crate::program("wl-paste"), &args, &cancelled, limit)
+    dispatch_bytes(
+        crate::program("wl-paste"),
+        &args,
+        &cancelled,
+        limit,
+        DISPATCH_LIMIT,
+    )
 }
 
 pub fn dictated_text(bytes: Vec<u8>) -> Result<String> {
@@ -4589,21 +4601,30 @@ enum FlowExe {
     AppImageApp,
     AppImageHelper,
 }
+/// The start of the folder name an AppImage runs from without FUSE (extract-and-run).
+const EXTRACTED: &[u8] = b"appimage_extracted_";
 /// The AppImage runs from a mount folder named `.mount_<6 letters><random>` that changes at
-/// each launch, so only its layout is matched, never a fixed path.
+/// each launch, or from an [`EXTRACTED`] one, so only its layout is matched, never a fixed path.
+/// Copies share the extracted folder and the first to exit deletes it: Linux then adds
+/// ` (deleted)` to the path of a Flow still running from it.
 fn flow_exe(exe: &Path) -> Option<FlowExe> {
+    let deleted = (exe.to_str()).and_then(|p| p.strip_suffix(" (deleted)"));
+    let image = deleted.map_or(exe, Path::new);
     let mounted = |up: usize| {
-        (exe.ancestors().nth(up))
+        (image.ancestors().nth(up))
             .and_then(Path::file_name)
-            .is_some_and(|n| n.as_encoded_bytes().starts_with(b".mount_"))
+            .map(|n| n.as_encoded_bytes())
+            .is_some_and(|n| {
+                n.starts_with(EXTRACTED) || deleted.is_none() && n.starts_with(b".mount_")
+            })
     };
     if exe == Path::new(FLOW_APP) {
         Some(FlowExe::RpmApp)
     } else if exe == Path::new(FLOW_HELPER) {
         Some(FlowExe::RpmHelper)
-    } else if exe.file_name().is_some_and(|n| n == "Wispr Flow") && mounted(1) {
+    } else if image.file_name().is_some_and(|n| n == "Wispr Flow") && mounted(1) {
         Some(FlowExe::AppImageApp)
-    } else if exe.ends_with("resources/rust-native-helper/wispr-flow-helper") && mounted(3) {
+    } else if image.ends_with("resources/rust-native-helper/wispr-flow-helper") && mounted(3) {
         Some(FlowExe::AppImageHelper)
     } else {
         None
@@ -4625,10 +4646,16 @@ fn appimage(environ: &[u8], mount: &Path) -> Option<PathBuf> {
 }
 /// The program whose `--quit-app` asks the running Flow (`main`, its /proc folder) to quit:
 /// the RPM's command, or the AppImage that started it, as the official Quit action runs it.
+/// An extracted Flow is refused: every copy unpacks into one folder and deletes it on exit, so
+/// the copy that asks, or the reopened Flow, could lose its files.
 fn flow_quitter(main: &Path) -> Result<PathBuf> {
     let exe = fs::read_link(main.join("exe"))?;
     if exe == Path::new(FLOW_APP) {
         return Ok("/usr/bin/wispr-flow".into());
+    }
+    let folder = exe.parent().and_then(Path::file_name);
+    if folder.is_some_and(|n| n.as_encoded_bytes().starts_with(EXTRACTED)) {
+        return Err("this Flow runs from an extracted AppImage (no FUSE), which VibeConsole can't quit and reopen safely".into());
     }
     let ppid = parent(&fs::read_to_string(main.join("stat"))?).unwrap_or_default();
     (fs::read(format!("/proc/{ppid}/environ")).ok())
@@ -4688,13 +4715,15 @@ fn my_processes() -> Result<Vec<PathBuf>> {
 /// official AppImage's, whose helper reads no keyboard device.
 struct FlowProcs {
     main: Vec<PathBuf>,
-    helper: Vec<PathBuf>,
+    helper: Vec<FlowHelper>,
     portal: bool,
 }
+/// A helper's /proc folder, and whether it is the official AppImage's.
+type FlowHelper = (PathBuf, bool);
 fn flow_processes() -> Result<FlowProcs> {
     let mut main = Vec::new();
-    let mut helper = Vec::new();
-    let mut portal = false;
+    let mut portal_apps = Vec::new();
+    let mut helpers = Vec::new();
     for p in my_processes()? {
         let Ok(exe) = fs::read_link(p.join("exe")) else {
             continue;
@@ -4702,9 +4731,8 @@ fn flow_processes() -> Result<FlowProcs> {
         let Some(kind) = flow_exe(&exe) else {
             continue;
         };
-        portal |= matches!(kind, FlowExe::AppImageApp | FlowExe::AppImageHelper);
         if matches!(kind, FlowExe::RpmHelper | FlowExe::AppImageHelper) {
-            helper.push(p);
+            helpers.push((p, kind == FlowExe::AppImageHelper));
         } else {
             // The process may exit while we look; that is not an error.
             let (Ok(args), Ok(stat)) = (
@@ -4714,23 +4742,57 @@ fn flow_processes() -> Result<FlowProcs> {
                 continue;
             };
             if flow_main_args(&args) {
+                if kind == FlowExe::AppImageApp {
+                    portal_apps.push(p.clone());
+                }
                 main.push((p, parent(&stat).unwrap_or_default()));
             }
         }
     }
-    let main = owners(main);
-    if main.len() > 1 {
+    let apps = owners(main).into_iter().map(|p| {
+        let portal = portal_apps.contains(&p);
+        (p, portal)
+    });
+    flow_procs(apps.collect(), helpers)
+}
+/// `flow_processes`' decision; each process comes with whether it is the official AppImage's.
+/// A running app's package decides `portal`, and only that package's helpers count (the
+/// other's may be a leftover). With no app, every helper is listed.
+fn flow_procs(apps: Vec<(PathBuf, bool)>, helpers: Vec<FlowHelper>) -> Result<FlowProcs> {
+    if apps.len() > 1 {
         return Err("multiple Flow owners; resolve manually before repair".into());
     }
+    let owner = apps.first().map(|(_, portal)| *portal);
     Ok(FlowProcs {
-        main,
-        helper,
-        portal,
+        portal: owner.unwrap_or_else(|| helpers.iter().any(|(_, portal)| *portal)),
+        main: apps.into_iter().map(|(p, _)| p).collect(),
+        helper: (helpers.into_iter())
+            .filter(|(_, portal)| owner.is_none_or(|o| o == *portal))
+            .collect(),
     })
 }
-fn capture(node: &Path, helpers: &[PathBuf]) -> Result<bool> {
+/// Whether the app read in `before` has quit: no app runs, and no helper of its package, also
+/// one started since. A leftover helper of the other package isn't waited for.
+fn flow_stopped(before: &FlowProcs, now: &FlowProcs) -> bool {
+    now.main.is_empty() && now.helper.iter().all(|h| h.1 != before.portal)
+}
+/// Whether a launched Flow is up: its app runs (until then a listed helper is a leftover), and
+/// its helper has `node` open. The AppImage's opens no keyboard: its start is all there is to see.
+/// `left`: helpers from before the launch, which don't count.
+fn flow_ready(flow: &FlowProcs, node: &Path, left: &[FlowHelper]) -> Result<bool> {
+    if flow.main.is_empty() {
+        return Ok(false);
+    }
+    let mut helpers = flow.helper.clone();
+    helpers.retain(|h| !left.contains(h));
+    if flow.portal {
+        return Ok(!helpers.is_empty());
+    }
+    capture(node, &helpers)
+}
+fn capture(node: &Path, helpers: &[FlowHelper]) -> Result<bool> {
     let keyboard = fs::metadata(node)?;
-    for helper in helpers {
+    for (helper, _) in helpers {
         let Ok(fds) = fs::read_dir(helper.join("fd")) else {
             continue;
         };
@@ -4814,6 +4876,7 @@ fn flow(node: &Path, cancelled: &impl Fn() -> bool) -> Result<String> {
             return Err("stale Flow helper is running without the app; log out and in (or end it), then retry".into());
         }
         let mut portal = false;
+        let mut left = Vec::new(); // the other package's helpers, still there at the launch
         flow_lifecycle(
             path.is_some(),
             !running.main.is_empty(),
@@ -4824,28 +4887,27 @@ fn flow(node: &Path, cancelled: &impl Fn() -> bool) -> Result<String> {
                         // Flow's Electron second-instance handler quits the app on --quit-app.
                         // ponytail: inspected RPM paths and AppImage layout; recheck when Flow packaging changes.
                         let quitter = flow_quitter(&running.main[0])?;
-                        command(
-                            &quitter.to_string_lossy(),
+                        dispatch_bytes(
+                            crate::program(&quitter),
                             &strings(&["--quit-app"]),
                             cancelled,
+                            65536,
+                            FLOW_QUIT_LIMIT,
                         )?;
                     }
                     FlowStep::WaitStopped => wait_until(cancelled, || {
-                        let p = flow_processes()?;
-                        Ok(p.main.is_empty() && p.helper.is_empty())
+                        let now = flow_processes()?;
+                        let stopped = flow_stopped(&running, &now);
+                        left = now.helper;
+                        Ok(stopped)
                     })?,
                     FlowStep::Launch => {
                         launch(path.as_deref().ok_or("Flow launcher missing")?, cancelled)?;
                     }
-                    // The AppImage's helper opens no keyboard: its start is all there is to see.
                     FlowStep::Capture => wait_until(cancelled, || {
                         let p = flow_processes()?;
                         portal = p.portal;
-                        Ok(if p.portal {
-                            !p.helper.is_empty()
-                        } else {
-                            capture(node, &p.helper)?
-                        })
+                        flow_ready(&p, node, &left)
                     })?,
                 }
                 Ok(())
@@ -6397,7 +6459,9 @@ mod tests {
         assert_eq!(flow_entry(&[other]), None);
 
         use FlowExe::*;
+        let extracted = "/tmp/appimage_extracted_0123456789abcdef0123456789abcdef";
         for mount in [
+            extracted,
             "/tmp/.mount_WisprFomNGkN",
             "/run/user/1000/.mount_WisprFab12Z",
         ] {
@@ -6428,6 +6492,29 @@ mod tests {
             None
         );
 
+        // Another copy's exit deletes the extracted folder under a running Flow, which stays known;
+        // no other folder's deleted program does.
+        let deleted = |path: &str| flow_exe(&PathBuf::from(format!("{path} (deleted)")));
+        let helper = "resources/rust-native-helper/wispr-flow-helper";
+        assert_eq!(
+            deleted(&format!("{extracted}/Wispr Flow")),
+            Some(AppImageApp)
+        );
+        assert_eq!(
+            deleted(&format!("{extracted}/{helper}")),
+            Some(AppImageHelper)
+        );
+        for path in [
+            "/tmp/.mount_WisprFomNGkN/Wispr Flow",
+            &format!("/tmp/.mount_WisprFomNGkN/{helper}"),
+            "/opt/other/Wispr Flow",
+            "/Wispr Flow",
+            FLOW_APP,
+            FLOW_HELPER,
+        ] {
+            assert_eq!(deleted(path), None, "{path}");
+        }
+
         // AppRun's environment names the AppImage; only an absolute path is taken, and only from
         // the AppRun of this Flow's own mount folder, never another AppImage that is its parent.
         let quitter = |env: &[u8]| appimage(env, Path::new("/tmp/.mount_WisprFomNGkN"));
@@ -6457,7 +6544,20 @@ mod tests {
             let env = format!("APPDIR={}\0APPIMAGE=/home/u/F.AppImage\0", dir.display());
             appimage(env.as_bytes(), &mount)
         });
+        // An extracted Flow is never quit, though its AppRun names the AppImage like any other.
+        let env = format!("APPDIR={extracted}\0APPIMAGE=/home/u/F.AppImage\0");
+        assert!(appimage(env.as_bytes(), Path::new(extracted)).is_some());
+        let refused = ["Wispr Flow", "Wispr Flow (deleted)"].map(|app| {
+            let main = root.join(app);
+            fs::create_dir(&main).unwrap();
+            std::os::unix::fs::symlink(format!("{extracted}/{app}"), main.join("exe")).unwrap();
+            flow_quitter(&main)
+        });
         fs::remove_dir_all(&root).unwrap();
+        for refused in refused {
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains("extracted AppImage"), "{refused}");
+        }
         assert_eq!(same, Some(PathBuf::from("/home/u/F.AppImage")));
         assert_eq!((other, gone), (None, None));
 
@@ -6467,7 +6567,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             helper: main
-                .then(|| PathBuf::from("/proc/11"))
+                .then(|| (PathBuf::from("/proc/11"), portal))
                 .into_iter()
                 .collect(),
             portal,
@@ -6505,7 +6605,7 @@ mod tests {
             let flow = FlowProcs {
                 main: vec!["/nonexistent/10".into()],
                 helper: helper
-                    .then(|| PathBuf::from("/nonexistent/11"))
+                    .then(|| (PathBuf::from("/nonexistent/11"), portal))
                     .into_iter()
                     .collect(),
                 portal,
@@ -6520,10 +6620,10 @@ mod tests {
     #[test]
     fn appimage_flow_is_read_with_or_without_its_helper() {
         let read = |app: bool, helper: bool, portal: bool| {
-            let proc = |on: bool| on.then(|| PathBuf::from("/proc/10")).into_iter().collect();
+            let proc = |on: bool| on.then(|| PathBuf::from("/proc/10"));
             portal_helper(&FlowProcs {
-                main: proc(app),
-                helper: proc(helper),
+                main: proc(app).into_iter().collect(),
+                helper: proc(helper).map(|p| (p, portal)).into_iter().collect(),
                 portal,
             })
         };
@@ -6532,6 +6632,170 @@ mod tests {
         assert_eq!(read(false, true, true), None, "a helper without its app");
         assert_eq!(read(false, false, false), None);
         assert_eq!(read(true, true, false), None, "the RPM's Flow");
+    }
+    /// The running app's package decides: the other package's leftover helper doesn't count.
+    /// With no app, every helper is listed.
+    #[test]
+    fn a_leftover_helper_of_the_other_flow_package_is_not_the_running_flows() {
+        const RPM: bool = false;
+        const APPIMAGE: bool = true;
+        // Apps 10, 11; helpers 20, 21. Gives the app count, the helpers' numbers and `portal`.
+        let read = |apps: &[bool], helpers: &[bool]| {
+            let procs = |first: usize, kinds: &[bool]| {
+                (kinds.iter().enumerate())
+                    .map(|(i, kind)| (PathBuf::from((first + i).to_string()), *kind))
+                    .collect()
+            };
+            flow_procs(procs(10, apps), procs(20, helpers))
+                .map(|p| {
+                    let helper: Vec<_> = p
+                        .helper
+                        .iter()
+                        .map(|(h, _)| h.display().to_string())
+                        .collect();
+                    (p.main.len(), helper.join(" "), p.portal)
+                })
+                .map_err(|e| e.to_string())
+        };
+        let is = |apps: usize, helpers: &str, portal: bool| Ok((apps, helpers.to_owned(), portal));
+        let mut wrong = Vec::new();
+        for (name, got, expected) in [
+            (
+                "RPM, both helpers",
+                read(&[RPM], &[APPIMAGE, RPM]),
+                is(1, "21", false),
+            ),
+            (
+                "RPM, AppImage helper",
+                read(&[RPM], &[APPIMAGE]),
+                is(1, "", false),
+            ),
+            (
+                "AppImage, RPM helper",
+                read(&[APPIMAGE], &[RPM]),
+                is(1, "", true),
+            ),
+            (
+                "AppImage, its helper",
+                read(&[APPIMAGE], &[APPIMAGE]),
+                is(1, "20", true),
+            ),
+            ("RPM, its helper", read(&[RPM], &[RPM]), is(1, "20", false)),
+            ("no app, RPM helper", read(&[], &[RPM]), is(0, "20", false)),
+            (
+                "no app, AppImage helper",
+                read(&[], &[APPIMAGE]),
+                is(0, "20", true),
+            ),
+            (
+                "no app, both helpers",
+                read(&[], &[RPM, APPIMAGE]),
+                is(0, "20 21", true),
+            ),
+            ("nothing", read(&[], &[]), is(0, "", false)),
+            (
+                "two owners",
+                read(&[RPM, APPIMAGE], &[]),
+                Err("multiple Flow owners; resolve manually before repair".to_owned()),
+            ),
+        ] {
+            if got != expected {
+                wrong.push(format!("{name}: {got:?}, not {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+    /// After a quit, the app and every helper of its package must be gone, also one that
+    /// started meanwhile (22). A leftover helper of the other package (21) may never go.
+    #[test]
+    fn a_quit_flow_has_stopped_once_its_own_app_and_helper_are_gone() {
+        for portal in [false, true] {
+            let procs = |main: &[&str], helper: &[(&str, bool)]| FlowProcs {
+                main: main.iter().map(PathBuf::from).collect(),
+                helper: helper.iter().map(|(p, kind)| (p.into(), *kind)).collect(),
+                portal,
+            };
+            let (own, other, new) = (("20", portal), ("21", !portal), ("22", portal));
+            let stopped = |main: &[&str], helper: &[(&str, bool)]| {
+                flow_stopped(&procs(&["10"], &[own]), &procs(main, helper))
+            };
+            assert!(stopped(&[], &[]), "everything gone");
+            assert!(!stopped(&["10"], &[]), "app still there");
+            assert!(!stopped(&[], &[own, other]), "own helper still there");
+            assert!(stopped(&[], &[other]), "only the other package's leftover");
+            assert!(!stopped(&[], &[new, other]), "own package's new helper");
+        }
+    }
+    /// A launched Flow is ready only once its app runs: until then a listed helper is a
+    /// leftover. This test is the RPM's helper, with a temporary file as the keyboard.
+    #[test]
+    fn a_launched_flow_is_ready_only_with_its_app_and_helper() {
+        let node =
+            std::env::temp_dir().join(format!("vibeconsole-flow-ready-{}", std::process::id()));
+        let open = fs::File::create(&node).unwrap();
+        let ready = |app: bool, helper: bool, portal: bool| {
+            let proc = |on: bool| on.then(|| PathBuf::from("/proc/self"));
+            let flow = FlowProcs {
+                main: proc(app).into_iter().collect(),
+                helper: proc(helper).map(|p| (p, portal)).into_iter().collect(),
+                portal,
+            };
+            flow_ready(&flow, &node, &[]).unwrap()
+        };
+        // The app runs beside a helper (/proc/self) that was there before the launch.
+        let beside_left = |new: Option<&str>, portal: bool| {
+            let left = [(PathBuf::from("/proc/self"), portal)];
+            let new = new.map(|p| (PathBuf::from(p), portal));
+            let flow = FlowProcs {
+                main: vec!["/proc/10".into()],
+                helper: left.iter().cloned().chain(new).collect(),
+                portal,
+            };
+            flow_ready(&flow, &node, &left).unwrap()
+        };
+        let mut wrong = Vec::new();
+        let mut check = |name: &str, got: bool, expected: bool| {
+            if got != expected {
+                wrong.push(format!("{name}: {got}"));
+            }
+        };
+        check(
+            "no app, leftover AppImage helper",
+            ready(false, true, true),
+            false,
+        );
+        check(
+            "no app, leftover RPM helper",
+            ready(false, true, false),
+            false,
+        );
+        check("AppImage app and helper", ready(true, true, true), true);
+        check("AppImage app alone", ready(true, false, true), false);
+        check(
+            "RPM app, helper has the keyboard",
+            ready(true, true, false),
+            true,
+        );
+        check("RPM app alone", ready(true, false, false), false);
+        check(
+            "AppImage app, only a leftover",
+            beside_left(None, true),
+            false,
+        );
+        check("RPM app, only a leftover", beside_left(None, false), false);
+        check(
+            "AppImage app, its helper and a leftover",
+            beside_left(Some("/proc/11"), true),
+            true,
+        );
+        drop(open);
+        check(
+            "RPM app, helper without the keyboard",
+            ready(true, true, false),
+            false,
+        );
+        fs::remove_file(&node).unwrap();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
     #[test]
     fn native_catalog_audio_targets_limits_and_dispatch_are_recorded_only() {
@@ -7759,6 +8023,28 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A slow request (Flow's quit) may be given longer than the others; it still cancels at once.
+    #[test]
+    fn a_slow_request_ends_at_its_own_time_limit_or_when_cancelled() {
+        let run = |script: &str, time: Duration, cancelled: &dyn Fn() -> bool| {
+            let args = strings(&["-c", script]);
+            dispatch_bytes(Command::new("sh"), &args, &|| cancelled(), 64, time)
+                .map_err(|e| e.to_string())
+        };
+        let slow = "sleep 0.3; printf done";
+        assert_eq!(
+            run(slow, Duration::from_millis(50), &|| false),
+            Err("sh dispatch timed out".into())
+        );
+        assert_eq!(run(slow, FLOW_QUIT_LIMIT, &|| false), Ok(b"done".to_vec()));
+
+        let started = Instant::now();
+        let cancel = || started.elapsed() > Duration::from_millis(100);
+        let error = run("exec sleep 5", FLOW_QUIT_LIMIT, &cancel).unwrap_err();
+        assert!(error.starts_with("action cancelled; "), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
     /// `gio` exits once the app is started: what the app prints afterwards must not kill it.
     #[test]
     fn a_launched_app_outlives_its_launcher_and_may_still_print() {
@@ -7791,7 +8077,8 @@ mod tests {
 
         // Every other dispatch still returns its output, up to its limit.
         let args = strings(&["-c", "printf abc"]);
-        let read = |limit| dispatch_bytes(Command::new("sh"), &args, &|| false, limit);
+        let read =
+            |limit| dispatch_bytes(Command::new("sh"), &args, &|| false, limit, DISPATCH_LIMIT);
         assert_eq!(read(3).unwrap(), b"abc");
         assert_eq!(
             read(2).unwrap_err().to_string(),
