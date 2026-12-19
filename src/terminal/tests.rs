@@ -21666,7 +21666,10 @@ fn picked_keyboard_keys_fire_and_go_back_to_the_desktop_on_pause_and_when_lost()
 
     // With no verified MIDI program and no other device, Run still runs the picked keys.
     ui.context_verified = false;
-    ui.output = None;
+    let mut nothing = crate::keyboard::Output::recording(&[]).unwrap();
+    nothing.pause().unwrap();
+    ui.output = Some(nothing);
+    ui.suspended = true;
     ui.at_menu = true;
     ui.gamepad_only(false).unwrap();
     assert!(ui.notice.contains("picked keys"), "{}", ui.notice);
