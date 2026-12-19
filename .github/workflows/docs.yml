@@ -1,0 +1,28 @@
+# Docs drift: a tracked doc names a path that doesn't exist, or a code name the code no longer
+# has (.github/scripts/docs-drift.py). Every push, since a code change can strand a doc as easily
+# as a doc edit can; it takes under a second.
+name: Docs
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  drift:
+    name: Docs drift
+    # Same-repo pull requests already ran on push; only forks need the pull_request run.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: .github/scripts/docs-drift.py
