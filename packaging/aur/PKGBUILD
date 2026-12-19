@@ -1,0 +1,36 @@
+# Maintainer: 7kim <https://github.com/7kim>
+# Kept in github.com/7kim/VibeConsole as packaging/aur/; .github/workflows/aur.yml fills in
+# pkgver and sha256sums from each published release and pushes it to the AUR. Edit it there.
+pkgname=vibeconsole-bin
+pkgver=0.7.1
+pkgrel=1
+pkgdesc="Map MIDI pad controllers and Xbox controllers to desktop shortcuts and coding-agent actions"
+arch=(x86_64)
+url="https://github.com/7kim/VibeConsole"
+license=(MIT)
+depends=(glibc libgcc alsa-lib systemd-libs hicolor-icon-theme)
+optdepends=(
+  'tmux: run and watch coding agents'
+  'wl-clipboard: paste prompts on Wayland'
+  'usbutils: find the controller (lsusb)'
+  'alsa-utils: Test mic (arecord, aplay)'
+  'acl: the doctor fix that lets you send keys (setfacl)'
+)
+provides=(vibeconsole)
+conflicts=(vibeconsole)
+install=vibeconsole.install
+# A prebuilt release binary: no debug package to split off.
+options=(!debug)
+source=("$url/releases/download/v$pkgver/vibeconsole-$pkgver-$CARCH-linux.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd "vibeconsole-$pkgver-$CARCH-linux"
+  install -Dm755 vibeconsole "$pkgdir/usr/bin/vibeconsole"
+  install -Dm644 vibeconsole.desktop "$pkgdir/usr/share/applications/vibeconsole.desktop"
+  install -Dm644 vibeconsole.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/vibeconsole.png"
+  install -Dm644 70-vibeconsole-uinput.rules "$pkgdir/usr/lib/udev/rules.d/70-vibeconsole-uinput.rules"
+  install -Dm644 vibeconsole-uinput.conf "$pkgdir/usr/lib/modules-load.d/vibeconsole-uinput.conf"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

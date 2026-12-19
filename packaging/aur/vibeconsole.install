@@ -1,0 +1,14 @@
+# As the .deb's postinst: load uinput now (modules-load.d covers later boots) and apply the
+# udev rule to it, so keys work without a restart. pacman's udev hook reloads the rules.
+post_install() {
+  [ -S /run/udev/control ] || return 0
+  if [ ! -e /sys/class/misc/uinput ] && ! modprobe uinput; then
+    echo 'vibeconsole (uinput): could not load the kernel module. Run vibeconsole doctor for details.' >&2
+  elif ! udevadm trigger --action=add --settle /sys/class/misc/uinput; then
+    echo 'vibeconsole (uinput): could not apply the udev rule. Restart Linux to apply the rule.' >&2
+  fi
+}
+
+post_upgrade() {
+  post_install
+}
