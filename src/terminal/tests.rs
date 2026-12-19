@@ -608,7 +608,7 @@ fn detected_hardware_context_overrides_old_context_preserves_pause_and_refuses_a
     assert_eq!(ui.context, 0);
     assert!(ui.context_verified && ui.wanted_run && !ui.suspended);
     assert!(ui.output.is_none()); // no mappings means no virtual keyboard needed
-    ui.pause("test").unwrap();
+    ui.pause(PauseCause::PauseCommand).unwrap();
     ui.observe_program(observation(Some(2))).unwrap();
     assert_eq!(ui.context, 2);
     assert!(ui.context_verified && !ui.wanted_run && ui.suspended);
@@ -3959,7 +3959,7 @@ fn running_intent_survives_menu_suspension_but_explicit_pause_stays_paused() {
     ui.context_verified = true;
     ui.run_mode(&[], false).unwrap();
     assert!(ui.wanted_run && !ui.suspended);
-    ui.pause("test").unwrap();
+    ui.pause(PauseCause::PauseCommand).unwrap();
     assert!(!ui.wanted_run);
     ui.suspend().unwrap();
     assert!(!ui.wanted_run); // selector/configuration must not undo explicit pause
@@ -6600,7 +6600,7 @@ fn terminal_run_journals_each_status_change_once() {
     ui.draw("").unwrap(); // nothing changed: no second line
     press(&mut ui);
     press(&mut ui);
-    ui.pause("test").unwrap(); // what Live's ❚❚ Pause does
+    ui.pause(PauseCause::PauseCommand).unwrap(); // what Live's ❚❚ Pause does
     ui.draw("").unwrap();
     ui.draw("").unwrap();
     let mut play = ui.script.take().unwrap();
@@ -7368,7 +7368,7 @@ fn menus_follow_the_controller_while_the_screen_has_focus() {
         recorded.iter().filter(|(_, down)| *down).count()
     };
     ui.script = Some(Play::default()); // a terminal session, driven by the script
-    ui.pause("test").unwrap(); // paused: nothing fires, and focus was never reported
+    ui.pause(PauseCause::PauseCommand).unwrap(); // paused: nothing fires, and focus was never reported
     ui.handle_events(vec![Event::Press(a)]).unwrap();
     // Ticket 102: the notice names both sources that can't say which window is in front.
     assert_eq!(
@@ -8283,7 +8283,7 @@ fn a_pad_deciding_during_a_transition_fires_nothing() {
                 send(&mut ui, &midi, off);
             }
             match name {
-                "pause" => ui.pause("test").unwrap(),
+                "pause" => ui.pause(PauseCause::PauseCommand).unwrap(),
                 _ => send(&mut ui, &midi, program),
             }
             assert!(ui.suspended, "{case}");
@@ -8386,7 +8386,7 @@ fn a_pads_risky_hold_waits_one_second() {
     ui.midi_message(on).unwrap();
     wait(&mut ui, 450);
     wait(&mut ui, 50);
-    ui.pause("test").unwrap();
+    ui.pause(PauseCause::PauseCommand).unwrap();
     resume(&mut ui);
     wait(&mut ui, 1200);
     ui.midi_message(off).unwrap();
@@ -18585,7 +18585,7 @@ fn service_resumes_after_a_cancelled_flow_repair_and_names_the_cause() {
     ui.begin_flow(None).unwrap();
     assert!(!held(&ui), "held keys released when Flow work began");
     std::thread::sleep(Duration::from_millis(30));
-    ui.pause("test").unwrap(); // the cancel
+    ui.pause(PauseCause::PauseCommand).unwrap(); // the cancel
     ui.error = "Status lights failed: test; paused".into();
     let before = ui.output.as_ref().unwrap().recorded.len();
     ui.handle_events(vec![Event::Press(down)]).unwrap(); // queued while paused
@@ -18631,14 +18631,14 @@ fn run_state_says_running_or_paused_and_why() {
         "{}",
         ui.run_state()
     );
-    ui.pause("Enter on Live ❚❚ Pause").unwrap();
+    ui.pause(PauseCause::LivePause(Opener::Enter)).unwrap();
     assert_eq!(
         ui.run_state(),
         "paused: Enter on Live ❚❚ Pause · Flow work cancelled; output resumes once it has stopped"
     );
     ui.error.clear();
     assert_eq!(ui.run_state(), "paused: Enter on Live ❚❚ Pause");
-    ui.pause_cause.clear();
+    ui.pause_cause = None;
     ui.notice.clear();
     assert_eq!(ui.run_state(), "paused: no reason recorded");
     ui.wanted_run = true;
@@ -18704,7 +18704,7 @@ fn pause_and_resume_rewrite_the_run_state_file_with_the_cause() {
     let read = || std::fs::read_to_string(&file).unwrap();
     write_run_state(&file, &ui.run_state()).unwrap();
     assert_eq!(read(), "running (Program 1 verified)\n");
-    ui.pause("status lights failed").unwrap();
+    ui.pause(PauseCause::LightsFailed).unwrap();
     ui.error = "Status lights failed: test; paused".into();
     write_run_state(&file, &ui.run_state()).unwrap();
     assert_eq!(
@@ -18804,7 +18804,7 @@ fn terminal_run_stays_paused_after_a_cancelled_flow_repair() {
     ui.actions = slow_flow(Arc::new(AtomicBool::new(false)));
     ui.at_menu = true;
     ui.begin_flow(None).unwrap();
-    ui.pause("test").unwrap();
+    ui.pause(PauseCause::PauseCommand).unwrap();
     assert!(
         ui.error
             .starts_with("Flow work cancelled; output remains paused."),
@@ -20419,7 +20419,7 @@ fn live_opens_off_pause_so_a_stray_enter_never_pauses() {
         ..Play::default()
     });
     assert_eq!(command_menu(&mut ui).unwrap(), Some(1), "❚❚ Pause");
-    ui.pause("test").unwrap(); // what the session does with it while running
+    ui.pause(PauseCause::PauseCommand).unwrap(); // what the session does with it while running
     assert!(!ui.wanted_run);
     drop(ui);
     std::fs::remove_dir_all(dir).unwrap();
@@ -21123,7 +21123,7 @@ fn each_way_to_pause_shows_and_journals_its_cause() {
         ui.menu = 0; // ❚❚ Pause, Live's first row (the first Escape ended its start row)
         assert_eq!(command_menu(&mut ui).unwrap(), Some(1), "{cause}");
         // What the session does with it while running.
-        let opened_by = std::mem::replace(&mut ui.opened_by, "Enter");
+        let opened_by = std::mem::take(&mut ui.opened_by);
         ui.pause_by(opened_by).unwrap();
         let recorded = &ui.output.as_ref().unwrap().recorded;
         assert_eq!(
@@ -21264,7 +21264,7 @@ fn a_rejected_action_and_a_lost_controller_name_their_stage() {
     assert!(!ui.suspended, "the Xbox runs on its own while pads wait");
 
     // A pause the user chose stays a pause, with its own cause.
-    ui.pause_by("key").unwrap();
+    ui.pause_by(Opener::Enter).unwrap();
     ui.controller = Some(crate::feedback::Controller::fake_lost());
     for _ in 0..200 {
         ui.tick().unwrap();
@@ -21391,7 +21391,7 @@ fn spoken_feedback_says_switched_on_phrases_through_spd_say() {
             .collect::<Vec<_>>()
     };
     assert!(said(&ui).is_empty(), "nothing at start: {:?}", said(&ui));
-    ui.pause_by("key").unwrap();
+    ui.pause_by(Opener::Enter).unwrap();
     ui.layer = 2; // Layer is off: not said
     ui.tick().unwrap();
     assert_eq!(said(&ui), ["Paused"]);
@@ -21454,7 +21454,7 @@ fn the_listening_notice_is_cleared_by_state_not_by_its_text() {
 
     // Held through a pause: gone after it, and not brought back by the late release.
     ui.handle_events(vec![press.clone()]).unwrap();
-    ui.pause("test").unwrap();
+    ui.pause(PauseCause::PauseCommand).unwrap();
     assert!(!ui.notice.contains("Listening"), "{}", ui.notice);
     ui.handle_events(vec![release.clone()]).unwrap();
     assert!(!ui.notice.contains("Listening"), "{}", ui.notice);
@@ -21630,7 +21630,7 @@ fn picked_keyboard_keys_fire_and_go_back_to_the_desktop_on_pause_and_when_lost()
     ui.poll_keyboard_keys().unwrap();
     assert_eq!(asked.borrow().len(), 1);
 
-    ui.pause("test").unwrap();
+    ui.pause(PauseCause::PauseCommand).unwrap();
     assert!(given_back(), "pause gives the keys back at once");
     ui.poll_keyboard_keys().unwrap();
     assert!(asked.borrow().is_empty(), "paused: nothing is caught");
@@ -21743,7 +21743,7 @@ fn button_devices_wait_for_release_and_are_given_back_on_pause_unplug_and_remova
         Some(&(KeyCode::KEY_LEFTSHIFT, false))
     );
 
-    ui.pause("test").unwrap();
+    ui.pause(PauseCause::PauseCommand).unwrap();
     assert_eq!(pad.transitions(), [true, false]);
     resume(&mut ui);
     poll(&mut ui);
@@ -21930,7 +21930,7 @@ fn tell_agent_waits_for_focus_review_and_never_replays_a_release() {
         ui.voice.as_ref().unwrap().phase,
         VoicePhase::Released
     ));
-    ui.pause("test").unwrap();
+    ui.pause(PauseCause::PauseCommand).unwrap();
     ui.poll_voice().unwrap();
     assert!(ui.voice.is_none());
     assert!(ran.try_recv().is_err());
@@ -22009,7 +22009,7 @@ fn hold_to_talk_holds_flows_shortcut_until_release_or_pause() {
 
     // Held through a pause: let go by the pause; the release after it sends nothing.
     ui.handle_events(vec![press.clone()]).unwrap();
-    ui.pause("test").unwrap();
+    ui.pause(PauseCause::PauseCommand).unwrap();
     let after_pause = recorded(&ui);
     assert_eq!(after_pause.len(), 8, "{after_pause:?}");
     assert!(after_pause[6..].iter().all(|(_, down)| !down));
@@ -22400,7 +22400,7 @@ fn answer_mode_sends_keys_to_the_waiting_tmux_agent() {
     assert_eq!(ran(&ui).len(), sent, "{:?}", ran(&ui));
     tap(&mut ui, y);
     assert!(ui.notice.starts_with("Answering asker"), "{}", ui.notice);
-    ui.pause("test").unwrap();
+    ui.pause(PauseCause::PauseCommand).unwrap();
     ui.reload_keyboard().unwrap(); // as resuming does
     resume(&mut ui);
     let sent = ran(&ui).len();
@@ -22606,7 +22606,7 @@ fn hold_to_talk_with_handy_toggles_its_recording_and_cancels_on_pause() {
 
     // Held through a pause: cancelled once; the release after it sends nothing.
     ui.handle_events(vec![press.clone()]).unwrap();
-    ui.pause("test").unwrap();
+    ui.pause(PauseCause::PauseCommand).unwrap();
     ui.handle_events(vec![release.clone()]).unwrap();
     assert_eq!(ran(&ui), [toggle, toggle, toggle, cancel]);
 
@@ -22626,7 +22626,7 @@ fn hold_to_talk_with_handy_toggles_its_recording_and_cancels_on_pause() {
     // Handy quit while held: a pause has nothing to cancel, and doesn't start Handy.
     ui.handle_events(vec![press.clone()]).unwrap();
     ui.handy_running = || Ok(false);
-    ui.pause("test").unwrap();
+    ui.pause(PauseCause::PauseCommand).unwrap();
     assert_eq!(ran(&ui).len(), 7);
 
     // Handy not running: refused naming the stage, nothing sent.
@@ -22808,7 +22808,7 @@ fn hold_to_talk_with_vocalinux_starts_and_stops_it_over_d_bus() {
 
     // Held through a pause: Stop once; the release after it sends nothing.
     ui.handle_events(vec![Event::Press(pad)]).unwrap();
-    ui.pause("test").unwrap();
+    ui.pause(PauseCause::PauseCommand).unwrap();
     ui.handle_events(vec![release.clone()]).unwrap();
     assert_eq!(ran(&ui)[3..], [probe, start.as_str(), stop.as_str()]);
 
@@ -24688,7 +24688,7 @@ fn a_changed_resting_effect_shows_at_once_while_paused() {
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
     ui.suspended = false;
     ui.show_rgb_at(Instant::now()); // running, idle: spectrum rests on all three
-    ui.pause_by("key").unwrap();
+    ui.pause_by(Opener::Enter).unwrap();
     assert!(ui.suspended);
     assert_eq!(breaths(), [Vec::<u8>::new(), Vec::new(), Vec::new()]);
     // Changed in Status light patterns while paused: Breath · Blue.
@@ -28251,7 +28251,7 @@ fn control_socket_handles_requests_without_real_desktop_output() {
     let held = send("press xbox:");
     ui.poll_control_socket();
     let queued = send("press xbox:A\n");
-    ui.pause("socket test").unwrap();
+    ui.pause(PauseCause::PauseCommand).unwrap();
     assert!(read(held).contains("paused"));
     assert!(read(queued).contains("paused"));
     assert!(request(&mut ui, "press xbox:A\n").contains("paused"));
