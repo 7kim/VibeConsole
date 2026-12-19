@@ -1,24 +1,31 @@
 #!/usr/bin/env bash
 # Draft release notes for a VibeConsole tag, in the layout of the v0.6.0 release: what it is,
-# the install table, then every commit since the previous v* tag, grouped by spec ticket.
+# the install table, then every commit since the previous v* tag (or, with none, since the last
+# "Bump version to" commit), grouped by spec ticket.
 # Used by .github/workflows/release.yml; runs locally too (it only reads git).
 #
-# Usage: .github/scripts/release-notes.sh TAG VERSION DEB RPM APPIMAGE GLIBC [REPO]
+# Usage: .github/scripts/release-notes.sh TAG VERSION DEB RPM APPIMAGE TARBALL GLIBC [REPO]
 #   TAG       the tag being released, e.g. v0.7.0 (must exist)
 #   VERSION   Cargo.toml version, e.g. 0.7.0
-#   DEB RPM APPIMAGE  the asset file names
+#   DEB RPM APPIMAGE TARBALL  the asset file names
 #   GLIBC     oldest glibc the AppImage needs, e.g. 2.35
 #   REPO      owner/name for links (default: $GITHUB_REPOSITORY, else 7kim/VibeConsole)
 set -euo pipefail
 
-[ $# -ge 6 ] || { echo "release-notes (arguments): need TAG VERSION DEB RPM APPIMAGE GLIBC [REPO]" >&2; exit 2; }
-tag=$1 version=$2 deb=$3 rpm=$4 img=$5 glibc=$6
-repo=${7:-${GITHUB_REPOSITORY:-7kim/VibeConsole}}
+[ $# -ge 7 ] || { echo "release-notes (arguments): need TAG VERSION DEB RPM APPIMAGE TARBALL GLIBC [REPO]" >&2; exit 2; }
+tag=$1 version=$2 deb=$3 rpm=$4 img=$5 tarball=$6 glibc=$7
+repo=${8:-${GITHUB_REPOSITORY:-7kim/VibeConsole}}
 
 git rev-parse -q --verify "refs/tags/$tag" >/dev/null || { echo "release-notes (git): tag $tag not found" >&2; exit 1; }
 commit=$(git rev-parse --short "$tag^{commit}")
-# The nearest earlier v* tag reachable from this one; none means "every commit".
+# The nearest earlier v* tag reachable from this one; with none, the last version bump before
+# it (shown by its version); with neither, every commit.
 prev=$(git describe --tags --abbrev=0 --match 'v*' "$tag^" 2>/dev/null || true)
+since=$prev
+if [ -z "$prev" ]; then
+    prev=$(git log -1 --format=%h --grep '^Bump version to ' "$tag^" || true)
+    [ -n "$prev" ] && since=$(git log -1 --format=%s "$prev" | sed 's/^Bump version to /v/')
+fi
 range=$tag
 [ -n "$prev" ] && range=$prev..$tag
 download=https://github.com/$repo/releases/download/$tag
@@ -30,13 +37,20 @@ VibeConsole $version is available for x86-64 Linux. The packages were built from
 
 ### Install
 
-For terminal installation, run the corresponding command from your download directory.
+The quickest way picks the package for your system, checks it against \`SHA256SUMS\` and asks before using sudo:
+
+\`\`\`sh
+curl -fsSL https://github.com/$repo/releases/latest/download/install.sh | sh
+\`\`\`
+
+To read it first, download [install.sh]($download/install.sh) and run \`sh install.sh\`. Or install a file yourself, from your download directory:
 
 | Platform | Download | Install |
 | --- | --- | --- |
 | Debian and Ubuntu | [$deb]($download/$deb) | \`sudo apt install ./$deb\` |
 | Fedora | [$rpm]($download/$rpm) | \`sudo dnf install ./$rpm\` |
 | Arch, Omarchy, and other compatible Linux distributions | [$img]($download/$img) | Make executable and run as shown below. |
+| Any x86-64 Linux, plain binary | [$tarball]($download/$tarball) | \`tar -xzf $tarball\`, then run \`vibeconsole\` inside. |
 
 After installing the Debian or RPM package, run \`vibeconsole --paused\` to start with controller output paused. Run \`vibeconsole doctor\` to check your setup. If an earlier per-user install takes precedence in your PATH, use \`/usr/bin/vibeconsole\` to launch this package.
 
@@ -47,7 +61,7 @@ chmod +x $img
 
 If the AppImage cannot mount, use \`APPIMAGE_EXTRACT_AND_RUN=1 ./$img --paused\`. The AppImage uses the host's ALSA and udev libraries (\`alsa-lib\` and \`systemd-libs\` on Arch), and requires glibc $glibc or newer. Controller and keyboard output need the relevant device permissions. GNOME window integration requires GNOME Shell.
 
-To verify a download, place \`SHA256SUMS\` beside it and run \`sha256sum -c --ignore-missing SHA256SUMS\`.
+To verify a download, place \`SHA256SUMS\` beside it and run \`sha256sum -c --ignore-missing SHA256SUMS\`. Every file also has a build attestation: \`gh attestation verify FILE -R $repo\`. The SBOM (\`.spdx.json\`) lists the crates inside.
 
 EOF
 
@@ -55,10 +69,10 @@ EOF
 # spec version; anything else goes under "Other changes".
 mapfile -t subjects < <(git log --reverse --no-merges --format=%s "$range")
 count=${#subjects[@]}
-if [ -n "$prev" ]; then echo "### Changes since $prev"; else echo "### Changes"; fi
+if [ -n "$prev" ]; then echo "### Changes since $since"; else echo "### Changes"; fi
 echo
 if [ "$count" = 0 ]; then
-    echo "No commits since $prev."
+    echo "No commits since $since."
 else
     declare -A groups=()
     order=()
@@ -93,5 +107,5 @@ else
     if [ "$fold" = 1 ]; then echo "</details>"; echo; fi
 fi
 if [ -n "$prev" ]; then
-    echo "[Browse changes since $prev](https://github.com/$repo/compare/$prev...$tag)."
+    echo "[Browse changes since $since](https://github.com/$repo/compare/$prev...$tag)."
 fi

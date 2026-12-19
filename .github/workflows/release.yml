@@ -11,7 +11,12 @@
 #   vibeconsole_<version>-1_amd64.deb   built in a Debian 12 container (scripts/packages.sh),
 #   vibeconsole-<version>-1.x86_64.rpm  then installed and run in Ubuntu 24.04 and Fedora 44
 #   VibeConsole-<tag>-x86_64.AppImage   built on Ubuntu 22.04 (glibc 2.35), run in Arch
+#   vibeconsole-<tag>-x86_64-linux.tar.gz  the AppImage's binary, LICENSE, README, udev rule
+#   vibeconsole-<tag>.spdx.json         SBOM from GitHub's dependency graph (default branch)
+#   install.sh                          scripts/install-release.sh, the curl installer
 #   SHA256SUMS
+# On a tag, every file in SHA256SUMS also gets a GitHub build attestation (actions/attest):
+#   gh attestation verify FILE -R 7kim/VibeConsole
 #
 # Linux only: evdev, uinput, udev (gilrs), ALSA (midir), gdbus and tmux are Linux pieces, so
 # there is no Windows or macOS build to make yet.
@@ -35,6 +40,7 @@ on:
       - .github/scripts/release-notes.sh
       - scripts/packages.sh
       - scripts/appimage.sh
+      - scripts/install-release.sh
       - packaging/**
   workflow_dispatch:
 
@@ -61,6 +67,7 @@ jobs:
       label: ${{ steps.meta.outputs.label }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       appimage: ${{ steps.meta.outputs.appimage }}
+      tarball: ${{ steps.meta.outputs.tarball }}
     steps:
       - uses: actions/checkout@v7
       - id: meta
@@ -94,6 +101,7 @@ jobs:
             echo "label=$label"
             echo "prerelease=$prerelease"
             echo "appimage=VibeConsole-${tag#v}-x86_64.AppImage"
+            echo "tarball=vibeconsole-${tag#v}-x86_64-linux.tar.gz"
           } >>"$GITHUB_OUTPUT"
           echo "Version $version, tag $tag, release $release, pre-release $prerelease"
 
@@ -164,10 +172,25 @@ jobs:
           [ -n "$glibc" ] || { echo "::error::Couldn't read the AppImage's glibc floor"; exit 1; }
           echo "glibc=$glibc" >>"$GITHUB_OUTPUT"
           echo "dist/$WANT needs glibc $glibc or newer"
+      # The same binary as a plain archive, for packagers (AUR) and people who skip AppImages.
+      - name: Binary archive
+        env:
+          TARBALL: ${{ needs.prepare.outputs.tarball }}
+        run: |
+          d=target/tarball/${TARBALL%.tar.gz}
+          rm -rf target/tarball && mkdir -p "$d"
+          install -m 755 target/appimage/VibeConsole.AppDir/usr/bin/vibeconsole "$d/"
+          cp LICENSE README.md packaging/appimage/vibeconsole.{desktop,png} \
+            packaging/debian/70-vibeconsole-uinput.rules packaging/debian/vibeconsole-uinput.conf "$d/"
+          "$d/vibeconsole" --version
+          tar -C target/tarball --owner=0 --group=0 -czf "dist/$TARBALL" "${d##*/}"
+          tar -tzf "dist/$TARBALL"
       - uses: actions/upload-artifact@v7
         with:
           name: appimage
-          path: dist/*.AppImage
+          path: |
+            dist/*.AppImage
+            dist/*.tar.gz
           if-no-files-found: error
           retention-days: 7
 
@@ -195,12 +218,15 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write # only this job, and only to create or update a draft release
+      id-token: write # with attestations: the build attestation on a tag
+      attestations: write
     env:
       RELEASE: ${{ needs.prepare.outputs.release }}
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
       PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
       APPIMAGE: ${{ needs.prepare.outputs.appimage }}
+      TARBALL: ${{ needs.prepare.outputs.tarball }}
       GLIBC: ${{ needs.appimage.outputs.glibc }}
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -211,18 +237,30 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Installer and SBOM
+        run: |
+          install -m 644 scripts/install-release.sh dist/install.sh
+          # SPDX from the dependency graph; it describes the default branch, which a tag on
+          # master matches.
+          gh api "repos/$GITHUB_REPOSITORY/dependency-graph/sbom" --jq .sbom >"dist/vibeconsole-${TAG#v}.spdx.json"
+          jq -e '.packages | length > 0' "dist/vibeconsole-${TAG#v}.spdx.json" >/dev/null
       - name: Checksums
         run: |
           cd dist
           ls -l
-          sha256sum -- *.deb *.rpm *.AppImage >SHA256SUMS
+          sha256sum -- *.deb *.rpm *.AppImage *.tar.gz *.spdx.json install.sh >SHA256SUMS
           cat SHA256SUMS
+      - name: Build attestation
+        if: needs.prepare.outputs.release == 'true'
+        uses: actions/attest@v4
+        with:
+          subject-checksums: dist/SHA256SUMS
       - name: Release notes
         run: |
           # A dry run has no tag: name the commit locally (never pushed) so the notes cover it.
           if [ "$RELEASE" != true ]; then git tag "$TAG" HEAD; fi
           deb=$(cd dist && ls -- *.deb) rpm=$(cd dist && ls -- *.rpm)
-          .github/scripts/release-notes.sh "$TAG" "$VERSION" "$deb" "$rpm" "$APPIMAGE" "$GLIBC" >notes.md
+          .github/scripts/release-notes.sh "$TAG" "$VERSION" "$deb" "$rpm" "$APPIMAGE" "$TARBALL" "$GLIBC" >notes.md
           cat notes.md >>"$GITHUB_STEP_SUMMARY"
       - name: Keep the dry-run files
         if: needs.prepare.outputs.release != 'true'
