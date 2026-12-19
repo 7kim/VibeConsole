@@ -1,0 +1,18 @@
+{"ms":96,"device":"xbox","control":"A","value":1.0}
+{"ms":146,"device":"xbox","control":"A","value":0.0}
+{"ms":696,"device":"akai","control":"91 05","value":100}
+{"ms":996,"device":"akai","control":"81 05","value":0}
+{"ms":1296,"device":"akai","control":"91 06","value":100}
+{"ms":1346,"device":"akai","control":"81 06","value":0}
+{"ms":1646,"device":"akai","control":"91 06","value":100}
+{"ms":1696,"device":"akai","control":"81 06","value":0}
+{"ms":1696,"device":"akai","control":"91 06","value":100}
+{"ms":1747,"device":"akai","control":"81 06","value":0}
+{"ms":2347,"device":"xbox","control":"B","value":1.0}
+{"ms":2397,"device":"xbox","control":"B","value":0.0}
+{"ms":2997,"device":"xbox","control":"RT","value":0.5004887580871582}
+{"ms":3047,"device":"xbox","control":"RT","value":1.0}
+{"ms":3347,"device":"xbox","control":"RT","value":0.0}
+{"ms":3647,"device":"xbox","control":"LeftStickX","value":0.598437488079071}
+{"ms":3848,"device":"xbox","control":"LeftStickX","value":0.0}
+{"ms":4148,"device":"akai","control":"B0 10","value":70}

@@ -1,0 +1,14 @@
+key KEY_ENTER down
+key KEY_ENTER up
+key KEY_F1 down
+key KEY_F1 up
+key KEY_F5 down
+key KEY_F5 up
+key KEY_F5 down
+key KEY_F5 up
+key KEY_F5 down
+key KEY_F5 up
+key KEY_F3 down
+key KEY_F3 up
+key KEY_F2 down
+key KEY_F2 up

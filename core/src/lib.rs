@@ -14,6 +14,7 @@ pub mod midi;
 pub mod motion;
 pub mod owner;
 pub mod recording;
+pub mod replay;
 pub mod screen;
 pub mod sound;
 pub mod speed;

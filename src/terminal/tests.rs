@@ -29965,3 +29965,114 @@ fn a_failed_or_cancelled_knob_line_is_sent_again_on_the_next_touch() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+/// v7.10 enhancement 18 (story 60): each recording in `testdata/replay/<name>/` replays
+/// through the session's fakes to its stored `result.txt`: the keys sent and the actions run.
+/// The folder holds `events.jsonl` (from `vibeconsole --record FILE`, on the Live page) and the
+/// config files it ran with. A step that changes a result on purpose says so and runs
+/// `REPLAY_UPDATE=1 cargo test recorded_sessions`. Not replayed: lights, menus, program changes,
+/// and a trigger held through a pause, resume or reconnect (the drain reads it unrecorded).
+#[test]
+fn recorded_sessions_replay_to_their_stored_result() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/replay");
+    let mut recordings = (std::fs::read_dir(&root).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    recordings.sort();
+    assert!(
+        !recordings.is_empty(),
+        "no recordings in {}",
+        root.display()
+    );
+    for recording in recordings {
+        let got = replay(&recording);
+        let stored = recording.join("result.txt");
+        if std::env::var_os("REPLAY_UPDATE").is_some() {
+            std::fs::write(&stored, &got).unwrap();
+        }
+        let want = std::fs::read_to_string(&stored).unwrap_or_default();
+        assert!(
+            got == want,
+            "{}: the replay differs from result.txt (REPLAY_UPDATE=1 rewrites it when that's \
+             on purpose)\n--- got\n{got}--- want\n{want}",
+            recording.display()
+        );
+    }
+}
+/// One recording on a running session with a stand-in Xbox, the Akai's program verified and
+/// the session's clock moved by each line's time.
+fn replay(recording: &Path) -> String {
+    let name = recording.file_name().unwrap().to_string_lossy();
+    let dir =
+        std::env::temp_dir().join(format!("vibeconsole-replay-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for entry in std::fs::read_dir(recording).unwrap() {
+        let from = entry.unwrap().path();
+        let file = from.file_name().unwrap();
+        if from.is_file() && file != "events.jsonl" && file != "result.txt" {
+            std::fs::copy(&from, dir.join(file)).unwrap();
+        }
+    }
+    // The config folder's name for its files, as `config_path` gives it.
+    let path = dir.join("mappings.tsv");
+    let mut ui = Terminal::open_mode(&path, true).unwrap();
+    let (sent, ran) = std::sync::mpsc::channel();
+    ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
+        sent.send(format!("{action:?}")).unwrap();
+        Ok("done".into())
+    });
+    let saved = mappings::load_config(&path).unwrap().mappings;
+    // ponytail: hard trigger pulls and stick gestures time on the real clock (TriggerPull,
+    // `Pad::clock`), so their replay would follow the machine's speed: refused until they use
+    // the session's clock.
+    let real_time = saved.iter().map(|m| m.control).find(|c| {
+        crate::gamepad::is_hard_trigger(*c)
+            || (c.message == crate::Message::Button && crate::gamepad::Gesture::of(c.id).is_some())
+    });
+    assert!(
+        real_time.is_none(),
+        "{}: {real_time:?} (a hard trigger or stick gesture) can't be replayed yet",
+        recording.display()
+    );
+    ui.context_verified = true;
+    ui.run_mappings = ui.context_mappings(&saved);
+    ui.output = Some(crate::keyboard::Output::recording(&ui.run_mappings).unwrap());
+    resume(&mut ui);
+    stand_in(&mut ui);
+    let clock = stop_clock(&mut ui);
+    let events = std::fs::read_to_string(recording.join("events.jsonl")).unwrap();
+    let mut at = 0;
+    for line in events.lines() {
+        let event = vibeconsole_core::replay::parse(line).unwrap();
+        clock.advance(Duration::from_millis(event.ms.saturating_sub(at)));
+        at = at.max(event.ms);
+        match event.input {
+            vibeconsole_core::replay::Input::Midi(message) => {
+                ui.midi_in(message).unwrap();
+            }
+            vibeconsole_core::replay::Input::Xbox(control, value) => (ui.gamepad.as_mut().unwrap())
+                .stand_in_replay(&control, value)
+                .unwrap(),
+        }
+        ui.tick().unwrap();
+    }
+    // Every tap, hold and double-tap still deciding is decided.
+    clock.advance(Duration::from_secs(2));
+    ui.tick().unwrap();
+    // ponytail: the worker takes a job a moment after it's queued; idle for 100 ms counts as
+    // done (a slow runner could cut an action off; add a queue count to Dispatcher if it does).
+    let (mut idle, deadline) = (0, Instant::now() + Duration::from_secs(5));
+    while idle < 5 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        idle = if ui.actions.busy() { 0 } else { idle + 1 };
+    }
+    let mut result = String::new();
+    for (key, down) in &ui.output.as_ref().unwrap().recorded {
+        result += &format!("key {key:?} {}\n", if *down { "down" } else { "up" });
+    }
+    for action in ran.try_iter() {
+        result += &format!("action {action}\n");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    result
+}

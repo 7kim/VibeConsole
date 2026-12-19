@@ -6,7 +6,8 @@ mod terminal;
 use mappings::{config_path, load};
 use vibeconsole_core::{
     Control, Detector, Event, Message, ReleaseType, actions, app_server, feedback, gamepad,
-    input_port, keyboard, mappings, midi, motion, recording, screen, speed, status, usage, wake,
+    input_port, keyboard, mappings, midi, motion, recording, replay, screen, speed, status, usage,
+    wake,
 };
 
 pub use vibeconsole_core::{Result, note};
@@ -279,6 +280,13 @@ fn main() -> Result<()> {
             println!("{}", answer.1);
         }
         return Ok(());
+    }
+    // v7.10 enhancement 18: hidden `--record FILE` writes the session's control events to a new
+    // FILE for the replay test (testdata/replay/).
+    if let Some(at) = args.iter().position(|a| a == "--record") {
+        let file = args.get(at + 1).ok_or("--record FILE: name the new file")?;
+        replay::start(std::path::Path::new(file))?;
+        args.drain(at..at + 2);
     }
     let emulated = args.first().is_some_and(|a| a == "--emulated");
     if emulated {

@@ -2836,6 +2836,67 @@ enum Raw {
     Motion(Motion),
     Kind(Kind),
 }
+/// v7.10 enhancement 18: the axes a recording names, by gilrs's names.
+const AXES: [gilrs::Axis; 8] = {
+    use gilrs::Axis::*;
+    [
+        LeftStickX,
+        LeftStickY,
+        LeftZ,
+        RightStickX,
+        RightStickY,
+        RightZ,
+        DPadX,
+        DPadY,
+    ]
+};
+impl Raw {
+    /// v7.10 enhancement 18: this input as a recording's control and value: a button or Share
+    /// 1 down and 0 up, a trigger or axis its position, `connected` 1 or 0.
+    fn recorded(&self) -> Option<(String, f32)> {
+        let name = |button| {
+            BUTTONS
+                .iter()
+                .find(|(b, _)| *b == button)
+                .map(|(_, n)| n.to_string())
+        };
+        Some(match *self {
+            Raw::Motion(Motion::Trigger(button, value)) => (name(button)?, value),
+            Raw::Motion(Motion::Axis(axis, value)) if AXES.contains(&axis) => {
+                (format!("{axis:?}"), value)
+            }
+            Raw::Motion(Motion::Axis(..)) => return None,
+            Raw::Kind(Kind::Pressed(button)) => (name(button)?, 1.0),
+            Raw::Kind(Kind::Released(button)) => (name(button)?, 0.0),
+            Raw::Kind(Kind::Share(down)) => ("Share".into(), if down { 1.0 } else { 0.0 }),
+            Raw::Kind(Kind::Connected) => ("connected".into(), 1.0),
+            Raw::Kind(Kind::Disconnected) => ("connected".into(), 0.0),
+        })
+    }
+    /// A recording's control and value back as the input it was.
+    #[cfg(any(test, feature = "fakes"))]
+    fn replayed(control: &str, value: f32) -> Option<Raw> {
+        let down = value > 0.5;
+        if let Some(axis) = AXES.into_iter().find(|a| format!("{a:?}") == control) {
+            return Some(Raw::Motion(Motion::Axis(axis, value)));
+        }
+        Some(match control {
+            "Share" => Raw::Kind(Kind::Share(down)),
+            "connected" if down => Raw::Kind(Kind::Connected),
+            "connected" => Raw::Kind(Kind::Disconnected),
+            _ => {
+                let (button, _) = *BUTTONS.iter().find(|(_, n)| *n == control)?;
+                match button {
+                    gilrs::Button::LeftTrigger2 | gilrs::Button::RightTrigger2 => {
+                        Raw::Motion(Motion::Trigger(button, value))
+                    }
+                    _ if down => Raw::Kind(Kind::Pressed(button)),
+                    _ => Raw::Kind(Kind::Released(button)),
+                }
+            }
+        })
+    }
+}
 #[cfg(any(test, feature = "fakes"))]
 const STAND_IN_NAME: &str = "Stand-in controller";
 
@@ -3079,6 +3140,15 @@ impl Pad {
         };
         self.stand_in_push(Raw::Kind(kind));
     }
+    /// v7.10 enhancement 18: one recorded Xbox line (`crate::replay::Input::Xbox`) as the
+    /// stand-in's next input.
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn stand_in_replay(&mut self, control: &str, value: f32) -> crate::Result<()> {
+        let raw = Raw::replayed(control, value)
+            .ok_or_else(|| format!("replay: no Xbox control {control}"))?;
+        self.stand_in_push(raw);
+        Ok(())
+    }
     #[cfg(any(test, feature = "fakes"))]
     fn stand_in_push(&mut self, raw: Raw) {
         let input = Input {
@@ -3260,6 +3330,9 @@ impl Pad {
         while changes.is_empty()
             && let Some(event) = self.next_input()
         {
+            if let Some((control, value)) = event.raw.recorded() {
+                crate::replay::xbox(control, value);
+            }
             let kind = match event.raw {
                 Raw::Kind(kind) => kind,
                 Raw::Motion(motion) => {

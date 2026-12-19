@@ -10127,7 +10127,7 @@ impl Terminal {
             }
             return Ok(());
         }
-        for dialed in self.motion.dial(message, Instant::now()) {
+        for dialed in self.motion.dial(message, self.clock.now()) {
             self.dialed(dialed);
         }
         let mut events = Vec::new();
@@ -10157,6 +10157,54 @@ impl Terminal {
             events.extend(self.gestures(event, self.clock.now())?);
         }
         self.handle_events(events)
+    }
+    /// One MIDI message as the session reads it (v7.10 enhancement 18: recorded with
+    /// `--record`, and where a replay feeds it back); true when reading stops (a followed
+    /// program change).
+    fn midi_in(&mut self, message: [u8; 3]) -> Result<bool> {
+        crate::replay::midi(message);
+        if let Some(capture) = &mut self.capture {
+            if capture.len() >= 4096 {
+                return Err(
+                    "validation: input capture limit reached; retry shorter movement".into(),
+                );
+            }
+            capture.push(message);
+        }
+        self.last_event = format!(
+            "MIDI {:02X} {:02X} {:02X} | type {:02X}, channel {}",
+            message[0],
+            message[1],
+            message[2],
+            message[0] & 0xf0,
+            (message[0] & 15) + 1
+        );
+        self.observe_light(None, Instant::now());
+        let channel = (message[0] & 15) + 1;
+        if self.speed.is_some()
+            && let Some(timing) = self.input.as_ref().and_then(midi::Input::timing)
+        {
+            if message[0] & 0xf0 == 0x90 && message[2] > 0 {
+                let delay = crate::speed::delay_ms(timing.received.elapsed().as_micros() as u64, 0);
+                let name = Control::from_note(channel, message[1])
+                    .map_or_else(|| format!("Note #{}", message[1]), |c| self.name(c));
+                self.speed_press(false, name, delay);
+            } else {
+                self.speed_knob(message, timing);
+            }
+        }
+        match message[0] & 0xf0 {
+            0xb0 => {
+                self.cc_values.insert((channel, message[1]), message[2]);
+            }
+            0xe0 => self.bend = Some((channel, u16::from(message[1]) | u16::from(message[2]) << 7)),
+            _ => {}
+        }
+        if message[0] & 0xf0 == 0xc0 && self.program_change()? {
+            return Ok(true);
+        }
+        self.midi_message(message)?;
+        Ok(false)
     }
     fn tick(&mut self) -> Result<()> {
         if self.stop.load(Ordering::Relaxed) {
@@ -10352,50 +10400,9 @@ impl Terminal {
                     break;
                 }
             };
-            if let Some(capture) = &mut self.capture {
-                if capture.len() >= 4096 {
-                    return Err(
-                        "validation: input capture limit reached; retry shorter movement".into(),
-                    );
-                }
-                capture.push(message);
-            }
-            self.last_event = format!(
-                "MIDI {:02X} {:02X} {:02X} | type {:02X}, channel {}",
-                message[0],
-                message[1],
-                message[2],
-                message[0] & 0xf0,
-                (message[0] & 15) + 1
-            );
-            self.observe_light(None, Instant::now());
-            let channel = (message[0] & 15) + 1;
-            if self.speed.is_some()
-                && let Some(timing) = self.input.as_ref().and_then(midi::Input::timing)
-            {
-                if message[0] & 0xf0 == 0x90 && message[2] > 0 {
-                    let delay =
-                        crate::speed::delay_ms(timing.received.elapsed().as_micros() as u64, 0);
-                    let name = Control::from_note(channel, message[1])
-                        .map_or_else(|| format!("Note #{}", message[1]), |c| self.name(c));
-                    self.speed_press(false, name, delay);
-                } else {
-                    self.speed_knob(message, timing);
-                }
-            }
-            match message[0] & 0xf0 {
-                0xb0 => {
-                    self.cc_values.insert((channel, message[1]), message[2]);
-                }
-                0xe0 => {
-                    self.bend = Some((channel, u16::from(message[1]) | u16::from(message[2]) << 7))
-                }
-                _ => {}
-            }
-            if message[0] & 0xf0 == 0xc0 && self.program_change()? {
+            if self.midi_in(message)? {
                 break;
             }
-            self.midi_message(message)?;
         }
         // Use the time before draining reports to settle gesture windows. A report that
         // arrives just after the drain can still be within the window on the next tick.
@@ -10446,7 +10453,7 @@ impl Terminal {
             self.handle_events(decided)?;
         }
         if self.voice.is_none() {
-            for dialed in self.motion.settle(Instant::now()) {
+            for dialed in self.motion.settle(self.clock.now()) {
                 self.dialed(dialed);
             }
         }
