@@ -795,7 +795,7 @@ checksum = "f1bddf1187be692e79c5ffeab891132dfb0f236ed36a43c7ed39f1165ee20191"
 
 [[package]]
 name = "vibeconsole"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "evdev",
  "libc",
@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "vibeconsole-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "evdev",
  "gilrs",
