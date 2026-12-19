@@ -529,6 +529,13 @@ trait Host {
     fn usage_dir(&self) -> Option<PathBuf> {
         None
     }
+    /// The runtime folder (`XDG_RUNTIME_DIR`, None when unset or empty) where Test mic keeps
+    /// its recording. Tests give their own folder.
+    fn runtime_dir(&self) -> Option<PathBuf> {
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
     /// v7.7 ticket 168: where Set up agents looks: `PATH` and the home folder (read; nothing
     /// found there is run). v7.7 ticket 169: and the working folder (its `.claude/skills`).
     fn lookup_env(&self) -> (String, Option<PathBuf>, Option<PathBuf>) {
@@ -17120,9 +17127,7 @@ fn audio_test(ui: &mut impl Ui, mic: bool) -> Result<()> {
         (Some("xone"), Some(card)) => {
             let device = format!("plughw:{card}");
             let result = if mic {
-                let dir = std::env::var_os("XDG_RUNTIME_DIR")
-                    .filter(|v| !v.is_empty())
-                    .map(std::path::PathBuf::from)
+                let dir = (ui.runtime_dir())
                     .ok_or("XDG_RUNTIME_DIR is not set")?
                     .join("vibeconsole");
                 std::fs::create_dir_all(&dir).map_err(stage("file I/O"))?;

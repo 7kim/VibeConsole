@@ -176,6 +176,8 @@ struct Script {
     sound_calls: Vec<String>,
     /// v7.7 ticket 146: the usage log a recommendations ask reads.
     usage: Option<PathBuf>,
+    /// The runtime folder Test mic records into (None: `XDG_RUNTIME_DIR` isn't set).
+    runtime: Option<PathBuf>,
     /// v7.7 ticket 168: the PATH and home folder Set up agents looks in.
     lookup: (String, Option<PathBuf>, Option<PathBuf>),
     keys: VecDeque<Key>,
@@ -500,6 +502,9 @@ impl Host for Script {
     }
     fn usage_dir(&self) -> Option<PathBuf> {
         self.usage.clone()
+    }
+    fn runtime_dir(&self) -> Option<PathBuf> {
+        self.runtime.clone()
     }
     fn lookup_env(&self) -> (String, Option<PathBuf>, Option<PathBuf>) {
         self.lookup.clone()
@@ -11584,6 +11589,7 @@ fn xbox_driver_switch_asks_first_and_audio_tests_need_xone() {
         keys: [tuning(9, &[Enter]), tuning(10, &[Enter])].concat().into(),
         driver: Some("xone"),
         cards: cards.clone(),
+        runtime: Some(dir.join("run")),
         ..Default::default()
     };
     settings_menu(&mut ui, &path).unwrap();
@@ -11591,6 +11597,10 @@ fn xbox_driver_switch_asks_first_and_audio_tests_need_xone() {
     assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
     assert_eq!(ui.ran[0], "speaker-test -D plughw:Headset -c 2 -t wav -l 1");
     let file = ui.ran[1].rsplit(' ').next().unwrap().to_owned();
+    assert!(
+        file.starts_with(&dir.join("run").display().to_string()),
+        "{file}"
+    );
     assert_eq!(
         ui.ran[1],
         format!("arecord -D plughw:Headset -f S16_LE -r 48000 -c 1 -d 5 {file}")
