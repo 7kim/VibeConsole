@@ -23264,6 +23264,60 @@ fn xbox_program_combos_persist_in_terminal_and_service() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A config that can't be saved doesn't stop View + RB from switching the Xbox program: the
+/// switch happens, the new program's mapping fires, and the notice says the startup program
+/// wasn't saved.
+#[test]
+fn xbox_program_combo_switches_even_when_the_config_cannot_be_saved() {
+    use evdev::KeyCode;
+    let (dir, mut ui, _ran, _) = configure_session("program-unsaved");
+    let path = dir.join("mappings.tsv");
+    let mut config = mappings::load_config(&path).unwrap();
+    let x = Control::button(2);
+    let mut mapping = Mapping::new(x, "F3", "hold").unwrap();
+    mapping.context = mappings::xbox_context(3, 1);
+    config.mappings.push(mapping);
+    mappings::save_config(&path, &config).unwrap();
+    ui.at_menu = true;
+    stand_in(&mut ui);
+    // Another process writes over the config, so this session's save is refused.
+    let other = dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    config.xbox_startup_program = 5;
+    mappings::save_config(&other.join("mappings.tsv"), &config).unwrap();
+    for file in vibeconsole_core::config::FILES {
+        let _ = std::fs::copy(other.join(file), dir.join(file));
+    }
+    let [view, rb] = [8, 5].map(Control::button);
+    ui.terminal_run = false;
+    xbox(&mut ui, view, true);
+    xbox(&mut ui, rb, true);
+    xbox(&mut ui, rb, false);
+    xbox(&mut ui, view, false);
+    assert_eq!(ui.xbox_program, 3, "the program switched");
+    assert!(
+        ui.notice.contains("startup program not saved")
+            && ui.notice.contains("changed outside this session"),
+        "{}",
+        ui.notice
+    );
+    assert_eq!(
+        mappings::load_config(&path).unwrap().xbox_startup_program,
+        5,
+        "nothing saved over the other process's config"
+    );
+    xbox(&mut ui, x, true);
+    assert!(
+        ui.output
+            .as_ref()
+            .unwrap()
+            .recorded
+            .contains(&(KeyCode::KEY_F3, true))
+    );
+    xbox(&mut ui, x, false);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.9 ticket 89: with the Akai's program unverified, View + Menu pauses and resumes the
 /// Xbox (as startup runs it alone); an Xbox mapping fires after the resume, a pad doesn't.
 #[test]

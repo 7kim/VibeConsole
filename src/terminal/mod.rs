@@ -8568,13 +8568,25 @@ impl Terminal {
         self.notice = xbox_header(&name, self.xbox_program, "");
         Ok(())
     }
-    fn remember_xbox_program(&mut self, program: u8) -> Result<()> {
-        let mut config = mappings::load_config(&self.path)?;
-        if config.xbox_startup_program != program {
-            config.xbox_startup_program = program;
-            mappings::save_config(&self.path, &config)?;
-        }
-        self.set_xbox_program(program)
+    /// Switch the Xbox program, then save it as the startup program. A config that can't be
+    /// read or saved doesn't undo the switch: the controller keeps working, the notice says
+    /// what wasn't saved, and the returned text is that problem (for a caller that sets its
+    /// own notice afterwards).
+    fn remember_xbox_program(&mut self, program: u8) -> Result<Option<String>> {
+        self.set_xbox_program(program)?;
+        let program = self.xbox_program;
+        let saved = mappings::load_config(&self.path).and_then(|mut config| {
+            if config.xbox_startup_program != program {
+                config.xbox_startup_program = program;
+                mappings::save_config(&self.path, &config)?;
+            }
+            Ok(())
+        });
+        Ok(saved.err().map(|error| {
+            let unsaved = format!("{error}; startup program not saved");
+            self.notice = format!("{} · {unsaved}", self.notice);
+            unsaved
+        }))
     }
     /// v7.7 ticket 152: Devices' `/prog-select (Xbox)`: the 8 programs by name; picking one
     /// switches through [`Self::remember_xbox_program`] (a transition: held keys released).
@@ -8588,7 +8600,7 @@ impl Terminal {
             choose_at(ui, "/prog-select (Xbox): which Xbox program?", &names, at)
         })?;
         match picked {
-            Some(at) => self.remember_xbox_program(u8::try_from(at + 1)?),
+            Some(at) => self.remember_xbox_program(u8::try_from(at + 1)?).map(drop),
             None => Ok(()),
         }
     }
@@ -9193,8 +9205,12 @@ impl Terminal {
         let picked = self.menu_fires(true, |ui| program_select(ui, &akai, &xbox, at))?;
         let xbox_notice = match picked {
             Some(Picked::Xbox(program)) => {
-                self.remember_xbox_program(program)?;
-                Some(format!("Xbox · {}", xbox[usize::from(program - 1)]))
+                let unsaved = self.remember_xbox_program(program)?;
+                let name = &xbox[usize::from(program - 1)];
+                Some(match unsaved {
+                    Some(unsaved) => format!("Xbox · {name} · {unsaved}"),
+                    None => format!("Xbox · {name}"),
+                })
             }
             Some(Picked::Akai(context)) => {
                 self.program_connection()?;
