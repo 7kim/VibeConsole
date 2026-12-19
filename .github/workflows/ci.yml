@@ -1,4 +1,4 @@
-# VibeConsole CI: format, clippy, build and tests on Linux.
+# VibeConsole CI: format, clippy, build and tests on Linux, and cargo-deny on the dependencies.
 #
 # When it runs:
 #   - Every push to any branch, so the 07:03 Dubai improvement branch is checked long before
@@ -104,3 +104,20 @@ jobs:
         run: |
           umask 022
           cargo test --locked --workspace
+
+  deny:
+    name: Dependencies (cargo-deny)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          system-libs: "false"
+          cache: "false"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      # deny.toml: licences, advisories (yanked too), crate sources, and one signal-hook.
+      - run: cargo deny --locked check

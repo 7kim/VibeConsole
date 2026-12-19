@@ -1,0 +1,20 @@
+# cargo-deny, run by CI's "Dependencies" job on every push: licences, advisories, crate sources
+# and duplicates. The Weekly canary's cargo audit stays as the scheduled advisory check.
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[advisories]
+# #754 had to replace a yanked serde; catch the next one on the push that brings it.
+yanked = "deny"
+
+[bans]
+multiple-versions = "warn"
+# One signal-hook (v7.10 enhancement 11): a second copy would mean two signal handlers.
+deny = [{ crate = "signal-hook", deny-multiple-versions = true }]
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "ISC", "Zlib", "Unlicense"]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
