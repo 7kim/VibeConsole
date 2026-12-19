@@ -21630,7 +21630,7 @@ fn picked_keyboard_keys_fire_and_go_back_to_the_desktop_on_pause_and_when_lost()
     ui.poll_keyboard_keys().unwrap();
     assert_eq!(asked.borrow().len(), 1);
 
-    ui.pause("test").unwrap();
+    ui.pause(PauseCause::PauseCommand).unwrap();
     assert!(given_back(), "pause gives the keys back at once");
     ui.poll_keyboard_keys().unwrap();
     assert!(asked.borrow().is_empty(), "paused: nothing is caught");
