@@ -1834,16 +1834,20 @@ struct KeyboardFree<'a> {
 /// v7.9 ticket 45: whether the user can work without a keyboard, from the saved config and
 /// what is here now (nothing else is guessed). Not ready when a basic is missing, almost when
 /// an extra is, ready otherwise; always the login-screen note. Only Default's assignments
-/// count: a profile's work only while its app is in front. A button device's keys are
-/// swallowed, never assigned (ticket 40), so only a gamepad confirms, cancels and pauses.
-/// An assignment counts only when it can be pressed now: an Xbox one with a gamepad here, a
-/// MIDI one when its device is the one the session uses and is connected.
+/// count: a profile's work only while its app is in front. Only a gamepad confirms, cancels
+/// and pauses. An assignment counts only when it can be pressed now: an Xbox one with a
+/// gamepad here, a button device's (ticket 41) with a saved one plugged in, never a key picked
+/// on the user's own keyboard, and a MIDI one when its device is the one the session uses and
+/// is connected.
 fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> String {
     use crate::actions::Action;
-    use crate::mappings::{ANSWER_CONTEXT, DEVICE_CONTEXT, gamepad_context};
-    let pressable = |context: u8| {
+    use crate::mappings::{ANSWER_CONTEXT, BUTTON_CONTEXT, DEVICE_CONTEXT, gamepad_context};
+    let pressable = |m: &crate::mappings::Mapping| {
+        let context = m.context;
         if gamepad_context(context) || context == ANSWER_CONTEXT {
             here.gamepad
+        } else if context == BUTTON_CONTEXT {
+            m.control.channel <= vibeconsole_core::button_devices::KEYBOARD && here.button_device
         } else if context >= DEVICE_CONTEXT {
             (config
                 .midi_devices
@@ -1856,9 +1860,8 @@ fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> S
             context < 8 && config.midi_active.is_none() && here.akai
         }
     };
-    let mapped = |action: Action| {
-        (config.mappings.iter()).any(|m| m.action == action && pressable(m.context))
-    };
+    let mapped =
+        |action: Action| (config.mappings.iter()).any(|m| m.action == action && pressable(m));
     let gamepad = here.gamepad;
     // A stick moves the pointer in an Xbox program, and a button in that same program clicks.
     let click = |program: u8| {
@@ -2310,6 +2313,34 @@ mod tests {
         assert!(keyboard_free_line(&other, all).contains(missing), "no Akai");
         let akai = KeyboardFree { akai: true, ..all };
         assert!(keyboard_free_line(&other, akai).starts_with("Keyboard-free: ready:"));
+        // On a button device they count while a saved one is plugged in; a key picked on the
+        // user's own keyboard isn't keyboard-free.
+        let mut buttons = config.clone();
+        for m in &mut buttons.mappings {
+            if matches!(m.action, Action::HoldToTalk | Action::Answer) {
+                m.context = crate::mappings::BUTTON_CONTEXT;
+                m.control = vibeconsole_core::Control::key(3, 30); // the fourth device
+            }
+        }
+        assert!(
+            keyboard_free_line(&buttons, all).contains(missing),
+            "button device unplugged"
+        );
+        let numpad = KeyboardFree {
+            button_device: true,
+            ..all
+        };
+        assert!(keyboard_free_line(&buttons, numpad).starts_with("Keyboard-free: ready:"));
+        for m in &mut buttons.mappings {
+            if m.context == crate::mappings::BUTTON_CONTEXT {
+                m.control =
+                    vibeconsole_core::Control::key(vibeconsole_core::button_devices::KEYBOARD, 30);
+            }
+        }
+        assert!(
+            keyboard_free_line(&buttons, numpad).contains(missing),
+            "own keyboard"
+        );
         let mut profiled = config.clone();
         profiled.mappings.retain(|m| m != &click);
         profiled.profiles.push(crate::mappings::Profile {
