@@ -1419,7 +1419,9 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     "uinput permission/device failure: {e}; see README permission commands"
                 )),
             }
-            out.push(midi_line(crate::input_port()));
+            let akai_port = crate::input_port();
+            let akai = akai_port.is_ok();
+            out.push(midi_line(akai_port));
             // v7.7 ticket 250: the same open says whether a terminal run's Xbox wake works.
             let controllers = crate::gamepad::Pad::open()
                 .map(|pad| pad.connection_info())
@@ -1647,6 +1649,8 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     out.extend(keyboard_keys_line(&config, || {
                         crate::actions::running_extension_version(crate::actions::gdbus_output)
                     }));
+                    // Listed only, never opened.
+                    let midi = crate::midi::other_devices().unwrap_or_default();
                     let here = KeyboardFree {
                         gamepad: controllers.as_deref().is_ok_and(|p| !p.is_empty()),
                         button_device: (config.button_devices.iter()).any(|id| {
@@ -1654,6 +1658,8 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                                 .iter()
                                 .any(|d| d.matches(id))
                         }),
+                        akai,
+                        midi: &midi,
                         dictation: out
                             .iter()
                             .any(|l| l.starts_with("Dictation app") && l.ends_with("(running)")),
@@ -1811,10 +1817,14 @@ fn controllers_line(controllers: std::result::Result<&[ControllerConnection], &S
 
 /// v7.9 ticket 45: what the Keyboard-free line reads from this machine now.
 #[derive(Clone, Copy, Default)]
-struct KeyboardFree {
+struct KeyboardFree<'a> {
     gamepad: bool,
     /// A saved button device is plugged in.
     button_device: bool,
+    /// The Akai's MIDI port is here.
+    akai: bool,
+    /// The other MIDI devices connected now, by name.
+    midi: &'a [String],
     /// The dictation app Hold to talk drives is running.
     dictation: bool,
     /// `spd-say` is on PATH.
@@ -1824,17 +1834,43 @@ struct KeyboardFree {
 /// v7.9 ticket 45: whether the user can work without a keyboard, from the saved config and
 /// what is here now (nothing else is guessed). Not ready when a basic is missing, almost when
 /// an extra is, ready otherwise; always the login-screen note. Only Default's assignments
-/// count: a profile's work only while its app is in front. A button device's keys are
-/// swallowed, never assigned (ticket 40), so only a gamepad confirms, cancels and pauses.
+/// count: a profile's work only while its app is in front. Only a gamepad confirms, cancels
+/// and pauses. An assignment counts only when it can be pressed now: an Xbox one with a
+/// gamepad here, a button device's (ticket 41) with a saved one plugged in, never a key picked
+/// on the user's own keyboard, and a MIDI one when its device is the one the session uses and
+/// is connected.
 fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> String {
     use crate::actions::Action;
-    let mapped = |action: Action| config.mappings.iter().any(|m| m.action == action);
+    use crate::mappings::{ANSWER_CONTEXT, BUTTON_CONTEXT, DEVICE_CONTEXT, gamepad_context};
+    let pressable = |m: &crate::mappings::Mapping| {
+        let context = m.context;
+        if gamepad_context(context) || context == ANSWER_CONTEXT {
+            here.gamepad
+        } else if context == BUTTON_CONTEXT {
+            m.control.channel <= vibeconsole_core::button_devices::KEYBOARD && here.button_device
+        } else if context >= DEVICE_CONTEXT {
+            (config
+                .midi_devices
+                .get(usize::from(context - DEVICE_CONTEXT)))
+            .is_some_and(|name| {
+                config.midi_active.as_ref() == Some(name) && here.midi.contains(name)
+            })
+        } else {
+            // The Akai's Programs 1–8; a legacy context is never reached.
+            context < 8 && config.midi_active.is_none() && here.akai
+        }
+    };
+    let mapped =
+        |action: Action| (config.mappings.iter()).any(|m| m.action == action && pressable(m));
     let gamepad = here.gamepad;
-    let click = config.mappings.iter().any(|m| {
-        m.action == Action::Shortcut
-            && crate::mappings::gamepad_context(m.context)
-            && m.keys.iter().any(|k| k == "MouseLeft")
-    });
+    // A stick moves the pointer in an Xbox program, and a button in that same program clicks.
+    let click = |program: u8| {
+        config.mappings.iter().any(|m| {
+            m.action == Action::Shortcut
+                && crate::mappings::xbox_program(m.context).is_some_and(|(p, _)| p == program)
+                && m.keys.iter().any(|k| k == "MouseLeft")
+        })
+    };
     let basics = [
         (
             gamepad || here.button_device,
@@ -1858,7 +1894,10 @@ fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> S
         (false, false) => Err("spoken feedback (spd-say not found)"),
         (true, _) => Err("spoken feedback"),
     };
-    let pointer = gamepad && config.xbox_mouse.iter().any(|s| s.side().is_some()) && click;
+    let pointer = gamepad
+        && (1..)
+            .zip(&config.xbox_mouse)
+            .any(|(program, stick)| stick.side().is_some() && click(program));
     let extras = [
         talk,
         if pointer {
@@ -2238,7 +2277,70 @@ mod tests {
                 ..all
             },
         );
-        assert!(line.contains("missing: a gamepad or button device · confirm and cancel · pause and panic (View + Menu) · pointer and click ·"), "{line}");
+        assert!(line.contains("missing: a gamepad or button device · confirm and cancel · pause and panic (View + Menu) · Hold to talk · pointer and click · answer agents ·"), "{line}");
+        // Hold to talk and Answer on a MIDI device count only while that device is the one in
+        // use and connected: a Launchkey not plugged in, or the Akai unplugged, presses nothing.
+        let mut midi = config.clone();
+        midi.midi_devices = vec!["Launchkey".into()];
+        midi.midi_active = Some("Launchkey".into());
+        for m in &mut midi.mappings {
+            if matches!(m.action, Action::HoldToTalk | Action::Answer) {
+                m.context = crate::mappings::DEVICE_CONTEXT;
+            }
+        }
+        let missing = "missing: Hold to talk · answer agents · ready:";
+        assert!(
+            keyboard_free_line(&midi, all).contains(missing),
+            "not connected"
+        );
+        let launchkey = ["Launchkey".to_owned()];
+        let plugged = KeyboardFree {
+            midi: &launchkey,
+            ..all
+        };
+        assert!(keyboard_free_line(&midi, plugged).starts_with("Keyboard-free: ready:"));
+        let mut other = midi.clone();
+        other.midi_active = None;
+        assert!(
+            keyboard_free_line(&other, plugged).contains(missing),
+            "connected, but the session uses the Akai"
+        );
+        for m in &mut other.mappings {
+            if matches!(m.action, Action::HoldToTalk | Action::Answer) {
+                m.context = 0;
+            }
+        }
+        assert!(keyboard_free_line(&other, all).contains(missing), "no Akai");
+        let akai = KeyboardFree { akai: true, ..all };
+        assert!(keyboard_free_line(&other, akai).starts_with("Keyboard-free: ready:"));
+        // On a button device they count while a saved one is plugged in; a key picked on the
+        // user's own keyboard isn't keyboard-free.
+        let mut buttons = config.clone();
+        for m in &mut buttons.mappings {
+            if matches!(m.action, Action::HoldToTalk | Action::Answer) {
+                m.context = crate::mappings::BUTTON_CONTEXT;
+                m.control = vibeconsole_core::Control::key(3, 30); // the fourth device
+            }
+        }
+        assert!(
+            keyboard_free_line(&buttons, all).contains(missing),
+            "button device unplugged"
+        );
+        let numpad = KeyboardFree {
+            button_device: true,
+            ..all
+        };
+        assert!(keyboard_free_line(&buttons, numpad).starts_with("Keyboard-free: ready:"));
+        for m in &mut buttons.mappings {
+            if m.context == crate::mappings::BUTTON_CONTEXT {
+                m.control =
+                    vibeconsole_core::Control::key(vibeconsole_core::button_devices::KEYBOARD, 30);
+            }
+        }
+        assert!(
+            keyboard_free_line(&buttons, numpad).contains(missing),
+            "own keyboard"
+        );
         let mut profiled = config.clone();
         profiled.mappings.retain(|m| m != &click);
         profiled.profiles.push(crate::mappings::Profile {
@@ -2254,6 +2356,18 @@ mod tests {
             }
         }
         assert!(keyboard_free_line(&silenced, all).contains("missing: pointer and click"));
+        // The stick and the click must be in the same Xbox program: a stick in Program 2 and a
+        // click in Program 1 never work together.
+        let mut split = config.clone();
+        split.xbox_mouse[0] = MouseStick::Off;
+        split.xbox_mouse[1] = MouseStick::Right;
+        assert!(keyboard_free_line(&split, all).contains("missing: pointer and click"));
+        for m in &mut split.mappings {
+            if m == &click {
+                m.context = crate::mappings::xbox_context(2, 3);
+            }
+        }
+        assert!(keyboard_free_line(&split, all).starts_with("Keyboard-free: ready:"));
         // A plugged-in button device counts as a device but can't confirm, cancel or pause.
         let line = keyboard_free_line(
             &Config::default(),
