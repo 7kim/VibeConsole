@@ -3596,14 +3596,15 @@ impl Terminal {
             self.skills_installed =
                 home_dir().is_some_and(|h| crate::runtime::skills_installed(&h));
             let (path_var, home, _) = self.lookup_env();
-            self.agents_found = mappings::AGENT_TABLE
+            self.agents_found = mappings::AgentKind::ALL
                 .iter()
-                .map(|(_, binary, _)| agent_install_status(&path_var, home.as_deref(), binary))
+                .map(|agent| agent_install_status(&path_var, home.as_deref(), agent.binary()))
                 .collect();
             let choice = mappings::load_config(&self.path)
                 .map(|c| c.look.agent_installer)
                 .unwrap_or_default();
-            self.install_plans = (0..mappings::AGENT_TABLE.len())
+            self.install_plans = mappings::AgentKind::ALL
+                .into_iter()
                 .map(|agent| {
                     mappings::pick_installer(choice, agent, |m| {
                         installer_missing(&path_var, home.as_deref(), m)
@@ -3722,9 +3723,9 @@ impl Terminal {
         let dir = self.reports_dir();
         let now = std::time::SystemTime::now();
         crate::status::TOOLS.map(|tool| {
-            let found = mappings::AGENT_TABLE
+            let found = mappings::AgentKind::ALL
                 .iter()
-                .position(|(_, program, _)| *program == tool.program)
+                .position(|agent| agent.binary() == tool.program)
                 .and_then(|i| self.agents_found.get(i));
             let cli = match found {
                 Some(Some(_)) => "CLI found",
@@ -3950,7 +3951,7 @@ impl Terminal {
                 ]);
                 // v7.7 ticket 176: each agent found on PATH, or how it would be installed
                 // (v7.8 ticket 47: the method and command, or why it can't be).
-                for (i, (name, _, _)) in mappings::AGENT_TABLE.iter().enumerate() {
+                for (i, name) in mappings::AgentKind::ALL.iter().enumerate() {
                     rows.push(if let Some(Some(status)) = self.agents_found.get(i) {
                         (vec![format!("✓ {name} · {status}")], None)
                     } else {
@@ -4307,7 +4308,7 @@ impl Terminal {
             9 => {
                 // v7.7 ticket 167: the AI tab. The Ask list sends to the default agent; each
                 // reply is checked like an import and saved only on Save.
-                let agent = config.look.default_agent.as_str();
+                let agent = config.look.default_agent;
                 let profile = PROFILE + cap(config.profiles.len()) + 2;
                 let ask = vec![
                     one(
@@ -4393,7 +4394,7 @@ impl Terminal {
                             } else {
                                 "not installed"
                             },
-                            if agent == "Claude Code" {
+                            if agent == mappings::AgentKind::ClaudeCode {
                                 "; installed, Claude Code also uses it by name"
                             } else {
                                 " (only Claude Code reads installed skills)"
@@ -15057,7 +15058,7 @@ fn ask_for(ui: &mut impl Ui, path: &Path, kind: AskKind) -> Result<()> {
 fn ask(ui: &mut impl Ui, path: &Path, kind: AskKind, request: &str) -> Result<String> {
     let config = mappings::load_config(path)?;
     let home = ui.lookup_env().1;
-    let named = config.look.default_agent == "Claude Code"
+    let named = config.look.default_agent == mappings::AgentKind::ClaudeCode
         && home.is_some_and(|h| crate::runtime::skills_installed(&h));
     // v7.7 ticket 267: every ask knows the programs by the user's names.
     let programs = mappings::programs_summary(
@@ -15543,14 +15544,15 @@ fn provision(ui: &mut impl Ui, tool: &str) -> Result<()> {
 /// v7.8 ticket 47: with the saved installer's method, shown before it runs, or why none can.
 /// A method that started and failed is never swapped for another.
 fn install_agent(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
-    let (name, binary, _) = *mappings::AGENT_TABLE.get(index).ok_or("no such agent")?;
+    let agent = *mappings::AgentKind::ALL.get(index).ok_or("no such agent")?;
+    let (name, binary) = (agent.name(), agent.binary());
     let (path_var, home, _) = ui.lookup_env();
     if let Some(status) = agent_install_status(&path_var, home.as_deref(), binary) {
         choose(ui, &format!("{name} is {status}."), &strings(&["Back"]))?;
         return Ok(());
     }
     let choice = mappings::load_config(path)?.look.agent_installer;
-    let (method, install) = match mappings::pick_installer(choice, index, |m| {
+    let (method, install) = match mappings::pick_installer(choice, agent, |m| {
         installer_missing(&path_var, home.as_deref(), m)
     }) {
         Ok(found) => found,
@@ -15599,10 +15601,11 @@ fn install_agent(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
 fn next_agent(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let mut config = mappings::load_config(path)?;
     let (path_var, _, _) = ui.lookup_env();
-    let next = mappings::next_default_agent(&config.look.default_agent, |binary| {
-        mappings::executable_on_path(&path_var, binary)
-    });
-    if next == config.look.default_agent && next != "Ollama" {
+    let next = config
+        .look
+        .default_agent
+        .next_default(|binary| mappings::executable_on_path(&path_var, binary));
+    if next == config.look.default_agent && next != mappings::AgentKind::Ollama {
         choose(
             ui,
             &format!(
@@ -15613,7 +15616,7 @@ fn next_agent(ui: &mut impl Ui, path: &Path) -> Result<()> {
         )?;
         return Ok(());
     }
-    let model = if next == "Ollama" {
+    let model = if next == mappings::AgentKind::Ollama {
         let Some(model) = text_entry(ui, "Ollama model to ask (e.g. llama3.2)", "")? else {
             return Ok(());
         };
@@ -15628,7 +15631,7 @@ fn next_agent(ui: &mut impl Ui, path: &Path) -> Result<()> {
     } else {
         String::new()
     };
-    config.look.default_agent = next.into();
+    config.look.default_agent = next;
     config.look.agent_model = model;
     mappings::save_config(path, &config)
 }
@@ -24369,7 +24372,7 @@ const ASK_FAMILY: usize = 16 * ROWS;
 const ASK_IMPROVE: usize = 17 * ROWS;
 /// v7.7 ticket 175: 3 Agents › Default agent.
 const DEFAULT_AGENT_SWITCH: usize = 18 * ROWS;
-/// v7.7 ticket 176: 3 Agents › Install agents, one row per `mappings::AGENT_TABLE` entry.
+/// v7.7 ticket 176: 3 Agents › Install agents, one row per `mappings::AgentKind`.
 const INSTALL_AGENT: usize = 19 * ROWS;
 /// Done has no list limit. Reserve the upper half of command IDs for its rows.
 const DONE_PROMPT: usize = usize::MAX / 2 + 1;

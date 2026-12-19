@@ -957,17 +957,6 @@ pub const THEMES: [&str; 14] = [
     "Everforest Dark",
     "Ayu Mirage",
 ];
-/// Agents the AI tab can ask (v7.7 spec, Default agent); the first is the default.
-pub const AGENT_NAMES: [&str; 8] = [
-    "Claude Code",
-    "Codex",
-    "OpenCode",
-    "Oh My Pi",
-    "Ollama",
-    "Gemini CLI",
-    "Qwen Code",
-    "GitHub Copilot CLI",
-];
 /// v7.7 ticket 149: the `look` line of config v33.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Look {
@@ -982,8 +971,7 @@ pub struct Look {
     /// v7.9 ticket 315 (settings.json v8): the start after the update that made a hold of a
     /// tap-only Xbox button lock has passed; false after loading a v7 or older file.
     pub seen_xbox_lock: bool,
-    /// One of [`AGENT_NAMES`].
-    pub default_agent: String,
+    pub default_agent: AgentKind,
     /// v7.7 ticket 175: the model Ollama runs when it is the default agent (saved as
     /// `default-agent Ollama <model>`); empty for every other agent.
     pub agent_model: String,
@@ -1014,10 +1002,7 @@ impl Look {
         if !THEMES.contains(&self.theme.as_str()) {
             return Err(format!("unknown theme {:?}", self.theme).into());
         }
-        if !AGENT_NAMES.contains(&self.default_agent.as_str()) {
-            return Err(format!("unknown default agent {:?}", self.default_agent).into());
-        }
-        if (self.default_agent == "Ollama") != valid_model(&self.agent_model) {
+        if (self.default_agent == AgentKind::Ollama) != valid_model(&self.agent_model) {
             return Err("Ollama needs one model name, and only Ollama has one".into());
         }
         let agent = self.agent_label();
@@ -1075,15 +1060,15 @@ impl Look {
             "gallery" => look.agent_cards = true,
             other => unknown.push(format!("agents-view {other:?} (using table)")),
         }
-        if AGENT_NAMES.contains(&agent) && agent != "Ollama" {
-            look.default_agent = agent.into();
+        if let Some(kind) = AgentKind::parse(agent).filter(|k| *k != AgentKind::Ollama) {
+            look.default_agent = kind;
         } else if let Some(model) = agent.strip_prefix("Ollama ").filter(|m| valid_model(m)) {
-            look.default_agent = "Ollama".into();
+            look.default_agent = AgentKind::Ollama;
             look.agent_model = model.into();
         } else {
             unknown.push(format!(
                 "default-agent {agent:?} (using {})",
-                AGENT_NAMES[0]
+                AgentKind::default()
             ));
         }
         if !unknown.is_empty() {
@@ -1096,7 +1081,7 @@ impl Look {
     /// The default agent as the screen names it: "Claude Code", or "Ollama llama3.2".
     pub fn agent_label(&self) -> String {
         if self.agent_model.is_empty() {
-            self.default_agent.clone()
+            self.default_agent.to_string()
         } else {
             format!("{} {}", self.default_agent, self.agent_model)
         }
@@ -1112,19 +1097,75 @@ pub fn valid_model(model: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
 }
-/// v7.7 ticket 175: each agent the AI tab can ask: its name, its binary, and the arguments
-/// of its one-shot command before the request (None: not checked, so it can't be the
-/// default). Ollama's model goes after `run`.
-pub const AGENT_TABLE: [(&str, &str, Option<&[&str]>); 8] = [
-    ("Claude Code", "claude", Some(&["-p"])),
-    ("Codex", "codex", Some(&["exec"])),
-    ("OpenCode", "opencode", Some(&["run"])),
-    ("Oh My Pi", "omp", None),
-    ("Ollama", "ollama", Some(&["run"])),
-    ("Gemini CLI", "gemini", Some(&["-p"])),
-    ("Qwen Code", "qwen", Some(&["-p"])),
-    ("GitHub Copilot CLI", "copilot", Some(&["-p"])),
-];
+/// v7.7 ticket 175: each agent the AI tab can ask and 3 Agents › Install agents installs,
+/// in the order the screens list them; the first is the default. One enum holds each
+/// agent's name, binary, one-shot command and install recipes, so they can't drift apart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentKind {
+    #[default]
+    ClaudeCode,
+    Codex,
+    OpenCode,
+    OhMyPi,
+    Ollama,
+    GeminiCli,
+    QwenCode,
+    CopilotCli,
+}
+impl AgentKind {
+    pub const ALL: [AgentKind; 8] = [
+        AgentKind::ClaudeCode,
+        AgentKind::Codex,
+        AgentKind::OpenCode,
+        AgentKind::OhMyPi,
+        AgentKind::Ollama,
+        AgentKind::GeminiCli,
+        AgentKind::QwenCode,
+        AgentKind::CopilotCli,
+    ];
+    /// The name the screens and the config use (`default-agent Claude Code`).
+    pub fn name(self) -> &'static str {
+        match self {
+            AgentKind::ClaudeCode => "Claude Code",
+            AgentKind::Codex => "Codex",
+            AgentKind::OpenCode => "OpenCode",
+            AgentKind::OhMyPi => "Oh My Pi",
+            AgentKind::Ollama => "Ollama",
+            AgentKind::GeminiCli => "Gemini CLI",
+            AgentKind::QwenCode => "Qwen Code",
+            AgentKind::CopilotCli => "GitHub Copilot CLI",
+        }
+    }
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == name)
+    }
+    /// The program looked up on PATH and run.
+    pub fn binary(self) -> &'static str {
+        match self {
+            AgentKind::ClaudeCode => "claude",
+            AgentKind::Codex => "codex",
+            AgentKind::OpenCode => "opencode",
+            AgentKind::OhMyPi => "omp",
+            AgentKind::Ollama => "ollama",
+            AgentKind::GeminiCli => "gemini",
+            AgentKind::QwenCode => "qwen",
+            AgentKind::CopilotCli => "copilot",
+        }
+    }
+    /// The arguments of its one-shot command before the request (None: not checked, so it
+    /// can't be the default). Ollama's model goes after `run`.
+    pub fn one_shot_args(self) -> Option<&'static [&'static str]> {
+        match self {
+            AgentKind::ClaudeCode
+            | AgentKind::GeminiCli
+            | AgentKind::QwenCode
+            | AgentKind::CopilotCli => Some(&["-p"]),
+            AgentKind::Codex => Some(&["exec"]),
+            AgentKind::OpenCode | AgentKind::Ollama => Some(&["run"]),
+            AgentKind::OhMyPi => None,
+        }
+    }
+}
 /// v7.8 ticket 47: how 3 Agents › Install agents installs an agent: Auto (curl, then bunx,
 /// then npm: the first with a reviewed recipe whose tool is here) or one method.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1171,83 +1212,98 @@ impl Installer {
         }
     }
 }
-/// v7.8 ticket 47: each agent's reviewed install commands, in [`AGENT_TABLE`]'s order, as
-/// [curl, bunx (Bun's global install), npm, pnpm]; None where the agent's own docs give
-/// none. Constants run in a visible terminal, never typed or taken from a reply. Checked on
-/// 26 Nov 2026 against code.claude.com/docs/en/setup, github.com/openai/codex,
-/// opencode.ai/docs, github.com/can1357/oh-my-pi, ollama.com (v7.7), github.com/google-gemini/
-/// gemini-cli, qwenlm.github.io/qwen-code-docs/en/users/quickstart and docs.github.com's
-/// install-copilot-cli.
-pub const AGENT_RECIPES: [[Option<&str>; 4]; 8] = [
-    [
-        Some("curl -fsSL https://claude.ai/install.sh | bash"),
-        None,
-        Some("npm install -g @anthropic-ai/claude-code"),
-        None,
-    ],
-    [
-        Some("curl -fsSL https://chatgpt.com/codex/install.sh | sh"),
-        None,
-        Some("npm install -g @openai/codex"),
-        None,
-    ],
-    [
-        Some("curl -fsSL https://opencode.ai/v2/install | bash"),
-        Some("bun install -g --trust @opencode/cli"),
-        Some("npm install -g @opencode/cli"),
-        Some("pnpm add -g --allow-build=@opencode/cli @opencode/cli"),
-    ],
-    [
-        Some("curl -fsSL https://omp.sh/install | sh"),
-        Some("bun install -g @oh-my-pi/pi-coding-agent"),
-        None,
-        None,
-    ],
-    [
-        Some("curl -fsSL https://ollama.com/install.sh | sh"),
-        None,
-        None,
-        None,
-    ],
-    [None, None, Some("npm install -g @google/gemini-cli"), None],
-    [
-        Some(
-            "curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh | bash",
-        ),
-        None,
-        Some("npm install -g @qwen-code/qwen-code@latest"),
-        None,
-    ],
-    [
-        Some("curl -fsSL https://gh.io/copilot-install | bash"),
-        None,
-        Some("npm install -g @github/copilot"),
-        None,
-    ],
-];
-/// Agent `agent`'s reviewed command for `method` (never Auto's).
-pub fn recipe(agent: usize, method: Installer) -> Option<&'static str> {
-    let column = match method {
-        Installer::Auto => return None,
-        Installer::Curl => 0,
-        Installer::Bunx => 1,
-        Installer::Npm => 2,
-        Installer::Pnpm => 3,
-    };
-    AGENT_RECIPES.get(agent)?[column]
+impl AgentKind {
+    /// v7.8 ticket 47: each agent's reviewed install commands, as [curl, bunx (Bun's global install), npm, pnpm]; None where the agent's own docs give
+    /// none. Constants run in a visible terminal, never typed or taken from a reply. Checked on
+    /// 26 Nov 2026 against code.claude.com/docs/en/setup, github.com/openai/codex,
+    /// opencode.ai/docs, github.com/can1357/oh-my-pi, ollama.com (v7.7), github.com/google-gemini/
+    /// gemini-cli, qwenlm.github.io/qwen-code-docs/en/users/quickstart and docs.github.com's
+    /// install-copilot-cli.
+    fn recipes(self) -> [Option<&'static str>; 4] {
+        match self {
+            AgentKind::ClaudeCode => [
+                Some("curl -fsSL https://claude.ai/install.sh | bash"),
+                None,
+                Some("npm install -g @anthropic-ai/claude-code"),
+                None,
+            ],
+            AgentKind::Codex => [
+                Some("curl -fsSL https://chatgpt.com/codex/install.sh | sh"),
+                None,
+                Some("npm install -g @openai/codex"),
+                None,
+            ],
+            AgentKind::OpenCode => [
+                Some("curl -fsSL https://opencode.ai/v2/install | bash"),
+                Some("bun install -g --trust @opencode/cli"),
+                Some("npm install -g @opencode/cli"),
+                Some("pnpm add -g --allow-build=@opencode/cli @opencode/cli"),
+            ],
+            AgentKind::OhMyPi => [
+                Some("curl -fsSL https://omp.sh/install | sh"),
+                Some("bun install -g @oh-my-pi/pi-coding-agent"),
+                None,
+                None,
+            ],
+            AgentKind::Ollama => [
+                Some("curl -fsSL https://ollama.com/install.sh | sh"),
+                None,
+                None,
+                None,
+            ],
+            AgentKind::GeminiCli => [None, None, Some("npm install -g @google/gemini-cli"), None],
+            AgentKind::QwenCode => [
+                Some(
+                    "curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh | bash",
+                ),
+                None,
+                Some("npm install -g @qwen-code/qwen-code@latest"),
+                None,
+            ],
+            AgentKind::CopilotCli => [
+                Some("curl -fsSL https://gh.io/copilot-install | bash"),
+                None,
+                Some("npm install -g @github/copilot"),
+                None,
+            ],
+        }
+    }
+    /// Its reviewed command for `method` (never Auto's).
+    pub fn recipe(self, method: Installer) -> Option<&'static str> {
+        let column = match method {
+            Installer::Auto => return None,
+            Installer::Curl => 0,
+            Installer::Bunx => 1,
+            Installer::Npm => 2,
+            Installer::Pnpm => 3,
+        };
+        self.recipes()[column]
+    }
+    /// v7.7 ticket 175: the agent after this one (in [`AgentKind::ALL`]'s order, wrapping)
+    /// that is installed and has a one-shot command; this one when there is none.
+    pub fn next_default(self, installed: impl Fn(&str) -> bool) -> Self {
+        let at = Self::ALL.iter().position(|k| *k == self).unwrap_or(0);
+        (1..=Self::ALL.len())
+            .map(|i| Self::ALL[(at + i) % Self::ALL.len()])
+            .find(|k| k.one_shot_args().is_some() && installed(k.binary()))
+            .unwrap_or(self)
+    }
 }
-/// v7.8 ticket 47: the method and command that install agent `agent` with `choice`;
+impl std::fmt::Display for AgentKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+/// v7.8 ticket 47: the method and command that install `agent` with `choice`;
 /// `missing(method)` says why a method's tool can't be used here (None: it can). A manual
 /// choice is never swapped for another: when it can't install, the reason comes back.
 pub fn pick_installer(
     choice: Installer,
-    agent: usize,
+    agent: AgentKind,
     missing: impl Fn(Installer) -> Option<String>,
 ) -> std::result::Result<(Installer, &'static str), String> {
-    let name = AGENT_TABLE
-        .get(agent)
-        .map_or("this agent", |(name, _, _)| name);
-    let one = |method: Installer| match recipe(agent, method) {
+    let name = agent.name();
+    let one = |method: Installer| match agent.recipe(method) {
         None => Err(format!("{name} has no reviewed {} install", method.word())),
         Some(command) => match missing(method) {
             Some(why) => Err(why),
@@ -1269,35 +1325,20 @@ pub fn pick_installer(
 /// v7.7 ticket 175: the default agent's one-shot command for `request`: the binary, its
 /// fixed arguments (and Ollama's model), then the request as one argument.
 pub fn one_shot(look: &Look, request: &str) -> Result<Vec<String>> {
-    let (_, binary, args) = AGENT_TABLE
-        .iter()
-        .find(|(name, _, _)| *name == look.default_agent)
-        .ok_or("unknown default agent")?;
-    let args = args.ok_or_else(|| {
+    let agent = look.default_agent;
+    let args = agent.one_shot_args().ok_or_else(|| {
         format!(
             "{} has no checked one-shot command; pick another default agent in 3 Agents",
             look.default_agent
         )
     })?;
-    let mut argv = vec![binary.to_string()];
+    let mut argv = vec![agent.binary().to_owned()];
     argv.extend(args.iter().map(|a| a.to_string()));
     if !look.agent_model.is_empty() {
         argv.push(look.agent_model.clone());
     }
     argv.push(request.to_owned());
     Ok(argv)
-}
-/// v7.7 ticket 175: the agent after `current` (in table order, wrapping) that is installed
-/// and has a one-shot command; `current` itself when there is none.
-pub fn next_default_agent(current: &str, installed: impl Fn(&str) -> bool) -> &'static str {
-    let at = AGENT_TABLE
-        .iter()
-        .position(|(n, _, _)| *n == current)
-        .unwrap_or(0);
-    (1..=AGENT_TABLE.len())
-        .map(|i| AGENT_TABLE[(at + i) % AGENT_TABLE.len()])
-        .find(|(_, binary, args)| args.is_some() && installed(binary))
-        .map_or(AGENT_TABLE[at].0, |(name, _, _)| name)
 }
 /// v7.7 ticket 168: an executable file named `name` in a `PATH` directory (looked up, never
 /// run).
@@ -3479,7 +3520,7 @@ impl Config {
                 share_usage: false,
                 seen_moved: false,
                 seen_xbox_lock: false,
-                default_agent: String::new(),
+                default_agent: AgentKind::ClaudeCode,
                 agent_model: String::new(),
                 agent_installer: Installer::Auto,
                 spoken: Vec::new(),
@@ -6645,7 +6686,7 @@ mod tests {
         let pick = |choice, agent, tools| pick_installer(choice, agent, here(tools));
         // Claude Code: curl with no Bun at all.
         assert_eq!(
-            pick(Installer::Auto, 0, &["curl", "npm"]),
+            pick(Installer::Auto, AgentKind::ClaudeCode, &["curl", "npm"]),
             Ok((
                 Installer::Curl,
                 "curl -fsSL https://claude.ai/install.sh | bash"
@@ -6653,30 +6694,30 @@ mod tests {
         );
         // OpenCode: no curl -> Bun's global install; no Bun either -> npm.
         assert_eq!(
-            pick(Installer::Auto, 2, &["bun", "npm"]),
+            pick(Installer::Auto, AgentKind::OpenCode, &["bun", "npm"]),
             Ok((Installer::Bunx, "bun install -g --trust @opencode/cli"))
         );
         assert_eq!(
-            pick(Installer::Auto, 2, &["npm"]),
+            pick(Installer::Auto, AgentKind::OpenCode, &["npm"]),
             Ok((Installer::Npm, "npm install -g @opencode/cli"))
         );
         // Gemini CLI has only npm: none here -> every reason, nothing to run.
-        let none = pick(Installer::Auto, 5, &["curl", "bun"]).unwrap_err();
+        let none = pick(Installer::Auto, AgentKind::GeminiCli, &["curl", "bun"]).unwrap_err();
         assert!(
             none.contains("no reviewed curl install") && none.contains("npm missing"),
             "{none}"
         );
         // Manual: pnpm only where reviewed; a missing tool is reported, not replaced.
         assert_eq!(
-            pick(Installer::Pnpm, 0, &["curl", "pnpm"]),
+            pick(Installer::Pnpm, AgentKind::ClaudeCode, &["curl", "pnpm"]),
             Err("Claude Code has no reviewed pnpm install".into())
         );
         assert_eq!(
-            pick(Installer::Npm, 1, &["curl"]),
+            pick(Installer::Npm, AgentKind::Codex, &["curl"]),
             Err("npm missing".into())
         );
         assert_eq!(
-            pick(Installer::Pnpm, 2, &["pnpm"]),
+            pick(Installer::Pnpm, AgentKind::OpenCode, &["pnpm"]),
             Ok((
                 Installer::Pnpm,
                 "pnpm add -g --allow-build=@opencode/cli @opencode/cli"
@@ -6688,7 +6729,11 @@ mod tests {
                 .all(|m| Installer::parse(m.word()) == Some(*m))
         );
         // Every agent has at least one reviewed recipe.
-        assert!(AGENT_RECIPES.iter().all(|r| r.iter().any(Option::is_some)));
+        assert!(
+            AgentKind::ALL
+                .iter()
+                .all(|k| k.recipes().iter().any(Option::is_some))
+        );
     }
 
     /// A line only a v20 file has (v7 ticket 86), dropped when a test writes an older one.
@@ -6726,8 +6771,8 @@ mod tests {
             }
         );
         assert_eq!(
-            (old.look.theme.as_str(), old.look.default_agent.as_str()),
-            ("Tokyo Night", "Claude Code")
+            (old.look.theme.as_str(), old.look.default_agent),
+            ("Tokyo Night", AgentKind::ClaudeCode)
         );
         assert!(!old.look.share_usage && !old.look.agent_cards && old.look.notice.is_none());
         // Saving keeps What moved unseen until ticket 155 shows it.
@@ -6744,7 +6789,7 @@ mod tests {
                 share_usage: true,
                 seen_moved: false,
                 seen_xbox_lock: true,
-                default_agent: "Codex".into(),
+                default_agent: AgentKind::Codex,
                 agent_model: String::new(),
                 agent_installer: Installer::Auto,
                 spoken: Vec::new(),
@@ -6765,14 +6810,18 @@ mod tests {
             let text = serialize_config(&config).unwrap();
             assert_eq!(parse_config(&text).unwrap().look.theme, theme);
         }
-        for agent in AGENT_NAMES.iter().filter(|a| **a != "Ollama") {
-            config.look.default_agent = agent.to_string();
+        for agent in AgentKind::ALL
+            .into_iter()
+            .filter(|a| *a != AgentKind::Ollama)
+        {
+            config.look.default_agent = agent;
             let text = serialize_config(&config).unwrap();
-            assert_eq!(parse_config(&text).unwrap().look.default_agent, *agent);
+            assert!(text.contains(&format!("\ndefault-agent\t{}\n", agent.name())));
+            assert_eq!(parse_config(&text).unwrap().look.default_agent, agent);
         }
         // v7.7 ticket 175: Ollama carries its model; without one (or with an option for a
         // model) it can't be saved, and such a line loads as Claude Code with a notice.
-        config.look.default_agent = "Ollama".into();
+        config.look.default_agent = AgentKind::Ollama;
         assert!(serialize_config(&config).is_err());
         config.look.agent_model = "qwen2.5-coder:7b".into();
         let text = serialize_config(&config).unwrap();
@@ -6783,8 +6832,8 @@ mod tests {
                 .unwrap()
                 .look;
             assert_eq!(
-                (look.default_agent.as_str(), look.agent_model.as_str()),
-                ("Claude Code", "")
+                (look.default_agent, look.agent_model.as_str()),
+                (AgentKind::ClaudeCode, "")
             );
             assert!(look.notice.unwrap().contains("default-agent"));
         }
@@ -7948,36 +7997,42 @@ mod tests {
         let mut look = Look::default();
         let request = "a; rm -rf ~ \"quoted\"";
         assert_eq!(one_shot(&look, request).unwrap(), ["claude", "-p", request]);
-        look.default_agent = "Codex".into();
+        look.default_agent = AgentKind::Codex;
         assert_eq!(
             one_shot(&look, request).unwrap(),
             ["codex", "exec", request]
         );
-        look.default_agent = "Ollama".into();
+        look.default_agent = AgentKind::Ollama;
         look.agent_model = "llama3.2".into();
         assert_eq!(
             one_shot(&look, request).unwrap(),
             ["ollama", "run", "llama3.2", request]
         );
-        look.default_agent = "Oh My Pi".into();
+        look.default_agent = AgentKind::OhMyPi;
         look.agent_model.clear();
         assert!(one_shot(&look, request).is_err());
+        // Each agent's saved name loads back as that agent.
+        assert!(
+            AgentKind::ALL
+                .iter()
+                .all(|k| AgentKind::parse(k.name()) == Some(*k))
+        );
         let installed = |have: &'static [&'static str]| move |b: &str| have.contains(&b);
         assert_eq!(
-            next_default_agent("Claude Code", installed(&["claude", "omp", "gemini"])),
-            "Gemini CLI"
+            AgentKind::ClaudeCode.next_default(installed(&["claude", "omp", "gemini"])),
+            AgentKind::GeminiCli
         );
         assert_eq!(
-            next_default_agent("Gemini CLI", installed(&["claude", "omp", "gemini"])),
-            "Claude Code"
+            AgentKind::GeminiCli.next_default(installed(&["claude", "omp", "gemini"])),
+            AgentKind::ClaudeCode
         );
         assert_eq!(
-            next_default_agent("Claude Code", installed(&["claude"])),
-            "Claude Code"
+            AgentKind::ClaudeCode.next_default(installed(&["claude"])),
+            AgentKind::ClaudeCode
         );
         assert_eq!(
-            next_default_agent("Claude Code", installed(&["omp"])),
-            "Claude Code"
+            AgentKind::ClaudeCode.next_default(installed(&["omp"])),
+            AgentKind::ClaudeCode
         );
     }
     #[test]

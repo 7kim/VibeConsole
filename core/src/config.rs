@@ -1589,7 +1589,7 @@ fn agents(config: &Config) -> Value {
         .collect::<Vec<_>>();
     json!({
         "version": AGENTS_VERSION,
-        "default_agent": config.look.default_agent,
+        "default_agent": config.look.default_agent.name(),
         "agent_model": config.look.agent_model,
         "agent_installer": config.look.agent_installer.word(),
         "agent_dir": config.agent_dir,
@@ -1646,20 +1646,22 @@ fn apply_agents(at: &Obj, config: &mut Config) -> Result<()> {
     // Lenient as in ticket 149: an agent this build doesn't know loads as the default and
     // says so; a model belongs to Ollama only.
     let (agent, model) = (at.str("default_agent")?, at.str("agent_model")?);
-    let known = mappings::AGENT_NAMES.contains(&agent);
-    if known && agent != "Ollama" && !model.is_empty() {
+    let known = mappings::AgentKind::parse(agent);
+    if known.is_some_and(|k| k != mappings::AgentKind::Ollama) && !model.is_empty() {
         return Err(at.err("agent_model", "only Ollama has a model; leave it \"\""));
     }
     let look = &mut config.look;
-    if known && (agent != "Ollama" || mappings::valid_model(model)) {
-        look.default_agent = agent.into();
+    if let Some(kind) =
+        known.filter(|k| *k != mappings::AgentKind::Ollama || mappings::valid_model(model))
+    {
+        look.default_agent = kind;
         look.agent_model = model.into();
     } else {
-        look.default_agent = mappings::AGENT_NAMES[0].into();
+        look.default_agent = mappings::AgentKind::default();
         look.agent_model = String::new();
         let unknown = format!(
             "agents.json: unknown default_agent {agent:?} with model {model:?} (using {})",
-            mappings::AGENT_NAMES[0]
+            mappings::AgentKind::default()
         );
         look.notice = Some(match look.notice.take() {
             Some(notice) => format!("{notice}; {unknown}"),
@@ -4462,7 +4464,7 @@ mod tests {
         herdr.octave = -2;
         config.agents.extend([orca, herdr]);
         config.agent_dir = Some("/home/me".into());
-        config.look.default_agent = "Ollama".into();
+        config.look.default_agent = mappings::AgentKind::Ollama;
         config.look.agent_model = "qwen2.5-coder:7b".into();
         mappings::serialize_config(&config).unwrap();
         config
@@ -4503,7 +4505,7 @@ mod tests {
         // An agent this build doesn't know loads as the default and says so.
         fs::write(&file, good.replace("\"Ollama\"", "\"Grok\"")).unwrap();
         let lenient = mappings::load_config(&path).unwrap();
-        assert_eq!(lenient.look.default_agent, mappings::AGENT_NAMES[0]);
+        assert_eq!(lenient.look.default_agent, mappings::AgentKind::ClaudeCode);
         assert!(
             lenient
                 .look

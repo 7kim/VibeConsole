@@ -4477,7 +4477,7 @@ fn a_walk_of_the_tabs_opens_every_old_command_and_settings_row() {
             DEFAULT_AGENT_SWITCH,
         ])
         .chain(
-            (0..mappings::AGENT_TABLE.len())
+            (0..mappings::AgentKind::ALL.len())
                 .filter(|i| ui.agents_found.get(*i).is_none_or(Option::is_none))
                 .map(|i| INSTALL_AGENT + i),
         )
@@ -4967,7 +4967,7 @@ fn default_agent_cycles_installed_agents_and_asks_through_its_command() {
     assert_eq!(switch(vec![]), "Claude Code", "back round to Claude Code");
     // Esc at Ollama's model keeps the agent.
     let mut config = mappings::load_config(&path).unwrap();
-    config.look.default_agent = "Codex".into();
+    config.look.default_agent = mappings::AgentKind::Codex;
     mappings::save_config(&path, &config).unwrap();
     assert_eq!(switch(vec![Escape]), "Codex");
     // An Ask goes through Codex's one-shot, the request one argument.
@@ -5104,7 +5104,7 @@ fn every_ask_carries_its_own_skill_for_every_agent() {
     ];
     let sent = |agent: &str, installed: bool| {
         let mut config = mappings::Config::default();
-        config.look.default_agent = agent.into();
+        config.look.default_agent = mappings::AgentKind::parse(agent).unwrap();
         mappings::save_config(&path, &config).unwrap();
         if installed {
             crate::runtime::install_skills(&home).unwrap();
@@ -5200,7 +5200,7 @@ fn ai_settings_show_each_asks_skill() {
     let rows = |ui: &mut Terminal, agent: &str| {
         let path = dir.join("mappings.tsv");
         let mut config = mappings::load_config(&path).unwrap();
-        config.look.default_agent = agent.into();
+        config.look.default_agent = mappings::AgentKind::parse(agent).unwrap();
         mappings::save_config(&path, &config).unwrap();
         ui.tab = 9;
         ui.read_view(None);
