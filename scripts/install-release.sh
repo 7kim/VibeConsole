@@ -53,6 +53,7 @@ main() {
     esac
 
     tmp=$(mktemp -d)
+    chmod 755 "$tmp" # apt fetches as _apt; the files are public release assets
     trap 'rm -rf "$tmp"' EXIT
     say "VibeConsole $tag, $kind"
     fetch SHA256SUMS
