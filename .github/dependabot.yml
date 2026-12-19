@@ -1,5 +1,6 @@
 # Dependabot keeps the GitHub Actions versions in the workflows and in
-# .github/actions/setup-rust current. Rust crates are left out on purpose: the Saturday health
+# .github/actions/setup-rust current. Third-party actions are pinned to a commit hash with the
+# version in a comment; Dependabot updates both. GitHub's own actions/* keep their version tags. Rust crates are left out on purpose: the Saturday health
 # check already proposes crate updates, and the Weekly canary shows what `cargo update` brings.
 version: 2
 updates:
