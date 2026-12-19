@@ -5,7 +5,7 @@ use std::{
     io::{self, Read},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -1942,6 +1942,60 @@ fn dispatch(command: Command, args: &[String], cancelled: &impl Fn() -> bool) ->
     let data = dispatch_bytes(command, args, cancelled, 65536)?;
     Ok(String::from_utf8_lossy(&data).trim().to_string())
 }
+/// `dispatch` for a launcher, its output thrown away: the app it starts inherits stdout and
+/// stderr and outlives it, so with our pipes the app's next print would kill it (SIGPIPE).
+fn dispatch_unpiped(
+    mut command: Command,
+    args: &[String],
+    cancelled: &impl Fn() -> bool,
+) -> Result<()> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    if cancelled() {
+        return Err("action cancelled before dispatch".into());
+    }
+    let mut child = command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let status = wait_dispatch(&mut child, &program, cancelled, || Ok(()))?;
+    if !status.success() {
+        return Err(format!("{program}: {status}").into());
+    }
+    Ok(())
+}
+/// Waits for a dispatched child, running `poll` each turn and once after its exit. Cancelled,
+/// past 5 s or a failed `poll`: the child is killed.
+fn wait_dispatch(
+    child: &mut Child,
+    program: &str,
+    cancelled: &impl Fn() -> bool,
+    mut poll: impl FnMut() -> Result<()>,
+) -> Result<ExitStatus> {
+    let started = Instant::now();
+    let result = (|| loop {
+        poll()?;
+        if cancelled() {
+            return Err(
+                "action cancelled; completed application/audio effects are preserved".into(),
+            );
+        }
+        if started.elapsed() > Duration::from_secs(5) {
+            return Err(format!("{program} dispatch timed out").into());
+        }
+        if let Some(status) = child.try_wait()? {
+            poll()?;
+            return Ok(status);
+        }
+        thread::sleep(Duration::from_millis(20));
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
 /// `dispatch`'s output as it came, up to `limit` bytes (more is an error).
 fn dispatch_bytes(
     mut command: Command,
@@ -1970,7 +2024,6 @@ fn dispatch_bytes(
             return Err(io::Error::last_os_error().into());
         }
     }
-    let started = Instant::now();
     let mut data = Vec::new();
     let mut errors = Vec::new();
     let drain = |reader: &mut dyn Read, data: &mut Vec<u8>| -> io::Result<()> {
@@ -1991,41 +2044,22 @@ fn dispatch_bytes(
         }
         Ok(())
     };
-    let result = (|| -> Result<Vec<u8>> {
-        loop {
-            drain(&mut out, &mut data)?;
-            drain(&mut err, &mut errors)?;
-            if cancelled() {
-                return Err(
-                    "action cancelled; completed application/audio effects are preserved".into(),
-                );
-            }
-            if started.elapsed() > Duration::from_secs(5) {
-                return Err(format!("{program} dispatch timed out").into());
-            }
-            if let Some(status) = child.try_wait()? {
-                drain(&mut out, &mut data)?;
-                drain(&mut err, &mut errors)?;
-                if !status.success() {
-                    return Err(DispatchFailure {
-                        message: format!(
-                            "{program}: {status}: {}",
-                            String::from_utf8_lossy(&errors).trim()
-                        ),
-                        stdout: data,
-                    }
-                    .into());
-                }
-                return Ok(std::mem::take(&mut data));
-            }
-            thread::sleep(Duration::from_millis(20));
+    let status = wait_dispatch(&mut child, &program, cancelled, || {
+        drain(&mut out, &mut data)?;
+        drain(&mut err, &mut errors)?;
+        Ok(())
+    })?;
+    if !status.success() {
+        return Err(DispatchFailure {
+            message: format!(
+                "{program}: {status}: {}",
+                String::from_utf8_lossy(&errors).trim()
+            ),
+            stdout: data,
         }
-    })();
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+        .into());
     }
-    result
+    Ok(data)
 }
 pub fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|s| s.to_string()).collect()
@@ -2095,7 +2129,7 @@ fn launch(path: &str, cancelled: &impl Fn() -> bool) -> Result<String> {
     let session = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
         && (std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some());
     launch_request(path, &catalog()?, session, |args| {
-        dispatch(launcher(in_unit()), args, cancelled)
+        dispatch_unpiped(launcher(in_unit()), args, cancelled).map(|()| String::new())
     })
 }
 /// `gio`, scoped inside the login service: stopping it must not half-kill Flow or apps (ticket 18).
@@ -7723,6 +7757,46 @@ mod tests {
         let failing = || Err("gio: exit status: 2: Failed to launch".into());
         assert!(error(&ptyxis, &failing).starts_with("launcher failed to start:"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `gio` exits once the app is started: what the app prints afterwards must not kill it.
+    #[test]
+    fn a_launched_app_outlives_its_launcher_and_may_still_print() {
+        let dir = std::env::temp_dir().join(format!("vibeconsole-unpiped-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("alive");
+        let sh = |script: &str, cancelled: &dyn Fn() -> bool| {
+            let args = strings(&["-c", script, &marker.to_string_lossy()]);
+            dispatch_unpiped(Command::new("sh"), &args, &|| cancelled())
+        };
+        let started = sh("(sleep 0.1; echo out; echo err >&2; : > \"$0\") &", &|| {
+            false
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let alive = marker.exists();
+        fs::remove_dir_all(&dir).unwrap();
+        started.unwrap();
+        assert!(alive, "the launched app died when it printed");
+
+        // A launcher that fails, or is cancelled while it runs, still says so.
+        let error = sh("exit 3", &|| false).unwrap_err().to_string();
+        assert!(error.starts_with("sh: exit status: 3"), "{error}");
+        let asked = std::cell::Cell::new(0);
+        let cancel = || asked.replace(asked.get() + 1) > 0;
+        let error = sh("exec sleep 5", &cancel).unwrap_err().to_string();
+        assert!(error.starts_with("action cancelled; "), "{error}");
+
+        // Every other dispatch still returns its output, up to its limit.
+        let args = strings(&["-c", "printf abc"]);
+        let read = |limit| dispatch_bytes(Command::new("sh"), &args, &|| false, limit);
+        assert_eq!(read(3).unwrap(), b"abc");
+        assert_eq!(
+            read(2).unwrap_err().to_string(),
+            "action output limit reached"
+        );
     }
 
     /// Ticket 07: a launcher pad asks the Shell extension for its app's windows. None: launch.
