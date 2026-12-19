@@ -107,6 +107,18 @@ jobs:
       - name: Update dependencies
         if: matrix.update
         run: cargo update --verbose
+      # Crates that would come in twice after that update, before it lands (CI's cargo-deny
+      # refuses a second signal-hook; the rest only show here).
+      - name: Duplicate crates (report only)
+        if: matrix.update
+        run: |
+          {
+            echo "### Duplicate crates after cargo update"
+            echo
+            echo '```'
+            cargo tree -d --workspace | grep -E '^[a-z]' | sort -u || echo "none"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Private runtime folder (XDG_RUNTIME_DIR)
         run: |
           dir="$RUNNER_TEMP/xdg-runtime"
