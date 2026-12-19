@@ -55,7 +55,17 @@ Use a MIDI controller and an Xbox controller at the same time if you like.
 
 ## 🚀 Quick start
 
-VibeConsole runs on Linux and needs [mise](https://mise.jdx.dev), which installs the Rust and uv versions pinned in `mise.toml`. It's tested on Fedora with GNOME on Wayland.
+VibeConsole runs on x86-64 Linux. Install the latest release with:
+
+```bash
+curl -fsSL https://github.com/7kim/VibeConsole/releases/latest/download/install.sh | sh
+```
+
+It installs the `.deb` on Debian and Ubuntu, the `.rpm` on Fedora, and the AppImage in `~/.local/bin` elsewhere. It checks the download against the release's `SHA256SUMS` and asks before using sudo. To read it first, download [install.sh](https://github.com/7kim/VibeConsole/releases/latest/download/install.sh) and run `sh install.sh`, or pick a file on the [releases page](https://github.com/7kim/VibeConsole/releases/latest). Run it again to upgrade.
+
+### From source
+
+Building from source needs [mise](https://mise.jdx.dev), which installs the Rust and uv versions pinned in `mise.toml`. It's tested on Fedora with GNOME on Wayland.
 
 ```bash
 sudo dnf install alsa-lib-devel systemd-devel alsa-utils usbutils acl tmux wl-clipboard
@@ -74,7 +84,7 @@ Open **Configure**, press a pad or button, and choose what it does.
 
 - A desktop app with a tray icon and a hints window that shows your controller in 3D, with what each button does.
 - PlayStation 5 DualSense and Steam Deck support.
-- Packages for Linux (AppImage, rpm, deb) and Windows.
+- A Windows build.
 
 ---
 
