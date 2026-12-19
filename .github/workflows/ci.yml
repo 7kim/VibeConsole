@@ -1,4 +1,5 @@
-# VibeConsole CI: format, clippy, build and tests on Linux, and cargo-deny on the dependencies.
+# VibeConsole CI: format, clippy, build and tests on Linux, the PTY smoke check, and cargo-deny on
+# the dependencies.
 #
 # When it runs:
 #   - Every push to any branch, so the 07:03 Dubai improvement branch is checked long before
@@ -104,6 +105,29 @@ jobs:
         run: |
           umask 022
           cargo test --locked --workspace
+
+  pty:
+    name: PTY smoke check
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+      # scripts/check-terminal.py drives the real binary in a PTY with a temp config and fake
+      # lsusb, inside bwrap (no /dev/input, no network, no journal). Ubuntu 24.04 limits the
+      # user namespaces bwrap needs through AppArmor; this throwaway runner lifts that.
+      - name: bubblewrap
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Private runtime folder (XDG_RUNTIME_DIR)
+        run: |
+          dir="$RUNNER_TEMP/xdg-runtime"
+          mkdir -p "$dir"
+          chmod 700 "$dir"
+          echo "XDG_RUNTIME_DIR=$dir" >>"$GITHUB_ENV"
+      - run: python3 scripts/check-terminal.py
 
   deny:
     name: Dependencies (cargo-deny)
