@@ -1653,10 +1653,18 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     let midi = crate::midi::other_devices().unwrap_or_default();
                     let here = KeyboardFree {
                         gamepad: controllers.as_deref().is_ok_and(|p| !p.is_empty()),
-                        button_device: (config.button_devices.iter()).any(|id| {
-                            (devices.as_deref().unwrap_or_default())
-                                .iter()
-                                .any(|d| d.matches(id))
+                        // Connected as its "Button device:" line says: the session takes
+                        // it over (not an identical twin, not the only letter keyboard).
+                        button_devices: std::array::from_fn(|slot| {
+                            (config.button_devices.get(slot)).is_some_and(|id| {
+                                devices.as_deref().is_ok_and(|scanned| {
+                                    vibeconsole_core::button_devices::connection(
+                                        scanned,
+                                        id,
+                                        &config.button_devices,
+                                    ) == Ok(true)
+                                })
+                            })
                         }),
                         akai,
                         midi: &midi,
@@ -1819,8 +1827,9 @@ fn controllers_line(controllers: std::result::Result<&[ControllerConnection], &S
 #[derive(Clone, Copy, Default)]
 struct KeyboardFree<'a> {
     gamepad: bool,
-    /// A saved button device is plugged in.
-    button_device: bool,
+    /// Each saved button device, in `config.button_devices` order (its slot): connected now
+    /// and taken over by the session.
+    button_devices: [bool; vibeconsole_core::button_devices::LIMIT],
     /// The Akai's MIDI port is here.
     akai: bool,
     /// The other MIDI devices connected now, by name.
@@ -1831,14 +1840,21 @@ struct KeyboardFree<'a> {
     speech: bool,
 }
 
+impl KeyboardFree<'_> {
+    /// Some saved button device is connected and taken over.
+    fn any_button_device(&self) -> bool {
+        self.button_devices.contains(&true)
+    }
+}
+
 /// v7.9 ticket 45: whether the user can work without a keyboard, from the saved config and
 /// what is here now (nothing else is guessed). Not ready when a basic is missing, almost when
 /// an extra is, ready otherwise; always the login-screen note. Only Default's assignments
 /// count: a profile's work only while its app is in front. Only a gamepad confirms, cancels
 /// and pauses. An assignment counts only when it can be pressed now: an Xbox one with a
-/// gamepad here, a button device's (ticket 41) with a saved one plugged in, never a key picked
-/// on the user's own keyboard, and a MIDI one when its device is the one the session uses and
-/// is connected.
+/// gamepad here, a button device's (ticket 41) only while its own device (its slot in
+/// `config.button_devices`) is connected, never a key picked on the user's own keyboard, and a
+/// MIDI one when its device is the one the session uses and is connected.
 fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> String {
     use crate::actions::Action;
     use crate::mappings::{ANSWER_CONTEXT, BUTTON_CONTEXT, DEVICE_CONTEXT, gamepad_context};
@@ -1847,7 +1863,15 @@ fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> S
         if gamepad_context(context) || context == ANSWER_CONTEXT {
             here.gamepad
         } else if context == BUTTON_CONTEXT {
-            m.control.channel <= vibeconsole_core::button_devices::KEYBOARD && here.button_device
+            // `Control::key(slot, _)` stores channel = slot + 1, and the slot is the device's
+            // place in `config.button_devices`; slot KEYBOARD is the user's own keyboard, which
+            // never counts. The key counts only while its own device is plugged in. Slot
+            // KEYBOARD has no flag in `button_devices` either; the channel check keeps it out
+            // even if that array grows.
+            m.control.channel <= vibeconsole_core::button_devices::KEYBOARD
+                && (m.control.channel.checked_sub(1))
+                    .and_then(|slot| here.button_devices.get(usize::from(slot)))
+                    .is_some_and(|plugged| *plugged)
         } else if context >= DEVICE_CONTEXT {
             (config
                 .midi_devices
@@ -1855,9 +1879,13 @@ fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> S
             .is_some_and(|name| {
                 config.midi_active.as_ref() == Some(name) && here.midi.contains(name)
             })
+        } else if context < 8 {
+            // The Akai's Programs 1–8, while the session uses the Akai and it is here.
+            config.midi_active.is_none() && here.akai
         } else {
-            // The Akai's Programs 1–8; a legacy context is never reached.
-            context < 8 && config.midi_active.is_none() && here.akai
+            // Legacy contexts 8–16 still load (mapping validation rejects only 17 up to
+            // BUTTON_CONTEXT), but a session never runs one, so they never count.
+            false
         }
     };
     let mapped =
@@ -1873,7 +1901,7 @@ fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> S
     };
     let basics = [
         (
-            gamepad || here.button_device,
+            gamepad || here.any_button_device(),
             "a gamepad or button device",
             "a gamepad or button device",
         ),
@@ -2313,7 +2341,7 @@ mod tests {
         assert!(keyboard_free_line(&other, all).contains(missing), "no Akai");
         let akai = KeyboardFree { akai: true, ..all };
         assert!(keyboard_free_line(&other, akai).starts_with("Keyboard-free: ready:"));
-        // On a button device they count while a saved one is plugged in; a key picked on the
+        // On a button device they count while that device is plugged in; a key picked on the
         // user's own keyboard isn't keyboard-free.
         let mut buttons = config.clone();
         for m in &mut buttons.mappings {
@@ -2327,7 +2355,7 @@ mod tests {
             "button device unplugged"
         );
         let numpad = KeyboardFree {
-            button_device: true,
+            button_devices: [false, false, false, true], // the fourth device's key
             ..all
         };
         assert!(keyboard_free_line(&buttons, numpad).starts_with("Keyboard-free: ready:"));
@@ -2372,7 +2400,7 @@ mod tests {
         let line = keyboard_free_line(
             &Config::default(),
             KeyboardFree {
-                button_device: true,
+                button_devices: [true, false, false, false],
                 ..nothing
             },
         );
@@ -2381,6 +2409,297 @@ mod tests {
                 && line.contains("ready: a gamepad or button device ·"),
             "{line}"
         );
+
+        // Hold to talk and Answer in every kind of context: each counts only when it can be
+        // pressed now. Contexts from core/src/mappings.rs: the Akai's Programs 1–8 (0–7), legacy
+        // 8–16 (17 up to BUTTON_CONTEXT don't load), BUTTON_CONTEXT, ANSWER_CONTEXT, the Xbox
+        // programs and layers, and one per other MIDI device from DEVICE_CONTEXT up.
+        use crate::mappings::{
+            ANSWER_CONTEXT, BUTTON_CONTEXT, DEVICE_CONTEXT, GAMEPAD_CONTEXT, xbox_context,
+        };
+        use vibeconsole_core::button_devices::KEYBOARD;
+        let synths: Vec<String> = (1..=16).map(|n| format!("Synth {n}")).collect();
+        let (first, last) = (&synths[..1], &synths[15..]);
+        let akai = KeyboardFree { akai: true, ..all };
+        let no_pad = KeyboardFree {
+            gamepad: false,
+            ..all
+        };
+        let plugged = |slots: [bool; vibeconsole_core::button_devices::LIMIT]| KeyboardFree {
+            button_devices: slots,
+            ..all
+        };
+        let pad = Control::button(0);
+        let note = Control::note(1, 36).unwrap();
+        let rows = [
+            ("Akai Program 1, Akai here", 0, note, None, akai, true),
+            ("Akai Program 1, no Akai", 0, note, None, all, false),
+            ("Akai Program 8, Akai here", 7, note, None, akai, true),
+            ("Akai Program 8, no Akai", 7, note, None, all, false),
+            (
+                "Akai Program 1, another MIDI device in use",
+                0,
+                note,
+                Some("Synth 1"),
+                KeyboardFree {
+                    midi: first,
+                    ..akai
+                },
+                false,
+            ),
+            (
+                "Akai Program 8, another MIDI device in use",
+                7,
+                note,
+                Some("Synth 1"),
+                KeyboardFree {
+                    midi: first,
+                    ..akai
+                },
+                false,
+            ),
+            ("legacy context 8, Akai here", 8, note, None, akai, false),
+            ("legacy context 16, Akai here", 16, note, None, akai, false),
+            (
+                "first MIDI device, in use and connected",
+                DEVICE_CONTEXT,
+                note,
+                Some("Synth 1"),
+                KeyboardFree { midi: first, ..all },
+                true,
+            ),
+            (
+                "first MIDI device, in use, not connected",
+                DEVICE_CONTEXT,
+                note,
+                Some("Synth 1"),
+                all,
+                false,
+            ),
+            (
+                "first MIDI device, connected, the Akai in use",
+                DEVICE_CONTEXT,
+                note,
+                None,
+                KeyboardFree {
+                    midi: first,
+                    ..akai
+                },
+                false,
+            ),
+            (
+                "last MIDI device, in use and connected",
+                255,
+                note,
+                Some("Synth 16"),
+                KeyboardFree { midi: last, ..all },
+                true,
+            ),
+            (
+                "last MIDI device, in use, not connected",
+                255,
+                note,
+                Some("Synth 16"),
+                all,
+                false,
+            ),
+            (
+                "last MIDI device, connected, another in use",
+                255,
+                note,
+                Some("Synth 1"),
+                KeyboardFree { midi: last, ..all },
+                false,
+            ),
+            (
+                "Xbox Program 1 layer 1, gamepad here",
+                GAMEPAD_CONTEXT,
+                pad,
+                None,
+                all,
+                true,
+            ),
+            (
+                "Xbox Program 1 layer 1, no gamepad",
+                GAMEPAD_CONTEXT,
+                pad,
+                None,
+                no_pad,
+                false,
+            ),
+            (
+                "Xbox Program 8 layer 8, gamepad here",
+                xbox_context(8, 8),
+                pad,
+                None,
+                all,
+                true,
+            ),
+            (
+                "Xbox Program 8 layer 8, no gamepad",
+                xbox_context(8, 8),
+                pad,
+                None,
+                no_pad,
+                false,
+            ),
+            (
+                "answer layer, gamepad here",
+                ANSWER_CONTEXT,
+                pad,
+                None,
+                all,
+                true,
+            ),
+            (
+                "answer layer, no gamepad",
+                ANSWER_CONTEXT,
+                pad,
+                None,
+                no_pad,
+                false,
+            ),
+            (
+                "button device 1, plugged in",
+                BUTTON_CONTEXT,
+                Control::key(0, 30),
+                None,
+                plugged([true, false, false, false]),
+                true,
+            ),
+            (
+                "button device 1, unplugged",
+                BUTTON_CONTEXT,
+                Control::key(0, 30),
+                None,
+                all,
+                false,
+            ),
+            (
+                "button device 1, only device 2 plugged in",
+                BUTTON_CONTEXT,
+                Control::key(0, 30),
+                None,
+                plugged([false, true, false, false]),
+                false,
+            ),
+            (
+                "button device 4, plugged in",
+                BUTTON_CONTEXT,
+                Control::key(3, 30),
+                None,
+                plugged([false, false, false, true]),
+                true,
+            ),
+            (
+                "button device 4, unplugged",
+                BUTTON_CONTEXT,
+                Control::key(3, 30),
+                None,
+                all,
+                false,
+            ),
+            (
+                "button device 4, only device 1 plugged in",
+                BUTTON_CONTEXT,
+                Control::key(3, 30),
+                None,
+                plugged([true, false, false, false]),
+                false,
+            ),
+            (
+                "button device 2, only device 1 plugged in",
+                BUTTON_CONTEXT,
+                Control::key(1, 30),
+                None,
+                plugged([true, false, false, false]),
+                false,
+            ),
+            (
+                "button device 2, only devices 1, 3 and 4 plugged in",
+                BUTTON_CONTEXT,
+                Control::key(1, 30),
+                None,
+                plugged([true, false, true, true]),
+                false,
+            ),
+            (
+                "button device 2, plugged in",
+                BUTTON_CONTEXT,
+                Control::key(1, 30),
+                None,
+                plugged([false, true, false, false]),
+                true,
+            ),
+            (
+                "button device 3, plugged in",
+                BUTTON_CONTEXT,
+                Control::key(2, 30),
+                None,
+                plugged([false, false, true, false]),
+                true,
+            ),
+            (
+                "button device 3, only device 4 plugged in",
+                BUTTON_CONTEXT,
+                Control::key(2, 30),
+                None,
+                plugged([false, false, false, true]),
+                false,
+            ),
+            (
+                "own keyboard, every device plugged in",
+                BUTTON_CONTEXT,
+                Control::key(KEYBOARD, 30),
+                None,
+                plugged([true; 4]),
+                false,
+            ),
+            (
+                "own keyboard, nothing plugged in",
+                BUTTON_CONTEXT,
+                Control::key(KEYBOARD, 30),
+                None,
+                all,
+                false,
+            ),
+            (
+                "Xbox Program 2 layer 3, gamepad here",
+                xbox_context(2, 3),
+                pad,
+                None,
+                all,
+                true,
+            ),
+        ];
+        let missing_items = |line: &str| -> Vec<String> {
+            line.split_once("missing: ")
+                .map(|(_, rest)| rest.split(" · ready: ").next().unwrap_or_default())
+                .map(|list| list.split(" · ").map(str::to_owned).collect())
+                .unwrap_or_default()
+        };
+        let mut wrong = Vec::new();
+        for (name, context, control, active, here, counts) in rows {
+            let mut table = config.clone();
+            table.midi_devices = synths.clone();
+            table.midi_active = active.map(str::to_owned);
+            for m in &mut table.mappings {
+                if matches!(m.action, Action::HoldToTalk | Action::Answer) {
+                    m.context = context;
+                    m.control = control;
+                }
+            }
+            let line = keyboard_free_line(&table, here);
+            let missing = missing_items(&line);
+            for item in ["Hold to talk", "answer agents"] {
+                // "Hold to talk (the dictation app isn't running)" is missing too.
+                if missing.iter().any(|m| m.starts_with(item)) == counts {
+                    let should = if counts { "count" } else { "not count" };
+                    wrong.push(format!("{name}: {item} should {should}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// v7.9 ticket 106: doctor names the dictation app and whether it's running.
