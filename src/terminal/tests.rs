@@ -10128,6 +10128,106 @@ fn configure_adds_a_numpad_and_learns_seven() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v7.9 ticket 333: every row of Configure's menu fits, with or without an added button
+/// device, down to the 24 rows below which it scrolls.
+#[test]
+fn every_configure_row_shows_at_every_size() {
+    let (dir, mut ui, _ran, _) = configure_session("configure-rows");
+    for added in [false, true] {
+        if added {
+            let pad =
+                vibeconsole_core::button_devices::stand_in::Fixture::new("P", "u", "e", false);
+            ui.approved_buttons = vec![pad.identity];
+        }
+        for (width, height) in [(120, 27), (120, 24), (60, 27), (60, 26), (60, 25), (60, 24)] {
+            ui.script = Some(Play {
+                size: Some((width, height)),
+                steps: [Step::Key(Key::Escape)].into(),
+                ..Default::default()
+            });
+            assert_eq!(configure_choice(&mut ui).unwrap(), None);
+            let screen = ui.script.as_ref().unwrap().screens[0].clone();
+            let mut rows = vec!["Learn a pad", "Learn an Xbox", "Edit saved", "Remove saved"];
+            rows.extend(["Finish", "Learn a key on your", "Add a numpad"]);
+            rows.extend(added.then_some("Learn a numpad"));
+            for row in rows {
+                assert!(
+                    screen.contains(row),
+                    "{row}, {width}x{height}, {added}:\n{screen}"
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v7.9 ticket 333: Configure learns a key on the user's own keyboard, without grabbing it,
+/// and maps it; a key the menus need is refused, and one used for typing asks first.
+#[test]
+fn configure_learns_a_key_on_your_own_keyboard() {
+    use evdev::KeyCode;
+    use vibeconsole_core::button_devices::{KEYBOARD, stand_in::Fixture};
+    let (dir, mut ui, _ran, _) = configure_session("own-keyboard");
+    let path = dir.join("mappings.tsv");
+    let keyboard = Fixture::new("Keyboard", "usb", "kbd", true);
+    let opening = keyboard.clone();
+    ui.button_source = Box::new(move || Ok(vec![opening.open()]));
+    let press = |key| Step::DeviceTap(keyboard.clone(), key);
+    let mut steps = vec![Step::Key(Key::Up), Step::Key(Key::Up)];
+    steps.extend([
+        Step::Key(Key::Enter),
+        press(KeyCode::KEY_TAB),
+        Step::Key(Key::Enter),
+    ]);
+    steps.extend([Step::Key(Key::Up), Step::Key(Key::Up)]);
+    steps.extend([
+        Step::Key(Key::Enter),
+        press(KeyCode::KEY_A),
+        Step::Key(Key::Enter),
+    ]);
+    steps.extend([Step::Key(Key::Up), Step::Key(Key::Up)]);
+    steps.extend([
+        Step::Key(Key::Enter),
+        press(KeyCode::KEY_KP7),
+        Step::Key(Key::Enter),
+    ]);
+    // Music & Sound, Output mute, fire when, save.
+    steps.extend([Key::Down, Key::Down, Key::Enter, Key::Down, Key::Down].map(Step::Key));
+    steps.extend([Key::Enter, Key::Enter, Key::Enter, Key::Escape].map(Step::Key));
+    ui.script = Some(Play {
+        focus: Some(ui.own_title.clone()),
+        steps: steps.into(),
+        ..Default::default()
+    });
+    let mut current = mappings::load_config(&path).unwrap().mappings;
+    ui.configure(&path, &mut current).unwrap();
+    let screens = ui.script.as_ref().unwrap().screens.join("\n----\n");
+    assert!(
+        screens.contains("> Learn a key on your keyboard"),
+        "{screens}"
+    );
+    assert!(
+        screens.contains("Keyboard Tab can't be picked"),
+        "{screens}"
+    );
+    assert!(
+        screens.contains("Keyboard A is a key you type with"),
+        "{screens}"
+    );
+    assert!(
+        screens.contains("Keyboard Numpad 7: which gesture?"),
+        "{screens}"
+    );
+    let saved = mappings::load_config(&path).unwrap();
+    assert_eq!(mappings::picked_keys(&saved), [71], "{screens}");
+    assert!(
+        (saved.mappings.iter()).any(|m| m.control == Control::key(KEYBOARD, 71)
+            && m.action == crate::actions::Action::OutputMute)
+    );
+    assert!(keyboard.transitions().is_empty(), "never taken over");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.9 ticket 41: a button-device key is learned with its gesture and saved beside every
 /// program, in Default only.
 #[test]
@@ -21427,6 +21527,157 @@ fn button_key_releases_on_unplug_and_fires_on_first_fresh_press() {
     again.key(KeyCode::KEY_KP7, true);
     ui.poll_button_devices().unwrap();
     assert_eq!(shifts(&ui), 3, "keys fire without a verified MIDI program");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v7.9 ticket 333: the window extension is asked for only the picked keys; their presses fire
+/// their mappings; the desktop gets them back on pause, and a lost catch is made again.
+#[test]
+fn picked_keyboard_keys_fire_and_go_back_to_the_desktop_on_pause_and_when_lost() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use vibeconsole_core::button_devices::KEYBOARD;
+
+    let (dir, mut ui, _, _) = configure_session("keyboard-keys");
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    let key = Control::key(KEYBOARD, 71);
+    (config.mappings).push(Mapping::new(key, "Shift", "hold").unwrap());
+    mappings::save_config(&ui.path, &config).unwrap();
+    ui.context_verified = true;
+    ui.picked_keys = mappings::picked_keys(&config);
+    ui.reload_keyboard().unwrap();
+    // The extension's ends of the sockets, with the keys each was asked for.
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(Vec<u16>, UnixStream)>::new()));
+    let extension = std::rc::Rc::clone(&asked);
+    // Whether the key is down, as the keyboard itself says.
+    let held = std::rc::Rc::new(std::cell::Cell::new(true));
+    let keyboard = std::rc::Rc::clone(&held);
+    ui.catch_keys = Box::new(move |keys| {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        extension.borrow_mut().push((keys.to_vec(), theirs));
+        let keyboard = std::rc::Rc::clone(&keyboard);
+        let is_down = Box::new(move |_: &str, _| keyboard.get());
+        crate::keyboard_keys::Caught::new(keys, keys, ours, is_down)
+    });
+    let says = |line: &[u8]| {
+        asked
+            .borrow_mut()
+            .last_mut()
+            .unwrap()
+            .1
+            .write_all(line)
+            .unwrap()
+    };
+    let given_back = || {
+        let (_, mut end) = asked.borrow_mut().pop().unwrap();
+        end.set_nonblocking(true).unwrap();
+        matches!(end.read(&mut [0; 8]), Ok(0))
+    };
+    let shift_up = |ui: &Terminal| {
+        ui.output.as_ref().unwrap().recorded.last() == Some(&(evdev::KeyCode::KEY_LEFTSHIFT, false))
+    };
+
+    // Another program saved a mapping for F9: until the reload that runs it, F9 types.
+    ui.picked_keys = vec![67, 71];
+    ui.poll_keyboard_keys().unwrap();
+    assert_eq!(
+        asked.borrow()[0].0,
+        [71],
+        "only the running keyboard's keys"
+    );
+    says(b"71 -\n");
+    ui.poll_keyboard_keys().unwrap();
+    assert_eq!(shifts(&ui), 1, "the key fires its mapping");
+    ui.poll_keyboard_keys().unwrap();
+    assert!(!shift_up(&ui), "held while the key is down");
+    held.set(false); // with Shift down, so GNOME says nothing
+    ui.poll_keyboard_keys().unwrap();
+    assert!(shift_up(&ui), "let go: never stuck");
+    held.set(true);
+    says(b"71 -\n");
+    ui.poll_keyboard_keys().unwrap();
+    assert_eq!(shifts(&ui), 2);
+    says(b"71 -\n"); // waiting when a transition comes
+    ui.release_all().unwrap();
+    assert!(shift_up(&ui));
+    ui.poll_keyboard_keys().unwrap();
+    assert_eq!(shifts(&ui), 2, "nothing queued before a transition replays");
+    held.set(false);
+    ui.poll_keyboard_keys().unwrap();
+    held.set(true);
+
+    // The screen lock turns the extension off: what the key held is released, the session
+    // runs on, and the keys are caught again later.
+    says(b"71 -\n");
+    ui.poll_keyboard_keys().unwrap();
+    assert_eq!(shifts(&ui), 3);
+    asked.borrow_mut().clear();
+    ui.poll_keyboard_keys().unwrap();
+    assert!(shift_up(&ui) && ui.wanted_run && ui.caught.is_none());
+    ui.poll_keyboard_keys().unwrap();
+    assert!(asked.borrow().is_empty(), "not asked again at once");
+    ui.catch_at = None; // two seconds later
+    ui.poll_keyboard_keys().unwrap();
+    assert_eq!(asked.borrow().len(), 1);
+
+    ui.pause("test").unwrap();
+    assert!(given_back(), "pause gives the keys back at once");
+    ui.poll_keyboard_keys().unwrap();
+    assert!(asked.borrow().is_empty(), "paused: nothing is caught");
+
+    // Without the extension the session runs on and says why, once.
+    ui.wanted_run = true;
+    ui.suspended = false;
+    ui.catch_keys = Box::new(|_| {
+        std::thread::sleep(Duration::from_millis(300)); // GNOME Shell answers slowly
+        Err("the window extension isn't running".into())
+    });
+    ui.poll_keyboard_keys().unwrap();
+    assert!(
+        ui.notice.contains("window extension isn't running"),
+        "{}",
+        ui.notice
+    );
+    let wait = ui.catch_at.unwrap() - Instant::now();
+    assert!(
+        wait > Duration::from_millis(2500),
+        "then it is asked less often: {wait:?}"
+    );
+    ui.catch_at = None;
+    let (ours, _extension) = UnixStream::pair().unwrap();
+    let mut ours = Some(ours);
+    ui.catch_keys = Box::new(move |keys| {
+        let ours = ours.take().ok_or("the window extension isn't running")?;
+        crate::keyboard_keys::Caught::new(keys, keys, ours, Box::new(|_, _| false))
+    });
+    ui.poll_keyboard_keys().unwrap();
+    assert!(
+        ui.caught.is_some() && ui.notice.is_empty(),
+        "caught again: {}",
+        ui.notice
+    );
+    ui.caught = None;
+    ui.catch_at = None;
+    ui.poll_keyboard_keys().unwrap();
+    ui.notice.clear();
+    ui.catch_at = None;
+    ui.poll_keyboard_keys().unwrap();
+    assert!(ui.notice.is_empty() && ui.wanted_run);
+
+    // With no verified MIDI program and no other device, Run still runs the picked keys.
+    ui.context_verified = false;
+    ui.output = None;
+    ui.at_menu = true;
+    ui.gamepad_only(false).unwrap();
+    assert!(ui.notice.contains("picked keys"), "{}", ui.notice);
+    ui.catch_at = None;
+    ui.catch_said.clear(); // a failure is said once
+    ui.poll_keyboard_keys().unwrap();
+    assert!(
+        ui.notice.contains("isn't running"),
+        "asked for: {}",
+        ui.notice
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

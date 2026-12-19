@@ -296,6 +296,11 @@ impl Keyboard {
         result
     }
 
+    /// The controls this keyboard has mappings for.
+    pub fn controls(&self) -> impl Iterator<Item = Control> + '_ {
+        self.assignments.iter().map(|a| a.control)
+    }
+
     pub fn replace(&mut self, mappings: &[Mapping]) -> Result<()> {
         if self.running || !self.held.is_empty() {
             return Err("validation: pause and release keys before editing mappings".into());
@@ -452,6 +457,9 @@ impl Keyboard {
     }
 }
 
+/// What the desktop sees VibeConsole's own keyboard as.
+pub(crate) const OUTPUT_NAME: &str = "VibeConsole virtual keyboard";
+
 fn create_output() -> Result<VirtualDevice> {
     // Advertise a standard keyboard range so modifier-only mappings are classified as keyboards.
     let mut supported = AttributeSet::<KeyCode>::new();
@@ -463,12 +471,7 @@ fn create_output() -> Result<VirtualDevice> {
         supported.insert(media.key());
     }
     let output = VirtualDevice::builder()
-        .and_then(|builder| {
-            builder
-                .name("VibeConsole virtual keyboard")
-                .with_keys(&supported)?
-                .build()
-        })
+        .and_then(|builder| builder.name(OUTPUT_NAME).with_keys(&supported)?.build())
         .map_err(|error| {
             format!(
                 "cannot create keyboard through /dev/uinput: {error}; see README.md for permissions"

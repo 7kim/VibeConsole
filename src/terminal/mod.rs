@@ -411,6 +411,11 @@ trait Devices {
     fn learn_key(&mut self) -> Result<Option<Control>> {
         self.learn()
     }
+    /// v7.9 ticket 333: "Learn a key on your keyboard": a key pressed and let go on the user's
+    /// own keyboard.
+    fn learn_keyboard_key(&mut self) -> Result<Option<Control>> {
+        self.learn()
+    }
     /// v7.8 ticket 23: the layer buttons (Xbox tuning; LB for layer 2 by default; v7.9 ticket
     /// 11: index 0 for layer 2 up to index 6 for layer 8), as `gamepad::BUTTONS` indexes.
     fn layer_buttons(&self) -> Vec<u8> {
@@ -685,6 +690,14 @@ struct Terminal {
     button_devices: vibeconsole_core::button_devices::Owned,
     approved_buttons: Vec<vibeconsole_core::button_devices::Identity>,
     button_scan_at: Option<Instant>,
+    /// v7.9 ticket 333: the keys picked on the user's own keyboard (the saved config's), and
+    /// the window extension catching them while running. `catch_at`: the next try.
+    picked_keys: Vec<u16>,
+    catch_keys: crate::keyboard_keys::Catch,
+    caught: Option<crate::keyboard_keys::Caught>,
+    catch_at: Option<Instant>,
+    /// What the last try said, so the same reason isn't announced every two seconds.
+    catch_said: String,
     /// Detect's saved Xbox labels, refreshed before a frame is drawn.
     detect_xbox: Option<DetectXbox>,
     /// The controller's Xbox button light (v7 ticket 64): steady while running, slow blink
@@ -2231,6 +2244,15 @@ impl Terminal {
             approved_buttons: mappings::read_config(path)
                 .map_or_else(|_| Vec::new(), |c| c.button_devices),
             button_scan_at: None,
+            picked_keys: mappings::read_config(path)
+                .map_or_else(|_| Vec::new(), |c| mappings::picked_keys(&c)),
+            #[cfg(not(test))]
+            catch_keys: Box::new(crate::keyboard_keys::catch),
+            #[cfg(test)]
+            catch_keys: Box::new(|_| Err("no window extension in a test".into())),
+            caught: None,
+            catch_at: None,
+            catch_said: String::new(),
             detect_xbox: None,
             button_light: None,
             headset_audio: None,
@@ -4718,9 +4740,11 @@ impl Terminal {
     fn refresh_agent_states(&mut self) {
         let Ok(config) = mappings::load_config(&self.path) else {
             self.approved_buttons.clear();
+            self.picked_keys.clear();
             return;
         };
         self.approved_buttons.clone_from(&config.button_devices);
+        self.picked_keys = mappings::picked_keys(&config);
         let before = self.alert_states();
         self.speaker.set_switches(config.look.spoken.clone());
         self.lights
@@ -5541,6 +5565,8 @@ impl Terminal {
         self.cancel_dictation(); // v7.9 ticket 106: after the held keys are let go
         self.button_devices.clear();
         self.button_scan_at = None;
+        self.caught = None; // the desktop gets the picked keys back
+        self.catch_at = None;
         self.cancel_actions();
         let settings = match self.resolver.as_mut().map(|r| r.clear()) {
             Some(Ok(settings)) => settings,
@@ -5694,7 +5720,7 @@ impl Terminal {
         self.guide.cancel();
         self.taps.cancel();
         self.button_combos.cancel_at(self.clock.now());
-        self.button_devices.discard(); // v7.9 ticket 41: keys queued before this never fire
+        self.discard_keys(); // v7.9 ticket 41: keys queued before this never fire
         self.layer_tap_press = None;
         if let Some(pad) = &mut self.gamepad {
             pad.cancel_trigger_pulls();
@@ -6640,7 +6666,7 @@ impl Terminal {
             all.extend(self.xbox_layout()?);
         }
         // v7.9 ticket 41: the added button devices' keys, beside whichever MIDI program.
-        if !self.approved_buttons.is_empty() {
+        if !self.approved_buttons.is_empty() || !self.picked_keys.is_empty() {
             let config = mappings::load_config(&self.path)?;
             all.extend(
                 (config.mappings.into_iter()).filter(|m| m.context == mappings::BUTTON_CONTEXT),
@@ -7161,7 +7187,7 @@ impl Terminal {
     fn reload_keyboard(&mut self) -> Result<()> {
         self.layer_tap_press = None;
         self.button_combos.cancel_at(self.clock.now());
-        self.button_devices.discard();
+        self.discard_keys();
         self.refuse_control_socket("session is transitioning");
         self.refresh_xbox_status();
         if let Some(pad) = &mut self.gamepad {
@@ -7762,7 +7788,7 @@ impl Terminal {
     fn gamepad_only(&mut self, connected: bool) -> Result<()> {
         let idle = self.output.is_none() || self.suspended;
         // v7.9 ticket 41: taken-over button devices run on their own as well.
-        let keys = !self.button_devices.is_empty();
+        let keys = !self.button_devices.is_empty() || !self.picked_keys.is_empty();
         if !((connected || keys) && idle && self.wanted_run && self.at_menu)
             || self.context_verified
             || self.dictation.pending()
@@ -7786,7 +7812,7 @@ impl Terminal {
         self.suspended = false;
         // v7.7 ticket 265: keep why the pads wait (e.g. ticket 253's recovery hint), once.
         const ALONE: &str = "No verified MIDI program: the Xbox controller runs on its own; pads wait for their program.";
-        const KEYS: &str = "No verified MIDI program: button devices run on their own; pads wait for their program.";
+        const KEYS: &str = "No verified MIDI program: picked keys and button devices run on their own; pads wait for their program.";
         let alone = if connected { ALONE } else { KEYS };
         let why = self
             .notice
@@ -7802,14 +7828,117 @@ impl Terminal {
         };
         Ok(())
     }
-    fn poll_button_devices(&mut self) -> Result<()> {
-        // An unverified Akai keeps its mappings inactive, but other devices can run.
-        let running = self.wanted_run
+    /// Whether button devices and picked keys are controls now. An unverified Akai keeps its
+    /// mappings inactive, but other devices can run.
+    fn keys_run(&self) -> bool {
+        self.wanted_run
             && !self.dictation.pending()
             && !self.detecting
             && !self.configuring
-            && (!self.suspended || (self.at_menu && !self.context_verified));
-        if !running || self.approved_buttons.is_empty() {
+            && (!self.suspended || (self.at_menu && !self.context_verified))
+    }
+
+    /// A transition drops whatever key was pressed before it.
+    fn discard_keys(&mut self) {
+        self.button_devices.discard();
+        if let Some(caught) = &mut self.caught {
+            // An error or a closed socket shows again at the next poll.
+            let _ = caught.drain();
+        }
+    }
+
+    /// v7.9 ticket 333: gives the picked keys back to the desktop, releasing what they hold.
+    fn give_keys_back(&mut self) -> Result<()> {
+        if self.caught.take().is_some() {
+            self.release_all()?;
+        }
+        Ok(())
+    }
+
+    /// v7.9 ticket 333: while running, the window extension catches the picked keys and their
+    /// presses run like a button device's. A refused or lost catch never pauses the session:
+    /// the keys type as usual, the notice says why, and it is tried again every two seconds
+    /// (the screen lock turns the extension off and on).
+    fn poll_keyboard_keys(&mut self) -> Result<()> {
+        // The running keyboard's keys: one another program just saved waits for the reload that
+        // gives it its mapping.
+        let keys = (self.output.as_ref()).map_or_else(Vec::new, |output| {
+            mappings::picked_keys_of(output.keyboard.controls())
+        });
+        if !self.keys_run() || keys.is_empty() {
+            self.catch_at = None;
+            self.catch_said.clear();
+            return self.give_keys_back();
+        }
+        if (self.caught.as_ref()).is_some_and(|caught| caught.asked != keys) {
+            self.give_keys_back()?;
+            self.catch_at = None;
+        }
+        let Some(caught) = &mut self.caught else {
+            if (self.catch_at).is_some_and(|at| Instant::now() < at) {
+                return Ok(());
+            }
+            let started = Instant::now();
+            let caught = (self.catch_keys)(&keys);
+            // The call waits for GNOME Shell: the slower it answers, the longer until the next.
+            self.catch_at =
+                Some(Instant::now() + Duration::from_secs(2).max(started.elapsed() * 10));
+            let said = match caught {
+                Ok(caught) => {
+                    let names = (caught.refused.iter())
+                        .map(|&key| vibeconsole_core::button_devices::key_name(key))
+                        .collect::<Vec<_>>();
+                    self.caught = Some(caught);
+                    match names.is_empty() {
+                        true => String::new(),
+                        false => format!(
+                            "Keyboard keys: {} unavailable: another desktop shortcut has it.",
+                            names.join(", ")
+                        ),
+                    }
+                }
+                Err(error) => format!("Keyboard keys: unavailable: {error}. They type as usual."),
+            };
+            if said != self.catch_said {
+                if !said.is_empty() || self.notice == self.catch_said {
+                    self.notice.clone_from(&said); // caught again: what it said is over
+                }
+                self.catch_said = said;
+            }
+            return Ok(());
+        };
+        match caught.drain() {
+            Ok(Some(keys)) => {
+                let slot = vibeconsole_core::button_devices::KEYBOARD;
+                self.fire_keys(keys.into_iter().map(|(code, down)| (slot, code, down)))
+            }
+            Ok(None) => self.give_keys_back(),
+            Err(error) => {
+                self.give_keys_back()?;
+                self.notice = format!("Keyboard keys: {error}");
+                Ok(())
+            }
+        }
+    }
+
+    fn fire_keys(&mut self, keys: impl IntoIterator<Item = (u8, u16, bool)>) -> Result<()> {
+        for (slot, code, down) in keys {
+            let key = Control::key(slot, code);
+            let event = match down {
+                true => Event::Press(key),
+                false => Event::Release(key, crate::ReleaseType::ButtonUp),
+            };
+            let cleared = self.button_combos.cleared_at();
+            self.key_event(event)?;
+            if self.button_combos.cleared_at() != cleared {
+                break; // a transition drops the rest of the batch
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_button_devices(&mut self) -> Result<()> {
+        if !self.keys_run() || self.approved_buttons.is_empty() {
             if !self.button_devices.is_empty() {
                 let released = self.release_all();
                 self.button_devices.clear();
@@ -7849,20 +7978,7 @@ impl Terminal {
                 self.pause("button device input failed")?;
                 self.error = format!("button device: {error}");
             }
-            Ok(keys) if !moved => {
-                for (slot, code, down) in keys {
-                    let key = Control::key(slot, code);
-                    let event = match down {
-                        true => Event::Press(key),
-                        false => Event::Release(key, crate::ReleaseType::ButtonUp),
-                    };
-                    let cleared = self.button_combos.cleared_at();
-                    self.key_event(event)?;
-                    if self.button_combos.cleared_at() != cleared {
-                        break; // a transition drops the rest of the batch
-                    }
-                }
-            }
+            Ok(keys) if !moved => self.fire_keys(keys)?,
             Ok(_) => {}
         }
         Ok(())
@@ -7925,6 +8041,31 @@ impl Terminal {
                     None if down => pressed = Some(key),
                     // Given back only once it is up, so its release never reaches the desktop.
                     Some(first) if first == key && !down => return Ok(Some(key)),
+                    _ => {}
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// v7.9 ticket 333: reads the user's own keyboard until one key is pressed and let go.
+    /// Nothing is grabbed or caught here. Esc, losing focus or 45 seconds cancels.
+    fn pick_keyboard_key(&mut self) -> Result<Option<u16>> {
+        let mut boards = vibeconsole_core::button_devices::Keyboards::new((self.button_source)()?)?;
+        self.draw(
+            "Learn a key on your keyboard\nPress the key. While VibeConsole runs, that key alone does only what you map;\nwith Ctrl, Shift, Alt or Super it types as usual. Esc cancels.",
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut pressed = None;
+        while Instant::now() < deadline {
+            // The typed character also reaches this terminal: read and dropped here.
+            if self.key()? == Some(Key::Escape) || self.terminal_focus == Some(false) {
+                return Ok(None);
+            }
+            for (code, down) in boards.poll()? {
+                match pressed {
+                    None if down => pressed = Some(code),
+                    Some(first) if first == code && !down => return Ok(Some(code)),
                     _ => {}
                 }
             }
@@ -10101,9 +10242,11 @@ impl Terminal {
             self.seen_saves = saves;
             if let Ok(config) = mappings::load_config(&self.path) {
                 self.approved_buttons.clone_from(&config.button_devices);
+                self.picked_keys = mappings::picked_keys(&config);
                 self.refresh_hints(&config);
             } else {
                 self.approved_buttons.clear();
+                self.picked_keys.clear();
             }
         }
         if self.status_at.elapsed() >= STATUS_EVERY {
@@ -10361,6 +10504,7 @@ impl Terminal {
         })?;
         self.voice_draining = false;
         self.poll_button_devices()?;
+        self.poll_keyboard_keys()?;
         self.poll_control_socket();
         Ok(())
     }
@@ -11393,6 +11537,34 @@ impl Devices for Terminal {
     }
     fn learn_key(&mut self) -> Result<Option<Control>> {
         self.detecting(Terminal::learn_device_key)
+    }
+    fn learn_keyboard_key(&mut self) -> Result<Option<Control>> {
+        use vibeconsole_core::button_devices::{KEYBOARD, types_text, unpickable};
+        let picked = self.detecting(Terminal::pick_keyboard_key);
+        // The same presses were also delivered by the desktop to this tty.
+        // SAFETY: stdin is the borrowed tty; discard pending input only.
+        if self.original.is_some() {
+            unsafe { libc::tcflush(0, libc::TCIFLUSH) };
+        }
+        let Some(code) = picked? else {
+            return Ok(None);
+        };
+        let key = Control::key(KEYBOARD, code);
+        if let Some(why) = unpickable(code) {
+            let text = format!("{} can't be picked: {why}.", key.label());
+            choose(self, &text, &strings(&["Back"]))?;
+            return Ok(None);
+        }
+        if types_text(code) && !self.picked_keys.contains(&code) {
+            let text = format!(
+                "{} is a key you type with. While VibeConsole runs you can't type it on its own.",
+                key.label()
+            );
+            if choose(self, &text, &strings(&["Back", "Pick it anyway"]))? != Some(1) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(key))
     }
     fn record(&mut self) -> Result<Vec<crate::actions::Step>> {
         self.detecting(|ui| {
@@ -21275,6 +21447,7 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
         "Edit saved assignment",
         "Remove saved assignment",
         "Finish",
+        "Learn a key on your keyboard",
         "Add a numpad or button device",
         "Learn a numpad or button key",
     ];
@@ -21298,7 +21471,7 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
         if ui.height() < 21 {
             let visible = ui.height().saturating_sub(10).max(1);
             if cursor == 0 && visible < count {
-                rows[0].push_str(" · ↑ numpad");
+                rows[0].push_str(" · ↑ keyboard, numpad");
             }
             let first = cursor.saturating_sub(visible - 1);
             rows.extend((first..count).take(visible).map(item));
@@ -21315,14 +21488,14 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
                 ("MIDI keyboard".into(), "Saved assignments".into()),
                 (item(0), item(5)),
                 (item(1), item(6)),
-                (item(2), String::new()),
-                (item(3), String::new()),
+                (item(2), "── Your keyboard ──".into()),
+                (item(3), item(8)),
                 ("── Xbox controller ──".into(), String::new()),
                 (item(4), String::new()),
                 if added {
-                    (item(9), item(8))
+                    (item(10), item(9))
                 } else {
-                    (item(8), String::new())
+                    (item(9), String::new())
                 },
             ] {
                 rows.push(format!(
@@ -21333,14 +21506,16 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
             }
             rows.push(format!("╰{}╯   ╰{}╯", border(left), border(right)));
         } else {
-            if ui.height() >= 22 + usize::from(added) {
+            if ui.height() >= 23 + usize::from(added) {
                 rows.push("MIDI keyboard".into());
             }
             rows.extend((0..4).map(item));
-            rows.push("─ Xbox controller ─".into());
+            if ui.height() >= 21 + usize::from(added) {
+                rows.push("─ Xbox controller ─".into());
+            }
             rows.push(item(4));
             rows.extend((8..count).map(item));
-            if !added || ui.height() >= 22 {
+            if ui.height() >= 22 + usize::from(added) {
                 rows.push("─ Saved assignments ─".into());
             }
             rows.extend((5..7).map(item));
@@ -22934,7 +23109,7 @@ fn settle(
             Message::Button => 4,
             Message::Key(_) => {
                 return Err(format!(
-                    "validation: {name}: use Learn a numpad or button key for a button device"
+                    "validation: {name}: use Learn a key on your keyboard, or Learn a numpad or button key for a button device"
                 )
                 .into());
             }
@@ -22978,9 +23153,17 @@ fn settle(
 
 /// v7.9 ticket 41: a button-device key and its gesture: its press, hold, double-tap, or a
 /// combo with another key on the same device. None: cancelled.
-fn learn_key_target(ui: &mut impl Ui, current: &[Mapping]) -> Result<Option<Control>> {
+fn learn_key_target<U: Ui>(
+    ui: &mut U,
+    current: &[Mapping],
+    own_keyboard: bool,
+) -> Result<Option<Control>> {
     use crate::gamepad::{Press, with_press};
-    let Some(key) = ui.learn_key()? else {
+    let learn = |ui: &mut U| match own_keyboard {
+        true => ui.learn_keyboard_key(),
+        false => ui.learn_key(),
+    };
+    let Some(key) = learn(ui)? else {
         return Ok(None);
     };
     let now = |control| {
@@ -23003,7 +23186,7 @@ fn learn_key_target(ui: &mut impl Ui, current: &[Mapping]) -> Result<Option<Cont
         Some(1) => Some(with_press(key, Press::Hold)),
         Some(2) => Some(with_press(key, Press::Double)),
         Some(_) => {
-            let Some(other) = ui.learn_key()? else {
+            let Some(other) = learn(ui)? else {
                 return Ok(None);
             };
             let combo = crate::gamepad::button_combo(key, other);
@@ -23576,19 +23759,19 @@ fn configure_steps(
             page = target.page;
             motion = target.motion;
             Some((target.control, target.context))
-        } else if matches!(page, 8 | 9) {
+        } else if matches!(page, 8..=10) {
             if profile.is_some() {
                 choose(
                     ui,
-                    "Button-device keys are set in Default only.",
+                    "Keyboard and button-device keys are set in Default only.",
                     &strings(&["Back"]),
                 )?;
                 continue;
             }
-            if page == 8 && !ui.enroll_button_device(path)? {
+            if page == 9 && !ui.enroll_button_device(path)? {
                 continue;
             }
-            let Some(control) = learn_key_target(ui, current)? else {
+            let Some(control) = learn_key_target(ui, current, page == 8)? else {
                 continue;
             };
             Some((control, mappings::BUTTON_CONTEXT))
@@ -24900,7 +25083,9 @@ fn dispatch_menu(
         0 => ui.configure(path, current),
         // v7.7 ticket 204: the key, the click, or Find's /pause that did it.
         1 if ui.wanted_run => ui.pause_by(opened_by),
-        1 if !ui.context_verified && !ui.approved_buttons.is_empty() => {
+        1 if !ui.context_verified
+            && !(ui.approved_buttons.is_empty() && ui.picked_keys.is_empty()) =>
+        {
             ui.wanted_run = true;
             Ok(())
         }

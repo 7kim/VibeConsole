@@ -63,29 +63,36 @@ pub struct Server {
     refusing: Option<&'static str>,
 }
 
+/// Makes sure the runtime folder `dir` is there and only this user can write to it; returns
+/// the user's id.
+pub fn private_dir(dir: &Path) -> Result<u32> {
+    let runtime = dir
+        .parent()
+        .filter(|p| p.is_absolute())
+        .ok_or("invalid runtime directory")?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let parent = fs::symlink_metadata(runtime)?;
+    if !parent.is_dir() || parent.uid() != uid || parent.mode() & 0o077 != 0 {
+        return Err("XDG_RUNTIME_DIR must be a private directory owned by this user".into());
+    }
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+        return Err(
+            "VibeConsole runtime directory must be owned and writable only by this user".into(),
+        );
+    }
+    Ok(uid)
+}
+
 impl Server {
     pub fn bind(dir: &Path) -> Result<Self> {
-        let runtime = dir
-            .parent()
-            .filter(|p| p.is_absolute())
-            .ok_or("invalid runtime directory")?;
-        // SAFETY: geteuid has no preconditions.
-        let uid = unsafe { libc::geteuid() };
-        let parent = fs::symlink_metadata(runtime)?;
-        if !parent.is_dir() || parent.uid() != uid || parent.mode() & 0o077 != 0 {
-            return Err("XDG_RUNTIME_DIR must be a private directory owned by this user".into());
-        }
-        match DirBuilder::new().mode(0o700).create(dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        }
-        let meta = fs::symlink_metadata(dir)?;
-        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
-            return Err(
-                "VibeConsole runtime directory must be owned and writable only by this user".into(),
-            );
-        }
+        let uid = private_dir(dir)?;
         let path = dir.join("control.sock");
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_socket() && meta.uid() == uid => {

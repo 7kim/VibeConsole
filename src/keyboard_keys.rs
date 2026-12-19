@@ -1,0 +1,276 @@
+//! v7.9 ticket 333: keys picked on the user's own keyboard. The window extension catches only
+//! those keys and sends each press over a socket of this session's, so the keyboard is never taken
+//! over. The release is read from the keyboard itself: GNOME doesn't report it when Ctrl or
+//! Shift is down by then, and a held key would stick. The extension lets go when the socket closes: on pause, quit
+//! and error, and also when VibeConsole crashes.
+use crate::Result;
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+
+/// The picked keys being caught. Dropping it gives them back.
+pub struct Caught {
+    /// The keys asked for, and those another shortcut already has.
+    pub asked: Vec<u16>,
+    pub refused: Vec<u16>,
+    stream: UnixStream,
+    pending: Vec<u8>,
+    /// The keys down, with the input device each was pressed on.
+    down: HashMap<u16, String>,
+    /// Whether a key is down on an input device now; a device that can't be read has none
+    /// down, so its presses are taps.
+    is_down: IsDown,
+}
+
+pub type IsDown = Box<dyn FnMut(&str, u16) -> bool>;
+
+/// Reads the real input devices. Each stays open while keys are caught: closing one waits on
+/// the kernel, too long for the session's loop.
+fn on_device() -> IsDown {
+    let mut open = HashMap::<String, evdev::Device>::new();
+    Box::new(move |node, key| {
+        if !open.contains_key(node) {
+            match evdev::Device::open(node) {
+                Ok(device) => open.insert(node.into(), device),
+                Err(_) => return false,
+            };
+        }
+        match open[node].get_key_state() {
+            Ok(keys) => keys.contains(evdev::KeyCode(key)),
+            Err(_) => {
+                open.remove(node); // unplugged
+                false
+            }
+        }
+    })
+}
+
+pub type Catch = Box<dyn FnMut(&[u16]) -> Result<Caught>>;
+
+impl Caught {
+    pub fn new(asked: &[u16], caught: &[u16], stream: UnixStream, is_down: IsDown) -> Result<Self> {
+        stream.set_nonblocking(true)?;
+        Ok(Self {
+            asked: asked.to_vec(),
+            refused: (asked.iter().copied())
+                .filter(|key| !caught.contains(key))
+                .collect(),
+            stream,
+            pending: Vec::new(),
+            down: HashMap::new(),
+            is_down,
+        })
+    }
+
+    /// The presses and releases since the last call, as (key code, down). None: the extension
+    /// let go (the screen locked, it was turned off, or GNOME Shell stopped).
+    pub fn drain(&mut self) -> Result<Option<Vec<(u16, bool)>>> {
+        let mut buffer = [0; 4096];
+        // Bounded, so a flood can't hold the session's loop.
+        for _ in 0..16 {
+            match self.stream.read(&mut buffer) {
+                Ok(0) => return Ok(None),
+                Ok(n) => self.pending.extend(&buffer[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let whole = (self.pending.iter().rposition(|b| *b == b'\n')).map_or(0, |i| i + 1);
+        let mut keys = Vec::new();
+        for line in String::from_utf8(self.pending.drain(..whole).collect())?.lines() {
+            let (key, node) = event(line)
+                .filter(|(key, _)| self.asked.contains(key))
+                .ok_or_else(|| format!("unexpected line from the window extension: {line:?}"))?;
+            // A key VibeConsole sends itself never fires a picked key.
+            if vibeconsole_core::button_devices::own_output(node) {
+                continue;
+            }
+            if self.down.insert(key, node.into()).is_some() {
+                keys.push((key, false)); // let go and pressed again since the last call
+            }
+            keys.push((key, true));
+        }
+        self.down.retain(|key, node| {
+            let down = (self.is_down)(node, *key);
+            if !down {
+                keys.push((*key, false));
+            }
+            down
+        });
+        if self.pending.len() > 4096 {
+            return Err("unexpected data from the window extension".into());
+        }
+        Ok(Some(keys))
+    }
+}
+
+/// A press: `<key code> <input device node, or - when GNOME names none>`
+fn event(line: &str) -> Option<(u16, &str)> {
+    let (key, node) = line.split_once(' ')?;
+    Some((key.parse().ok()?, node))
+}
+
+/// Asks the running window extension to catch `keys`, and nothing else.
+#[cfg_attr(test, allow(dead_code))] // tests pass a folder to `catch_in`
+pub fn catch(keys: &[u16]) -> Result<Caught> {
+    if vibeconsole_core::emulated().is_some() {
+        return Err("not in an emulated run".into());
+    }
+    catch_in(&crate::status::state_dir()?, keys)
+}
+
+fn catch_in(dir: &std::path::Path, keys: &[u16]) -> Result<Caught> {
+    crate::control_socket::private_dir(dir)?;
+    let path = dir.join(format!("keys-{}.sock", std::process::id()));
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    let listener = UnixListener::bind(&path)?;
+    let asked = (|| {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+        let text = path.to_str().ok_or("the runtime folder isn't valid text")?;
+        ask(keys, text, crate::actions::gdbus_output)
+    })();
+    // The extension has connected by the time it replies; the path is needed no more.
+    let removed = std::fs::remove_file(&path);
+    let caught = asked?;
+    removed?;
+    let (stream, _) = listener
+        .accept()
+        .map_err(|e| format!("the window extension didn't connect: {e}"))?;
+    Caught::new(keys, &caught, stream, on_device())
+}
+
+fn ask(
+    keys: &[u16],
+    socket: &str,
+    mut gdbus: impl FnMut(&[String]) -> Result<String>,
+) -> Result<Vec<u16>> {
+    let list = keys.iter().map(u16::to_string).collect::<Vec<_>>();
+    let call =
+        crate::actions::windows_call("CatchKeys", &[&format!("[{}]", list.join(", ")), socket]);
+    let reply = gdbus(&call).map_err(|e| {
+        let said = e.to_string();
+        if said.contains("UnknownMethod") {
+            "the running window extension is older; log out and in once".into()
+        } else if said.contains("ServiceUnknown") || said.contains("NameHasNoOwner") {
+            "the window extension isn't running".into()
+        } else {
+            e
+        }
+    })?;
+    // `([uint32 71, 72],)`, or `(@au [],)` when none could be caught.
+    let inside = (reply.trim().strip_suffix("],)"))
+        .and_then(|r| r.split_once('['))
+        .map(|(_, inside)| inside.trim_start_matches("uint32 "))
+        .ok_or_else(|| format!("unexpected reply {:?}", reply.trim()))?;
+    (inside.split(", ").filter(|k| !k.is_empty()))
+        .map(|k| {
+            k.parse()
+                .map_err(|_| format!("unexpected reply {:?}", reply.trim()).into())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn the_extension_is_asked_for_only_the_picked_keys_and_its_refusals_are_named() {
+        let mut seen = Vec::new();
+        let caught = ask(&[67, 71], "/run/user/1/vibeconsole/keys-1.sock", |call| {
+            seen = call[call.len() - 3..].to_vec();
+            Ok("([uint32 71],)\n".into())
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            [
+                "org.vibeconsole.Windows.CatchKeys",
+                "[67, 71]",
+                "/run/user/1/vibeconsole/keys-1.sock"
+            ]
+        );
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let ours = Caught::new(&[67, 71], &caught, ours, on_device()).unwrap();
+        assert_eq!(ours.refused, [67]);
+        assert!(
+            ask(&[67], "/x", |_| Ok("(@au [],)".into()))
+                .unwrap()
+                .is_empty()
+        );
+        for (said, shown) in [
+            (
+                "GDBus.Error:org.freedesktop.DBus.Error.UnknownMethod: no",
+                "log out and in once",
+            ),
+            (
+                "GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: no",
+                "isn't running",
+            ),
+        ] {
+            let error = ask(&[67], "/x", |_| Err(said.into())).unwrap_err();
+            assert!(error.to_string().contains(shown), "{error}");
+        }
+        assert!(ask(&[67], "/x", |_| Ok("()".into())).is_err());
+    }
+
+    /// The VibeConsole end of `scripts/emulate/check-keyboard-keys.py`, which runs it in an
+    /// isolated GNOME: catches 1, F9 and Numpad 7 for real and prints what arrives, until killed.
+    #[test]
+    #[ignore = "run by scripts/emulate/check-keyboard-keys.py in an isolated GNOME"]
+    fn catches_in_an_isolated_gnome() {
+        assert!(std::env::var_os("VIBECONSOLE_ISOLATED_GNOME").is_some());
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").unwrap();
+        let dir = std::path::Path::new(&runtime).join("vibeconsole");
+        let mut caught = catch_in(&dir, &[2, 67, 71]).unwrap();
+        println!("CATCHING refused={:?}", caught.refused);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        while std::time::Instant::now() < until {
+            match caught.drain().unwrap() {
+                Some(keys) => {
+                    for (key, down) in keys {
+                        println!("KEY {key} {}", if down { "down" } else { "up" });
+                    }
+                }
+                None => return println!("LET GO"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn half_a_line_waits_a_wrong_line_is_refused_and_a_closed_socket_is_seen() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let held = std::rc::Rc::new(std::cell::Cell::new(true));
+        let is_down = std::rc::Rc::clone(&held);
+        let state = Box::new(move |node: &str, _| node == "/dev/input/event-a" && is_down.get());
+        let mut caught = Caught::new(&[67, 71], &[67, 71], ours, state).unwrap();
+        theirs.write_all(b"71 /dev/input/event-a\n67 ").unwrap();
+        assert_eq!(caught.drain().unwrap().unwrap(), [(71, true)]);
+        assert_eq!(caught.drain().unwrap().unwrap(), [], "still held");
+        // Let go and pressed again between two calls.
+        theirs.write_all(b"-\n71 /dev/input/event-a\n").unwrap();
+        let keys = caught.drain().unwrap().unwrap();
+        let tapped = [(67, true), (71, false), (71, true), (67, false)];
+        assert_eq!(
+            keys, tapped,
+            "a device that can't be read: a tap, never stuck"
+        );
+        // The keyboard says it's up, whatever GNOME makes of Ctrl or Shift being down.
+        held.set(false);
+        assert_eq!(caught.drain().unwrap().unwrap(), [(71, false)]);
+        assert_eq!(caught.drain().unwrap().unwrap(), []);
+        theirs.write_all(b"30 -\n").unwrap();
+        assert!(caught.drain().is_err(), "a key that wasn't picked");
+        drop(theirs);
+        assert!(caught.drain().unwrap().is_none());
+    }
+}

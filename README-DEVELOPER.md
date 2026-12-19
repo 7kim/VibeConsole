@@ -24,7 +24,7 @@ This guide describes **v7**, the terminal edition. `vibeconsole --version` names
 |---|---|
 | `core/` | Library crate `vibeconsole-core`: MIDI (`midir`), gamepad (`gilrs`), keyboard state machine, mappings and config, actions, status sources, Akai feedback, motion, recording |
 | `src/` | The `vibeconsole` binary: CLI (`main.rs`), runtime and login service (`runtime.rs`), terminal UI and its scripted menu tests (`terminal/`) |
-| `extension/` | GNOME Shell extension: window state, minimize/close/restore, focused app for app profiles |
+| `extension/` | GNOME Shell extension: window state, minimize/close/restore, focused app for app profiles, catching keys picked on your own keyboard |
 | `scripts/` | `install.sh` (build, stop, install, restart service), PTY and installation checks |
 | `assets/devices/` | Blender scripts and renders of the 3D device models used by the v8 app |
 | `testdata/` | Recorded Akai program dumps |
@@ -266,6 +266,8 @@ Headset audio over the 3.5 mm jack needs `xone`; under `xpad` it's reported as u
 ## 🔊 Application and audio actions
 
 Launch application lists installed visible desktop entries by name and saves their exact identifier/path. GIO performs native desktop launching; VibeConsole does not run a parsed `Exec` line as a shell command. A successful launch request is separate from an observed window or application readiness. A failed launch says whether the entry is **missing** (file gone), **rejected** (hidden, NoDisplay, not for this desktop, or its TryExec program is missing) or **failed to start** (GIO's error). **Start or repair Wispr Flow** is also selectable here.
+
+**Keys on your own keyboard (v7.9 ticket 333).** `/configure` → **Learn a key on your keyboard** turns a key such as Numpad 7 or F9 into a control with every action and gesture a pad has (Default only). The keyboard is never taken over: while VibeConsole runs, the window extension (version 5) catches only the picked keys, so the rest type as usual, and so does a picked key with Ctrl, Shift, Alt or Super. Pause, quit, a crash and the lock screen give the keys back. Modifiers, lock keys, Esc, Tab, Enter and the arrows can't be picked, and nothing VibeConsole sends (a shortcut, a step, Hold to talk, a media key) may be a picked key on its own (the desktop would keep it from every window). `vibeconsole doctor` has a **Keyboard keys** line. `scripts/emulate/check-keyboard-keys.py` checks the extension and the catching in an isolated GNOME.
 
 **Second press (window control).** A launcher pad also chooses **Minimize** or **Close**. Each press asks the VibeConsole GNOME Shell extension about the app's windows: none → launch; minimized or behind other windows → restore and raise; focused → minimize or close (a polite close; the app may ask to save). GNOME on Wayland lets no ordinary app do this, so the extension does it inside GNOME Shell and offers it on the session bus as `org.vibeconsole.Windows`. `vibeconsole install` copies it to `~/.local/share/gnome-shell/extensions/vibeconsole@vibeconsole.local`; log out and in once, then run `gnome-extensions enable vibeconsole@vibeconsole.local`. `vibeconsole doctor` reports whether it answers. Without it, a launcher pad still launches and reports that minimize/close is unavailable. Windows are matched to the app by GNOME's own app tracking, so a press acts on all of that app's windows, including ones you opened yourself. Sequence steps only launch.
 

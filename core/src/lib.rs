@@ -225,7 +225,8 @@ impl Control {
             direction: 0,
         }
     }
-    /// v7.9 ticket 41: key `code` on the button device saved at `slot` (0–3).
+    /// v7.9 ticket 41: key `code` on the button device saved at `slot` (0–3), or on the user's
+    /// own keyboard (`button_devices::KEYBOARD`, ticket 333).
     pub fn key(slot: u8, code: u16) -> Self {
         Self {
             channel: slot + 1,
@@ -252,7 +253,7 @@ impl Control {
                 }
                 // 2, 3: hold, double-tap; 4–6: a combo with a second key on the same device
                 Message::Key(code) => {
-                    usize::from(self.channel) > button_devices::LIMIT
+                    self.channel > button_devices::KEYBOARD + 1
                         || !(1..=button_devices::KEY_MAX).contains(&code)
                         || !((self.id == 0
                             && (self.direction == 0 || gamepad::press_of(self).is_some()))
@@ -291,6 +292,7 @@ impl Control {
             // Keys on a second device and later name it, so two numpads stay apart.
             let device = match self.channel {
                 1 => String::new(),
+                n if n == button_devices::KEYBOARD + 1 => "Keyboard ".into(),
                 n => format!("Device {n} "),
             };
             let key = button_devices::key_name(code);

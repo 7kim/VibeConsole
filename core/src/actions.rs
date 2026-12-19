@@ -64,6 +64,14 @@ pub enum Step {
     NextPrompt(String),
 }
 impl Step {
+    /// v7.9 ticket 333: whether it presses key `code` on its own.
+    pub(crate) fn presses(&self, code: u16) -> bool {
+        match self {
+            Self::Keys(keys) => crate::mappings::is_key(keys, code),
+            Self::Do(action) => action.presses(code),
+            _ => false,
+        }
+    }
     fn encode(&self) -> String {
         match self {
             Self::Agent(name) => format!("agent:{name}"),
@@ -848,6 +856,17 @@ pub fn on_path(program: &str) -> bool {
         })
 }
 impl Action {
+    /// v7.9 ticket 333: whether it presses key `code` on its own (a shortcut's keys are the
+    /// mapping's).
+    pub(crate) fn presses(&self, code: u16) -> bool {
+        match self {
+            Self::Media(media) => media.key().0 == code,
+            Self::Sequence(steps) | Self::PressSequence(steps) | Self::OrcaKeys(steps) => {
+                steps.iter().any(|step| step.presses(code))
+            }
+            _ => false,
+        }
+    }
     /// v7.8 ticket 17: a one-per-press sequence as the prompt-sequence machinery runs it: each
     /// step its own one-step sequence (so any step kind runs as it does at once).
     pub fn per_press(steps: &[Step]) -> Vec<Action> {
@@ -2171,7 +2190,7 @@ pub fn agent_app(path: &str) -> Option<&'static str> {
 }
 
 /// `gdbus call` argv for the window extension's `method` (2 s timeout: never hang a caller).
-pub(crate) fn windows_call(method: &str, args: &[&str]) -> Vec<String> {
+pub fn windows_call(method: &str, args: &[&str]) -> Vec<String> {
     let mut argv = strings(&[
         "call",
         "--session",

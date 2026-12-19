@@ -604,6 +604,9 @@ impl fmt::Display for Mapping {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let device = match self.control.message {
             crate::Message::Button => "Xbox controller".to_string(),
+            crate::Message::Key(_) if self.control.channel > crate::button_devices::KEYBOARD => {
+                "Your keyboard".to_string()
+            }
             crate::Message::Key(_) => "Button device".to_string(),
             _ => format!("USB {DEVICE}"),
         };
@@ -3062,12 +3065,38 @@ pub fn apply_preset(config: &Config, preset: &Config) -> Config {
     next
 }
 
+/// v7.9 ticket 333: the keys picked on the user's own keyboard, by Linux key code: the only
+/// ones the desktop is asked to catch. A combo counts as both its keys.
+pub fn picked_keys(config: &Config) -> Vec<u16> {
+    picked_keys_of(config.mappings.iter().map(|m| m.control))
+}
+
+pub fn picked_keys_of(controls: impl Iterator<Item = Control>) -> Vec<u16> {
+    let mut codes: Vec<u16> = controls
+        .flat_map(|control| match crate::gamepad::combo_buttons(control) {
+            Some(keys) => keys.to_vec(),
+            None => vec![control],
+        })
+        .filter(|key| key.channel > crate::button_devices::KEYBOARD)
+        .filter_map(|key| match key.message {
+            crate::Message::Key(code) => Some(code),
+            _ => None,
+        })
+        .collect();
+    codes.sort_unstable();
+    codes.dedup();
+    codes
+}
+
 /// v7.9 ticket 41: removes saved button device `i` with its keys. Later devices' keys (with
 /// their names and ★) move down a place, so no other device's assignment changes.
 pub fn remove_button_device(config: &mut Config, i: usize) -> crate::button_devices::Identity {
     let mut moved = Vec::new();
     config.mappings.retain_mut(|m| {
-        if m.context != BUTTON_CONTEXT || usize::from(m.control.channel) <= i {
+        if m.context != BUTTON_CONTEXT
+            || usize::from(m.control.channel) <= i
+            || m.control.channel > crate::button_devices::KEYBOARD
+        {
             return true;
         }
         let old = favourite_key(m);
@@ -5355,14 +5384,46 @@ pub(crate) fn mapping_line(mapping: &Mapping) -> Result<String> {
 
 /// The configuration file's text, checked by parsing it back.
 /// The configuration version this build writes (and reads mapping lines as).
+/// v7.9 ticket 333: whether the shortcut is key `code` alone.
+pub(crate) fn is_key(keys: &[String], code: u16) -> bool {
+    matches!(keys, [key] if crate::keyboard::key_code(key).is_ok_and(|k| k.0 == code))
+}
 pub(crate) const CONFIG_VERSION: u32 = 37;
 pub fn serialize_config(config: &Config) -> Result<String> {
     crate::button_devices::validate(&config.button_devices)?;
     // v7.9 ticket 41: keys belong to an added button device, and to Default only.
     if let Some(m) = (config.mappings.iter()).find(|m| {
-        m.context == BUTTON_CONTEXT && usize::from(m.control.channel) > config.button_devices.len()
+        m.context == BUTTON_CONTEXT
+            && m.control.channel <= crate::button_devices::KEYBOARD
+            && usize::from(m.control.channel) > config.button_devices.len()
     }) {
         return Err(format!("{}: its button device isn't added", m.label).into());
+    }
+    let picked = picked_keys(config);
+    for &code in &picked {
+        let name = Control::key(crate::button_devices::KEYBOARD, code).label();
+        if let Some(why) = crate::button_devices::unpickable(code) {
+            return Err(format!("{name} can't be picked: {why}").into());
+        }
+        // The desktop keeps a picked key from every window, VibeConsole's own press included.
+        let profiles = config.profiles.iter().flat_map(|p| &p.mappings);
+        let mapping = (config.mappings.iter().chain(profiles))
+            .find(|m| match m.action {
+                crate::actions::Action::Shortcut => is_key(&m.keys, code),
+                _ => m.action.presses(code),
+            })
+            .map(|m| m.label.clone());
+        let steps = (config.step_sequences.iter())
+            .find(|(_, steps)| steps.iter().any(|s| s.presses(code)))
+            .map(|(name, _)| format!("step sequence {name}"));
+        let flow = is_key(&config.flow_shortcut, code).then(|| "Hold to talk".into());
+        if let Some(sender) = mapping.or(steps).or(flow) {
+            return Err(format!(
+                "{sender} sends {}, which is picked on your keyboard, so it would never arrive",
+                crate::button_devices::key_name(code)
+            )
+            .into());
+        }
     }
     if let Some(p) =
         (config.profiles.iter()).find(|p| p.mappings.iter().any(|m| m.context == BUTTON_CONTEXT))

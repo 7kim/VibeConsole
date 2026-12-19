@@ -9,6 +9,79 @@ use std::path::{Path, PathBuf};
 pub const LIMIT: usize = 4;
 /// The highest Linux key code (`KEY_MAX`).
 pub const KEY_MAX: u16 = 0x2ff;
+/// v7.9 ticket 333: the `Control::key` slot of keys picked on the user's own keyboard, after
+/// the button devices'. That keyboard is never grabbed: the window extension catches only the
+/// picked keys.
+pub const KEYBOARD: u8 = LIMIT as u8;
+
+/// v7.9 ticket 333: why key `code` can't be picked on the user's own keyboard, if it can't.
+pub fn unpickable(code: u16) -> Option<&'static str> {
+    Some(match code {
+        29 | 42 | 54 | 56 | 97 | 100 | 125 | 126 => "Ctrl, Shift, Alt and Super stay as they are",
+        58 | 69 | 70 => "the lock keys stay as they are",
+        1 | 15 | 28 | 96 | 103 | 105 | 106 | 108 => {
+            "VibeConsole's menus need Esc, Tab, Enter and the arrows"
+        }
+        0 | 248.. => "the desktop can't catch this key", // past XKB's 8-bit keycodes
+        _ => return None,
+    })
+}
+
+/// v7.9 ticket 333: a key ordinary typing needs (letters, digits, signs, Space, Backspace,
+/// Delete), so picking it is confirmed first.
+pub fn types_text(code: u16) -> bool {
+    matches!(code, 2..=14 | 16..=27 | 30..=41 | 43..=53 | 57 | 86 | 111)
+}
+
+/// v7.9 ticket 333: reads the user's own keyboards while a key is being picked. Nothing is
+/// grabbed, so every key still reaches the desktop.
+pub struct Keyboards(Vec<Device>);
+
+impl Keyboards {
+    pub fn new(devices: Vec<Device>) -> Result<Self> {
+        let boards: Vec<_> = (devices.iter().filter(|d| d.keyboard))
+            .map(|d| d.physical.clone())
+            .collect();
+        let mut devices = devices;
+        devices.retain(|d| boards.contains(&d.physical));
+        if devices.is_empty() {
+            return Err("validation: no readable keyboard found".into());
+        }
+        let mut found = Self(devices);
+        found.poll()?; // what was typed before doesn't count
+        Ok(found)
+    }
+
+    /// The keys pressed and let go since the last call, as (key code, down).
+    pub fn poll(&mut self) -> Result<Vec<(u16, bool)>> {
+        let mut keys = Vec::new();
+        for device in &mut self.0 {
+            for event in device.input.read()? {
+                if event.event_type() == EventType::KEY && matches!(event.value(), 0 | 1) {
+                    keys.push((event.timestamp(), event.code(), event.value() == 1));
+                }
+            }
+        }
+        keys.sort_by_key(|(time, ..)| *time);
+        Ok(keys
+            .into_iter()
+            .map(|(_, code, down)| (code, down))
+            .collect())
+    }
+}
+
+/// v7.9 ticket 333: whether the input device at `node` (`/dev/input/event…`) is VibeConsole's
+/// own virtual keyboard, whose keys never fire a picked key. A key remapper's still do.
+pub fn own_output(node: &str) -> bool {
+    own_output_in(Path::new("/sys/class/input"), node)
+}
+
+fn own_output_in(sys: &Path, node: &str) -> bool {
+    Path::new(node)
+        .file_name()
+        .and_then(|name| fs::read_to_string(sys.join(name).join("device/name")).ok())
+        .is_some_and(|name| name.trim_end() == crate::keyboard::OUTPUT_NAME)
+}
 
 /// v7.9 ticket 41: a key's name as the user reads it: `KEY_KP7` is "Numpad 7".
 pub fn key_name(code: u16) -> String {
@@ -658,6 +731,32 @@ pub mod stand_in {
 #[cfg(test)]
 mod tests {
     use super::{stand_in::Fixture, *};
+
+    /// v7.9 ticket 333: what VibeConsole presses never fires a picked key; a real keyboard's
+    /// and a key remapper's keys do.
+    #[test]
+    fn only_vibeconsoles_own_keyboard_is_ignored() {
+        let sys = std::env::temp_dir().join(format!("vibeconsole-own-{}", std::process::id()));
+        for (event, name) in [
+            ("event1", crate::keyboard::OUTPUT_NAME),
+            ("event2", "keyd virtual keyboard"),
+            ("event3", "Razer BlackWidow"),
+        ] {
+            let device = sys.join(event).join("device");
+            fs::create_dir_all(&device).unwrap();
+            fs::write(device.join("name"), format!("{name}\n")).unwrap();
+        }
+        for (node, own) in [
+            ("/dev/input/event1", true),
+            ("/dev/input/event2", false),
+            ("/dev/input/event3", false),
+            ("/dev/input/event9", false),
+            ("-", false),
+        ] {
+            assert_eq!(own_output_in(&sys, node), own, "{node}");
+        }
+        fs::remove_dir_all(sys).unwrap();
+    }
 
     #[test]
     fn enrollment_refuses_the_same_physical_device_and_the_only_letter_keyboard() {

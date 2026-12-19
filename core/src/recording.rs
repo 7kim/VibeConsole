@@ -153,7 +153,7 @@ fn devices() -> Result<Vec<RawDevice>> {
         }
         let node = format!("/dev/input/{name}");
         let device = RawDevice::open(&node).map_err(|error| format!("cannot record from physical keyboard {node}: {error}; grant input read access or use Select keys"))?;
-        if device.name() == Some("VibeConsole virtual keyboard") {
+        if device.name() == Some(crate::keyboard::OUTPUT_NAME) {
             continue;
         }
         // SAFETY: borrowed device fd; only change its nonblocking status.

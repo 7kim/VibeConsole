@@ -1110,6 +1110,13 @@ fn checklist(
         }
     }
     // v7.9 ticket 41: each added button device.
+    for text in said("Keyboard keys") {
+        let mark = match text.starts_with("ready") {
+            true => "🟢",
+            false => "🔴",
+        };
+        out.push(row(mark, "Keyboard keys", text.into()));
+    }
     for text in said("Button device") {
         let mark = match text {
             t if t.starts_with("connected") => "🟢",
@@ -1637,6 +1644,9 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     // v7.9 ticket 41: each added button device and whether it is connected.
                     let scanned = devices.as_deref().map_err(ToString::to_string);
                     out.extend(button_device_lines(&config.button_devices, scanned));
+                    out.extend(keyboard_keys_line(&config, || {
+                        crate::actions::running_extension_version(crate::actions::gdbus_output)
+                    }));
                     let here = KeyboardFree {
                         gamepad: controllers.as_deref().is_ok_and(|p| !p.is_empty()),
                         button_device: (config.button_devices.iter()).any(|id| {
@@ -1695,6 +1705,25 @@ fn button_device_lines(
             format!("Button device: {state} · {}", id.label())
         })
         .collect()
+}
+
+/// v7.9 ticket 333: the `doctor` line for keys picked on the user's own keyboard, if any.
+fn keyboard_keys_line(
+    config: &crate::mappings::Config,
+    version: impl FnOnce() -> crate::Result<Option<u32>>,
+) -> Option<String> {
+    let names = (crate::mappings::picked_keys(config).iter())
+        .map(|&key| vibeconsole_core::button_devices::key_name(key))
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        return None;
+    }
+    let state = match version() {
+        Ok(Some(5..)) => "ready (caught while VibeConsole runs)".into(),
+        Ok(_) => "unavailable: the running window extension is older; log out and in once".into(),
+        Err(_) => "unavailable: the window extension isn't running".to_string(),
+    };
+    Some(format!("Keyboard keys: {state} · {}", names.join(", ")))
 }
 
 /// v7.8 ticket 71: one line per Orca agent: the live pane it matched, or why none did,
@@ -2363,6 +2392,29 @@ mod tests {
         assert_eq!(line, "MIDI identity: MPK mini 3 20:0 (no input opened)");
         let rows = checklist(&[line], &None, Ok(&[]));
         assert!(rows.contains(&format!("🟢 {:<21} connected", "Akai MPK mini 3")));
+    }
+
+    #[test]
+    fn doctor_says_whether_picked_keyboard_keys_can_be_caught() {
+        use vibeconsole_core::{Control, button_devices::KEYBOARD, mappings::Mapping};
+        let mut config = crate::mappings::Config::default();
+        assert!(keyboard_keys_line(&config, || unreachable!()).is_none());
+        let key = Control::key(KEYBOARD, 71);
+        (config.mappings).push(Mapping::new(key, "Ctrl+V", "tap").unwrap());
+        for (version, shown) in [
+            (
+                Ok(Some(5)),
+                "Keyboard keys: ready (caught while VibeConsole runs) · Numpad 7",
+            ),
+            (Ok(Some(4)), "log out and in once · Numpad 7"),
+            (
+                Err("no".into()),
+                "unavailable: the window extension isn't running",
+            ),
+        ] {
+            let line = keyboard_keys_line(&config, || version).unwrap();
+            assert!(line.contains(shown), "{line}");
+        }
     }
 
     #[test]
@@ -3057,7 +3109,13 @@ mod tests {
         );
         // What install writes carries the version and the methods (v7.9 ticket 248: 3, with
         // ActivateTitle; ticket 249: 4, with the FocusChanged signal).
-        assert!(EXTENSION_FILES[0].1.contains("\"version\": 4"));
+        // Ticket 333: 5, with CatchKeys.
+        assert!(EXTENSION_FILES[0].1.contains("\"version\": 5"));
+        assert!(EXTENSION_FILES[1].1.contains("<method name=\"CatchKeys\">"));
+        let never =
+            (1..=247).filter(|k| vibeconsole_core::button_devices::unpickable(*k).is_some());
+        let never = format!("const NEVER = {:?};", never.collect::<Vec<u16>>());
+        assert!(EXTENSION_FILES[1].1.contains(&never), "{never}");
         assert!(
             EXTENSION_FILES[1]
                 .1

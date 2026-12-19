@@ -55,7 +55,8 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// v19 (v7.9 ticket 35) adds the held Tell an agent action.
 /// v20 (v7.9 ticket 41) adds button-device keys; older files have none.
 /// v21 (v7.9 ticket 305) stores the last editor save time on dated assignments.
-pub const MAPPINGS_VERSION: u64 = 21;
+/// v22 (v7.9 ticket 333) adds keys picked on the user's own keyboard; older files have none.
+pub const MAPPINGS_VERSION: u64 = 22;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -1356,6 +1357,7 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
     let allow_pedal_presses = at.int::<u64>("version")? >= 18;
     let allow_tell_agent = at.int::<u64>("version")? >= 19;
     let allow_keys = at.int::<u64>("version")? >= 20;
+    let allow_keyboard = at.int::<u64>("version")? >= 22;
     // v7.9 ticket 79: a file from before v9 loads newly held actions held.
     let hold_old = at.int::<u64>("version")? < 9;
     let allow_saved_at = at.int::<u64>("version")? >= 21;
@@ -1377,6 +1379,12 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
                 }
                 if !allow_keys && matches!(m.control.message, crate::Message::Key(_)) {
                     return Err(row.err("message", "a button-device key needs version 20"));
+                }
+                if !allow_keyboard
+                    && m.context == mappings::BUTTON_CONTEXT
+                    && m.control.channel > crate::button_devices::KEYBOARD
+                {
+                    return Err(row.err("channel", "a key on your keyboard needs version 22"));
                 }
                 if !allow_assistant && m.action == crate::actions::Action::OpenWhisprAssistant {
                     return Err(
@@ -2019,6 +2027,101 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// v7.9 ticket 333.
+    #[test]
+    fn keyboard_keys_round_trip_and_only_the_picked_ones_are_caught() {
+        use crate::{Control, button_devices::KEYBOARD, gamepad, mappings::Mapping};
+        let key = |code| Control::key(KEYBOARD, code);
+        let (kp7, f9) = (key(71), key(67));
+        let combo = gamepad::button_combo(kp7, f9).unwrap();
+        let mut config = Config::default();
+        for control in [gamepad::with_press(kp7, gamepad::Press::Hold), combo] {
+            (config.mappings).push(Mapping::new(control, "Ctrl+V", "tap").unwrap());
+        }
+        assert_eq!(kp7.label(), "Keyboard Numpad 7");
+        assert!(config.mappings[0].to_string().contains("Your keyboard"));
+        assert_eq!(mappings::picked_keys(&config), [67, 71]);
+
+        let dir = folder("keyboard-keys");
+        let path = dir.join("mappings.tsv");
+        mappings::save_config(&path, &config).unwrap();
+        let loaded = mappings::load_config(&path).unwrap();
+        assert_eq!(mappings::picked_keys(&loaded), [67, 71]);
+        let saved = fs::read_to_string(dir.join("mappings.json")).unwrap();
+        let newest = format!("\"version\": {MAPPINGS_VERSION}");
+        fs::write(
+            dir.join("mappings.json"),
+            saved.replace(&newest, "\"version\": 21"),
+        )
+        .unwrap();
+        let refused = mappings::load_config(&path).unwrap_err().to_string();
+        assert!(refused.contains("needs version 22"), "{refused}");
+        fs::write(dir.join("mappings.json"), &saved).unwrap();
+        let preset = from_preset(&preset_text(&loaded).unwrap()).unwrap();
+        assert!(preset.mappings.is_empty(), "this keyboard's keys stay here");
+
+        // Refused, and the saved file stays: a key the user can't do without, and a pad that
+        // sends a picked key (the desktop would swallow it).
+        for (control, keys, why) in [
+            (key(1), "Ctrl+V", "menus need Esc"),
+            (key(42), "Ctrl+V", "Shift"),
+            (
+                Control::from_note(10, 36).unwrap(),
+                "F9",
+                "picked on your keyboard",
+            ),
+        ] {
+            let mut bad = loaded.clone();
+            bad.mappings
+                .push(Mapping::new(control, keys, "tap").unwrap());
+            let error = mappings::save_config(&path, &bad).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+        }
+        // The same for every other way of sending it: a step, a saved step sequence, Hold to
+        // talk and a media key. With Ctrl it arrives, so that stays allowed.
+        use crate::actions::{Action, Media, Step};
+        let pad = Control::from_note(10, 36).unwrap();
+        let with = |action: Action| {
+            let mut config = loaded.clone();
+            let mut mapping = Mapping::new(pad, "Ctrl+V", "tap").unwrap();
+            mapping.behavior = mappings::Behavior::Trigger;
+            mapping.action = action;
+            mapping.keys.clear();
+            config.mappings.push(mapping);
+            config
+        };
+        let f9 = || vec![Step::Keys(vec!["F9".into()])];
+        let mut saved_steps = loaded.clone();
+        saved_steps.step_sequences = vec![("jump".into(), f9())];
+        let mut flow = loaded.clone();
+        flow.flow_shortcut = vec!["F9".into()];
+        let mut media = with(Action::Media(Media::PlayPause));
+        (media.mappings).push(Mapping::new(key(164), "Ctrl+V", "tap").unwrap());
+        for bad in [with(Action::Sequence(f9())), saved_steps, flow, media] {
+            let error = mappings::save_config(&path, &bad).unwrap_err().to_string();
+            assert!(error.contains("picked on your keyboard"), "{error}");
+        }
+        let ctrl = Step::Keys(vec!["Ctrl".into(), "F9".into()]);
+        mappings::serialize_config(&with(Action::Sequence(vec![ctrl]))).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("mappings.json")).unwrap(),
+            saved
+        );
+
+        // Removing a button device leaves the keyboard's keys where they are.
+        let mut fewer = loaded.clone();
+        fewer.button_devices.push(crate::button_devices::Identity {
+            name: "Pedal".into(),
+            bus: 3,
+            vendor: 1,
+            product: 2,
+            serial: None,
+        });
+        mappings::remove_button_device(&mut fewer, 0);
+        assert_eq!(fewer.mappings, loaded.mappings);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
