@@ -1,6 +1,6 @@
 //! Wispr Flow on Linux: its launchers, its processes (read from `/proc`, never guessed from
 //! names), and whether its helper has VibeConsole's keyboard.
-use super::{QUIT_LIMIT, Shortcuts, Step, WAIT_LIMIT, guard_quit, repair};
+use super::{Approved, QUIT_LIMIT, Shortcuts, Step, WAIT_LIMIT, guard_quit, repair};
 use crate::{
     Result,
     actions::{catalog, dispatch_bytes, launch, my_processes, strings},
@@ -113,14 +113,79 @@ const SHORTCUT_PORTAL: [&str; 12] = [
     "org.freedesktop.DBus.Properties.Get",
     "org.freedesktop.portal.GlobalShortcuts",
 ];
+/// What runs a program and gives its output.
+type Run<'a> = &'a mut dyn FnMut(&[&str]) -> Result<String>;
 /// wispr-flow ticket 03: what Flow can bind in this session. Read only: no shortcut is asked
 /// for or changed.
-pub fn shortcuts(run: &mut dyn FnMut(&[&str]) -> Result<String>) -> Shortcuts {
+pub fn shortcuts(run: Run) -> Shortcuts {
     shortcuts_in(
         processes(Path::new(PROC)).and_then(|p| package(&p, launcher)),
         &std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
-        || run(&[&SHORTCUT_PORTAL[..], &["version"]].concat()),
+        run,
+        |run| {
+            let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+            let config = crate::mappings::config_base().map_err(|e| e.to_string())?;
+            approved(&desktop, &config.join(APPROVED), run)
+        },
     )
+}
+/// The shortcuts Flow's helper has the desktop's approval for, in the configuration folder:
+/// `{"always":["ptt:20", …], …}` (seen with Flow 1.6.1898), each an action and the key codes
+/// set in Flow. GNOME keeps the keys the user approved under the same name.
+const APPROVED: &str = "Wispr Flow/linux-helper-approved-shortcuts";
+const GNOME_APPROVED: &str = "org.gnome.settings-daemon.global-shortcuts.application:/org/gnome/settings-daemon/global-shortcuts/ai.wispr.Flow/";
+/// wispr-flow ticket 08: what the desktop approved for Flow's push-to-talk, or why that isn't
+/// known. `list`: the [`APPROVED`] file, which tells Flow's current entries from stale ones
+/// GNOME still keeps. Read only.
+fn approved(desktop: &str, list: &Path, run: Run) -> std::result::Result<Approved, String> {
+    if !desktop.split(':').any(|d| d == "GNOME") {
+        return Err("only GNOME's approved shortcuts can be read".into());
+    }
+    let list = fs::read_to_string(list)
+        .map_err(|e| format!("file I/O: Flow's list of approved shortcuts: {e}"))?;
+    let list: serde_json::Value = serde_json::from_str(&list)
+        .map_err(|e| format!("validation: Flow's list of approved shortcuts: {e}"))?;
+    let current = (list["always"].as_array().into_iter().flatten())
+        .filter_map(|id| id.as_str())
+        .filter(|id| id.starts_with("ptt:") && !id.contains('\''))
+        .collect::<Vec<_>>();
+    if current.is_empty() {
+        return Err("Flow lists no approved push-to-talk shortcut".into());
+    }
+    let mut get = |schema, key| {
+        // A hung one is stopped, so the answer (and the menu that waits for it) always comes.
+        run(&["timeout", "-k", "1", "2", "gsettings", "get", schema, key])
+            .map_err(|e| format!("process: GNOME's settings: {}", crate::unstaged(&e)))
+    };
+    const INPUT: &str = "org.gnome.desktop.input-sources";
+    let kept = get(GNOME_APPROVED, "shortcuts")?;
+    let sources = get(INPUT, "sources")?;
+    let options = get(INPUT, "xkb-options")?;
+    let mut approved = Approved {
+        bindings: Vec::new(),
+        unread: Vec::new(),
+        us_layout: sources.trim() == "[('xkb', 'us')]",
+        remapped: options.contains('\''),
+    };
+    for id in current {
+        // `('ptt:20', {'shortcuts': <['<Control>space']>, 'description': <'…'>}), …`
+        let bindings = (kept.split_once(&format!("('{id}', {{")))
+            .and_then(|(_, entry)| entry.split("})").next())
+            .and_then(|entry| entry.split_once("'shortcuts': <[")?.1.split_once("]>"))
+            .map_or("", |(bindings, _)| bindings);
+        for binding in bindings.split('\'').skip(1).step_by(2) {
+            match crate::mappings::gnome_shortcut(&format!("'{binding}'"))
+                .and_then(|keys| crate::mappings::parse_shortcut(&keys).ok())
+            {
+                Some(keys) => approved.bindings.push(keys),
+                None => approved.unread.push(binding.to_owned()),
+            }
+        }
+    }
+    match approved.bindings.is_empty() && approved.unread.is_empty() {
+        true => Err("GNOME keeps no approved keys for Flow's push-to-talk".into()),
+        false => Ok(approved),
+    }
 }
 /// Whether the Flow in use is the official AppImage: the one that runs, else the launcher's.
 fn package(
@@ -135,17 +200,21 @@ fn package(
 fn shortcuts_in(
     official: Result<Option<bool>>,
     session: &str,
-    portal: impl FnOnce() -> Result<String>,
+    run: Run,
+    approved: impl FnOnce(Run) -> std::result::Result<Approved, String>,
 ) -> Shortcuts {
     let why = match (official, session) {
         (Err(e), _) => format!("which Wispr Flow is used: {e}"),
         (Ok(None), _) => "Wispr Flow is not installed".into(),
         // The RPM's helper reads the keyboard itself; on X11 Flow grabs the keys.
         (Ok(Some(false)), _) | (_, "x11") => return Shortcuts::Any,
-        (_, "wayland") => match portal() {
-            Ok(reply) if reply.contains("uint32 ") => return Shortcuts::Portal,
+        (_, "wayland") => match run(&[&SHORTCUT_PORTAL[..], &["version"]].concat()) {
+            Ok(reply) if reply.contains("uint32 ") => return Shortcuts::Portal(approved(run)),
             Ok(_) => "unexpected reply from the desktop's shortcut portal".into(),
-            Err(e) => format!("the desktop's shortcut portal: {}", crate::unstaged(&e)),
+            Err(e) => format!(
+                "process: the desktop's shortcut portal: {}",
+                crate::unstaged(&e)
+            ),
         },
         _ => "the session type (Wayland or X11) isn't known".into(),
     };
@@ -1097,6 +1166,11 @@ mod tests {
     /// established is unknown, with why, and the portal is asked only when it decides.
     #[test]
     fn what_flow_can_bind_is_known_only_from_its_package_session_and_portal() {
+        let shortcuts_in = |official, session, portal: fn() -> Result<String>| {
+            shortcuts_in(official, session, &mut |_| portal(), |_| {
+                Err("unread".into())
+            })
+        };
         let portal = || Ok("(<uint32 1>,)\n".to_owned());
         let unasked = || panic!("the portal was asked");
         for session in ["wayland", "x11", ""] {
@@ -1105,7 +1179,7 @@ mod tests {
         }
         assert_eq!(
             shortcuts_in(Ok(Some(true)), "wayland", portal),
-            Shortcuts::Portal
+            Shortcuts::Portal(Err("unread".into()))
         );
         assert_eq!(shortcuts_in(Ok(Some(true)), "x11", unasked), Shortcuts::Any);
         for (found, why) in [
@@ -1151,6 +1225,81 @@ mod tests {
             let found = package(&procs, || Ok(launcher.map(str::to_owned))).unwrap();
             assert_eq!(found, portal, "{launcher:?}");
         }
+    }
+    /// wispr-flow ticket 08: GNOME's answer as read on 20 Dec 2026, where Flow asked for Caps
+    /// Lock (key code 20) and the user approved Ctrl+Space. Only Flow's current entries count;
+    /// what can't be read is unknown, with why, and nothing but `get` is run.
+    #[test]
+    fn the_push_to_talk_gnome_approved_is_read_for_flows_current_entries() {
+        const KEPT: &str = "[('ptt:20', {'shortcuts': <['<Control>space']>, 'description': <'Dictate while held'>}), ('open_scratchpad:160+32', {'shortcuts': <['<Shift>space']>, 'description': <'Open the scratchpad'>})]";
+        let tree = Tree::new("flow-approved");
+        let list = tree.0.join("approved");
+        let keyboard = std::cell::Cell::new(("[('xkb', 'us')]", "@as []"));
+        let read = |desktop: &str, flow: &str, kept: std::result::Result<&str, &str>| {
+            fs::write(&list, flow).unwrap();
+            approved(desktop, &list, &mut |args| {
+                assert_eq!(args[..6], ["timeout", "-k", "1", "2", "gsettings", "get"]);
+                match args[7] {
+                    "shortcuts" => kept.map(str::to_owned).map_err(Into::into),
+                    "sources" => Ok(keyboard.get().0.into()),
+                    "xkb-options" => Ok(keyboard.get().1.into()),
+                    key => panic!("{key}"),
+                }
+            })
+        };
+        let shown = |flow: &str, kept: &str| read("GNOME", flow, Ok(kept)).map(|a| a.shown());
+        let flow = r#"{"always":["open_scratchpad:160+32","ptt:20"],"dictation":["dismiss:27"]}"#;
+        let found = read("ubuntu:GNOME", flow, Ok(KEPT)).unwrap();
+        assert_eq!(found.bindings, [["Ctrl", "Space"]]);
+        assert!(found.us_layout && !found.remapped);
+        // Any other layout or input method may be the one in use; an option may move keys.
+        for (sources, options, us_layout, remapped) in [
+            ("[('xkb', 'us'), ('xkb', 'de')]", "@as []", false, false),
+            ("[('xkb', 'us'), ('ibus', 'anthy')]", "[]", false, false),
+            ("[('xkb', 'us')]", "['altwin:swap_alt_win']", true, true),
+        ] {
+            keyboard.set((sources, options));
+            let found = read("GNOME", flow, Ok(KEPT)).unwrap();
+            assert_eq!(
+                (found.us_layout, found.remapped),
+                (us_layout, remapped),
+                "{sources}"
+            );
+        }
+        keyboard.set(("[('xkb', 'us')]", "@as []"));
+        // Several keys for one entry, several entries, and a stale one Flow no longer lists.
+        let stale = "[('ptt:120', {'shortcuts': <['F9']>}), ('ptt:20', {'description': <'x'>, 'shortcuts': <['Caps_Lock', '<Hyper>x']>}), ('ptt:162+68', {'shortcuts': <['<Primary>d']>})]";
+        assert_eq!(shown(flow, stale).unwrap(), "CapsLock or <Hyper>x");
+        let two = r#"{"always":["ptt:162+68","ptt:20"]}"#;
+        assert_eq!(shown(two, stale).unwrap(), "Ctrl+D or CapsLock or <Hyper>x");
+
+        for (found, why) in [
+            (read("KDE", flow, Ok(KEPT)), "only GNOME's"),
+            (read("GNOME", "{", Ok(KEPT)), "Flow's list"),
+            (
+                read("GNOME", r#"{"always":[]}"#, Ok(KEPT)),
+                "no approved push-to-talk",
+            ),
+            (read("GNOME", flow, Err("No such schema")), "No such schema"),
+            (
+                read("GNOME", flow, Ok("@a(sa{sv}) []")),
+                "keeps no approved keys",
+            ),
+            (
+                read("GNOME", flow, Ok("[('ptt:20', {'shortcuts': <@as []>})]")),
+                "keeps no",
+            ),
+            (
+                read("GNOME", r#"{"always":["ptt:65"]}"#, Ok(KEPT)),
+                "keeps no",
+            ),
+        ] {
+            let said = found.expect_err(why);
+            assert!(said.contains(why), "{why}: {said}");
+        }
+        // A folder can't be read as a file, as root or not.
+        let denied = approved("GNOME", &tree.0, &mut |_| panic!("nothing to compare"));
+        assert!(denied.unwrap_err().contains("file I/O: Flow's list"));
     }
     /// The official AppImage (Flow 1.6.1898): its launcher wins over the old RPM's, its app and
     /// helper are known in any mount folder, its quit goes to the AppImage that started it, and

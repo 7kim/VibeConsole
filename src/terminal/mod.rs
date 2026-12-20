@@ -3288,18 +3288,20 @@ impl Terminal {
                 fix: crate::runtime::Fix::Flow,
             });
         }
-        // wispr-flow ticket 03: a saved shortcut Flow can't bind here; asked only when it may be.
+        // wispr-flow tickets 03, 08: a saved shortcut Flow can't bind here, or not the one the
+        // desktop approved for it.
         if let Ok(c) = mappings::load_config(&self.path)
             && c.dictation.repairable()
-            && crate::flow::only_modifiers(&c.flow_shortcut)
-            && let Err(why) = self.dictation.desktop_shortcuts().check(&c.flow_shortcut)
+            && !c.flow_shortcut.is_empty()
+            && let crate::flow::Verdict::Bad(why, approved) =
+                (self.dictation.desktop_shortcuts()).verdict(&c.flow_shortcut)
         {
             self.problems.push(crate::runtime::Problem {
                 stage: "Flow shortcut",
-                message: why.to_string(),
+                message: why,
                 fix: crate::runtime::Fix::Show(format!(
                     "{}\nHold to talk keeps holding the saved one until you change it.",
-                    flow_shortcut_advice()
+                    flow_shortcut_advice(approved.as_deref())
                 )),
             });
         }
@@ -14360,11 +14362,15 @@ fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         true => ui.flow_shortcuts(),
         false => crate::flow::Shortcuts::Any,
     };
-    let limit = match (&desktop, desktop.check(&config.flow_shortcut)) {
-        (_, Err(why)) => format!("\n{why}. {}", flow_shortcut_advice()),
-        (crate::flow::Shortcuts::Unknown(why), _) => {
-            format!("\nNot verified: whether this desktop lets Flow use a shortcut ({why}).")
+    let limit = match (desktop.verdict(&config.flow_shortcut), &desktop) {
+        (crate::flow::Verdict::Bad(why, approved), _) => {
+            format!("\n{why}. {}", flow_shortcut_advice(approved.as_deref()))
         }
+        (crate::flow::Verdict::Unverified(why), _) => format!("\nNot verified: {why}."),
+        (_, crate::flow::Shortcuts::Portal(Ok(approved))) => format!(
+            "\nThe desktop approved {} for Flow's push-to-talk.",
+            approved.shown()
+        ),
         _ => String::new(),
     };
     let title = format!(
@@ -14404,8 +14410,14 @@ fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     }
     mappings::save_config(path, &config).map_err(stage("file I/O"))
 }
-/// wispr-flow ticket 03: what to do about a saved shortcut Flow can't bind here.
-fn flow_shortcut_advice() -> String {
+/// wispr-flow tickets 03, 08: what to do about a saved shortcut Flow can't hear here:
+/// `approved` is the one the desktop gave it, when known.
+fn flow_shortcut_advice(approved: Option<&str>) -> String {
+    if let Some(approved) = approved {
+        return format!(
+            "Record {approved} in 8 System › Hold to talk › Push-to-talk shortcut, or change it in Flow (Flow › Settings › Shortcuts) and approve it in the desktop's dialog."
+        );
+    }
     let [a, b] = crate::flow::COMPATIBLE.map(|keys| keys.join("+"));
     format!(
         "Set {a} or {b} in Flow (Flow › Settings › Shortcuts), then record the same one in 8 System › Hold to talk › Push-to-talk shortcut."

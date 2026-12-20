@@ -23661,6 +23661,107 @@ fn a_flow_shortcut_flow_cant_use_is_refused() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A desktop that approves Flow's shortcuts, with `approved` for push-to-talk (none: unread).
+fn portal(approved: &[&str]) -> crate::flow::Shortcuts {
+    let bindings: Vec<_> = (approved.iter())
+        .map(|keys| mappings::parse_shortcut(keys).unwrap())
+        .collect();
+    crate::flow::Shortcuts::Portal(match bindings.is_empty() {
+        true => Err("not read".into()),
+        false => Ok(crate::flow::Approved {
+            bindings,
+            unread: Vec::new(),
+            us_layout: true,
+            remapped: false,
+        }),
+    })
+}
+/// wispr-flow ticket 08: a valid shortcut that isn't the one the desktop approved for Flow is
+/// named beside it in its menu and in 8 System › Problems, and cleared once they match, from
+/// either side. Unread, unknown, or another Dictation app: no warning.
+#[test]
+fn a_shortcut_the_desktop_didnt_approve_for_flow_is_warned_about_until_they_match() {
+    use crate::flow::Shortcuts;
+    let (dir, mut ui, _ran, _) = configure_session("shortcut-match");
+    let path = dir.join("mappings.tsv");
+    let save = |keys: &str, app| {
+        let mut config = mappings::load_config(&path).unwrap();
+        config.flow_shortcut = mappings::parse_shortcut(keys).unwrap();
+        config.dictation = app;
+        mappings::save_config(&path, &config).unwrap();
+    };
+    let flow = mappings::Dictation::Flow;
+    let menu = |desktop: Shortcuts| {
+        let mut menu = Script {
+            flow_shortcuts: Some(desktop),
+            keys: [Key::Escape].into(),
+            ..Default::default()
+        };
+        setting(&mut menu, &path, 16).unwrap();
+        menu.screens[0].clone()
+    };
+    let listed = |ui: &mut Terminal| {
+        ui.read_problems();
+        ui.dictation.wait_shortcuts();
+        ui.read_problems();
+        let found = ui.problems.iter().find(|p| p.stage == "Flow shortcut");
+        found.map(|p| match &p.fix {
+            crate::runtime::Fix::Show(fix) => format!("{} / {fix}", p.message),
+            _ => panic!("a fix that does something"),
+        })
+    };
+    save("Alt+Space", flow);
+    let saved = std::fs::read(dir.join("settings.json")).unwrap();
+    let screen = menu(portal(&["Ctrl+Space", "F9"]));
+    for text in [
+        "holds Alt+Space",
+        "approved Ctrl+Space or F9",
+        "Record Ctrl+Space",
+    ] {
+        assert!(screen.contains(text), "no {text:?}: {screen}");
+    }
+    static ASKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    ui.dictation.fake_shortcuts(|_| {
+        ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        portal(&["Ctrl+Space"])
+    });
+    let problem = listed(&mut ui).expect("listed");
+    assert!(listed(&mut ui).is_some());
+    let asked = ASKED.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(asked, 1, "each refresh asked the desktop again");
+    for text in [
+        "holds Alt+Space",
+        "approved Ctrl+Space",
+        "Record Ctrl+Space",
+    ] {
+        assert!(problem.contains(text), "no {text:?}: {problem}");
+    }
+    // Nothing was changed for the user; recording the approved one clears it at once.
+    assert_eq!(std::fs::read(dir.join("settings.json")).unwrap(), saved);
+    save("RightCtrl+Space", flow);
+    assert_eq!(listed(&mut ui), None);
+    let screen = menu(portal(&["Ctrl+Space"]));
+    assert!(
+        screen.contains("The desktop approved Ctrl+Space for Flow"),
+        "{screen}"
+    );
+    // So does approving the saved one in the desktop.
+    save("Alt+Space", flow);
+    assert!(listed(&mut ui).is_some());
+    ui.dictation
+        .fake_shortcuts(|_| portal(&["Ctrl+Space", "Alt+Space"]));
+    assert_eq!(listed(&mut ui), None);
+
+    ui.dictation.fake_shortcuts(|_| portal(&[]));
+    assert_eq!(listed(&mut ui), None);
+    assert!(menu(portal(&[])).contains("Not verified"));
+    ui.dictation.fake_shortcuts(|_| portal(&["Ctrl+Space"]));
+    save("Alt+Space", mappings::Dictation::OpenWhispr);
+    assert_eq!(listed(&mut ui), None);
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// wispr-flow ticket 03: where Flow takes its shortcut through the desktop's portal, modifiers
 /// alone are refused before saving, with two that work to choose from; nothing is saved until
 /// one is chosen. The old RPM and X11 take them as before; an unknown desktop says so and saves.
@@ -23703,7 +23804,7 @@ fn a_flow_shortcut_the_desktop_cant_bind_is_explained_before_saving() {
     for keys in [&["Shift"][..], &["Ctrl", "Shift"]] {
         // Enter on the first row, and Esc, keep the saved one.
         for leave in [Enter, Escape] {
-            let (screens, _, same) = record(Shortcuts::Portal, flow, keys, &[leave]);
+            let (screens, _, same) = record(portal(&[]), flow, keys, &[leave]);
             let refusal = screens.last().unwrap();
             for text in [
                 "Not saved: validation: Wispr Flow push-to-talk shortcut",
@@ -23722,13 +23823,13 @@ fn a_flow_shortcut_the_desktop_cant_bind_is_explained_before_saving() {
             (&[Down, Enter][..], "Ctrl+Space"),
             (&[Down, Down, Enter], "CapsLock"),
         ] {
-            let (_, saved, _) = record(Shortcuts::Portal, flow, keys, then);
+            let (_, saved, _) = record(portal(&[]), flow, keys, then);
             assert_eq!(saved, chosen);
         }
         // The RPM and X11 keep taking modifiers; so does a shortcut kept for another app.
         for (desktop, app) in [
             (Shortcuts::Any, flow),
-            (Shortcuts::Portal, mappings::Dictation::OpenWhispr),
+            (portal(&[]), mappings::Dictation::OpenWhispr),
         ] {
             let (screens, saved, _) = record(desktop, app, keys, &[]);
             assert_eq!(saved, keys.join("+"));
@@ -23743,13 +23844,13 @@ fn a_flow_shortcut_the_desktop_cant_bind_is_explained_before_saving() {
         );
     }
     for keys in [&["Ctrl", "Space"][..], &["CapsLock"]] {
-        let (_, saved, _) = record(Shortcuts::Portal, flow, keys, &[]);
+        let (_, saved, _) = record(portal(&[]), flow, keys, &[]);
         assert_eq!(saved, keys.join("+"));
     }
     // In the smallest window the reason is cut, so a last row shows it, then asks again.
     let mut ui = Script {
         rows: Some(16),
-        flow_shortcuts: Some(Shortcuts::Portal),
+        flow_shortcuts: Some(portal(&[])),
         keys: [
             Enter, Down, Enter, Enter, Down, Down, Down, Enter, Escape, Escape,
         ]
@@ -23778,7 +23879,7 @@ fn a_saved_flow_shortcut_the_desktop_cant_bind_loads_with_guidance() {
     let saved = std::fs::read(dir.join("settings.json")).unwrap();
 
     let mut menu = Script {
-        flow_shortcuts: Some(Shortcuts::Portal),
+        flow_shortcuts: Some(portal(&[])),
         keys: [Key::Escape].into(),
         ..Default::default()
     };
@@ -23795,7 +23896,7 @@ fn a_saved_flow_shortcut_the_desktop_cant_bind_loads_with_guidance() {
         let found = ui.problems.iter().find(|p| p.stage == "Flow shortcut");
         found.map(|p| p.message.clone())
     };
-    ui.dictation.fake_shortcuts(|_| Shortcuts::Portal);
+    ui.dictation.fake_shortcuts(|_| portal(&[]));
     let problem = listed(&mut ui).expect("listed");
     assert!(
         problem.contains("\"Shift\"") && problem.contains("regular key"),
@@ -23820,7 +23921,7 @@ fn a_saved_flow_shortcut_the_desktop_cant_bind_loads_with_guidance() {
             assert!(asked.elapsed() < Duration::from_secs(10), "waited for");
             std::thread::sleep(Duration::from_millis(5));
         }
-        Shortcuts::Portal
+        portal(&[])
     });
     for _ in 0..2 {
         ui.read_problems();

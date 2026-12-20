@@ -84,7 +84,8 @@ fn wait_until(
 pub enum Shortcuts {
     /// Through a desktop that approves each shortcut: modifiers only with a regular key, or
     /// Caps Lock alone (docs.wisprflow.ai "Install Wispr Flow on Linux", 20 Dec 2026).
-    Portal,
+    /// With what it approved for Flow's push-to-talk, or why that isn't known.
+    Portal(std::result::Result<Approved, String>),
     /// No limit known.
     Any,
     /// Not established, and why.
@@ -97,7 +98,7 @@ pub const COMPATIBLE: [&[&str]; 2] = [&["Ctrl", "Space"], &["CapsLock"]];
 impl Shortcuts {
     /// Whether Flow can bind `keys` here; only a known limit refuses.
     pub fn check(&self, keys: &[String]) -> Result<()> {
-        if *self == Self::Portal && only_modifiers(keys) {
+        if matches!(self, Self::Portal(_)) && only_modifiers(keys) {
             return Err(format!(
                 "Wispr Flow push-to-talk shortcut {:?}: this desktop's shortcut portal can't bind modifiers alone; it needs a regular key with them, or Caps Lock alone",
                 keys.join("+")
@@ -106,11 +107,127 @@ impl Shortcuts {
         }
         Ok(())
     }
+    /// What can be said of `keys`, the shortcut saved in VibeConsole (wispr-flow ticket 08).
+    pub fn verdict(&self, keys: &[String]) -> Verdict {
+        let approved = match self {
+            Self::Portal(Ok(approved)) => Some(approved),
+            _ => None,
+        };
+        if let Err(why) = self.check(keys) {
+            return Verdict::Bad(why.to_string(), approved.and_then(Approved::named));
+        }
+        match self {
+            Self::Any => Verdict::Fine,
+            Self::Portal(_) if keys.is_empty() => Verdict::Fine,
+            Self::Unknown(why) => Verdict::Unverified(format!(
+                "whether this desktop lets Flow use a shortcut ({why})"
+            )),
+            Self::Portal(Err(why)) => Verdict::Unverified(format!(
+                "whether the desktop approved the same shortcut for Flow ({why})"
+            )),
+            Self::Portal(Ok(approved)) => approved.compare(keys),
+        }
+    }
+}
+/// See [`Shortcuts::verdict`].
+#[derive(Debug, PartialEq)]
+pub enum Verdict {
+    /// Nothing against it.
+    Fine,
+    /// What isn't known, and why.
+    Unverified(String),
+    /// Flow can't hear it: why, and the shortcut the desktop approved, when known.
+    Bad(String, Option<String>),
+}
+/// wispr-flow ticket 08: the push-to-talk shortcuts the desktop approved for Flow. They, not
+/// the keys set in Flow, are what starts dictation: the desktop's dialog lets the user change
+/// what Flow asked for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Approved {
+    /// In VibeConsole's key names.
+    pub bindings: Vec<Vec<String>>,
+    /// Those with a key VibeConsole has no name for, as the desktop spells them.
+    pub unread: Vec<String>,
+    /// Whether a letter or sign is surely on the key VibeConsole names after it: only the US
+    /// layout is set up.
+    pub us_layout: bool,
+    /// Whether keyboard options may move keys (Alt and Super swapped, say).
+    pub remapped: bool,
+}
+impl Approved {
+    /// `Ctrl+Space or F9`.
+    pub fn shown(&self) -> String {
+        let unread = self.unread.iter().cloned();
+        (self.named().into_iter().chain(unread).collect::<Vec<_>>()).join(" or ")
+    }
+    /// Those VibeConsole can record.
+    fn named(&self) -> Option<String> {
+        let named: Vec<_> = self.bindings.iter().map(|keys| keys.join("+")).collect();
+        (!named.is_empty()).then(|| named.join(" or "))
+    }
+    /// Fine or bad only when that is certain of the keys themselves, not just their names.
+    fn compare(&self, keys: &[String]) -> Verdict {
+        // A letter or sign moves with the layout; Space, F9 or Caps Lock don't.
+        let moves = |keys: &[&str]| {
+            let groups = crate::mappings::key_groups();
+            let of = |name| {
+                groups
+                    .iter()
+                    .any(|(g, all)| *g == name && all.iter().any(|k| keys.contains(&k.as_str())))
+            };
+            of("Letters") || of("Numbers") || of("Punctuation")
+        };
+        let saved = normalized(keys);
+        // The right Alt is AltGr on many layouts.
+        let saved_moves = moves(&saved.1) || keys.iter().any(|k| k == "RightAlt");
+        let mut unsure = (self.unread.first())
+            .map(|other| format!("VibeConsole has no name for a key in {other}"));
+        for binding in self.bindings.iter().map(|keys| normalized(keys)) {
+            let same = binding == saved;
+            if same && (self.us_layout || !saved_moves) && !self.remapped {
+                return Verdict::Fine;
+            }
+            if !self.us_layout
+                && (same || binding.0 == saved.0 && moves(&binding.1) && moves(&saved.1))
+            {
+                unsure = Some("other keyboard layouts may have these keys elsewhere".into());
+            }
+        }
+        if self.remapped {
+            unsure = Some("GNOME's keyboard options may move keys".into());
+        }
+        match unsure {
+            Some(why) => Verdict::Unverified(format!(
+                "whether {} is the shortcut the desktop approved for Flow, {} ({why})",
+                keys.join("+"),
+                self.shown()
+            )),
+            None => Verdict::Bad(
+                format!(
+                    "Hold to talk holds {}, but the desktop approved {} for Flow's push-to-talk",
+                    keys.join("+"),
+                    self.shown()
+                ),
+                Some(self.shown()),
+            ),
+        }
+    }
+}
+/// The modifiers, sorted, and the other keys. The desktop doesn't tell a left modifier from a
+/// right one.
+fn normalized(keys: &[String]) -> (Vec<&str>, Vec<&str>) {
+    let (mut modifiers, rest): (Vec<_>, Vec<_>) = (keys.iter())
+        .map(|k| (k.strip_prefix("Right").filter(|m| is_modifier(m))).unwrap_or(k))
+        .partition(|k| is_modifier(k));
+    modifiers.sort_unstable();
+    (modifiers, rest)
+}
+fn is_modifier(key: &str) -> bool {
+    crate::mappings::NAMED_KEYS[..8].contains(&key)
 }
 /// Whether `keys` are modifiers and nothing else: the only shortcuts a desktop may refuse.
 pub fn only_modifiers(keys: &[String]) -> bool {
-    let modifiers = &crate::mappings::key_groups()[0].1;
-    !keys.is_empty() && keys.iter().all(|k| modifiers.contains(k))
+    !keys.is_empty() && keys.iter().all(|k| is_modifier(k))
 }
 
 pub const DEFERRED: &str = "Flow repair deferred";
@@ -131,6 +248,113 @@ mod tests {
     use super::{Step::*, *};
 
     const LIMIT: Duration = Duration::from_millis(1);
+
+    /// wispr-flow ticket 08: only a shortcut that can't be any approved one is bad, and both are
+    /// named. Left and right modifiers are one to the desktop; on another layout a letter may
+    /// be the same key by another name; a key VibeConsole has no name for can't be told.
+    #[test]
+    fn a_shortcut_is_bad_only_when_the_desktop_approved_others() {
+        let keys = |s: &str| crate::mappings::parse_shortcut(s).unwrap();
+        let with = |saved: &str, approved: &[&str], unread: &[&str], us_layout, remapped| {
+            let approved = Approved {
+                bindings: approved.iter().map(|s| keys(s)).collect(),
+                unread: unread.iter().map(|s| s.to_string()).collect(),
+                us_layout,
+                remapped,
+            };
+            Shortcuts::Portal(Ok(approved)).verdict(&keys(saved))
+        };
+        let said = |saved: &str, approved: &[&str], unread: &[&str], us_layout| {
+            with(saved, approved, unread, us_layout, false)
+        };
+        for (saved, approved) in [
+            ("Ctrl+Space", &["Ctrl+Space"][..]),
+            ("RightCtrl+Space", &["Ctrl+Space"]),
+            ("CapsLock", &["Ctrl+Space", "CapsLock"]),
+        ] {
+            assert_eq!(said(saved, approved, &[], true), Verdict::Fine, "{saved}");
+            let unread = said(saved, approved, &["<Hyper>x"], false);
+            assert_eq!(unread, Verdict::Fine, "{saved}: one match is enough");
+        }
+        for saved in ["Shift+Ctrl+D", "RightAlt+Space"] {
+            let approved = ["Ctrl+Shift+D", "Alt+Space"];
+            assert_eq!(said(saved, &approved, &[], true), Verdict::Fine, "{saved}");
+        }
+        for (saved, us) in [
+            ("Alt+Space", true),
+            ("Alt+Space", false),
+            ("Ctrl+Shift+Space", true),
+            ("CapsLock", false),
+            ("Ctrl+D", false),
+        ] {
+            let Verdict::Bad(why, Some(fix)) = said(saved, &["Ctrl+Space"], &[], us) else {
+                panic!("{saved}: not bad")
+            };
+            assert!(
+                why.contains(&keys(saved).join("+")) && why.contains("Ctrl+Space"),
+                "{why}"
+            );
+            assert_eq!(fix, "Ctrl+Space");
+        }
+        assert!(matches!(
+            said("Ctrl+A", &["Ctrl+Q"], &[], true),
+            Verdict::Bad(..)
+        ));
+        for (found, why) in [
+            (said("Ctrl+A", &["Ctrl+Q"], &[], false), "layout"),
+            // The same name isn't the same key there: Z and Y swap on a German layout, and the
+            // right Alt is AltGr.
+            (said("Ctrl+Z", &["Ctrl+Z"], &[], false), "layout"),
+            (said("RightAlt+Space", &["Alt+Space"], &[], false), "layout"),
+            // Alt and Super may be swapped: neither a match nor a difference is certain.
+            (
+                with("Alt+Space", &["Meta+Space"], &[], true, true),
+                "keyboard options",
+            ),
+            (
+                with("Alt+Space", &["Alt+Space"], &[], true, true),
+                "keyboard options",
+            ),
+            (
+                said("Alt+Space", &["Ctrl+Space"], &["<Hyper>x"], true),
+                "<Hyper>x",
+            ),
+            (
+                Shortcuts::Portal(Err("denied".into())).verdict(&keys("Alt+Space")),
+                "denied",
+            ),
+            (
+                Shortcuts::Unknown("no portal".into()).verdict(&keys("Alt+Space")),
+                "no portal",
+            ),
+        ] {
+            let Verdict::Unverified(said) = found else {
+                panic!("{why}: {found:?}")
+            };
+            assert!(said.contains(why), "{said}");
+        }
+        assert_eq!(Shortcuts::Any.verdict(&keys("Alt+Space")), Verdict::Fine);
+        // Modifiers alone are refused as before, and the approved one is the way out.
+        let shift = Shortcuts::Portal(Ok(Approved {
+            bindings: vec![keys("Ctrl+Space")],
+            unread: Vec::new(),
+            us_layout: true,
+            remapped: false,
+        }));
+        let Verdict::Bad(why, fix) = shift.verdict(&keys("Shift")) else {
+            panic!("Shift")
+        };
+        assert!(why.contains("modifiers alone"), "{why}");
+        assert_eq!(fix.as_deref(), Some("Ctrl+Space"));
+        // One VibeConsole can't record isn't offered.
+        let Verdict::Bad(_, fix) = said("Shift", &[], &["<Hyper>x"], true) else {
+            panic!("Shift")
+        };
+        assert_eq!(fix, None);
+        // Nothing recorded: nothing to compare.
+        let unread = Shortcuts::Portal(Err("denied".into()));
+        assert_eq!(unread.verdict(&[]), Verdict::Fine);
+    }
 
     #[test]
     fn a_flow_that_may_be_dictating_is_never_quit_or_given_recovery_steps() {

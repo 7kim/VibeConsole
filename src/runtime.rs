@@ -1459,9 +1459,9 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 // Which Flow launcher VibeConsole starts (the running Flow's, else the AppImage first).
                 if config.dictation.repairable() {
                     out.push(crate::flow::doctor());
-                    // wispr-flow ticket 03: a saved shortcut Flow can't bind in this session.
+                    // wispr-flow tickets 03, 08: a saved shortcut Flow can't hear here.
                     let keys = &config.flow_shortcut;
-                    if crate::flow::only_modifiers(keys) {
+                    if !keys.is_empty() {
                         let desktop = crate::flow::shortcuts(&mut *crate::gamepad::run_program());
                         out.extend(flow_shortcut_line(&desktop, keys));
                     }
@@ -1979,15 +1979,19 @@ fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> S
     format!("Keyboard-free: {state}: {}", parts.join(" · "))
 }
 
-/// wispr-flow ticket 03: what `doctor` says of a saved shortcut of modifiers alone.
+/// wispr-flow tickets 03, 08: what `doctor` says of the saved push-to-talk shortcut.
 fn flow_shortcut_line(desktop: &crate::flow::Shortcuts, keys: &[String]) -> Option<String> {
-    match (desktop.check(keys), desktop) {
-        (Err(why), _) => Some(format!("Problem · Flow shortcut: {why}")),
-        (_, crate::flow::Shortcuts::Unknown(why)) => Some(format!(
-            "Flow shortcut {}: not verified: whether this desktop lets Flow use it ({why})",
-            keys.join("+")
+    use crate::flow::{Shortcuts, Verdict};
+    let keys_shown = keys.join("+");
+    match desktop.verdict(keys) {
+        Verdict::Bad(why, _) => Some(format!("Problem · Flow shortcut: {why}")),
+        Verdict::Unverified(why) => {
+            Some(format!("Flow shortcut {keys_shown}: not verified: {why}"))
+        }
+        Verdict::Fine if matches!(desktop, Shortcuts::Portal(_)) => Some(format!(
+            "Flow shortcut {keys_shown}: the desktop approved it for Flow's push-to-talk"
         )),
-        _ => None,
+        Verdict::Fine => None,
     }
 }
 /// v7.9 ticket 106: doctor's line for the app Hold to talk drives.
@@ -2018,7 +2022,15 @@ mod tests {
     fn doctor_lists_a_flow_shortcut_the_desktop_cant_bind() {
         use crate::flow::Shortcuts;
         let keys = ["Shift".to_owned()];
-        let line = flow_shortcut_line(&Shortcuts::Portal, &keys).unwrap();
+        let portal = |bindings: &[&str]| {
+            Shortcuts::Portal(Ok(crate::flow::Approved {
+                bindings: vec![bindings.iter().map(|k| k.to_string()).collect()],
+                unread: Vec::new(),
+                us_layout: true,
+                remapped: false,
+            }))
+        };
+        let line = flow_shortcut_line(&portal(&["Ctrl", "Space"]), &keys).unwrap();
         let short = checklist(&[line], &None, Ok(&[])).join("\n");
         assert!(
             short.contains("Flow shortcut") && short.contains("regular key"),
@@ -2027,6 +2039,19 @@ mod tests {
         let unknown = flow_shortcut_line(&Shortcuts::Unknown("no portal".into()), &keys).unwrap();
         assert!(unknown.contains("not verified") && unknown.contains("no portal"));
         assert_eq!(flow_shortcut_line(&Shortcuts::Any, &keys), None);
+        // wispr-flow ticket 08: a valid one the desktop didn't approve, and one it did.
+        let keys = ["Alt".to_owned(), "Space".into()];
+        let line = flow_shortcut_line(&portal(&["Ctrl", "Space"]), &keys).unwrap();
+        let short = checklist(&[line], &None, Ok(&[])).join("\n");
+        assert!(
+            short.contains("holds Alt+Space") && short.contains("approved Ctrl+Space"),
+            "{short}"
+        );
+        let same = flow_shortcut_line(&portal(&["Alt", "Space"]), &keys).unwrap();
+        assert!(
+            same.contains("Alt+Space: the desktop approved it"),
+            "{same}"
+        );
     }
 
     /// v7.8 ticket 71: `doctor --all` says which live Orca pane each Orca agent matched, or

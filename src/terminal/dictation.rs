@@ -8,7 +8,10 @@
 
 use super::FLOW_DEAF;
 use crate::Result;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 pub(super) struct Dictation {
     /// A Flow request is running; output stays paused until it ends.
@@ -37,6 +40,7 @@ pub(super) struct Dictation {
     /// What `shortcuts` last answered, and the question in flight (wispr-flow ticket 03).
     desktop: crate::flow::Shortcuts,
     asked: Option<std::sync::mpsc::Receiver<crate::flow::Shortcuts>>,
+    asked_at: Option<Instant>,
     /// Where the service notes for `doctor` that Flow can't hear the keyboard (tests: a
     /// temporary folder, or None).
     marker: Option<PathBuf>,
@@ -89,6 +93,7 @@ impl Default for Dictation {
             shortcuts: |_| crate::flow::Shortcuts::Unknown("not checked in tests".into()),
             desktop: crate::flow::Shortcuts::Unknown("not asked yet".into()),
             asked: None,
+            asked_at: None,
             #[cfg(not(test))]
             marker: crate::status::state_dir()
                 .ok()
@@ -101,7 +106,7 @@ impl Default for Dictation {
 
 impl Dictation {
     /// What the desktop lets Flow bind, as last answered, and asks again: on a thread, one at
-    /// a time, so a hung portal never blocks the session loop.
+    /// a time and at most every 5 s, so a hung portal never blocks the session loop.
     pub fn desktop_shortcuts(&mut self) -> &crate::flow::Shortcuts {
         use std::sync::mpsc::TryRecvError;
         match self.asked.as_ref().map(|asked| asked.try_recv()) {
@@ -109,6 +114,11 @@ impl Dictation {
             Some(Ok(found)) => self.desktop = found,
             Some(Err(TryRecvError::Disconnected)) | None => {}
         }
+        self.asked = None;
+        if (self.asked_at).is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+            return &self.desktop;
+        }
+        self.asked_at = Some(Instant::now());
         let (sender, receiver) = std::sync::mpsc::channel();
         let shortcuts = self.shortcuts;
         std::thread::spawn(move || {
@@ -273,6 +283,7 @@ impl Dictation {
     pub fn fake_shortcuts(&mut self, shortcuts: crate::flow::ShortcutProbe) {
         self.shortcuts = shortcuts;
         self.asked = None;
+        self.asked_at = None;
         self.desktop = crate::flow::Shortcuts::Unknown("not asked yet".into());
     }
     pub fn wait_shortcuts(&mut self) {

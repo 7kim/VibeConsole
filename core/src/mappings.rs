@@ -810,11 +810,8 @@ pub fn symbol_keys(layout: Option<&str>) -> (Vec<(String, String)>, Option<Strin
     (rows, note)
 }
 
-pub fn config_path() -> Result<PathBuf> {
-    #[cfg(test)]
-    if let Some(root) = crate::stand_in() {
-        return Ok(root.join("config/vibeconsole/mappings.tsv"));
-    }
+/// The folder apps keep their configuration in.
+pub(crate) fn config_base() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
         Some(value) => PathBuf::from(value),
         None => {
@@ -825,6 +822,14 @@ pub fn config_path() -> Result<PathBuf> {
     if !base.is_absolute() {
         return Err("configuration directory must be absolute (XDG_CONFIG_HOME or HOME)".into());
     }
+    Ok(base)
+}
+pub fn config_path() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = crate::stand_in() {
+        return Ok(root.join("config/vibeconsole/mappings.tsv"));
+    }
+    let base = config_base()?;
     let path = base.join("vibeconsole/mappings.tsv");
     // Copy a pre-rename KeyAI configuration once; the old file stays as a backup.
     let old = base.join("keyai/mappings.tsv");
@@ -3003,19 +3008,22 @@ pub fn gnome_shortcut(output: &str) -> Option<String> {
     let (mut keys, mut rest) = (Vec::new(), first);
     while let Some(after) = rest.strip_prefix('<') {
         let (modifier, tail) = after.split_once('>')?;
-        keys.push(match modifier {
-            "Super" => "Meta",
-            "Control" | "Primary" | "Ctrl" => "Ctrl",
-            "Shift" => "Shift",
-            "Alt" => "Alt",
+        keys.push(match modifier.to_ascii_lowercase().as_str() {
+            "super" | "mod4" => "Meta",
+            "control" | "primary" | "ctrl" => "Ctrl",
+            "shift" => "Shift",
+            "alt" | "mod1" => "Alt",
             _ => return None,
         });
         rest = tail;
     }
     let key = match rest {
         "Super" | "Super_L" | "Super_R" if keys.is_empty() => "Meta".to_owned(),
-        "Page_Up" => "PageUp".into(),
-        "Page_Down" => "PageDown".into(),
+        "Page_Up" | "Prior" => "PageUp".into(),
+        "Page_Down" | "Next" => "PageDown".into(),
+        "Caps_Lock" => "CapsLock".into(),
+        "bracketleft" => "LeftBracket".into(),
+        "bracketright" => "RightBracket".into(),
         "Above_Tab" => "Grave".into(),
         "space" => "Space".into(),
         key if key.len() == 1 && key.chars().all(|c| c.is_ascii_alphanumeric()) => {
@@ -8593,6 +8601,9 @@ mod pack_tests {
             ("['<Super><Alt>Left']", Some("Meta+Alt+Left")),
             ("['<Primary><Shift>z']", Some("Ctrl+Shift+Z")),
             ("['<Super>Above_Tab']", Some("Meta+Grave")),
+            ("['<ctrl><Mod1>Prior']", Some("Ctrl+Alt+PageUp")),
+            ("['Caps_Lock']", Some("CapsLock")),
+            ("['<Mod4>bracketleft']", Some("Meta+LeftBracket")),
             ("@as []", None),
             ("['<Hyper>x']", None),
             ("['<Super>XF86Explorer']", None),
