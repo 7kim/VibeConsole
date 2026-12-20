@@ -3274,7 +3274,10 @@ impl Terminal {
         }
         // v7.7 ticket 242: the login service's note that Flow can't hear its keyboard, from
         // the file doctor reads; no file, nothing listed.
-        if let Some(note) = self.dictation.note() {
+        // Another Dictation app selected: no repair to offer (wispr-flow ticket 11).
+        if let Some(note) = self.dictation.note()
+            && mappings::load_config(&self.path).map_or(true, |c| c.dictation.repairable())
+        {
             self.problems.push(crate::runtime::Problem {
                 stage: "Wispr Flow",
                 message: note,
@@ -4221,13 +4224,25 @@ impl Terminal {
                         head("Wispr Flow"),
                         one(
                             format!(
-                                "Start Wispr Flow with VibeConsole · {} (next launch)",
-                                on(self.dictation.start_enabled())
+                                "Start Wispr Flow with VibeConsole · {} ({})",
+                                on(self.dictation.start_enabled()),
+                                match config.dictation.repairable() {
+                                    true => "next launch".into(),
+                                    false => format!("not used with {}", config.dictation.name()),
+                                }
                             ),
                             Some(16),
                         ),
                         one(
-                            "Start or repair Wispr Flow · output pauses meanwhile".into(),
+                            match config.dictation.repairable() {
+                                true => {
+                                    "Start or repair Wispr Flow · output pauses meanwhile".into()
+                                }
+                                false => format!(
+                                    "Start or repair Wispr Flow · unavailable: {} is the Dictation app",
+                                    config.dictation.name()
+                                ),
+                            },
                             Some(12),
                         ),
                         // v7.9 ticket 266: its own section, so Handy isn't picked under Flow.
@@ -5762,9 +5777,25 @@ impl Terminal {
         true
     }
 
+    /// wispr-flow ticket 11: whether Wispr Flow is the selected Dictation app, read from the
+    /// saved config now. If not, the notice says so and Flow isn't asked about or touched.
+    fn flow_selected(&mut self) -> Result<bool> {
+        let app = (mappings::load_config(&self.path).map_err(stage("file I/O"))?).dictation;
+        if !app.repairable() {
+            self.notice = format!(
+                "Wispr Flow left alone: {} is the Dictation app; VibeConsole starts and repairs only a selected Wispr Flow.",
+                app.name()
+            );
+        }
+        Ok(app.repairable())
+    }
+
     fn request_flow(&mut self) -> Result<()> {
         if self.service() {
             return self.start_flow();
+        }
+        if !self.flow_selected()? {
+            return Ok(());
         }
         let confirmed = match self.dictation.running() {
             Ok(running) => running,
@@ -5789,12 +5820,16 @@ impl Terminal {
         {
             return Ok(());
         }
-        if !self.flow_can_quit(confirmed) {
+        // Both asked again: either may have changed while the question was open.
+        if !self.flow_selected()? || !self.flow_can_quit(confirmed) {
             return Ok(());
         }
         self.start_flow_with(confirmed)
     }
     fn start_flow(&mut self) -> Result<()> {
+        if !self.flow_selected()? {
+            return Ok(());
+        }
         if self.dictation.running()? || self.listening.is_some() || self.voice.is_some() {
             self.notice = format!(
                 "{}: finish dictating and confirm repair in System",
@@ -5850,6 +5885,10 @@ impl Terminal {
         }
         if vibeconsole_core::emulated().is_some() {
             self.notice = "Wispr Flow: not started in an emulated run.".into(); // v7.8 ticket 01
+            return Ok(());
+        }
+        if !self.flow_selected()? {
+            self.error.clear(); // an earlier try's
             return Ok(());
         }
         if !self.dictation.installed().map_err(|e| {
@@ -6147,7 +6186,11 @@ impl Terminal {
                         return Ok(());
                     }
                     let submitted = if action.flow() {
-                        self.start_flow()
+                        let started = self.start_flow();
+                        if started.is_ok() && !self.dictation.pending() {
+                            return Ok(()); // refused or deferred: the notice says why
+                        }
+                        started
                     } else {
                         self.actions.submit(action, None)
                     };
@@ -6706,6 +6749,18 @@ impl Terminal {
             self.notice = line;
         }
         self.end_listening();
+    }
+    /// wispr-flow ticket 11: whether the keyboard holds keys for Hold to talk on `pad` when
+    /// the config saved now wants none, or the reverse. An unreadable one is `talk_refused`'s.
+    fn talk_keys_stale(&self, pad: Control) -> bool {
+        let Some(keyboard) = self.output.as_ref().map(|o| &o.keyboard) else {
+            return false;
+        };
+        keyboard.controls().any(|c| c == pad)
+            && mappings::load_config(&self.path).is_ok_and(|c| {
+                let keys = c.dictation == mappings::Dictation::Flow && !c.flow_shortcut.is_empty();
+                keyboard.has_keys(pad) != keys
+            })
     }
     /// v7.9 ticket 33: why Hold to talk can't hold Flow's shortcut now, if it can't.
     fn talk_refused(&self) -> Option<String> {
@@ -8575,6 +8630,24 @@ impl Terminal {
                     }
                     continue;
                 }
+            }
+            // wispr-flow ticket 11: the keyboard still has the Dictation app's keys from before
+            // another process changed it. A transition: this press drives neither app, the
+            // next one the app selected now.
+            if let Event::Press(pad) = &event
+                && self.output.is_some()
+                && self.wanted_run
+                && !self.suspended
+                && (self.fired(*pad)?)
+                    .is_some_and(|m| m.action == crate::actions::Action::HoldToTalk)
+                && self.talk_keys_stale(*pad)
+            {
+                self.reload_keyboard()?;
+                self.notice = format!(
+                    "{}: Hold to talk: the Dictation app changed; press again",
+                    self.name(*pad)
+                );
+                continue;
             }
             // v7.9 ticket 33: Hold to talk with no shortcut recorded or Flow not running is
             // refused before the keyboard sees the press: nothing is held (its release is then
@@ -24772,14 +24845,14 @@ const TABS: [(&str, TabRows); 10] = [
                 "Start Wispr Flow with VibeConsole",
                 Some((
                     16,
-                    "Toggle automatic Flow startup for interactive sessions and the login service.",
+                    "Toggle automatic Flow startup for interactive sessions and the login service. Used only while Wispr Flow is the Dictation app.",
                 )),
             ),
             (
                 "Start or repair Wispr Flow",
                 Some((
                     12,
-                    "Starts Flow if it is not running, or quits and reopens it once if it is, then checks it opened VibeConsole's keyboard. Output pauses meanwhile and resumes on success.",
+                    "Only while Wispr Flow is the Dictation app. Starts Flow if it is not running, or quits and reopens it once if it is, then checks it opened VibeConsole's keyboard. Output pauses meanwhile and resumes on success.",
                 )),
             ),
             ("Hold to talk", None),
@@ -25354,8 +25427,12 @@ fn dispatch_menu(
             mappings::save_config(path, &config)?;
             ui.dictation.set_start_enabled(config.start_flow);
             ui.notice = format!(
-                "Start Wispr Flow with VibeConsole: {} (takes effect next launch).",
-                if config.start_flow { "On" } else { "Off" }
+                "Start Wispr Flow with VibeConsole: {} ({}).",
+                if config.start_flow { "On" } else { "Off" },
+                match config.dictation.repairable() {
+                    true => "takes effect next launch".into(),
+                    false => format!("not used with {}", config.dictation.name()),
+                }
             );
             Ok(())
         })(),

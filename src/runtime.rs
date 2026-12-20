@@ -1443,17 +1443,21 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     )
                 },
             ));
+            let config = crate::mappings::load_config(&crate::mappings::config_path()?);
             // v7.7 ticket 214: the login service's note that Flow can't hear its keyboard.
             let flow = crate::status::state_dir().and_then(|d| {
                 Ok(std::fs::read_to_string(
                     d.join(crate::terminal::FLOW_MARKER),
                 )?)
             });
-            if let Ok(text) = flow {
+            // wispr-flow ticket 11: not while another Dictation app is selected.
+            if let Ok(text) = flow
+                && (config.as_ref()).map_or(true, |c| c.dictation.repairable())
+            {
                 out.push(format!("Flow: {}", text.trim()));
             }
             // v7.9 ticket 106: the app Hold to talk drives, and whether it's running.
-            if let Ok(config) = crate::mappings::load_config(&crate::mappings::config_path()?) {
+            if let Ok(config) = config {
                 // v7.9 ticket 109: a D-Bus app runs (and listens) when it owns its bus name.
                 let running = match config.dictation.bus() {
                     Some(app) => crate::actions::bus_owner(app.bus, crate::gamepad::run_program())
@@ -1464,8 +1468,8 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     None => crate::actions::flow_running(),
                 };
                 out.push(dictation_line(config.dictation, running));
-                // Which Flow launcher VibeConsole starts (official AppImage first), when used.
-                if config.start_flow || config.dictation == crate::mappings::Dictation::Flow {
+                // Which Flow launcher VibeConsole starts (official AppImage first).
+                if config.dictation.repairable() {
                     out.push(crate::actions::flow_doctor());
                 }
             }

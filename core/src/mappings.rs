@@ -872,6 +872,11 @@ impl Dictation {
             Self::Vocalinux => Some(crate::actions::VOCALINUX),
         }
     }
+    /// wispr-flow ticket 11: whether VibeConsole can start and repair this app. With another
+    /// app selected, Wispr Flow is left alone.
+    pub fn repairable(self) -> bool {
+        self == Self::Flow
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -23091,6 +23091,266 @@ fn openwhispr_holds_dictation_and_voice_assistant_on_the_pinned_bus_owner() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// wispr-flow ticket 11: the same workflow (startup, System's repair, a repair pad, Hold to
+/// talk) for each provider, with both apps there, one missing and neither. Only the selected
+/// one is ever asked about, started or driven, and the choice saved stays.
+#[test]
+fn only_the_selected_dictation_app_is_started_repaired_or_driven() {
+    use crate::actions::Action;
+    use std::sync::atomic::AtomicUsize;
+    static FLOW_PROBES: AtomicUsize = AtomicUsize::new(0);
+    fn probed<T>(answer: T) -> Result<T> {
+        FLOW_PROBES.fetch_add(1, Ordering::SeqCst);
+        Ok(answer)
+    }
+    const PROBE: &str = "gdbus call --session --timeout 2 --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.GetNameOwner com.openwhispr.App";
+    const TOGGLE: &str = "gdbus call --session --timeout 2 --dest :1.42 --object-path /com/openwhispr/App --method com.openwhispr.App.Toggle";
+    for app in [mappings::Dictation::Flow, mappings::Dictation::OpenWhispr] {
+        for (flow, openwhispr) in [(true, true), (true, false), (false, true), (false, false)] {
+            let case = format!("{} flow={flow} openwhispr={openwhispr}", app.name());
+            let (dir, mut ui, ran, pads) = configure_session("provider-boundary");
+            let path = dir.join("mappings.tsv");
+            let [talk, repair, ..] = pads;
+            let mut config = mappings::load_config(&path).unwrap();
+            config.dictation = app;
+            config.start_flow = true;
+            config.flow_shortcut = strings(&["Ctrl", "Space"]);
+            config.mappings = vec![
+                Mapping::new_action(talk, mappings::Input::Pad, Action::HoldToTalk).unwrap(),
+                Mapping::new_action(repair, mappings::Input::Pad, Action::Flow).unwrap(),
+            ];
+            config.mappings[1].status = true;
+            mappings::save_config(&path, &config).unwrap();
+            ui.run_mappings = config.mappings.clone();
+            ui.script = Some(Play {
+                openwhispr_owner: openwhispr.then_some("(':1.42',)"),
+                ..Play::default()
+            });
+            ui.reload_keyboard().unwrap();
+            let marker = dir.join(FLOW_MARKER);
+            std::fs::write(&marker, "Flow can't hear VibeConsole's keyboard\n").unwrap();
+            ui.dictation.set_marker(marker);
+            // Installed but not running, so a repair would launch it; then running for Hold to talk.
+            ui.dictation.fake_installed(match flow {
+                true => || probed(true),
+                false => || probed(false),
+            });
+            ui.dictation.fake_portal_helper(|| probed(None));
+            ui.dictation.fake_running(|| probed(false));
+            FLOW_PROBES.store(0, Ordering::SeqCst);
+            let selected = app == mappings::Dictation::Flow;
+            let refused = |ui: &Terminal, step: &str| {
+                assert!(
+                    ui.notice.contains("OpenWhispr is the Dictation app"),
+                    "{case}: {step}: {}",
+                    ui.notice
+                );
+                assert!(ui.wanted_run && !ui.suspended, "{case}: {step} paused");
+            };
+            // What the repair asked for, once it has ended and output is back.
+            let settle = |ui: &mut Terminal| {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while ui.dictation.pending() || ui.actions.busy() {
+                    ui.tick().unwrap();
+                    assert!(Instant::now() < deadline, "{case}: {}", ui.error);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let asked = ran.try_iter().collect::<Vec<_>>();
+                ui.dictation.take_resume();
+                ui.wanted_run = true;
+                ui.suspended = false;
+                let mut output = crate::keyboard::Output::recording(&[]).unwrap();
+                output.keyboard.resume();
+                ui.output = Some(output);
+                ui.reload_keyboard().unwrap();
+                asked
+            };
+
+            ui.error = "Flow stage timed out".into(); // an earlier try's
+            ui.startup_flow().unwrap();
+            if !selected {
+                refused(&ui, "startup");
+                assert_eq!(ui.error, "", "{case}");
+            }
+            let expected = if selected && flow {
+                vec![Action::Flow]
+            } else {
+                vec![]
+            };
+            assert_eq!(settle(&mut ui), expected, "{case}: startup");
+
+            // System › Start or repair: the other provider's isn't even asked about.
+            ui.terminal_run = true;
+            ui.script.as_mut().unwrap().steps =
+                VecDeque::from([Step::Key(Key::Down), Step::Key(Key::Enter)]);
+            dispatch_menu(&mut ui, &path, &mut Vec::new(), 12).unwrap();
+            if !selected {
+                refused(&ui, "System");
+                assert!(ui.script.as_ref().unwrap().screens.is_empty(), "{case}");
+            }
+            let expected = if selected { vec![Action::Flow] } else { vec![] };
+            assert_eq!(settle(&mut ui), expected, "{case}: System");
+
+            ui.handle_events(vec![
+                Event::Press(repair),
+                Event::Release(repair, crate::ReleaseType::NoteOff),
+            ])
+            .unwrap();
+            if !selected {
+                refused(&ui, "pad");
+                assert!(!ui.phases.contains_key(&repair), "{case}: nothing was sent");
+            }
+            assert_eq!(settle(&mut ui), expected, "{case}: pad");
+
+            // Flow's old note offers a repair only while Flow is the selected app.
+            ui.dictation
+                .mark(Some("Flow can't hear VibeConsole's keyboard"));
+            ui.read_problems();
+            let offered = (ui.problems.iter()).any(|p| p.fix == crate::runtime::Fix::Flow);
+            assert_eq!(offered, selected, "{case}");
+            ui.view = Some(config.clone());
+            let pane = (ui.tab_panes(7, 120, usize::MAX).into_iter())
+                .flat_map(|(_, rows)| rows)
+                .flat_map(|(lines, _)| lines)
+                .collect::<Vec<_>>()
+                .join("\n");
+            for row in [
+                "not used with OpenWhispr",
+                "unavailable: OpenWhispr is the Dictation app",
+            ] {
+                assert_eq!(pane.contains(row), !selected, "{case}: {row}");
+            }
+
+            ui.dictation.fake_running(match flow {
+                true => || probed(true),
+                false => || probed(false),
+            });
+            ui.script.as_mut().unwrap().ran.clear();
+            ui.handle_events(vec![
+                Event::Press(talk),
+                Event::Release(talk, crate::ReleaseType::NoteOff),
+            ])
+            .unwrap();
+            let calls = &ui.script.as_ref().unwrap().ran;
+            let keys = &ui.output.as_ref().unwrap().recorded;
+            match (selected, openwhispr) {
+                (true, _) => {
+                    assert!(calls.is_empty(), "{case}: {calls:?}");
+                    assert_eq!(!keys.is_empty(), flow, "{case}: {keys:?}");
+                }
+                (false, true) => assert_eq!(calls, &[PROBE, TOGGLE, TOGGLE], "{case}"),
+                (false, false) => assert_eq!(calls, &[PROBE], "{case}"),
+            }
+            if !selected {
+                assert!(keys.is_empty(), "{case}: {keys:?}");
+                assert_eq!(FLOW_PROBES.load(Ordering::SeqCst), 0, "{case}");
+            }
+            assert!(ran.try_recv().is_err(), "{case}");
+            assert_eq!(mappings::load_config(&path).unwrap().dictation, app);
+            drop(ui);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
+/// wispr-flow ticket 11: the automatic repair, due when the user picks another app, leaves
+/// Flow alone and output running.
+#[test]
+fn an_automatic_flow_repair_is_dropped_once_another_app_is_selected() {
+    let (dir, mut ui, ran, _) = configure_session("provider-auto-repair");
+    let path = dir.join("mappings.tsv");
+    ui.dictation.fake_hears(|_| Ok(false));
+    ui.dictation.fake_installed(|| Ok(true));
+    let node = Path::new("/dev/input/event9");
+    ui.dictation.check_after_rescue(Some(node), "test");
+    assert!(ui.dictation.repair_due());
+    let mut config = mappings::load_config(&path).unwrap();
+    config.dictation = mappings::Dictation::OpenWhispr;
+    mappings::save_config(&path, &config).unwrap();
+    ui.at_menu = true;
+    ui.tick().unwrap();
+    assert!(!ui.dictation.repair_due() && !ui.dictation.pending());
+    assert!(ui.wanted_run && !ui.suspended);
+    assert!(ran.try_recv().is_err(), "no Flow work started");
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// wispr-flow ticket 11: another process changes the Dictation app while this session runs.
+/// The press that meets the change drives neither app; the next one drives the new app only.
+#[test]
+fn a_dictation_app_changed_outside_never_drives_both() {
+    use crate::actions::Action;
+    let (dir, mut ui, ran, pads) = configure_session("provider-outside");
+    let path = dir.join("mappings.tsv");
+    let pad = pads[0];
+    let mut config = mappings::load_config(&path).unwrap();
+    config.flow_shortcut = strings(&["Ctrl", "Space"]);
+    config.mappings =
+        vec![Mapping::new_action(pad, mappings::Input::Pad, Action::HoldToTalk).unwrap()];
+    mappings::save_config(&path, &config).unwrap();
+    ui.run_mappings = config.mappings.clone();
+    ui.dictation.fake_running(|| Ok(true));
+    ui.script = Some(Play {
+        openwhispr_owner: Some("(':1.42',)"),
+        ..Play::default()
+    });
+    ui.reload_keyboard().unwrap();
+    let tap = [
+        Event::Press(pad),
+        Event::Release(pad, crate::ReleaseType::NoteOff),
+    ];
+    let done = |ui: &mut Terminal| {
+        let calls = std::mem::take(&mut ui.script.as_mut().unwrap().ran).len();
+        let keys = std::mem::take(&mut ui.output.as_mut().unwrap().recorded).len();
+        (calls, keys)
+    };
+    for (app, then) in [
+        (mappings::Dictation::OpenWhispr, (3, 0)), // who owns the name, toggle, toggle
+        (mappings::Dictation::Flow, (0, 4)),       // Ctrl+Space down and up
+    ] {
+        config.dictation = app;
+        mappings::save_config(&path, &config).unwrap();
+        ui.handle_events(tap.to_vec()).unwrap();
+        assert_eq!(done(&mut ui), (0, 0), "{app:?}");
+        assert!(ui.notice.contains("press again"), "{}", ui.notice);
+        ui.handle_events(tap.to_vec()).unwrap();
+        assert_eq!(done(&mut ui), then, "{app:?}");
+    }
+
+    // Changed while System's repair question is open: Flow is left alone.
+    ui.terminal_run = true;
+    ui.dictation.check_quit = || {
+        static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        assert_eq!(
+            ASKED.fetch_add(1, Ordering::SeqCst),
+            0,
+            "asked after the change"
+        );
+        let path = std::env::temp_dir()
+            .join(format!(
+                "vibeconsole-provider-outside-{}",
+                std::process::id()
+            ))
+            .join("mappings.tsv");
+        let mut config = mappings::load_config(&path)?;
+        config.dictation = mappings::Dictation::OpenWhispr;
+        mappings::save_config(&path, &config)
+    };
+    ui.script.as_mut().unwrap().steps =
+        VecDeque::from([Step::Key(Key::Down), Step::Key(Key::Enter)]);
+    ui.request_flow().unwrap();
+    assert!(
+        ui.notice.contains("OpenWhispr is the Dictation app"),
+        "{}",
+        ui.notice
+    );
+    assert!(!ui.dictation.pending() && ui.wanted_run);
+    assert!(ran.try_recv().is_err(), "no Flow work started");
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn openwhispr_voice_family_selects_tell_an_agent() {
     let (dir, _ui, _ran, pads) = configure_session("openwhispr-voice-menu");
