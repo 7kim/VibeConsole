@@ -7053,6 +7053,7 @@ fn a_click_switches_tabs_and_opens_rows() {
 fn system_lists_the_flow_note_and_its_fix_starts_the_repair() {
     use crate::runtime::Fix;
     let (dir, mut ui, ran, _) = configure_session("flow-note");
+    ui.terminal_run = true;
     ui.status_at = Instant::now() + Duration::from_secs(3600);
     let marker = dir.join(FLOW_MARKER);
     ui.dictation.set_marker(marker.clone());
@@ -18654,6 +18655,52 @@ fn startup_leaves_a_running_appimage_flow_alone_and_drops_the_old_note() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn running_flow_is_preserved_on_cancel_or_while_listening() {
+    let (dir, mut ui, ran, _) = configure_session("flow-preserve");
+    ui.dictation.fake_running(|| Ok(true));
+    // A running service cannot establish idle activity and must never open a prompt.
+    ui.start_flow().unwrap();
+    assert!(ui.notice.contains("deferred"));
+    ui.terminal_run = true;
+    ui.script = Some(Play {
+        steps: VecDeque::from([Step::Key(Key::Enter)]),
+        ..Play::default()
+    });
+    ui.request_flow().unwrap();
+    assert!(
+        ui.script
+            .take()
+            .unwrap()
+            .screens
+            .iter()
+            .any(|s| s.contains("activity is unknown"))
+    );
+    // Flow starts recording during confirmation. The second probe must precede the pause.
+    static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    ui.dictation.check_quit = || {
+        if PROBES.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(())
+        } else {
+            Err("Flow repair deferred: recording".into())
+        }
+    };
+    ui.script = Some(Play {
+        steps: VecDeque::from([Step::Key(Key::Down), Step::Key(Key::Enter)]),
+        ..Play::default()
+    });
+    let path = ui.path.clone();
+    dispatch_menu(&mut ui, &path, &mut Vec::new(), 12).unwrap();
+    assert!(ui.notice.contains("recording"));
+    assert!(ui.wanted_run && !ui.suspended);
+    ui.listening = Some("Listening".into());
+    ui.request_flow().unwrap();
+    assert!(ui.listening.is_some() && ui.wanted_run);
+    assert!(!ui.dictation.pending() && ran.try_recv().is_err());
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A session at startup beside an installed Flow, whose AppImage reads as `helper` says.
 fn flow_startup(
     name: &str,
@@ -18692,12 +18739,14 @@ fn startup_waits_for_the_appimage_flows_helper_while_the_session_runs() {
 }
 
 #[test]
-fn startup_begins_flow_work_when_the_appimage_flows_helper_never_starts() {
+fn startup_defers_repair_when_the_appimage_flows_helper_never_starts() {
     let (dir, mut ui, ran) = flow_startup("flow-helper-never", || Ok(Some(false)));
+    ui.dictation.fake_running(|| Ok(true));
     let (started, grace) = (Instant::now(), Duration::from_millis(100));
     ui.startup_flow_within(grace).unwrap();
     assert!(started.elapsed() >= grace, "not before the grace");
-    assert_eq!(ran.try_recv().unwrap(), crate::actions::Action::Flow);
+    assert!(ran.try_recv().is_err());
+    assert!(ui.notice.contains("deferred"));
     drop(ui);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -19036,6 +19085,18 @@ fn login_service_retries_flow_startup_until_it_works_or_time_runs_out() {
         "{}",
         ui.error
     );
+
+    // A running app appeared after the startup probe. The worker deferred before quitting.
+    let mut ui = Terminal::open_mode(&path, true).unwrap();
+    let mut deferred = 0;
+    assert!(
+        !ui.retry_flow_startup(every, window, |_| {
+            deferred += 1;
+            Err(crate::actions::FLOW_DEFERRED.into())
+        })
+        .unwrap()
+    );
+    assert_eq!(deferred, 1);
 
     // A stop during the wait between tries launches nothing more.
     let mut ui = Terminal::open_mode(&path, true).unwrap();

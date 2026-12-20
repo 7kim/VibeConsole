@@ -3989,6 +3989,7 @@ fn copy_prompt(path: &Path, mut wl_copy: Command) -> Result<()> {
 }
 
 struct Job {
+    confirmed_flow_repair: bool,
     action: Action,
     node: Option<PathBuf>,
     epoch: u64,
@@ -4040,7 +4041,7 @@ pub struct Dispatcher {
 }
 /// The one action runner every worker shares.
 type Runner =
-    Arc<dyn Fn(&Action, Option<&Path>, &dyn Fn() -> bool) -> Result<String> + Send + Sync>;
+    Arc<dyn Fn(&Action, Option<&Path>, &dyn Fn() -> bool, bool) -> Result<String> + Send + Sync>;
 /// What each worker (the shared one, and each agent's) needs to run its jobs.
 #[derive(Clone)]
 struct Worker {
@@ -4110,7 +4111,14 @@ impl Worker {
                     w.busy.fetch_add(1, Ordering::AcqRel);
                     // A runner's panic is its job's error: the worker, and the jobs queued
                     // behind it (their places in the order), live on.
-                    let run = || (w.run)(&job.action, job.node.as_deref(), &cancelled);
+                    let run = || {
+                        (w.run)(
+                            &job.action,
+                            job.node.as_deref(),
+                            &cancelled,
+                            job.confirmed_flow_repair,
+                        )
+                    };
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
                         .unwrap_or_else(|_| Err("the action stopped on an internal error".into()));
                     w.busy.fetch_sub(1, Ordering::AcqRel);
@@ -4175,11 +4183,14 @@ impl Dispatcher {
         + Sync
         + 'static,
     ) -> Self {
-        Self::build(Arc::new(AtomicU64::new(0)), run)
+        Self::build(
+            Arc::new(AtomicU64::new(0)),
+            move |action, node, cancelled, _| run(action, node, cancelled),
+        )
     }
     fn build(
         epoch: Arc<AtomicU64>,
-        run: impl Fn(&Action, Option<&Path>, &dyn Fn() -> bool) -> Result<String>
+        run: impl Fn(&Action, Option<&Path>, &dyn Fn() -> bool, bool) -> Result<String>
         + Send
         + Sync
         + 'static,
@@ -4221,24 +4232,33 @@ impl Dispatcher {
         let (taps, tap_requests) = mpsc::sync_channel(4);
         let epoch = Arc::new(AtomicU64::new(0));
         let asked = epoch.clone();
-        let mut dispatcher = Self::build(epoch, move |action, node, cancelled| {
+        let mut dispatcher = Self::build(epoch, move |action, node, cancelled, confirmed| {
             let tap = |keys: Vec<evdev::KeyCode>| tap(&taps, &asked, keys, cancelled);
-            perform(action, node, cancelled, &tap)
+            perform(action, node.map(|node| (node, confirmed)), cancelled, &tap)
         });
         dispatcher.taps = Some(tap_requests);
         dispatcher
     }
     pub fn submit(&self, action: Action, node: Option<PathBuf>) -> Result<()> {
-        self.queue(action, node, false).map(|_| ())
+        self.queue(action, node, false, false).map(|_| ())
     }
     /// v7.9 ticket 156: a job that is no pad's (Go to's Ensure agent step): its re-press key
     /// is its own, so a pad's same step queued or running doesn't swallow it, and its result
     /// says `own`, so no pad's status takes it. Ticket 320: the job's id, which its result
     /// carries (none for a re-press ignored while the same sequence is queued or running).
     pub fn submit_own(&self, action: Action) -> Result<Option<u64>> {
-        self.queue(action, None, true)
+        self.queue(action, None, true, false)
     }
-    fn queue(&self, action: Action, node: Option<PathBuf>, own: bool) -> Result<Option<u64>> {
+    pub fn submit_confirmed_flow(&self, node: Option<PathBuf>) -> Result<()> {
+        self.queue(Action::Flow, node, false, true).map(|_| ())
+    }
+    fn queue(
+        &self,
+        action: Action,
+        node: Option<PathBuf>,
+        own: bool,
+        confirmed_flow_repair: bool,
+    ) -> Result<Option<u64>> {
         if let Action::DictatedPrompt { agent, text } = &action {
             if !crate::mappings::simple_name(agent) {
                 return Err("dictation needs a simple agent name".into());
@@ -4273,6 +4293,7 @@ impl Dispatcher {
         jobs.lock().unwrap().insert(place, on_lane.is_some());
         requests
             .try_send(Job {
+                confirmed_flow_repair,
                 action,
                 node,
                 epoch: self.epoch.load(Ordering::Acquire),
@@ -4372,7 +4393,7 @@ fn tap(
 
 fn perform(
     action: &Action,
-    node: Option<&Path>,
+    flow_keyboard: Option<(&Path, bool)>,
     cancelled: &dyn Fn() -> bool,
     tap: &dyn Fn(Vec<evdev::KeyCode>) -> Result<()>,
 ) -> Result<String> {
@@ -4479,7 +4500,10 @@ fn perform(
             |args| command("gdbus", args, &cancelled),
             || launch(path, &cancelled),
         ),
-        Action::Flow => flow(node.ok_or("keyboard has not been registered")?, &cancelled),
+        Action::Flow => {
+            let (node, confirmed) = flow_keyboard.ok_or("keyboard has not been registered")?;
+            flow(node, &cancelled, confirmed)
+        }
         Action::OpenVibeConsole => open_vibeconsole(),
         Action::AppToggleQuit(path) => app_toggle(
             path,
@@ -4875,6 +4899,7 @@ fn flow_lifecycle(
     installed: bool,
     running: bool,
     registered: bool,
+    before_quit: impl FnOnce() -> Result<()>,
     mut stage: impl FnMut(FlowStep) -> Result<()>,
 ) -> Result<()> {
     if !installed {
@@ -4884,6 +4909,7 @@ fn flow_lifecycle(
         return Err("current keyboard device is unavailable".into());
     }
     if running {
+        before_quit()?;
         stage(FlowStep::Quit).map_err(|e| format!("Flow graceful quit request: {e}"))?;
         stage(FlowStep::WaitStopped).map_err(|e| format!("Flow wait for app/helper exit: {e}"))?;
     }
@@ -4891,7 +4917,39 @@ fn flow_lifecycle(
     stage(FlowStep::Capture).map_err(|e| format!("Flow helper readiness: {e}"))?;
     Ok(())
 }
-fn flow(node: &Path, cancelled: &impl Fn() -> bool) -> Result<String> {
+pub const FLOW_DEFERRED: &str = "Flow repair deferred";
+fn guard_flow_quit(streams: &[u8], confirmed: bool) -> Result<()> {
+    // A recording stream proves activity. Its absence cannot rule out pending transcription.
+    let streams = serde_json::from_slice::<Vec<serde_json::Value>>(streams).unwrap_or_default();
+    if streams.iter().any(|s| {
+        let props = &s["properties"];
+        (props["application.process.binary"]
+            .as_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case("wispr-flow"))
+            || props["application.name"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("Wispr Flow")))
+            && s["corked"] != true
+    }) {
+        return Err(format!("{FLOW_DEFERRED}: Flow is recording; finish dictating first").into());
+    }
+    if !confirmed {
+        return Err(format!("{FLOW_DEFERRED}: dictation activity is unknown; finish dictating and confirm repair in System").into());
+    }
+    Ok(())
+}
+pub fn check_flow_quit(confirmed: bool, cancelled: &impl Fn() -> bool) -> Result<()> {
+    let streams = dispatch_bytes(
+        crate::program("pactl"),
+        &strings(&["--format=json", "list", "source-outputs"]),
+        cancelled,
+        262144,
+        Duration::from_secs(1),
+    )
+    .unwrap_or_default();
+    guard_flow_quit(&streams, confirmed)
+}
+fn flow(node: &Path, cancelled: &impl Fn() -> bool, confirmed: bool) -> Result<String> {
     let result = (|| -> Result<String> {
         let path = flow_launcher().map_err(|e| format!("Flow launcher probe: {e}"))?;
         let running = flow_processes().map_err(|e| format!("Flow process probe: {e}"))?;
@@ -4905,6 +4963,7 @@ fn flow(node: &Path, cancelled: &impl Fn() -> bool) -> Result<String> {
             path.is_some(),
             !running.main.is_empty(),
             node.exists(),
+            || check_flow_quit(confirmed, cancelled),
             |stage| {
                 match stage {
                     FlowStep::Quit => {
@@ -4946,6 +5005,12 @@ fn flow(node: &Path, cancelled: &impl Fn() -> bool) -> Result<String> {
             }
         })
     })();
+    if result
+        .as_ref()
+        .is_err_and(|e| e.to_string().contains(FLOW_DEFERRED))
+    {
+        return result;
+    }
     result.map_err(|e| format!("{e}. Manual recovery: fully Quit Wispr Flow from its tray; keep VibeConsole's keyboard ready; reopen Wispr Flow; test your Flow push-to-talk key; then select Run. No forced stop or settings reset was attempted.").into())
 }
 
@@ -6373,6 +6438,31 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn flow_quit_checks_activity_again_before_dispatch() {
+        let recording =
+            br#"[{"corked":false,"properties":{"application.process.binary":"wispr-flow"}}]"#;
+        for (streams, confirmed, allowed) in [
+            (&b"[]"[..], false, false),
+            (&b"[]"[..], true, true),
+            (&recording[..], true, false),
+        ] {
+            let mut stages = Vec::new();
+            let result = flow_lifecycle(
+                true,
+                true,
+                true,
+                || guard_flow_quit(streams, confirmed),
+                |s| {
+                    stages.push(s);
+                    Ok(())
+                },
+            );
+            assert_eq!(result.is_ok(), allowed);
+            assert_eq!(stages.contains(&FlowStep::Quit), allowed);
+            assert_eq!(stages.contains(&FlowStep::Launch), allowed);
+        }
+    }
+    #[test]
     fn flow_order_explicit_repair_failure_and_exact_targets_are_recorded_only() {
         use crate::{Control, Event, keyboard::Keyboard, mappings::Mapping};
         let pad = Control::from_note(10, 36).unwrap();
@@ -6400,14 +6490,20 @@ mod tests {
         // One command: start when Flow is not running, exactly one repair when it is.
         let run = |installed, running, registered, fail: Option<FlowStep>| {
             let mut stages = Vec::new();
-            let result = flow_lifecycle(installed, running, registered, |s| {
-                stages.push(s);
-                if Some(s) == fail {
-                    Err("stage failed".into())
-                } else {
-                    Ok(())
-                }
-            });
+            let result = flow_lifecycle(
+                installed,
+                running,
+                registered,
+                || Ok(()),
+                |s| {
+                    stages.push(s);
+                    if Some(s) == fail {
+                        Err("stage failed".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
             (result.map_err(|e| e.to_string()), stages)
         };
         use FlowStep::*;

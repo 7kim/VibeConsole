@@ -31,6 +31,7 @@ pub(super) struct Dictation {
     hears: fn(&Path) -> Result<bool>,
     installed: fn() -> Result<bool>,
     running: fn() -> Result<bool>,
+    pub(super) check_quit: fn() -> Result<()>,
     portal_helper: fn() -> Result<Option<bool>>,
     /// Where the service notes for `doctor` that Flow can't hear the keyboard (tests: a
     /// temporary folder, or None).
@@ -50,6 +51,10 @@ pub(super) enum Cancelled {
 impl Default for Dictation {
     fn default() -> Self {
         Self {
+            #[cfg(not(test))]
+            check_quit: || crate::actions::check_flow_quit(true, &|| false),
+            #[cfg(test)]
+            check_quit: || Ok(()),
             pending: false,
             resume: false,
             failed: false,
@@ -105,7 +110,9 @@ impl Dictation {
     }
     /// v7.9 ticket 33: whether Wispr Flow is running.
     pub fn running(&self) -> Result<bool> {
-        (self.running)()
+        (self.running)().map_err(|e| {
+            format!("Flow process probe: {e}; check the running Flow app and retry").into()
+        })
     }
     pub fn installed(&self) -> Result<bool> {
         (self.installed)()

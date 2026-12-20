@@ -3309,20 +3309,9 @@ impl Terminal {
                 )?;
             }
             Fix::Flow => {
-                let text = format!(
-                    "{}\n\nStart or repair Wispr Flow: held keys are released and output pauses while it runs.",
-                    problem.message
-                );
-                if question(
-                    self,
-                    &text,
-                    &strings(&["Cancel", "Start or repair Wispr Flow"]),
-                )? == Some(1)
-                {
-                    self.start_flow()
-                        .map_err(|e| format!("{}: {e}", problem.stage))?;
-                    self.read_problems();
-                }
+                self.request_flow()
+                    .map_err(|e| format!("{}: {e}", problem.stage))?;
+                self.read_problems();
             }
         }
         Ok(())
@@ -5760,28 +5749,89 @@ impl Terminal {
         Ok(())
     }
 
-    /// Start or repair Wispr Flow against VibeConsole's current keyboard.
+    // A deferral is a notice. A command failure would pause output and release the dictation key.
+    fn flow_can_quit(&mut self, running: bool) -> bool {
+        if self.listening.is_some() || self.voice.is_some() {
+            self.notice = format!("{}: finish dictating first", crate::actions::FLOW_DEFERRED);
+            return false;
+        }
+        if running && let Err(error) = (self.dictation.check_quit)() {
+            self.notice = error.to_string();
+            return false;
+        }
+        true
+    }
+
+    fn request_flow(&mut self) -> Result<()> {
+        if self.service() {
+            return self.start_flow();
+        }
+        let confirmed = match self.dictation.running() {
+            Ok(running) => running,
+            Err(error) => {
+                self.notice = error.to_string();
+                return Ok(());
+            }
+        };
+        if !self.flow_can_quit(confirmed) {
+            return Ok(());
+        }
+        let title = if confirmed {
+            "Flow is running. Dictation activity is unknown. Finish dictating before restarting Flow. During repair, held keys are released and output pauses."
+        } else {
+            "Start Wispr Flow? During startup, held keys are released and output pauses."
+        };
+        if question(
+            self,
+            title,
+            &strings(&["Cancel", "Start or repair Wispr Flow"]),
+        )? != Some(1)
+        {
+            return Ok(());
+        }
+        if !self.flow_can_quit(confirmed) {
+            return Ok(());
+        }
+        self.start_flow_with(confirmed)
+    }
     fn start_flow(&mut self) -> Result<()> {
+        if self.dictation.running()? || self.listening.is_some() || self.voice.is_some() {
+            self.notice = format!(
+                "{}: finish dictating and confirm repair in System",
+                crate::actions::FLOW_DEFERRED
+            );
+            return Ok(());
+        }
+        self.start_flow_with(false)
+    }
+    fn start_flow_with(&mut self, confirmed: bool) -> Result<()> {
         if self.output.is_none() {
             self.output = Some(crate::keyboard::Output::new(
                 &self.with_gamepad(&self.run_mappings)?,
             )?);
         }
         let node = self.output.as_ref().map(|o| o.node.clone());
-        self.begin_flow(node)
+        self.begin_flow_with(node, confirmed)
     }
     /// Keys are released and output stays paused until capture is confirmed; a confirmed
     /// capture returns to running if the session was running (see `tick`).
+    #[cfg(test)]
     fn begin_flow(&mut self, node: Option<PathBuf>) -> Result<()> {
+        self.begin_flow_with(node, false)
+    }
+    fn begin_flow_with(&mut self, node: Option<PathBuf>, confirmed: bool) -> Result<()> {
         // v7.7 ticket 241: a repair started by hand allows one automatic repair again.
         self.dictation.allow_auto_repair();
         let resume = self.wanted_run;
         self.pause(PauseCause::FlowRepair)?;
         self.retry = None;
         self.connecting = false;
-        self.actions
-            .submit(crate::actions::Action::Flow, node)
-            .map_err(stage("process"))?;
+        if confirmed {
+            self.actions.submit_confirmed_flow(node)
+        } else {
+            self.actions.submit(crate::actions::Action::Flow, node)
+        }
+        .map_err(stage("process"))?;
         self.dictation.started(resume);
         self.error =
             "Flow operation pending; output stays paused. Esc/pause cancels pending work.".into();
@@ -5835,6 +5885,9 @@ impl Terminal {
             std::thread::sleep(Duration::from_millis(20));
         }
         self.start_flow()?;
+        if !self.dictation.pending() {
+            return Ok(());
+        }
         self.await_flow()
     }
     /// Waits for the Flow request `begin_flow` submitted.
@@ -5873,7 +5926,10 @@ impl Terminal {
                 Err(error) => error,
             };
             let last = Instant::now() + every > deadline;
-            if !last && !self.stop.load(Ordering::Relaxed) {
+            if !last
+                && !error.to_string().contains(crate::actions::FLOW_DEFERRED)
+                && !self.stop.load(Ordering::Relaxed)
+            {
                 crate::note(format_args!(
                     "Automatic Flow startup failed (try {tries}), retrying: {error}"
                 ));
@@ -10416,6 +10472,7 @@ impl Terminal {
         {
             self.dictation.repair_starting();
             match self.start_flow() {
+                Ok(()) if !self.dictation.pending() => {}
                 Ok(()) => {
                     self.notice =
                         "Flow can't hear VibeConsole's keyboard: trying one Flow repair".into()
@@ -25261,7 +25318,7 @@ fn dispatch_menu(
             Ok(())
         })(),
         10 => ui.select_program(ui.xbox_connected(), current),
-        12 => ui.start_flow(),
+        12 => ui.request_flow(),
         14 => ui.rename_program(),
         // v7.7 ticket 152: Devices' Xbox rows. Picking a program is a transition (held
         // keys released); nothing is written to the controller.
