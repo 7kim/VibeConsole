@@ -1,6 +1,8 @@
 # VibeConsole release: push a v* tag and this builds the x86-64 Linux packages the way v0.6.0
 # was built, then opens a DRAFT GitHub release with them and notes from the commits since the
 # previous tag. Nothing is published: review the draft on GitHub and press Publish yourself.
+# Publishing is final: releases here are immutable (a repository setting), so the files and the
+# tag can't change afterwards, and a deleted release's tag can't be used again.
 #
 #   Tag v0.7.0          -> draft release "VibeConsole 0.7.0"
 #   Tag v0.7.0-preview.1 -> draft pre-release, AppImage labelled preview.1
@@ -26,8 +28,9 @@
 # skips the gate: the branch push already ran CI on its own.
 #
 # Dry run: a push to any branch that changes this file, the notes script, the packaging
-# scripts or packaging/ (or "Run workflow" in the Actions tab) builds and checks everything and
-# keeps the files and draft notes as workflow artifacts for 7 days, with no release.
+# scripts or the packaging files they use (or "Run workflow" in the Actions tab) builds and
+# checks everything and keeps the files and draft notes as workflow artifacts for 7 days, with
+# no release.
 name: Release
 
 on:
@@ -41,7 +44,8 @@ on:
       - scripts/packages.sh
       - scripts/appimage.sh
       - scripts/install-release.sh
-      - packaging/**
+      - packaging/appimage/**
+      - packaging/debian/**
   workflow_dispatch:
 
 permissions:
@@ -250,6 +254,21 @@ jobs:
           ls -l
           sha256sum -- *.deb *.rpm *.AppImage *.tar.gz *.spdx.json install.sh >SHA256SUMS
           cat SHA256SUMS
+      # install.sh on these files, as a normal user without network: each distro gets its own
+      # package, the checksum matches, and it stops before installing.
+      - name: Installer dry run (Ubuntu, Fedora, Arch)
+        run: |
+          check() { # image, the package it must pick
+            said=$(podman run --rm --network none --user 1000 --security-opt label=disable \
+              -v "$PWD/dist:/dist:ro" -e VIBECONSOLE_DOWNLOAD=file:///dist "$1" \
+              sh /dist/install.sh --version "$VERSION" --dry-run)
+            echo "$said"
+            grep -qF "would install ${2#dist/};" <<<"$said" \
+              || { echo "::error::install.sh didn't pick ${2#dist/} in $1"; exit 1; }
+          }
+          check docker.io/library/buildpack-deps:noble-curl dist/*.deb # Ubuntu 24.04 with curl
+          check registry.fedoraproject.org/fedora:44 dist/*.rpm
+          check docker.io/library/archlinux:latest dist/*.AppImage
       - name: Build attestation
         if: needs.prepare.outputs.release == 'true'
         uses: actions/attest@v4
@@ -278,7 +297,7 @@ jobs:
         run: |
           if state=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
             if [ "$state" != true ]; then
-              echo "::error::Release $TAG is already published; this run changes nothing. Delete it or tag a new version."
+              echo "::error::Release $TAG is already published; this run changes nothing. Tag a new version."
               exit 1
             fi
             gh release upload "$TAG" dist/* --clobber
