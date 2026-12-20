@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 mod linux;
 pub(crate) use linux::start_or_repair;
-pub use linux::{READY_AS_IS, check_quit, doctor, hears, installed, ready_as_is, running};
+pub use linux::{
+    READY_AS_IS, check_quit, doctor, hears, installed, ready_as_is, running, shortcuts,
+};
 
 /// How long Flow may take to stop, and then to be ready.
 const WAIT_LIMIT: Duration = Duration::from_secs(8);
@@ -74,6 +76,41 @@ fn wait_until(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// wispr-flow ticket 03: which push-to-talk shortcuts Flow can bind here, beyond Flow's own
+/// rules (`mappings::flow_rules`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shortcuts {
+    /// Through a desktop that approves each shortcut: modifiers only with a regular key, or
+    /// Caps Lock alone (docs.wisprflow.ai "Install Wispr Flow on Linux", 20 Dec 2026).
+    Portal,
+    /// No limit known.
+    Any,
+    /// Not established, and why.
+    Unknown(String),
+}
+/// Finds [`Shortcuts`], given what runs a program. Tests swap it.
+pub type ShortcutProbe = fn(&mut dyn FnMut(&[&str]) -> Result<String>) -> Shortcuts;
+/// Shortcuts every [`Shortcuts`] takes, offered for one it doesn't.
+pub const COMPATIBLE: [&[&str]; 2] = [&["Ctrl", "Space"], &["CapsLock"]];
+impl Shortcuts {
+    /// Whether Flow can bind `keys` here; only a known limit refuses.
+    pub fn check(&self, keys: &[String]) -> Result<()> {
+        if *self == Self::Portal && only_modifiers(keys) {
+            return Err(format!(
+                "Wispr Flow push-to-talk shortcut {:?}: this desktop's shortcut portal can't bind modifiers alone; it needs a regular key with them, or Caps Lock alone",
+                keys.join("+")
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+/// Whether `keys` are modifiers and nothing else: the only shortcuts a desktop may refuse.
+pub fn only_modifiers(keys: &[String]) -> bool {
+    let modifiers = &crate::mappings::key_groups()[0].1;
+    !keys.is_empty() && keys.iter().all(|k| modifiers.contains(k))
 }
 
 pub const DEFERRED: &str = "Flow repair deferred";

@@ -270,6 +270,8 @@ struct Script {
     hits: VecDeque<u8>,
     /// v7.9 ticket 42: `gsettings get` answers (schema, key) → output; none: an error.
     gsettings: Option<fn(&str, &str) -> Option<String>>,
+    /// wispr-flow ticket 03: what the desktop lets Flow bind (None: not known).
+    flow_shortcuts: Option<crate::flow::Shortcuts>,
     rule: bool,
     /// v7.9 ticket 244: password-free switching is set up.
     helper: bool,
@@ -420,6 +422,10 @@ impl Devices for Script {
     }
 }
 impl Host for Script {
+    fn flow_shortcuts(&mut self) -> crate::flow::Shortcuts {
+        (self.flow_shortcuts.clone())
+            .unwrap_or_else(|| crate::flow::Shortcuts::Unknown("not checked in tests".into()))
+    }
     fn light_rule(&self) -> bool {
         self.rule
     }
@@ -23652,6 +23658,147 @@ fn a_flow_shortcut_flow_cant_use_is_refused() {
             "nothing saved"
         );
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// wispr-flow ticket 03: where Flow takes its shortcut through the desktop's portal, modifiers
+/// alone are refused before saving, with two that work to choose from; nothing is saved until
+/// one is chosen. The old RPM and X11 take them as before; an unknown desktop says so and saves.
+#[test]
+fn a_flow_shortcut_the_desktop_cant_bind_is_explained_before_saving() {
+    use crate::flow::Shortcuts;
+    use Key::*;
+    let dir = std::env::temp_dir().join(format!("vibeconsole-ptt-portal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    let file = dir.join("settings.json");
+    let unknown = || Shortcuts::Unknown("the session type isn't known".into());
+    // Records `keys` over a saved Alt+Space, then presses `then` in what follows.
+    let record = |desktop: Shortcuts, app, keys: &[&str], then: &[Key]| {
+        let mut config = mappings::load_config(&path).unwrap();
+        config.dictation = app;
+        config.flow_shortcut = vec!["Alt".into(), "Space".into()];
+        mappings::save_config(&path, &config).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let mut ui = Script {
+            flow_shortcuts: Some(desktop),
+            keys: [&[Enter, Down, Enter, Enter], then].concat().into(),
+            recordings: [Ok(vec![crate::actions::Step::Keys(
+                keys.iter().map(|k| k.to_string()).collect(),
+            )])]
+            .into(),
+            ..Default::default()
+        };
+        setting(&mut ui, &path, 16).unwrap();
+        assert!(ui.keys.is_empty(), "{keys:?}: a screen was missing");
+        let same = std::fs::read(&file).unwrap() == before;
+        let saved = mappings::load_config(&path)
+            .unwrap()
+            .flow_shortcut
+            .join("+");
+        (ui.screens, saved, same)
+    };
+    let flow = mappings::Dictation::Flow;
+    for keys in [&["Shift"][..], &["Ctrl", "Shift"]] {
+        // Enter on the first row, and Esc, keep the saved one.
+        for leave in [Enter, Escape] {
+            let (screens, _, same) = record(Shortcuts::Portal, flow, keys, &[leave]);
+            let refusal = screens.last().unwrap();
+            for text in [
+                "Not saved: validation: Wispr Flow push-to-talk shortcut",
+                &keys.join("+"),
+                "regular key",
+                "Keep Alt+Space",
+                "Use Ctrl+Space",
+                "Use CapsLock",
+                "VibeConsole only",
+            ] {
+                assert!(refusal.contains(text), "{keys:?}: no {text:?} in {refusal}");
+            }
+            assert!(same, "{keys:?}: nothing saved");
+        }
+        for (then, chosen) in [
+            (&[Down, Enter][..], "Ctrl+Space"),
+            (&[Down, Down, Enter], "CapsLock"),
+        ] {
+            let (_, saved, _) = record(Shortcuts::Portal, flow, keys, then);
+            assert_eq!(saved, chosen);
+        }
+        // The RPM and X11 keep taking modifiers; so does a shortcut kept for another app.
+        for (desktop, app) in [
+            (Shortcuts::Any, flow),
+            (Shortcuts::Portal, mappings::Dictation::OpenWhispr),
+        ] {
+            let (screens, saved, _) = record(desktop, app, keys, &[]);
+            assert_eq!(saved, keys.join("+"));
+            assert!(!screens[0].contains("portal"), "{}", screens[0]);
+        }
+        let (screens, saved, _) = record(unknown(), flow, keys, &[]);
+        assert_eq!(saved, keys.join("+"));
+        assert!(
+            screens[0].contains("Not verified") && screens[0].contains("session type isn't known"),
+            "{}",
+            screens[0]
+        );
+    }
+    for keys in [&["Ctrl", "Space"][..], &["CapsLock"]] {
+        let (_, saved, _) = record(Shortcuts::Portal, flow, keys, &[]);
+        assert_eq!(saved, keys.join("+"));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// wispr-flow ticket 03: a saved shortcut the portal can't bind still loads and stays saved;
+/// its menu and 8 System › Problems say what to do. Nothing is listed while the desktop is
+/// unknown, with the old RPM, or with another Dictation app.
+#[test]
+fn a_saved_flow_shortcut_the_desktop_cant_bind_loads_with_guidance() {
+    use crate::flow::Shortcuts;
+    let (dir, mut ui, _ran, _) = configure_session("portal-guidance");
+    let path = dir.join("mappings.tsv");
+    let mut config = mappings::load_config(&path).unwrap();
+    config.flow_shortcut = vec!["Shift".into()];
+    mappings::save_config(&path, &config).unwrap();
+    let saved = std::fs::read(dir.join("settings.json")).unwrap();
+
+    let mut menu = Script {
+        flow_shortcuts: Some(Shortcuts::Portal),
+        keys: [Key::Escape].into(),
+        ..Default::default()
+    };
+    setting(&mut menu, &path, 16).unwrap();
+    for text in ["shortcut: Shift", "regular key", "Ctrl+Space or CapsLock"] {
+        assert!(menu.screens[0].contains(text), "{}", menu.screens[0]);
+    }
+
+    let listed = |ui: &mut Terminal| {
+        ui.read_problems();
+        let found = ui.problems.iter().find(|p| p.stage == "Flow shortcut");
+        found.map(|p| p.message.clone())
+    };
+    ui.dictation.fake_shortcuts(|_| Shortcuts::Portal);
+    let problem = listed(&mut ui).expect("listed");
+    assert!(
+        problem.contains("\"Shift\"") && problem.contains("regular key"),
+        "{problem}"
+    );
+    for other in [(|_| Shortcuts::Any) as crate::flow::ShortcutProbe, |_| {
+        Shortcuts::Unknown("no portal".into())
+    }] {
+        ui.dictation.fake_shortcuts(other);
+        assert_eq!(listed(&mut ui), None);
+    }
+    assert_eq!(
+        std::fs::read(dir.join("settings.json")).unwrap(),
+        saved,
+        "nothing rewritten"
+    );
+    ui.dictation.fake_shortcuts(|_| Shortcuts::Portal);
+    config.dictation = mappings::Dictation::OpenWhispr;
+    mappings::save_config(&path, &config).unwrap();
+    assert_eq!(listed(&mut ui), None);
+    drop(ui);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

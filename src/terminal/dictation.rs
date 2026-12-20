@@ -33,6 +33,7 @@ pub(super) struct Dictation {
     running: fn() -> Result<bool>,
     pub(super) check_quit: fn() -> Result<()>,
     ready_as_is: fn() -> Result<Option<bool>>,
+    pub(super) shortcuts: crate::flow::ShortcutProbe,
     /// Where the service notes for `doctor` that Flow can't hear the keyboard (tests: a
     /// temporary folder, or None).
     marker: Option<PathBuf>,
@@ -79,6 +80,10 @@ impl Default for Dictation {
             ready_as_is: crate::flow::ready_as_is,
             #[cfg(test)]
             ready_as_is: || Ok(None),
+            #[cfg(not(test))]
+            shortcuts: crate::flow::shortcuts,
+            #[cfg(test)]
+            shortcuts: |_| crate::flow::Shortcuts::Unknown("not checked in tests".into()),
             #[cfg(not(test))]
             marker: crate::status::state_dir()
                 .ok()
@@ -242,6 +247,9 @@ impl Dictation {
     }
     pub fn fake_ready_as_is(&mut self, ready: fn() -> Result<Option<bool>>) {
         self.ready_as_is = ready;
+    }
+    pub fn fake_shortcuts(&mut self, shortcuts: crate::flow::ShortcutProbe) {
+        self.shortcuts = shortcuts;
     }
     pub fn set_marker(&mut self, marker: PathBuf) {
         self.marker = Some(marker);

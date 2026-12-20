@@ -484,6 +484,10 @@ trait Host {
     fn run(&mut self, _args: &[&str]) -> Result<String> {
         Err("unavailable here".into())
     }
+    /// wispr-flow ticket 03: which push-to-talk shortcuts Flow can bind here (read only).
+    fn flow_shortcuts(&mut self) -> crate::flow::Shortcuts {
+        crate::flow::Shortcuts::Unknown("unavailable here".into())
+    }
     fn orca_workspace_probe(&mut self, args: &[&str; 9]) -> OrcaWorkspaceProbe {
         let answer = orca_workspace_answer(self.run(args));
         Box::new(move || answer)
@@ -3282,6 +3286,21 @@ impl Terminal {
                 stage: "Wispr Flow",
                 message: note,
                 fix: crate::runtime::Fix::Flow,
+            });
+        }
+        // wispr-flow ticket 03: a saved shortcut Flow can't bind here; asked only when it may be.
+        if let Ok(c) = mappings::load_config(&self.path)
+            && c.dictation.repairable()
+            && crate::flow::only_modifiers(&c.flow_shortcut)
+            && let Err(why) = self.flow_shortcuts().check(&c.flow_shortcut)
+        {
+            self.problems.push(crate::runtime::Problem {
+                stage: "Flow shortcut",
+                message: why.to_string(),
+                fix: crate::runtime::Fix::Show(format!(
+                    "{}\nHold to talk keeps holding the saved one until you change it.",
+                    flow_shortcut_advice()
+                )),
             });
         }
         self.refresh_speaker_problem();
@@ -6802,10 +6821,8 @@ impl Terminal {
             }
             // `with_gamepad`'s v7 ticket 112 rule: modifiers alone never reach this terminal.
             Ok(c)
-                if self.own_focus.unwrap_or(self.configuring) && {
-                    let modifiers = &mappings::key_groups()[0].1;
-                    c.flow_shortcut.iter().all(|k| modifiers.contains(k))
-                } =>
+                if self.own_focus.unwrap_or(self.configuring)
+                    && crate::flow::only_modifiers(&c.flow_shortcut) =>
             {
                 return Some("not while VibeConsole's own window is in front: Flow's shortcut is only modifiers, which never reach it".into());
             }
@@ -11863,6 +11880,9 @@ Labels assigned to other controls in this program are omitted.",
     }
 }
 impl Host for Terminal {
+    fn flow_shortcuts(&mut self) -> crate::flow::Shortcuts {
+        (self.dictation.shortcuts)(&mut |args| Host::run(self, args))
+    }
     fn usage_dir(&self) -> Option<PathBuf> {
         self.usage_dir.clone()
     }
@@ -14336,8 +14356,20 @@ fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         true => "none recorded".to_owned(),
         false => config.flow_shortcut.join("+"),
     };
+    // wispr-flow ticket 03: checked only while Flow is the Dictation app (ticket 11).
+    let desktop = match config.dictation.repairable() {
+        true => ui.flow_shortcuts(),
+        false => crate::flow::Shortcuts::Any,
+    };
+    let limit = match (&desktop, desktop.check(&config.flow_shortcut)) {
+        (_, Err(why)) => format!("\n{why}. {}", flow_shortcut_advice()),
+        (crate::flow::Shortcuts::Unknown(why), _) => {
+            format!("\nNot verified: whether this desktop lets Flow use a shortcut ({why}).")
+        }
+        _ => String::new(),
+    };
     let title = format!(
-        "Push-to-talk shortcut: {now}\nVibeConsole can't read Wispr Flow's own setting: record the shortcut Flow uses for push-to-talk (Flow › Settings › Shortcuts). Hold to talk holds it while its control is held."
+        "Push-to-talk shortcut: {now}{limit}\nVibeConsole can't read Wispr Flow's own setting: record the shortcut Flow uses for push-to-talk (Flow › Settings › Shortcuts). Hold to talk holds it while its control is held."
     );
     let rows = strings(&["Record or select the shortcut", "Clear", "Back"]);
     config.flow_shortcut = match choose(ui, &title, &rows)? {
@@ -14358,7 +14390,30 @@ fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         _ => return Ok(()),
     };
     mappings::flow_rules(&config.flow_shortcut).map_err(stage("validation"))?;
+    if let Err(why) = desktop.check(&config.flow_shortcut) {
+        let mut rows = vec![format!("Keep {now} (nothing is saved)")];
+        rows.extend((crate::flow::COMPATIBLE.iter()).map(|keys| format!("Use {}", keys.join("+"))));
+        let picked = question(
+            ui,
+            &format!(
+                "Not saved: {}\nUse saves it in VibeConsole only: set the same shortcut in Flow (Flow › Settings › Shortcuts).",
+                stage("validation")(why)
+            ),
+            &rows,
+        )?;
+        let Some(keys) = picked.and_then(|i| crate::flow::COMPATIBLE.get(i.checked_sub(1)?)) else {
+            return Ok(());
+        };
+        config.flow_shortcut = crate::actions::strings(keys);
+    }
     mappings::save_config(path, &config).map_err(stage("file I/O"))
+}
+/// wispr-flow ticket 03: what to do about a saved shortcut Flow can't bind here.
+fn flow_shortcut_advice() -> String {
+    let [a, b] = crate::flow::COMPATIBLE.map(|keys| keys.join("+"));
+    format!(
+        "Set {a} or {b} in Flow (Flow › Settings › Shortcuts), then record the same one in 8 System › Hold to talk › Push-to-talk shortcut."
+    )
 }
 /// v7.9 ticket 106: 8 System › Hold to talk › Dictation app: what Hold to talk drives. Wispr
 /// Flow holds its recorded shortcut; Handy is toggled (`handy --toggle-transcription`) on the

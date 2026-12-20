@@ -1,6 +1,6 @@
 //! Wispr Flow on Linux: its launchers, its processes (read from `/proc`, never guessed from
 //! names), and whether its helper has VibeConsole's keyboard.
-use super::{QUIT_LIMIT, Step, WAIT_LIMIT, guard_quit, repair};
+use super::{QUIT_LIMIT, Shortcuts, Step, WAIT_LIMIT, guard_quit, repair};
 use crate::{
     Result,
     actions::{catalog, dispatch_bytes, launch, my_processes, strings},
@@ -68,6 +68,59 @@ fn summary(launcher: Result<Option<String>>, procs: Result<Procs>) -> String {
         Err(e) => format!("process probe failed: {e}; check the running Flow apps and retry"),
     };
     format!("Wispr Flow: {path} · {state}")
+}
+/// Asks the desktop for its GlobalShortcuts portal, which it has only where it can bind them.
+const SHORTCUT_PORTAL: [&str; 12] = [
+    "gdbus",
+    "call",
+    "--session",
+    "--timeout",
+    "2",
+    "--dest",
+    "org.freedesktop.portal.Desktop",
+    "--object-path",
+    "/org/freedesktop/portal/desktop",
+    "--method",
+    "org.freedesktop.DBus.Properties.Get",
+    "org.freedesktop.portal.GlobalShortcuts",
+];
+/// wispr-flow ticket 03: what Flow can bind in this session. Read only: no shortcut is asked
+/// for or changed.
+pub fn shortcuts(run: &mut dyn FnMut(&[&str]) -> Result<String>) -> Shortcuts {
+    shortcuts_in(
+        processes(Path::new(PROC)).and_then(|p| package(&p, launcher)),
+        &std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
+        || run(&[&SHORTCUT_PORTAL[..], &["version"]].concat()),
+    )
+}
+/// Whether the Flow in use is the official AppImage: the one that runs, else the launcher's.
+fn package(
+    procs: &Procs,
+    launcher: impl FnOnce() -> Result<Option<String>>,
+) -> Result<Option<bool>> {
+    if !procs.main.is_empty() {
+        return Ok(Some(procs.portal));
+    }
+    Ok(launcher()?.map(|path| path.ends_with(ENTRIES[0])))
+}
+fn shortcuts_in(
+    official: Result<Option<bool>>,
+    session: &str,
+    portal: impl FnOnce() -> Result<String>,
+) -> Shortcuts {
+    let why = match (official, session) {
+        (Err(e), _) => format!("which Wispr Flow is used: {e}"),
+        (Ok(None), _) => "Wispr Flow is not installed".into(),
+        // The RPM's helper reads the keyboard itself; on X11 Flow grabs the keys.
+        (Ok(Some(false)), _) | (_, "x11") => return Shortcuts::Any,
+        (_, "wayland") => match portal() {
+            Ok(reply) if reply.contains("uint32 ") => return Shortcuts::Portal,
+            Ok(_) => "unexpected reply from the desktop's shortcut portal".into(),
+            Err(e) => format!("the desktop's shortcut portal: {}", crate::unstaged(&e)),
+        },
+        _ => "the session type (Wayland or X11) isn't known".into(),
+    };
+    Shortcuts::Unknown(why)
 }
 pub fn installed() -> Result<bool> {
     Ok(launcher()?.is_some())
@@ -688,6 +741,66 @@ mod tests {
             RPM_HELPER,
             "/usr/lib/wispr-flow/resources/Release/wispr-flow-linux-helper"
         );
+    }
+    /// wispr-flow ticket 03: the desktop limits Flow's shortcut only where the official AppImage
+    /// asks its portal on Wayland. The old RPM and X11 have no such limit. Anything not
+    /// established is unknown, with why, and the portal is asked only when it decides.
+    #[test]
+    fn what_flow_can_bind_is_known_only_from_its_package_session_and_portal() {
+        let portal = || Ok("(<uint32 1>,)\n".to_owned());
+        let unasked = || panic!("the portal was asked");
+        for wayland in ["wayland", "x11", ""] {
+            let rpm = shortcuts_in(Ok(Some(false)), wayland, unasked);
+            assert_eq!(rpm, Shortcuts::Any);
+        }
+        assert_eq!(
+            shortcuts_in(Ok(Some(true)), "wayland", portal),
+            Shortcuts::Portal
+        );
+        assert_eq!(shortcuts_in(Ok(Some(true)), "x11", unasked), Shortcuts::Any);
+        for (found, why) in [
+            (shortcuts_in(Ok(Some(true)), "", unasked), "session type"),
+            (shortcuts_in(Ok(Some(true)), "tty", unasked), "session type"),
+            (shortcuts_in(Ok(None), "wayland", unasked), "not installed"),
+            (
+                shortcuts_in(Err("multiple Flow owners".into()), "wayland", unasked),
+                "multiple Flow owners",
+            ),
+            (
+                shortcuts_in(
+                    Ok(Some(true)),
+                    "wayland",
+                    || Err("No such interface".into()),
+                ),
+                "No such interface",
+            ),
+            (
+                shortcuts_in(Ok(Some(true)), "wayland", || Ok(String::new())),
+                "unexpected",
+            ),
+        ] {
+            let Shortcuts::Unknown(said) = found else {
+                panic!("{why}: {found:?}")
+            };
+            assert!(said.contains(why), "{why}: {said}");
+        }
+        // The Flow that runs decides, then the launcher VibeConsole would start.
+        let procs = |portal, main: &[&str]| Procs {
+            main: main.iter().map(PathBuf::from).collect(),
+            helper: Vec::new(),
+            portal,
+        };
+        let (image, rpm) = ("/a/ai.wispr.Flow.desktop", "/a/wispr-flow.desktop");
+        for (procs, launcher, portal) in [
+            (procs(false, &["1"]), Some(image), Some(false)),
+            (procs(true, &["1"]), Some(rpm), Some(true)),
+            (procs(false, &[]), Some(image), Some(true)),
+            (procs(true, &[]), Some(rpm), Some(false)), // only the other's leftover helper
+            (procs(false, &[]), None, None),
+        ] {
+            let found = package(&procs, || Ok(launcher.map(str::to_owned))).unwrap();
+            assert_eq!(found, portal, "{launcher:?}");
+        }
     }
     /// The official AppImage (Flow 1.6.1898): its launcher wins over the old RPM's, its app and
     /// helper are known in any mount folder, its quit goes to the AppImage that started it, and

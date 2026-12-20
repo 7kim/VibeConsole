@@ -1459,6 +1459,14 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 // Which Flow launcher VibeConsole starts (official AppImage first).
                 if config.dictation.repairable() {
                     out.push(crate::flow::doctor());
+                    // wispr-flow ticket 03: a saved shortcut Flow can't bind in this session.
+                    let keys = &config.flow_shortcut;
+                    if crate::flow::only_modifiers(keys)
+                        && let Err(why) =
+                            crate::flow::shortcuts(&mut *crate::gamepad::run_program()).check(keys)
+                    {
+                        out.push(why.to_string());
+                    }
                 }
             }
             // v7.7 ticket 192: each light's probe, then its switch in Status light patterns.
