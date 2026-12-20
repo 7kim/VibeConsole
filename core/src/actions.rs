@@ -1742,6 +1742,8 @@ pub fn catalog() -> Result<Vec<(String, String)>> {
 }
 /// Flow's launchers, preferred first: the official AppImage's, then the old unofficial RPM's.
 const FLOW_ENTRIES: [&str; 2] = ["ai.wispr.Flow.desktop", "wispr-flow.desktop"];
+const FLOW_STALE: &str =
+    "stale Flow helper is running without the app; log out and in (or end it), then retry";
 const FLOW_MISSING: &str = "not installed (no visible ai.wispr.Flow.desktop or wispr-flow.desktop)";
 fn flow_entry(apps: &[(String, String)]) -> Option<String> {
     FLOW_ENTRIES.iter().find_map(|id| {
@@ -1773,13 +1775,20 @@ fn flow_summary(launcher: Result<Option<String>>, procs: Result<FlowProcs>) -> S
     let path = match launcher {
         Ok(Some(path)) => path,
         Ok(None) => return format!("Wispr Flow: {FLOW_MISSING}"),
-        Err(e) => return format!("Wispr Flow: installed launchers unreadable: {e}"),
+        Err(e) => {
+            return format!(
+                "Wispr Flow: launcher probe failed: {e}; check the installed desktop launcher and retry"
+            );
+        }
     };
     let state = match procs {
-        Ok(p) if p.main.is_empty() => "not running".to_owned(),
-        Ok(p) if p.portal => format!("running; {FLOW_PORTAL}"),
-        Ok(_) => "running".to_owned(),
-        Err(e) => format!("whether it's running is unknown: {e}"),
+        Ok(p) if p.main.is_empty() && !p.helper.is_empty() => FLOW_STALE.into(),
+        Ok(p) if p.main.is_empty() => "not running; select Start or repair Wispr Flow".to_owned(),
+        Ok(p) if portal_helper(&p) == Some(true) => format!("running; {FLOW_PORTAL_READY}"),
+        Ok(p) if p.portal => "running; waiting for the portal helper; if it stays absent, select Start or repair Wispr Flow".into(),
+        Ok(p) if p.helper.is_empty() => "running; keyboard helper absent; select Start or repair Wispr Flow".into(),
+        Ok(_) => "running; keyboard capture unverified; test your Flow shortcut in an editor".into(),
+        Err(e) => format!("process probe failed: {e}; check the running Flow apps and retry"),
     };
     format!("Wispr Flow: {path} · {state}")
 }
@@ -4592,6 +4601,8 @@ const FLOW_APP: &str = "/usr/lib/wispr-flow/wispr-flow";
 const FLOW_HELPER: &str = "/usr/lib/wispr-flow/resources/Release/wispr-flow-linux-helper";
 /// The official AppImage's helper opens no keyboard device (seen in /proc, Flow 1.6.1898): it
 /// binds Flow's shortcuts through the desktop's GlobalShortcuts portal (X11: a key grab).
+pub const FLOW_PORTAL_READY: &str =
+    "portal helper ready; dictation remains unverified; test your Flow shortcut in an editor";
 const FLOW_PORTAL: &str = "it takes keys through the desktop's shortcut portal, not from keyboard devices, so whether it hears VibeConsole's keyboard can't be checked";
 /// What a process is to Wispr Flow, from its executable.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4791,22 +4802,35 @@ fn flow_ready(flow: &FlowProcs, node: &Path, left: &[FlowHelper]) -> Result<bool
     capture(node, &helpers)
 }
 fn capture(node: &Path, helpers: &[FlowHelper]) -> Result<bool> {
-    let keyboard = fs::metadata(node)?;
+    let keyboard = fs::metadata(node).map_err(|e| format!("inspect current keyboard: {e}"))?;
+    let mut unknown = None;
     for (helper, _) in helpers {
-        let Ok(fds) = fs::read_dir(helper.join("fd")) else {
-            continue;
+        let fds = match fs::read_dir(helper.join("fd")) {
+            Ok(fds) => fds,
+            Err(e) => {
+                unknown = Some(e);
+                continue;
+            }
         };
-        for fd in fds.flatten() {
-            if fs::metadata(fd.path()).is_ok_and(|m| {
-                m.dev() == keyboard.dev()
-                    && m.ino() == keyboard.ino()
-                    && m.rdev() == keyboard.rdev()
-            }) {
-                return Ok(true);
+        for fd in fds {
+            match fd.and_then(|fd| fs::metadata(fd.path())) {
+                Ok(m)
+                    if m.dev() == keyboard.dev()
+                        && m.ino() == keyboard.ino()
+                        && m.rdev() == keyboard.rdev() =>
+                {
+                    return Ok(true);
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => unknown = Some(e),
             }
         }
     }
-    Ok(false)
+    match unknown {
+        Some(e) => Err(format!("inspect helper descriptors: {e}").into()),
+        None => Ok(false),
+    }
 }
 /// v7.7 ticket 214: whether Flow's helper has `node` (VibeConsole's keyboard) open now,
 /// read from /proc only; Flow is never started or stopped. No helper: it can't hear. A
@@ -4864,16 +4888,16 @@ fn flow_lifecycle(
         stage(FlowStep::WaitStopped).map_err(|e| format!("Flow wait for app/helper exit: {e}"))?;
     }
     stage(FlowStep::Launch).map_err(|e| format!("Flow launch request: {e}"))?;
-    stage(FlowStep::Capture).map_err(|e| format!("Flow current keyboard capture: {e}"))?;
+    stage(FlowStep::Capture).map_err(|e| format!("Flow helper readiness: {e}"))?;
     Ok(())
 }
 fn flow(node: &Path, cancelled: &impl Fn() -> bool) -> Result<String> {
     let result = (|| -> Result<String> {
-        let path = flow_launcher()?;
-        let running = flow_processes()?;
+        let path = flow_launcher().map_err(|e| format!("Flow launcher probe: {e}"))?;
+        let running = flow_processes().map_err(|e| format!("Flow process probe: {e}"))?;
         if running.main.is_empty() && !running.helper.is_empty() {
             // --quit-app needs a running app; never guess what a lone helper belongs to.
-            return Err("stale Flow helper is running without the app; log out and in (or end it), then retry".into());
+            return Err(FLOW_STALE.into());
         }
         let mut portal = false;
         let mut left = Vec::new(); // the other package's helpers, still there at the launch
@@ -4915,7 +4939,7 @@ fn flow(node: &Path, cancelled: &impl Fn() -> bool) -> Result<String> {
         )?;
         Ok(match portal {
             true => {
-                format!("Flow's helper is running; {FLOW_PORTAL}; dictation remains unverified.")
+                format!("Flow: {FLOW_PORTAL_READY}")
             }
             false => {
                 "Flow helper opened the current keyboard; dictation remains unverified.".into()
@@ -6403,8 +6427,11 @@ mod tests {
         let (result, stages) = run(true, true, true, Some(WaitStopped));
         assert!(result.unwrap_err().contains("wait for app/helper exit"));
         assert_eq!(stages, [Quit, WaitStopped]); // no reopen after stop failure
+        let (result, stages) = run(true, false, true, Some(Launch));
+        assert!(result.unwrap_err().contains("Flow launch request"));
+        assert_eq!(stages, [Launch]);
         let (result, stages) = run(true, false, true, Some(Capture));
-        assert!(result.unwrap_err().contains("current keyboard capture"));
+        assert!(result.unwrap_err().contains("Flow helper readiness"));
         assert_eq!(stages, [Launch, Capture]); // capture failed: no retry loop
         assert_eq!(Action::parse("flow-start").unwrap(), Action::Flow);
         assert_eq!(Action::parse("flow-repair").unwrap(), Action::Flow);
@@ -6573,22 +6600,27 @@ mod tests {
             portal,
         };
         let path = || Ok(Some(official.1.clone()));
+        let mut alone = procs(true, true);
+        alone.helper.clear();
+        assert!(flow_summary(path(), Ok(alone)).contains("waiting for the portal helper"));
         let line = flow_summary(path(), Ok(procs(true, true)));
+        assert!(line.contains("dictation remains unverified"));
         assert!(
             line.starts_with(
                 "Wispr Flow: /home/u/.local/share/applications/ai.wispr.Flow.desktop · running"
-            ) && line.contains("shortcut portal")
-                && line.contains("can't be checked"),
+            ) && line.contains("portal helper ready"),
             "{line}"
         );
         assert_eq!(
             flow_summary(path(), Ok(procs(false, false))),
-            "Wispr Flow: /home/u/.local/share/applications/ai.wispr.Flow.desktop · not running"
+            "Wispr Flow: /home/u/.local/share/applications/ai.wispr.Flow.desktop · not running; select Start or repair Wispr Flow"
         );
-        assert!(flow_summary(path(), Ok(procs(true, false))).ends_with("· running"));
+        assert!(
+            flow_summary(path(), Ok(procs(true, false))).contains("keyboard capture unverified")
+        );
         assert!(
             flow_summary(path(), Err("multiple Flow owners".into()))
-                .ends_with("· whether it's running is unknown: multiple Flow owners")
+                .contains("process probe failed: multiple Flow owners")
         );
         assert_eq!(
             flow_summary(Ok(None), Ok(procs(false, false))),
@@ -6613,6 +6645,7 @@ mod tests {
             hears(&flow, Path::new("/dev/null")).map_err(|e| e.to_string())
         };
         assert_eq!(heard(true, true), Err(FLOW_PORTAL.to_owned()));
+        assert!(heard(true, false).unwrap_err().contains("inspect helper"));
         assert_eq!(heard(false, false), Ok(false), "RPM");
         assert_eq!(heard(false, true), Ok(false), "AppImage");
     }
@@ -6788,6 +6821,11 @@ mod tests {
             beside_left(Some("/proc/11"), true),
             true,
         );
+        let helpers = [
+            ("/nonexistent/helper".into(), false),
+            ("/proc/self".into(), false),
+        ];
+        assert!(capture(&node, &helpers).unwrap());
         drop(open);
         check(
             "RPM app, helper without the keyboard",

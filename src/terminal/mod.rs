@@ -5802,7 +5802,9 @@ impl Terminal {
             self.notice = "Wispr Flow: not started in an emulated run.".into(); // v7.8 ticket 01
             return Ok(());
         }
-        if !self.dictation.installed()? {
+        if !self.dictation.installed().map_err(|e| {
+            format!("Flow launcher probe: {e}; check the installed desktop launcher and retry")
+        })? {
             self.dictation.set_missing();
             self.notice = "Wispr Flow not installed; automatic startup skipped.".into();
             return Ok(());
@@ -5811,11 +5813,16 @@ impl Terminal {
         // one needs no restart for VibeConsole's new keyboard (the old RPM's helper did).
         let started = Instant::now();
         loop {
-            let helper = self.dictation.portal_helper()?;
+            let helper = self.dictation.portal_helper().map_err(|e| {
+                format!("Flow process probe failed: {e}; check the running Flow apps and retry")
+            })?;
             if helper == Some(true) {
                 self.dictation.mark(None); // a "can't hear" from the RPM's days no longer applies
                 self.error.clear();
-                self.notice = "Wispr Flow already running; not restarted (it takes keys through the desktop's shortcut portal).".into();
+                self.notice = format!(
+                    "Wispr Flow already running; not restarted. {}",
+                    crate::actions::FLOW_PORTAL_READY
+                );
                 return Ok(());
             }
             if self.stop.load(Ordering::Relaxed) {
@@ -9812,6 +9819,9 @@ impl Terminal {
             if action.flow() {
                 let service = self.service();
                 self.dictation.finished(ok, service);
+                if !ok {
+                    self.dictation.mark(Some(&notice));
+                }
             }
             // v7.9 ticket 36: answer mode's own terminal on session vibe keeps "Answering …".
             if ok

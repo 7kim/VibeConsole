@@ -18497,6 +18497,8 @@ fn flow_success_restores_running_and_failure_stays_paused_with_its_stage() {
     ] {
         let mut ui = Terminal::open_mode(&path, true).unwrap();
         ui.terminal_run = terminal;
+        ui.dictation.set_marker(dir.join(FLOW_MARKER));
+        ui.dictation.mark(Some("previous launch failed"));
         ui.actions = crate::actions::Dispatcher::with(move |_, _, _| {
             if ok {
                 Ok("Flow helper opened the current keyboard".into())
@@ -18523,6 +18525,7 @@ fn flow_success_restores_running_and_failure_stays_paused_with_its_stage() {
             "ok {ok}, running {was_running}, terminal {terminal}"
         );
         if ok {
+            assert!(ui.dictation.note().is_none());
             assert!(
                 ui.notice.contains("opened the current keyboard"),
                 "{}",
@@ -18530,6 +18533,7 @@ fn flow_success_restores_running_and_failure_stays_paused_with_its_stage() {
             );
         }
         if !ok && terminal {
+            assert_eq!(ui.dictation.note().as_deref(), Some(ui.error.as_str()));
             assert!(ui.error.contains("keyboard capture") && ui.error.contains("Manual recovery"));
         }
         if !ok && !terminal {
@@ -18632,7 +18636,8 @@ fn startup_leaves_a_running_appimage_flow_alone_and_drops_the_old_note() {
         "a retry that finds Flow up drops the old failure"
     );
     assert!(
-        ui.notice.contains("already running; not restarted"),
+        ui.notice.contains("already running; not restarted")
+            && ui.notice.contains("dictation remains unverified"),
         "{}",
         ui.notice
     );
