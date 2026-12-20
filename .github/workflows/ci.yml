@@ -1,12 +1,10 @@
-# VibeConsole CI: format, clippy, build and tests on Linux, the PTY smoke check, and cargo-deny on
-# the dependencies.
+# VibeConsole CI: format, docs drift and AI credit, clippy, build and tests on Linux, the PTY
+# smoke check, and cargo-deny on the dependencies.
 #
 # When it runs:
-#   - Every push to any branch, so the 07:03 Dubai improvement branch is checked long before
-#     the 08:52 commits report. A push that changes only the files under paths-ignore (prose
-#     no build or test reads) is skipped. The agent guides, docs/ and the skills are read by
-#     tests, so they still run CI.
-#   - Pull requests from forks (a branch in this repo is already covered by its push run).
+#   - Every push to any branch, docs-only ones too: the docs and credit checks read them.
+#   - Pull requests: everything for a fork. A branch in this repo is already covered by its
+#     push run, so there only the first job runs, for the pull request's title and body.
 #   - From the Release workflow on a version tag (workflow_call), so no release is drafted
 #     from a commit that fails its checks.
 #   - By hand from the Actions tab (workflow_dispatch).
@@ -20,17 +18,8 @@ name: CI
 on:
   push:
     branches: ["**"]
-    paths-ignore:
-      - README.md
-      - README-DEVELOPER.md
-      - GLOSSARY.md
-      - LICENSE
   pull_request:
-    paths-ignore:
-      - README.md
-      - README-DEVELOPER.md
-      - GLOSSARY.md
-      - LICENSE
+    types: [opened, edited, synchronize, reopened]
   workflow_call:
   workflow_dispatch:
 
@@ -49,23 +38,33 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  fmt:
-    name: Format
-    # Same-repo pull requests already ran on push; only forks need the pull_request run.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+  checks:
+    name: Format, docs and credit
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # every commit, for the credit check
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt
           system-libs: "false"
           cache: "false"
+      # Each check runs even when one before it failed.
       - run: cargo fmt --all --check
+      # A tracked doc that names a path that doesn't exist, or a code name the code lost.
+      - if: ${{ !cancelled() }}
+        run: .github/scripts/docs-drift.py
+      - if: ${{ !cancelled() }}
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: .github/scripts/credit.sh
 
   clippy:
     name: Clippy
+    # Same-repo pull requests already ran on push; only forks need the pull_request run.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -99,12 +98,8 @@ jobs:
       # Release build profile isn't needed; this checks the binary without the test fakes.
       - name: Build
         run: cargo build --locked --workspace
-      # umask 022 as on a normal desktop: the control-socket test creates its folder with the
-      # process umask, and a group-writable folder is (rightly) refused.
       - name: Test
-        run: |
-          umask 022
-          cargo test --locked --workspace
+        run: .github/scripts/cargo-test.sh --locked --workspace
 
   pty:
     name: PTY smoke check

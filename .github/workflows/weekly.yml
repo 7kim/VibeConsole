@@ -1,9 +1,7 @@
 # Weekly early warning: things that can break VibeConsole without anyone changing its code.
 #
-# Runs Wednesday 23:41 UTC = Thursday 03:41 Dubai, so a fresh result is waiting for Thursday's
-# 06:07 code review and the 09:20 release check. GitHub cron is UTC and can start late.
+# Runs Wednesday 23:41 UTC = Thursday 03:41 Dubai. GitHub cron is UTC and can start late.
 # A red run here doesn't block anything; it shows what's coming before it lands on master.
-# The release-check job writes what a release cut now would carry to the run summary.
 name: Weekly canary
 
 on:
@@ -23,44 +21,6 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  release-check:
-    name: Release check (run summary)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0 # every tag and commit
-      # What a release cut now would carry, for the Thursday 09:20 release check. Writes only
-      # the run summary; nothing is tagged or released.
-      - name: Commits since the last tag
-        run: |
-          tag=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
-          version=$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -1)
-          range=${tag:+$tag..}HEAD
-          commits=$(git rev-list --count --no-merges "$range")
-          fixes=$(git log --no-merges --format=%s "$range" | grep -ciE '\bfix' || true)
-          deps=$(git rev-list --count --no-merges "$range" -- Cargo.lock)
-          # Cargo.toml still at the tag's version: the next patch. Already bumped: that version.
-          if [ "$tag" = "v$version" ]; then next=${version%.*}.$((${version##*.} + 1)); else next=$version; fi
-          {
-            echo "### Release check"
-            echo
-            echo "Since ${tag:-the first commit}: **$commits** commits, $fixes with \"fix\" in the subject, $deps changing Cargo.lock."
-            echo
-            if [ "$commits" = 0 ]; then
-              echo "Nothing new since $tag: no release needed."
-            else
-              echo "A release would be **v$next**: Cargo.toml, core/Cargo.toml and Cargo.lock at $next, commit \"Bump version to $next\", then push the tag v$next."
-              echo
-              echo "<details><summary>The commits</summary>"
-              echo
-              git log --no-merges --format='- %s (%h)' "$range"
-              echo
-              echo "</details>"
-            fi
-          } >>"$GITHUB_STEP_SUMMARY"
-
   audit:
     name: Security advisories (cargo audit)
     runs-on: ubuntu-latest
@@ -128,9 +88,7 @@ jobs:
       - name: Build
         run: cargo build --workspace
       - name: Test
-        run: |
-          umask 022
-          cargo test --workspace
+        run: .github/scripts/cargo-test.sh --workspace
       # New toolchains bring new lints: list them early, without failing the run on them.
       - name: Clippy (report only)
         if: matrix.toolchain != ''

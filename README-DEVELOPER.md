@@ -78,6 +78,8 @@ Start explicitly paused with:
 ./target/debug/vibeconsole --paused
 ```
 
+Before your first commit, switch on the repository's commit hook: `git config core.hooksPath scripts/git-hooks`. It refuses a commit that credits an AI ([AGENTS.md](AGENTS.md), "Credit"); CI checks the same on every push.
+
 VibeConsole reads and writes MIDI through the ALSA sequencer (the `midir` library; building needs `alsa-lib-devel`), reads Xbox controllers through `gilrs` (building needs `systemd-devel` for libudev), uses `lsusb` for device identification, and Linux uinput for keyboard output. App launching uses `gio`; audio actions require `wpctl`; optional login startup uses the native user `systemctl`. AI coding controls use `tmux` (agents, commands) and `wl-copy` (focused-window prompts, hook copying): `sudo dnf install tmux wl-clipboard`. `doctor` reports prerequisites without creating a keyboard, injecting events, launching applications, or changing controller settings.
 
 To inspect the connected device:
