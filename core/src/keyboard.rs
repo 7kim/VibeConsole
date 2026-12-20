@@ -492,6 +492,8 @@ fn create_output() -> Result<VirtualDevice> {
 
 pub struct Output {
     pub keyboard: Keyboard,
+    /// What times a risky hold: the system clock, or in tests the session's stopped one.
+    pub time: crate::gamepad::Clock,
     /// None: a recording output (v7 ticket 51), for session tests; nothing reaches the desktop.
     device: Option<VirtualDevice>,
     /// v7.8 ticket 11: the mouse buttons and wheel, created at the first mouse key (never for
@@ -1401,6 +1403,7 @@ impl Output {
         };
         Ok(Self {
             keyboard,
+            time: Default::default(),
             device: Some(device),
             pointer: None,
             node,
@@ -1416,6 +1419,7 @@ impl Output {
         keyboard.running = false;
         Ok(Self {
             keyboard,
+            time: Default::default(),
             device: None,
             pointer: None,
             node: std::path::PathBuf::new(),
@@ -1430,7 +1434,7 @@ impl Output {
     }
     pub fn fire_due(&mut self) -> Result<Vec<(Control, bool)>> {
         let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
-        (self.keyboard.fire_due(Instant::now(), &mut |key, down| {
+        (self.keyboard.fire_due(self.time.now(), &mut |key, down| {
             #[cfg(any(test, feature = "fakes"))]
             if down && std::mem::take(&mut self.fail_next_press) {
                 return Err(io::Error::other("simulated keyboard write failure"));
@@ -1440,8 +1444,9 @@ impl Output {
         .map_err(crate::staged("keyboard output"))
     }
     pub fn observe(&mut self, event: Event) -> Result<Option<(Control, bool)>> {
+        let now = self.time.now();
         let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
-        (self.keyboard.observe(event, &mut |key, down| {
+        (self.keyboard.observe_at(event, now, &mut |key, down| {
             #[cfg(any(test, feature = "fakes"))]
             if down && std::mem::take(&mut self.fail_next_press) {
                 return Err(io::Error::other("simulated keyboard write failure"));

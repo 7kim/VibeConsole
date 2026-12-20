@@ -8153,15 +8153,11 @@ fn xbox_combo_keyboard_output_waits_cancels_and_releases() {
         .unwrap()
         .risky = true;
     mappings::save_config(&path, &config).unwrap();
-    // The risky hold is timed by the keyboard against the real clock (Output's fire_due), so
-    // this part runs on real time again; its waits only need to be long enough.
-    ui.clock = crate::gamepad::Clock::default();
-    ui.gamepad.as_mut().unwrap().time = ui.clock.clone();
     ui.reload_keyboard().unwrap();
     both(&mut ui);
     assert_eq!(keys(&ui).len(), 4);
     xbox(&mut ui, b, false);
-    std::thread::sleep(Duration::from_millis(1050));
+    clock.advance(Duration::from_millis(1050));
     ui.tick().unwrap();
     assert_eq!(
         keys(&ui).len(),
@@ -8171,7 +8167,7 @@ fn xbox_combo_keyboard_output_waits_cancels_and_releases() {
     xbox(&mut ui, a, false);
 
     both(&mut ui);
-    std::thread::sleep(Duration::from_millis(1050));
+    clock.advance(Duration::from_millis(1050));
     ui.tick().unwrap();
     assert_eq!(keys(&ui)[4..], [(K::KEY_F7, true)]);
     ui.suspend().unwrap();
@@ -18690,14 +18686,18 @@ fn a_failed_flow_step_leaves_keys_released_and_says_what_to_do_by_hand() {
 }
 
 /// v7.7 ticket 214: a slow fake Flow under the shared repair: not ready until `done` is set,
-/// and it takes 150 ms to stop after a cancel, as a real stage would.
-fn slow_flow(done: Arc<AtomicBool>) -> crate::actions::Dispatcher {
+/// and after a cancel it stops only once `stopping` is free, so a test that holds it decides
+/// when (20 Dec, CI: a fixed 150 ms was over before the test looked).
+fn slow_flow(
+    done: Arc<AtomicBool>,
+    stopping: Arc<std::sync::Mutex<()>>,
+) -> crate::actions::Dispatcher {
     use crate::flow::{Step, repair};
     crate::actions::Dispatcher::with(move |_, _, cancelled| {
         let step = |step| Ok(step == Step::Launch || done.load(Ordering::SeqCst));
         repair(Ok(false), LONG_GRACE, &|| cancelled(), || Ok(()), step)
             .map(|()| "Flow helper opened the current keyboard".into())
-            .inspect_err(|_| std::thread::sleep(Duration::from_millis(150)))
+            .inspect_err(|_| drop(stopping.lock()))
     })
 }
 
@@ -18716,19 +18716,22 @@ fn service_resumes_after_a_cancelled_flow_repair_and_names_the_cause() {
             .is_some_and(|(_, down)| *down)
     };
     assert!(held(&ui), "Shift held");
-    ui.actions = slow_flow(Arc::new(AtomicBool::new(false)));
+    let stopping = Arc::default();
+    ui.actions = slow_flow(Arc::default(), Arc::clone(&stopping));
+    let still_stopping = stopping.lock().unwrap();
     ui.dictation.fake_hears(|_| Ok(false));
     ui.dictation.set_marker(dir.join(FLOW_MARKER));
     ui.at_menu = true;
     ui.begin_flow(None).unwrap();
     assert!(!held(&ui), "held keys released when Flow work began");
-    std::thread::sleep(Duration::from_millis(30));
+    until(|| ui.actions.busy()); // cancelled before the worker has it, the work never runs
     ui.pause(PauseCause::PauseCommand).unwrap(); // the cancel
     ui.error = "Status lights failed: test; paused".into();
     let before = ui.output.as_ref().unwrap().recorded.len();
     ui.handle_events(vec![Event::Press(down)]).unwrap(); // queued while paused
     ui.tick().unwrap();
     assert!(!ui.wanted_run, "not while the Flow work is still stopping");
+    drop(still_stopping);
     let deadline = Instant::now() + Duration::from_secs(2);
     while !ui.wanted_run {
         ui.tick().unwrap();
@@ -18935,7 +18938,7 @@ fn a_stop_while_startup_waits_for_the_appimage_flows_helper_leaves_flow_alone() 
 fn run_state_says_running_or_paused_and_why() {
     let (dir, mut ui, _ran, _) = configure_session("run-state");
     assert_eq!(ui.run_state(), "running (Program 1 verified)");
-    ui.actions = slow_flow(Arc::new(AtomicBool::new(false)));
+    ui.actions = slow_flow(Arc::default(), Arc::default());
     ui.at_menu = true;
     ui.begin_flow(None).unwrap();
     // v7.7 ticket 204: the cause first, then the error.
@@ -19115,7 +19118,7 @@ fn the_service_tries_one_flow_repair_when_flow_cant_hear() {
 fn terminal_run_stays_paused_after_a_cancelled_flow_repair() {
     let (dir, mut ui, _ran, _) = configure_session("flow-cancel-terminal");
     ui.terminal_run = true;
-    ui.actions = slow_flow(Arc::new(AtomicBool::new(false)));
+    ui.actions = slow_flow(Arc::default(), Arc::default());
     ui.at_menu = true;
     ui.begin_flow(None).unwrap();
     ui.pause(PauseCause::PauseCommand).unwrap();
@@ -19142,7 +19145,7 @@ fn terminal_run_stays_paused_after_a_cancelled_flow_repair() {
 fn releasing_lb_after_the_hold_keeps_the_flow_repair() {
     let (dir, mut ui, _ran, _) = configure_session("flow-layer");
     let done = Arc::new(AtomicBool::new(false));
-    ui.actions = slow_flow(Arc::clone(&done));
+    ui.actions = slow_flow(Arc::clone(&done), Arc::default());
     ui.at_menu = true;
     ui.set_layer(2).unwrap(); // LB held for the 1 s hold
     ui.begin_flow(None).unwrap(); // the risky hold fired
@@ -24672,7 +24675,7 @@ fn fake_logirgb(
         })
     }
 }
-/// The mouse worker acts on its own thread: wait up to 3 s for it.
+/// A worker acts on its own thread: wait up to 3 s for it.
 fn until(mut done: impl FnMut() -> bool) {
     for _ in 0..300 {
         if done() {
@@ -24680,7 +24683,7 @@ fn until(mut done: impl FnMut() -> bool) {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    panic!("the mouse worker never got there");
+    panic!("the worker never got there");
 }
 
 /// v7.7 ticket 192: a light switched on in Status light patterns that this run found
@@ -28972,12 +28975,15 @@ fn stand_in(ui: &mut Terminal) {
     ui.reload_keyboard().unwrap();
     assert!(ui.output.as_ref().unwrap().keyboard.running());
 }
-/// Stops the session's clock (and the stand-in's): Xbox button gestures then take only the
-/// time the test moves it on.
+/// Stops the session's clock (and the stand-in's and the keyboard's): Xbox button gestures and
+/// risky holds then take only the time the test moves it on.
 fn stop_clock(ui: &mut Terminal) -> crate::gamepad::Clock {
     ui.clock = crate::gamepad::Clock::stopped();
     if let Some(pad) = &mut ui.gamepad {
         pad.time = ui.clock.clone();
+    }
+    if let Some(output) = &mut ui.output {
+        output.time = ui.clock.clone();
     }
     ui.clock.clone()
 }
