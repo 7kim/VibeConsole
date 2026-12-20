@@ -749,8 +749,8 @@ mod tests {
     fn what_flow_can_bind_is_known_only_from_its_package_session_and_portal() {
         let portal = || Ok("(<uint32 1>,)\n".to_owned());
         let unasked = || panic!("the portal was asked");
-        for wayland in ["wayland", "x11", ""] {
-            let rpm = shortcuts_in(Ok(Some(false)), wayland, unasked);
+        for session in ["wayland", "x11", ""] {
+            let rpm = shortcuts_in(Ok(Some(false)), session, unasked);
             assert_eq!(rpm, Shortcuts::Any);
         }
         assert_eq!(

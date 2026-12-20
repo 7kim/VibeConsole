@@ -3292,7 +3292,7 @@ impl Terminal {
         if let Ok(c) = mappings::load_config(&self.path)
             && c.dictation.repairable()
             && crate::flow::only_modifiers(&c.flow_shortcut)
-            && let Err(why) = self.flow_shortcuts().check(&c.flow_shortcut)
+            && let Err(why) = self.dictation.desktop_shortcuts().check(&c.flow_shortcut)
         {
             self.problems.push(crate::runtime::Problem {
                 stage: "Flow shortcut",
@@ -6901,8 +6901,7 @@ impl Terminal {
         // 144's menus share /configure's rule). Wispr Flow's Shift hold then works on Status
         // light patterns while another app is focused.
         if self.own_focus.unwrap_or(self.configuring) {
-            let modifiers = &mappings::key_groups()[0].1;
-            all.retain(|m| m.keys.is_empty() || !m.keys.iter().all(|k| modifiers.contains(k)));
+            all.retain(|m| !crate::flow::only_modifiers(&m.keys));
         }
         Ok(all)
     }
@@ -14393,14 +14392,11 @@ fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     if let Err(why) = desktop.check(&config.flow_shortcut) {
         let mut rows = vec![format!("Keep {now} (nothing is saved)")];
         rows.extend((crate::flow::COMPATIBLE.iter()).map(|keys| format!("Use {}", keys.join("+"))));
-        let picked = question(
-            ui,
-            &format!(
-                "Not saved: {}\nUse saves it in VibeConsole only: set the same shortcut in Flow (Flow › Settings › Shortcuts).",
-                stage("validation")(why)
-            ),
-            &rows,
-        )?;
+        let refusal = [
+            format!("Not saved: {}", stage("validation")(why)),
+            "Use saves it in VibeConsole only: set the same shortcut in Flow (Flow › Settings › Shortcuts).".into(),
+        ];
+        let picked = question_listing(ui, &refusal.join("\n"), "See why", &refusal, 2, &rows)?;
         let Some(keys) = picked.and_then(|i| crate::flow::COMPATIBLE.get(i.checked_sub(1)?)) else {
             return Ok(());
         };

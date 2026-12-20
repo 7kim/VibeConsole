@@ -1461,11 +1461,9 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     out.push(crate::flow::doctor());
                     // wispr-flow ticket 03: a saved shortcut Flow can't bind in this session.
                     let keys = &config.flow_shortcut;
-                    if crate::flow::only_modifiers(keys)
-                        && let Err(why) =
-                            crate::flow::shortcuts(&mut *crate::gamepad::run_program()).check(keys)
-                    {
-                        out.push(why.to_string());
+                    if crate::flow::only_modifiers(keys) {
+                        let desktop = crate::flow::shortcuts(&mut *crate::gamepad::run_program());
+                        out.extend(flow_shortcut_line(&desktop, keys));
                     }
                 }
             }
@@ -1981,6 +1979,17 @@ fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> S
     format!("Keyboard-free: {state}: {}", parts.join(" · "))
 }
 
+/// wispr-flow ticket 03: what `doctor` says of a saved shortcut of modifiers alone.
+fn flow_shortcut_line(desktop: &crate::flow::Shortcuts, keys: &[String]) -> Option<String> {
+    match (desktop.check(keys), desktop) {
+        (Err(why), _) => Some(format!("Problem · Flow shortcut: {why}")),
+        (_, crate::flow::Shortcuts::Unknown(why)) => Some(format!(
+            "Flow shortcut {}: not verified: whether this desktop lets Flow use it ({why})",
+            keys.join("+")
+        )),
+        _ => None,
+    }
+}
 /// v7.9 ticket 106: doctor's line for the app Hold to talk drives.
 fn dictation_line(app: crate::mappings::Dictation, running: Result<bool>) -> String {
     let name = app.name();
@@ -2002,6 +2011,23 @@ fn dictation_line(app: crate::mappings::Dictation, running: Result<bool>) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// wispr-flow ticket 03: a saved Shift the desktop can't bind is a problem in `doctor`,
+    /// the short one too; an unknown desktop is said to be unverified; no limit, no line.
+    #[test]
+    fn doctor_lists_a_flow_shortcut_the_desktop_cant_bind() {
+        use crate::flow::Shortcuts;
+        let keys = ["Shift".to_owned()];
+        let line = flow_shortcut_line(&Shortcuts::Portal, &keys).unwrap();
+        let short = checklist(&[line], &None, Ok(&[])).join("\n");
+        assert!(
+            short.contains("Flow shortcut") && short.contains("regular key"),
+            "{short}"
+        );
+        let unknown = flow_shortcut_line(&Shortcuts::Unknown("no portal".into()), &keys).unwrap();
+        assert!(unknown.contains("not verified") && unknown.contains("no portal"));
+        assert_eq!(flow_shortcut_line(&Shortcuts::Any, &keys), None);
+    }
 
     /// v7.8 ticket 71: `doctor --all` says which live Orca pane each Orca agent matched, or
     /// why none did, from the same matching as the Agents pane.

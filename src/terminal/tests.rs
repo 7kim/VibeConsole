@@ -23746,6 +23746,21 @@ fn a_flow_shortcut_the_desktop_cant_bind_is_explained_before_saving() {
         let (_, saved, _) = record(Shortcuts::Portal, flow, keys, &[]);
         assert_eq!(saved, keys.join("+"));
     }
+    // In the smallest window the reason is cut, so a last row shows it, then asks again.
+    let mut ui = Script {
+        rows: Some(16),
+        flow_shortcuts: Some(Shortcuts::Portal),
+        keys: [
+            Enter, Down, Enter, Enter, Down, Down, Down, Enter, Escape, Escape,
+        ]
+        .into(),
+        recordings: [Ok(vec![crate::actions::Step::Keys(vec!["Shift".into()])])].into(),
+        ..Default::default()
+    };
+    setting(&mut ui, &path, 16).unwrap();
+    assert!(ui.keys.is_empty(), "a screen was missing");
+    let why = (ui.screens.iter().find(|s| s.contains("See why:"))).expect("the reason's screen");
+    assert!(why.contains("regular key"), "{why}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -23772,7 +23787,10 @@ fn a_saved_flow_shortcut_the_desktop_cant_bind_loads_with_guidance() {
         assert!(menu.screens[0].contains(text), "{}", menu.screens[0]);
     }
 
+    // Asked on a thread: what it answers is listed at the next refresh.
     let listed = |ui: &mut Terminal| {
+        ui.read_problems();
+        ui.dictation.wait_shortcuts();
         ui.read_problems();
         let found = ui.problems.iter().find(|p| p.stage == "Flow shortcut");
         found.map(|p| p.message.clone())
@@ -23794,7 +23812,22 @@ fn a_saved_flow_shortcut_the_desktop_cant_bind_loads_with_guidance() {
         saved,
         "nothing rewritten"
     );
-    ui.dictation.fake_shortcuts(|_| Shortcuts::Portal);
+    // A desktop that doesn't answer never holds up the session (held keys, pads).
+    static HUNG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    ui.dictation.fake_shortcuts(|_| {
+        let asked = Instant::now();
+        while HUNG.load(std::sync::atomic::Ordering::Relaxed) {
+            assert!(asked.elapsed() < Duration::from_secs(10), "waited for");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Shortcuts::Portal
+    });
+    for _ in 0..2 {
+        ui.read_problems();
+        assert!(ui.problems.iter().all(|p| p.stage != "Flow shortcut"));
+    }
+    HUNG.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(listed(&mut ui).is_some());
     config.dictation = mappings::Dictation::OpenWhispr;
     mappings::save_config(&path, &config).unwrap();
     assert_eq!(listed(&mut ui), None);

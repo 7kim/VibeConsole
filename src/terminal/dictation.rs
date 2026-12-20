@@ -34,6 +34,9 @@ pub(super) struct Dictation {
     pub(super) check_quit: fn() -> Result<()>,
     ready_as_is: fn() -> Result<Option<bool>>,
     pub(super) shortcuts: crate::flow::ShortcutProbe,
+    /// What `shortcuts` last answered, and the question in flight (wispr-flow ticket 03).
+    desktop: crate::flow::Shortcuts,
+    asked: Option<std::sync::mpsc::Receiver<crate::flow::Shortcuts>>,
     /// Where the service notes for `doctor` that Flow can't hear the keyboard (tests: a
     /// temporary folder, or None).
     marker: Option<PathBuf>,
@@ -84,6 +87,8 @@ impl Default for Dictation {
             shortcuts: crate::flow::shortcuts,
             #[cfg(test)]
             shortcuts: |_| crate::flow::Shortcuts::Unknown("not checked in tests".into()),
+            desktop: crate::flow::Shortcuts::Unknown("not asked yet".into()),
+            asked: None,
             #[cfg(not(test))]
             marker: crate::status::state_dir()
                 .ok()
@@ -95,6 +100,23 @@ impl Default for Dictation {
 }
 
 impl Dictation {
+    /// What the desktop lets Flow bind, as last answered, and asks again: on a thread, one at
+    /// a time, so a hung portal never blocks the session loop.
+    pub fn desktop_shortcuts(&mut self) -> &crate::flow::Shortcuts {
+        use std::sync::mpsc::TryRecvError;
+        match self.asked.as_ref().map(|asked| asked.try_recv()) {
+            Some(Err(TryRecvError::Empty)) => return &self.desktop,
+            Some(Ok(found)) => self.desktop = found,
+            Some(Err(TryRecvError::Disconnected)) | None => {}
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let shortcuts = self.shortcuts;
+        std::thread::spawn(move || {
+            let _ = sender.send(shortcuts(&mut *crate::gamepad::run_program()));
+        });
+        self.asked = Some(receiver);
+        &self.desktop
+    }
     pub fn pending(&self) -> bool {
         self.pending
     }
@@ -250,6 +272,13 @@ impl Dictation {
     }
     pub fn fake_shortcuts(&mut self, shortcuts: crate::flow::ShortcutProbe) {
         self.shortcuts = shortcuts;
+        self.asked = None;
+        self.desktop = crate::flow::Shortcuts::Unknown("not asked yet".into());
+    }
+    pub fn wait_shortcuts(&mut self) {
+        if let Some(asked) = self.asked.take() {
+            self.desktop = asked.recv().unwrap();
+        }
     }
     pub fn set_marker(&mut self, marker: PathBuf) {
         self.marker = Some(marker);
