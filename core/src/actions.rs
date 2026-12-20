@@ -3232,7 +3232,7 @@ fn show_command(
 }
 
 /// Key/value pairs of a desktop entry's [Desktop Entry] group.
-fn entry_fields(text: &str) -> std::collections::HashMap<&str, &str> {
+pub(crate) fn entry_fields(text: &str) -> std::collections::HashMap<&str, &str> {
     let mut entry = false;
     let mut values = std::collections::HashMap::new();
     for line in text.lines().map(str::trim) {

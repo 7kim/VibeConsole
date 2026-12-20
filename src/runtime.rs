@@ -1456,7 +1456,7 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     None => crate::flow::running(),
                 };
                 out.push(dictation_line(config.dictation, running));
-                // Which Flow launcher VibeConsole starts (official AppImage first).
+                // Which Flow launcher VibeConsole starts (the running Flow's, else the AppImage first).
                 if config.dictation.repairable() {
                     out.push(crate::flow::doctor());
                     // wispr-flow ticket 03: a saved shortcut Flow can't bind in this session.
