@@ -1,0 +1,1056 @@
+//! Wispr Flow on Linux: its launchers, its processes (read from `/proc`, never guessed from
+//! names), and whether its helper has VibeConsole's keyboard.
+use super::{QUIT_LIMIT, Step, WAIT_LIMIT, guard_quit, repair};
+use crate::{
+    Result,
+    actions::{catalog, dispatch_bytes, launch, my_processes, strings},
+};
+use std::{
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const PROC: &str = "/proc";
+/// Flow's launchers, preferred first: the official AppImage's, then the old unofficial RPM's.
+const ENTRIES: [&str; 2] = ["ai.wispr.Flow.desktop", "wispr-flow.desktop"];
+const STALE: &str =
+    "stale Flow helper is running without the app; log out and in (or end it), then retry";
+const MISSING: &str = "not installed (no visible ai.wispr.Flow.desktop or wispr-flow.desktop)";
+fn entry(apps: &[(String, String)]) -> Option<String> {
+    ENTRIES.iter().find_map(|id| {
+        apps.iter()
+            .find(|(_, path)| Path::new(path).file_name().is_some_and(|n| n == *id))
+            .map(|(_, path)| path.clone())
+    })
+}
+fn launcher() -> Result<Option<String>> {
+    Ok(entry(&catalog()?))
+}
+/// v7.9 ticket 33: whether Wispr Flow's app is running now (read from /proc; never started).
+pub fn running() -> Result<bool> {
+    Ok(!processes(Path::new(PROC))?.main.is_empty())
+}
+/// Whether a running Flow can stay as it is for VibeConsole's new keyboard: `None` when it
+/// can't, or doesn't run; `Some(false)` while it is still starting. Only the official AppImage
+/// can: it takes keys through the desktop's shortcut portal, where the old RPM's helper must
+/// open each new keyboard, which it does at its start.
+pub fn ready_as_is() -> Result<Option<bool>> {
+    Ok(portal_helper(&processes(Path::new(PROC))?))
+}
+/// The official AppImage Flow in one read: `None` when its app doesn't run, else whether its
+/// helper (which receives the shortcut) runs too.
+fn portal_helper(p: &Procs) -> Option<bool> {
+    (p.portal && !p.main.is_empty()).then_some(!p.helper.is_empty())
+}
+/// `doctor`'s Wispr Flow line: the launcher VibeConsole starts, and whether Flow runs.
+pub fn doctor() -> String {
+    summary(launcher(), processes(Path::new(PROC)))
+}
+fn summary(launcher: Result<Option<String>>, procs: Result<Procs>) -> String {
+    let path = match launcher {
+        Ok(Some(path)) => path,
+        Ok(None) => return format!("Wispr Flow: {MISSING}"),
+        Err(e) => {
+            return format!(
+                "Wispr Flow: launcher probe failed: {e}; check the installed desktop launcher and retry"
+            );
+        }
+    };
+    let state = match procs {
+        Ok(p) if p.main.is_empty() && !p.helper.is_empty() => STALE.into(),
+        Ok(p) if p.main.is_empty() => "not running; select Start or repair Wispr Flow".to_owned(),
+        Ok(p) if portal_helper(&p) == Some(true) => format!("running; {READY_AS_IS}"),
+        Ok(p) if p.portal => "running; waiting for the portal helper; if it stays absent, select Start or repair Wispr Flow".into(),
+        Ok(p) if p.helper.is_empty() => "running; keyboard helper absent; select Start or repair Wispr Flow".into(),
+        Ok(_) => "running; keyboard capture unverified; test your Flow shortcut in an editor".into(),
+        Err(e) => format!("process probe failed: {e}; check the running Flow apps and retry"),
+    };
+    format!("Wispr Flow: {path} · {state}")
+}
+pub fn installed() -> Result<bool> {
+    Ok(launcher()?.is_some())
+}
+
+// The old unofficial RPM: fixed paths; its helper reads keyboard devices.
+const RPM_APP: &str = "/usr/lib/wispr-flow/wispr-flow";
+const RPM_HELPER: &str = "/usr/lib/wispr-flow/resources/Release/wispr-flow-linux-helper";
+/// The official AppImage's helper opens no keyboard device (seen in /proc, Flow 1.6.1898): it
+/// binds Flow's shortcuts through the desktop's GlobalShortcuts portal (X11: a key grab).
+pub const READY_AS_IS: &str =
+    "portal helper ready; dictation remains unverified; test your Flow shortcut in an editor";
+const PORTAL: &str = "it takes keys through the desktop's shortcut portal, not from keyboard devices, so whether it hears VibeConsole's keyboard can't be checked";
+/// What a process is to Wispr Flow, from its executable.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Exe {
+    RpmApp,
+    RpmHelper,
+    AppImageApp,
+    AppImageHelper,
+}
+/// The start of the folder name an AppImage runs from without FUSE (extract-and-run).
+const EXTRACTED: &[u8] = b"appimage_extracted_";
+/// The AppImage runs from a mount folder named `.mount_<6 letters><random>` that changes at
+/// each launch, or from an [`EXTRACTED`] one, so only its layout is matched, never a fixed path.
+/// Copies share the extracted folder and the first to exit deletes it: Linux then adds
+/// ` (deleted)` to the path of a Flow still running from it.
+fn exe_kind(exe: &Path) -> Option<Exe> {
+    let deleted = (exe.to_str()).and_then(|p| p.strip_suffix(" (deleted)"));
+    let image = deleted.map_or(exe, Path::new);
+    let mounted = |up: usize| {
+        (image.ancestors().nth(up))
+            .and_then(Path::file_name)
+            .map(|n| n.as_encoded_bytes())
+            .is_some_and(|n| {
+                n.starts_with(EXTRACTED) || deleted.is_none() && n.starts_with(b".mount_")
+            })
+    };
+    if exe == Path::new(RPM_APP) {
+        Some(Exe::RpmApp)
+    } else if exe == Path::new(RPM_HELPER) {
+        Some(Exe::RpmHelper)
+    } else if image.file_name().is_some_and(|n| n == "Wispr Flow") && mounted(1) {
+        Some(Exe::AppImageApp)
+    } else if image.ends_with("resources/rust-native-helper/wispr-flow-helper") && mounted(3) {
+        Some(Exe::AppImageHelper)
+    } else {
+        None
+    }
+}
+/// The AppImage a running official Flow came from: `APPIMAGE` in its AppRun's environment
+/// (the app itself doesn't keep it). Only an absolute path is taken, and only if `APPDIR` is
+/// `mount`, the app's own folder: any other parent may be another program's AppImage.
+fn appimage(environ: &[u8], mount: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let var = |name: &[u8]| {
+        (environ.split(|b| *b == 0))
+            .find_map(|v| v.strip_prefix(name))
+            .map(|p| PathBuf::from(std::ffi::OsStr::from_bytes(p)))
+    };
+    // /proc gives `mount` with symlinks resolved; APPDIR may go through one (a linked TMPDIR).
+    var(b"APPDIR=").filter(|d| d == mount || d.canonicalize().is_ok_and(|d| d == mount))?;
+    var(b"APPIMAGE=").filter(|p| p.is_absolute())
+}
+/// The program whose `--quit-app` asks the running Flow (`main`, its /proc folder) to quit:
+/// the RPM's command, or the AppImage that started it, as the official Quit action runs it.
+/// An extracted Flow is refused: every copy unpacks into one folder and deletes it on exit, so
+/// the copy that asks, or the reopened Flow, could lose its files.
+fn quitter(main: &Path) -> Result<PathBuf> {
+    let exe = fs::read_link(main.join("exe"))?;
+    if exe == Path::new(RPM_APP) {
+        return Ok("/usr/bin/wispr-flow".into());
+    }
+    let folder = exe.parent().and_then(Path::file_name);
+    if folder.is_some_and(|n| n.as_encoded_bytes().starts_with(EXTRACTED)) {
+        return Err("this Flow runs from an extracted AppImage (no FUSE), which VibeConsole can't quit and reopen safely".into());
+    }
+    let ppid = parent(&fs::read_to_string(main.join("stat"))?).unwrap_or_default();
+    (fs::read(main.with_file_name(ppid).join("environ")).ok())
+        .and_then(|env| appimage(&env, exe.parent()?))
+        .filter(|p| p.is_file())
+        .ok_or_else(|| "the running AppImage's path is unknown (its parent process isn't this Flow's AppRun, or gives no usable APPIMAGE)".into())
+}
+fn main_args(args: &[u8]) -> bool {
+    !args
+        .split(|b| *b == 0 || b.is_ascii_whitespace())
+        .any(|s| s.starts_with(b"--type="))
+}
+/// Parent PID from `/proc/<pid>/stat` ("pid (comm) state ppid ..."; comm may hold spaces).
+fn parent(stat: &str) -> Option<String> {
+    Some(
+        stat.rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(1)?
+            .to_string(),
+    )
+}
+/// A child the Flow app has just forked keeps the app's exe and arguments until it execs.
+/// Only a candidate whose parent is not another candidate owns Flow.
+fn owners(candidates: Vec<(PathBuf, String)>) -> Vec<PathBuf> {
+    let pids: Vec<String> = candidates
+        .iter()
+        .map(|(p, _)| {
+            p.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    candidates
+        .into_iter()
+        .filter(|(_, ppid)| !pids.contains(ppid))
+        .map(|(p, _)| p)
+        .collect()
+}
+/// Flow's running app (at most one owner) and helpers, as /proc folders; `portal`: the
+/// official AppImage's, whose helper reads no keyboard device.
+struct Procs {
+    main: Vec<PathBuf>,
+    helper: Vec<Helper>,
+    portal: bool,
+}
+/// A helper's /proc folder, and whether it is the official AppImage's.
+type Helper = (PathBuf, bool);
+/// `proc`: `/proc`; tests: a made-up one.
+fn processes(proc: &Path) -> Result<Procs> {
+    let mut main = Vec::new();
+    let mut portal_apps = Vec::new();
+    let mut helpers = Vec::new();
+    for p in my_processes(proc)? {
+        let Ok(exe) = fs::read_link(p.join("exe")) else {
+            continue;
+        };
+        let Some(kind) = exe_kind(&exe) else {
+            continue;
+        };
+        if matches!(kind, Exe::RpmHelper | Exe::AppImageHelper) {
+            helpers.push((p, kind == Exe::AppImageHelper));
+        } else {
+            // The process may exit while we look; that is not an error.
+            let (Ok(args), Ok(stat)) = (
+                fs::read(p.join("cmdline")),
+                fs::read_to_string(p.join("stat")),
+            ) else {
+                continue;
+            };
+            if main_args(&args) {
+                if kind == Exe::AppImageApp {
+                    portal_apps.push(p.clone());
+                }
+                main.push((p, parent(&stat).unwrap_or_default()));
+            }
+        }
+    }
+    let apps = owners(main).into_iter().map(|p| {
+        let portal = portal_apps.contains(&p);
+        (p, portal)
+    });
+    one_package(apps.collect(), helpers)
+}
+/// `processes`' decision; each process comes with whether it is the official AppImage's.
+/// A running app's package decides `portal`, and only that package's helpers count (the
+/// other's may be a leftover). With no app, every helper is listed.
+fn one_package(apps: Vec<(PathBuf, bool)>, helpers: Vec<Helper>) -> Result<Procs> {
+    if apps.len() > 1 {
+        return Err("multiple Flow owners; resolve manually before repair".into());
+    }
+    let owner = apps.first().map(|(_, portal)| *portal);
+    Ok(Procs {
+        portal: owner.unwrap_or_else(|| helpers.iter().any(|(_, portal)| *portal)),
+        main: apps.into_iter().map(|(p, _)| p).collect(),
+        helper: (helpers.into_iter())
+            .filter(|(_, portal)| owner.is_none_or(|o| o == *portal))
+            .collect(),
+    })
+}
+/// Whether the app read in `before` has quit: no app runs, and no helper of its package, also
+/// one started since. A leftover helper of the other package isn't waited for.
+fn stopped(before: &Procs, now: &Procs) -> bool {
+    now.main.is_empty() && now.helper.iter().all(|h| h.1 != before.portal)
+}
+/// Whether a launched Flow is up: its app runs (until then a listed helper is a leftover), and
+/// its helper has `node` open. The AppImage's opens no keyboard: its start is all there is to see.
+/// `left`: helpers from before the launch, which don't count.
+fn ready(flow: &Procs, node: &Path, left: &[Helper]) -> Result<bool> {
+    if flow.main.is_empty() {
+        return Ok(false);
+    }
+    let mut helpers = flow.helper.clone();
+    helpers.retain(|h| !left.contains(h));
+    if flow.portal {
+        return Ok(!helpers.is_empty());
+    }
+    capture(node, &helpers)
+}
+fn capture(node: &Path, helpers: &[Helper]) -> Result<bool> {
+    let keyboard = fs::metadata(node).map_err(|e| format!("inspect current keyboard: {e}"))?;
+    let mut unknown = None;
+    for (helper, _) in helpers {
+        let fds = match fs::read_dir(helper.join("fd")) {
+            Ok(fds) => fds,
+            Err(e) => {
+                unknown = Some(e);
+                continue;
+            }
+        };
+        for fd in fds {
+            match fd.and_then(|fd| fs::metadata(fd.path())) {
+                Ok(m)
+                    if m.dev() == keyboard.dev()
+                        && m.ino() == keyboard.ino()
+                        && m.rdev() == keyboard.rdev() =>
+                {
+                    return Ok(true);
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => unknown = Some(e),
+            }
+        }
+    }
+    match unknown {
+        Some(e) => Err(format!("inspect helper descriptors: {e}").into()),
+        None => Ok(false),
+    }
+}
+/// v7.7 ticket 214: whether Flow's helper has `node` (VibeConsole's keyboard) open now,
+/// read from /proc only; Flow is never started or stopped. No helper: it can't hear. A
+/// running AppImage helper opens no keyboard, so that is an error: it can't be checked.
+pub fn hears(node: &Path) -> Result<bool> {
+    hears_in(&processes(Path::new(PROC))?, node)
+}
+fn hears_in(flow: &Procs, node: &Path) -> Result<bool> {
+    if flow.portal && !flow.helper.is_empty() {
+        return Err(PORTAL.into());
+    }
+    capture(node, &flow.helper)
+}
+/// Whether PulseAudio's or PipeWire's recording streams (`pactl`'s JSON) include Flow's.
+fn recording(streams: &[u8]) -> bool {
+    let streams = serde_json::from_slice::<Vec<serde_json::Value>>(streams).unwrap_or_default();
+    streams.iter().any(|s| {
+        let props = &s["properties"];
+        (props["application.process.binary"]
+            .as_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case("wispr-flow"))
+            || props["application.name"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("Wispr Flow")))
+            && s["corked"] != true
+    })
+}
+pub fn check_quit(confirmed: bool, cancelled: &impl Fn() -> bool) -> Result<()> {
+    let streams = dispatch_bytes(
+        crate::program("pactl"),
+        &strings(&["--format=json", "list", "source-outputs"]),
+        cancelled,
+        262144,
+        Duration::from_secs(1),
+    )
+    .unwrap_or_default();
+    may_quit(&streams, confirmed)
+}
+fn may_quit(streams: &[u8], confirmed: bool) -> Result<()> {
+    guard_quit(recording(streams), confirmed)
+}
+pub(crate) fn start_or_repair(
+    node: &Path,
+    cancelled: &impl Fn() -> bool,
+    confirmed: bool,
+) -> Result<String> {
+    start_or_repair_in(
+        Path::new(PROC),
+        launcher(),
+        node,
+        cancelled,
+        || check_quit(confirmed, cancelled),
+        // Flow's Electron second-instance handler quits the app on --quit-app.
+        // ponytail: inspected RPM paths and AppImage layout; recheck when Flow packaging changes.
+        |quitter| {
+            let args = strings(&["--quit-app"]);
+            dispatch_bytes(crate::program(quitter), &args, cancelled, 65536, QUIT_LIMIT).map(drop)
+        },
+        |path| launch(path, cancelled).map(drop),
+    )
+}
+/// `start_or_repair` on the processes in `proc`, with what it runs injected: `quit` gets the
+/// program to ask, `open` the launcher.
+fn start_or_repair_in(
+    proc: &Path,
+    launcher: Result<Option<String>>,
+    node: &Path,
+    cancelled: &impl Fn() -> bool,
+    check_quit: impl FnOnce() -> Result<()>,
+    mut quit: impl FnMut(&Path) -> Result<()>,
+    mut open: impl FnMut(&str) -> Result<()>,
+) -> Result<String> {
+    let found = (|| -> Result<(String, Procs)> {
+        let path = launcher.map_err(|e| format!("Flow launcher probe: {e}"))?;
+        let before = processes(proc).map_err(|e| format!("Flow process probe: {e}"))?;
+        if before.main.is_empty() && !before.helper.is_empty() {
+            // --quit-app needs a running app; never guess what a lone helper belongs to.
+            return Err(STALE.into());
+        }
+        let path = path.ok_or_else(|| format!("Wispr Flow is {MISSING}"))?;
+        if !node.exists() {
+            return Err("current keyboard device is unavailable".into());
+        }
+        Ok((path, before))
+    })();
+    let (running, found) = match found {
+        Ok(found) => (Ok(!found.1.main.is_empty()), Some(found)),
+        Err(e) => (Err(e), None),
+    };
+    let mut portal = false;
+    let mut left = Vec::new(); // the other package's helpers, still there at the launch
+    repair(running, WAIT_LIMIT, cancelled, check_quit, |step| {
+        let (path, before) = found.as_ref().ok_or("Flow wasn't found")?;
+        match step {
+            Step::Quit => quit(&quitter(&before.main[0])?)?,
+            Step::Stopped => {
+                let now = processes(proc)?;
+                let done = stopped(before, &now);
+                left = now.helper;
+                return Ok(done);
+            }
+            Step::Launch => open(path)?,
+            Step::Ready => {
+                let now = processes(proc)?;
+                portal = now.portal;
+                return ready(&now, node, &left);
+            }
+        }
+        Ok(true)
+    })?;
+    Ok(match portal {
+        true => format!("Flow: {READY_AS_IS}"),
+        false => "Flow helper opened the current keyboard; dictation remains unverified.".into(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_is_quit_only_when_confirmed_and_not_recording() {
+        for (streams, expected) in [
+            (
+                r#"[{"corked":false,"properties":{"application.process.binary":"wispr-flow"}}]"#,
+                true,
+            ),
+            (
+                r#"[{"corked":false,"properties":{"application.name":"Wispr Flow"}}]"#,
+                true,
+            ),
+            (
+                r#"[{"corked":true,"properties":{"application.name":"Wispr Flow"}}]"#,
+                false,
+            ),
+            (
+                r#"[{"corked":false,"properties":{"application.name":"OBS"}}]"#,
+                false,
+            ),
+            ("[]", false),
+            ("pactl: no such file", false),
+        ] {
+            let may =
+                |confirmed| may_quit(streams.as_bytes(), confirmed).map_err(|e| e.to_string());
+            assert_eq!(may(true).is_ok(), !expected, "{streams}");
+            let refused = may(false).unwrap_err();
+            assert_eq!(refused.contains("is recording"), expected, "{streams}");
+        }
+    }
+
+    const IMAGE: &str = "/tmp/.mount_WisprFomNGkN";
+    const IMAGE_HELPER: &str = "resources/rust-native-helper/wispr-flow-helper";
+
+    /// A made-up `/proc`, with a file for VibeConsole's keyboard and one for the AppImage.
+    struct Tree(PathBuf);
+    impl Tree {
+        fn new(name: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("vibeconsole-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("proc")).unwrap();
+            for file in ["keyboard", "Flow.AppImage"] {
+                fs::write(root.join(file), "").unwrap();
+            }
+            Self(root)
+        }
+        fn proc(&self) -> PathBuf {
+            self.0.join("proc")
+        }
+        fn start(&self, pid: u32, parent: u32, exe: &str) {
+            let p = self.proc().join(pid.to_string());
+            fs::create_dir_all(p.join("fd")).unwrap();
+            std::os::unix::fs::symlink(exe, p.join("exe")).unwrap();
+            fs::write(p.join("cmdline"), format!("{exe}\0")).unwrap();
+            fs::write(p.join("stat"), format!("{pid} (wispr flow) S {parent} 1 2")).unwrap();
+        }
+        fn end(&self, pid: u32) {
+            fs::remove_dir_all(self.proc().join(pid.to_string())).unwrap();
+        }
+        /// The RPM's app (10) and helper (11), which has the keyboard open.
+        fn rpm(&self) {
+            self.start(10, 1, RPM_APP);
+            self.rpm_helper(11);
+        }
+        fn rpm_helper(&self, pid: u32) {
+            self.start(pid, 10, RPM_HELPER);
+            let fd = self.proc().join(format!("{pid}/fd/3"));
+            std::os::unix::fs::symlink(self.0.join("keyboard"), fd).unwrap();
+        }
+        /// The AppImage's AppRun (20), app (21), a child it just forked (22) and helper (23).
+        fn image(&self, mount: &str) {
+            self.start(20, 1, "/tmp/runtime");
+            let env = format!(
+                "APPDIR={mount}\0APPIMAGE={}\0",
+                self.0.join("Flow.AppImage").display()
+            );
+            fs::write(self.proc().join("20/environ"), env).unwrap();
+            self.start(21, 20, &format!("{mount}/Wispr Flow"));
+            self.start(22, 21, &format!("{mount}/Wispr Flow"));
+            self.start(23, 21, &format!("{mount}/{IMAGE_HELPER}"));
+        }
+        /// Repairs the Flow here: the result, and what was asked of the desktop. The quit ends
+        /// the `ends` processes, the launch brings up `opens`.
+        fn repair(
+            &self,
+            ends: &[u32],
+            opens: fn(&Self),
+        ) -> (std::result::Result<String, String>, Vec<String>) {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let launcher = Ok(Some("/usr/share/applications/flow.desktop".to_owned()));
+            let result = start_or_repair_in(
+                &self.proc(),
+                launcher,
+                &self.0.join("keyboard"),
+                &|| false,
+                || Ok(()),
+                |program| {
+                    let shown = program.strip_prefix(&self.0).unwrap_or(program);
+                    asked.borrow_mut().push(format!("quit {}", shown.display()));
+                    ends.iter().for_each(|pid| self.end(*pid));
+                    Ok(())
+                },
+                |path| {
+                    asked.borrow_mut().push(format!("open {path}"));
+                    opens(self);
+                    Ok(())
+                },
+            );
+            (result.map_err(|e| e.to_string()), asked.into_inner())
+        }
+    }
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Whole process trees: the right Flow is asked to quit, the other package's leftover
+    /// helper neither blocks the repair nor passes for the new Flow's, and the result says
+    /// what was seen.
+    #[test]
+    fn a_repair_quits_the_flow_that_runs_and_reopens_it_beside_leftovers() {
+        const OPEN: &str = "open /usr/share/applications/flow.desktop";
+        let hears = "Flow helper opened the current keyboard; dictation remains unverified.";
+        let portal = format!("Flow: {READY_AS_IS}");
+        let image: fn(&Tree) = |t| t.image(IMAGE);
+
+        let tree = Tree::new("flow-tree-rpm");
+        tree.rpm();
+        let asked = ["quit /usr/bin/wispr-flow", OPEN]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(tree.repair(&[10, 11], Tree::rpm), (Ok(hears.into()), asked));
+
+        let tree = Tree::new("flow-tree-image");
+        tree.image(IMAGE);
+        assert_eq!(portal_helper(&processes(&tree.proc()).unwrap()), Some(true));
+        let asked = ["quit Flow.AppImage", OPEN].map(String::from).to_vec();
+        assert_eq!(
+            tree.repair(&[21, 22, 23, 20], image),
+            (Ok(portal.clone()), asked)
+        );
+
+        // Mixed: the RPM's app beside a leftover AppImage helper (30). The AppImage then opens,
+        // its own helper (23) a moment after its app: only that one makes it ready.
+        let tree = Tree::new("flow-tree-mixed");
+        tree.rpm();
+        tree.start(30, 1, &format!("{IMAGE}/{IMAGE_HELPER}"));
+        assert_eq!(
+            portal_helper(&processes(&tree.proc()).unwrap()),
+            None,
+            "the RPM's can't stay as it is"
+        );
+        let asked = ["quit /usr/bin/wispr-flow", OPEN]
+            .map(String::from)
+            .to_vec();
+        let late: fn(&Tree) = |t| {
+            t.image(IMAGE);
+            let proc = t.proc();
+            fs::rename(proc.join("23"), proc.join("late")).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                fs::rename(proc.join("late"), proc.join("23")).unwrap();
+            });
+        };
+        assert_eq!(tree.repair(&[10, 11], late), (Ok(portal.clone()), asked));
+        assert!(tree.proc().join("23").exists(), "ready before its helper");
+
+        // Not running: opened, nothing quit.
+        let tree = Tree::new("flow-tree-none");
+        tree.start(40, 1, "/opt/other/Wispr Flow");
+        assert_eq!(tree.repair(&[], image), (Ok(portal), vec![OPEN.into()]));
+    }
+
+    /// A lone helper, two Flows, an extracted AppImage and a parent that isn't Flow's AppRun:
+    /// nothing is quit or opened, and the reason comes with the recovery steps.
+    #[test]
+    fn a_flow_that_cant_be_told_apart_is_left_alone() {
+        let extracted = "/tmp/appimage_extracted_0123456789abcdef0123456789abcdef";
+        type Case<'a> = (&'a str, &'a str, &'a dyn Fn(&Tree));
+        let cases: [Case; 5] = [
+            ("stale-rpm", STALE, &|t| t.rpm_helper(11)),
+            ("stale-image", STALE, &|t| {
+                t.start(23, 1, &format!("{IMAGE}/{IMAGE_HELPER}"))
+            }),
+            ("two", "multiple Flow owners", &|t| {
+                t.rpm();
+                t.image(IMAGE);
+            }),
+            ("extracted", "extracted AppImage", &|t| t.image(extracted)),
+            ("orphan", "path is unknown", &|t| {
+                t.image(IMAGE);
+                fs::write(
+                    t.proc().join("20/environ"),
+                    "APPIMAGE=/home/u/Other.AppImage\0",
+                )
+                .unwrap();
+            }),
+        ];
+        for (name, why, build) in cases {
+            let tree = Tree::new(&format!("flow-tree-{name}"));
+            build(&tree);
+            let (result, asked) = tree.repair(&[], |_| ());
+            let error = result.unwrap_err();
+            assert!(error.contains(why), "{name}: {error}");
+            assert!(error.contains("Manual recovery:"), "{name}: {error}");
+            assert_eq!(asked, Vec::<String>::new(), "{name}");
+        }
+        // Nothing to reopen, or no keyboard yet to open: a running Flow isn't quit.
+        let tree = Tree::new("flow-tree-missing");
+        tree.rpm();
+        let keyboard = tree.0.join("keyboard");
+        for (launcher, node, why) in [
+            (Ok(None), &keyboard, "Wispr Flow is not installed"),
+            (
+                Err("bad entry".into()),
+                &keyboard,
+                "Flow launcher probe: bad entry",
+            ),
+            (
+                Ok(Some("flow.desktop".into())),
+                &tree.0.join("gone"),
+                "keyboard device is unavailable",
+            ),
+        ] {
+            let never = || panic!("{why}: touched");
+            let error = start_or_repair_in(
+                &tree.proc(),
+                launcher,
+                node,
+                &|| false,
+                || Ok(()),
+                |_| never(),
+                |_| never(),
+            );
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+        }
+    }
+
+    #[test]
+    fn flow_is_known_by_its_arguments_and_its_parent() {
+        assert!(main_args(
+            b"/usr/lib/wispr-flow/wispr-flow --class=Wispr Flow\0"
+        ));
+        assert!(!main_args(
+            b"/usr/lib/wispr-flow/wispr-flow --type=zygote\0"
+        ));
+        assert!(!main_args(
+            b"/usr/lib/wispr-flow/wispr-flow\0--type=renderer\0"
+        ));
+        assert_eq!(RPM_APP, "/usr/lib/wispr-flow/wispr-flow");
+        // A just-forked child of the app is not a second owner; two unrelated apps still are.
+        assert_eq!(
+            parent("162291 (wispr flow) S 161243 1 2").as_deref(),
+            Some("161243")
+        );
+        let candidate =
+            |pid: &str, ppid: &str| (PathBuf::from(format!("/proc/{pid}")), ppid.to_string());
+        assert_eq!(
+            owners(vec![
+                candidate("161243", "3733"),
+                candidate("162291", "161243")
+            ]),
+            [PathBuf::from("/proc/161243")]
+        );
+        assert_eq!(
+            owners(vec![candidate("10", "1"), candidate("20", "1")]).len(),
+            2
+        );
+        assert_eq!(
+            RPM_HELPER,
+            "/usr/lib/wispr-flow/resources/Release/wispr-flow-linux-helper"
+        );
+    }
+    /// The official AppImage (Flow 1.6.1898): its launcher wins over the old RPM's, its app and
+    /// helper are known in any mount folder, its quit goes to the AppImage that started it, and
+    /// its helper (keys through the desktop's shortcut portal) is never called deaf or hearing.
+    #[test]
+    fn official_appimage_flow_is_found_quit_and_reported_without_device_capture() {
+        let app = |id: &str, dir: &str| ("Wispr Flow".to_owned(), format!("{dir}/{id}"));
+        let official = app("ai.wispr.Flow.desktop", "/home/u/.local/share/applications");
+        let old = app("wispr-flow.desktop", "/usr/share/applications");
+        let other = app("org.gnome.Nautilus.desktop", "/usr/share/applications");
+        assert_eq!(
+            entry(&[old.clone(), official.clone(), other.clone()]),
+            Some(official.1.clone())
+        );
+        assert_eq!(entry(&[other.clone(), old.clone()]), Some(old.1));
+        assert_eq!(entry(&[other]), None);
+
+        use Exe::*;
+        let extracted = "/tmp/appimage_extracted_0123456789abcdef0123456789abcdef";
+        for mount in [
+            extracted,
+            "/tmp/.mount_WisprFomNGkN",
+            "/run/user/1000/.mount_WisprFab12Z",
+        ] {
+            assert_eq!(
+                exe_kind(&PathBuf::from(format!("{mount}/Wispr Flow"))),
+                Some(AppImageApp)
+            );
+            assert_eq!(
+                exe_kind(&PathBuf::from(format!(
+                    "{mount}/resources/rust-native-helper/wispr-flow-helper"
+                ))),
+                Some(AppImageHelper)
+            );
+            assert_eq!(
+                exe_kind(&PathBuf::from(format!("{mount}/chrome_crashpad_handler"))),
+                None
+            );
+        }
+        assert_eq!(exe_kind(Path::new(RPM_APP)), Some(RpmApp));
+        assert_eq!(exe_kind(Path::new(RPM_HELPER)), Some(RpmHelper));
+        // An image already unmounted reads as "/Wispr Flow": an orphan, not a running Flow.
+        assert_eq!(exe_kind(Path::new("/Wispr Flow")), None);
+        assert_eq!(exe_kind(Path::new("/opt/other/Wispr Flow")), None);
+        assert_eq!(
+            exe_kind(Path::new(
+                "/opt/x/resources/rust-native-helper/wispr-flow-helper"
+            )),
+            None
+        );
+
+        // Another copy's exit deletes the extracted folder under a running Flow, which stays known;
+        // no other folder's deleted program does.
+        let deleted = |path: &str| exe_kind(&PathBuf::from(format!("{path} (deleted)")));
+        let helper = "resources/rust-native-helper/wispr-flow-helper";
+        assert_eq!(
+            deleted(&format!("{extracted}/Wispr Flow")),
+            Some(AppImageApp)
+        );
+        assert_eq!(
+            deleted(&format!("{extracted}/{helper}")),
+            Some(AppImageHelper)
+        );
+        for path in [
+            "/tmp/.mount_WisprFomNGkN/Wispr Flow",
+            &format!("/tmp/.mount_WisprFomNGkN/{helper}"),
+            "/opt/other/Wispr Flow",
+            "/Wispr Flow",
+            RPM_APP,
+            RPM_HELPER,
+        ] {
+            assert_eq!(deleted(path), None, "{path}");
+        }
+
+        // AppRun's environment names the AppImage; only an absolute path is taken, and only from
+        // the AppRun of this Flow's own mount folder, never another AppImage that is its parent.
+        let quitter = |env: &[u8]| appimage(env, Path::new("/tmp/.mount_WisprFomNGkN"));
+        assert_eq!(
+            quitter(
+                b"APPDIR=/tmp/.mount_WisprFomNGkN\0APPIMAGE=/home/u/WisprFlow.AppImage\0ARGV0=x\0"
+            ),
+            Some(PathBuf::from("/home/u/WisprFlow.AppImage"))
+        );
+        for env in [
+            &b"APPDIR=/tmp/.mount_OtherAb12Cd\0APPIMAGE=/home/u/Other.AppImage\0"[..],
+            b"APPIMAGE=/home/u/Other.AppImage\0",
+            b"APPDIR=/tmp/.mount_WisprFomNGkN\0APPIMAGE=WisprFlow.AppImage\0",
+            b"APPDIR=/tmp/.mount_WisprFomNGkN\0REDIRECT_APPIMAGE=/x\0",
+        ] {
+            assert_eq!(quitter(env), None, "{}", String::from_utf8_lossy(env));
+        }
+        // /proc gives the folder with symlinks resolved; APPDIR may still go through one (TMPDIR).
+        let root = std::env::temp_dir().join(format!("vibeconsole-appdir-{}", std::process::id()));
+        for (real, link) in [("tmp", "link"), ("other", "other-link")] {
+            fs::create_dir_all(root.join(real).join(".mount_Wispr1")).unwrap();
+            std::os::unix::fs::symlink(root.join(real), root.join(link)).unwrap();
+        }
+        let mount = root.join("tmp/.mount_Wispr1").canonicalize().unwrap();
+        let [same, other, gone] = ["link", "other-link", "gone"].map(|link| {
+            let dir = root.join(link).join(".mount_Wispr1");
+            let env = format!("APPDIR={}\0APPIMAGE=/home/u/F.AppImage\0", dir.display());
+            appimage(env.as_bytes(), &mount)
+        });
+        // An extracted Flow is never quit, though its AppRun names the AppImage like any other.
+        let env = format!("APPDIR={extracted}\0APPIMAGE=/home/u/F.AppImage\0");
+        assert!(appimage(env.as_bytes(), Path::new(extracted)).is_some());
+        let refused = ["Wispr Flow", "Wispr Flow (deleted)"].map(|app| {
+            let main = root.join(app);
+            fs::create_dir(&main).unwrap();
+            std::os::unix::fs::symlink(format!("{extracted}/{app}"), main.join("exe")).unwrap();
+            super::quitter(&main)
+        });
+        fs::remove_dir_all(&root).unwrap();
+        for refused in refused {
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains("extracted AppImage"), "{refused}");
+        }
+        assert_eq!(same, Some(PathBuf::from("/home/u/F.AppImage")));
+        assert_eq!((other, gone), (None, None));
+
+        let procs = |main: bool, portal: bool| Procs {
+            main: main
+                .then(|| PathBuf::from("/proc/10"))
+                .into_iter()
+                .collect(),
+            helper: main
+                .then(|| (PathBuf::from("/proc/11"), portal))
+                .into_iter()
+                .collect(),
+            portal,
+        };
+        let path = || Ok(Some(official.1.clone()));
+        let mut alone = procs(true, true);
+        alone.helper.clear();
+        assert!(summary(path(), Ok(alone)).contains("waiting for the portal helper"));
+        let line = summary(path(), Ok(procs(true, true)));
+        assert!(line.contains("dictation remains unverified"));
+        assert!(
+            line.starts_with(
+                "Wispr Flow: /home/u/.local/share/applications/ai.wispr.Flow.desktop · running"
+            ) && line.contains("portal helper ready"),
+            "{line}"
+        );
+        assert_eq!(
+            summary(path(), Ok(procs(false, false))),
+            "Wispr Flow: /home/u/.local/share/applications/ai.wispr.Flow.desktop · not running; select Start or repair Wispr Flow"
+        );
+        assert!(summary(path(), Ok(procs(true, false))).contains("keyboard capture unverified"));
+        assert!(
+            summary(path(), Err("multiple Flow owners".into()))
+                .contains("process probe failed: multiple Flow owners")
+        );
+        assert_eq!(
+            summary(Ok(None), Ok(procs(false, false))),
+            format!("Wispr Flow: {MISSING}")
+        );
+        assert!(MISSING.contains("ai.wispr.Flow.desktop"));
+        assert!(PORTAL.contains("shortcut portal"));
+    }
+    /// Without a helper no Flow hears the keyboard, the AppImage's included; with one, only the
+    /// RPM's can be checked.
+    #[test]
+    fn flow_without_a_helper_is_deaf_and_an_appimage_helper_cant_be_checked() {
+        let heard = |helper: bool, portal: bool| {
+            let flow = Procs {
+                main: vec!["/nonexistent/10".into()],
+                helper: helper
+                    .then(|| (PathBuf::from("/nonexistent/11"), portal))
+                    .into_iter()
+                    .collect(),
+                portal,
+            };
+            hears_in(&flow, Path::new("/dev/null")).map_err(|e| e.to_string())
+        };
+        assert_eq!(heard(true, true), Err(PORTAL.to_owned()));
+        assert!(heard(true, false).unwrap_err().contains("inspect helper"));
+        assert_eq!(heard(false, false), Ok(false), "RPM");
+        assert_eq!(heard(false, true), Ok(false), "AppImage");
+    }
+    /// One read tells the AppImage's app with its helper, the app alone, and neither apart.
+    #[test]
+    fn appimage_flow_is_read_with_or_without_its_helper() {
+        let read = |app: bool, helper: bool, portal: bool| {
+            let proc = |on: bool| on.then(|| PathBuf::from("/proc/10"));
+            portal_helper(&Procs {
+                main: proc(app).into_iter().collect(),
+                helper: proc(helper).map(|p| (p, portal)).into_iter().collect(),
+                portal,
+            })
+        };
+        assert_eq!(read(true, true, true), Some(true));
+        assert_eq!(read(true, false, true), Some(false));
+        assert_eq!(read(false, true, true), None, "a helper without its app");
+        assert_eq!(read(false, false, false), None);
+        assert_eq!(read(true, true, false), None, "the RPM's Flow");
+    }
+    /// The running app's package decides: the other package's leftover helper doesn't count.
+    /// With no app, every helper is listed.
+    #[test]
+    fn a_leftover_helper_of_the_other_flow_package_is_not_the_running_flows() {
+        const RPM: bool = false;
+        const APPIMAGE: bool = true;
+        // Apps 10, 11; helpers 20, 21. Gives the app count, the helpers' numbers and `portal`.
+        let read = |apps: &[bool], helpers: &[bool]| {
+            let procs = |first: usize, kinds: &[bool]| {
+                (kinds.iter().enumerate())
+                    .map(|(i, kind)| (PathBuf::from((first + i).to_string()), *kind))
+                    .collect()
+            };
+            one_package(procs(10, apps), procs(20, helpers))
+                .map(|p| {
+                    let helper: Vec<_> = p
+                        .helper
+                        .iter()
+                        .map(|(h, _)| h.display().to_string())
+                        .collect();
+                    (p.main.len(), helper.join(" "), p.portal)
+                })
+                .map_err(|e| e.to_string())
+        };
+        let is = |apps: usize, helpers: &str, portal: bool| Ok((apps, helpers.to_owned(), portal));
+        let mut wrong = Vec::new();
+        for (name, got, expected) in [
+            (
+                "RPM, both helpers",
+                read(&[RPM], &[APPIMAGE, RPM]),
+                is(1, "21", false),
+            ),
+            (
+                "RPM, AppImage helper",
+                read(&[RPM], &[APPIMAGE]),
+                is(1, "", false),
+            ),
+            (
+                "AppImage, RPM helper",
+                read(&[APPIMAGE], &[RPM]),
+                is(1, "", true),
+            ),
+            (
+                "AppImage, its helper",
+                read(&[APPIMAGE], &[APPIMAGE]),
+                is(1, "20", true),
+            ),
+            ("RPM, its helper", read(&[RPM], &[RPM]), is(1, "20", false)),
+            ("no app, RPM helper", read(&[], &[RPM]), is(0, "20", false)),
+            (
+                "no app, AppImage helper",
+                read(&[], &[APPIMAGE]),
+                is(0, "20", true),
+            ),
+            (
+                "no app, both helpers",
+                read(&[], &[RPM, APPIMAGE]),
+                is(0, "20 21", true),
+            ),
+            ("nothing", read(&[], &[]), is(0, "", false)),
+            (
+                "two owners",
+                read(&[RPM, APPIMAGE], &[]),
+                Err("multiple Flow owners; resolve manually before repair".to_owned()),
+            ),
+        ] {
+            if got != expected {
+                wrong.push(format!("{name}: {got:?}, not {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+    /// After a quit, the app and every helper of its package must be gone, also one that
+    /// started meanwhile (22). A leftover helper of the other package (21) may never go.
+    #[test]
+    fn a_quit_flow_has_stopped_once_its_own_app_and_helper_are_gone() {
+        for portal in [false, true] {
+            let procs = |main: &[&str], helper: &[(&str, bool)]| Procs {
+                main: main.iter().map(PathBuf::from).collect(),
+                helper: helper.iter().map(|(p, kind)| (p.into(), *kind)).collect(),
+                portal,
+            };
+            let (own, other, new) = (("20", portal), ("21", !portal), ("22", portal));
+            let stopped = |main: &[&str], helper: &[(&str, bool)]| {
+                stopped(&procs(&["10"], &[own]), &procs(main, helper))
+            };
+            assert!(stopped(&[], &[]), "everything gone");
+            assert!(!stopped(&["10"], &[]), "app still there");
+            assert!(!stopped(&[], &[own, other]), "own helper still there");
+            assert!(stopped(&[], &[other]), "only the other package's leftover");
+            assert!(!stopped(&[], &[new, other]), "own package's new helper");
+        }
+    }
+    /// A launched Flow is ready only once its app runs: until then a listed helper is a
+    /// leftover. This test is the RPM's helper, with a temporary file as the keyboard.
+    #[test]
+    fn a_launched_flow_is_ready_only_with_its_app_and_helper() {
+        let node =
+            std::env::temp_dir().join(format!("vibeconsole-flow-ready-{}", std::process::id()));
+        let open = fs::File::create(&node).unwrap();
+        let ready = |app: bool, helper: bool, portal: bool| {
+            let proc = |on: bool| on.then(|| PathBuf::from("/proc/self"));
+            let flow = Procs {
+                main: proc(app).into_iter().collect(),
+                helper: proc(helper).map(|p| (p, portal)).into_iter().collect(),
+                portal,
+            };
+            ready(&flow, &node, &[]).unwrap()
+        };
+        // The app runs beside a helper (/proc/self) that was there before the launch.
+        let beside_left = |new: Option<&str>, portal: bool| {
+            let left = [(PathBuf::from("/proc/self"), portal)];
+            let new = new.map(|p| (PathBuf::from(p), portal));
+            let flow = Procs {
+                main: vec!["/proc/10".into()],
+                helper: left.iter().cloned().chain(new).collect(),
+                portal,
+            };
+            super::ready(&flow, &node, &left).unwrap()
+        };
+        let mut wrong = Vec::new();
+        let mut check = |name: &str, got: bool, expected: bool| {
+            if got != expected {
+                wrong.push(format!("{name}: {got}"));
+            }
+        };
+        check(
+            "no app, leftover AppImage helper",
+            ready(false, true, true),
+            false,
+        );
+        check(
+            "no app, leftover RPM helper",
+            ready(false, true, false),
+            false,
+        );
+        check("AppImage app and helper", ready(true, true, true), true);
+        check("AppImage app alone", ready(true, false, true), false);
+        check(
+            "RPM app, helper has the keyboard",
+            ready(true, true, false),
+            true,
+        );
+        check("RPM app alone", ready(true, false, false), false);
+        check(
+            "AppImage app, only a leftover",
+            beside_left(None, true),
+            false,
+        );
+        check("RPM app, only a leftover", beside_left(None, false), false);
+        check(
+            "AppImage app, its helper and a leftover",
+            beside_left(Some("/proc/11"), true),
+            true,
+        );
+        let helpers = [
+            ("/nonexistent/helper".into(), false),
+            ("/proc/self".into(), false),
+        ];
+        assert!(capture(&node, &helpers).unwrap());
+        drop(open);
+        check(
+            "RPM app, helper without the keyboard",
+            ready(true, true, false),
+            false,
+        );
+        fs::remove_file(&node).unwrap();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+}

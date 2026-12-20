@@ -5784,7 +5784,7 @@ impl Terminal {
     // A deferral is a notice. A command failure would pause output and release the dictation key.
     fn flow_can_quit(&mut self, running: bool) -> bool {
         if self.listening.is_some() || self.voice.is_some() {
-            self.notice = format!("{}: finish dictating first", crate::actions::FLOW_DEFERRED);
+            self.notice = format!("{}: finish dictating first", crate::flow::DEFERRED);
             return false;
         }
         if running && let Err(error) = (self.dictation.check_quit)() {
@@ -5850,7 +5850,7 @@ impl Terminal {
         if self.dictation.running()? || self.listening.is_some() || self.voice.is_some() {
             self.notice = format!(
                 "{}: finish dictating and confirm repair in System",
-                crate::actions::FLOW_DEFERRED
+                crate::flow::DEFERRED
             );
             return Ok(());
         }
@@ -5890,12 +5890,12 @@ impl Terminal {
         Ok(())
     }
     fn startup_flow(&mut self) -> Result<()> {
-        // A just-started Flow's helper was seen about one second after its app; a busy login
-        // may be slower.
-        const FLOW_HELPER_GRACE: Duration = Duration::from_secs(5);
-        self.startup_flow_within(FLOW_HELPER_GRACE)
+        // A just-started Flow was seen ready about one second after its app appeared; a busy
+        // login may be slower.
+        const FLOW_START_GRACE: Duration = Duration::from_secs(5);
+        self.startup_flow_within(FLOW_START_GRACE)
     }
-    /// `grace`: how long a running AppImage Flow without its helper may take to start one.
+    /// `grace`: how long a Flow that is still starting may take.
     fn startup_flow_within(&mut self, grace: Duration) -> Result<()> {
         if !self.dictation.start_enabled() {
             return Ok(());
@@ -5915,26 +5915,25 @@ impl Terminal {
             self.notice = "Wispr Flow not installed; automatic startup skipped.".into();
             return Ok(());
         }
-        // The official AppImage takes keys through the desktop's shortcut portal, so a running
-        // one needs no restart for VibeConsole's new keyboard (the old RPM's helper did).
+        // A running Flow that needs no restart for VibeConsole's new keyboard stays open.
         let started = Instant::now();
         loop {
-            let helper = self.dictation.portal_helper().map_err(|e| {
+            let ready = self.dictation.ready_as_is().map_err(|e| {
                 format!("Flow process probe failed: {e}; check the running Flow apps and retry")
             })?;
-            if helper == Some(true) {
-                self.dictation.mark(None); // a "can't hear" from the RPM's days no longer applies
+            if ready == Some(true) {
+                self.dictation.mark(None); // an earlier "can't hear" no longer applies
                 self.error.clear();
                 self.notice = format!(
                     "Wispr Flow already running; not restarted. {}",
-                    crate::actions::FLOW_PORTAL_READY
+                    crate::flow::READY_AS_IS
                 );
                 return Ok(());
             }
             if self.stop.load(Ordering::Relaxed) {
                 return Err("session stopped during Flow startup".into());
             }
-            if helper.is_none() || started.elapsed() >= grace {
+            if ready.is_none() || started.elapsed() >= grace {
                 break;
             }
             self.tick()?;
@@ -5958,8 +5957,7 @@ impl Terminal {
         if self.dictation.failed() {
             return Err(self.error.clone().into());
         }
-        // The notice is the Flow action's own result: helper capture (RPM) or helper started
-        // (AppImage, keys through the shortcut portal).
+        // The notice is the Flow action's own result: what was seen of the Flow now open.
         self.error.clear();
         Ok(())
     }
@@ -5983,7 +5981,7 @@ impl Terminal {
             };
             let last = Instant::now() + every > deadline;
             if !last
-                && !error.to_string().contains(crate::actions::FLOW_DEFERRED)
+                && !error.to_string().contains(crate::flow::DEFERRED)
                 && !self.stop.load(Ordering::Relaxed)
             {
                 crate::note(format_args!(

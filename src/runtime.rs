@@ -1453,12 +1453,12 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     None if config.dictation == crate::mappings::Dictation::Handy => {
                         crate::actions::handy_running()
                     }
-                    None => crate::actions::flow_running(),
+                    None => crate::flow::running(),
                 };
                 out.push(dictation_line(config.dictation, running));
                 // Which Flow launcher VibeConsole starts (official AppImage first).
                 if config.dictation.repairable() {
-                    out.push(crate::actions::flow_doctor());
+                    out.push(crate::flow::doctor());
                 }
             }
             // v7.7 ticket 192: each light's probe, then its switch in Status light patterns.

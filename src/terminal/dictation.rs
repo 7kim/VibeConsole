@@ -32,7 +32,7 @@ pub(super) struct Dictation {
     installed: fn() -> Result<bool>,
     running: fn() -> Result<bool>,
     pub(super) check_quit: fn() -> Result<()>,
-    portal_helper: fn() -> Result<Option<bool>>,
+    ready_as_is: fn() -> Result<Option<bool>>,
     /// Where the service notes for `doctor` that Flow can't hear the keyboard (tests: a
     /// temporary folder, or None).
     marker: Option<PathBuf>,
@@ -52,7 +52,7 @@ impl Default for Dictation {
     fn default() -> Self {
         Self {
             #[cfg(not(test))]
-            check_quit: || crate::actions::check_flow_quit(true, &|| false),
+            check_quit: || crate::flow::check_quit(true, &|| false),
             #[cfg(test)]
             check_quit: || Ok(()),
             pending: false,
@@ -64,21 +64,21 @@ impl Default for Dictation {
             start_enabled: true,
             missing: false,
             #[cfg(not(test))]
-            hears: crate::actions::flow_hears,
+            hears: crate::flow::hears,
             #[cfg(test)]
             hears: |_| Err("not checked in tests".into()),
             #[cfg(not(test))]
-            installed: crate::actions::flow_installed,
+            installed: crate::flow::installed,
             #[cfg(test)]
             installed: || Ok(false),
             #[cfg(not(test))]
-            running: crate::actions::flow_running,
+            running: crate::flow::running,
             #[cfg(test)]
             running: || Ok(false),
             #[cfg(not(test))]
-            portal_helper: crate::actions::flow_portal_helper,
+            ready_as_is: crate::flow::ready_as_is,
             #[cfg(test)]
-            portal_helper: || Ok(None),
+            ready_as_is: || Ok(None),
             #[cfg(not(test))]
             marker: crate::status::state_dir()
                 .ok()
@@ -117,9 +117,10 @@ impl Dictation {
     pub fn installed(&self) -> Result<bool> {
         (self.installed)()
     }
-    /// The official AppImage Flow now: `None` not running, else whether its helper runs.
-    pub fn portal_helper(&self) -> Result<Option<bool>> {
-        (self.portal_helper)()
+    /// Whether a running Flow can stay as it is (`flow::ready_as_is`): `None` no, or not
+    /// running; `Some(false)` still starting.
+    pub fn ready_as_is(&self) -> Result<Option<bool>> {
+        (self.ready_as_is)()
     }
 
     /// v7.7 ticket 241: a repair started by hand allows one automatic repair again.
@@ -239,8 +240,8 @@ impl Dictation {
     pub fn fake_running(&mut self, running: fn() -> Result<bool>) {
         self.running = running;
     }
-    pub fn fake_portal_helper(&mut self, helper: fn() -> Result<Option<bool>>) {
-        self.portal_helper = helper;
+    pub fn fake_ready_as_is(&mut self, ready: fn() -> Result<Option<bool>>) {
+        self.ready_as_is = ready;
     }
     pub fn set_marker(&mut self, marker: PathBuf) {
         self.marker = Some(marker);

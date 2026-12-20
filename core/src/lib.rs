@@ -6,6 +6,7 @@ pub mod button_devices;
 pub mod codex_probe;
 pub mod config;
 pub mod feedback;
+pub mod flow;
 pub mod gamepad;
 pub mod keyboard;
 pub mod listen_probe;

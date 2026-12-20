@@ -18629,20 +18629,69 @@ fn flow_success_restores_running_and_failure_stays_paused_with_its_stage() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// v7.7 ticket 214: a slow fake Flow: it runs until cancelled (or `done` is set, then
-/// succeeds), and takes 150 ms to stop after a cancel, as a real stage would.
-fn slow_flow(done: Arc<AtomicBool>) -> crate::actions::Dispatcher {
-    crate::actions::Dispatcher::with(move |_, _, cancelled| {
-        loop {
-            if done.load(Ordering::SeqCst) {
-                return Ok("Flow helper opened the current keyboard".into());
-            }
-            if cancelled() {
-                std::thread::sleep(Duration::from_millis(150));
-                return Err("Flow operation cancelled; output remains paused".into());
-            }
+/// wispr-flow ticket 02: the shared repair itself, with faked steps: whichever fails or times
+/// out, Shift was released first, output stays paused and the line names it and what to do.
+#[test]
+fn a_failed_flow_step_leaves_keys_released_and_says_what_to_do_by_hand() {
+    use crate::flow::Step;
+    for (bad, why) in [
+        (Step::Quit, "Flow graceful quit request: refused"),
+        (
+            Step::Stopped,
+            "Flow wait for app/helper exit: Flow stage timed out",
+        ),
+        (Step::Launch, "Flow launch request: refused"),
+        (Step::Ready, "Flow helper readiness: Flow stage timed out"),
+    ] {
+        let (dir, mut ui, _ran, [_, _, _, shift]) = configure_session("flow-failed-step");
+        ui.terminal_run = true;
+        ui.actions = crate::actions::Dispatcher::with(move |_, _, cancelled| {
+            let limit = Duration::from_millis(1);
+            crate::flow::repair(
+                Ok(true),
+                limit,
+                &|| cancelled(),
+                || Ok(()),
+                |step| match step {
+                    Step::Quit | Step::Launch if step == bad => Err("refused".into()),
+                    _ => Ok(step != bad),
+                },
+            )
+            .map(|()| "Flow is ready".into())
+        });
+        ui.handle_events(vec![Event::Press(shift)]).unwrap();
+        ui.begin_flow(None).unwrap();
+        let key = (evdev::KeyCode::KEY_LEFTSHIFT, false);
+        let recorded = &ui.output.as_ref().unwrap().recorded;
+        assert_eq!(recorded.last(), Some(&key), "{why}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ui.dictation.pending() {
+            ui.tick().unwrap();
+            assert!(Instant::now() < deadline, "{why}: never ended");
             std::thread::sleep(Duration::from_millis(5));
         }
+        ui.at_menu = true;
+        ui.tick().unwrap();
+        assert!(!ui.wanted_run, "{why}: output resumed");
+        assert!(
+            ui.error.contains(why) && ui.error.contains("Manual recovery: fully Quit"),
+            "{why}: {}",
+            ui.error
+        );
+        drop(ui);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// v7.7 ticket 214: a slow fake Flow under the shared repair: not ready until `done` is set,
+/// and it takes 150 ms to stop after a cancel, as a real stage would.
+fn slow_flow(done: Arc<AtomicBool>) -> crate::actions::Dispatcher {
+    use crate::flow::{Step, repair};
+    crate::actions::Dispatcher::with(move |_, _, cancelled| {
+        let step = |step| Ok(step == Step::Launch || done.load(Ordering::SeqCst));
+        repair(Ok(false), LONG_GRACE, &|| cancelled(), || Ok(()), step)
+            .map(|()| "Flow helper opened the current keyboard".into())
+            .inspect_err(|_| std::thread::sleep(Duration::from_millis(150)))
     })
 }
 
@@ -18707,7 +18756,7 @@ fn startup_leaves_a_running_appimage_flow_alone_and_drops_the_old_note() {
     std::fs::write(&marker, "Flow can't hear VibeConsole's keyboard\n").unwrap();
     ui.dictation.set_marker(marker.clone());
     ui.dictation.fake_installed(|| Ok(true));
-    ui.dictation.fake_portal_helper(|| Ok(Some(true)));
+    ui.dictation.fake_ready_as_is(|| Ok(Some(true)));
     ui.error = "Flow stage timed out".into(); // an earlier try's
     ui.startup_flow().unwrap();
     assert_eq!(
@@ -18725,7 +18774,7 @@ fn startup_leaves_a_running_appimage_flow_alone_and_drops_the_old_note() {
     assert!(!marker.exists(), "the old note is gone");
 
     ui.notice.clear();
-    ui.dictation.fake_portal_helper(|| Ok(None));
+    ui.dictation.fake_ready_as_is(|| Ok(None));
     ui.startup_flow().unwrap();
     assert_eq!(ran.try_recv().unwrap(), crate::actions::Action::Flow);
     assert!(!ui.notice.contains("not restarted"), "{}", ui.notice);
@@ -18779,10 +18828,10 @@ fn running_flow_is_preserved_on_cancel_or_while_listening() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A session at startup beside an installed Flow, whose AppImage reads as `helper` says.
+/// A session at startup beside an installed Flow, whose readiness reads as `ready` says.
 fn flow_startup(
     name: &str,
-    helper: fn() -> Result<Option<bool>>,
+    ready: fn() -> Result<Option<bool>>,
 ) -> (
     PathBuf,
     Terminal,
@@ -18791,7 +18840,7 @@ fn flow_startup(
     let (dir, mut ui, ran, _) = configure_session(name);
     ui.wanted_run = false;
     ui.dictation.fake_installed(|| Ok(true));
-    ui.dictation.fake_portal_helper(helper);
+    ui.dictation.fake_ready_as_is(ready);
     (dir, ui, ran)
 }
 /// Longer than any test: these waits end by what is read, not by time.
@@ -19170,7 +19219,7 @@ fn login_service_retries_flow_startup_until_it_works_or_time_runs_out() {
     assert!(
         !ui.retry_flow_startup(every, window, |_| {
             deferred += 1;
-            Err(crate::actions::FLOW_DEFERRED.into())
+            Err(crate::flow::DEFERRED.into())
         })
         .unwrap()
     );
@@ -23213,7 +23262,7 @@ fn only_the_selected_dictation_app_is_started_repaired_or_driven() {
                 true => || probed(true),
                 false => || probed(false),
             });
-            ui.dictation.fake_portal_helper(|| probed(None));
+            ui.dictation.fake_ready_as_is(|| probed(None));
             ui.dictation.fake_running(|| probed(false));
             FLOW_PROBES.store(0, Ordering::SeqCst);
             let selected = app == mappings::Dictation::Flow;
