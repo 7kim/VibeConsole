@@ -14,6 +14,7 @@ pub mod mappings;
 pub mod midi;
 pub mod motion;
 pub mod owner;
+pub mod passwords;
 pub mod recording;
 pub mod replay;
 pub mod screen;
@@ -121,8 +122,9 @@ use std::{collections::HashSet, process::Command};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// The stages an error names (`<stage>: …`); a paused session says which failed. v7.9
-/// ticket 206 adds "keyboard output" (the virtual keyboard, not the controller).
-pub const STAGES: [&str; 7] = [
+/// ticket 206 adds "keyboard output" (the virtual keyboard, not the controller); v9 ticket 01
+/// "password store".
+pub const STAGES: [&str; 8] = [
     "validation",
     "controller I/O",
     "file I/O",
@@ -130,6 +132,7 @@ pub const STAGES: [&str; 7] = [
     "MIDI input",
     "keyboard output",
     "process",
+    passwords::STAGE,
 ];
 /// v7.9 ticket 206: an error's text without the stage it names, for a message that says
 /// the stage elsewhere (no "keyboard output: … keyboard output: …").

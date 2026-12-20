@@ -289,6 +289,9 @@ struct Script {
     /// is read, so while that menu is open; and how many keys were read.
     change: Option<(usize, Box<dyn FnOnce()>)>,
     keys_read: usize,
+    /// v9 ticket 01: the PINs entered on the controller, in order, and the password store.
+    pins: VecDeque<&'static str>,
+    store: Option<std::sync::Arc<dyn vibeconsole_core::passwords::Store>>,
 }
 impl Screen for Script {
     fn height(&self) -> usize {
@@ -323,6 +326,10 @@ impl Screen for Script {
     }
 }
 impl Devices for Script {
+    fn enter_pin(&mut self, title: &str) -> Result<Option<String>> {
+        self.screens.push(title.into());
+        Ok(self.pins.pop_front().map(str::to_owned))
+    }
     fn xbox_audio(&self) -> (Option<&'static str>, String) {
         (self.driver, self.cards.clone())
     }
@@ -422,6 +429,9 @@ impl Devices for Script {
     }
 }
 impl Host for Script {
+    fn password_store(&self) -> std::sync::Arc<dyn vibeconsole_core::passwords::Store> {
+        (self.store.clone()).unwrap_or_else(vibeconsole_core::passwords::system_store)
+    }
     fn flow_shortcuts(&mut self) -> crate::flow::Shortcuts {
         (self.flow_shortcuts.clone())
             .unwrap_or_else(|| crate::flow::Shortcuts::Unknown("not checked in tests".into()))
@@ -4498,7 +4508,7 @@ fn a_walk_of_the_tabs_opens_every_old_command_and_settings_row() {
     let mut expected = commands
         .into_iter()
         .chain(settings)
-        .chain([ADD_BUTTON_DEVICE, REMOVE_BUTTON_DEVICE])
+        .chain([ADD_BUTTON_DEVICE, REMOVE_BUTTON_DEVICE, PASSWORDS])
         .chain(lists)
         .collect::<Vec<_>>();
     expected.sort();
@@ -10562,6 +10572,7 @@ fn every_kind_saves_through_every_family_it_offers() {
             19 => vec![Enter, Enter], // v7.9 ticket 107: Effort knob, the agent
             20 => vec![Enter, Enter], // Voice: Hold to talk, fire when
             21 => vec![Enter],    // v7.9 ticket 36: Answer the waiting agent, fire when
+            22 => vec![Enter; 3], // v9 ticket 01: the password, how it ends, fire when
             // v7.8 ticket 11: Left click, then what a shortcut asks after its behaviour.
             16 => match kind {
                 "pad" => vec![Enter; 3],  // click, hardware feedback, fire when
@@ -10593,7 +10604,9 @@ fn every_kind_saves_through_every_family_it_offers() {
         hysteresis: 128,
     };
     // v7.9 ticket 83: no 4. Ticket 33: 20 (Voice). Ticket 36: 21 (Agents).
-    let pressed = vec![0, 1, 2, 3, 5, 8, 9, 10, 11, 12, 16, 14, 15, 17, 18, 20, 21];
+    let pressed = vec![
+        0, 1, 2, 3, 5, 8, 9, 10, 11, 12, 16, 14, 15, 17, 18, 20, 21, 22,
+    ];
     let pedal = Control { id: 64, ..knob };
     // (kind, learn page, control, motion, families offered)
     type Kind<'a> = (&'a str, usize, Control, Option<Input>, Vec<usize>);
@@ -10658,6 +10671,9 @@ fn every_kind_saves_through_every_family_it_offers() {
             if family == 19 {
                 // v7.9 ticket 107: an agent knob types into a configured agent.
                 config.agents = vec![mappings::Agent::new("claude", "claude", "claude").unwrap()];
+            }
+            if family == 22 {
+                config.passwords = vec![login()]; // v9 ticket 01
             }
             mappings::save_config(&path, &config).unwrap();
             let mut keys = vec![Down; page];
@@ -28849,6 +28865,11 @@ pub(super) struct Play {
     pub(super) midi: Option<fn() -> Box<dyn std::error::Error>>,
     /// v7.9 ticket 211: the MIDI input is gone (`Step::MidiLost`) until `Step::MidiBack`.
     pub(super) midi_gone: bool,
+    /// v9 ticket 01: the focused app's desktop ID, whether the screen is locked, and the
+    /// keyboard layout, as the desktop answers; None: it doesn't.
+    pub(super) app: Option<&'static str>,
+    pub(super) locked: Option<bool>,
+    pub(super) layout: Option<&'static str>,
 }
 impl Terminal {
     pub(super) fn scripted_key(&mut self) -> Result<Option<Key>> {
@@ -31055,4 +31076,517 @@ fn replay(recording: &Path) -> String {
     }
     std::fs::remove_dir_all(dir).unwrap();
     result
+}
+
+// v9 ticket 01: saved passwords.
+
+/// A test password and the keys that type it on a US keyboard.
+const TEST_PASSWORD: &str = "Test7pass!";
+const ALLOWED: &str = "org.gnome.Ptyxis.desktop";
+fn login() -> vibeconsole_core::passwords::SavedPassword {
+    vibeconsole_core::passwords::SavedPassword {
+        name: "login".into(),
+        apps: vec![ALLOWED.into()],
+    }
+}
+/// What the recording keyboard typed from `from` on, as US text (Enter: a new line).
+fn typed_text(ui: &Terminal, from: usize) -> String {
+    use evdev::KeyCode as K;
+    let (mut text, mut shift) = (String::new(), false);
+    for (key, down) in &ui.output.as_ref().unwrap().recorded[from..] {
+        match *key {
+            K::KEY_LEFTSHIFT => shift = *down,
+            _ if !down => {}
+            K::KEY_ENTER => text.push('\n'),
+            K::KEY_1 if shift => text.push('!'),
+            key => {
+                let name = format!("{key:?}").replace("KEY_", "");
+                text.push_str(&if shift { name } else { name.to_lowercase() });
+            }
+        }
+    }
+    assert!(!shift, "Shift stayed down");
+    text
+}
+/// Program 1, layer 2 (LB held), RB types `login` then Enter; A, B, X and Y have mappings of
+/// their own. The PIN is A B X Y A B. Pad 1 types `login` too.
+fn password_session(name: &str) -> (PathBuf, Terminal, crate::gamepad::Clock) {
+    use vibeconsole_core::passwords as saved;
+    let (dir, mut ui, _ran, _) = configure_session(name);
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    let password = crate::actions::Action::Password {
+        name: "login".into(),
+        enter: true,
+    };
+    let mut rb = Mapping::new_action(Control::button(5), mappings::Input::Pad, password).unwrap();
+    rb.context = mappings::xbox_context(1, 2);
+    config.mappings.push(rb);
+    for (button, key) in [(0, "F6"), (1, "F7"), (2, "F8"), (3, "F9")] {
+        for layer in [1, 2] {
+            let mut m = Mapping::new(Control::button(button), key, "tap").unwrap();
+            m.context = mappings::xbox_context(1, layer);
+            config.mappings.push(m);
+        }
+    }
+    config.passwords = vec![login()];
+    mappings::save_config(&ui.path, &config).unwrap();
+    let store = ui.passwords.store.clone();
+    saved::write(&*store, "login", &saved::Secret::new(TEST_PASSWORD.into())).unwrap();
+    saved::set_pin(&*store, &pin_text([0, 1, 2, 3, 0, 1])).unwrap();
+    stand_in(&mut ui);
+    let clock = stop_clock(&mut ui);
+    ui.script = Some(Play {
+        app: Some(ALLOWED),
+        locked: Some(false),
+        layout: Some("us"),
+        ..Play::default()
+    });
+    (dir, ui, clock)
+}
+fn pin_text(buttons: [u8; 6]) -> String {
+    buttons.map(|b| format!("button.0.1.{b} ")).concat()
+}
+fn xbox_taps(ui: &mut Terminal, buttons: &[u8]) {
+    for button in buttons {
+        xbox(ui, Control::button(*button), true);
+        xbox(ui, Control::button(*button), false);
+    }
+}
+/// LB held, RB tapped, LB let go: the way the mapped control is pressed.
+fn press_login(ui: &mut Terminal) {
+    ui.script.as_mut().unwrap().ran.clear();
+    xbox(ui, Control::button(4), true);
+    xbox_taps(ui, &[5]);
+    xbox(ui, Control::button(4), false);
+}
+/// Ticks until the notice or the last press's desktop notification holds `text` (the store and
+/// the PIN's hash work beside the session; letting a layer go replaces the notice).
+fn until_notice(ui: &mut Terminal, text: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let said = |ui: &Terminal| {
+        let ran = &ui.script.as_ref().unwrap().ran;
+        ui.notice.contains(text)
+            || (ran.iter()).any(|r| r.contains("Notifications.Notify") && r.contains(text))
+    };
+    while !said(ui) {
+        assert!(
+            Instant::now() < deadline,
+            "{text:?} never came: {}",
+            ui.notice
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        ui.tick().unwrap();
+    }
+}
+fn recorded(ui: &Terminal) -> usize {
+    ui.output.as_ref().unwrap().recorded.len()
+}
+
+/// The PIN comes first, its presses fire nothing and show nowhere, then one press is enough
+/// until a pause, a screen lock or the time ends it.
+#[test]
+fn a_press_asks_for_the_pin_types_the_password_and_then_needs_one_press() {
+    let (dir, mut ui, clock) = password_session("password-press");
+    let shift = Control::from_note(10, 39).unwrap();
+    let before = recorded(&ui);
+    let (shown, presses) = (ui.last_event.clone(), ui.usage_pending.total("press"));
+    press_login(&mut ui);
+    assert!(ui.notice.contains("enter your PIN"), "{}", ui.notice);
+    let after_press = ui.last_event.clone();
+    assert_ne!(after_press, shown);
+    xbox_taps(&mut ui, &[0, 1, 2, 3, 0]);
+    assert_eq!(recorded(&ui), before, "a PIN press fires nothing");
+    xbox_taps(&mut ui, &[1]);
+    until_notice(&mut ui, "Saved password login: typed");
+    assert_eq!(ui.last_event, after_press, "PIN presses aren't shown");
+    assert_eq!(
+        ui.usage_pending.total("press"),
+        presses + 1,
+        "nor counted: only RB"
+    );
+    assert_eq!(typed_text(&ui, before), format!("{TEST_PASSWORD}\n"));
+    // One press now, with a key held: it is let go first, so it changes nothing typed.
+    xbox(&mut ui, Control::button(4), true);
+    ui.handle_events(vec![Event::Press(shift)]).unwrap();
+    let before = recorded(&ui);
+    xbox_taps(&mut ui, &[5]);
+    until_notice(&mut ui, "Saved password login: typed");
+    assert_eq!(
+        ui.output.as_ref().unwrap().recorded[before],
+        (evdev::KeyCode::KEY_LEFTSHIFT, false)
+    );
+    assert_eq!(typed_text(&ui, before), format!("{TEST_PASSWORD}\n"));
+    ui.handle_events(vec![Event::Release(shift, crate::ReleaseType::NoteOff)])
+        .unwrap();
+    xbox(&mut ui, Control::button(4), false);
+    // The buttons have their own mappings back.
+    let before = recorded(&ui);
+    xbox_taps(&mut ui, &[0]);
+    assert_eq!(typed_text(&ui, before), "f6");
+
+    let pin_asked = |ui: &mut Terminal, why: &str| {
+        let before = recorded(ui);
+        ui.notice.clear();
+        press_login(ui);
+        assert!(ui.notice.contains("enter your PIN"), "{why}: {}", ui.notice);
+        assert_eq!(recorded(ui), before, "{why}");
+        xbox_taps(ui, &[0, 1, 2, 3, 0, 1]);
+        until_notice(ui, "Saved password login: typed");
+    };
+    clock.advance(Duration::from_secs(15 * 60));
+    pin_asked(&mut ui, "the time is over");
+    ui.suspend().unwrap();
+    resume(&mut ui);
+    ui.reload_keyboard().unwrap();
+    pin_asked(&mut ui, "after a pause");
+    // Locked and unlocked again between two presses.
+    ui.script.as_mut().unwrap().locked = Some(true);
+    clock.advance(STATUS_EVERY);
+    ui.tick().unwrap();
+    ui.script.as_mut().unwrap().locked = Some(false);
+    pin_asked(&mut ui, "after a lock");
+    // A desktop that doesn't say whether it is locked: refused, and the PIN is asked again.
+    ui.script.as_mut().unwrap().locked = None;
+    press_login(&mut ui);
+    until_notice(&mut ui, "doesn't say whether the screen is locked");
+    ui.script.as_mut().unwrap().locked = Some(false);
+    pin_asked(&mut ui, "after an unknown lock");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Review fixes: while the PIN is asked the controller is never held for good. A store that
+/// doesn't answer (its unlock prompt is left open) ends the press in 20 s and its late answer
+/// types nothing; View + Menu pauses. A keyboard that fails partway pauses and doesn't claim
+/// that nothing was typed.
+#[test]
+fn a_silent_store_view_and_menu_and_a_failed_keyboard_end_the_press() {
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use vibeconsole_core::passwords::{Memory, Store};
+    struct Slow(Memory, std::sync::Mutex<Receiver<()>>);
+    impl Store for Slow {
+        fn get(&self, key: &str) -> Result<Option<String>> {
+            let _ = self.1.lock().unwrap().recv(); // until the sender is dropped
+            self.0.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> Result<()> {
+            self.0.set(key, value)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.0.delete(key)
+        }
+    }
+    let (dir, mut ui, clock) = password_session("password-stuck");
+    let before = recorded(&ui);
+    let good = ui.passwords.store.clone();
+    let (answer, wait): (Sender<()>, _) = channel();
+    ui.passwords.store = std::sync::Arc::new(Slow(Memory::default(), wait.into()));
+    press_login(&mut ui);
+    xbox_taps(&mut ui, &[0, 1]);
+    clock.advance(Duration::from_secs(20));
+    until_notice(&mut ui, "password store: no answer in time");
+    drop(answer);
+    ui.passwords.store = good;
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(5));
+        ui.tick().unwrap();
+    }
+    assert_eq!(typed_text(&ui, before), "");
+    xbox_taps(&mut ui, &[0]);
+    assert_eq!(typed_text(&ui, before), "f6", "the buttons are free again");
+
+    press_login(&mut ui);
+    xbox_taps(&mut ui, &[0, 1]);
+    xbox(&mut ui, Control::button(8), true);
+    xbox(&mut ui, Control::button(9), true);
+    assert!(ui.suspended && ui.notice.contains("Paused (View + Menu)"));
+    assert!(!ui.passwords.asking());
+    xbox(&mut ui, Control::button(8), false);
+    xbox(&mut ui, Control::button(9), false);
+    assert!(ui.suspended, "letting them go changes nothing");
+    resume(&mut ui);
+    ui.reload_keyboard().unwrap();
+
+    press_login(&mut ui);
+    xbox_taps(&mut ui, &[0, 1, 2, 3, 0]);
+    ui.output.as_mut().unwrap().fail_next_press = true;
+    xbox_taps(&mut ui, &[1]);
+    until_notice(&mut ui, "part of it may be in the window");
+    assert!(ui.suspended && ui.error.contains("keyboard output"));
+    let ran = ui.script.as_ref().unwrap().ran.join("\n");
+    assert!(!ran.contains("nothing typed"), "{ran}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// No PIN, a wrong PIN, a window that isn't allowed, a locked screen and a missing store type
+/// nothing and say why.
+#[test]
+fn every_refusal_types_nothing_and_says_why() {
+    use vibeconsole_core::passwords as saved;
+    struct Missing;
+    impl saved::Store for Missing {
+        fn get(&self, _: &str) -> Result<Option<String>> {
+            Err("password store: unavailable: none answers".into())
+        }
+        fn set(&self, _: &str, _: &str) -> Result<()> {
+            Err("password store: unavailable: none answers".into())
+        }
+        fn delete(&self, _: &str) -> Result<()> {
+            Err("password store: unavailable: none answers".into())
+        }
+    }
+    let (dir, mut ui, clock) = password_session("password-refused");
+    let before = recorded(&ui);
+    let files = config_bytes(&ui.path);
+    ui.script.as_mut().unwrap().app = Some("firefox.desktop");
+    press_login(&mut ui);
+    until_notice(
+        &mut ui,
+        "validation: firefox.desktop isn't one of its allowed windows",
+    );
+    ui.script.as_mut().unwrap().app = None;
+    press_login(&mut ui);
+    until_notice(&mut ui, "focused app unavailable");
+    ui.script.as_mut().unwrap().app = Some(ALLOWED);
+    ui.script.as_mut().unwrap().locked = Some(true);
+    press_login(&mut ui);
+    until_notice(&mut ui, "the screen is locked");
+    ui.script.as_mut().unwrap().locked = Some(false);
+    // A wrong PIN, then the wait.
+    press_login(&mut ui);
+    xbox_taps(&mut ui, &[0, 0, 0, 0, 0, 0]);
+    until_notice(&mut ui, "validation: wrong PIN; try again in 5 s");
+    press_login(&mut ui);
+    until_notice(&mut ui, "validation: wrong PIN before; try again in");
+    let store = ui.passwords.store.clone();
+    saved::set_pin(&*store, &pin_text([0, 1, 2, 3, 0, 1])).unwrap();
+    // Left unfinished, and cancelled by a pause: the presses after it are mappings again.
+    press_login(&mut ui);
+    xbox_taps(&mut ui, &[0, 1]);
+    clock.advance(Duration::from_secs(20));
+    until_notice(&mut ui, "no PIN was entered in time");
+    press_login(&mut ui);
+    xbox_taps(&mut ui, &[0]);
+    ui.suspend().unwrap();
+    assert!(
+        ui.notice.contains("cancelled; nothing typed"),
+        "{}",
+        ui.notice
+    );
+    resume(&mut ui);
+    ui.reload_keyboard().unwrap();
+    // The window in front changes while the PIN is entered.
+    press_login(&mut ui);
+    xbox_taps(&mut ui, &[0, 1, 2, 3, 0]);
+    ui.script.as_mut().unwrap().app = Some("firefox.desktop");
+    xbox_taps(&mut ui, &[1]);
+    until_notice(&mut ui, "firefox.desktop isn't one of its allowed windows");
+    ui.script.as_mut().unwrap().app = Some(ALLOWED);
+    // A layout it can't type on.
+    ui.script.as_mut().unwrap().layout = Some("fr");
+    press_login(&mut ui);
+    until_notice(&mut ui, "can't type passwords on the fr keyboard layout");
+    ui.script.as_mut().unwrap().layout = Some("us");
+    // The control socket never types one.
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    for m in config
+        .mappings
+        .iter_mut()
+        .filter(|m| m.control == Control::button(5))
+    {
+        m.context = mappings::xbox_context(1, 1);
+    }
+    mappings::save_config(&ui.path, &config).unwrap();
+    let error = ui.press_from_socket("xbox:RB").unwrap_err().to_string();
+    assert!(error.contains("requires physical input"), "{error}");
+    ui.suspend().unwrap();
+    resume(&mut ui);
+    ui.reload_keyboard().unwrap();
+    // No PIN set, no password of that name in the store, no store.
+    saved::forget_pin(&*store).unwrap();
+    xbox_taps(&mut ui, &[5]);
+    until_notice(&mut ui, "no PIN is set");
+    saved::set_pin(&*store, &pin_text([0, 1, 2, 3, 0, 1])).unwrap();
+    saved::forget(&*store, "login").unwrap();
+    xbox_taps(&mut ui, &[5, 0, 1, 2, 3, 0, 1]);
+    until_notice(&mut ui, "password store: login isn't in the password store");
+    ui.suspend().unwrap();
+    resume(&mut ui);
+    ui.reload_keyboard().unwrap();
+    ui.passwords.store = std::sync::Arc::new(Missing);
+    xbox_taps(&mut ui, &[5]);
+    until_notice(&mut ui, "password store: unavailable");
+    assert_eq!(typed_text(&ui, before), "", "nothing was ever typed");
+    assert_eq!(
+        config_bytes(&ui.path).len(),
+        files.len(),
+        "no file beside the config"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Akai pads enter a PIN too: their notes, releases and pressure reach nothing else.
+#[test]
+fn pads_enter_the_pin_and_their_midi_is_seen_by_nothing_else() {
+    use vibeconsole_core::passwords as saved;
+    let (dir, mut ui, _clock) = password_session("password-pads");
+    let store = ui.passwords.store.clone();
+    let notes = [36, 37, 38, 39, 36, 37];
+    let pin = notes.map(|n| format!("note.0.10.{n} ")).concat();
+    saved::set_pin(&*store, &pin).unwrap();
+    let before = recorded(&ui);
+    press_login(&mut ui);
+    let shown = ui.last_event.clone();
+    for note in notes {
+        ui.midi_in([0x99, note, 100]).unwrap();
+        ui.midi_in([0xa9, note, 60]).unwrap();
+        ui.midi_in([0x89, note, 0]).unwrap();
+    }
+    until_notice(&mut ui, "Saved password login: typed");
+    assert_eq!(ui.last_event, shown);
+    assert!(ui.detector.down.is_empty());
+    assert_eq!(typed_text(&ui, before), format!("{TEST_PASSWORD}\n"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Box 2: added on the page, given a button in Configure, typed by it, asked about in 0 AI,
+/// saved to a preset and deleted: the password is in no file, screen, journal line, program
+/// call, usage count or AI request.
+#[test]
+fn a_saved_password_is_left_in_nothing_vibeconsole_writes() {
+    use Key::*;
+    use vibeconsole_core::passwords as saved;
+    let (dir, mut ui, _clock) = password_session("password-leaks");
+    ui.usage_dir = Some(dir.join("usage"));
+    let path = ui.path.clone();
+    let store = ui.passwords.store.clone();
+    let mut config = mappings::load_config(&path).unwrap();
+    config.passwords.clear();
+    mappings::save_config(&path, &config).unwrap();
+    saved::forget(&*store, "login").unwrap();
+    // New saved password: its name, the app, the password twice (once wrong).
+    let mut keys = vec![Enter];
+    keys.extend(typed("login"));
+    keys.extend([Enter, Enter, Enter]);
+    for text in [TEST_PASSWORD, "Other", TEST_PASSWORD, TEST_PASSWORD] {
+        keys.extend(typed(text));
+        keys.push(Enter);
+    }
+    keys.extend([Enter, Escape]);
+    let mut menu = Script {
+        keys: keys.into(),
+        apps: vec![(
+            "Terminal".into(),
+            format!("/usr/share/applications/{ALLOWED}"),
+        )],
+        gsettings: Some(|_, _| Some("[('xkb', 'us')]".into())),
+        store: Some(store.clone()),
+        claude: "nothing".into(),
+        ..Default::default()
+    };
+    tab_row(&mut menu, &path, PASSWORDS).unwrap();
+    assert!(menu.keys.is_empty(), "{}", menu.screens.join("\n----\n"));
+    assert_eq!(mappings::load_config(&path).unwrap().passwords, [login()]);
+    assert!(saved::read(&*store, "login").unwrap() == saved::Secret::new(TEST_PASSWORD.into()));
+    assert!(
+        menu.screens
+            .iter()
+            .any(|s| s.contains("can read typed keys"))
+    );
+    ui.suspend().unwrap();
+    resume(&mut ui);
+    ui.reload_keyboard().unwrap();
+    press_login(&mut ui);
+    xbox_taps(&mut ui, &[0, 1, 2, 3, 0, 1]);
+    until_notice(&mut ui, "Saved password login: typed");
+    ui.journal_status();
+    ui.flush_usage();
+    let config = mappings::load_config(&path).unwrap();
+    std::fs::create_dir_all(dir.join("presets")).unwrap();
+    mappings::save_config(&dir.join("presets/all.preset"), &config).unwrap();
+    menu.keys = [typed("why"), vec![Enter; 6], vec![Escape; 6]]
+        .concat()
+        .into();
+    let _ = tab_row(&mut menu, &path, ASK_SETUP);
+    let play = ui.script.take().unwrap();
+    let mut written = vec![
+        format!("{:?}", menu.screens),
+        format!("{:?} {:?}", menu.asked, menu.agent_argv),
+        format!("{:?} {:?}", menu.ran, menu.argv),
+        format!("{:?} {:?}", play.ran, play.journal),
+        format!("{} {} {}", ui.notice, ui.error, ui.last_event),
+    ];
+    let mut folders = vec![dir.clone()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            match entry.path().is_dir() {
+                true => folders.push(entry.path()),
+                false => written.push(std::fs::read_to_string(entry.path()).unwrap()),
+            }
+        }
+    }
+    assert!(written.len() > 10 && play.ran.iter().any(|r| r.contains("Notify")));
+    assert!(!play.journal.is_empty() && dir.join("usage").is_dir());
+    for text in written {
+        for secret in [TEST_PASSWORD, "Test7", "button.0.1"] {
+            assert!(!text.contains(secret), "{secret} is in {text}");
+        }
+    }
+    // Deleting it clears its control and takes it out of the store.
+    menu.keys = vec![Enter, Down, Down, Enter, Down, Enter, Escape].into();
+    tab_row(&mut menu, &path, PASSWORDS).unwrap();
+    let config = mappings::load_config(&path).unwrap();
+    let uses = |m: &Mapping| matches!(m.action, crate::actions::Action::Password { .. });
+    assert!(config.passwords.is_empty() && !config.mappings.iter().any(uses));
+    assert!(saved::read(&*store, "login").is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The move on its page: the PIN is set first, the text is never shown, and the button that
+/// spelled it types the saved password.
+#[test]
+fn a_password_typed_by_keys_is_moved_from_the_system_page() {
+    use Key::*;
+    use vibeconsole_core::passwords as saved;
+    let (dir, ui, _clock) = password_session("password-move");
+    let path = ui.path.clone();
+    let mut config = mappings::load_config(&path).unwrap();
+    config.passwords.clear();
+    let steps = "sequence:keys:Shift+T\u{1f}keys:E+S\u{1f}keys:T\u{1f}keys:7\u{1f}keys:P\u{1f}keys:A\u{1f}keys:S\u{1f}keys:S\u{1f}keys:Shift+1";
+    for m in &mut config.mappings {
+        if m.control == Control::button(5) {
+            m.action = crate::actions::Action::parse(steps).unwrap();
+        }
+    }
+    mappings::save_config(&path, &config).unwrap();
+    let store = vibeconsole_core::passwords::system_store();
+    let mut keys = vec![Down, Enter, Enter];
+    keys.extend(typed("login"));
+    keys.extend([Enter, Enter, Enter, Down, Enter, Enter, Escape]);
+    let mut menu = Script {
+        keys: keys.into(),
+        pins: ["one", "two", "one", "one"].into(),
+        apps: vec![(
+            "Terminal".into(),
+            format!("/usr/share/applications/{ALLOWED}"),
+        )],
+        gsettings: Some(|_, _| Some("[('xkb', 'us')]".into())),
+        store: Some(store.clone()),
+        ..Default::default()
+    };
+    tab_row(&mut menu, &path, PASSWORDS).unwrap();
+    let screens = menu.screens.join("\n----\n");
+    assert!(menu.keys.is_empty() && menu.pins.is_empty(), "{screens}");
+    assert!(screens.contains("They differ"), "{screens}");
+    assert!(screens.contains("Now change that password"), "{screens}");
+    assert!(
+        !screens.contains(TEST_PASSWORD) && !screens.contains("Shift+T"),
+        "{screens}"
+    );
+    let config = mappings::load_config(&path).unwrap();
+    let rb = (config.mappings.iter()).find(|m| m.control == Control::button(5));
+    assert_eq!(rb.unwrap().action.encode(), "password:login");
+    assert_eq!(config.passwords, [login()]);
+    saved::check_pin(&*store, "one", 0).unwrap();
+    assert!(saved::read(&*store, "login").unwrap() == saved::Secret::new(TEST_PASSWORD.into()));
+    std::fs::remove_dir_all(dir).unwrap();
 }

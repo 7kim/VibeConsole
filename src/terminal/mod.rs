@@ -1,5 +1,6 @@
 mod dictation;
 mod lights;
+mod passwords;
 mod pause;
 mod speaker;
 
@@ -12,6 +13,7 @@ use crate::{
 };
 use dictation::{Cancelled, Dictation};
 use lights::Lights;
+use passwords::{Passwords, password_action, passwords_menu};
 use pause::{Opener, PauseCause};
 use speaker::Speaker;
 use std::cell::OnceCell;
@@ -373,6 +375,10 @@ trait Devices {
     fn prompt_page(&mut self, _on: bool) -> Result<()> {
         Ok(())
     }
+    /// v9 ticket 01: the PIN entered on the controller, under `title`; None: Esc.
+    fn enter_pin(&mut self, _title: &str) -> Result<Option<String>> {
+        Err("MIDI device: unavailable here".into())
+    }
     /// v7.9 ticket 07: the page's hint line for each connected device ("Xbox: Ⓐ New line · …").
     fn page_hints(&self) -> Vec<String> {
         Vec::new()
@@ -478,6 +484,10 @@ trait Host {
     }
     fn applications(&self) -> Result<Vec<(String, String)>> {
         crate::actions::catalog()
+    }
+    /// v9 ticket 01: where saved passwords are kept.
+    fn password_store(&self) -> Arc<dyn vibeconsole_core::passwords::Store> {
+        vibeconsole_core::passwords::system_store()
     }
     /// v7 ticket 129: runs a program with fixed arguments (pkexec, speaker-test, arecord,
     /// aplay); unavailable unless the real terminal provides it.
@@ -878,6 +888,8 @@ struct Terminal {
     dictation_capture: Option<(Control, DictationCapture)>,
     voice: Option<VoiceCapture>,
     voice_draining: bool,
+    /// v9 ticket 01: the saved password being typed, and the PIN that opens them.
+    passwords: Passwords,
     /// v7.9 ticket 253: the Listening notice Hold to talk showed, while it's held; cleared
     /// on release and on every transition, and only when it is still the notice shown.
     listening: Option<String>,
@@ -2362,6 +2374,7 @@ impl Terminal {
             dictation_capture: None,
             voice: None,
             voice_draining: false,
+            passwords: Passwords::new(vibeconsole_core::passwords::system_store()),
             listening: None,
             #[cfg(test)]
             terminal_run: false,
@@ -4311,6 +4324,14 @@ impl Terminal {
                             ),
                             Some(SETTING + 12),
                         ),
+                        head("Passwords"),
+                        one(
+                            format!(
+                                "Saved passwords ({}) · typed after your PIN",
+                                config.passwords.len()
+                            ),
+                            Some(PASSWORDS),
+                        ),
                         head("Variables"),
                         one(
                             format!(
@@ -5575,6 +5596,8 @@ impl Terminal {
     }
     fn suspend(&mut self) -> Result<()> {
         self.suspended = true;
+        self.password_cancelled();
+        self.passwords.close(); // v9 ticket 01: the next one asks for the PIN again
         self.answer = None; // v7.9 ticket 36: a pause or any suspend leaves answer mode
         self.refuse_control_socket("session paused");
         // v7.7 ticket 211: a transition ends Test the lights; the lights rest below.
@@ -5755,6 +5778,9 @@ impl Terminal {
     /// and running actions too (every transition but a layer change, which drops only the
     /// queued ones).
     fn release(&mut self, cancel: bool) -> Result<()> {
+        if cancel {
+            self.password_cancelled(); // v9 ticket 01: not on a layer change, which a PIN outlives
+        }
         self.refuse_control_socket("session is transitioning");
         // v7.7 ticket 214: running Flow work isn't cancelled by a release (letting go of LB
         // after its 1 s hold changed the layer and cancelled the repair it had started);
@@ -6139,6 +6165,12 @@ impl Terminal {
             {
                 if active && let Err(error) = self.start_voice(pad, agent, selection, review) {
                     self.notice = format!("Tell an agent: {error}");
+                }
+                return Ok(());
+            }
+            if let crate::actions::Action::Password { name, enter } = action {
+                if active {
+                    self.password_press(name, enter);
                 }
                 return Ok(());
             }
@@ -8175,6 +8207,9 @@ impl Terminal {
     /// key on its device first, then its hold or double-tap.
     fn key_event(&mut self, event: Event) -> Result<()> {
         let now = self.clock.now();
+        if self.passwords.takes(&event, now) {
+            return Ok(());
+        }
         if self.detecting
             || self.speed.is_some()
             || self.prompt_page
@@ -8822,6 +8857,9 @@ impl Terminal {
         self.answer = None; // v7.9 ticket 36: a layer change leaves answer mode
         self.layer = layer;
         self.reload_keyboard()?;
+        if self.passwords.asking() {
+            return Ok(()); // v9 ticket 01: "enter your PIN" stays when its layer is let go
+        }
         self.notice = match self.layer_key {
             Some(key) if layer > 1 => format!("Xbox layer {layer} ({} held)", layer_label(key.id)),
             _ => format!("Xbox layer {layer}"),
@@ -10048,6 +10086,16 @@ impl Terminal {
     /// One Xbox change through the session's path: Detect's delay, the menus, View and Menu,
     /// the Xbox button, layer buttons, then tap, hold and double-tap (v7.9 ticket 27).
     fn xbox_change(&mut self, change: crate::gamepad::Change) -> Result<()> {
+        if let crate::gamepad::Change::Event(event) | crate::gamepad::Change::TriggerAction(event) =
+            &change
+            && self.passwords.takes(event, self.clock.now())
+        {
+            // v9 ticket 01: a PIN press; View + Menu still pause.
+            return match std::mem::take(&mut self.passwords.pause_asked) {
+                true => self.combo_toggle(),
+                false => Ok(()),
+            };
+        }
         // v7.8 ticket 26: on Detect, a button's delay from the kernel's stamp to now (both
         // the realtime clock; a jump shows as not measured).
         if let (Some(_), crate::gamepad::Change::Event(Event::Press(control))) =
@@ -10386,6 +10434,9 @@ impl Terminal {
     /// `--record`, and where a replay feeds it back); true when reading stops (a followed
     /// program change).
     fn midi_in(&mut self, message: [u8; 3]) -> Result<bool> {
+        if self.passwords.takes_midi(message, self.clock.now()) {
+            return Ok(false); // v9 ticket 01: a PIN press
+        }
         crate::replay::midi(message);
         if let Some(capture) = &mut self.capture {
             if capture.len() >= 4096 {
@@ -10565,6 +10616,7 @@ impl Terminal {
         for (keys, reply) in self.actions.tap_requests() {
             let _ = reply.send(self.tap(&keys).map_err(|e| e.to_string()));
         }
+        self.password_tick();
         self.take_results();
         // Resume only on the command list: a menu that suspended output must find it paused.
         // v7.7 ticket 241: the one automatic repair, once output has resumed. It goes through
@@ -11472,7 +11524,8 @@ fn socket_risky(action: &crate::actions::Action) -> bool {
         | Action::AppQuit(_)
         | Action::AppToggleQuit(_)
         | Action::AppToggle { close: true, .. }
-        | Action::SavedSequence(_) => true,
+        | Action::SavedSequence(_)
+        | Action::Password { .. } => true, // v9 ticket 01: only a hand on the controller
         Action::System(system) => system.risky() || *system == System::EmptyTrash,
         Action::Sequence(steps) | Action::PressSequence(steps) | Action::OrcaKeys(steps) => steps
             .iter()
@@ -11684,6 +11737,9 @@ impl Devices for Terminal {
         }
         self.detecting = on;
         Ok(())
+    }
+    fn enter_pin(&mut self, title: &str) -> Result<Option<String>> {
+        self.pin_page(title)
     }
     fn prompt_page(&mut self, on: bool) -> Result<()> {
         // v7.9 ticket 92: only a menu (`/configure`, `menu_fires`) resumes output after the
@@ -11915,6 +11971,22 @@ impl Host for Terminal {
                     .map(|title| format!("('{title}',)"))
                     .ok_or("no focus scripted".into());
             }
+            // v9 ticket 01: the window in front, the screen lock and the keyboard layout.
+            match args {
+                [.., "org.vibeconsole.Windows.Focused"] if play.app.is_some() => {
+                    return Ok(format!("('{}',)", play.app.unwrap_or_default()));
+                }
+                [.., "org.gnome.ScreenSaver.GetActive"] => {
+                    return play
+                        .locked
+                        .map(|on| format!("({on},)"))
+                        .ok_or("no lock scripted".into());
+                }
+                ["gsettings", "get", _, "sources"] if play.layout.is_some() => {
+                    return Ok(format!("[('xkb', '{}')]", play.layout.unwrap_or_default()));
+                }
+                _ => {}
+            }
             if args.contains(&"org.vibeconsole.Windows.ActivateTitle") {
                 play.focus = args.last().map(|title| title.trim_matches('\'').to_owned());
                 return Ok("(uint32 1,)".into());
@@ -12023,6 +12095,9 @@ impl Host for Terminal {
                 orca_workspace_answer((crate::gamepad::run_program())(&args))
             })
         }
+    }
+    fn password_store(&self) -> Arc<dyn vibeconsole_core::passwords::Store> {
+        self.passwords.store.clone()
     }
     fn light_rule(&self) -> bool {
         crate::gamepad::light_rule_installed()
@@ -14340,6 +14415,7 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
         16 => flow_shortcut_menu(ui, path),
         17 => tmux_app_menu(ui, path),
         18 => dictation_menu(ui, path),
+        21 => passwords_menu(ui, path),
         _ => presets_menu(ui, path),
     };
     if let Err(error) = result {
@@ -20219,8 +20295,9 @@ const FAMILY_WORDS: [&str; FAMILIES.len()] = [
     "fedora",
     "browser",
     "agent-knob",
-    "voice",  // v7.9 ticket 33
-    "agents", // v7.9 ticket 36
+    "voice",    // v7.9 ticket 33
+    "agents",   // v7.9 ticket 36
+    "password", // v9 ticket 01
 ];
 fn family_star(family: usize) -> String {
     format!("family:{}", FAMILY_WORDS[family])
@@ -21869,6 +21946,7 @@ fn families(input: mappings::Input) -> Vec<usize> {
         offered.push(18); // v7.8 ticket 14
         offered.push(20); // v7.9 ticket 33: Voice
         offered.push(21); // v7.9 ticket 36: Agents
+        offered.push(22); // v9 ticket 01: Saved password
     }
     offered
 }
@@ -21901,12 +21979,13 @@ fn action_family(mapping: &Mapping) -> usize {
         Action::Browser { .. } | Action::Playwright(_) => 18,
         Action::HoldToTalk | Action::OpenWhisprAssistant | Action::TellAgent { .. } => 20,
         Action::Answer => 21,
+        Action::Password { .. } => 22,
         action if action.audio() => 2,
         _ => 1, // launchers, hold to quit, Wispr Flow
     }
 }
 
-const FAMILIES: [&str; 22] = [
+const FAMILIES: [&str; 23] = [
     "Keyboard shortcut",
     "Launch application",
     "Music & Sound", // v7.8 ticket 10: was "Fedora system action" (volume and mute only)
@@ -21929,6 +22008,7 @@ const FAMILIES: [&str; 22] = [
     "Agent knob (/effort or /model per zone, typed while the agent waits)", // v7.9 ticket 107
     "Voice (Hold to talk and Tell an agent)",      // v7.9 ticket 33
     "Agents (Answer the waiting agent: the controller becomes its answer pad)", // v7.9 ticket 36
+    "Saved password (typed into its allowed windows, after your PIN)", // v9 ticket 01
 ];
 
 /// v7.9 ticket 21: a Mermaid mind map of the tabs, devices and action families, built from
@@ -23670,6 +23750,11 @@ fn assignment_action(
         // v7.9 ticket 36: Answer the waiting agent, the one agents action so far.
         Mapping::new_action(pad, input, crate::actions::Action::Answer)
             .map_err(stage("validation"))?
+    } else if family == 22 {
+        let Some(action) = password_action(ui, path, saved.map(|m| &m.action))? else {
+            return Ok(None);
+        };
+        Mapping::new_action(pad, input, action).map_err(stage("validation"))?
     } else if family == 18 {
         let Some(action) = browser_action(ui, path, saved.map(|m| &m.action))? else {
             return Ok(None);
@@ -24630,6 +24715,7 @@ pub fn daemon(path: &Path, current: Vec<Mapping>) -> Result<()> {
 const SETTING: usize = 100;
 const ADD_BUTTON_DEVICE: usize = SETTING + 19;
 const REMOVE_BUTTON_DEVICE: usize = SETTING + 20;
+const PASSWORDS: usize = SETTING + 21; // v9 ticket 01
 /// v7.7 ticket 152: tab rows that open one row of an old list, `BASE + n` each; see
 /// [`tab_row`]. A list shows at most `ROWS - 3` items as rows.
 const ROWS: usize = 1000;
@@ -24957,6 +25043,14 @@ const TABS: [(&str, TabRows); 10] = [
                 Some((
                     SETTING + 12,
                     "A speaker, a microphone and a card's mode, saved by name.",
+                )),
+            ),
+            ("Passwords", None),
+            (
+                "Saved passwords",
+                Some((
+                    PASSWORDS,
+                    "Typed by a control into allowed windows, after your PIN; the config holds only names.",
                 )),
             ),
             ("Variables", None),

@@ -8,6 +8,8 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+/// v9 ticket 01: while a PIN is entered nothing is recorded.
+pub static MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static RECORDING: OnceLock<Mutex<(std::fs::File, Instant)>> = OnceLock::new();
 
 /// Starts recording into `path`, a new file: an existing one is never overwritten.
@@ -24,6 +26,9 @@ fn record(device: &str, control: String, value: serde_json::Value) {
     let Some(recording) = RECORDING.get() else {
         return;
     };
+    if MUTED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let mut recording = recording.lock().unwrap_or_else(|e| e.into_inner());
     let ms = recording.1.elapsed().as_millis() as u64;
     let line = serde_json::json!({"ms": ms, "device": device, "control": control, "value": value});

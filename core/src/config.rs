@@ -17,7 +17,9 @@ pub const VERSION: u64 = 1;
 /// (v7.9 ticket 36) adds `tmux_app`, the app tmux agents are shown in; older files have none.
 /// v5 (v7.9 ticket 106) adds `dictation`, the app Hold to talk drives; older files: Wispr Flow.
 /// v6 (v7.9 ticket 108) adds OpenWhispr to the dictation app choices; v7 (ticket 109) Vocalinux.
-pub const SETTINGS_VERSION: u64 = 8;
+/// v9 (v9 ticket 01) adds `passwords`: saved passwords' names and allowed windows, never the
+/// passwords; older files have none.
+pub const SETTINGS_VERSION: u64 = 9;
 /// v7.7 ticket 209: lights.json's own version: 2 holds the keyboard RGB brightness per
 /// state; a version 1 file's single brightness loads into all four. Ticket 212: 3 holds
 /// `rgb_in_step`; older files load it on (the shipped default). Ticket 237: 4 holds
@@ -56,7 +58,8 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// v20 (v7.9 ticket 41) adds button-device keys; older files have none.
 /// v21 (v7.9 ticket 305) stores the last editor save time on dated assignments.
 /// v22 (v7.9 ticket 333) adds keys picked on the user's own keyboard; older files have none.
-pub const MAPPINGS_VERSION: u64 = 22;
+/// v23 (v9 ticket 01) adds `password:<name>`; older files have none.
+pub const MAPPINGS_VERSION: u64 = 23;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -247,6 +250,23 @@ fn move_from_tsv(dir: &Path, config: &Config) -> Result<()> {
 /// Save the config: every file whose text changed, each atomically, all or none. The files
 /// it replaced go to history as one step (ticket 197).
 pub fn save(path: &Path, config: &Config) -> Result<()> {
+    save_with(path, config, &[], true)
+}
+/// v9 ticket 01: save the config and `copies` (other files' new text) together, all or none,
+/// keeping no history step: what they replace held a password.
+pub(crate) fn save_everywhere(
+    path: &Path,
+    config: &Config,
+    copies: &[(PathBuf, String)],
+) -> Result<()> {
+    save_with(path, config, copies, false)
+}
+fn save_with(
+    path: &Path,
+    config: &Config,
+    copies: &[(PathBuf, String)],
+    history: bool,
+) -> Result<()> {
     let dir = folder(path)?;
     // The whole config is checked with every rule before any file is written.
     mappings::refuse_pasted_words(config).map_err(|e| format!("validation: {e}"))?;
@@ -268,7 +288,11 @@ pub fn save(path: &Path, config: &Config) -> Result<()> {
                 .into(),
         );
     }
-    write_all(&files, Some(&mappings::history_dir(path)))?;
+    let own = files.len();
+    files.extend_from_slice(copies);
+    let history = history.then(|| mappings::history_dir(path));
+    write_all(&files, history.as_deref())?;
+    files.truncate(own);
     known.insert(
         dir.to_path_buf(),
         files.iter().map(|(_, t)| Some(t.clone())).collect(),
@@ -349,11 +373,10 @@ fn write_all(files: &[(PathBuf, String)], history: Option<&Path>) -> Result<()> 
         }
     };
     for (path, text) in &changed {
-        // `mappings.tsv` stages as `mappings.tmp` (as before); a JSON file as `<name>.json.tmp`.
-        let temporary = match path.extension().is_some_and(|e| e == "json") {
-            true => path.with_extension("json.tmp"),
-            false => path.with_extension("tmp"),
-        };
+        // `<its whole name>.tmp`, so `mappings.json` and `mappings.json.bak` never share one.
+        let mut temporary = path.clone().into_os_string();
+        temporary.push(".tmp");
+        let temporary = PathBuf::from(temporary);
         // A save killed before its rename leaves this behind; only the owner-lock holder
         // saves, so it's stale and would block every later save.
         let _ = fs::remove_file(&temporary);
@@ -691,6 +714,9 @@ fn settings(config: &Config) -> Value {
         "flow_shortcut": config.flow_shortcut,
         "tmux_app": config.tmux_app,
         "dictation": config.dictation.word(),
+        "passwords": (config.passwords.iter())
+            .map(|p| json!({"name": p.name, "apps": p.apps}))
+            .collect::<Vec<_>>(),
     })
 }
 fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
@@ -707,6 +733,7 @@ fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
         "flow_shortcut",
         "tmux_app",
         "dictation",
+        "passwords",
     ])?;
     let env = pairs(at, "env")?;
     // v7.9 ticket 44: v1 files have no spoken feedback (all off).
@@ -800,6 +827,21 @@ fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
         5 => at.pick("dictation", &dictations[..2])?,
         _ => mappings::Dictation::Flow,
     };
+    config.passwords = match version {
+        9.. => (at.objects("passwords")?.iter())
+            .map(|p| {
+                p.only(&["name", "apps"])?;
+                let apps = (p.list("apps")?.iter())
+                    .map(|a| a.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| p.err("apps", "must be strings"))?;
+                let name = p.str("name")?.to_owned();
+                Ok(crate::passwords::SavedPassword { name, apps })
+            })
+            .collect::<Result<Vec<_>>>()?,
+        _ => Vec::new(),
+    };
+    at.check("passwords", crate::passwords::validate(&config.passwords))?;
     config.env = env;
     Ok(())
 }
@@ -3649,6 +3691,36 @@ mod tests {
         assert_eq!(saved["version"], SETTINGS_VERSION);
         assert_eq!(saved["tmux_app"], Value::Null);
         assert_eq!(mappings::load_config(&path).unwrap().tmux_app, None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 01: a settings.json at version 8 (before `passwords`) loads with none, and a
+    /// version 9 file without them is refused by name.
+    #[test]
+    fn a_v8_settings_file_loads_with_no_passwords_and_v9_needs_them() {
+        let dir = folder("settings-v8");
+        let path = dir.join("mappings.tsv");
+        let mut config = changed();
+        config.passwords = vec![crate::passwords::SavedPassword {
+            name: "login".into(),
+            apps: vec!["org.gnome.Ptyxis.desktop".into()],
+        }];
+        mappings::save_config(&path, &config).unwrap();
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+        let file = dir.join("settings.json");
+        let older = |version: u64| {
+            let mut value: Value =
+                serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+            value["version"] = version.into();
+            value.as_object_mut().unwrap().remove("passwords");
+            value.to_string()
+        };
+        let (v8, v9) = (older(8), older(9));
+        fs::write(&file, v9).unwrap();
+        let error = mappings::load_config(&path).unwrap_err().to_string();
+        assert!(error.contains("`passwords`"), "{error}");
+        fs::write(&file, v8).unwrap();
+        assert!(reload(&path).unwrap().passwords.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 

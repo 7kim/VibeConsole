@@ -129,6 +129,9 @@ impl Step {
                     .into(),
             ),
             Self::Do(Action::TellAgent { .. }) => Err("Tell an agent must be held directly".into()),
+            Self::Do(Action::Password { .. }) => {
+                Err("a saved password needs its own control, not a step".into())
+            }
             Self::Do(action) => action.validate(),
             _ => Ok(()),
         }
@@ -282,6 +285,12 @@ pub enum Action {
     /// v7.9 ticket 25 (mappings v6): from the login service, open the terminal session in a
     /// visible terminal; from a terminal session, say it's already open (the session decides).
     OpenVibeConsole,
+    /// v9 ticket 01 (mappings v23): type the password saved by this name, then Enter when
+    /// `enter`. The session asks for the PIN and types it; the worker never sees it.
+    Password {
+        name: String,
+        enter: bool,
+    },
 }
 /// v7.8 ticket 10: the media keys a Music & Sound action taps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1100,6 +1109,9 @@ impl Action {
                 Err("a prompt sequence needs 1–999 prompt steps".into())
             }
             Self::PromptSequence(steps) => steps.iter().try_for_each(Self::validate),
+            Self::Password { name, .. } if !crate::mappings::simple_name(name) => {
+                Err("a saved password's name is letters, digits, ., - and _".into())
+            }
             Self::TmuxJump(window) if !crate::mappings::simple_name(window) => {
                 Err("a tmux agent's window is a simple name (letters, digits, -, _ and .)".into())
             }
@@ -1262,6 +1274,9 @@ impl Action {
             Self::DictatedPrompt { .. } => "dictated-prompt".into(),
             Self::Answer => "answer".into(),
             Self::OpenVibeConsole => "open-vibeconsole".into(),
+            Self::Password { name, enter } => {
+                format!("password:{name}{}", if *enter { ":enter" } else { "" })
+            }
         }
     }
     pub fn parse(value: &str) -> Result<Self> {
@@ -1410,6 +1425,17 @@ impl Action {
                     .ok_or("media action must be play-pause, next, previous or stop")?,
             ),
             "nothing" => Self::Nothing,
+            _ if value.starts_with("password:") => {
+                let name = &value["password:".len()..];
+                let (name, enter) = match name.strip_suffix(":enter") {
+                    Some(name) => (name, true),
+                    None => (name, false),
+                };
+                Self::Password {
+                    name: name.into(),
+                    enter,
+                }
+            }
             _ if value.starts_with("sound-combo:") => {
                 let name = &value["sound-combo:".len()..];
                 if !crate::mappings::simple_name(name) {
@@ -1634,6 +1660,10 @@ impl Action {
             Self::DictatedPrompt { agent, .. } => format!("Dictation to {agent}"),
             Self::Answer => "Answer the waiting agent".into(),
             Self::OpenVibeConsole => "Open VibeConsole".into(),
+            Self::Password { name, enter } => format!(
+                "Type the saved password {name}{}",
+                if *enter { ", then Enter" } else { "" }
+            ),
             Self::Shortcut => "Keyboard shortcut".into(),
         }
     }
@@ -4545,6 +4575,7 @@ fn perform(
         Action::Choice(_) | Action::Value { .. } | Action::AgentKnob { .. } => {
             Err("knob actions run in the session".into())
         }
+        Action::Password { .. } => Err("a saved password is typed by the session".into()),
         _ => audio(action, |args| command("wpctl", args, &cancelled)),
     }
 }
@@ -4591,7 +4622,7 @@ pub const UPDATES: [(&str, &str); 2] = [
 /// v7 ticket 141: every action as it is saved, with one example and what it does, for
 /// `vibeconsole describe` and the VibeConsole skills. `<US>` stands for the unit separator
 /// that joins steps. A test parses every example and checks the skills list each family.
-pub const ACTION_FORMS: [(&str, &str); 29] = [
+pub const ACTION_FORMS: [(&str, &str); 30] = [
     (
         "shortcut",
         "Press the keys in the keys field (a pad's default)",
@@ -4687,6 +4718,10 @@ pub const ACTION_FORMS: [(&str, &str); 29] = [
         "tmux-jump:claude",
         "Bring a tmux agent's window to the front",
     ),
+    (
+        "password:login",
+        "Type the password saved by that name into its allowed windows (`:enter` at the end presses Enter too); the password itself is never in the config",
+    ),
 ];
 impl Action {
     /// The action's family name, as the skills and `describe` list it. The match has no
@@ -4718,6 +4753,7 @@ impl Action {
             Self::HoldToTalk => "hold-to-talk",
             Self::OpenWhisprAssistant => "openwhispr-assistant",
             Self::TellAgent { .. } => "tell-agent",
+            Self::Password { .. } => "password",
             Self::DictatedPrompt { .. } => "dictated-prompt",
             Self::Answer => "answer",
             Self::OpenVibeConsole => "open-vibeconsole",
@@ -7597,7 +7633,7 @@ mod forms_tests {
             assert_eq!(action.encode(), saved, "{example}");
             families.insert(action.family());
         }
-        assert_eq!(families.len(), 27, "{families:?}");
+        assert_eq!(families.len(), 28, "{families:?}");
     }
 }
 

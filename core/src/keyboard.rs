@@ -1482,6 +1482,39 @@ impl Output {
         }))
         .map_err(crate::staged("keyboard output"))
     }
+    /// v9 ticket 01: types a saved password, one (Shift, key) at a time. An emulated run's
+    /// `output.log` gets only that it was typed, never its keys or how many.
+    pub fn type_secret(&mut self, strokes: &[(bool, KeyCode)]) -> Result<()> {
+        let (device, recorded) = (&mut self.device, &mut self.recorded);
+        for &(shift, key) in strokes {
+            let chord = [KeyCode::KEY_LEFTSHIFT, key];
+            (self
+                .keyboard
+                .tap(&chord[usize::from(!shift)..], &mut |key, down| {
+                    #[cfg(any(test, feature = "fakes"))]
+                    if down && std::mem::take(&mut self.fail_next_press) {
+                        return Err(io::Error::other("simulated keyboard write failure"));
+                    }
+                    match device {
+                        Some(device) => {
+                            let event = InputEvent::new(EventType::KEY.0, key.0, i32::from(down));
+                            device.emit(&[event])
+                        }
+                        None => {
+                            recorded.push((key, down));
+                            Ok(())
+                        }
+                    }
+                }))
+            .map_err(crate::staged("keyboard output"))?;
+            if device.is_some() {
+                // A burst overflows the reader's event buffer and loses keys.
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        crate::emulated_log("output.log", "saved password typed");
+        Ok(())
+    }
     pub fn pause(&mut self) -> Result<()> {
         let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
         self.keyboard

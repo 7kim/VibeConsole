@@ -1,5 +1,5 @@
 {
-  "version": 8,
+  "version": 9,
   "theme": "Tokyo Night",
   "agents_view": "table",
   "share_usage": false,
@@ -10,5 +10,6 @@
   "spoken": [],
   "flow_shortcut": [],
   "tmux_app": null,
-  "dictation": "wispr-flow"
+  "dictation": "wispr-flow",
+  "passwords": []
 }

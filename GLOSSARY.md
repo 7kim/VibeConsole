@@ -46,6 +46,14 @@ _Avoid_: Command (a command is one kind of action)
 The text form of an action, such as `volume-down:1` or `sound-combo:desk`, shared by the config, profile files, AI replies and skills.
 _Avoid_: Action string, encoding
 
+**Saved password**:
+A password kept in the desktop's password store and named by its action word (`password:login`); the config holds its name and the windows it may be typed into.
+_Avoid_: Password mapping, secret step
+
+**PIN**:
+Six presses on a controller that open the saved passwords for 15 minutes.
+_Avoid_: Passcode, unlock code
+
 **Behavior**:
 How a control's press turns into firing: hold, toggle, pulse, trigger or tap.
 _Avoid_: Mode, press type

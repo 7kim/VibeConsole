@@ -31,3 +31,4 @@ Generated from the code (`UPDATE_SKILLS=1 cargo test vibeconsole_skills`). `<US>
 - `t3:chat.new`: Run a T3 Code command
 - `herdr-focus:claude`: Focus a herdr agent
 - `tmux-jump:claude`: Bring a tmux agent's window to the front
+- `password:login`: Type the password saved by that name into its allowed windows (`:enter` at the end presses Enter too); the password itself is never in the config

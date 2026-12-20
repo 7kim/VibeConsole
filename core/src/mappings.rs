@@ -573,6 +573,9 @@ impl Mapping {
         {
             return Err("Tell an agent requires one continuously held control".into());
         }
+        if matches!(self.action, crate::actions::Action::Password { .. }) && !self.input.press() {
+            return Err("a saved password needs a pad, key, pedal or button press".into());
+        }
         if self.action.dial() && !matches!(self.input, Input::Knob { .. }) {
             return Err("choice and value actions need an absolute knob".into());
         }
@@ -949,6 +952,9 @@ pub struct Config {
     pub look: Look,
     /// v7.8 ticket 25 (devices.json v5): named speaker, mic and card-mode combos.
     pub sound_combos: Vec<crate::sound::Combo>,
+    /// v9 ticket 01 (settings.json v9): saved passwords, by name with the apps each may be
+    /// typed into. The passwords themselves are in the system's password store.
+    pub passwords: Vec<crate::passwords::SavedPassword>,
 }
 /// The 14 themes (v7.7 spec, Themes); the first is the default.
 pub const THEMES: [&str; 14] = [
@@ -3540,6 +3546,7 @@ impl Config {
                 notice: None,
             },
             sound_combos: Vec::new(),
+            passwords: Vec::new(),
         }
     }
 }
@@ -3859,6 +3866,7 @@ impl Config {
     /// Every directory field must expand to an absolute path. Command lines are shell lines:
     /// their `${NAME}` is the shell's (user variables are exported to it), so not checked here.
     fn validate_references(&self) -> Result<()> {
+        crate::passwords::validate(&self.passwords)?;
         for dir in self
             .agent_dir
             .iter()
@@ -5013,6 +5021,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         look,
         sound_combos: Vec::new(), // the TSV never held them
         hard_levels: Vec::new(),  // nor hard-press levels (v7.9 ticket 32)
+        passwords: Vec::new(),    // nor saved passwords (v9 ticket 01)
     })
 }
 
