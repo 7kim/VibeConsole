@@ -7091,24 +7091,35 @@ fn system_lists_the_flow_note_and_its_fix_starts_the_repair() {
 }
 
 /// v7.7 ticket 157: two doctor problems show in System with the badge !2; Enter on one
-/// asks first, then runs its fixed command through the runner, one argument each; a user
-/// name that isn't an identifier is never put in a command.
+/// asks first, then runs its fixed command through the runner, one argument each. wispr-flow
+/// ticket 01: uinput's is the repair that lasts, naming what it writes; where an
+/// administrator's setting decides, nothing is offered to run.
 #[test]
 fn doctor_problems_show_in_system_and_fix_through_the_runner() {
     use crate::runtime::{Fix, problems};
-    let found = problems(Some(true), |_| true, false, "tester");
+    let root = std::env::temp_dir().join(format!("vibeconsole-no-uinput-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let closed = || vibeconsole_core::uinput::check(&root); // an empty system: no module, no files
+    let found = problems(closed(), |_| true, false, Some("/opt/vibeconsole"));
     assert_eq!(found.len(), 2, "{found:?}");
     let Fix::Run { args, .. } = &found[0].fix else {
         panic!("uinput is fixed by a command")
     };
     assert_eq!(
         args,
-        &["pkexec", "setfacl", "-m", "u:tester:rw", "/dev/uinput"]
+        &["pkexec", "/opt/vibeconsole", "uinput-access", "install"]
     );
-    let odd = problems(Some(true), |p| p != "tmux", true, "x; rm -rf ~");
-    assert!(matches!(odd[0].fix, Fix::Show(_)), "never in a command");
+    std::fs::create_dir_all(root.join("etc/modprobe.d")).unwrap();
+    std::fs::write(root.join("etc/modprobe.d/off.conf"), "blacklist uinput\n").unwrap();
+    let odd = problems(closed(), |p| p != "tmux", true, Some("/opt/vibeconsole"));
+    assert!(
+        matches!(&odd[0].fix, Fix::Show(text) if text.contains("off.conf")),
+        "{:?}",
+        odd[0].fix
+    );
+    std::fs::remove_dir_all(&root).unwrap();
     assert_eq!(odd[1].message, "tmux missing");
-    assert!(problems(None, |_| true, true, "tester").is_empty());
+    assert!(problems(None, |_| true, true, None).is_empty());
 
     let (dir, mut ui, _ran, _) = configure_session("problems");
     ui.status_at = Instant::now() + Duration::from_secs(3600);
@@ -7123,15 +7134,82 @@ fn doctor_problems_show_in_system_and_fix_through_the_runner() {
     let play = ui.script.take().unwrap();
     assert!(
         play.ran
-            .contains(&"pkexec setfacl -m u:tester:rw /dev/uinput".to_string()),
+            .contains(&"pkexec /opt/vibeconsole uinput-access install".to_string()),
         "{:?}",
         play.ran
     );
-    assert!(
-        play.screens
-            .iter()
-            .any(|s| s.contains("asks for your password"))
+    // The whole question fits its pane: the files it writes, then its answers.
+    let asked = (play.screens.iter())
+        .map(|frame| {
+            let words = plain_rows(frame).join(" ").replace('│', " ");
+            words.split_whitespace().collect::<Vec<_>>().join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for said in [
+        "It asks for your password.",
+        "/etc/modules-load.d/vibeconsole-uinput.conf",
+        "/etc/udev/rules.d/70-vibeconsole-uinput.rules",
+        "a failed repair is undone.",
+        "> Cancel",
+    ] {
+        assert!(asked.contains(said), "{said}\n{asked}");
+    }
+
+    // Probed again after a fix, whatever it printed: the (scripted) extension is still off.
+    ui.problems = problems(None, |_| true, false, None);
+    ui.problems[0].message = "another cause".into();
+    ui.script = Some(Play {
+        steps: VecDeque::from([Step::Key(Key::Down), Step::Key(Key::Enter)]),
+        ..Play::default()
+    });
+    ui.fix_problem(0).unwrap();
+    assert_eq!(
+        ui.notice,
+        "window extension: fix run, but it is still listed"
     );
+
+    // Cancel runs nothing; a cancelled password prompt or a failed stage is named. The
+    // mappings saved are the same throughout.
+    let path = ui.path.clone();
+    let pad = Control::from_note(10, 36).unwrap();
+    mappings::save(&path, &[Mapping::new(pad, "Enter", "tap").unwrap()]).unwrap();
+    let saved = mappings::load_config(&path).unwrap();
+    let uinput = problems(closed(), |_| true, true, Some("/opt/vibeconsole"));
+    for (keys, fails, says) in [
+        (vec![Key::Enter], None, ""),
+        (
+            vec![Key::Down, Key::Enter],
+            Some("pkexec: Error executing command as another user: Request dismissed"),
+            "uinput: polkit: the password prompt was cancelled; nothing changed",
+        ),
+        (
+            vec![Key::Down, Key::Enter],
+            Some("pkexec: uinput-access: load: modprobe: refused; its changes were undone"),
+            "uinput: pkexec: uinput-access: load: modprobe: refused; its changes were undone",
+        ),
+    ] {
+        ui.notice.clear();
+        ui.problems = uinput.clone();
+        ui.script = Some(Play {
+            steps: keys.iter().map(|key| Step::Key(*key)).collect(),
+            pkexec_fails: fails,
+            ..Play::default()
+        });
+        let result = ui.fix_problem(0);
+        let play = ui.script.take().unwrap();
+        assert_eq!(
+            play.ran.iter().any(|r| r.starts_with("pkexec")),
+            fails.is_some()
+        );
+        let said = result.map_or_else(|e| e.to_string(), |()| ui.notice.clone());
+        assert_eq!(said, says);
+        assert_eq!(
+            mappings::load_config(&path).unwrap(),
+            saved,
+            "mappings kept"
+        );
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -28426,6 +28504,8 @@ pub(super) struct Play {
     pub(super) orca_refuses: Option<Vec<String>>,
     pub(super) orca_delays: BTreeMap<String, Duration>,
     pub(super) orca_answer_calls: Vec<Vec<String>>,
+    /// wispr-flow ticket 01: what a pkexec call fails with.
+    pub(super) pkexec_fails: Option<&'static str>,
     pub(super) openwhispr_owner: Option<&'static str>,
     /// v7.9 ticket 109: the fake bus owner of com.vocalinux.Vocalinux; none: unowned.
     pub(super) vocalinux_owner: Option<&'static str>,

@@ -19,6 +19,7 @@ pub mod screen;
 pub mod sound;
 pub mod speed;
 pub mod status;
+pub mod uinput;
 pub mod usage;
 pub mod wake;
 

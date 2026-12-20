@@ -121,6 +121,10 @@ fn help(color: bool) -> String {
                     "Check MIDI, uinput, tools, hooks and the window extension".into(),
                 ),
                 (
+                    "uinput-access",
+                    "install  Let you send keys, after reboots too: load uinput and add its udev rule (as root; 8 System › Problems runs it through pkexec)".into(),
+                ),
+                (
                     "describe",
                     "List each device's controls by name and every action (read-only)".into(),
                 ),
@@ -253,6 +257,7 @@ fn choose_error(args: &[String]) -> Option<String> {
         "xbox-driver" => "choose xpad or xone",
         "xbox-driver-switch" => "choose xpad or xone; nothing changed",
         "xbox-light-rule" | "xbox-driver-helper" => "choose install or remove",
+        "uinput-access" => "choose install",
         _ => return None,
     };
     (rest.len() != 1).then(|| format!("{command}: {choose}"))
@@ -455,6 +460,31 @@ fn main() -> Result<()> {
         let done = vibeconsole_core::gamepad::light_rule(
             action,
             std::path::Path::new("/etc/udev/rules.d"),
+            &mut vibeconsole_core::gamepad::run_program(),
+        )?;
+        println!("{done}");
+        return Ok(());
+    }
+    // wispr-flow ticket 01: run as root by 8 System › Problems through pkexec.
+    if let [command, action] = &args[..]
+        && command == "uinput-access"
+    {
+        plain_output();
+        if action != "install" {
+            return Err("uinput-access: choose install".into());
+        }
+        // Readable by every account's check, whatever umask sudo kept.
+        // SAFETY: sets this process's file mode mask only.
+        unsafe { libc::umask(0o022) };
+        // Who asked: the account the repair checks, never root's own access.
+        let user = ["PKEXEC_UID", "SUDO_UID"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok()?.parse().ok())
+            .filter(|uid| *uid != 0)
+            .ok_or("uinput-access: run it from your own account with pkexec or sudo")?;
+        let done = vibeconsole_core::uinput::repair(
+            std::path::Path::new("/"),
+            user,
             &mut vibeconsole_core::gamepad::run_program(),
         )?;
         println!("{done}");
@@ -677,6 +707,7 @@ mod tests {
                     "xbox-light-rule",
                     "xbox-light-rule: choose install or remove",
                 ),
+                ("uinput-access", "uinput-access: choose install"),
                 (
                     "xbox-driver-helper",
                     "xbox-driver-helper: choose install or remove",

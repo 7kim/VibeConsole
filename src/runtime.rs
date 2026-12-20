@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
+use vibeconsole_core::uinput::Access;
 
 pub use vibeconsole_core::owner::Owner;
 
@@ -726,46 +727,21 @@ const PACKAGES: [(&str, &str); 5] = [
     ("wl-copy", "wl-clipboard"),
 ];
 /// v7.7 ticket 157: doctor's problems that have a fix, from what was probed: `/dev/uinput`
-/// (`None` writable, else whether it exists), the prerequisites on PATH, the window
-/// extension answering, and the user's name (an identifier, never a shell word).
+/// (`None` when it opens), the prerequisites on PATH and the window extension answering.
+/// `exe`: this program, which the uinput repair runs as root.
 pub fn problems(
-    uinput: Option<bool>,
+    uinput: Option<Access>,
     on_path: impl Fn(&str) -> bool,
     extension: bool,
-    user: &str,
+    exe: Option<&str>,
 ) -> Vec<Problem> {
     let mut found = Vec::new();
-    let named = !user.is_empty()
-        && user
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
-    match uinput {
-        None => {}
-        Some(false) => found.push(Problem {
+    if let Some(access) = uinput {
+        found.push(Problem {
             stage: "uinput",
-            message: "uinput missing: no /dev/uinput, so no keys can be sent".into(),
-            fix: Fix::Run {
-                args: ["pkexec", "modprobe", "uinput"].map(String::from).to_vec(),
-                ask: "Load the uinput module? It asks for your password (pkexec modprobe uinput).".into(),
-            },
-        }),
-        Some(true) if named => found.push(Problem {
-            stage: "uinput",
-            message: "uinput not writable: VibeConsole can't send keys".into(),
-            fix: Fix::Run {
-                args: ["pkexec", "setfacl", "-m", &format!("u:{user}:rw"), "/dev/uinput"]
-                    .map(String::from)
-                    .to_vec(),
-                ask: format!(
-                    "Let {user} write /dev/uinput? It asks for your password (pkexec setfacl) and lasts until the next reboot; the README has the permanent rule."
-                ),
-            },
-        }),
-        Some(true) => found.push(Problem {
-            stage: "uinput",
-            message: "uinput not writable: VibeConsole can't send keys".into(),
-            fix: Fix::Show("See the README's permission commands for /dev/uinput.".into()),
-        }),
+            message: format!("VibeConsole can't send keys: {}", access.explain()),
+            fix: uinput_fix(&access, exe),
+        });
     }
     for (program, package) in PACKAGES {
         if !on_path(program) {
@@ -791,6 +767,34 @@ pub fn problems(
         });
     }
     found
+}
+/// wispr-flow ticket 01: the repair that lasts across reboots, saying what it writes; none
+/// where an administrator's setting decides.
+fn uinput_fix(access: &Access, exe: Option<&str>) -> Fix {
+    if let Some(file) = &access.kept {
+        return Fix::Show(format!(
+            "Ask whoever set {} to let the signed-in user open /dev/uinput (TAG+=\"uaccess\" in a udev rule named before 73-seat-late.rules) and to load the uinput module at boot.",
+            file.display()
+        ));
+    }
+    let Some(exe) = exe else {
+        return Fix::Show("Run sudo vibeconsole uinput-access install.".into());
+    };
+    let files = (access.missing().iter())
+        .map(|(file, _)| format!("/{file}"))
+        .collect::<Vec<_>>();
+    let writes = match files.is_empty() {
+        true => "It writes no files".into(),
+        false => format!("It writes {}", files.join(" and ")),
+    };
+    Fix::Run {
+        args: ["pkexec", exe, "uinput-access", "install"]
+            .map(String::from)
+            .to_vec(),
+        ask: format!(
+            "Repair keyboard access, now and after each reboot? It asks for your password. {writes}, loads the uinput module if needed and gives only the user signed in at this computer access. No groups or other files change; a failed repair is undone."
+        ),
+    }
 }
 /// v7.7 ticket 192: the status lights doctor checks, by their doctor label, each with
 /// whether Status light patterns has it on (the master Status lights switch included).
@@ -865,18 +869,6 @@ pub fn light_problem(label: &'static str, message: String) -> Problem {
         fix: Fix::Show(format!(
             "{label} is switched on in Status light patterns but isn't available. Fix the cause above, or switch it off there."
         )),
-    }
-}
-/// `/dev/uinput` for [`problems`]: `None` when it opens for writing, else whether it exists.
-pub fn uinput_state() -> Option<bool> {
-    match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open("/dev/uinput")
-    {
-        Ok(_) => None,
-        Err(e) => Some(e.kind() != std::io::ErrorKind::NotFound),
     }
 }
 /// Whether `program` is a file in a PATH folder (looked up, never run).
@@ -1408,17 +1400,13 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
                 std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()
             ));
-            match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open("/dev/uinput")
-            {
-                Ok(_) => out.push("uinput read/write: ready (no keyboard created)".to_string()),
-                Err(e) => out.push(format!(
-                    "uinput permission/device failure: {e}; see README permission commands"
-                )),
-            }
+            out.push(match vibeconsole_core::uinput::check(Path::new("/")) {
+                None => "uinput read/write: ready (no keyboard created)".to_string(),
+                Some(access) => format!(
+                    "uinput permission/device failure: {}; fix it in 8 System › Problems",
+                    access.explain()
+                ),
+            });
             let akai_port = crate::input_port();
             let akai = akai_port.is_ok();
             out.push(midi_line(akai_port));
@@ -2101,7 +2089,7 @@ mod tests {
         // Missing pieces say why, in the check's own words; a stale build is named.
         let broken = [
             "vibeconsole 0.7.7 (v7.7 271, commit 0000000)",
-            "uinput permission/device failure: Permission denied; see README permission commands",
+            "uinput permission/device failure: the uinput kernel module isn't loaded, and nothing loads it at boot; fix it in 8 System › Problems",
             "MIDI unavailable: AKAI MPK mini 3 (USB 09e8:1049) is not connected",
             "Login service: disabled",
             "Run state: the login service isn't running",
@@ -2115,7 +2103,7 @@ mod tests {
             "🟡 VibeConsole           0.7.7 (v7.7 271, commit 0000000) · installed build differs from this source (mise run install) · login service off (vibeconsole startup-enable)",
             "🔴 Akai MPK mini 3       AKAI MPK mini 3 (USB 09e8:1049) is not connected",
             "🔴 Xbox controller       none connected (USB or Bluetooth)",
-            "🔴 uinput (keys)         Permission denied; see README permission commands",
+            "🔴 uinput (keys)         the uinput kernel module isn't loaded, and nothing loads it at boot; fix it in 8 System › Problems",
             "🟡 Agent hooks           Codex status hooks: not installed; Agents → Status hooks installs them",
             "🟡 Window extension      not answering; after vibeconsole install, log out/in",
             "🔴 Problem               file I/O: lights.json unreadable",

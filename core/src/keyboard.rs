@@ -478,9 +478,14 @@ fn create_output() -> Result<VirtualDevice> {
     let output = VirtualDevice::builder()
         .and_then(|builder| builder.name(OUTPUT_NAME).with_keys(&supported)?.build())
         .map_err(|error| {
-            format!(
-                "cannot create keyboard through /dev/uinput: {error}; see README.md for permissions"
-            )
+            // wispr-flow ticket 01: why, when it is the device that doesn't open.
+            match crate::uinput::check(std::path::Path::new("/")) {
+                None => format!("cannot create keyboard through /dev/uinput: {error}"),
+                Some(access) => format!(
+                    "cannot create keyboard through /dev/uinput: {}; fix it in 8 System › Problems, then Resume",
+                    access.explain()
+                ),
+            }
         })?;
     Ok(output)
 }

@@ -3137,8 +3137,7 @@ pub fn value_path_allowed(path: &str, home: &Path) -> Result<()> {
 pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".vibeconsole-tmp");
-    fs::write(&temporary, contents)?;
-    fs::rename(&temporary, path).map_err(|e| {
+    (fs::write(&temporary, contents).and_then(|()| fs::rename(&temporary, path))).map_err(|e| {
         let _ = fs::remove_file(&temporary);
         e.into()
     })

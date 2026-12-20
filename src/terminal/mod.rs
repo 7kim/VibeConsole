@@ -3219,12 +3219,12 @@ impl Terminal {
     fn read_problems(&mut self) {
         let extension =
             Host::run(self, &crate::runtime::EXTENSION_PROBE).is_ok_and(|out| out.contains("true"));
-        let user = std::env::var("USER").unwrap_or_default();
+        let exe = std::env::current_exe().ok();
         self.problems = crate::runtime::problems(
-            crate::runtime::uinput_state(),
+            vibeconsole_core::uinput::check(Path::new("/")),
             crate::runtime::on_path,
             extension,
-            &user,
+            exe.as_deref().and_then(Path::to_str),
         );
         // v7.7 ticket 192: a light switched on in Status light patterns that this run found
         // unavailable (no probe here: the mouse's would take half a second). The Xbox button
@@ -3299,9 +3299,26 @@ impl Terminal {
                 let text = format!("{}\n\n{ask}", problem.message);
                 if question(self, &text, &strings(&["Cancel", "Fix"]))? == Some(1) {
                     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-                    Host::run(self, &args).map_err(|e| format!("{}: {e}", problem.stage))?;
-                    self.notice = format!("{}: fix run", problem.stage);
+                    let said = match Host::run(self, &args) {
+                        Err(e) if e.to_string().contains("dismissed") => {
+                            self.notice = format!(
+                                "{}: polkit: the password prompt was cancelled; nothing changed",
+                                problem.stage
+                            );
+                            return Ok(());
+                        }
+                        said => said.map_err(|e| format!("{}: {e}", problem.stage))?,
+                    };
                     self.read_problems();
+                    // Probed again, never assumed (wispr-flow ticket 01).
+                    let said = match said.trim() {
+                        _ if self.problems.iter().any(|p| p.stage == problem.stage) => {
+                            "fix run, but it is still listed"
+                        }
+                        "" => "fix run",
+                        said => said,
+                    };
+                    self.notice = format!("{}: {said}", problem.stage);
                 }
             }
             Fix::Show(text) => {
@@ -11890,6 +11907,9 @@ impl Host for Terminal {
                     "gdbus: Error: GDBus.Error:org.freedesktop.DBus.Error.NameHasNoOwner: The name does not have an owner".into()
                 });
             }
+            if let (Some(error), "pkexec") = (play.pkexec_fails, args[0]) {
+                return Err(error.into());
+            }
             if play.bus_fails.is_some() && args.last() == play.bus_fails.as_ref() {
                 return Err("Timeout was reached".into());
             }
@@ -15854,10 +15874,10 @@ fn ask_about(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let config = mappings::load_config(path)?;
     let describe = mappings::describe_text(&config, None, &[]);
     let problems = crate::runtime::problems(
-        crate::runtime::uinput_state(),
+        vibeconsole_core::uinput::check(Path::new("/")),
         crate::runtime::on_path,
         true,
-        "",
+        None,
     )
     .iter()
     .map(|p| format!("- {}: {}", p.stage, p.message))
