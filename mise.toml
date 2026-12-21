@@ -20,11 +20,12 @@ description = "Build the release binary, stop VibeConsole, install it, start the
 run = "scripts/install.sh"
 
 [tasks.pty]
-description = "The isolated PTY (it builds the debug binary first), installation and emulator checks (Python through uv)"
+description = "The isolated PTY (it builds the debug binary first), installation, recorder cleanup and emulator checks (Python through uv)"
 run = [
   "scripts/needs-bwrap.sh",
   "uv run scripts/check-terminal.py",
   "uv run scripts/check-installation.py",
+  "uv run scripts/check-record-cleanup.py",
   "uv run scripts/emulate/check-akai.py",
   "uv run scripts/emulate/check-xbox.py",
   "uv run scripts/emulate/check-dictation-health.py",

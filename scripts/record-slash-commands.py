@@ -10,11 +10,18 @@ Each case starts at an empty input box with no dialog open. The pane is saved af
 (OUT/<agent>-<case>-pasted.txt: the text arrived) and after Enter (OUT/<agent>-<case>.txt),
 then scrubbed before going into testdata/. A failed tmux call stops the run.
 
+Afterwards this run's sessions, and Claude's trust for its scratch folder, are deleted with
+each agent's own command (v9 ticket 65); anything left is printed and the run fails.
+Check of the cleanup alone, on a throwaway home: scripts/check-record-cleanup.py.
+
 Run: python3 scripts/record-slash-commands.py OUT
 """
+import json
 import os
 from pathlib import Path
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -118,10 +125,82 @@ def record(agent, command, ready, dialogs, out, root):
             time.sleep(1)
 
 
+def codex_sessions(work):
+    """IDs of the saved Codex sessions started in exactly this folder (/clear starts a second one)."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    ids = []
+    for rollout in home.glob("sessions/**/rollout-*.jsonl"):
+        try:
+            with rollout.open() as lines:
+                meta = json.loads(lines.readline())["payload"]
+            if meta["cwd"] == str(work):
+                ids.append(meta["id"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # not readable as a session, so not known to be this run's
+    return ids
+
+
+def claude_traces(work):
+    """What Claude Code still keeps for exactly this folder."""
+    left = []
+    project = Path.home() / ".claude/projects" / re.sub("[^A-Za-z0-9]", "-", str(work))
+    if project.exists():
+        left.append(str(project))
+    config = Path.home() / ".claude.json"
+    try:
+        if str(work) in json.loads(config.read_text()).get("projects", {}):
+            left.append(f"{config}: the entry for {work}")
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, AttributeError, TypeError) as e:
+        left.append(f"{config}: can't be read ({e}); it may hold an entry for {work}")
+    return left
+
+
+def delete(*command):
+    """Runs an agent's own delete command: whether it worked, and what it said."""
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    return done.returncode == 0, (done.stdout + done.stderr).strip()
+
+
+def clean_up(root):
+    """Deletes this run's sessions from both histories; returns what is left, with why."""
+    left = []
+    # `claude purge` takes one exact folder: transcripts, typed prompts and the ~/.claude.json
+    # entry, which it replaces by rename and leaves alone when the file doesn't parse.
+    claude_work = root / "work-claude"
+    ok, said = delete("claude", "purge", "--yes", str(claude_work))
+    traces = claude_traces(claude_work)
+    # It also exits 1 when the folder has no data, as when the run stopped before Claude started.
+    if traces or not (ok or "No Claude Code project data found" in said):
+        left.append("\n  ".join(["claude:", *traces, said]))
+    codex_work = root / "work-codex"
+    answers = {i: delete("codex", "delete", "--force", i) for i in codex_sessions(codex_work)}
+    still = codex_sessions(codex_work)
+    left += [f"codex: session {i}\n  {said}" for i, (ok, said) in answers.items() if i in still or not ok]
+    left += [f"codex: session {i}, saved during the cleanup" for i in still if i not in answers]
+    return left
+
+
+def stop_agents(root):
+    """Ends the tmux server and waits for its agents, which may save their session on the way out.
+    Returns the ones still running."""
+    panes = tmux("list-panes", "-a", "-F", "#{pane_dead} #{pane_pid}", check=False).split("\n")
+    pids = [p.split()[1] for p in panes if p.startswith("0 ")]
+    tmux("kill-server", check=False)
+    end = time.time() + 10
+    while (alive := [p for p in pids if Path("/proc", p).exists()]) and time.time() < end:
+        time.sleep(0.2)
+    return [f"process {pid} still runs and may save a session again in {root}" for pid in alive]
+
+
 def main():
     out = Path(sys.argv[1]).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    root = Path(tempfile.mkdtemp(prefix="vc-slash-"))
+    root = Path(tempfile.mkdtemp(prefix="vc-slash-")).resolve()  # as the agents record it
     run = root / "run"
     run.mkdir(mode=0o700)
     for name in [n for n in os.environ if n.startswith(("CLAUDE", "ORCA_", "TMUX", "VIBECONSOLE"))]:
@@ -129,6 +208,9 @@ def main():
     os.environ["TMUX_TMPDIR"] = str(root)
     os.environ["XDG_RUNTIME_DIR"] = str(run)
     os.environ["XDG_CONFIG_HOME"] = str(root / "config")
+    # Closing the terminal or a kill cleans up too, like Ctrl-C.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda number, _: sys.exit(128 + number))
     tmux("new-session", "-d", "-s", "rec", "-n", "shell", "-x", "160", "-y", "45")
     try:
         record(
@@ -148,8 +230,14 @@ def main():
             root,
         )
     finally:
-        tmux("kill-server", check=False)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)  # a second one doesn't cut the cleanup short
+        left = stop_agents(root) + clean_up(root)
         shutil.rmtree(root, ignore_errors=True)
+        for item in left:
+            print(f"cleanup: left behind: {item}", file=sys.stderr)
+    if left:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
