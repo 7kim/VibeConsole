@@ -4062,22 +4062,43 @@ impl Terminal {
                         [first, rest @ ..] => format!("{first} and {} more", rest.len()),
                     }
                 };
+                // v9 ticket 26: Saved prompts (no category), one pane per category in its
+                // order, then Single use.
                 let n = cap(self.prompt_names.len());
-                let mut prompts = (self.prompt_names.iter().take(n).enumerate())
-                    .map(|(index, name)| {
-                        let used = users(&|a| a.prompt_files().contains(&name.as_str()));
-                        let once = match config.single_use.contains(name) {
-                            true => " · single use",
-                            false => "",
-                        };
-                        one(format!("{name} · {used}{once}"), Some(PROMPT + index))
-                    })
-                    .collect::<Vec<_>>();
-                if n == 0 {
-                    prompts.push(one(
-                        "No prompts yet · Enter: New prompt".into(),
-                        Some(PROMPT),
-                    ));
+                let mut prompt_panes = std::iter::once("Saved prompts")
+                    .chain(config.prompt_categories.iter().map(|(c, _)| c.as_str()))
+                    .chain(["Single use"])
+                    .map(|title| (title.to_owned(), Vec::new()))
+                    .collect::<Vec<(String, Vec<Entry>)>>();
+                let single = prompt_panes.len() - 1;
+                for (index, name) in self.prompt_names.iter().take(n).enumerate() {
+                    let used = users(&|a| a.prompt_files().contains(&name.as_str()));
+                    let pane = match config.single_use.contains(name) {
+                        true => single,
+                        false => (config.prompt_categories.iter())
+                            .position(|(_, prompts)| prompts.contains(name))
+                            .map_or(0, |i| i + 1),
+                    };
+                    prompt_panes[pane]
+                        .1
+                        .push(one(format!("{name} · {used}"), Some(PROMPT + index)));
+                }
+                for (i, (title, rows)) in prompt_panes.iter_mut().enumerate() {
+                    *title = format!("{title} ({})", rows.len());
+                    if !rows.is_empty() {
+                        continue;
+                    }
+                    rows.push(match i {
+                        0 if n == 0 => {
+                            one("No prompts yet · Enter: New prompt".into(), Some(PROMPT))
+                        }
+                        0 => one("Every prompt is in a category".into(), None),
+                        i if i == single => one("None · a prompt's menu › Single use".into(), None),
+                        _ => one(
+                            "Empty · a prompt's menu › Category puts one here".into(),
+                            None,
+                        ),
+                    });
                 }
                 let m = cap(config.sequences.len());
                 let counts = self.prompt_sequence_use_counts.get_or_init(|| {
@@ -4123,8 +4144,7 @@ impl Terminal {
                 if done.is_empty() {
                     done.push(one("No completed single-use prompts yet".into(), None));
                 }
-                vec![
-                    (format!("Saved prompts ({n})"), prompts),
+                prompt_panes.extend([
                     (format!("Saved prompt sequences ({m})"), sequences),
                     (format!("Done ({count})"), done),
                     (
@@ -4138,9 +4158,14 @@ impl Terminal {
                                 "New sequence · pick prompts in order".into(),
                                 Some(SEQUENCE + m),
                             ),
+                            one(
+                                "Categories · make, rename, reorder or delete panes".into(),
+                                Some(PROMPT_CATEGORIES),
+                            ),
                         ],
                     ),
-                ]
+                ]);
+                prompt_panes
             }
             4 => vec![(
                 "Devices · each connected device and its own checks".into(),
@@ -7653,6 +7678,10 @@ impl Terminal {
         config
             .single_use
             .retain(|n| used.iter().all(|(u, _)| u != n));
+        // v9 ticket 26: it leaves its category too, so a restored one is in Saved prompts.
+        for (_, prompts) in &mut config.prompt_categories {
+            prompts.retain(|p| used.iter().all(|(u, _)| u != p));
+        }
         let saved = mappings::clear_uses(&mut config, &names)
             .map_err(stage("validation"))
             .and_then(|()| {
@@ -14469,6 +14498,7 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
         18 => dictation_menu(ui, path),
         21 => passwords_menu(ui, path),
         22 => dictation_health(ui, path),
+        23 => categories_menu(ui, path),
         _ => presets_menu(ui, path),
     };
     if let Err(error) = result {
@@ -19512,9 +19542,18 @@ fn prompts_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         rows.push("New prompt".into());
         rows.push("Saved prompt sequences…".into()); // v7 ticket 116
         rows.push(format!("Done ({})…", done_files(&dir)?.len())); // v7.9 ticket 15
+        let categories = mappings::load_config(path).map_err(stage("file I/O"))?;
+        rows.push(format!(
+            "Categories ({})…",
+            categories.prompt_categories.len()
+        )); // v9 ticket 26
         let Some(index) = choose(ui, &format!("Prompts in {}", dir.display()), &rows)? else {
             return Ok(());
         };
+        if index == files.len() + 3 {
+            categories_menu(ui, path)?;
+            continue;
+        }
         prompt_choice(ui, path, index)?;
     }
 }
@@ -19550,10 +19589,12 @@ fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
     } else if let Some(name) = files.get(index) {
         loop {
             // v7.9 ticket 15: a single-use prompt says so.
-            let single = mappings::load_config(path)
-                .map_err(stage("file I/O"))?
-                .single_use
-                .contains(name);
+            let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+            let single = config.single_use.contains(name);
+            // v9 ticket 26: and its category.
+            let category = (config.prompt_categories.iter())
+                .find(|(_, prompts)| prompts.contains(name))
+                .map_or("none", |(category, _)| category.as_str());
             let (title, switch) = match single {
                 true => (
                     format!("Prompt {name} (single use: moves to Done once sent)"),
@@ -19561,7 +19602,8 @@ fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 ),
                 false => (format!("Prompt {name}"), "Single use · off"),
             };
-            let rows = strings(&["Read", "Edit", "Delete", switch, "Back"]);
+            let category = format!("Category · {category}");
+            let rows = strings(&["Read", "Edit", "Delete", switch, &category, "Back"]);
             match choose(ui, &title, &rows)? {
                 Some(0) => {
                     let text = std::fs::read_to_string(dir.join(name))
@@ -19587,6 +19629,16 @@ fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                         not_saved(ui, &error)?;
                     }
                 }
+                Some(4) => {
+                    let mut rows = vec!["None · Saved prompts".to_owned()];
+                    rows.extend(config.prompt_categories.iter().map(|(c, _)| c.clone()));
+                    let title = format!("Category for prompt {name}: the pane it shows in");
+                    if let Some(i) = choose(ui, &title, &rows)?
+                        && let Err(error) = set_prompt_category(path, &dir, name, i.checked_sub(1))
+                    {
+                        not_saved(ui, &error)?;
+                    }
+                }
                 _ => break Ok(()),
             }
         }
@@ -19596,6 +19648,123 @@ fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
     };
     if let Err(error) = result {
         not_saved(ui, &error)?;
+    }
+    Ok(())
+}
+
+/// v9 ticket 26: prompt `name` into category `index` of the config as it is now, or (None)
+/// into none, in one save; a prompt or category gone meanwhile changes nothing.
+fn set_prompt_category(path: &Path, dir: &Path, name: &str, index: Option<usize>) -> Result<()> {
+    if !dir.join(name).is_file() {
+        return Err("file I/O: that prompt is gone; reopen Prompts".into());
+    }
+    edit_categories(path, |list| {
+        for (_, prompts) in list.iter_mut() {
+            prompts.retain(|p| p != name);
+        }
+        if let Some(index) = index {
+            let (_, prompts) = (list.get_mut(index))
+                .ok_or("file I/O: that category is gone; reopen Categories")?;
+            prompts.push(name.to_owned());
+        }
+        Ok(())
+    })
+}
+/// v9 ticket 26: one change to the prompt categories, on the config as it is now, saved once.
+fn edit_categories(
+    path: &Path,
+    change: impl FnOnce(&mut Vec<(String, Vec<String>)>) -> Result<()>,
+) -> Result<()> {
+    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    change(&mut config.prompt_categories)?;
+    mappings::save_config(path, &config).map_err(stage("config save"))
+}
+/// v9 ticket 26: Prompts › Categories, the user's own, each its own pane on 4 Prompts in this
+/// order. Deleting one puts its prompts back in Saved prompts; no prompt or pad goes.
+fn categories_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
+    loop {
+        let list = (mappings::load_config(path).map_err(stage("file I/O"))?).prompt_categories;
+        let mut rows = (list.iter())
+            .map(|(name, prompts)| format!("{name} ({})", prompts.len()))
+            .collect::<Vec<_>>();
+        rows.push("New category".into());
+        let title = "Prompt categories: each is its own pane on 4 Prompts, in this order";
+        let Some(index) = choose(ui, title, &rows)? else {
+            return Ok(());
+        };
+        let Some((name, prompts)) = list.get(index) else {
+            category_name_entry(ui, path, None)?;
+            continue;
+        };
+        let rows = strings(&["Rename", "Move up", "Move down", "Delete", "Back"]);
+        let title = format!("Category {name} ({} prompts)", prompts.len());
+        let moved = |by: isize| {
+            edit_categories(path, |list| {
+                let at = (list.iter().position(|(n, _)| n == name))
+                    .ok_or("file I/O: that category is gone; reopen Categories")?;
+                if let Some(to) = at.checked_add_signed(by).filter(|to| *to < list.len()) {
+                    list.swap(at, to);
+                }
+                Ok(())
+            })
+        };
+        let result = match choose(ui, &title, &rows)? {
+            Some(0) => category_name_entry(ui, path, Some(name)),
+            Some(1) => moved(-1),
+            Some(2) => moved(1),
+            Some(3) => {
+                let count = match prompts.len() {
+                    1 => "its 1 prompt goes".to_owned(),
+                    n => format!("its {n} prompts go"),
+                };
+                let title = format!(
+                    "Delete category {name}?\nNo prompt or pad is deleted: {count} back to Saved prompts."
+                );
+                match question(ui, &title, &strings(&["Cancel", "Delete"]))? {
+                    Some(1) => edit_categories(path, |list| {
+                        list.retain(|(n, _)| n != name);
+                        Ok(())
+                    }),
+                    _ => Ok(()),
+                }
+            }
+            _ => Ok(()),
+        };
+        if let Err(error) = result {
+            not_saved(ui, &error)?;
+        }
+    }
+}
+/// v9 ticket 26: a new category's name, or category `old`'s new one; asked again until it is
+/// saved or Esc. A name taken is refused.
+fn category_name_entry(ui: &mut impl Ui, path: &Path, old: Option<&str>) -> Result<()> {
+    let mut name = old.unwrap_or_default().to_owned();
+    while let Some(entered) = text_entry(ui, "Category name", &name)? {
+        name = entered;
+        let saved = edit_categories(path, |list| {
+            if !mappings::category_name(&name) {
+                return Err(format!("validation: {}", mappings::CATEGORY_NAME_RULE).into());
+            }
+            if list
+                .iter()
+                .any(|(n, _)| *n == name && Some(n.as_str()) != old)
+            {
+                return Err(format!("validation: a category named {name} already exists").into());
+            }
+            match old {
+                None => list.push((name.clone(), Vec::new())),
+                Some(old) => {
+                    let (n, _) = (list.iter_mut().find(|(n, _)| n == old))
+                        .ok_or("file I/O: that category is gone; reopen Categories")?;
+                    *n = name.clone();
+                }
+            }
+            Ok(())
+        });
+        match saved {
+            Ok(()) => return Ok(()),
+            Err(error) => not_saved(ui, &error)?,
+        }
     }
     Ok(())
 }
@@ -19777,9 +19946,13 @@ fn delete_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Resul
         return Ok(false);
     }
     let single = config.single_use.iter().any(|n| n == name);
-    if !users.is_empty() || single {
+    let categorized = (config.prompt_categories.iter()).any(|(_, ps)| ps.iter().any(|p| p == name));
+    if !users.is_empty() || single || categorized {
         mappings::clear_uses(&mut config, &names).map_err(stage("validation"))?;
         config.single_use.retain(|n| n != name); // v7.9 ticket 15
+        for (_, prompts) in &mut config.prompt_categories {
+            prompts.retain(|p| p != name); // v9 ticket 26
+        }
         mappings::save_config(path, &config).map_err(stage("config save"))?;
         ui.applied().map_err(stage("controller I/O"))?;
     }
@@ -24807,6 +24980,7 @@ const ADD_BUTTON_DEVICE: usize = SETTING + 19;
 const REMOVE_BUTTON_DEVICE: usize = SETTING + 20;
 const PASSWORDS: usize = SETTING + 21; // v9 ticket 01
 const DICTATION_HEALTH: usize = SETTING + 22; // v9 ticket 05
+const PROMPT_CATEGORIES: usize = SETTING + 23; // v9 ticket 26
 /// v7.7 ticket 152: tab rows that open one row of an old list, `BASE + n` each; see
 /// [`tab_row`]. A list shows at most `ROWS - 3` items as rows.
 const ROWS: usize = 1000;

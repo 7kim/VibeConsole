@@ -59,7 +59,9 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// v21 (v7.9 ticket 305) stores the last editor save time on dated assignments.
 /// v22 (v7.9 ticket 333) adds keys picked on the user's own keyboard; older files have none.
 /// v23 (v9 ticket 01) adds `password:<name>`; older files have none.
-pub const MAPPINGS_VERSION: u64 = 23;
+/// v24 (v9 ticket 26) adds `prompt_categories`; older files have none (every prompt in Saved
+/// prompts).
+pub const MAPPINGS_VERSION: u64 = 24;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -275,6 +277,10 @@ fn save_with(
     for file in FILES {
         files.push((dir.join(file), text(file, config)?));
     }
+    // v9 ticket 26 review: the prompt categories by the rules they load by, so a saved file
+    // always loads.
+    let categories = json!({"prompt_categories": categories_json(config)});
+    prompt_categories(&Obj::new(&categories, "")?).map_err(|e| format!("validation: {e}"))?;
     // v7.9 ticket 173: another process's change is never saved over, nor taken in by a save
     // that loaded it first.
     // A folder with no config file left has nothing to lose.
@@ -1371,6 +1377,7 @@ fn mappings_json(config: &Config) -> Result<Value> {
         },
         "favourites": config.favourites,
         "single_use": config.single_use,
+        "prompt_categories": categories_json(config),
         "sequences": sequences,
         "step_sequences": step_sequences,
     }))
@@ -1384,6 +1391,7 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
         "lock",
         "favourites",
         "single_use",
+        "prompt_categories",
         "sequences",
         "step_sequences",
     ])?;
@@ -1607,9 +1615,49 @@ fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
     if !config.single_use.iter().all(|n| seen.insert(n)) {
         return Err(at.err("single_use", "names a prompt twice"));
     }
+    config.prompt_categories = match at.int::<u64>("version")? >= 24 {
+        true => prompt_categories(at)?,
+        false => Vec::new(),
+    };
     config.sequences = sequences;
     config.step_sequences = step_sequences;
     Ok(())
+}
+
+fn categories_json(config: &Config) -> Value {
+    (config.prompt_categories.iter())
+        .map(|(name, prompts)| json!({"name": name, "prompts": prompts}))
+        .collect()
+}
+/// v9 ticket 26: each category a name (one line, at most 40 characters, once) and its
+/// prompts, each a prompt name in at most one category.
+fn prompt_categories(at: &Obj) -> Result<Vec<(String, Vec<String>)>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut list: Vec<(String, Vec<String>)> = Vec::new();
+    for row in at.objects("prompt_categories")? {
+        row.only(&["name", "prompts"])?;
+        let name = row.str("name")?;
+        if !mappings::category_name(name) {
+            return Err(row.err("name", mappings::CATEGORY_NAME_RULE));
+        }
+        if list.iter().any(|(n, _)| n == name) {
+            return Err(row.err("name", "names a category twice"));
+        }
+        let mut prompts = Vec::new();
+        for p in row.list("prompts")? {
+            match p.as_str() {
+                Some(p) if mappings::simple_name(p) && seen.insert(p.to_owned()) => {
+                    prompts.push(p.to_owned())
+                }
+                Some(p) if mappings::simple_name(p) => {
+                    return Err(row.err("prompts", "a prompt is in one category at most"));
+                }
+                _ => return Err(row.err("prompts", "must be prompt names")),
+            }
+        }
+        list.push((name.to_owned(), prompts));
+    }
+    Ok(list)
 }
 
 // ---- agents.json (ticket 197): the agents, their default folder and the default agent.
@@ -3233,6 +3281,75 @@ mod tests {
         super::forget(&dir.join("mappings.json"));
         let error = mappings::load_config(&path).unwrap_err().to_string();
         assert!(error.contains("single_use"), "{error}");
+    }
+
+    /// v9 ticket 26: mappings.json v24 keeps the prompt categories in order; a v23 file has
+    /// none; a bad name, a name twice or a prompt in two categories is refused naming the
+    /// field.
+    #[test]
+    fn prompt_categories_round_trip_and_older_files_have_none() {
+        let dir = folder("prompt-categories");
+        let path = dir.join("mappings.tsv");
+        let categories = vec![
+            (
+                "Workflows".to_owned(),
+                vec!["plan".to_owned(), "review".to_owned()],
+            ),
+            ("Commands".to_owned(), vec!["mcp".to_owned()]),
+        ];
+        let config = Config {
+            prompt_categories: categories.clone(),
+            ..Config::default()
+        };
+        mappings::save_config(&path, &config).unwrap();
+        assert_eq!(
+            mappings::load_config(&path).unwrap().prompt_categories,
+            categories
+        );
+        let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
+        let load = |value: &Value| {
+            fs::write(dir.join("mappings.json"), value.to_string()).unwrap();
+            super::forget(&dir.join("mappings.json"));
+            mappings::load_config(&path)
+        };
+        let mut v23: Value = serde_json::from_str(&text).unwrap();
+        v23["version"] = json!(23);
+        v23.as_object_mut().unwrap().remove("prompt_categories");
+        assert!(load(&v23).unwrap().prompt_categories.is_empty());
+        for bad in [
+            json!([{"name": "", "prompts": []}]),
+            json!([{"name": "A\nB", "prompts": []}]),
+            json!([{"name": "A", "prompts": []}, {"name": "A", "prompts": []}]),
+            json!([{"name": "A", "prompts": ["../x"]}]),
+            json!([{"name": "A", "prompts": ["p"]}, {"name": "B", "prompts": ["p"]}]),
+        ] {
+            let mut file: Value = serde_json::from_str(&text).unwrap();
+            file["prompt_categories"] = bad.clone();
+            let error = load(&file).unwrap_err().to_string();
+            assert!(error.contains("prompt_categories"), "{bad}: {error}");
+        }
+        // Review: a save never writes a list that wouldn't load.
+        super::forget(&dir.join("mappings.json"));
+        mappings::save_config(&path, &config).unwrap();
+        let before = fs::read_to_string(dir.join("mappings.json")).unwrap();
+        let twice = Config {
+            prompt_categories: vec![
+                ("A".into(), vec!["p".into()]),
+                ("B".into(), vec!["p".into()]),
+            ],
+            ..Config::default()
+        };
+        let error = mappings::save_config(&path, &twice)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("validation: ") && error.contains("one category"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("mappings.json")).unwrap(),
+            before
+        );
     }
 
     /// v7.9 ticket 28: a pad's hold and double-tap round-trip in v15; a v14 file holding one

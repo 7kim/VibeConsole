@@ -944,6 +944,9 @@ pub struct Config {
     pub favourites: Vec<String>,
     /// v7.9 ticket 15 (mappings.json v14): prompts sent once, then moved to Done.
     pub single_use: Vec<String>,
+    /// v9 ticket 26 (mappings.json v24): the user's prompt categories in their order, each
+    /// with its prompts by name; a prompt in none is in Saved prompts.
+    pub prompt_categories: Vec<(String, Vec<String>)>,
     /// v7 ticket 116 (config v25): prompt sequences saved by name, each its steps.
     pub sequences: Vec<(String, Vec<crate::actions::Action>)>,
     /// v7.9 ticket 13 (mappings.json v8): step sequences saved by name, used as a step.
@@ -3531,6 +3534,7 @@ impl Config {
             lock: None,
             favourites: Vec::new(),
             single_use: Vec::new(),
+            prompt_categories: Vec::new(),
             sequences: Vec::new(),
             step_sequences: Vec::new(),
             look: Look {
@@ -3706,6 +3710,14 @@ pub fn simple_name(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+/// v9 ticket 26: what a prompt category's name may be.
+pub const CATEGORY_NAME_RULE: &str =
+    "category names are one line of 1 to 40 characters, not starting or ending with a space";
+pub fn category_name(name: &str) -> bool {
+    (1..=40).contains(&name.chars().count())
+        && name.trim() == name
+        && !name.chars().any(char::is_control)
 }
 /// Environment-variable name rules: a letter or `_`, then letters, digits or `_`.
 pub fn variable_name(name: &str) -> bool {
@@ -5016,6 +5028,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         lock,
         favourites,
         single_use: Vec::new(),
+        prompt_categories: Vec::new(),
         sequences,
         step_sequences: Vec::new(), // the TSV never held them
         look,

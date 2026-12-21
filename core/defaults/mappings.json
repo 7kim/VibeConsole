@@ -1,11 +1,12 @@
 {
-  "version": 23,
+  "version": 24,
   "vars": [],
   "mappings": [],
   "profiles": [],
   "lock": null,
   "favourites": [],
   "single_use": [],
+  "prompt_categories": [],
   "sequences": [],
   "step_sequences": []
 }

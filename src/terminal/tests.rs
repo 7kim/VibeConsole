@@ -4513,6 +4513,7 @@ fn a_walk_of_the_tabs_opens_every_old_command_and_settings_row() {
             REMOVE_BUTTON_DEVICE,
             PASSWORDS,
             DICTATION_HEALTH,
+            PROMPT_CATEGORIES,
         ])
         .chain(lists)
         .collect::<Vec<_>>();
@@ -31862,5 +31863,247 @@ fn a_password_typed_by_keys_is_moved_from_the_system_page() {
     assert_eq!(config.passwords, [login()]);
     saved::check_pin(&*store, "one", 0).unwrap();
     assert!(saved::read(&*store, "login").unwrap() == saved::Secret::new(TEST_PASSWORD.into()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 26: Prompts › Categories makes, renames, reorders and deletes the user's own
+/// categories, and a prompt's menu puts it in one. A name taken is refused. Deleting a
+/// category puts its prompts back in Saved prompts: every prompt file and every pad stays.
+#[test]
+fn prompt_categories_are_made_renamed_reordered_and_deleted_keeping_prompts_and_pads() {
+    use crate::actions::{Action, Target};
+    use Key::*;
+    let dir = std::env::temp_dir().join(format!("vibeconsole-categories-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("prompts")).unwrap();
+    for name in ["a", "b", "c"] {
+        std::fs::write(dir.join("prompts").join(name), "Do it.\n").unwrap();
+    }
+    let path = dir.join("mappings.tsv");
+    let prompt = |file: &str| Action::Prompt {
+        file: file.into(),
+        target: Target::Agent("claude".into()),
+        enter: true,
+    };
+    let pads = [36, 37].map(|n| Control::from_note(10, n).unwrap());
+    let config = mappings::Config {
+        mappings: vec![
+            Mapping::new_action(pads[0], mappings::Input::Pad, prompt("a")).unwrap(),
+            Mapping::new_action(pads[1], mappings::Input::Pad, prompt("b")).unwrap(),
+        ],
+        ..mappings::Config::default()
+    };
+    mappings::save_config(&path, &config).unwrap();
+    let pads_before = mappings::load_config(&path).unwrap().mappings;
+    let categories = || mappings::load_config(&path).unwrap().prompt_categories;
+    let named = |list: &[(&str, &[&str])]| {
+        (list.iter())
+            .map(|(n, ps)| (n.to_string(), ps.iter().map(|p| p.to_string()).collect()))
+            .collect::<Vec<(String, Vec<String>)>>()
+    };
+    let run = |keys: Vec<Key>| {
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        prompts_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        ui
+    };
+    // a, b, c, New prompt, Saved prompt sequences…, Done…, Categories…
+    let open = vec![Down, Down, Down, Down, Down, Down, Enter];
+
+    // Create Workflows and Commands; a second Commands is refused.
+    let mut keys = open.clone();
+    keys.push(Enter); // New category
+    keys.extend(typed("Workflows"));
+    keys.extend([Enter, Down, Enter]);
+    keys.extend(typed("Commands"));
+    keys.extend([Enter, Down, Down, Enter]);
+    keys.extend(typed("Commands"));
+    keys.extend([Enter, Enter, Escape, Escape, Escape]); // refused › Back › leave
+    let ui = run(keys);
+    assert!(
+        (ui.screens.iter()).any(|s| s.contains("a category named Commands already exists")),
+        "{:?}",
+        ui.screens.last()
+    );
+    assert_eq!(
+        categories(),
+        named(&[("Workflows", &[]), ("Commands", &[])])
+    );
+
+    // a goes in Workflows, b in Commands, from each prompt's menu.
+    let category = [Down, Down, Down, Down, Enter]; // Read, Edit, Delete, Single use, Category
+    let keys = [
+        &[Enter][..],
+        &category,
+        &[Down, Enter, Escape], // None, Workflows
+        &[Down, Enter],
+        &category,
+        &[Down, Down, Enter, Escape, Escape], // None, Workflows, Commands
+    ]
+    .concat();
+    let ui = run(keys);
+    assert!(
+        ui.screens
+            .iter()
+            .any(|s| s.contains("Category · Workflows"))
+    );
+    assert_eq!(
+        categories(),
+        named(&[("Workflows", &["a"]), ("Commands", &["b"])])
+    );
+
+    // Rename Workflows to Flows, then move Commands up.
+    let mut keys = open.clone();
+    keys.extend([Enter, Enter]); // Workflows › Rename
+    keys.extend(std::iter::repeat_n(Backspace, "Workflows".len()));
+    keys.extend(typed("Flows"));
+    keys.extend([Enter, Down, Enter, Down, Enter, Escape, Escape]); // Commands › Move up
+    run(keys);
+    assert_eq!(
+        categories(),
+        named(&[("Commands", &["b"]), ("Flows", &["a"])])
+    );
+
+    // Delete Flows: a goes back to Saved prompts, no file or pad goes.
+    let mut keys = open.clone();
+    keys.extend([
+        Down, Enter, Down, Down, Down, Enter, Down, Enter, Escape, Escape,
+    ]);
+    let ui = run(keys);
+    assert!(
+        (ui.screens.iter()).any(|s| s.contains("Delete category Flows?")
+            && s.contains("its 1 prompt goes back to Saved prompts")),
+        "{:?}",
+        ui.screens
+    );
+    assert_eq!(categories(), named(&[("Commands", &["b"])]));
+    for name in ["a", "b", "c"] {
+        assert!(dir.join("prompts").join(name).is_file(), "{name}");
+    }
+    assert_eq!(mappings::load_config(&path).unwrap().mappings, pads_before);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 26: 4 Prompts shows Saved prompts (no category) first, then one pane per
+/// category in its order, then Single use; a single-use prompt shows only there. Once sent
+/// it leaves that pane for Done, and leaves its category too.
+#[test]
+fn prompts_tab_has_a_pane_per_category_and_a_single_use_pane() {
+    let (dir, mut ui, _ran, _) = configure_session("category-panes");
+    let prompts = dir.join("prompts");
+    std::fs::create_dir_all(&prompts).unwrap();
+    for name in ["a", "b", "mcp", "once"] {
+        std::fs::write(prompts.join(name), "Hi.\n").unwrap();
+    }
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    config.prompt_categories = vec![
+        ("Workflows".into(), vec!["b".into(), "once".into()]),
+        ("Commands".into(), vec!["mcp".into()]),
+    ];
+    config.single_use = vec!["once".into()];
+    mappings::save_config(&ui.path, &config).unwrap();
+    let panes = |ui: &mut Terminal| {
+        ui.read_view(None);
+        (ui.tab_panes(3, 200, usize::MAX).into_iter())
+            .map(|(title, rows)| {
+                let rows = rows.into_iter().map(|(lines, _)| lines.join(" "));
+                (title, rows.collect::<Vec<_>>())
+            })
+            .collect::<Vec<_>>()
+    };
+    let shown = panes(&mut ui);
+    let titles = shown.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>();
+    assert_eq!(
+        titles[..4],
+        [
+            "Saved prompts (1)",
+            "Workflows (1)",
+            "Commands (1)",
+            "Single use (1)"
+        ],
+        "{shown:?}"
+    );
+    let has = |pane: usize, name: &str| shown[pane].1.iter().any(|r| r.trim().starts_with(name));
+    assert!(
+        has(0, "a ·") && has(1, "b ·") && has(2, "mcp ·") && has(3, "once ·"),
+        "{shown:?}"
+    );
+    assert!(
+        !has(1, "once"),
+        "a single-use prompt shows only in Single use"
+    );
+
+    let target = crate::actions::Target::Agent("claude".into());
+    ui.use_up(&[("once", &target)]).unwrap();
+    let shown = panes(&mut ui);
+    let single = shown
+        .iter()
+        .find(|(t, _)| t.starts_with("Single use"))
+        .unwrap();
+    assert_eq!(single.0, "Single use (0)", "{shown:?}");
+    assert!(
+        shown
+            .iter()
+            .any(|(t, rows)| t == "Done (1)" && rows[0].trim() == "once")
+    );
+    assert_eq!(
+        mappings::load_config(&ui.path).unwrap().prompt_categories[0],
+        ("Workflows".into(), vec!["b".into()])
+    );
+    // Its Categories row has its own id (review: never an offset from a prompt count that
+    // may have changed on disk), and opens Categories.
+    let id = (ui.tab_panes(3, 200, usize::MAX).into_iter())
+        .flat_map(|(_, rows)| rows)
+        .find_map(|(lines, id)| lines.concat().contains("Categories · make").then_some(id));
+    assert!(
+        matches!(id, Some(Some(Open::Command(PROMPT_CATEGORIES)))),
+        "{shown:?}"
+    );
+    let mut menu = Script {
+        keys: vec![Key::Escape].into(),
+        ..Default::default()
+    };
+    tab_row(&mut menu, &ui.path, PROMPT_CATEGORIES).unwrap();
+    assert!(
+        menu.screens[0].starts_with("Prompt categories"),
+        "{:?}",
+        menu.screens
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 26: an agent's commands written as prompts (`/mcp`, `/clear`, `/exit`) are
+/// saved exactly as typed, slash and all, and their pads send that file unchanged.
+#[test]
+fn slash_commands_written_as_prompts_are_kept_as_typed() {
+    use Key::*;
+    let dir = std::env::temp_dir().join(format!("vibeconsole-slash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("mappings.tsv");
+    mappings::save(&path, &[]).unwrap();
+    let prompts = crate::actions::prompts_dir_for(&path).unwrap();
+    for (i, command) in ["/mcp", "/clear", "/exit"].into_iter().enumerate() {
+        let name = &command[1..];
+        // New prompt (below the ones saved so far) › name › Write your own › text › Ctrl+S.
+        let mut keys = vec![Down; i];
+        keys.push(Enter);
+        keys.extend(typed(name));
+        keys.extend([Enter, Enter]);
+        keys.extend(typed(command));
+        keys.extend([CtrlS, Escape]);
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        prompts_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        assert_eq!(
+            std::fs::read_to_string(prompts.join(name)).unwrap(),
+            command
+        );
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

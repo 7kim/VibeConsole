@@ -5685,6 +5685,41 @@ mod tests {
         assert!(hosted_text(&"x".repeat(100_001), true).is_err());
     }
 
+    /// v9 ticket 26: an agent command saved as a prompt is sent as typed: tmux pastes the
+    /// saved file itself, and a hosted agent gets the same text, slash and all.
+    #[test]
+    fn slash_command_prompts_are_sent_as_typed() {
+        let dir = std::env::temp_dir().join(format!("vibeconsole-slash-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for command in ["/mcp", "/clear", "/exit"] {
+            let file = dir.join(&command[1..]);
+            fs::write(&file, command).unwrap();
+            let (sent, _) = with_pasted_in(
+                || panic!("no copy of a plain prompt"),
+                &file,
+                |_| panic!("no clipboard read"),
+                |path| Ok(path.to_path_buf()),
+            )
+            .unwrap();
+            assert_eq!(sent, file);
+            let mut ran = Vec::new();
+            paste_into_tmux(
+                file.to_str().unwrap(),
+                "@1",
+                false,
+                &|| false,
+                &mut |args| {
+                    ran.push(args.join(" "));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(ran[0].contains(file.to_str().unwrap()), "{ran:?}");
+            assert_eq!(hosted_text(command, true).unwrap(), command);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7 ticket 49: a herdr-hosted agent is found in `herdr agent list` and prompted with
     /// `herdr agent prompt`; one that isn't running is reported (VibeConsole can't start a
     /// herdr agent: `herdr agent start` needs a pane), and herdr missing says so.
