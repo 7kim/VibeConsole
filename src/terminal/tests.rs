@@ -12926,9 +12926,15 @@ fn a_driver_switch_waits_drawing_and_answering_keys_then_names_what_it_read_back
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v9 ticket 53: also with the answer coming slowly, the session refreshing meanwhile.
 #[test]
 fn a_press_is_read_once_while_driver_authentication_waits() {
-    let (dir, mut ui, _, _) = configure_session("driver-auth-input");
+    for slow in [false, true] {
+        a_press_is_read_once_while_driver_authentication_waits_(slow);
+    }
+}
+fn a_press_is_read_once_while_driver_authentication_waits_(slow: bool) {
+    let (dir, mut ui, _, _) = configure_session(&format!("driver-auth-input-{slow}"));
     let control = Control::button(3);
     let mut config = mappings::load_config(&ui.path).unwrap();
     let mut mapping = Mapping::new(control, "Shift", "hold").unwrap();
@@ -12938,19 +12944,36 @@ fn a_press_is_read_once_while_driver_authentication_waits() {
     stand_in(&mut ui);
     stop_clock(&mut ui);
     let (done, waiting) = std::sync::mpsc::channel();
+    let answer = move || done.send(Err("pkexec: dismissed".into())).unwrap();
+    let mut steps = vec![Step::XboxEdges(
+        vec![(control, true), (control, true)],
+        Duration::ZERO,
+    )];
+    let waited = match slow {
+        false => {
+            steps.push(Step::Run(Box::new(answer)));
+            None
+        }
+        true => {
+            let (slowly, waited) = slowly(answer);
+            steps.extend(slowly);
+            Some(waited)
+        }
+    };
     ui.script = Some(Play {
         driver_wait: Some(waiting),
-        steps: [
-            Step::XboxEdges(vec![(control, true), (control, true)], Duration::ZERO),
-            Step::Run(Box::new(move || {
-                done.send(Err("pkexec: dismissed".into())).unwrap()
-            })),
-        ]
-        .into(),
+        steps: steps.into(),
         ..Play::default()
     });
+    let before = config_folder(&ui.path);
+    let asked = Instant::now();
     let said = switch_and_read_back(&mut ui, "xpad").unwrap();
     assert!(said.contains("password prompt was cancelled"), "{said}");
+    assert!(
+        waited.is_none_or(|w| refreshed_while_waiting(&w, asked)),
+        "the session refreshed while it waited"
+    );
+    assert_unchanged(&config_folder(&ui.path), &before, "nothing saved");
     assert_eq!(
         ui.output.as_ref().unwrap().recorded,
         [
@@ -20209,6 +20232,44 @@ fn the_status_refresh_reads_prompts_and_creates_no_folder() {
     assert!(ui.status_at.elapsed() < STATUS_EVERY, "the refresh ran");
     assert_unchanged(&Folder::of(&dir), &before, "nothing created");
     assert!(ui.prompt_names.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 53: Dictation health whose check answers slowly: the session refreshes its status
+/// while the screen waits (ticket 51's bug hid there), and the screen still shows the answer,
+/// saves nothing and starts nothing.
+#[test]
+fn dictation_health_waits_on_a_slow_check_and_changes_nothing() {
+    let (dir, mut ui, ran, _) = configure_session("dictation-health-slow");
+    let path = dir.join("mappings.tsv");
+    let (send, answer) = std::sync::mpsc::channel();
+    let mut answer = Some(answer);
+    ui.dictation.health = Box::new(move |_| answer.take().expect("one check"));
+    let line = "Dictation app: Wispr Flow (running)";
+    let ([wait, seen, answer], waited) = slowly(move || send.send(vec![line.into()]).unwrap());
+    ui.script = Some(Play {
+        size: Some((120, 30)),
+        steps: [wait, seen, answer, Step::Key(Key::Escape)].into(),
+        ..Default::default()
+    });
+    let before = Folder::of(&dir);
+    let asked = Instant::now();
+    setting(&mut ui, &path, 22).unwrap();
+    let screens = ui.script.take().unwrap().screens;
+    assert!(
+        refreshed_while_waiting(&waited, asked),
+        "the session refreshed while it waited"
+    );
+    assert!(
+        screens.iter().any(|s| s.contains("Checking…")),
+        "{screens:?}"
+    );
+    assert!(screens.last().unwrap().contains(line), "{screens:?}");
+    assert_unchanged(&Folder::of(&dir), &before, "nothing saved");
+    assert!(
+        ran.try_iter().next().is_none() && !ui.dictation.pending(),
+        "nothing started"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -29882,6 +29943,9 @@ pub(super) enum Step {
     /// v7.9 ticket 233: the open MIDI input delivers these messages (a knob turned), as
     /// `tick` reads them into a Learn page's capture; a lost input delivers none.
     Midi(Vec<[u8; 3]>),
+    /// v9 ticket 53: notes when the session last refreshed its status, as this step is read
+    /// (its key read has just ticked).
+    StatusAt(Waited),
 }
 #[derive(Default)]
 pub(super) struct Play {
@@ -29984,6 +30048,10 @@ impl Terminal {
                 self.test_now = Some(self.now() + time);
                 Ok(None)
             }
+            Step::StatusAt(seen) => {
+                seen.set(Some(self.status_at));
+                Ok(None)
+            }
             Step::MidiLost => {
                 self.script.as_mut().unwrap().midi_gone = true;
                 self.input_lost("MIDI input: device disconnected".into());
@@ -30025,6 +30093,26 @@ impl Terminal {
 }
 /// A running session on Program 1 with a recording keyboard: pads A (Output mute),
 /// B (Down), C (Enter) and D (Shift, held).
+/// v9 ticket 53: a waiting screen's answer, slowly: just over `STATUS_EVERY` of real time
+/// passes first, so the session's own status refresh runs while the screen waits (a fake that
+/// answers at once ran that path only on a slow CI runner, which hid ticket 51's bug). Its
+/// steps go where the screen reads its next key; `answer` gives the answer. The `Waited` notes
+/// the session's last refresh just before the answer.
+fn slowly(answer: impl FnOnce() + 'static) -> ([Step; 3], Waited) {
+    let seen = Waited::default();
+    let steps = [
+        Step::Sleep(STATUS_EVERY + Duration::from_millis(50)),
+        Step::StatusAt(seen.clone()),
+        Step::Run(Box::new(answer)),
+    ];
+    (steps, seen)
+}
+type Waited = std::rc::Rc<std::cell::Cell<Option<Instant>>>;
+/// Whether the session's status refresh ran while the slow answer was awaited: after `asked`
+/// plus one `STATUS_EVERY`, and before the answer was given.
+fn refreshed_while_waiting(waited: &Waited, asked: Instant) -> bool {
+    waited.get().is_some_and(|at| at >= asked + STATUS_EVERY)
+}
 fn configure_session(
     name: &str,
 ) -> (
@@ -32341,6 +32429,77 @@ fn a_press_asks_for_the_pin_types_the_password_and_then_needs_one_press() {
     until_notice(&mut ui, "doesn't say whether the screen is locked");
     ui.script.as_mut().unwrap().locked = Some(false);
     pin_asked(&mut ui, "after an unknown lock");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 53: 8 System › Saved passwords › Set or change the PIN, with a password store that
+/// answers slowly: "Waiting for the password store" shows, the session refreshes meanwhile,
+/// and leaving at the PIN saves nothing, types nothing and keeps the PIN.
+#[test]
+fn the_password_store_waits_slowly_and_changes_nothing() {
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::{Arc, Mutex};
+    use vibeconsole_core::passwords::{self as saved, Store};
+    /// Its first read waits until the script lets it go, then says it has read.
+    struct Held(Arc<dyn Store>, Mutex<Option<(Receiver<()>, Sender<()>)>>);
+    impl Store for Held {
+        fn get(&self, key: &str) -> Result<Option<String>> {
+            let held = self.1.lock().unwrap().take();
+            if let Some((go, _)) = &held {
+                let _ = go.recv();
+            }
+            let read = self.0.get(key);
+            drop(held); // its sender: the read is done
+            read
+        }
+        fn set(&self, key: &str, value: &str) -> Result<()> {
+            self.0.set(key, value)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.0.delete(key)
+        }
+    }
+    let (dir, mut ui, _clock) = password_session("password-slow");
+    let path = ui.path.clone();
+    let typed_before = recorded(&ui);
+    let store = ui.passwords.store.clone();
+    let (go, held) = channel();
+    let (read, done) = channel::<()>();
+    ui.passwords.store = Arc::new(Held(store.clone(), Mutex::new(Some((held, read)))));
+    // Set or change the PIN (login, New, Move, then it); the PIN page: Esc; the menu: Esc.
+    // The release waits until the store has read; its answer is sent right after, and the
+    // spare sleeps (no key) cover that moment.
+    let mut steps = [Key::Down, Key::Down, Key::Down, Key::Enter]
+        .map(Step::Key)
+        .into_iter()
+        .collect::<Vec<_>>();
+    let (slowly, waited) = slowly(move || {
+        go.send(()).unwrap();
+        let _ = done.recv(); // ends when the read is done
+    });
+    steps.extend(slowly);
+    steps.extend((0..3).map(|_| Step::Sleep(Duration::from_millis(100))));
+    steps.extend([Step::Key(Key::Escape), Step::Key(Key::Escape)]);
+    let play = ui.script.as_mut().unwrap();
+    play.steps = steps.into();
+    let before = config_folder(&path);
+    let asked = Instant::now();
+    setting(&mut ui, &path, 21).unwrap();
+    let play = ui.script.as_mut().unwrap();
+    assert!(play.steps.is_empty(), "steps left: {}", play.steps.len());
+    let screens = play.screens.join("\n----\n");
+    assert!(
+        screens.contains("Waiting for the password store"),
+        "{screens}"
+    );
+    assert!(screens.contains("Your PIN now"), "{screens}");
+    assert!(
+        refreshed_while_waiting(&waited, asked),
+        "the session refreshed while it waited"
+    );
+    assert_unchanged(&config_folder(&path), &before, "nothing saved");
+    assert_eq!(recorded(&ui), typed_before, "nothing typed");
+    assert!(saved::check_pin(&*store, &pin_text([0, 1, 2, 3, 0, 1]), saved::unix_now()).is_ok());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
