@@ -896,6 +896,10 @@ struct Terminal {
     pointer_moving: bool,
     /// v7.7 ticket 204: why output was last paused (a key, a click, an event; never prompt text).
     pause_cause: Option<PauseCause>,
+    /// v7.7 ticket 224: where the login service keeps its run state for `startup-status`
+    /// (None in every other session), and the state last written there.
+    run_state_file: Option<PathBuf>,
+    stated: String,
     /// v7.7 ticket 269: why the pads wait while the program is unverified (ticket 253's
     /// recovery, or why detection can't run), kept apart from later notices.
     waiting: String,
@@ -1153,6 +1157,20 @@ impl Terminal {
                 format!("paused: {why}")
             }
         }
+    }
+    /// v7.7 ticket 224: `state` to the service's run-state file, only when it changed.
+    fn write_state(&mut self, state: String) {
+        let Some(file) = self
+            .run_state_file
+            .as_ref()
+            .filter(|_| state != self.stated)
+        else {
+            return;
+        };
+        if let Err(error) = write_run_state(file, &state) {
+            eprintln!("run state not written for startup-status: {error}");
+        }
+        self.stated = state;
     }
     /// v7.7 ticket 203: a terminal run leaves its status changes in the journal, as the login
     /// service does: run state, program, notice and error, one line per change. Notices and
@@ -2409,6 +2427,8 @@ impl Terminal {
             rgb_step: (None, Instant::now()),
             pointer_moving: false,
             pause_cause: None,
+            run_state_file: None,
+            stated: String::new(),
             waiting: String::new(),
             xbox_notice: String::new(),
             quit_note: String::new(),
@@ -6388,9 +6408,16 @@ impl Terminal {
     ) -> Result<bool> {
         // v9 ticket 04: the session clock, so a test runs the real timings on test time.
         let deadline = self.clock.now() + window;
+        let most = (window.as_millis())
+            .div_ceil(every.as_millis().max(1))
+            .max(1);
         let mut tries = 0;
         loop {
             tries += 1;
+            // v9 ticket 64: the service's main loop, which writes the state, starts after this.
+            if self.dictation.start_enabled() {
+                self.write_state(format!("paused: trying Wispr Flow, try {tries} of {most}"));
+            }
             let mut error = match attempt(self) {
                 Ok(()) => return Ok(true),
                 Err(error) => error,
@@ -25579,6 +25606,8 @@ pub fn daemon(path: &Path, current: Vec<Mapping>) -> Result<()> {
     ui.use_device(&config, &current)?;
     ui.open_gamepad();
     ui.follow_apps = true;
+    // v7.7 ticket 224: the run state for `startup-status`, written on each change.
+    ui.run_state_file = crate::status::state_dir().ok().map(|d| d.join(RUN_STATE));
     let flow_ready = ui.retry_flow_startup(
         Duration::from_secs(5),
         Duration::from_secs(60),
@@ -25593,9 +25622,6 @@ pub fn daemon(path: &Path, current: Vec<Mapping>) -> Result<()> {
     }
     ui.at_menu = true;
     let mut previous = String::new();
-    // v7.7 ticket 224: the run state for `startup-status`, written on each change.
-    let state_file = crate::status::state_dir().map(|d| d.join(RUN_STATE));
-    let mut stated = String::new();
     // v7.8 ticket 27: a watcher that couldn't start goes to the journal once.
     let mut watcher_noted = false;
     while !ui.stop.load(Ordering::Relaxed) {
@@ -25628,15 +25654,7 @@ pub fn daemon(path: &Path, current: Vec<Mapping>) -> Result<()> {
             eprintln!("{status}");
             previous = status;
         }
-        let state = ui.run_state();
-        if state != stated {
-            if let Ok(file) = &state_file
-                && let Err(error) = write_run_state(file, &state)
-            {
-                eprintln!("run state not written for startup-status: {error}");
-            }
-            stated = state;
-        }
+        ui.write_state(ui.run_state());
         // v7.8 ticket 27: a MIDI or Xbox event ends the wait at once; else the next turn in 20 ms.
         crate::wake::wait(Duration::from_millis(20));
         if let (false, Some(why)) = (watcher_noted, crate::wake::watcher_error()) {
@@ -25644,7 +25662,7 @@ pub fn daemon(path: &Path, current: Vec<Mapping>) -> Result<()> {
             watcher_noted = true;
         }
     }
-    if let Ok(file) = &state_file {
+    if let Some(file) = &ui.run_state_file {
         let _ = std::fs::remove_file(file); // stopped: nothing to report
     }
     ui.pause(PauseCause::ServiceStopped)

@@ -19843,6 +19843,58 @@ fn pause_and_resume_rewrite_the_run_state_file_with_the_cause() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v9 ticket 64: while the service retries Flow, the run-state file names the try; then it
+/// says running, or paused with the stage. Another session (no file) writes none.
+#[test]
+fn a_flow_retry_writes_its_try_to_the_run_state_file() {
+    let (dir, mut ui, _ran, _) = configure_session("run-state-retry");
+    stop_clock(&mut ui);
+    let file = dir.join("state").join(RUN_STATE);
+    let read = || std::fs::read_to_string(&file).unwrap();
+    let (every, window) = (Duration::from_secs(5), Duration::from_secs(60));
+    let retry = |ui: &mut Terminal, works_at: usize| {
+        let mut seen = Vec::new();
+        let ready = ui.retry_flow_startup(every, window, |_| {
+            seen.push(std::fs::read_to_string(&file).unwrap_or_default());
+            match seen.len() == works_at {
+                true => Ok(()),
+                false => Err("Flow launch request: no portal".into()),
+            }
+        });
+        (ready.unwrap(), seen)
+    };
+    ui.pause(PauseCause::FlowRepair).unwrap();
+    assert_eq!(retry(&mut ui, 1), (true, vec![String::new()]));
+    assert!(!file.exists(), "only the service keeps the file");
+
+    ui.run_state_file = Some(file.clone());
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "running (Program 1 verified)\n").unwrap(); // the last run's
+    let (ready, seen) = retry(&mut ui, 4);
+    assert!(ready);
+    assert_eq!(seen[0], "paused: trying Wispr Flow, try 1 of 12\n");
+    assert_eq!(seen[2], "paused: trying Wispr Flow, try 3 of 12\n");
+    // As the service goes on after a working try.
+    ui.wanted_run = true;
+    ui.suspended = false;
+    ui.write_state(ui.run_state());
+    assert_eq!(read(), "running (Program 1 verified)\n");
+
+    let (ready, seen) = retry(&mut ui, 0);
+    assert!(!ready);
+    assert_eq!(seen.len(), 12);
+    assert_eq!(seen[11], "paused: trying Wispr Flow, try 12 of 12\n");
+    ui.write_state(ui.run_state());
+    let state = read();
+    assert!(
+        state.starts_with("paused: ")
+            && state.contains("failed after 12 tries: Flow launch request: no portal"),
+        "{state}"
+    );
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.7 ticket 241, as the service: Flow can't hear after a resume → one repair starts
 /// through the normal path; it fails too → resumed again, the note kept, no second
 /// repair; a later success clears the note. A failed check (unknown) starts none.
