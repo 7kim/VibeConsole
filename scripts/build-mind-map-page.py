@@ -239,6 +239,7 @@ def page(text, commit):
         )
 
     return f"""<title>VibeConsole Mind Map</title>
+<meta name="claude:search" content="A mind map of a controller-mapping terminal app: its tabs, devices and action families drawn as a branching tree, with gaps found in the code marked in orange. A dot grid shows which kinds of control can use which families, and cards list each family's actions. Also a feature map or site map.">
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap">
 <style>

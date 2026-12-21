@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 mod linux;
 pub(crate) use linux::start_or_repair;
 pub use linux::{
-    READY_AS_IS, check_quit, doctor, hears, installed, ready_as_is, running, shortcuts,
+    READY_AS_IS, blocks, check_quit, health, hears, installed, ready_as_is, running, shortcuts,
 };
 
 /// How long Flow may take to stop, and then to be ready.
@@ -38,14 +38,18 @@ pub fn repair(
     check_quit: impl FnOnce() -> Result<()>,
     mut step: impl FnMut(Step) -> Result<bool>,
 ) -> Result<()> {
+    let mut stage = Stage::Discovery;
     let result = (|| -> Result<()> {
         if running? {
             check_quit()?;
+            stage = Stage::Shutdown;
             step(Step::Quit).map_err(|e| format!("Flow graceful quit request: {e}"))?;
             wait_until(limit, cancelled, || step(Step::Stopped))
                 .map_err(|e| format!("Flow wait for app/helper exit: {e}"))?;
         }
+        stage = Stage::Launch;
         step(Step::Launch).map_err(|e| format!("Flow launch request: {e}"))?;
+        stage = Stage::Helper;
         wait_until(limit, cancelled, || step(Step::Ready))
             .map_err(|e| format!("Flow helper readiness: {e}"))?;
         Ok(())
@@ -55,8 +59,44 @@ pub fn repair(
         if e.contains(DEFERRED) {
             return e.into();
         }
-        format!("{e}. Manual recovery: fully Quit Wispr Flow from its tray; keep VibeConsole's keyboard ready; reopen Wispr Flow; test your Flow push-to-talk key; then select Run. No forced stop or settings reset was attempted.").into()
+        let (name, recovery) = stage.said();
+        format!("{e}. Stage: {name}. Recovery: {recovery} No forced stop or settings reset was attempted.").into()
     })
+}
+/// v9 ticket 05: where a repair stopped. Whether Flow registered its shortcut can't be seen, so
+/// a repair that ends ready still says dictation is unverified.
+#[derive(Clone, Copy)]
+enum Stage {
+    /// Which Flow is installed and runs.
+    Discovery,
+    /// The running Flow's quit and exit.
+    Shutdown,
+    Launch,
+    /// The opened Flow's helper.
+    Helper,
+}
+impl Stage {
+    /// Its name, and the one thing to do about it.
+    fn said(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Discovery => (
+                "discovery",
+                "open 8 System › Dictation health to see which Wispr Flow was found, then retry; nothing was quit.",
+            ),
+            Self::Shutdown => (
+                "shutdown",
+                "quit Wispr Flow from its tray icon, wait until it has closed, then select Start or repair Wispr Flow.",
+            ),
+            Self::Launch => (
+                "launch",
+                "open Wispr Flow from the app grid, then select Run.",
+            ),
+            Self::Helper => (
+                "helper startup",
+                "wait a few seconds; if 8 System › Dictation health still finds no Flow helper, quit Flow from its tray, reopen it, then select Run.",
+            ),
+        }
+    }
 }
 fn wait_until(
     limit: Duration,
@@ -127,6 +167,21 @@ impl Shortcuts {
             )),
             Self::Portal(Ok(approved)) => approved.compare(keys),
         }
+    }
+}
+/// doctor's line for the saved push-to-talk shortcut `keys`, as the desktop takes it: a
+/// `Problem · ` when Flow can't hear it, None when nothing need be said.
+pub fn shortcut_line(desktop: &Shortcuts, keys: &[String]) -> Option<String> {
+    let keys_shown = keys.join("+");
+    match desktop.verdict(keys) {
+        Verdict::Bad(why, _) => Some(format!("Problem · Flow shortcut: {why}")),
+        Verdict::Unverified(why) => {
+            Some(format!("Flow shortcut {keys_shown}: not verified: {why}"))
+        }
+        Verdict::Fine if matches!(desktop, Shortcuts::Portal(_)) => Some(format!(
+            "Flow shortcut {keys_shown}: the desktop approved it for Flow's push-to-talk"
+        )),
+        Verdict::Fine => None,
     }
 }
 /// See [`Shortcuts::verdict`].
@@ -457,7 +512,18 @@ mod tests {
             let (result, steps) = run(Ok(true), bad, cancel);
             let error = result.unwrap_err();
             assert!(error.starts_with(starts), "{error}");
-            assert!(error.contains(" Manual recovery: fully Quit"), "{error}");
+            // v9 ticket 05: the stage by name, and its one recovery, which closes no other app.
+            let (stage, recovery) = match done {
+                1 | 2 => ("shutdown", "quit Wispr Flow from its tray icon"),
+                3 => ("launch", "open Wispr Flow from the app grid"),
+                _ => (
+                    "helper startup",
+                    "wait a few seconds; if 8 System › Dictation health",
+                ),
+            };
+            let said = format!("Stage: {stage}. Recovery: {recovery}");
+            assert!(error.contains(&said), "{error}");
+            assert_eq!(error.matches("Recovery:").count(), 1, "{error}");
             assert_eq!(steps, all[..done], "{error}");
             // The same when Flow wasn't running: only the launch and its wait.
             if done > 2 {
@@ -467,7 +533,9 @@ mod tests {
             }
         }
         let (result, steps) = run(Err("not installed".into()), None, None);
-        assert!(result.unwrap_err().starts_with("not installed. Manual"));
+        let error = result.unwrap_err();
+        let said = "not installed. Stage: discovery. Recovery: open 8 System › Dictation health";
+        assert!(error.starts_with(said), "{error}");
         assert!(steps.is_empty());
     }
 }

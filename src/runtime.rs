@@ -1400,13 +1400,7 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
                 std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()
             ));
-            out.push(match vibeconsole_core::uinput::check(Path::new("/")) {
-                None => "uinput read/write: ready (no keyboard created)".to_string(),
-                Some(access) => format!(
-                    "uinput permission/device failure: {}; fix it in 8 System › Problems",
-                    access.explain()
-                ),
-            });
+            out.push(uinput_line());
             let akai_port = crate::input_port();
             let akai = akai_port.is_ok();
             out.push(midi_line(akai_port));
@@ -1444,28 +1438,8 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
             {
                 out.push(format!("Flow: {}", text.trim()));
             }
-            // v7.9 ticket 106: the app Hold to talk drives, and whether it's running.
             if let Ok(config) = config {
-                // v7.9 ticket 109: a D-Bus app runs (and listens) when it owns its bus name.
-                let running = match config.dictation.bus() {
-                    Some(app) => crate::actions::bus_owner(app.bus, crate::gamepad::run_program())
-                        .map(|owner| owner.is_some()),
-                    None if config.dictation == crate::mappings::Dictation::Handy => {
-                        crate::actions::handy_running()
-                    }
-                    None => crate::flow::running(),
-                };
-                out.push(dictation_line(config.dictation, running));
-                // Which Flow launcher VibeConsole starts (the running Flow's, else the AppImage first).
-                if config.dictation.repairable() {
-                    out.push(crate::flow::doctor());
-                    // wispr-flow tickets 03, 08: a saved shortcut Flow can't hear here.
-                    let keys = &config.flow_shortcut;
-                    if !keys.is_empty() {
-                        let desktop = crate::flow::shortcuts(&mut *crate::gamepad::run_program());
-                        out.extend(flow_shortcut_line(&desktop, keys));
-                    }
-                }
+                out.extend(dictation_lines(&config).into_iter().map(|(line, _)| line));
             }
             // v7.7 ticket 192: each light's probe, then its switch in Status light patterns.
             let mut found: Vec<std::result::Result<String, String>> = Vec::new();
@@ -1980,19 +1954,58 @@ fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> S
 }
 
 /// wispr-flow tickets 03, 08: what `doctor` says of the saved push-to-talk shortcut.
-fn flow_shortcut_line(desktop: &crate::flow::Shortcuts, keys: &[String]) -> Option<String> {
-    use crate::flow::{Shortcuts, Verdict};
-    let keys_shown = keys.join("+");
-    match desktop.verdict(keys) {
-        Verdict::Bad(why, _) => Some(format!("Problem · Flow shortcut: {why}")),
-        Verdict::Unverified(why) => {
-            Some(format!("Flow shortcut {keys_shown}: not verified: {why}"))
-        }
-        Verdict::Fine if matches!(desktop, Shortcuts::Portal(_)) => Some(format!(
-            "Flow shortcut {keys_shown}: the desktop approved it for Flow's push-to-talk"
-        )),
-        Verdict::Fine => None,
+/// Whether VibeConsole may create its keyboard (opened only, none created).
+fn uinput_line() -> String {
+    match vibeconsole_core::uinput::check(Path::new("/")) {
+        None => "uinput read/write: ready (no keyboard created)".to_string(),
+        Some(access) => format!(
+            "uinput permission/device failure: {}; fix it in 8 System › Problems",
+            access.explain()
+        ),
     }
+}
+/// v7.9 ticket 106: the app Hold to talk drives, and whether it runs; for Wispr Flow, what
+/// `flow::health` finds (wispr-flow tickets 03, 08; v9 ticket 05). Read only. Each line
+/// comes with whether it stops dictation working as it is.
+fn dictation_lines(config: &crate::mappings::Config) -> Vec<(String, bool)> {
+    // v7.9 ticket 109: a D-Bus app runs (and listens) when it owns its bus name.
+    let running = match config.dictation.bus() {
+        Some(app) => {
+            crate::actions::bus_owner(app.bus, crate::gamepad::run_program()).map(|o| o.is_some())
+        }
+        None if config.dictation == crate::mappings::Dictation::Handy => {
+            crate::actions::handy_running()
+        }
+        None => crate::flow::running(),
+    };
+    // Not running stops Hold to talk; unknown is said as unknown, not as stopped.
+    let stops = matches!(running, Ok(false));
+    let mut out = vec![(dictation_line(config.dictation, running), stops)];
+    if config.dictation.repairable() {
+        let run = &mut *crate::gamepad::run_program();
+        let health = crate::flow::health(&config.flow_shortcut, run);
+        out.extend(
+            health
+                .into_iter()
+                .map(|line| (line.clone(), crate::flow::blocks(&line))),
+        );
+    }
+    out
+}
+/// v9 ticket 05: 8 System › Hold to talk › Dictation health's lines: doctor's own words, with
+/// whether VibeConsole's keyboard can be made; each that stops dictation is a `Problem · `.
+#[cfg_attr(test, allow(dead_code))] // tests fake it (`Dictation::fake_health`)
+pub fn dictation_health(config: &crate::mappings::Config) -> Vec<String> {
+    let uinput = vibeconsole_core::uinput::check(Path::new("/")).is_some();
+    let lines = [vec![(uinput_line(), uinput)], dictation_lines(config)].concat();
+    (lines.into_iter())
+        .map(
+            |(line, stops)| match stops && !line.starts_with("Problem · ") {
+                true => format!("Problem · {line}"),
+                false => line,
+            },
+        )
+        .collect()
 }
 /// v7.9 ticket 106: doctor's line for the app Hold to talk drives.
 fn dictation_line(app: crate::mappings::Dictation, running: Result<bool>) -> String {
@@ -2030,24 +2043,25 @@ mod tests {
                 remapped: false,
             }))
         };
-        let line = flow_shortcut_line(&portal(&["Ctrl", "Space"]), &keys).unwrap();
+        let line = crate::flow::shortcut_line(&portal(&["Ctrl", "Space"]), &keys).unwrap();
         let short = checklist(&[line], &None, Ok(&[])).join("\n");
         assert!(
             short.contains("Flow shortcut") && short.contains("regular key"),
             "{short}"
         );
-        let unknown = flow_shortcut_line(&Shortcuts::Unknown("no portal".into()), &keys).unwrap();
+        let unknown =
+            crate::flow::shortcut_line(&Shortcuts::Unknown("no portal".into()), &keys).unwrap();
         assert!(unknown.contains("not verified") && unknown.contains("no portal"));
-        assert_eq!(flow_shortcut_line(&Shortcuts::Any, &keys), None);
+        assert_eq!(crate::flow::shortcut_line(&Shortcuts::Any, &keys), None);
         // wispr-flow ticket 08: a valid one the desktop didn't approve, and one it did.
         let keys = ["Alt".to_owned(), "Space".into()];
-        let line = flow_shortcut_line(&portal(&["Ctrl", "Space"]), &keys).unwrap();
+        let line = crate::flow::shortcut_line(&portal(&["Ctrl", "Space"]), &keys).unwrap();
         let short = checklist(&[line], &None, Ok(&[])).join("\n");
         assert!(
             short.contains("holds Alt+Space") && short.contains("approved Ctrl+Space"),
             "{short}"
         );
-        let same = flow_shortcut_line(&portal(&["Alt", "Space"]), &keys).unwrap();
+        let same = crate::flow::shortcut_line(&portal(&["Alt", "Space"]), &keys).unwrap();
         assert!(
             same.contains("Alt+Space: the desktop approved it"),
             "{same}"

@@ -4508,7 +4508,12 @@ fn a_walk_of_the_tabs_opens_every_old_command_and_settings_row() {
     let mut expected = commands
         .into_iter()
         .chain(settings)
-        .chain([ADD_BUTTON_DEVICE, REMOVE_BUTTON_DEVICE, PASSWORDS])
+        .chain([
+            ADD_BUTTON_DEVICE,
+            REMOVE_BUTTON_DEVICE,
+            PASSWORDS,
+            DICTATION_HEALTH,
+        ])
         .chain(lists)
         .collect::<Vec<_>>();
     expected.sort();
@@ -5067,7 +5072,7 @@ fn system_tab_has_a_hold_to_talk_section() {
     };
     let talk = at("── Hold to talk");
     let flow = at("── Wispr Flow");
-    let [app, shortcut] = [talk + 1, talk + 2];
+    let [app, shortcut, health] = [talk + 1, talk + 2, talk + 3];
     assert!(
         rows[app].0.contains("Dictation app · Wispr Flow"),
         "{rows:?}"
@@ -5085,6 +5090,7 @@ fn system_tab_has_a_hold_to_talk_section() {
     for (row, menu) in [
         (app, "Dictation app: Wispr Flow"),
         (shortcut, "Push-to-talk shortcut: none recorded"),
+        (health, "Dictation health\n"), // v9 ticket 05
     ] {
         let mut script = Script {
             keys: [Key::Escape].into(),
@@ -18660,13 +18666,30 @@ fn a_failed_flow_step_leaves_keys_released_and_says_what_to_do_by_hand() {
         ),
         (Step::Launch, "Flow launch request: refused"),
         (Step::Ready, "Flow helper readiness: Flow stage timed out"),
+        // v9 ticket 05: found nothing to repair (Quit marks it, as no step is asked).
+        (Step::Quit, "multiple Flow owners"),
     ] {
         let (dir, mut ui, _ran, [_, _, _, shift]) = configure_session("flow-failed-step");
         ui.terminal_run = true;
+        ui.dictation.set_marker(dir.join("flow-note"));
+        let saved = |dir: &Path| {
+            let mut files = std::fs::read_dir(dir).unwrap();
+            let mut files = (files.by_ref().flatten())
+                .filter(|f| f.file_name() != "flow-note")
+                .map(|f| (f.file_name(), std::fs::read(f.path()).unwrap()))
+                .collect::<Vec<_>>();
+            files.sort();
+            files
+        };
+        let before = saved(&dir);
         ui.actions = crate::actions::Dispatcher::with(move |_, _, cancelled| {
             let limit = Duration::from_millis(1);
+            let found = match why.starts_with("multiple") {
+                true => Err(why.into()),
+                false => Ok(true),
+            };
             crate::flow::repair(
-                Ok(true),
+                found,
                 limit,
                 &|| cancelled(),
                 || Ok(()),
@@ -18692,10 +18715,24 @@ fn a_failed_flow_step_leaves_keys_released_and_says_what_to_do_by_hand() {
         ui.tick().unwrap();
         assert!(!ui.wanted_run, "{why}: output resumed");
         assert!(
-            ui.error.contains(why) && ui.error.contains("Manual recovery: fully Quit"),
+            ui.error.contains(why) && ui.error.contains(". Stage: "),
             "{why}: {}",
             ui.error
         );
+        // v9 ticket 05: nothing saved; doctor's note says what the screen said.
+        assert_eq!(saved(&dir), before, "{why}");
+        let note = ui.dictation.note().unwrap();
+        assert!(ui.error.contains(&note), "{why}: {note}");
+        // A retry that works clears it.
+        ui.actions = crate::actions::Dispatcher::with(|_, _, _| Ok("Flow is ready".into()));
+        ui.begin_flow(None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ui.dictation.pending() {
+            ui.tick().unwrap();
+            assert!(Instant::now() < deadline, "{why}: the retry never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ui.dictation.note(), None, "{why}");
         drop(ui);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -19290,12 +19327,17 @@ fn login_service_retries_flow_startup_until_it_works_or_time_runs_out() {
 /// when the action failed. Nothing is shown for pads with the option off.
 #[test]
 fn status_feedback_follows_sent_running_stopped_and_failed() {
-    assert_eq!(status_word(Some(Phase::Sent), Some(false)), "sent");
-    assert_eq!(status_word(Some(Phase::Done), Some(true)), "running");
-    assert_eq!(status_word(Some(Phase::Done), Some(false)), "stopped"); // exited or server killed
-    assert_eq!(status_word(None, Some(true)), "running"); // started before this session
-    assert_eq!(status_word(Some(Phase::Failed), Some(true)), "failed");
-    assert_eq!(status_word(Some(Phase::Done), None), "unavailable");
+    let [on, off, unknown] = [Ok(Some(true)), Ok(Some(false)), Ok(None)];
+    assert_eq!(status_word(Some(Phase::Sent), Some(&off)), "sent");
+    assert_eq!(status_word(Some(Phase::Done), Some(&on)), "running");
+    assert_eq!(status_word(Some(Phase::Done), Some(&off)), "stopped"); // exited or server killed
+    assert_eq!(status_word(None, Some(&on)), "running"); // started before this session
+    assert_eq!(status_word(Some(Phase::Failed), Some(&on)), "failed");
+    assert_eq!(
+        status_word(Some(Phase::Done), Some(&unknown)),
+        "unavailable"
+    );
+    assert_eq!(status_word(Some(Phase::Done), None), "checking"); // v9 ticket 05
     assert!(crate::actions::pane_alive(true, "1\n0\n"));
     assert!(!crate::actions::pane_alive(true, "1\n")); // remain-on-exit: dead pane
     assert!(!crate::actions::pane_alive(false, "")); // no server or window
@@ -19345,6 +19387,237 @@ fn status_feedback_follows_sent_running_stopped_and_failed() {
             "{lines:?}"
         );
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 05 (wispr-flow 5): an Xbox button's status row on another layer says checking
+/// until a sample of its own action lands: a sample taken for the other layer's action, also
+/// one that lands late, never shows there. A Flow probe that fails says so, not unavailable.
+#[test]
+fn a_layer_change_shows_checking_then_its_own_actions_state() {
+    use std::sync::atomic::AtomicU8;
+    // How the faked Flow answers (0 stopped, 1 running, 2 fails), once GATE is free.
+    static FLOW: AtomicU8 = AtomicU8::new(1);
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let (dir, mut ui, _ran, _) = configure_session("layer-status");
+    let path = dir.join("mappings.tsv");
+    let x = Control::button(2);
+    let mut config = mappings::load_config(&path).unwrap();
+    let wait = crate::actions::Action::Sequence(vec![crate::actions::Step::Wait(100)]);
+    let mut tap = Mapping::new_action(x, mappings::Input::Pad, wait).unwrap();
+    tap.context = mappings::xbox_context(1, 1);
+    tap.status = true;
+    let mut flow =
+        Mapping::new_action(x, mappings::Input::Pad, crate::actions::Action::Flow).unwrap();
+    flow.context = mappings::xbox_context(1, 2);
+    (flow.status, flow.risky) = (true, true);
+    config.mappings.extend([tap, flow]);
+    mappings::save_config(&path, &config).unwrap();
+    stand_in(&mut ui);
+    ui.dictation.fake_running(|| {
+        drop(GATE.lock());
+        match FLOW.load(Ordering::SeqCst) {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err("no /proc".into()),
+        }
+    });
+    let row = |ui: &Terminal| {
+        let lines = ui.status_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        lines[0].clone()
+    };
+    // Probes until the row says `word`.
+    let settles = |ui: &mut Terminal, word: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !row(ui).ends_with(&format!("· {word}")) {
+            ui.probe_status();
+            assert!(Instant::now() < deadline, "never {word}: {}", row(ui));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // Layer 1: a sequence, not running.
+    ui.probe_status();
+    settles(&mut ui, "stopped");
+    let sequence = row(&ui);
+    // Layer 2: Flow, checking at once, and while its probe is held back.
+    let held = GATE.lock().unwrap();
+    ui.set_layer(2).unwrap();
+    assert!(
+        row(&ui).contains("Start or repair Wispr Flow · checking"),
+        "{}",
+        row(&ui)
+    );
+    for _ in 0..5 {
+        ui.probe_status();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(row(&ui).ends_with("· checking"), "{}", row(&ui));
+    // Back on layer 1 before Flow's answer lands: it isn't the sequence's.
+    ui.set_layer(1).unwrap();
+    drop(held);
+    std::thread::sleep(Duration::from_millis(50));
+    ui.probe_status();
+    assert!(!row(&ui).ends_with("· running"), "{}", row(&ui));
+    settles(&mut ui, "stopped");
+    assert_eq!(row(&ui), sequence);
+    ui.set_layer(2).unwrap();
+    settles(&mut ui, "running");
+    FLOW.store(0, Ordering::SeqCst);
+    settles(&mut ui, "stopped");
+    FLOW.store(2, Ordering::SeqCst);
+    settles(
+        &mut ui,
+        "check failed: Flow process probe: no /proc; check the running Flow app and retry",
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 05 (wispr-flow 5): the layer-2 Flow button keeps its one-second hold: a short
+/// press starts nothing, a whole hold starts Flow once, however long it is held after.
+#[test]
+fn the_flow_button_fires_once_after_a_whole_hold_and_never_on_a_short_press() {
+    let (dir, mut ui, ran, _) = configure_session("flow-hold");
+    let path = dir.join("mappings.tsv");
+    let x = Control::button(2);
+    let mut config = mappings::load_config(&path).unwrap();
+    let mut flow =
+        Mapping::new_action(x, mappings::Input::Pad, crate::actions::Action::Flow).unwrap();
+    flow.context = mappings::xbox_context(1, 2);
+    (flow.status, flow.risky) = (true, true);
+    config.mappings.push(flow);
+    mappings::save_config(&path, &config).unwrap();
+    stand_in(&mut ui);
+    let clock = stop_clock(&mut ui);
+    ui.set_layer(2).unwrap();
+    let hold = |ui: &mut Terminal, ms: u64| {
+        xbox(ui, x, true);
+        for _ in 0..ms / 50 {
+            clock.advance(Duration::from_millis(50));
+            ui.tick().unwrap();
+        }
+        xbox(ui, x, false);
+        clock.advance(Duration::from_millis(50));
+        ui.tick().unwrap();
+        std::thread::sleep(Duration::from_millis(50)); // the dispatcher's thread
+        ran.try_iter().collect::<Vec<_>>()
+    };
+    assert_eq!(hold(&mut ui, 400), [], "short press");
+    assert_eq!(hold(&mut ui, 3000), [crate::actions::Action::Flow]);
+    assert_eq!(hold(&mut ui, 300), [], "the next short press");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 05 (wispr-flow 13): 8 System › Hold to talk › Dictation health shows what doctor
+/// says of dictation, readable narrow and wide, unavailable fields named; Refresh and a new
+/// Dictation app read it again; Back leaves. Opening it starts, repairs and saves nothing.
+#[test]
+fn dictation_health_shows_every_field_and_changes_nothing() {
+    use Key::*;
+    let (dir, mut ui, ran, _) = configure_session("dictation-health");
+    let path = dir.join("mappings.tsv");
+    ui.dictation.fake_health(|config| {
+        vec![
+            "uinput read/write: ready (no keyboard created)".into(),
+            format!("Dictation app: {} (running)", config.dictation.name()),
+            "Wispr Flow: /home/me/.local/share/applications/ai.wispr.Flow.desktop · running; portal helper ready; dictation remains unverified; test your Flow shortcut in an editor".into(),
+            "Wispr Flow version: unavailable (file I/O: Flow's db-health.json: No such file or directory)".into(),
+            "Problem · Shortcut clash: Ctrl+Space is also Dictation (anomaly.hex); change one of them".into(),
+        ]
+    });
+    let files = |dir: &Path| {
+        let mut all = (std::fs::read_dir(dir).unwrap().flatten())
+            .map(|f| (f.file_name(), std::fs::read(f.path()).unwrap_or_default()))
+            .collect::<Vec<_>>();
+        all.sort();
+        all
+    };
+    let before = files(&dir);
+    for (width, height) in [(60, 24), (120, 30)] {
+        // Up through every row (a narrow screen scrolls), Refresh on a line, then Back.
+        let mut steps = (0..16).map(|_| Step::Key(Up)).collect::<Vec<_>>();
+        steps.extend([Step::Key(Enter), Step::Key(Escape)]);
+        ui.script = Some(Play {
+            size: Some((width, height)),
+            steps: steps.into(),
+            ..Default::default()
+        });
+        setting(&mut ui, &path, 22).unwrap();
+        let screens = ui.script.take().unwrap().screens;
+        assert_eq!(screens.len(), 18, "{width}: Refresh reads it again");
+        let rows = screens
+            .iter()
+            .flat_map(|s| plain_rows(s))
+            .collect::<Vec<_>>();
+        // The Details pane's side of each row (wide, the Live list is beside it).
+        let inside = (rows.iter()).map(|r| r.rsplit("││").next().unwrap().trim_matches(['│', ' ']));
+        let flat = inside.collect::<Vec<_>>().join(" ");
+        for said in [
+            "Dictation health",
+            "Not ready: 1 problem below",
+            "Dictation app: Wispr Flow (running)",
+            "dictation remains unverified; test your Flow shortcut in an editor",
+            "Wispr Flow version: unavailable (file I/O: Flow's db-health.json",
+            "Shortcut clash: Ctrl+Space is also Dictation (anomaly.hex)",
+            "Last repair: none in this session",
+        ] {
+            assert!(
+                flat.contains(said),
+                "{width}: {said}:\n{}",
+                plain_rows(&screens[0]).join("\n")
+            );
+        }
+        assert!(
+            rows.iter().all(|l| l.chars().count() <= width),
+            "{width}:\n{}",
+            rows.join("\n")
+        );
+    }
+    assert_eq!(files(&dir), before, "nothing saved");
+    assert!(
+        ran.try_iter().next().is_none() && !ui.dictation.pending(),
+        "nothing started"
+    );
+    // Another Dictation app, picked from the screen: shown at once.
+    ui.script = Some(Play {
+        size: Some((120, 30)),
+        steps: [Down, Enter, Down, Enter, Escape].map(Step::Key).into(),
+        ..Default::default()
+    });
+    setting(&mut ui, &path, 22).unwrap();
+    let screens = ui.script.take().unwrap().screens;
+    let last = screens.last().unwrap();
+    assert!(last.contains("Dictation app: Handy (running)"), "{last}");
+    assert_eq!(
+        mappings::load_config(&path).unwrap().dictation,
+        mappings::Dictation::Handy
+    );
+    // The last repair this session is said, as it ended (Flow again: only it is repaired).
+    let mut config = mappings::load_config(&path).unwrap();
+    config.dictation = mappings::Dictation::Flow;
+    mappings::save_config(&path, &config).unwrap();
+    ui.actions = crate::actions::Dispatcher::with(|_, _, _| {
+        Err("Flow launch request: refused. Stage: launch.".into())
+    });
+    ui.begin_flow(None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ui.dictation.pending() {
+        ui.tick().unwrap();
+        assert!(Instant::now() < deadline, "the repair never ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    ui.script = Some(Play {
+        size: Some((120, 30)),
+        steps: [Step::Key(Escape)].into(),
+        ..Default::default()
+    });
+    setting(&mut ui, &path, 22).unwrap();
+    let screen = &ui.script.take().unwrap().screens[0];
+    assert!(
+        screen.contains("Last repair (this session): failed: ")
+            && screen.contains("Flow launch request: refused. Stage: launch."),
+        "{screen}"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -29947,7 +30220,8 @@ fn reload_takes_in_a_change_made_outside_the_session() {
     // A pad's status from its old action (review of ticket 205: a reassigned pad must
     // not keep it, as in Configure).
     ui.phases.insert(down, Phase::Done);
-    ui.probed.insert(down, Some(true));
+    ui.probed
+        .insert(down, (crate::actions::Action::Flow, Ok(Some(true))));
     // What the row runs (command 25), then the session's resume after it.
     ui.reload_config(&path, &mut current).unwrap();
     assert!(

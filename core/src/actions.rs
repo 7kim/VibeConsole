@@ -2371,7 +2371,7 @@ fn model_name(name: &str) -> bool {
 }
 
 /// Whether the action's observable process runs now (tickets 09–10); None when unknowable.
-/// Sequences are answered by the dispatcher instead.
+/// Sequences are answered by the dispatcher instead, and Flow by the session's dictation.
 /// `agents` are (name, tmux window) pairs.
 pub fn running(action: &Action, agents: &[(String, String)]) -> Option<bool> {
     let window = window_alive;
@@ -2394,7 +2394,6 @@ pub fn running(action: &Action, agents: &[(String, String)]) -> Option<bool> {
                 .filter(|o| o.status.success())?;
             Some(!String::from_utf8_lossy(&output.stdout).contains("'none'"))
         }
-        Action::Flow => crate::flow::running().ok(),
         _ => None,
     }
 }

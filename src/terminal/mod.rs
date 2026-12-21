@@ -498,6 +498,10 @@ trait Host {
     fn flow_shortcuts(&mut self) -> crate::flow::Shortcuts {
         crate::flow::Shortcuts::Unknown("unavailable here".into())
     }
+    /// v9 ticket 05: what doctor says of dictation with `config`, read now (read only).
+    fn dictation_health(&mut self, _config: &mappings::Config) -> Vec<String> {
+        vec!["Dictation health: unavailable here".into()]
+    }
     fn orca_workspace_probe(&mut self, args: &[&str; 9]) -> OrcaWorkspaceProbe {
         let answer = orca_workspace_answer(self.run(args));
         Box::new(move || answer)
@@ -695,8 +699,12 @@ enum VoicePhase {
     Released,
 }
 
+/// v9 ticket 05: whether a status pad's action runs: `Ok(None)` can't be known, `Err` the
+/// probe failed, and why.
+type Sample = std::result::Result<Option<bool>, String>;
 struct StatusProbe {
-    mappings: BTreeMap<Control, Option<bool>>,
+    /// Each with the action it was taken for: a layer change may have given the control another.
+    mappings: BTreeMap<Control, (crate::actions::Action, Sample)>,
     speakers: Option<std::result::Result<crate::keyboard::RgbKeyboards, String>>,
 }
 
@@ -844,7 +852,7 @@ struct Terminal {
     dictation: Dictation,
     /// Status-feedback pads: what the last press did, and the derived running state.
     phases: BTreeMap<Control, Phase>,
-    probed: BTreeMap<Control, Option<bool>>,
+    probed: BTreeMap<Control, (crate::actions::Action, Sample)>,
     /// v7 ticket 54: the Xbox layout's status buttons on the current layer and profile.
     xbox_status: Vec<Mapping>,
     /// A background status probe in flight: tmux/gdbus/proc never block the session loop.
@@ -2570,8 +2578,13 @@ impl Terminal {
         let sequences = pads
             .iter()
             .filter(|(_, action)| matches!(action, crate::actions::Action::Sequence(_)))
-            .map(|(pad, action)| (*pad, Some(self.actions.sequence_running(action))))
+            .map(|(pad, action)| {
+                let running = Ok(Some(self.actions.sequence_running(action)));
+                (*pad, (action.clone(), running))
+            })
             .collect::<BTreeMap<_, _>>();
+        // v9 ticket 05: Flow is asked as the dictation asks it, so a failure keeps its words.
+        let flow = self.dictation.running_probe();
         let agents = self
             .agent_states
             .iter()
@@ -2581,9 +2594,13 @@ impl Terminal {
         std::thread::spawn(move || {
             let mut probed = sequences;
             for (pad, action) in pads {
-                probed
-                    .entry(pad)
-                    .or_insert_with(|| crate::actions::running(&action, &agents));
+                probed.entry(pad).or_insert_with(|| {
+                    let sample = match action {
+                        crate::actions::Action::Flow => flow().map(Some).map_err(|e| e.to_string()),
+                        _ => Ok(crate::actions::running(&action, &agents)),
+                    };
+                    (action, sample)
+                });
             }
             let speakers = speakers_on.then(|| {
                 let (_, label, model) = crate::status::ACCESSORIES[0];
@@ -2610,6 +2627,12 @@ impl Terminal {
             .chain(&self.xbox_status)
             .filter(|m| m.status)
     }
+    /// v9 ticket 05: the last sample of `m`'s own action; None until one lands.
+    fn sample(&self, m: &Mapping) -> Option<&Sample> {
+        (self.probed.get(&m.control))
+            .filter(|(action, _)| *action == m.action)
+            .map(|(_, sample)| sample)
+    }
     fn refresh_xbox_status(&mut self) {
         let layout = self.xbox_layout().unwrap_or_default();
         if let Some(pad) = &mut self.gamepad {
@@ -2623,8 +2646,7 @@ impl Terminal {
         let now = Instant::now();
         self.status_mappings()
             .map(|m| {
-                let probed = self.probed.get(&m.control).copied().flatten();
-                let word = status_word(self.phases.get(&m.control).copied(), probed);
+                let word = status_word(self.phases.get(&m.control).copied(), self.sample(m));
                 let line = format!("{} · {} · {word}", self.name(m.control), m.action_label());
                 let lit = self.pressed.is_some_and(|(control, at)| {
                     control == m.control && now.duration_since(at) < Duration::from_secs(1)
@@ -4314,6 +4336,10 @@ impl Terminal {
                                 }
                             ),
                             Some(SETTING + 16),
+                        ),
+                        one(
+                            "Dictation health · ready or not, what's wrong, the last repair".into(),
+                            Some(DICTATION_HEALTH),
                         ),
                         // v7.8 ticket 25 (developer test 25: it was missing from this pane).
                         head("Sound"),
@@ -6996,7 +7022,7 @@ impl Terminal {
             {
                 '◆'
             }
-            (Some(c), Some(_)) if self.probed.get(&c).copied().flatten() == Some(true) => '▶',
+            (Some(_), Some(m)) if matches!(self.sample(m), Some(Ok(Some(true)))) => '▶',
             (Some(c), Some(m))
                 if m.behavior == mappings::Behavior::Toggle
                     && self.output.as_ref().is_some_and(|o| o.keyboard.active(c)) =>
@@ -8857,6 +8883,7 @@ impl Terminal {
         self.answer = None; // v7.9 ticket 36: a layer change leaves answer mode
         self.layer = layer;
         self.reload_keyboard()?;
+        self.refresh_xbox_status(); // v9 ticket 05: its rows at once, checking until sampled
         if self.passwords.asking() {
             return Ok(()); // v9 ticket 01: "enter your PIN" stays when its layer is let go
         }
@@ -10018,7 +10045,7 @@ impl Terminal {
             };
             if action.flow() {
                 let service = self.service();
-                self.dictation.finished(ok, service);
+                self.dictation.finished(ok, service, &notice);
                 if !ok {
                     self.dictation.mark(Some(&notice));
                 }
@@ -11940,6 +11967,28 @@ impl Host for Terminal {
     fn flow_shortcuts(&mut self) -> crate::flow::Shortcuts {
         (self.dictation.shortcuts)(&mut |args| Host::run(self, args))
     }
+    /// Read on a thread, as status probes are: gsettings and gdbus may take seconds, and the
+    /// session goes on meanwhile (pad events, releases).
+    fn dictation_health(&mut self, config: &mappings::Config) -> Vec<String> {
+        let (health, config) = (self.dictation.health, config.clone());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || drop(sender.send(health(&config))));
+        let mut lines = loop {
+            match receiver.recv_timeout(Duration::from_millis(20)) {
+                Ok(lines) => break lines,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break vec!["Dictation health: unavailable (its check stopped)".into()];
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if let Err(error) = self.tick() {
+                        self.notice = error.to_string();
+                    }
+                }
+            }
+        };
+        lines.push(self.dictation.last_repair());
+        lines
+    }
     fn usage_dir(&self) -> Option<PathBuf> {
         self.usage_dir.clone()
     }
@@ -13657,13 +13706,16 @@ pub(crate) fn orca_live() -> Option<Vec<crate::status::OrcaSession>> {
 
 /// A failed press stays failed until the next press; otherwise the derived state wins, so a
 /// stopped process or killed server never shows a stale "running".
-fn status_word(phase: Option<Phase>, running: Option<bool>) -> &'static str {
-    match (phase, running) {
-        (Some(Phase::Failed), _) => "failed",
-        (_, Some(true)) => "running",
-        (Some(Phase::Sent), _) => "sent",
-        (_, None) => "unavailable",
-        _ => "stopped",
+/// v9 ticket 05: `sample` None is no sample yet (checking), never unavailable.
+fn status_word(phase: Option<Phase>, sample: Option<&Sample>) -> String {
+    match (phase, sample) {
+        (Some(Phase::Failed), _) => "failed".into(),
+        (_, Some(Ok(Some(true)))) => "running".into(),
+        (Some(Phase::Sent), _) => "sent".into(),
+        (_, None) => "checking".into(),
+        (_, Some(Err(why))) => format!("check failed: {why}"),
+        (_, Some(Ok(None))) => "unavailable".into(),
+        _ => "stopped".into(),
     }
 }
 
@@ -14416,6 +14468,7 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
         17 => tmux_app_menu(ui, path),
         18 => dictation_menu(ui, path),
         21 => passwords_menu(ui, path),
+        22 => dictation_health(ui, path),
         _ => presets_menu(ui, path),
     };
     if let Err(error) = result {
@@ -14498,6 +14551,37 @@ fn flow_shortcut_advice(approved: Option<&str>) -> String {
     format!(
         "Set {a} or {b} in Flow (Flow › Settings › Shortcuts), then record the same one in 8 System › Hold to talk › Push-to-talk shortcut."
     )
+}
+/// v9 ticket 05: 8 System › Hold to talk › Dictation health: doctor's dictation lines, read
+/// when it opens, on Refresh and after another Dictation app is picked. Read only: it starts,
+/// repairs and saves nothing itself.
+fn dictation_health(ui: &mut impl Ui, path: &Path) -> Result<()> {
+    loop {
+        let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+        let lines = ui.dictation_health(&config);
+        let problems = lines.iter().filter(|l| l.starts_with("Problem · ")).count();
+        let head = match problems {
+            0 => "Nothing found that stops it. Only a test in an editor shows it types.".to_owned(),
+            1 => "Not ready: 1 problem below, with what to do.".to_owned(),
+            n => format!("Not ready: {n} problems below, each with what to do."),
+        };
+        let lines = (lines.iter())
+            .map(|l| {
+                l.strip_prefix("Problem · ")
+                    .map_or(l.clone(), |p| format!("! {p}"))
+            })
+            .collect::<Vec<_>>();
+        // Rows, so a narrow terminal scrolls them instead of cutting them short.
+        let rows = wrapped_rows(ui, &lines);
+        let actions = strings(&["Refresh", "Dictation app…", "Back"]);
+        let title = format!("Dictation health\n{head}");
+        match choose_at(ui, &title, &[&rows[..], &actions].concat(), rows.len())? {
+            Some(at) if at == rows.len() + 1 => dictation_menu(ui, path)?,
+            Some(at) if at == rows.len() + 2 => return Ok(()),
+            Some(_) => {} // Refresh, or a line: read again
+            None => return Ok(()),
+        }
+    }
 }
 /// v7.9 ticket 106: 8 System › Hold to talk › Dictation app: what Hold to talk drives. Wispr
 /// Flow holds its recorded shortcut; Handy is toggled (`handy --toggle-transcription`) on the
@@ -19970,13 +20054,19 @@ fn fitted_title(ui: &impl Screen, title: &str, options: usize) -> String {
         title.to_owned()
     }
 }
-/// A row is cut at the pane's edge, so a long line goes on over indented rows.
+/// A row is cut at the pane's edge, so a long line goes on over indented rows. Wrapped short
+/// enough for that indent too (v9 ticket 05: a continuation was cut by its last word).
 fn wrapped_rows(ui: &impl Screen, lines: &[String]) -> Vec<String> {
     (lines.iter())
         .flat_map(|line| {
-            let mut parts = crate::screen::wrap(line, ui.width().saturating_sub(9));
-            for part in parts.iter_mut().skip(1) {
-                part.insert_str(0, "    ");
+            let width = ui.width().saturating_sub(9);
+            let mut parts = crate::screen::wrap(line, width);
+            // The rest of the line itself, so a word split at the edge isn't spaced apart.
+            let rest = (parts.first()).and_then(|first| line.strip_prefix(first.as_str()));
+            if let Some(rest) = rest.filter(|_| parts.len() > 1) {
+                parts.truncate(1);
+                let rest = crate::screen::wrap(rest.trim_start(), width.saturating_sub(4));
+                parts.extend(rest.into_iter().map(|part| format!("    {part}")));
             }
             parts
         })
@@ -24716,6 +24806,7 @@ const SETTING: usize = 100;
 const ADD_BUTTON_DEVICE: usize = SETTING + 19;
 const REMOVE_BUTTON_DEVICE: usize = SETTING + 20;
 const PASSWORDS: usize = SETTING + 21; // v9 ticket 01
+const DICTATION_HEALTH: usize = SETTING + 22; // v9 ticket 05
 /// v7.7 ticket 152: tab rows that open one row of an old list, `BASE + n` each; see
 /// [`tab_row`]. A list shows at most `ROWS - 3` items as rows.
 const ROWS: usize = 1000;
@@ -25035,6 +25126,13 @@ const TABS: [(&str, TabRows); 10] = [
                 Some((
                     SETTING + 16,
                     "Wispr Flow's push-to-talk shortcut, recorded once: Hold to talk holds it while its control is held.",
+                )),
+            ),
+            (
+                "Dictation health",
+                Some((
+                    DICTATION_HEALTH,
+                    "Whether dictation is ready, what is wrong and what to do, and how the last Flow repair ended. Opening it changes nothing.",
                 )),
             ),
             ("Sound", None),

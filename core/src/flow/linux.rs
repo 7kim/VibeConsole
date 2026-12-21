@@ -1,6 +1,9 @@
 //! Wispr Flow on Linux: its launchers, its processes (read from `/proc`, never guessed from
 //! names), and whether its helper has VibeConsole's keyboard.
-use super::{Approved, QUIT_LIMIT, Shortcuts, Step, WAIT_LIMIT, guard_quit, repair};
+use super::{
+    Approved, QUIT_LIMIT, Shortcuts, Step, WAIT_LIMIT, guard_quit, normalized, repair,
+    shortcut_line,
+};
 use crate::{
     Result,
     actions::{catalog, dispatch_bytes, launch, my_processes, strings},
@@ -63,9 +66,85 @@ pub fn ready_as_is() -> Result<Option<bool>> {
 fn portal_helper(p: &Procs) -> Option<bool> {
     (p.portal && !p.main.is_empty()).then_some(!p.helper.is_empty())
 }
-/// `doctor`'s Wispr Flow line: the launcher VibeConsole starts, and whether Flow runs.
-pub fn doctor() -> String {
-    doctor_in(Path::new(PROC), launchers())
+/// v9 ticket 05: what doctor and 8 System › Dictation health say of Wispr Flow, given the
+/// push-to-talk shortcut saved in VibeConsole: the launcher it starts and whether Flow runs,
+/// Flow's version, and whether the desktop gives Flow the shortcut and nothing else has it.
+/// Read only: nothing is launched, quit, repaired or rebound.
+pub fn health(saved: &[String], run: Run) -> Vec<String> {
+    // The apps with a visible launcher, by desktop ID: GNOME keeps removed apps' shortcuts.
+    let apps = (catalog().unwrap_or_default().iter())
+        .filter_map(|(_, path)| Some(Path::new(path).file_stem()?.to_str()?.to_owned()))
+        .collect::<Vec<_>>();
+    health_in(
+        Path::new(PROC),
+        launchers(),
+        crate::mappings::config_base(),
+        ["XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP"]
+            .map(|name| std::env::var(name).unwrap_or_default())
+            .each_ref()
+            .map(String::as_str),
+        saved,
+        &apps,
+        run,
+    )
+}
+/// v9 ticket 05: whether a [`health`] line means dictation can't work as it is: a problem, or
+/// a Flow that isn't installed, isn't running, or runs without what takes its shortcut.
+pub fn blocks(line: &str) -> bool {
+    line.starts_with("Problem · ")
+        || (line.strip_prefix("Wispr Flow: "))
+            .is_some_and(|state| !state.ends_with(READY_AS_IS) && !state.ends_with(UNVERIFIED))
+}
+/// Said of a running RPM Flow: its helper reads the keyboard, which can't be seen working.
+const UNVERIFIED: &str = "keyboard capture unverified; test your Flow shortcut in an editor";
+/// `[session, desktop]`: as `XDG_SESSION_TYPE` and `XDG_CURRENT_DESKTOP` give them.
+fn health_in(
+    proc: &Path,
+    launchers: Result<Launchers>,
+    config: Result<PathBuf>,
+    [session, desktop]: [&str; 2],
+    saved: &[String],
+    apps: &[String],
+    run: Run,
+) -> Vec<String> {
+    let launchers = launchers.map_err(|e| e.to_string());
+    let again = || -> Result<Launchers> { Ok(launchers.clone()?) };
+    let config = config.map_err(|e| e.to_string());
+    let mut lines = vec![doctor_in(proc, again())];
+    lines.push(match config.clone().and_then(|c| version(&c)) {
+        Ok(version) => format!("Wispr Flow version: {version} (last launched, as Flow records it)"),
+        Err(why) => format!("Wispr Flow version: unavailable ({why})"),
+    });
+    if saved.is_empty() {
+        lines.push("Problem · Flow shortcut: none recorded, so Hold to talk is refused; record Flow's push-to-talk shortcut in 8 System › Hold to talk › Push-to-talk shortcut".into());
+        return lines;
+    }
+    let list = config.map(|c| c.join(APPROVED));
+    let official =
+        processes(proc).and_then(|p| package(&p, || Ok(again()?.into_iter().flatten().next())));
+    let shortcuts = shortcuts_in(official, session, run, |run| {
+        approved(desktop, &list.clone()?, run)
+    });
+    lines.extend(shortcut_line(&shortcuts, saved));
+    lines.extend(clash_lines(desktop, list, saved, apps, run));
+    lines
+}
+/// Where Flow notes the version it last launched as: information, never a problem by itself.
+const VERSION: &str = "Wispr Flow/db-health.json";
+fn version(config: &Path) -> std::result::Result<String, String> {
+    let text = fs::read_to_string(config.join(VERSION))
+        .map_err(|e| format!("file I/O: Flow's db-health.json: {e}"))?;
+    let found: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| format!("validation: Flow's db-health.json: {e}"))?;
+    let version = found["lastLaunchedVersion"].as_str().unwrap_or_default();
+    match (1..=32).contains(&version.len())
+        && version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        true => Ok(version.to_owned()),
+        false => {
+            Err("validation: Flow's db-health.json holds no version VibeConsole can read".into())
+        }
+    }
 }
 fn doctor_in(proc: &Path, launchers: Result<Launchers>) -> String {
     let procs = processes(proc);
@@ -93,7 +172,7 @@ fn summary(launcher: Result<Option<String>>, procs: Result<Procs>) -> String {
         Ok(p) if portal_helper(&p) == Some(true) => format!("running; {READY_AS_IS}"),
         Ok(p) if p.portal => "running; waiting for the portal helper; if it stays absent, select Start or repair Wispr Flow".into(),
         Ok(p) if p.helper.is_empty() => "running; keyboard helper absent; select Start or repair Wispr Flow".into(),
-        Ok(_) => "running; keyboard capture unverified; test your Flow shortcut in an editor".into(),
+        Ok(_) => format!("running; {UNVERIFIED}"),
         Err(e) => format!("process probe failed: {e}; check the running Flow apps and retry"),
     };
     format!("Wispr Flow: {path} · {state}")
@@ -141,10 +220,7 @@ fn approved(desktop: &str, list: &Path, run: Run) -> std::result::Result<Approve
     if !desktop.split(':').any(|d| d == "GNOME") {
         return Err("only GNOME's approved shortcuts can be read".into());
     }
-    let list = fs::read_to_string(list)
-        .map_err(|e| format!("file I/O: Flow's list of approved shortcuts: {e}"))?;
-    let list: serde_json::Value = serde_json::from_str(&list)
-        .map_err(|e| format!("validation: Flow's list of approved shortcuts: {e}"))?;
+    let list = listed(list)?;
     let current = (list["always"].as_array().into_iter().flatten())
         .filter_map(|id| id.as_str())
         .filter(|id| id.starts_with("ptt:") && !id.contains('\''))
@@ -186,6 +262,188 @@ fn approved(desktop: &str, list: &Path, run: Run) -> std::result::Result<Approve
         true => Err("GNOME keeps no approved keys for Flow's push-to-talk".into()),
         false => Ok(approved),
     }
+}
+/// The [`APPROVED`] file: Flow's current shortcut entries by group.
+fn listed(list: &Path) -> std::result::Result<serde_json::Value, String> {
+    let text = fs::read_to_string(list)
+        .map_err(|e| format!("file I/O: Flow's list of approved shortcuts: {e}"))?;
+    serde_json::from_str(&text)
+        .map_err(|e| format!("validation: Flow's list of approved shortcuts: {e}"))
+}
+/// GNOME keeps each app's approved shortcuts at this path, then its ID.
+const GNOME_APPS: &str = "org.gnome.settings-daemon.global-shortcuts.application:/org/gnome/settings-daemon/global-shortcuts/";
+const MEDIA_KEYS: &str = "org.gnome.settings-daemon.plugins.media-keys";
+/// A custom shortcut's settings, then its path.
+const CUSTOM: &str = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:";
+/// GNOME's own keyboard shortcuts (Settings › Keyboard › Shortcuts).
+const KEYBINDINGS: [&str; 5] = [
+    "org.gnome.desktop.wm.keybindings",
+    "org.gnome.shell.keybindings",
+    "org.gnome.mutter.keybindings",
+    "org.gnome.mutter.wayland.keybindings",
+    MEDIA_KEYS,
+];
+/// The set strings of a GVariant list: `['<Control>space', '']` (an empty one is unset).
+fn quoted(list: &str) -> impl Iterator<Item = &str> {
+    list.split('\'')
+        .skip(1)
+        .step_by(2)
+        .filter(|s| !s.is_empty())
+}
+/// One app's entries as GNOME keeps them: (ID, its bindings list, what it does).
+/// `[('ptt:20', {'shortcuts': <['<Control>space']>, 'description': <'…'>}), …]`.
+fn app_entries(kept: &str) -> Vec<(&str, &str, &str)> {
+    (kept.split("('").skip(1))
+        .filter_map(|entry| {
+            let (id, rest) = entry.split_once("', {")?;
+            let rest = rest.split("})").next()?;
+            let after = |key: &str, end| Some(rest.split_once(key)?.1.split_once(end)?.0);
+            let bindings = after("'shortcuts': <[", "]>").unwrap_or_default();
+            Some((id, bindings, after("'description': <'", "'>").unwrap_or(id)))
+        })
+        .collect()
+}
+/// A name GNOME's settings path may end in: no quote, slash or space.
+fn plain(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-+:".contains(&b))
+}
+/// v9 ticket 05 (wispr-flow 17): what else holds `keys` in GNOME: its own shortcuts, custom
+/// ones, and every app's approved ones, Flow's other actions too. Flow's push-to-talk is the
+/// intended binding; an entry Flow no longer lists (`list`) or an empty binding is inactive.
+/// What can't be read is said, never counted as a clash; so is another app's binding when it
+/// has no visible launcher (`apps`, desktop IDs), as GNOME keeps removed apps' shortcuts.
+/// Input methods' and extensions' shortcuts aren't read. Read only: nothing is rebound.
+fn clash_lines(
+    desktop: &str,
+    list: std::result::Result<PathBuf, String>,
+    keys: &[String],
+    apps: &[String],
+    run: Run,
+) -> Vec<String> {
+    if !desktop.split(':').any(|d| d == "GNOME") {
+        return vec!["Shortcut clashes: unavailable (only GNOME's shortcuts can be read)".into()];
+    }
+    let saved = normalized(keys);
+    let same = |binding: &str| {
+        crate::mappings::gnome_shortcut(&format!("'{binding}'"))
+            .and_then(|k| crate::mappings::parse_shortcut(&k).ok())
+            .is_some_and(|k| normalized(&k) == saved)
+    };
+    let mut get = |args: &[&str]| {
+        let all = [&["timeout", "-k", "1", "2", "gsettings"][..], args].concat();
+        run(&all).map_err(|e| format!("process: GNOME's settings: {}", crate::unstaged(&e)))
+    };
+    let (mut found, mut unseen, mut customs) = (Vec::new(), Vec::new(), Vec::<String>::new());
+    let mut maybe = Vec::new();
+    for schema in KEYBINDINGS {
+        let text = match get(&["list-recursively", schema]) {
+            Ok(text) => text,
+            Err(e) => {
+                unseen.push(e);
+                continue;
+            }
+        };
+        // `<schema> <key> ['<Alt>space']`
+        for line in text.lines() {
+            let mut words = line.splitn(3, ' ').skip(1);
+            let (Some(key), Some(value)) = (words.next(), words.next()) else {
+                continue;
+            };
+            if schema == MEDIA_KEYS && key == "custom-keybindings" {
+                customs.extend(quoted(value).map(str::to_owned));
+            } else if quoted(value).any(same) {
+                found.push(format!("{key} (GNOME's keyboard shortcuts)"));
+            }
+        }
+    }
+    for path in &customs {
+        if !path.split('/').all(|n| n.is_empty() || plain(n)) {
+            unseen.push(format!(
+                "a custom shortcut at {path:?}, a path VibeConsole doesn't read"
+            ));
+            continue;
+        }
+        let custom = format!("{CUSTOM}{path}");
+        match get(&["get", &custom, "binding"]) {
+            Ok(binding) if quoted(&binding).any(same) => {
+                let name = get(&["get", &custom, "name"]).unwrap_or_default();
+                let name = quoted(&name).next().unwrap_or(path).to_owned();
+                found.push(format!("{name} (a custom shortcut)"));
+            }
+            Ok(_) => {}
+            Err(e) => unseen.push(e),
+        }
+    }
+    let flow = list.and_then(|list| listed(&list));
+    let kept_apps = get(&[
+        "get",
+        "org.gnome.settings-daemon.global-shortcuts",
+        "applications",
+    ]);
+    let kept_apps = kept_apps.unwrap_or_else(|e| {
+        unseen.push(e);
+        String::new()
+    });
+    for app in quoted(&kept_apps) {
+        if !plain(app) {
+            unseen.push(format!(
+                "the shortcuts of {app:?}, an app ID VibeConsole doesn't read"
+            ));
+            continue;
+        }
+        let kept = match get(&["get", &format!("{GNOME_APPS}{app}/"), "shortcuts"]) {
+            Ok(kept) => kept,
+            Err(e) => {
+                unseen.push(e);
+                continue;
+            }
+        };
+        for (id, bindings, what) in app_entries(&kept) {
+            if !quoted(bindings).any(same) {
+                continue;
+            }
+            if app != "ai.wispr.Flow" {
+                match apps.iter().any(|a| a == app) {
+                    true => found.push(format!("{what} ({app})")),
+                    false => maybe.push(format!("{what} ({app})")),
+                }
+                continue;
+            }
+            match &flow {
+                _ if id.starts_with("ptt:") => {} // the push-to-talk itself
+                Ok(list) => {
+                    let groups = list.as_object().into_iter().flat_map(|g| g.values());
+                    let ids = groups.flat_map(|g| g.as_array().into_iter().flatten());
+                    if ids.filter_map(|i| i.as_str()).any(|i| i == id) {
+                        found.push(format!("{what} (Wispr Flow)"));
+                    }
+                }
+                Err(e) => unseen.push(format!(
+                    "whether Wispr Flow's other shortcuts are current: {e}"
+                )),
+            }
+        }
+    }
+    let shown = keys.join("+");
+    let mut lines: Vec<String> = (found.iter())
+        .map(|who| format!("Problem · Shortcut clash: {shown} is also {who}; change one of them in GNOME Settings › Keyboard › Shortcuts or in that app (VibeConsole changes neither)"))
+        .collect();
+    lines.extend(maybe.iter().map(|who| format!("Shortcut clash, if that app is still installed: {shown} is also {who}; no launcher for it is visible, so GNOME may only be keeping its old shortcut")));
+    let why = unseen.join("; ");
+    match (found.is_empty(), unseen.is_empty()) {
+        (true, true) => lines.push(format!(
+            "Shortcut clashes: none for {shown} in GNOME's keyboard shortcuts, custom shortcuts and apps' approved shortcuts (input methods' and extensions' aren't read)"
+        )),
+        (true, false) => lines.push(format!(
+            "Shortcut clashes: none seen for {shown}, but not all could be read ({why})"
+        )),
+        (false, false) => lines.push(format!("Shortcut clashes: not all could be read ({why})")),
+        (false, true) => {}
+    }
+    lines
 }
 /// Whether the Flow in use is the official AppImage: the one that runs, else the launcher's.
 fn package(
@@ -930,7 +1188,7 @@ mod tests {
             let (result, asked) = tree.repair_while(&[], |_| (), meanwhile);
             let error = result.unwrap_err();
             assert!(error.contains(why), "{name}: {error}");
-            assert!(error.contains("Manual recovery:"), "{name}: {error}");
+            assert!(error.contains(". Recovery:"), "{name}: {error}");
             assert_eq!(asked, Vec::<String>::new(), "{name}");
         }
     }
@@ -1054,7 +1312,7 @@ mod tests {
             let (result, asked) = tree.repair(ends, opens);
             let error = result.expect_err(name);
             assert!(error.contains("another Wispr Flow"), "{name}: {error}");
-            assert!(error.contains("Manual recovery:"), "{name}: {error}");
+            assert!(error.contains(". Recovery:"), "{name}: {error}");
             assert_eq!(asked.len(), if ends.is_empty() { 1 } else { 2 }, "{name}");
             assert!(tree.proc().join(left.to_string()).exists(), "{name}");
         }
@@ -1091,7 +1349,7 @@ mod tests {
             let (result, asked) = tree.repair(&[], |_| ());
             let error = result.unwrap_err();
             assert!(error.contains(why), "{name}: {error}");
-            assert!(error.contains("Manual recovery:"), "{name}: {error}");
+            assert!(error.contains(". Recovery:"), "{name}: {error}");
             assert_eq!(asked, Vec::<String>::new(), "{name}");
         }
         // Nothing to reopen, or no keyboard yet to open: a running Flow isn't quit.
@@ -1641,6 +1899,456 @@ mod tests {
             false,
         );
         fs::remove_file(&node).unwrap();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// GNOME's answers for [`health_in`] and [`clashes`]: Flow approved Ctrl+Space for push-to-
+    /// talk, and nothing else has it. `set` changes one answer: (schema or app, its value).
+    struct Gnome(std::cell::RefCell<Vec<(String, String)>>);
+    impl Gnome {
+        fn new() -> Self {
+            let kept = "[('ptt:162+32', {'shortcuts': <['<Control>space']>, 'description': <'Dictate while held'>}), ('open_scratchpad:160+32', {'shortcuts': <['<Shift>space']>, 'description': <'Open the scratchpad'>}), ('polish_old:1', {'shortcuts': <['<Control>space']>, 'description': <'Polish, an old entry'>})]";
+            let answers = [
+                (
+                    "applications",
+                    "['open-whispr', 'anomaly.hex', 'ai.wispr.Flow']",
+                ),
+                ("ai.wispr.Flow", kept),
+                (
+                    "open-whispr",
+                    "[('dictation', {'shortcuts': <['F8']>, 'description': <'Hold while speaking'>})]",
+                ),
+                (
+                    "anomaly.hex",
+                    "[('dictation-x', {'shortcuts': <['<Control><Alt>space']>, 'description': <'Dictation'>})]",
+                ),
+                (
+                    "org.gnome.desktop.wm.keybindings",
+                    "org.gnome.desktop.wm.keybindings activate-window-menu ['<Alt>space']\norg.gnome.desktop.wm.keybindings maximize @as []\norg.gnome.desktop.wm.keybindings minimize ['']",
+                ),
+                (
+                    "org.gnome.shell.keybindings",
+                    "org.gnome.shell.keybindings toggle-overview ['<Super>s']",
+                ),
+                ("org.gnome.mutter.keybindings", ""),
+                (
+                    "org.gnome.mutter.wayland.keybindings",
+                    "org.gnome.mutter.wayland.keybindings switch-to-session-1 ['<Primary><Alt>F1']",
+                ),
+                (
+                    "org.gnome.settings-daemon.plugins.media-keys",
+                    "org.gnome.settings-daemon.plugins.media-keys calculator ['']\norg.gnome.settings-daemon.plugins.media-keys custom-keybindings ['/custom/one/']",
+                ),
+                ("/custom/one/ binding", "'<Super>e'"),
+                ("/custom/one/ name", "'Files'"),
+                ("sources", "[('xkb', 'us')]"),
+                ("xkb-options", "@as []"),
+            ];
+            Self(std::cell::RefCell::new(
+                (answers.iter())
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            ))
+        }
+        fn set(&self, key: &str, value: &str) {
+            let mut answers = self.0.borrow_mut();
+            answers.retain(|(k, _)| k != key);
+            answers.push((key.into(), value.into()));
+        }
+        /// Runs nothing: only reads are answered; anything else fails the test.
+        fn run(&self, args: &[&str]) -> Result<String> {
+            if args.first() == Some(&"gdbus") {
+                assert_eq!(
+                    args[args.len() - 2..],
+                    ["org.freedesktop.portal.GlobalShortcuts", "version"]
+                );
+                return self.answer("portal");
+            }
+            assert_eq!(
+                args[..5],
+                ["timeout", "-k", "1", "2", "gsettings"],
+                "{args:?}"
+            );
+            let key = match args[5..] {
+                [
+                    "get",
+                    "org.gnome.settings-daemon.global-shortcuts",
+                    "applications",
+                ] => "applications".into(),
+                ["get", schema, "shortcuts"] if schema.starts_with(GNOME_APPS) => {
+                    schema[GNOME_APPS.len()..].trim_end_matches('/').to_owned()
+                }
+                ["get", schema, key] if schema.starts_with(CUSTOM) => {
+                    format!("{} {key}", &schema[CUSTOM.len()..])
+                }
+                ["get", "org.gnome.desktop.input-sources", key] => key.into(),
+                ["list-recursively", schema] => schema.into(),
+                _ => panic!("not a read: {args:?}"),
+            };
+            self.answer(&key)
+        }
+        fn answer(&self, key: &str) -> Result<String> {
+            let answers = self.0.borrow();
+            match answers.iter().find(|(k, _)| k == key) {
+                Some((_, v)) if v.starts_with("ERR ") => Err(v[4..].to_owned().into()),
+                Some((_, v)) => Ok(v.clone()),
+                None if key == "portal" => Ok("(<uint32 1>,)".into()),
+                None => Err(format!("No such schema “{key}”").into()),
+            }
+        }
+    }
+    const FLOW_LIST: &str =
+        r#"{"always":["open_scratchpad:160+32","ptt:162+32"],"dictation":["dismiss:27"]}"#;
+
+    /// v9 ticket 05 (wispr-flow 17): a clash is another active binding of the saved keys,
+    /// whatever its spelling: the desktop's, a custom one, another app's, or Flow's own other
+    /// actions. Flow's push-to-talk itself, entries Flow no longer lists and empty bindings are
+    /// not; what can't be read is said, never counted. Only reads are run.
+    #[test]
+    fn a_shortcut_clash_is_named_only_when_an_active_binding_is_seen() {
+        let tree = Tree::new("flow-clashes");
+        let list = tree.0.join("approved");
+        fs::write(&list, FLOW_LIST).unwrap();
+        let keys = |s: &str| crate::mappings::parse_shortcut(s).unwrap();
+        let gnome = Gnome::new();
+        let check = |desktop: &str, saved: &str| {
+            let apps = ["open-whispr", "anomaly.hex", "ai.wispr.Flow"].map(String::from);
+            clash_lines(
+                desktop,
+                Ok(list.clone()),
+                &keys(saved),
+                &apps,
+                &mut |args| gnome.run(args),
+            )
+        };
+        let none = check("GNOME", "Ctrl+Space");
+        assert_eq!(
+            none,
+            [
+                "Shortcut clashes: none for Ctrl+Space in GNOME's keyboard shortcuts, custom shortcuts and apps' approved shortcuts (input methods' and extensions' aren't read)"
+            ]
+        );
+        // Each case: one answer changed, and the clash it shows (None: still none).
+        for (key, value, saved, clash) in [
+            (
+                "anomaly.hex",
+                "[('dictation-x', {'shortcuts': <['<Primary>space']>, 'description': <'Dictation'>})]",
+                "Ctrl+Space",
+                Some("Dictation (anomaly.hex)"),
+            ),
+            (
+                "anomaly.hex",
+                "[('dictation-x', {'shortcuts': <['<Ctrl>space']>, 'description': <'Dictation'>})]",
+                "RightCtrl+Space",
+                Some("Dictation (anomaly.hex)"),
+            ),
+            (
+                "anomaly.hex",
+                "[('dictation-x', {'shortcuts': <['<Control><Alt>space']>, 'description': <'Dictation'>})]",
+                "Alt+Ctrl+Space",
+                Some("Dictation (anomaly.hex)"),
+            ),
+            (
+                "ai.wispr.Flow",
+                "[('ptt:162+32', {'shortcuts': <['<Control>space']>}), ('open_scratchpad:160+32', {'shortcuts': <['<Control>space']>, 'description': <'Open the scratchpad'>})]",
+                "Ctrl+Space",
+                Some("Open the scratchpad (Wispr Flow)"),
+            ),
+            (
+                "org.gnome.desktop.wm.keybindings",
+                "org.gnome.desktop.wm.keybindings activate-window-menu ['<Control>space']",
+                "Ctrl+Space",
+                Some("activate-window-menu (GNOME's keyboard shortcuts)"),
+            ),
+            (
+                "/custom/one/ binding",
+                "'<Control>space'",
+                "Ctrl+Space",
+                Some("Files (a custom shortcut)"),
+            ),
+            // The same keys, but inactive: an old Flow entry, an empty desktop binding.
+            (
+                "ai.wispr.Flow",
+                "[('ptt:1', {'shortcuts': <['<Control>space']>}), ('gone:9', {'shortcuts': <['<Control>space']>})]",
+                "Ctrl+Space",
+                None,
+            ),
+            (
+                "org.gnome.desktop.wm.keybindings",
+                "org.gnome.desktop.wm.keybindings minimize ['']",
+                "Ctrl+Space",
+                None,
+            ),
+        ] {
+            let gnome_before = gnome.0.borrow().clone();
+            gnome.set(key, value);
+            let lines = check("GNOME", saved);
+            *gnome.0.borrow_mut() = gnome_before;
+            match clash {
+                Some(clash) => {
+                    let said = format!(
+                        "Problem · Shortcut clash: {} is also {clash}",
+                        keys(saved).join("+")
+                    );
+                    assert!(
+                        lines.iter().any(|l| l.starts_with(&said)),
+                        "{key}: {lines:?}"
+                    );
+                    assert!(
+                        lines.iter().all(|l| !l.contains("none for")),
+                        "{key}: {lines:?}"
+                    );
+                }
+                None => assert!(
+                    lines[0].starts_with("Shortcut clashes: none"),
+                    "{key}: {lines:?}"
+                ),
+            }
+        }
+        // An app with no launcher may be gone: said, not counted.
+        gnome.set("applications", "['old.app', 'ai.wispr.Flow']");
+        gnome.set(
+            "old.app",
+            "[('talk', {'shortcuts': <['<Control>space']>, 'description': <'Talk'>})]",
+        );
+        let gone = check("GNOME", "Ctrl+Space");
+        assert!(gone.iter().all(|l| !l.starts_with("Problem")), "{gone:?}");
+        assert!(
+            gone[0].starts_with(
+                "Shortcut clash, if that app is still installed: Ctrl+Space is also Talk (old.app)"
+            ),
+            "{gone:?}"
+        );
+        // An app ID that isn't plain is said, not skipped.
+        gnome.set("applications", "['odd id']");
+        let odd = check("GNOME", "Ctrl+Space");
+        assert!(
+            odd[0].contains("but not all could be read") && odd[0].contains("odd id"),
+            "{odd:?}"
+        );
+        gnome.set(
+            "applications",
+            "['open-whispr', 'anomaly.hex', 'ai.wispr.Flow']",
+        );
+        // What can't be read is said, and never makes a clash.
+        let only = check("KDE", "Ctrl+Space");
+        assert_eq!(
+            only,
+            ["Shortcut clashes: unavailable (only GNOME's shortcuts can be read)"]
+        );
+        gnome.set("org.gnome.shell.keybindings", "ERR dbus: denied");
+        gnome.set(
+            "anomaly.hex",
+            "[('dictation-x', {'shortcuts': <['<Control>space']>, 'description': <'Dictation'>})]",
+        );
+        let partly = check("GNOME", "Ctrl+Space");
+        assert!(
+            partly[0].starts_with("Problem · Shortcut clash: Ctrl+Space is also Dictation"),
+            "{partly:?}"
+        );
+        assert!(
+            partly[1].starts_with("Shortcut clashes: not all could be read (")
+                && partly[1].contains("denied"),
+            "{partly:?}"
+        );
+        // Flow's list unreadable: its other entries can't be told current, so none is a clash.
+        fs::remove_file(&list).unwrap();
+        gnome.set("anomaly.hex", "[]");
+        let unlisted = check("GNOME", "Ctrl+Space");
+        assert!(
+            unlisted[0].starts_with(
+                "Shortcut clashes: none seen for Ctrl+Space, but not all could be read"
+            ) && unlisted[0].contains("Flow's list"),
+            "{unlisted:?}"
+        );
+    }
+
+    /// v9 ticket 05 (wispr-flow 10, 15): doctor's and Dictation health's Flow lines for every
+    /// installation, offline (a made-up /proc, launchers and GNOME). A remount or a new version
+    /// alone changes nothing to worry about; a renamed helper, a removed launcher or a desktop
+    /// without the shortcut portal each says what it changed; an unknown version is unavailable.
+    #[test]
+    fn the_compatibility_suite_reads_each_installation_offline() {
+        let keys = crate::mappings::parse_shortcut("Ctrl+Space").unwrap();
+        let gnome = Gnome::new();
+        type Case = (&'static str, fn(&Tree), &'static str);
+        let renamed: fn(&Tree) = |t| {
+            t.start(20, 1, "/tmp/runtime");
+            t.start(21, 20, &format!("{IMAGE}/Wispr Flow"));
+            t.start(
+                23,
+                21,
+                &format!("{IMAGE}/resources/rust-native-helper/flow-helper-2"),
+            );
+        };
+        let cases: [Case; 9] = [
+            (
+                "AppImage",
+                |t| t.image(IMAGE),
+                "running; portal helper ready",
+            ),
+            (
+                "AppImage, remounted",
+                |t| t.image("/tmp/.mount_WisprFq81xZ"),
+                "running; portal helper ready",
+            ),
+            ("RPM", Tree::rpm, "running; keyboard capture unverified"),
+            (
+                "mixed: AppImage and an RPM leftover",
+                |t| {
+                    t.image(IMAGE);
+                    t.start(11, 1, RPM_HELPER)
+                },
+                "running; portal helper ready",
+            ),
+            (
+                "missing",
+                |t| {
+                    fs::remove_file(t.0.join(ENTRIES[0])).unwrap();
+                    fs::remove_file(t.0.join(ENTRIES[1])).unwrap()
+                },
+                "not installed",
+            ),
+            (
+                "extracted",
+                |t| t.image("/tmp/appimage_extracted_0a1b2c"),
+                "running; portal helper ready",
+            ),
+            (
+                "stale helper",
+                |t| t.start(23, 1, &format!("{IMAGE}/{IMAGE_HELPER}")),
+                "stale Flow helper",
+            ),
+            (
+                "renamed helper",
+                renamed,
+                "running; waiting for the portal helper",
+            ),
+            (
+                "removed launcher",
+                |t| {
+                    t.image(IMAGE);
+                    fs::remove_file(t.0.join(ENTRIES[0])).unwrap();
+                    fs::remove_file(t.0.join(ENTRIES[1])).unwrap()
+                },
+                "not installed",
+            ),
+        ];
+        let apps = ["anomaly.hex".to_owned()];
+        let read_with = |tree: &Tree, session: &str, keys: &[String]| {
+            health_in(
+                &tree.proc(),
+                Ok(tree.launchers()),
+                Ok(tree.0.join("config")),
+                [session, "GNOME"],
+                keys,
+                &apps,
+                &mut |args| gnome.run(args),
+            )
+        };
+        let read = |tree: &Tree, session: &str| read_with(tree, session, &keys);
+        let new = |name| {
+            let tree = Tree::new(name);
+            fs::create_dir_all(tree.0.join("config/Wispr Flow")).unwrap();
+            fs::write(tree.0.join("config").join(APPROVED), FLOW_LIST).unwrap();
+            fs::write(
+                tree.0.join("config/Wispr Flow/db-health.json"),
+                r#"{"lastLaunchedVersion":"1.6.1898"}"#,
+            )
+            .unwrap();
+            tree
+        };
+        let mut wrong = Vec::new();
+        // Whether each stops dictation: missing, a stale helper, no helper, no launcher do.
+        let stops = [false, false, false, false, true, false, true, true, true];
+        for ((name, setup, state), stops) in cases.into_iter().zip(stops) {
+            let tree = new("flow-suite");
+            setup(&tree);
+            let lines = read(&tree, "wayland");
+            if !lines[0].contains(state)
+                || blocks(&lines[0]) != stops
+                || lines[1] != "Wispr Flow version: 1.6.1898 (last launched, as Flow records it)"
+            {
+                wrong.push(format!("{name}: {lines:#?}"));
+            }
+            // An update alone: the same lines but the version, and nothing more to worry about.
+            fs::write(
+                tree.0.join("config/Wispr Flow/db-health.json"),
+                r#"{"lastLaunchedVersion":"1.7.20"}"#,
+            )
+            .unwrap();
+            let updated = read(&tree, "wayland");
+            let problems =
+                |lines: &[String]| lines.iter().filter(|l| l.starts_with("Problem")).count();
+            if updated[1] != "Wispr Flow version: 1.7.20 (last launched, as Flow records it)"
+                || updated[..1] != lines[..1]
+                || updated[2..] != lines[2..]
+                || problems(&updated) != problems(&lines)
+            {
+                wrong.push(format!("{name}, updated: {updated:#?}"));
+            }
+        }
+        // A remount is the same installation: the same lines.
+        let [a, b] = [IMAGE, "/tmp/.mount_WisprFq81xZ"].map(|mount| {
+            let tree = new("flow-suite-mount");
+            tree.image(mount);
+            read(&tree, "wayland")
+        });
+        assert_eq!(a, b);
+        assert!(a.iter().all(|l| !l.starts_with("Problem")), "{a:#?}");
+        assert!(
+            a.iter().any(|l| l.contains("the desktop approved it")),
+            "{a:#?}"
+        );
+        assert!(a.iter().all(|l| !blocks(l)), "{a:#?}");
+        // No shortcut recorded: Hold to talk is refused, a problem, with where to fix it.
+        let tree = new("flow-suite-unrecorded");
+        tree.image(IMAGE);
+        let unrecorded = read_with(&tree, "wayland", &[]);
+        let last = unrecorded.last().unwrap();
+        assert!(
+            last.starts_with("Problem · Flow shortcut: none recorded")
+                && last.contains("8 System › Hold to talk › Push-to-talk shortcut")
+                && blocks(last),
+            "{unrecorded:#?}"
+        );
+        // Unsupported here: no session type, no portal, no version on record.
+        let tree = new("flow-suite-platform");
+        tree.image(IMAGE);
+        let unknown = read(&tree, "");
+        assert!(
+            unknown
+                .iter()
+                .any(|l| l.contains("not verified") && l.contains("session type")),
+            "{unknown:#?}"
+        );
+        gnome.set(
+            "portal",
+            "ERR No such interface “org.freedesktop.portal.GlobalShortcuts”",
+        );
+        let portal = read(&tree, "wayland");
+        assert!(
+            portal
+                .iter()
+                .any(|l| l.contains("not verified") && l.contains("No such interface")),
+            "{portal:#?}"
+        );
+        fs::remove_file(tree.0.join("config/Wispr Flow/db-health.json")).unwrap();
+        let version = &read(&tree, "wayland")[1];
+        assert!(
+            version.starts_with("Wispr Flow version: unavailable (file I/O: Flow's db-health.json"),
+            "{version}"
+        );
+        fs::write(
+            tree.0.join("config/Wispr Flow/db-health.json"),
+            r#"{"lastLaunchedVersion":"1.6; rm -rf"}"#,
+        )
+        .unwrap();
+        let version = &read(&tree, "wayland")[1];
+        assert!(
+            version.starts_with("Wispr Flow version: unavailable (validation:"),
+            "{version}"
+        );
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

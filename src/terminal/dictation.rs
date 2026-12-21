@@ -37,6 +37,10 @@ pub(super) struct Dictation {
     pub(super) check_quit: fn() -> Result<()>,
     ready_as_is: fn() -> Result<Option<bool>>,
     pub(super) shortcuts: crate::flow::ShortcutProbe,
+    /// v9 ticket 05: doctor's dictation lines for a config (`runtime::dictation_health`).
+    pub(super) health: fn(&crate::mappings::Config) -> Vec<String>,
+    /// How the last Flow request of this session ended, in its own words.
+    last: Option<String>,
     /// What `shortcuts` last answered, and the question in flight (wispr-flow ticket 03).
     desktop: crate::flow::Shortcuts,
     asked: Option<std::sync::mpsc::Receiver<crate::flow::Shortcuts>>,
@@ -91,6 +95,11 @@ impl Default for Dictation {
             shortcuts: crate::flow::shortcuts,
             #[cfg(test)]
             shortcuts: |_| crate::flow::Shortcuts::Unknown("not checked in tests".into()),
+            #[cfg(not(test))]
+            health: crate::runtime::dictation_health,
+            #[cfg(test)]
+            health: |_| vec!["Dictation health: not checked in tests".into()],
+            last: None,
             desktop: crate::flow::Shortcuts::Unknown("not asked yet".into()),
             asked: None,
             asked_at: None,
@@ -147,9 +156,16 @@ impl Dictation {
     }
     /// v7.9 ticket 33: whether Wispr Flow is running.
     pub fn running(&self) -> Result<bool> {
-        (self.running)().map_err(|e| {
-            format!("Flow process probe: {e}; check the running Flow app and retry").into()
-        })
+        self.running_probe()()
+    }
+    /// The same question, to ask on another thread (v9 ticket 05: status rows).
+    pub fn running_probe(&self) -> impl Fn() -> Result<bool> + Send + 'static {
+        let running = self.running;
+        move || {
+            running().map_err(|e| {
+                format!("Flow process probe: {e}; check the running Flow app and retry").into()
+            })
+        }
     }
     pub fn installed(&self) -> Result<bool> {
         (self.installed)()
@@ -170,9 +186,10 @@ impl Dictation {
         self.resume = resume;
         self.failed = false;
     }
-    /// The Flow request ended. When it failed under the login service, output resumes
-    /// anyway and the failure is kept as the error.
-    pub fn finished(&mut self, ok: bool, service: bool) {
+    /// The Flow request ended, saying `said`. When it failed under the login service, output
+    /// resumes anyway and the failure is kept as the error.
+    pub fn finished(&mut self, ok: bool, service: bool, said: &str) {
+        self.last = Some(format!("{}: {said}", if ok { "done" } else { "failed" }));
         self.pending = false;
         self.failed = !ok;
         if ok {
@@ -258,6 +275,17 @@ impl Dictation {
             };
         }
     }
+    /// v9 ticket 05: Dictation health's last line: this session's last Flow request, else
+    /// the note doctor keeps.
+    pub fn last_repair(&self) -> String {
+        match (&self.last, self.note()) {
+            (Some(last), _) => format!("Last repair (this session): {last}"),
+            (None, Some(note)) => {
+                format!("Last repair: none in this session; doctor's note: {note}")
+            }
+            (None, None) => "Last repair: none in this session".into(),
+        }
+    }
     /// v7.7 ticket 242: the note `doctor` lists, if one is kept.
     pub fn note(&self) -> Option<String> {
         let note = std::fs::read_to_string(self.marker.as_ref()?).ok()?;
@@ -279,6 +307,9 @@ impl Dictation {
     }
     pub fn fake_ready_as_is(&mut self, ready: fn() -> Result<Option<bool>>) {
         self.ready_as_is = ready;
+    }
+    pub fn fake_health(&mut self, health: fn(&crate::mappings::Config) -> Vec<String>) {
+        self.health = health;
     }
     pub fn fake_shortcuts(&mut self, shortcuts: crate::flow::ShortcutProbe) {
         self.shortcuts = shortcuts;
