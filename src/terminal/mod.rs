@@ -6347,7 +6347,8 @@ impl Terminal {
         window: Duration,
         mut attempt: impl FnMut(&mut Self) -> Result<()>,
     ) -> Result<bool> {
-        let deadline = Instant::now() + window;
+        // v9 ticket 04: the session clock, so a test runs the real timings on test time.
+        let deadline = self.clock.now() + window;
         let mut tries = 0;
         loop {
             tries += 1;
@@ -6355,7 +6356,11 @@ impl Terminal {
                 Ok(()) => return Ok(true),
                 Err(error) => error,
             };
-            let last = Instant::now() + every > deadline;
+            if self.stop.load(Ordering::Relaxed) {
+                break; // v9 ticket 04: stopped during the try, not a Flow failure
+            }
+            // No try at the deadline itself: every 5 s for 60 s is twelve, the last at 55 s.
+            let last = self.clock.now() + every >= deadline;
             if !last
                 && !error.to_string().contains(crate::flow::DEFERRED)
                 && !self.stop.load(Ordering::Relaxed)
@@ -6363,18 +6368,18 @@ impl Terminal {
                 crate::note(format_args!(
                     "Automatic Flow startup failed (try {tries}), retrying: {error}"
                 ));
-                let next = Instant::now() + every;
-                while Instant::now() < next && !self.stop.load(Ordering::Relaxed) {
+                let next = self.clock.now() + every;
+                while self.clock.now() < next && !self.stop.load(Ordering::Relaxed) {
                     if let Err(e) = self.tick() {
                         error = e; // e.g. the controller unplugged: paused, as before retries
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(20));
+                    self.clock.sleep(Duration::from_millis(20));
                 }
                 if self.stop.load(Ordering::Relaxed) {
                     break; // quit or SIGTERM: no further launch
                 }
-                if Instant::now() >= next {
+                if self.clock.now() >= next {
                     continue;
                 }
             }

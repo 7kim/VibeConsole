@@ -19792,6 +19792,142 @@ fn login_service_retries_flow_startup_until_it_works_or_time_runs_out() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v9 ticket 04: the login service's real 5 s / 60 s Flow retry, on test time. A desktop
+/// that comes up late ends ready; a slow Flow helper is waited for, not launched twice; a
+/// desktop that never comes ends paused after a bounded number of tries and nothing more;
+/// a stop during the retry releases a held key and the Akai's own feedback is put back. The
+/// injected runner never touches Flow; the Akai is a fake RAM.
+#[test]
+fn a_flow_retry_on_test_time_ends_once_and_a_stop_puts_keys_and_lights_back() {
+    use std::sync::atomic::AtomicUsize;
+    let (every, window) = (Duration::from_secs(5), Duration::from_secs(60));
+    let attempt = |ui: &mut Terminal| -> Result<()> {
+        ui.begin_flow(None)?;
+        ui.await_flow()
+    };
+    // Flow answers after `fail` failures; `slow` is how long each answer takes (real time).
+    // `launches` counts tries, `most` the most launches ever in flight at once.
+    let flow = |fail: usize, slow: Duration| {
+        let counts = Arc::new([
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        ]);
+        let seen = Arc::clone(&counts);
+        let dispatcher = crate::actions::Dispatcher::with(move |_, _, _| {
+            let [launches, flying, most] = &*seen;
+            let now = flying.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(slow);
+            flying.fetch_sub(1, Ordering::SeqCst);
+            if launches.fetch_add(1, Ordering::SeqCst) < fail {
+                Err("Flow launch: desktop shortcut portal unavailable".into())
+            } else {
+                Ok("Flow helper opened the current keyboard".into())
+            }
+        });
+        (dispatcher, counts)
+    };
+    let tries = |counts: &Arc<[AtomicUsize; 3]>| counts[0].load(Ordering::SeqCst);
+
+    // The desktop's portal comes up after three tries: ready at the fourth, 15 s in.
+    let (dir, mut ui, _, _) = configure_session("flow-retry-clock");
+    let clock = stop_clock(&mut ui);
+    let started = clock.now();
+    let (dispatcher, counts) = flow(3, Duration::ZERO);
+    ui.actions = dispatcher;
+    assert!(ui.retry_flow_startup(every, window, attempt).unwrap());
+    assert_eq!(tries(&counts), 4);
+    let took = clock.now() - started;
+    assert!((15..20).contains(&took.as_secs()), "{took:?}");
+    assert!(ui.error.is_empty(), "{}", ui.error);
+
+    // A slow helper: one launch, waited for.
+    let (dispatcher, counts) = flow(0, Duration::from_millis(300));
+    ui.actions = dispatcher;
+    assert!(ui.retry_flow_startup(every, window, attempt).unwrap());
+    assert_eq!((tries(&counts), counts[2].load(Ordering::SeqCst)), (1, 1));
+
+    // Never comes up: twelve tries, a minute, one stage-named error, then nothing more.
+    let (dispatcher, counts) = flow(usize::MAX, Duration::ZERO);
+    ui.actions = dispatcher;
+    let started = clock.now();
+    assert!(!ui.retry_flow_startup(every, window, attempt).unwrap());
+    assert_eq!(tries(&counts), 12, "every 5 s for 60 s");
+    assert!(clock.now() - started < window);
+    assert!(!ui.wanted_run && ui.suspended);
+    assert!(
+        ui.error
+            .starts_with("Automatic Flow startup failed after 12 tries:")
+            && ui
+                .error
+                .contains("Flow launch: desktop shortcut portal unavailable"),
+        "{}",
+        ui.error
+    );
+    for _ in 0..50 {
+        clock.advance(Duration::from_secs(5));
+        ui.tick().unwrap();
+    }
+    assert_eq!(tries(&counts), 12, "no restart loop");
+    assert_eq!(counts[2].load(Ordering::SeqCst), 1, "one launch at a time");
+
+    // A stop during the retry, with a key held and the Akai showing its own octave.
+    let original = {
+        let mut p = [0; 245];
+        p[0x13] = 4;
+        p[0x1C] = 120;
+        p
+    };
+    let ram = Arc::new(std::sync::Mutex::new(original));
+    ui.controller = Some(crate::feedback::Controller::fake_ram(Arc::clone(&ram)));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ui.controller.as_ref().unwrap().baseline.is_none() {
+        ui.controller.as_mut().unwrap().poll().unwrap();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let octave = crate::feedback::Settings {
+        octave: Some(2),
+        ..Default::default()
+    };
+    ui.controller.as_mut().unwrap().set(octave).unwrap();
+    while *ram.lock().unwrap() == original {
+        ui.controller.as_mut().unwrap().poll().unwrap();
+        assert!(Instant::now() < deadline, "the octave reaches the Akai");
+        std::thread::yield_now();
+    }
+    let shift = evdev::KeyCode::KEY_LEFTSHIFT;
+    let (dispatcher, counts) = flow(usize::MAX, Duration::ZERO);
+    ui.actions = dispatcher;
+    let stop = Arc::clone(&ui.stop);
+    let mut try_number = 0;
+    assert!(
+        !ui.retry_flow_startup(every, window, |ui: &mut Terminal| {
+            try_number += 1;
+            let failed = attempt(ui);
+            if try_number == 2 {
+                // Shift held as SIGTERM comes, during the second try.
+                let output = ui.output.as_mut().unwrap();
+                output.keyboard.resume();
+                output.hold_chord(&[shift]).unwrap();
+                stop.store(true, Ordering::SeqCst);
+            }
+            failed
+        })
+        .unwrap()
+    );
+    assert_eq!(tries(&counts), 2, "no launch after the stop");
+    assert!(ui.error.contains("stopped after 2 tries"), "{}", ui.error);
+    let recorded = &ui.output.as_ref().unwrap().recorded;
+    assert_eq!(recorded.last(), Some(&(shift, false)), "Shift released");
+    assert!(!ui.output.as_ref().unwrap().keyboard.running());
+    // The service then leaves, as `daemon` does: its feedback is put back on the Akai.
+    drop(ui);
+    assert_eq!(*ram.lock().unwrap(), original, "the Akai as it was");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Tickets 09–10: a status pad shows sent until the worker answers, then the derived state:
 /// running while its process lives, stopped once it exits or the server is killed, failed
 /// when the action failed. Nothing is shown for pads with the option off.

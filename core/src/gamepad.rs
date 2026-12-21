@@ -286,6 +286,19 @@ impl Clock {
             Some(stopped) => stopped.wall + stopped.moved(),
         }
     }
+    /// v9 ticket 04: waits `by`; a stopped clock moves on by it instead, so a test runs the
+    /// login service's real 5 s / 60 s Flow retry at once.
+    pub fn sleep(&self, by: std::time::Duration) {
+        match &self.0 {
+            None => std::thread::sleep(by),
+            Some(stopped) => {
+                let ms = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
+                stopped
+                    .ms
+                    .fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
     /// A clock stopped at the current time.
     #[cfg(any(test, feature = "fakes"))]
     pub fn stopped() -> Self {

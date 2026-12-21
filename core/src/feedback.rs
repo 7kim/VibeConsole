@@ -724,6 +724,22 @@ impl Controller {
         }
         Self::spawn(Fake(writes))
     }
+    /// v9 ticket 04: a verified Akai whose Program 0 RAM is `ram`: a write lands there and
+    /// reads back, so a test sees owned feedback written and put back.
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn fake_ram(ram: Arc<Mutex<Payload>>) -> Self {
+        struct Ram(Arc<Mutex<Payload>>);
+        impl Transport for Ram {
+            fn read(&mut self) -> Result<Payload> {
+                Ok(*self.0.lock().unwrap())
+            }
+            fn write(&mut self, payload: &Payload) -> Result<()> {
+                *self.0.lock().unwrap() = *payload;
+                Ok(())
+            }
+        }
+        Self::spawn(Ram(ram))
+    }
     /// v7.7 ticket 204: a controller that was unplugged: every read and write fails.
     #[cfg(any(test, feature = "fakes"))]
     pub fn fake_lost() -> Self {
