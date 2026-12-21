@@ -3071,21 +3071,35 @@ impl Terminal {
         let Ok(dir) = crate::status::state_dir() else {
             return;
         };
-        // (row key, its session ID and whether Codex reported it, an agent's own name)
+        // (row key, its session ID and whether Codex reported it, whether an agent's own
+        // context file may stand in)
         let mut rows = Vec::new();
         for (index, (name, _, _)) in self.agent_states.iter().enumerate() {
             let orca =
                 self.agent_places.get(index).map(|(host, _)| *host) == Some(mappings::Host::Orca);
             let codex = self.agent_codex.get(index).copied().unwrap_or(false);
+            // v9 ticket 61: a tmux agent's by the program its hook ran as; a file without one
+            // goes by the launch command.
+            let mut own = true;
             let id = match self.orca_places.get(name).and_then(OrcaPlace::live) {
                 Some((session, _)) => {
                     crate::status::orca_last_session_in(&dir, &session.pane, &session.kind)
                         .map(|id| (id, session.kind == "codex"))
                 }
-                None if !orca => crate::status::last_session_in(&dir, name).map(|id| (id, codex)),
+                None if !orca => match crate::status::last_session_in(&dir, name) {
+                    Some((id, None)) => Some((id, codex)),
+                    // Both report through `vibeconsole statusline`.
+                    Some((id, Some("claude" | "omp"))) => Some((id, false)),
+                    Some((id, Some(program))) => {
+                        // Review: its own context file is an earlier program's.
+                        own = false;
+                        (program == "codex").then_some((id, true))
+                    }
+                    None => None,
+                },
                 None => None,
             };
-            rows.push((name.clone(), id, true));
+            rows.push((name.clone(), id, own));
         }
         for (folder, ids) in &self.folder_ids {
             let id = match &ids[..] {
@@ -5266,8 +5280,7 @@ impl Terminal {
         }
         self.read_config_view(config.clone());
         // Review: the program, past `env` and `NAME=value` words, by its file name.
-        // ponytail: a wrapper script with another name counts as Claude; read the hook
-        // session's kind if tmux agents ever keep one.
+        // v9 ticket 61: only for a last-session file that names no program.
         self.agent_codex = (config.agents.iter())
             .map(|a| {
                 let program = (a.launch.split_whitespace())
@@ -7928,7 +7941,7 @@ impl Terminal {
                             let (pane, _) = self.orca_places.get(agent)?.live()?;
                             crate::status::orca_last_session_in(d, &pane.pane, &pane.kind)
                         }
-                        false => crate::status::last_session_in(d, agent),
+                        false => crate::status::last_session_in(d, agent).map(|(id, _)| id),
                     });
                     (agent.clone(), session)
                 }

@@ -7170,6 +7170,65 @@ fn a_codex_session_older_than_31_days_still_fills_its_row() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v9 ticket 61: a tmux agent's numbers come from the program its hook ran as, whatever it
+/// was launched as; a last-session file with no program goes by the launch command, and a
+/// program VibeConsole doesn't know shows dashes.
+#[test]
+fn a_tmux_agents_numbers_follow_the_program_its_hook_ran_as() {
+    let (dir, mut ui, _ran, _) = configure_session("live-hook-kind");
+    let state = crate::status::state_dir().unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let days = dir.join("codex/sessions/2026/12/21");
+    std::fs::create_dir_all(&days).unwrap();
+    // (agent, launch, what its last-session file adds to the ID, the context its row shows).
+    // Every session has a Codex file at 91% and status line numbers at 44%, and every agent an
+    // earlier program's own context file at 33%.
+    let agents = [
+        ("k61-wrapped", "my-codex-wrapper", "\tcodex", "91%"),
+        ("k61-old", "codex", "", "91%"),
+        ("k61-old-wrapped", "my-codex-wrapper", "", "44%"),
+        ("k61-claude", "codex", "\tclaude", "44%"),
+        ("k61-unknown", "codex", "\tother", "—"),
+        ("k61-omp", "codex", "\tomp", "44%"),
+    ];
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    let mut files = Vec::new();
+    for (n, (name, launch, program, _)) in agents.iter().enumerate() {
+        let agent = mappings::Agent::new(name, launch, name).unwrap();
+        config.agents.push(agent);
+        let id = format!("01a298be-6006-7253-86e3-61626041f7e{n}");
+        let rollout = include_str!("../../testdata/codex-rollout-fedora44.jsonl");
+        std::fs::write(days.join(format!("rollout-x-{id}.jsonl")), rollout).unwrap();
+        claude_line(&id, "/home/me/.claude", "Opus", "1.5", "44", "10");
+        let last = state.join(format!("last-session-{name}"));
+        std::fs::write(&last, format!("{id}{program}\n")).unwrap();
+        let context = crate::status::context_file(&state, name);
+        std::fs::write(&context, "33\t200000\t-\n").unwrap();
+        files.extend([last, context, state.join(format!("numbers-{id}"))]);
+    }
+    mappings::save_config(&ui.path, &config).unwrap();
+    ui.codex_sessions = Some(dir.join("codex/sessions"));
+    ui.refresh_agent_states();
+    ui.agent_states = (config.agents.iter())
+        .map(|a| (a.name.clone(), a.window.clone(), AgentState::Thinking))
+        .collect();
+    ui.read_contexts();
+    let rows = live_text(&ui);
+    for (name, _, _, shown) in agents {
+        let row = (rows.iter())
+            .find(|r| r.contains(&format!("● {name} ")))
+            .unwrap_or_else(|| panic!("{name}: {rows:#?}"));
+        for percent in ["91%", "44%", "33%"] {
+            assert_eq!(row.contains(percent), percent == shown, "{percent}: {row}");
+        }
+        assert_eq!(row.contains("Model — · cost —"), shown == "—", "{row}");
+    }
+    for file in files {
+        std::fs::remove_file(file).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v9 ticket 03: two Codex sessions of two accounts in two panes never mix: each row its own
 /// numbers, each account its own limits line.
 #[test]

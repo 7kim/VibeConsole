@@ -54,7 +54,7 @@ def main():
         assert TEXT not in pane().split(TEXT, 1)[1], "sent twice"
         print("2 ok: pad 1 again: nothing sent; Live after:", r.flat(mark)[-160:])
         assert not (cfg / "prompts/oncetest").exists() and (cfg / "prompts/done/oncetest").exists()
-        session = (home / "run/vibeconsole/last-session-claude").read_text().strip()
+        session = (home / "run/vibeconsole/last-session-claude").read_text().split()[0]  # then its program
         r.type("4")
         pick(r, "Done")
         pick(r, "oncetest")

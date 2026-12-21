@@ -259,11 +259,12 @@ fn report(agent: String, state: AgentState, hook: bool) -> Result<()> {
 }
 
 /// `outside` reports a hook from a pane that is not the agent's own window as a session.
+/// `session_program` is the hook's session id and the program it ran as (v9 ticket 61).
 fn report_named(
     agent: &str,
     state: AgentState,
     hook: bool,
-    session_id: Option<&str>,
+    session_program: Option<(&str, &str)>,
     outside: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     // v7.7 ticket 197: a hook reads only; the session moves an old mappings.tsv.
@@ -283,31 +284,40 @@ fn report_named(
         let _ = keep_pane(&dir, agent, &pane);
     }
     // v7.9 ticket 15: best effort; only a single-use prompt's note loses its session id.
-    if let (Some(id), Ok(dir)) = (session_id, state_dir()) {
-        let _ = keep_last_session(&dir, agent, id);
+    if let (Some((id, program)), Ok(dir)) = (session_program, state_dir()) {
+        let _ = keep_last_session(&dir, agent, id, program);
     }
     Ok(())
 }
 
 /// v7.9 ticket 15: the session id of a named agent's latest hook event, kept so a
 /// single-use prompt's note can name the session it went to. Never the prompt or reply.
-fn keep_last_session(dir: &Path, agent: &str, id: &str) -> Result<()> {
-    if !crate::mappings::simple_name(agent) || !valid_session_id(id) {
-        return Err("invalid agent name or session id".into());
+/// v9 ticket 61: with the program its hook ran as, so Live reads that program's numbers.
+fn keep_last_session(dir: &Path, agent: &str, id: &str, program: &str) -> Result<()> {
+    if !crate::mappings::simple_name(agent)
+        || !valid_session_id(id)
+        || !programs().any(|known| known == program)
+    {
+        return Err("invalid agent name, session id or program".into());
     }
     std::fs::create_dir_all(dir)?;
     crate::actions::write_atomic(
         &dir.join(format!("last-session-{agent}")),
-        &format!("{id}\n"),
+        &format!("{id}\t{program}\n"),
     )
 }
-/// The id `keep_last_session` kept for `agent`, if any and still valid.
-pub fn last_session_in(dir: &Path, agent: &str) -> Option<String> {
+/// The id `keep_last_session` kept for `agent`, if any and still valid, and its program: None
+/// in a file from before v9 ticket 61, "" for one VibeConsole doesn't know.
+pub fn last_session_in(dir: &Path, agent: &str) -> Option<(String, Option<&'static str>)> {
     if !crate::mappings::simple_name(agent) {
         return None;
     }
     let text = std::fs::read_to_string(dir.join(format!("last-session-{agent}"))).ok()?;
-    Some(text.trim_end().to_owned()).filter(|id| valid_session_id(id))
+    let (id, program) = match text.trim_end_matches('\n').split_once('\t') {
+        Some((id, program)) => (id, Some(programs().find(|p| *p == program).unwrap_or(""))),
+        None => (text.trim_end(), None),
+    };
+    valid_session_id(id).then(|| (id.to_owned(), program))
 }
 
 /// v7.9 ticket 268: the session id an Orca-hosted agent's hook last reported from `pane` (its
@@ -557,7 +567,8 @@ pub fn event_command(args: &[String]) -> Result<()> {
         }
         match std::env::var(AGENT_ENV) {
             Ok(agent) if !agent.is_empty() => {
-                report_named(&agent, event.state, true, Some(&event.session_id), session)
+                let session_program = Some((event.session_id.as_str(), tool.program));
+                report_named(&agent, event.state, true, session_program, session)
             }
             _ => session(),
         }
@@ -2609,10 +2620,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vibeconsole-last-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(last_session_in(&dir, "claude"), None);
-        keep_last_session(&dir, "claude", "4f2a-b_9").unwrap();
-        assert_eq!(last_session_in(&dir, "claude").as_deref(), Some("4f2a-b_9"));
-        assert!(keep_last_session(&dir, "claude", "a/b").is_err());
-        assert!(keep_last_session(&dir, "../x", "ok").is_err());
+        // v9 ticket 61: with the program its hook ran as; older files have none.
+        let id = "4f2a-b_9".to_owned();
+        for program in ["claude", "codex", "omp"] {
+            keep_last_session(&dir, "claude", &id, program).unwrap();
+            let kept = last_session_in(&dir, "claude");
+            assert_eq!(kept, Some((id.clone(), Some(program))));
+        }
+        assert!(keep_last_session(&dir, "claude", "a/b", "claude").is_err());
+        assert!(keep_last_session(&dir, "claude", "ok", "other").is_err());
+        assert!(keep_last_session(&dir, "../x", "ok", "claude").is_err());
+        for (text, program) in [("4f2a-b_9\n", None), ("4f2a-b_9\tother\n", Some(""))] {
+            std::fs::write(dir.join("last-session-old"), text).unwrap();
+            assert_eq!(last_session_in(&dir, "old"), Some((id.clone(), program)));
+        }
         assert_eq!(last_session_in(&dir, "../x"), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
