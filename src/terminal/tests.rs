@@ -6759,8 +6759,14 @@ fn agent_context_and_tokens_render_and_dash_without_them() {
         ("claude".into(), "w1".into(), AgentState::Thinking),
         ("codex".into(), "w2".into(), AgentState::Idle),
     ];
+    let numbers = vibeconsole_core::numbers::Numbers {
+        used: Some(62),
+        size: Some(200_000),
+        tokens: Some(1_400_000),
+        ..Default::default()
+    };
     ui.contexts
-        .insert("claude".into(), (Some(62), Some(200_000), Some(1_400_000)));
+        .insert("claude".into(), (numbers, std::time::SystemTime::now()));
     let rows = ui.live_panes(120, usize::MAX).remove(1).1;
     let lines = rows.iter().map(|(l, _)| l[0].clone()).collect::<Vec<_>>();
     assert!(
@@ -6787,6 +6793,314 @@ fn agent_context_and_tokens_render_and_dash_without_them() {
         .join("\n");
     assert!(text.contains("Context 62% of 200k · 1.4M tokens"), "{text}");
     assert!(text.contains("Context — · tokens —"));
+    assert!(text.contains("Model — · cost —"), "v9 ticket 03: {text}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 03: a hook session file for session `id`, as `agent-event` writes it: `kind` in
+/// Orca pane `pane` (this test process stands in for the agent's).
+fn hook_session(id: &str, kind: &str, cwd: &str, pane: &str) -> PathBuf {
+    let dir = crate::status::state_dir().unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("session-{id}"));
+    let line = format!("thinking\t{}\t{kind}\t{cwd}\t{pane}\n", std::process::id());
+    std::fs::write(&file, line).unwrap();
+    file
+}
+/// v9 ticket 03: Claude's status line for session `id`, from `testdata/claude-statusline.json`
+/// (its docs' schema), through what `vibeconsole statusline` writes, under config folder
+/// `account`.
+fn claude_line(id: &str, account: &str, model: &str, cost: &str, used: &str, five: &str) {
+    let reset = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let input = (include_str!("../../testdata/claude-statusline.json"))
+        .replace("SESSION", id)
+        .replace("MODEL", model)
+        .replace("COST", cost)
+        .replace("USED", used)
+        .replace("FIVE", five)
+        .replace("WEEK", "20")
+        .replace("RESET", &reset.to_string());
+    let dir = crate::status::state_dir().unwrap();
+    vibeconsole_core::numbers::write_claude(&input, account, &dir).unwrap();
+}
+/// Two Orca-hosted agents, one per pane of tab `tab`, as Orca lists them (review: a tab per
+/// test, since tests share one state folder and a pane's newest session wins).
+fn orca_pair(ui: &mut Terminal, kinds: [&str; 2], tab: &str) {
+    let live = crate::status::orca_live_sessions(&format!(
+        r#"{{"ok":true,"result":{{"hostScope":{{"hostIds":["local"]}},
+            "worktrees":[{{"hostId":"local","path":"/work/api","repo":"api","agents":[
+                {{"agentType":"{}","paneKey":"{tab}:pane1","state":"working","hasLivePty":true}},
+                {{"agentType":"{}","paneKey":"{tab}:pane2","state":"working","hasLivePty":true}}]}}]}}}}"#,
+        kinds[0], kinds[1]
+    ))
+    .unwrap();
+    ui.orca_places = BTreeMap::new();
+    for (name, session) in ["first", "second"].into_iter().zip(&live) {
+        ui.orca_places
+            .insert(name.into(), OrcaPlace::Live(session.clone(), None));
+    }
+    ui.agent_states = vec![
+        ("first".into(), String::new(), AgentState::Thinking),
+        ("second".into(), String::new(), AgentState::Thinking),
+    ];
+    ui.agent_places = vec![(mappings::Host::Orca, None); 2];
+}
+/// Live's agent entries at 140 columns; a row's numbers line (an entry of its own) joined to it.
+fn live_text(ui: &Terminal) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    for (lines, _) in ui.live_panes(140, usize::MAX).remove(1).1 {
+        if lines.len() > 1 {
+            rows.extend(lines); // the limits entry: a line per account
+            continue;
+        }
+        let text = lines.join("\n");
+        match rows.last_mut() {
+            Some(row) if text.starts_with("    ") && row.contains('●') => {
+                *row += &format!("\n{text}")
+            }
+            _ => rows.push(text),
+        }
+    }
+    rows
+}
+
+/// v9 ticket 03: Claude's status line from an Orca pane (no agent variable) lands on the
+/// agent in that pane and no other, by session ID: context, tokens, model, cost and age. Each
+/// of two accounts shows its limits once; an agent with no numbers shows dashes, never zero.
+#[test]
+fn a_claude_status_line_from_an_orca_pane_lands_on_its_row_only() {
+    let (dir, mut ui, _ran, _) = configure_session("live-claude");
+    ui.status_at = Instant::now() + Duration::from_secs(3600);
+    orca_pair(&mut ui, ["claude", "claude"], "tab31");
+    let (a, b) = ("v9-03-claude-a", "v9-03-claude-b");
+    let files = [
+        hook_session(a, "claude", "/work/api", "tab31:pane1"),
+        hook_session(b, "claude", "/work/api", "tab31:pane2"),
+    ];
+    claude_line(a, "/home/u/.claude", "Opus 5.5", "1.25", "61.6", "42");
+    ui.read_contexts();
+    let rows = live_text(&ui);
+    let first = rows.iter().find(|r| r.contains("● first")).unwrap();
+    let second = rows.iter().find(|r| r.contains("● second")).unwrap();
+    assert!(
+        first.contains("▰▰▰▱▱ 62%")
+            && first.contains("Opus 5.5 · $1.25 ·")
+            && first.contains("ago"),
+        "{first}"
+    );
+    assert!(
+        !second.contains("62%") && !second.contains("Opus") && second.matches('—').count() >= 2,
+        "no numbers: dashes: {second}"
+    );
+    assert!(!second.contains(" 0%"), "{second}");
+    let claude = rows
+        .iter()
+        .filter(|r| r.contains("Claude · 5h 58% left, resets"))
+        .count();
+    assert_eq!(claude, 1, "{rows:#?}");
+
+    // The second session, under another account: its own row, its own limits line.
+    claude_line(b, "/home/u/.claude-work", "Sonnet 5.5", "0.10", "12", "90");
+    ui.read_contexts();
+    let rows = live_text(&ui);
+    let first = rows.iter().find(|r| r.contains("● first")).unwrap();
+    let second = rows.iter().find(|r| r.contains("● second")).unwrap();
+    assert!(
+        first.contains("62%") && first.contains("Opus 5.5") && !first.contains("Sonnet"),
+        "{first}"
+    );
+    assert!(
+        second.contains("12%") && second.contains("Sonnet 5.5 · $0.10") && !second.contains("Opus"),
+        "{second}"
+    );
+    let limits = rows
+        .iter()
+        .filter(|r| r.contains("% left, resets"))
+        .collect::<Vec<_>>();
+    assert_eq!(limits.len(), 2, "one line per account: {limits:#?}");
+    assert!(
+        limits
+            .iter()
+            .any(|l| l.contains("Claude · 5h 58% left") && l.contains("week 80% left"))
+    );
+    assert!(
+        limits
+            .iter()
+            .any(|l| l.contains("Claude (.claude-work) · 5h 10% left"))
+    );
+    let state = crate::status::state_dir().unwrap();
+    for file in files {
+        std::fs::remove_file(file).unwrap();
+    }
+    for id in [a, b] {
+        std::fs::remove_file(state.join(format!("numbers-{id}"))).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 03: a recorded Codex `token_count` event, in that session's own file, fills
+/// its row (context, tokens, model) and the account's limits; a later event with no limits
+/// keeps them; no prompt text is read out.
+#[test]
+fn a_codex_token_count_fills_its_row_and_the_account_limits() {
+    let (dir, mut ui, _ran, _) = configure_session("live-codex");
+    ui.status_at = Instant::now() + Duration::from_secs(3600);
+    orca_pair(&mut ui, ["codex", "codex"], "tab32");
+    let id = "01a298be-6006-7253-86e3-51626041f7e0";
+    let hook = hook_session(id, "codex", "/work/api", "tab32:pane1");
+    let days = dir.join("codex/sessions/2026/12/21");
+    std::fs::create_dir_all(&days).unwrap();
+    // The recorded resets are in the past by now; move them an hour and a week ahead.
+    let now = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
+        .unwrap()
+        .as_secs();
+    let rollout = (include_str!("../../testdata/codex-rollout-fedora44.jsonl"))
+        .replace("1797881497", &(now + 3600).to_string())
+        .replace("1798330976", &(now + 6 * 24 * 3600).to_string());
+    let file = days.join(format!("rollout-2026-12-21T17-15-42-{id}.jsonl"));
+    std::fs::write(&file, rollout).unwrap();
+    ui.codex_sessions = Some(dir.join("codex/sessions"));
+    ui.read_contexts();
+    let rows = live_text(&ui);
+    let first = rows.iter().find(|r| r.contains("● first")).unwrap();
+    let second = rows.iter().find(|r| r.contains("● second")).unwrap();
+    // 433,738 of 475,000 tokens in context; 62,128,561 so far, 61,385,344 of them cache reads.
+    assert!(
+        first.contains("▰▰▰▰▰ 91%")
+            && first.contains("743k")
+            && first.contains("gpt-6.2-sol · — ·"),
+        "{first}"
+    );
+    assert!(
+        !second.contains("91%") && !second.contains("gpt"),
+        "{second}"
+    );
+    let limits = rows
+        .iter()
+        .filter(|r| r.contains("% left, resets"))
+        .collect::<Vec<_>>();
+    assert_eq!(limits.len(), 1, "{limits:#?}");
+    assert!(
+        limits[0].contains("Codex · 5h 0% left, resets")
+            && limits[0].contains("week 59% left, resets"),
+        "{}",
+        limits[0]
+    );
+    let all = format!("{rows:?}{:?}", ui.contexts);
+    assert!(
+        !all.contains("MUST-NOT-SHOW") && !all.contains("/work/api\""),
+        "{all}"
+    );
+    // Review: another bucket's limits (`premium`) don't replace the account's, and a line
+    // still being written (cut inside a UTF-8 character) keeps what was read.
+    use std::io::Write;
+    let mut append = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap();
+    let premium = r#"{"type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"premium","primary":{"used_percent":5.0,"window_minutes":300,"resets_at":NOW}}}}"#;
+    writeln!(
+        append,
+        "{}",
+        premium.replace("NOW", &(now + 3600).to_string())
+    )
+    .unwrap();
+    let half = "{\"type\":\"response_item\",\"payload\":{\"text\":\"caf\u{e9}";
+    append
+        .write_all(half.as_bytes().split_last().unwrap().1)
+        .unwrap();
+    drop(append);
+    ui.read_contexts();
+    let rows = live_text(&ui);
+    let first = rows.iter().find(|r| r.contains("● first")).unwrap();
+    assert!(
+        first.contains("91%") && first.contains("gpt-6.2-sol"),
+        "{first}"
+    );
+    assert!(
+        rows.iter().any(|r| r.contains("Codex · 5h 0% left"))
+            && !rows.iter().any(|r| r.contains("5h 95% left")),
+        "{rows:#?}"
+    );
+    std::fs::remove_file(hook).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 03: two Codex sessions of two accounts in two panes never mix: each row its own
+/// numbers, each account its own limits line.
+#[test]
+fn two_codex_accounts_and_sessions_never_mix() {
+    let (dir, mut ui, _ran, _) = configure_session("live-two-codex");
+    ui.status_at = Instant::now() + Duration::from_secs(3600);
+    orca_pair(&mut ui, ["codex", "codex"], "tab33");
+    let now = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
+        .unwrap()
+        .as_secs();
+    let days = dir.join("codex/sessions/2026/12/21");
+    std::fs::create_dir_all(&days).unwrap();
+    let recorded = include_str!("../../testdata/codex-rollout-fedora44.jsonl");
+    let mut hooks = Vec::new();
+    for (id, pane, account, model, five) in [
+        (
+            "v9-03-codex-a",
+            "tab33:pane1",
+            "acct-test-0001",
+            "gpt-6.2-sol",
+            "100.0",
+        ),
+        (
+            "v9-03-codex-b",
+            "tab33:pane2",
+            "acct-test-0002",
+            "gpt-6.2-mini",
+            "25.0",
+        ),
+    ] {
+        hooks.push(hook_session(id, "codex", "/work/api", pane));
+        let rollout = (recorded.replace("acct-test-0001", account))
+            .replace("gpt-6.2-sol", model)
+            .replace(
+                "\"used_percent\":100.0",
+                &format!("\"used_percent\":{five}"),
+            )
+            .replace("1797881497", &(now + 3600).to_string())
+            .replace("1798330976", &(now + 6 * 24 * 3600).to_string());
+        let file = days.join(format!("rollout-2026-12-21T17-15-42-{id}.jsonl"));
+        std::fs::write(file, rollout).unwrap();
+    }
+    ui.codex_sessions = Some(dir.join("codex/sessions"));
+    ui.read_contexts();
+    let rows = live_text(&ui);
+    let first = rows.iter().find(|r| r.contains("● first")).unwrap();
+    let second = rows.iter().find(|r| r.contains("● second")).unwrap();
+    assert!(
+        first.contains("gpt-6.2-sol") && !first.contains("mini"),
+        "{first}"
+    );
+    assert!(second.contains("gpt-6.2-mini"), "{second}");
+    let limits = rows
+        .iter()
+        .filter(|r| r.contains("% left, resets"))
+        .collect::<Vec<_>>();
+    assert_eq!(limits.len(), 2, "{limits:#?}");
+    assert!(
+        limits
+            .iter()
+            .any(|l| l.contains("Codex …0001 · 5h 0% left")),
+        "{limits:#?}"
+    );
+    assert!(
+        limits
+            .iter()
+            .any(|l| l.contains("Codex …0002 · 5h 75% left")),
+        "{limits:#?}"
+    );
+    for hook in hooks {
+        std::fs::remove_file(hook).unwrap();
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -9553,12 +9867,14 @@ fn live_orca_uses_hook_folder_and_labels_workspace_fallback() {
             cwd: "/work/VibeConsole/core".into(),
             kind: "codex",
             pane: Some("tab:codex".into()),
+            id: String::new(),
         },
         Session {
             state: AgentState::Thinking,
             cwd: "/another/project".into(),
             kind: "codex",
             pane: Some("tab:unrelated".into()),
+            id: String::new(),
         },
     ];
     ui.orca_places = orca_places(&config, Some(&live), &hooks);
@@ -9768,8 +10084,10 @@ fn live_agents_sort_go_to_the_agent_and_switch_to_cards() {
     assert!(
         at("AGENT") < at("PROJECT") && at("PROJECT") < at("FOLDER") && at("FOLDER") < at("STATUS")
     );
+    // v9 ticket 03: each row's numbers line under it and the limits entry are no rows.
     let order = lines[2..]
         .iter()
+        .filter(|l| l.contains('●'))
         .map(|l| l.split_whitespace().nth(1).unwrap().to_owned())
         .collect::<Vec<_>>();
     assert_eq!(
@@ -9784,7 +10102,11 @@ fn live_agents_sort_go_to_the_agent_and_switch_to_cards() {
             "done"
         ]
     );
-    for (line, word) in lines[2..].iter().zip([
+    let rows = lines[2..]
+        .iter()
+        .filter(|l| l.contains('●'))
+        .collect::<Vec<_>>();
+    for (line, word) in rows.iter().zip([
         "NEEDS INPUT",
         "DECISION",
         "WORKING",
@@ -9795,13 +10117,13 @@ fn live_agents_sort_go_to_the_agent_and_switch_to_cards() {
     ]) {
         assert!(line.contains('●') && line.contains(word), "{line}");
     }
-    assert!(lines[2].contains("VibeConsole") && lines[2].contains("/VibeConsole/docs"));
-    assert!(
-        lines[7].contains("—"),
-        "herdr without a folder: {}",
-        lines[7]
-    );
-    assert!(agents[5].1.is_none(), "an outside session opens nothing");
+    assert!(rows[0].contains("VibeConsole") && rows[0].contains("/VibeConsole/docs"));
+    assert!(rows[5].contains("—"), "herdr without a folder: {}", rows[5]);
+    let outside = agents
+        .iter()
+        .find(|(l, _)| l[0].contains("outside"))
+        .unwrap();
+    assert!(outside.1.is_none(), "an outside session opens nothing");
 
     // Entries: Resume, Release all, Quit, Quit until next login, View, (heading), asker,
     // orca-claude, busy,

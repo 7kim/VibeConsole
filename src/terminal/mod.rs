@@ -30,6 +30,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
+use vibeconsole_core::numbers::{self, Numbers};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Key {
@@ -983,8 +984,21 @@ struct Terminal {
     focus: bool,
     /// v7.7 ticket 162: per agent, (percent used, window size, tokens so far) from its
     /// context file and transcript; read in the status refresh; transcripts by bytes read.
-    contexts: BTreeMap<String, (Option<u8>, Option<u64>, Option<u64>)>,
+    /// v9 ticket 03: each row's numbers by its session ID (key: the agent's name, or a
+    /// folder row's folder), and when they were reported.
+    contexts: BTreeMap<String, (Numbers, std::time::SystemTime)>,
     token_cache: BTreeMap<PathBuf, (u64, u64)>,
+    /// v9 ticket 03: Codex session files by session ID, how far each was read, and IDs with
+    /// no file yet (looked for again after a while).
+    codex_files: BTreeMap<String, PathBuf>,
+    codex_reads: BTreeMap<PathBuf, numbers::CodexRead>,
+    codex_missing: BTreeMap<String, Instant>,
+    /// v9 ticket 03: `<CODEX_HOME>/sessions` (tests set their own; none by default).
+    codex_sessions: Option<PathBuf>,
+    /// v9 ticket 03: each folder row's busy sessions (hook session ID, program).
+    folder_ids: BTreeMap<String, Vec<(String, &'static str)>>,
+    /// v9 ticket 03 review: whether each agent (as `agent_places`) launches Codex.
+    agent_codex: Vec<bool>,
     /// v7.7 ticket 163: what Undo would undo (`14:02 · Bank A Pad 5 → Orca IDE`), read on
     /// 2 Mappings.
     undo_row: String,
@@ -2446,6 +2460,16 @@ impl Terminal {
             focus: false,
             contexts: BTreeMap::new(),
             token_cache: BTreeMap::new(),
+            codex_files: BTreeMap::new(),
+            codex_reads: BTreeMap::new(),
+            codex_missing: BTreeMap::new(),
+            #[cfg(not(test))]
+            codex_sessions: (crate::status::TOOLS[1].hooks_file().ok())
+                .and_then(|file| Some(file.parent()?.join("sessions"))),
+            #[cfg(test)]
+            codex_sessions: None,
+            folder_ids: BTreeMap::new(),
+            agent_codex: Vec::new(),
             undo_row: String::new(),
             #[cfg(test)]
             usage_dir: Some(std::env::temp_dir().join(format!(
@@ -2712,6 +2736,16 @@ impl Terminal {
     }
     /// v7.7 ticket 161: what was tracked, seen at `now`: the wait and the last hour.
     fn agent_rows_at(&self, now: Instant) -> Vec<AgentRow> {
+        // v9 ticket 03: the row's numbers and their age; how long it has been in its state.
+        let numbers_seen = |key: &str| {
+            let (numbers, at) = self.contexts.get(key)?;
+            Some((numbers.clone(), at.elapsed().unwrap_or_default()))
+        };
+        let in_state = |name: &str, state: AgentState| {
+            (self.agent_since.get(name))
+                .filter(|(since, _)| *since == state)
+                .map(|(_, at)| now.saturating_duration_since(*at))
+        };
         let waiting = |name: &str, state: AgentState| {
             (state.asks() || state == AgentState::Finished)
                 .then(|| self.agent_since.get(name))
@@ -2772,7 +2806,8 @@ impl Terminal {
                     host: Some(host),
                     wait: waiting(name, state),
                     hour: hour(name),
-                    context: self.contexts.get(name).copied(),
+                    context: numbers_seen(name),
+                    in_state: in_state(name, state),
                 }
             })
             .chain(self.lights.sessions().iter().map(|(source, state, _)| {
@@ -2792,7 +2827,8 @@ impl Terminal {
                     host: None,
                     wait: waiting(&key, *state),
                     hour: hour(&key),
-                    context: None,
+                    context: numbers_seen(source),
+                    in_state: in_state(&key, *state),
                     name,
                 }
             }))
@@ -3017,27 +3053,114 @@ impl Terminal {
         self.insights = panes;
     }
     /// v7.7 ticket 162: each agent's context file and transcript tokens (new lines only).
+    /// v9 ticket 03: by session ID first, for every host: a tmux or herdr agent's last hook
+    /// session, an Orca agent's live pane's, a folder row's one busy session (several: whose
+    /// numbers is unknown, so none). Then a tmux agent's own context file.
     fn read_contexts(&mut self) {
         let Ok(dir) = crate::status::state_dir() else {
             return;
         };
-        let names = self
-            .agent_states
-            .iter()
-            .map(|(n, _, _)| n.clone())
-            .collect::<Vec<_>>();
-        self.contexts.clear();
-        for name in names {
-            let Some(context) = crate::status::read_context(&dir, &name) else {
-                continue;
+        // (row key, its session ID and whether Codex reported it, an agent's own name)
+        let mut rows = Vec::new();
+        for (index, (name, _, _)) in self.agent_states.iter().enumerate() {
+            let orca =
+                self.agent_places.get(index).map(|(host, _)| *host) == Some(mappings::Host::Orca);
+            let codex = self.agent_codex.get(index).copied().unwrap_or(false);
+            let id = match self.orca_places.get(name).and_then(OrcaPlace::live) {
+                Some((session, _)) => {
+                    crate::status::orca_last_session_in(&dir, &session.pane, &session.kind)
+                        .map(|id| (id, session.kind == "codex"))
+                }
+                None if !orca => crate::status::last_session_in(&dir, name).map(|id| (id, codex)),
+                None => None,
             };
-            let tokens = context.transcript.and_then(|path| {
-                let cache = self.token_cache.entry(path.clone()).or_default();
-                crate::status::transcript_tokens(&path, cache).ok()
-            });
-            self.contexts
-                .insert(name, (context.used, context.size, tokens));
+            rows.push((name.clone(), id, true));
         }
+        for (folder, ids) in &self.folder_ids {
+            let id = match &ids[..] {
+                [(id, kind)] if !id.is_empty() => Some((id.clone(), *kind == "codex")),
+                _ => None,
+            };
+            rows.push((folder.clone(), id, false));
+        }
+        self.contexts.clear();
+        for (key, id, agent) in rows {
+            let found = (id.and_then(|(id, codex)| self.session_numbers(&dir, &id, codex)))
+                .or_else(|| agent.then(|| self.agent_context(&dir, &key)).flatten());
+            if let Some(found) = found {
+                self.contexts.insert(key, found);
+            }
+        }
+    }
+    /// A transcript's tokens so far, new lines only.
+    fn transcript_tokens(&mut self, path: Option<PathBuf>) -> Option<u64> {
+        let path = path?;
+        let cache = self.token_cache.entry(path.clone()).or_default();
+        crate::status::transcript_tokens(&path, cache).ok()
+    }
+    /// v9 ticket 03: session `id`'s numbers: Claude's status line's, or (`codex`) its Codex
+    /// session file's, found under the Codex home that session's process runs with.
+    fn session_numbers(
+        &mut self,
+        dir: &Path,
+        id: &str,
+        codex: bool,
+    ) -> Option<(Numbers, std::time::SystemTime)> {
+        if !codex {
+            let (mut found, at) = numbers::read_claude(dir, id)?;
+            found.tokens = self.transcript_tokens(found.transcript.clone());
+            return Some((found, at));
+        }
+        let file = match self.codex_files.get(id) {
+            Some(file) => file.clone(),
+            None => {
+                // ponytail: a Codex session whose file isn't there yet is looked for again
+                // every 30 s, each time through every day folder of its Codex home.
+                if (self.codex_missing.get(id))
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+                {
+                    return None;
+                }
+                let sessions = self.codex_sessions.clone()?;
+                #[cfg(not(test))]
+                let sessions = match crate::status::session_pid_in(dir, id).filter(|p| *p > 0) {
+                    Some(pid) => numbers::codex_home_of(pid, sessions.parent()?).join("sessions"),
+                    None => sessions,
+                };
+                let Some(file) = numbers::codex_file(&sessions, id) else {
+                    self.codex_missing.insert(id.to_owned(), Instant::now());
+                    return None;
+                };
+                self.codex_files.insert(id.to_owned(), file.clone());
+                file
+            }
+        };
+        let read = self.codex_reads.entry(file.clone()).or_default();
+        // Review: a failed read keeps what was read before.
+        let _ = numbers::read_codex(&file, read);
+        let found = read.numbers.clone();
+        let at = std::fs::metadata(&file).ok()?.modified().ok()?;
+        (found != Numbers::default()).then_some((found, at))
+    }
+    /// v7.7 ticket 162: a tmux agent's own context file (its status line with
+    /// `VIBECONSOLE_AGENT`), when no session's numbers are known.
+    fn agent_context(
+        &mut self,
+        dir: &Path,
+        name: &str,
+    ) -> Option<(Numbers, std::time::SystemTime)> {
+        let context = crate::status::read_context(dir, name)?;
+        let file = crate::status::context_file(dir, name);
+        let at = std::fs::metadata(file).ok()?.modified().ok()?;
+        let tokens = self.transcript_tokens(context.transcript.clone());
+        let found = Numbers {
+            used: context.used,
+            size: context.size,
+            tokens,
+            transcript: context.transcript,
+            ..Numbers::default()
+        };
+        Some((found, at))
     }
     /// v7.7 ticket 161: each agent's state change time and busy seconds, at `now` (the status
     /// refresh calls it; tests pass a clock).
@@ -3991,6 +4114,7 @@ impl Terminal {
                         wait: None,
                         hour: String::new(),
                         context: None,
+                        in_state: None,
                     }
                     .place();
                     rows.push(one(
@@ -4755,14 +4879,19 @@ impl Terminal {
                     &format!("{} · {}{}", row.project, row.place(), row.place_suffix()),
                     width.saturating_sub(4),
                 ));
-                lines.push(match row.context {
-                    Some((used, size, tokens)) => format!(
+                lines.push(match &row.context {
+                    Some((numbers, _)) => format!(
                         "Context {} of {} · {} tokens",
-                        used.map_or("—".into(), |u| format!("{u}%")),
-                        tokens_text(size),
-                        tokens_text(tokens)
+                        numbers.used.map_or("—".into(), |u| format!("{u}%")),
+                        tokens_text(numbers.size),
+                        tokens_text(numbers.tokens)
                     ),
                     None => "Context — · tokens —".into(),
+                });
+                // v9 ticket 03: the model, cost and the numbers' age.
+                lines.push(match &row.context {
+                    Some((numbers, age)) => numbers_text(numbers, *age),
+                    None => "Model — · cost —".into(),
                 });
                 let card = crate::screen::card(&row.name, &lines, width, chosen);
                 agents.push((card, open));
@@ -4796,8 +4925,14 @@ impl Terminal {
                     };
                     text += &fit(&format!("{place}{suffix}"), 28);
                 }
-                let status = format!("{}{}", row.state.label(), wait_text(row.wait, true));
-                let (used, tokens) = row.context.map_or((None, None), |(u, _, t)| (u, t));
+                // v9 ticket 03: every state shows how long it has lasted.
+                let status = format!(
+                    "{}{}",
+                    row.state.label(),
+                    wait_text(row.wait.or(row.in_state), true)
+                );
+                let (used, tokens) =
+                    (row.context.as_ref()).map_or((None, None), |(n, _)| (n.used, n.tokens));
                 match (context, hour) {
                     (false, _) => text + &status,
                     (true, false) => {
@@ -4838,12 +4973,31 @@ impl Terminal {
                     },
                     open,
                 ));
+                // v9 ticket 03: its model, cost and the numbers' age, under it (review: an
+                // entry of its own, so the row's selection mark stays on the row, and always
+                // there, so a refresh never moves the selection).
+                let numbers = match &row.context {
+                    Some((numbers, age)) => numbers_text(numbers, *age),
+                    None => "Model — · cost —".into(),
+                };
+                agents.push(one(fit(&format!("    {numbers}"), width), None));
             }
         }
         // v7.9 tickets 151, 153: app-server agents' last turns, a failure naming its stage.
         for note in &self.turn_notes {
             agents.push(one(format!("  {note}"), None));
         }
+        // v9 ticket 03: each account's limits, once, in one entry (review: always one, so
+        // the panes after it keep their places).
+        let limits = account_lines(&self.contexts, std::time::SystemTime::now());
+        let limits = if limits.is_empty() {
+            vec!["  Limits —".into()]
+        } else {
+            (limits.iter())
+                .map(|line| fit(&format!("  {line}"), width))
+                .collect()
+        };
+        agents.push((limits, None));
         let mut panes = vec![
             ("Live".to_owned(), buttons),
             (
@@ -5077,6 +5231,14 @@ impl Terminal {
             Default::default()
         };
         self.lights.set_sessions(light_sessions, light_kinds);
+        // v9 ticket 03: which hook sessions each folder row stands for, to join numbers.
+        self.folder_ids = if config.status_lights {
+            crate::status::source_ids(&sessions, &config.light_folders, other)
+                .into_iter()
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         self.agent_cards = config.look.agent_cards;
         self.xbox_seen |= self
             .gamepad
@@ -5092,6 +5254,16 @@ impl Terminal {
             self.read_problems();
         }
         self.read_config_view(config.clone());
+        // Review: the program, past `env` and `NAME=value` words, by its file name.
+        // ponytail: a wrapper script with another name counts as Claude; read the hook
+        // session's kind if tmux agents ever keep one.
+        self.agent_codex = (config.agents.iter())
+            .map(|a| {
+                let program = (a.launch.split_whitespace())
+                    .find(|word| *word != "env" && !word.contains('='));
+                program.and_then(|p| Path::new(p).file_name()) == Some("codex".as_ref())
+            })
+            .collect();
         self.agent_places = config
             .agents
             .iter()
@@ -13710,8 +13882,97 @@ struct AgentRow {
     /// v7.7 ticket 161: how busy it was in each 7½ minutes of the last hour (▁▃▅█).
     hour: String,
     /// v7.7 ticket 162: percent of the context window used, its size, tokens so far; `None`
-    /// for an agent that doesn't report them.
-    context: Option<(Option<u8>, Option<u64>, Option<u64>)>,
+    /// for an agent that doesn't report them. v9 ticket 03: all its session's numbers, and
+    /// how old they are.
+    context: Option<(Numbers, Duration)>,
+    /// v9 ticket 03: how long it has been in its state.
+    in_state: Option<Duration>,
+}
+/// v9 ticket 03: `Opus 4.6 · $1.24 · 3 min ago`: the model, the cost so far, the numbers' age.
+fn numbers_text(numbers: &Numbers, age: Duration) -> String {
+    format!(
+        "{} · {} ·{} ago",
+        numbers.model.as_deref().unwrap_or("—"),
+        numbers.cost.map_or("—".into(), |c| format!("${c:.2}")),
+        wait_text(Some(age), false)
+    )
+}
+/// v9 ticket 03: a reset time: `18:30` within a day, else `Fri 09:00`.
+fn reset_text(resets: u64, now: u64) -> String {
+    if resets <= now + 24 * 3600 {
+        return clock(resets);
+    }
+    // SAFETY: localtime_r fills the zeroed struct from a valid time_t.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let time = resets as libc::time_t;
+    unsafe { libc::localtime_r(&time, &mut tm) };
+    let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][tm.tm_wday.clamp(0, 6) as usize];
+    format!("{day} {}", clock(resets))
+}
+/// v9 ticket 03: each account's limits once, from its newest report: `Claude · 5h 58% left,
+/// resets 18:30 · week 80% left, resets Fri 09:00 · 3 min ago`. A window past its reset is
+/// left out (what is left then isn't known); an account with none left says nothing.
+fn account_lines(
+    reports: &BTreeMap<String, (Numbers, std::time::SystemTime)>,
+    now: std::time::SystemTime,
+) -> Vec<String> {
+    let mut newest: BTreeMap<&str, (&Numbers, std::time::SystemTime)> = BTreeMap::new();
+    for (numbers, at) in reports.values() {
+        let Some(account) = numbers.account.as_deref() else {
+            continue;
+        };
+        if numbers.limits.is_empty() || newest.get(account).is_some_and(|(_, seen)| seen >= at) {
+            continue;
+        }
+        newest.insert(account, (numbers, *at));
+    }
+    let secs = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let codex_accounts = newest.keys().filter(|a| a.starts_with("codex")).count();
+    (newest.iter())
+        .filter_map(|(account, (numbers, at))| {
+            let label = match account.split_once(':') {
+                Some(("claude", dir)) if dir.ends_with("/.claude") => "Claude".to_owned(),
+                Some(("claude", dir)) => format!("Claude ({})", folder_name(dir)),
+                Some(("codex", home)) if codex_accounts > 1 && home.starts_with('/') => {
+                    format!("Codex ({})", folder_name(home))
+                }
+                Some(("codex", id)) if codex_accounts > 1 => {
+                    let tail: String = id
+                        .chars()
+                        .rev()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    format!("Codex …{tail}")
+                }
+                _ if account.starts_with("codex") => "Codex".to_owned(),
+                _ => return None,
+            };
+            let windows = (numbers.limits.iter())
+                .filter(|l| l.resets > secs)
+                .map(|l| {
+                    format!(
+                        "{} {}% left, resets {}",
+                        l.name,
+                        100 - l.used.min(100),
+                        reset_text(l.resets, secs)
+                    )
+                })
+                .collect::<Vec<_>>();
+            let age = now.duration_since(*at).unwrap_or_default();
+            (!windows.is_empty()).then(|| {
+                format!(
+                    "{label} · {} ·{} ago",
+                    windows.join(" · "),
+                    wait_text(Some(age), false)
+                )
+            })
+        })
+        .collect()
 }
 /// v7.7 ticket 162: `▰▰▰▱▱ 62%`, or `—`.
 fn context_text(used: Option<u8>) -> String {

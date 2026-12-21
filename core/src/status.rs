@@ -681,6 +681,9 @@ pub struct Session {
     /// The agent program that reported it (`claude`, `codex`); "" when not known (v7 ticket 59).
     pub kind: &'static str,
     pub pane: Option<String>,
+    /// v9 ticket 03: its hook session ID (the Live page joins numbers by it); "" for
+    /// sessions other apps report.
+    pub id: String,
 }
 
 #[derive(Clone, Debug)]
@@ -829,6 +832,7 @@ pub fn herdr_sessions(json: &str) -> Vec<Session> {
                 cwd,
                 kind: "",
                 pane: None,
+                id: String::new(),
             })
         })
         .collect()
@@ -888,6 +892,7 @@ pub fn orca_sessions(text: &str) -> Vec<Session> {
                 cwd: folder.to_owned(),
                 kind: "",
                 pane: None,
+                id: String::new(),
             })
         })
         .collect()
@@ -936,6 +941,10 @@ fn sessions_in(dir: &Path, alive: impl Fn(u32) -> bool) -> Vec<Session> {
                     .next()
                     .filter(|pane| valid_pane(pane))
                     .map(str::to_owned),
+                id: (name.strip_prefix("session-"))
+                    .filter(|id| valid_session_id(id))
+                    .unwrap_or_default()
+                    .to_owned(),
             }),
             _ => {
                 let _ = std::fs::remove_file(entry.path());
@@ -1008,6 +1017,34 @@ pub fn source_kinds(
             (!kinds.is_empty()).then(|| (name, kinds.join("+")))
         })
         .collect()
+}
+/// v9 ticket 03: each `source_states` entry's busy sessions: (hook session ID, program).
+/// Review: every one counts, "" for a session other apps report, so one row standing for
+/// several is never taken for one.
+pub fn source_ids(
+    sessions: &[Session],
+    folders: &[(String, i8)],
+    other: Option<i8>,
+) -> Vec<(String, Vec<(String, &'static str)>)> {
+    source_states(sessions, folders, other)
+        .into_iter()
+        .map(|(name, _, _)| {
+            let ids = (sessions.iter())
+                .filter(|s| s.state != AgentState::Idle)
+                .filter(|s| source_of(&s.cwd, folders, other).as_deref() == Some(name.as_str()))
+                .map(|s| (s.id.clone(), s.kind))
+                .collect();
+            (name, ids)
+        })
+        .collect()
+}
+/// v9 ticket 03 review: the agent process of hook session `id` (0: none found).
+pub fn session_pid_in(dir: &Path, id: &str) -> Option<u32> {
+    if !valid_session_id(id) {
+        return None;
+    }
+    let text = std::fs::read_to_string(dir.join(format!("session-{id}"))).ok()?;
+    text.split('\t').nth(1)?.parse().ok()
 }
 /// The `source_states` entry a session in `cwd` belongs to: the deepest light folder holding
 /// it, else (with `other`) its own folder.
@@ -3452,12 +3489,14 @@ mod tests {
                     cwd: "/work/app".into(),
                     kind: "",
                     pane: None,
+                    id: String::new(),
                 },
                 Session {
                     state: NeedsInput,
                     cwd: "/work/lib".into(),
                     kind: "",
                     pane: None,
+                    id: String::new(),
                 },
             ]
         );
@@ -3470,6 +3509,7 @@ mod tests {
             cwd: "/work/app".into(),
             kind: "",
             pane: None,
+            id: String::new(),
         }];
         let all = with_fallback(hooks, orca);
         assert_eq!(all.len(), 2);
@@ -3497,18 +3537,21 @@ mod tests {
                     cwd: "/work/api".into(),
                     kind: "",
                     pane: None,
+                    id: String::new(),
                 },
                 Session {
                     state: NeedsInput,
                     cwd: "/work/docs".into(),
                     kind: "",
                     pane: None,
+                    id: String::new(),
                 },
                 Session {
                     state: Finished,
                     cwd: "/work/old".into(),
                     kind: "",
                     pane: None,
+                    id: String::new(),
                 },
             ]
         );
@@ -3523,6 +3566,7 @@ mod tests {
             cwd: "/work/api".into(),
             kind: "",
             pane: None,
+            id: String::new(),
         }];
         assert_eq!(with_fallback(hooks, found).len(), 3);
     }
@@ -3631,30 +3675,35 @@ mod tests {
                 cwd: "/work/app/src".into(),
                 kind: "",
                 pane: None,
+                id: String::new(),
             },
             Session {
                 state: NeedsInput,
                 cwd: "/work/app".into(),
                 kind: "",
                 pane: None,
+                id: String::new(),
             },
             Session {
                 state: Finished,
                 cwd: "/work/apple".into(),
                 kind: "",
                 pane: None,
+                id: String::new(),
             },
             Session {
                 state: Thinking,
                 cwd: "/home/me".into(),
                 kind: "",
                 pane: None,
+                id: String::new(),
             },
             Session {
                 state: Idle,
                 cwd: "/work".into(),
                 kind: "",
                 pane: None,
+                id: String::new(),
             },
         ];
         // /work/app wins over /work; its two sessions combine to the most urgent.

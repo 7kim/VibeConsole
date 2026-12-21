@@ -735,6 +735,15 @@ pub fn statusline() -> Result<()> {
     ) {
         let _ = crate::status::write_context(&input, &agent, &dir);
     }
+    // v9 ticket 03: every session's numbers by its session ID (Orca panes have no agent
+    // variable); its account is the Claude config folder it runs under.
+    if let (Ok(dir), Ok(settings)) = (
+        crate::status::state_dir(),
+        crate::status::TOOLS[0].hooks_file(),
+    ) && let Some(account) = settings.parent().and_then(Path::to_str)
+    {
+        let _ = vibeconsole_core::numbers::write_claude(&input, account, &dir);
+    }
     let Ok(theirs) = fs::read_to_string(statusline_saved()?) else {
         return Ok(());
     };

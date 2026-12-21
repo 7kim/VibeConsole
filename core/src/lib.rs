@@ -13,6 +13,7 @@ pub mod listen_probe;
 pub mod mappings;
 pub mod midi;
 pub mod motion;
+pub mod numbers;
 pub mod owner;
 pub mod passwords;
 pub mod recording;
