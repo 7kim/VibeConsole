@@ -1154,6 +1154,12 @@ fn checklist(
         };
         out.push(row(mark, "Dictation app", dictation.into()));
     }
+    // v9 ticket 39: green when the desktop says when it locks, red when it doesn't.
+    let lock = first("Screen lock");
+    if !lock.is_empty() {
+        let mark = if ok(lock) { "🟢" } else { "🔴" };
+        out.push(row(mark, "Screen lock", lock.into()));
+    }
     // v7.9 ticket 45: red not ready, yellow almost, green ready.
     let free = first("Keyboard-free");
     if !free.is_empty() {
@@ -1567,6 +1573,10 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     Err(e) => format!("{e}; Shift, Ctrl, Alt or Super alone stay silent in menus. After vibeconsole install, log out and in once"),
                 }).to_string());
             out.push("Agent terminals: tmux attach -t vibe".to_string());
+            // v9 ticket 39: a desktop that doesn't say is unavailable, never guessed.
+            out.push(crate::terminal::screen_lock_line(
+                crate::terminal::screen_lock_now(),
+            ));
             // v7.8 ticket 71: Orca is asked only when an agent is hosted there.
             if let Ok(config) = crate::mappings::load_config(&crate::mappings::config_path()?)
                 && config
@@ -2252,6 +2262,37 @@ mod tests {
     /// v7.9 ticket 278: doctor says when the password-free switch's copy of VibeConsole differs
     /// from the installed build (contents, temp folders); an identical one is on; not set up
     /// says nothing in the checklist.
+    /// v9 ticket 39: doctor names a desktop that doesn't say when the screen locks
+    /// unavailable, in red, and one that does available.
+    #[test]
+    fn doctor_names_a_screen_lock_the_desktop_does_not_report() {
+        let row = |answer| {
+            let lines = [
+                "vibeconsole 0.7.1".into(),
+                crate::terminal::screen_lock_line(answer),
+            ];
+            checklist(&lines, &None, Ok(&[]))
+                .into_iter()
+                .find(|r| r.contains("Screen lock"))
+                .unwrap()
+        };
+        let found = row(Ok(false));
+        assert!(
+            found.starts_with("🟢 Screen lock") && found.contains(" available ("),
+            "{found}"
+        );
+        let missing = row(Err(
+            "gdbus: Error: The name org.gnome.ScreenSaver was not provided".into(),
+        ));
+        assert!(
+            missing.starts_with("🔴 Screen lock")
+                && missing.contains(" unavailable: the desktop doesn't say")
+                && missing.contains("org.gnome.ScreenSaver was not provided")
+                && missing.ends_with("mapped controls still fire behind the lock"),
+            "{missing}"
+        );
+    }
+
     #[test]
     fn doctor_names_an_out_of_date_driver_helper_copy() {
         let root = std::env::temp_dir().join(format!("vibeconsole-278-doc-{}", std::process::id()));

@@ -169,6 +169,27 @@ fn beside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Recei
     });
     answer
 }
+/// Whether the screen is locked, as the desktop says (v9 ticket 39 asks it too).
+pub(super) const SCREEN_LOCK: [&str; 11] = [
+    "gdbus",
+    "call",
+    "--session",
+    "--timeout",
+    "2",
+    "--dest",
+    "org.gnome.ScreenSaver",
+    "--object-path",
+    "/org/gnome/ScreenSaver",
+    "--method",
+    "org.gnome.ScreenSaver.GetActive",
+];
+pub(super) fn screen_lock_answer(reply: Result<String>) -> Result<bool> {
+    match reply?.trim() {
+        "(false,)" => Ok(false),
+        "(true,)" => Ok(true),
+        _ => Err("unknown answer".into()),
+    }
+}
 /// The layout GNOME reports, as Configure's shortcut list reads it.
 /// With several input sources it doesn't report which one is on, so none is guessed.
 fn layout(ui: &mut impl Host) -> Result<Layout> {
@@ -220,28 +241,8 @@ impl Terminal {
         self.password_says(&format!("Saved password {name}: nothing typed: {why}"));
     }
     /// The desktop's own answer; a desktop that doesn't say is an error.
-    fn screen_locked(&mut self) -> Result<bool> {
-        let reply = Host::run(
-            self,
-            &[
-                "gdbus",
-                "call",
-                "--session",
-                "--timeout",
-                "2",
-                "--dest",
-                "org.gnome.ScreenSaver",
-                "--object-path",
-                "/org/gnome/ScreenSaver",
-                "--method",
-                "org.gnome.ScreenSaver.GetActive",
-            ],
-        )?;
-        match reply.trim() {
-            "(false,)" => Ok(false),
-            "(true,)" => Ok(true),
-            _ => Err("unknown answer".into()),
-        }
+    pub(super) fn screen_locked(&mut self) -> Result<bool> {
+        screen_lock_answer(Host::run(self, &SCREEN_LOCK))
     }
     /// The screen isn't locked and one of `name`'s windows is in front now.
     fn password_window(&mut self, name: &str) -> Result<()> {

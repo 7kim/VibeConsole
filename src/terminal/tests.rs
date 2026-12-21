@@ -31514,11 +31514,22 @@ fn a_press_asks_for_the_pin_types_the_password_and_then_needs_one_press() {
     resume(&mut ui);
     ui.reload_keyboard().unwrap();
     pin_asked(&mut ui, "after a pause");
-    // Locked and unlocked again between two presses.
+    // Locked and unlocked again between two presses (v9 ticket 39: the lock pauses the run,
+    // the unlock resumes it).
     ui.script.as_mut().unwrap().locked = Some(true);
     clock.advance(STATUS_EVERY);
     ui.tick().unwrap();
+    assert!(!ui.wanted_run, "the lock paused the run");
     ui.script.as_mut().unwrap().locked = Some(false);
+    clock.advance(STATUS_EVERY);
+    ui.at_menu = true; // the unlock resumes on the main screen, as View + Menu does
+    ui.tick().unwrap();
+    ui.at_menu = false;
+    assert!(
+        ui.wanted_run,
+        "the unlock resumed: {} {}",
+        ui.notice, ui.error
+    );
     pin_asked(&mut ui, "after a lock");
     // A desktop that doesn't say whether it is locked: refused, and the PIN is asked again.
     ui.script.as_mut().unwrap().locked = None;
@@ -32105,5 +32116,167 @@ fn slash_commands_written_as_prompts_are_kept_as_typed() {
             command
         );
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 39: in both the terminal run and the login service, a locked screen releases a
+/// held key and pauses, naming the cause on screen, in the run state and in the journal.
+/// Presses behind the lock send nothing and nothing replays at the unlock, which resumes;
+/// the first press after it fires. A run paused before the lock stays paused after it.
+#[test]
+fn a_locked_screen_pauses_both_run_modes_and_unlocking_resumes_only_its_own_pause() {
+    for terminal in [true, false] {
+        let (dir, mut ui, _ran, _) = configure_session(&format!("screen-lock-{terminal}"));
+        let [down, shift] = [2, 3].map(Control::button);
+        let mut config = mappings::load_config(&ui.path).unwrap();
+        for (button, key, how) in [(down, "Down", "tap"), (shift, "Shift", "hold")] {
+            let mut m = Mapping::new(button, key, how).unwrap();
+            m.context = mappings::xbox_context(1, 1);
+            config.mappings.push(m);
+        }
+        mappings::save_config(&ui.path, &config).unwrap();
+        ui.terminal_run = terminal;
+        ui.at_menu = true;
+        // No Akai program (tests never open real MIDI, ticket 258): the Xbox runs alone.
+        ui.context_verified = false;
+        stand_in(&mut ui);
+        let clock = stop_clock(&mut ui);
+        ui.script = Some(Play {
+            locked: Some(false),
+            ..Play::default()
+        });
+        let lock = |ui: &mut Terminal, on: bool| {
+            ui.script.as_mut().unwrap().locked = Some(on);
+            clock.advance(STATUS_EVERY);
+            ui.tick().unwrap();
+            ui.tick().unwrap();
+        };
+        let recorded = |ui: &Terminal| ui.output.as_ref().unwrap().recorded.clone();
+        let held = |ui: &Terminal, key: evdev::KeyCode| {
+            (recorded(ui).iter().rev())
+                .find(|(k, _)| *k == key)
+                .is_some_and(|(_, down)| *down)
+        };
+        let tap = |ui: &mut Terminal, button: Control| {
+            xbox(ui, button, true);
+            xbox(ui, button, false);
+        };
+        lock(&mut ui, false);
+        assert!(ui.wanted_run, "{terminal}: {} {}", ui.notice, ui.error);
+        xbox(&mut ui, shift, true);
+        assert!(
+            held(&ui, evdev::KeyCode::KEY_LEFTSHIFT),
+            "{terminal}: Shift is held"
+        );
+
+        lock(&mut ui, true);
+        assert!(
+            !ui.wanted_run && !held(&ui, evdev::KeyCode::KEY_LEFTSHIFT),
+            "{terminal}: paused, Shift let go"
+        );
+        assert!(
+            ui.run_state().starts_with("paused: the screen is locked"),
+            "{terminal}: {}",
+            ui.run_state()
+        );
+        let screen = ui.screen("").render(120, 40, false);
+        assert!(screen.contains("PAUSED (the screen is locked)"), "{screen}");
+        ui.journal_status();
+        let journal = &ui.script.as_ref().unwrap().journal;
+        assert!(
+            journal
+                .iter()
+                .any(|l| l.contains("PAUSED (the screen is locked)")),
+            "{terminal}: {journal:?}"
+        );
+
+        // Behind the lock: nothing is sent, and a button held through the unlock (Shift,
+        // still down) never replays.
+        let before = recorded(&ui).len();
+        tap(&mut ui, down);
+        lock(&mut ui, false);
+        assert!(
+            ui.wanted_run,
+            "{terminal}: resumed: {} {}",
+            ui.notice, ui.error
+        );
+        xbox(&mut ui, shift, false);
+        assert_eq!(
+            recorded(&ui).len(),
+            before,
+            "{terminal}: nothing sent or replayed"
+        );
+        tap(&mut ui, down);
+        assert!(
+            recorded(&ui)[before..].contains(&(evdev::KeyCode::KEY_DOWN, true)),
+            "{terminal}: the first press after the unlock fires: {} {}",
+            ui.notice,
+            ui.error
+        );
+
+        // Review: a resume asked behind the lock (View + Menu) waits for the unlock.
+        lock(&mut ui, true);
+        ui.combo_toggle().unwrap();
+        ui.tick().unwrap();
+        assert!(
+            !ui.wanted_run && ui.run_state().starts_with("paused: the screen is locked"),
+            "{terminal}: {} · {}",
+            ui.run_state(),
+            ui.notice
+        );
+        lock(&mut ui, false);
+        assert!(ui.wanted_run, "{terminal}: the unlock resumed it");
+        // Review: Detect captures every press and sends nothing: the lock pauses after it.
+        ui.detecting = true;
+        lock(&mut ui, true);
+        assert!(ui.wanted_run, "{terminal}: Detect left as it was");
+        ui.detecting = false;
+        lock(&mut ui, true);
+        assert!(!ui.wanted_run, "{terminal}: paused once Detect ended");
+        lock(&mut ui, false);
+        assert!(ui.wanted_run);
+
+        // Paused before the lock: still paused after it, with its own cause.
+        ui.combo_toggle().unwrap();
+        lock(&mut ui, true);
+        lock(&mut ui, false);
+        assert!(
+            !ui.wanted_run && ui.run_state().starts_with("paused: View + Menu"),
+            "{terminal}: {}",
+            ui.run_state()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// v9 ticket 39 review: a terminal run whose resume after the unlock fails names that, not
+/// the lock, on screen and in the run state.
+#[test]
+fn a_failed_resume_after_the_unlock_names_its_own_cause() {
+    let (dir, mut ui, _ran, _) = configure_session("unlock-fails");
+    ui.terminal_run = true;
+    ui.at_menu = true;
+    let clock = stop_clock(&mut ui);
+    ui.script = Some(Play {
+        locked: Some(true),
+        ..Play::default()
+    });
+    ui.tick().unwrap();
+    assert!(ui.run_state().starts_with("paused: the screen is locked"));
+    // Another writer changes the mappings: resuming refuses them (changed outside).
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    config.mappings.pop();
+    mappings::save_config(&ui.path, &config).unwrap();
+    ui.script.as_mut().unwrap().locked = Some(false);
+    clock.advance(STATUS_EVERY);
+    ui.tick().unwrap();
+    assert!(!ui.wanted_run);
+    assert!(ui.error.starts_with("Unlocked: "), "{}", ui.error);
+    assert!(
+        ui.run_state()
+            .starts_with("paused: resume after the unlock failed"),
+        "{}",
+        ui.run_state()
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }

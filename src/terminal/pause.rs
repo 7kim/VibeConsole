@@ -49,6 +49,9 @@ pub(super) enum PauseCause {
     XboxOnlyFailed,
     PianoNeedsRun,
     ServiceStopped,
+    /// v9 ticket 39: the screen locked; the unlock resumes, and a resume it tried failed.
+    ScreenLocked,
+    UnlockResumeFailed,
     /// v7.7 ticket 226: a stop signal, named as the user knows it ("SIGINT (Ctrl+C)").
     Stopped(&'static str),
     /// v7.9 ticket 99: the stage an error names failed.
@@ -86,6 +89,8 @@ impl fmt::Display for PauseCause {
             Self::XboxOnlyFailed => "Xbox-only run failed",
             Self::PianoNeedsRun => "piano keys need Run confirmation",
             Self::ServiceStopped => "the login service stopped",
+            Self::ScreenLocked => "the screen is locked",
+            Self::UnlockResumeFailed => "resume after the unlock failed",
             Self::Stopped(signal) => return write!(f, "stopped by {signal}"),
             Self::StageFailed(stage) => return write!(f, "{stage} failed"),
         };

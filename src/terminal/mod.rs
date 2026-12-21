@@ -2,6 +2,8 @@ mod dictation;
 mod lights;
 mod passwords;
 mod pause;
+mod screen_lock;
+pub(crate) use screen_lock::{screen_lock_line, screen_lock_now};
 mod speaker;
 
 use crate::actions::strings;
@@ -859,6 +861,8 @@ struct Terminal {
     probe: Option<std::sync::mpsc::Receiver<StatusProbe>>,
     /// v7.9 ticket 25: View + Menu asked to resume; done on the main screen, as Flow's.
     combo_resume: bool,
+    /// v9 ticket 39: whether the screen is locked, and the resume its unlock owes.
+    screen_lock: screen_lock::ScreenLock,
     /// (agent, tmux window, state), refreshed every `STATUS_EVERY`.
     agent_states: Vec<(String, String, AgentState)>,
     /// v7.9 tickets 151, 153: each app-server agent's last turn (duration, thread tokens,
@@ -2359,6 +2363,7 @@ impl Terminal {
             actions: crate::actions::Dispatcher::new(),
             dictation: Dictation::default(),
             combo_resume: false,
+            screen_lock: Default::default(),
             phases: BTreeMap::new(),
             probed: BTreeMap::new(),
             xbox_status: Vec::new(),
@@ -5588,6 +5593,12 @@ impl Terminal {
     /// Piano mappings need Run's confirmation: refused. A failed service resume pauses with
     /// `cause`.
     fn resume_from_tick(&mut self, cause: PauseCause) -> Result<std::result::Result<(), Resume>> {
+        // v9 ticket 39: never behind the lock; the unlock resumes.
+        if self.held_by_lock()? {
+            return Ok(Err(Resume::Refused(
+                "the screen is locked; it resumes when you unlock",
+            )));
+        }
         // Piano mappings need an explicit Run confirmation; never prompt from tick.
         if self
             .run_mappings
@@ -10673,6 +10684,7 @@ impl Terminal {
             let _ = reply.send(self.tap(&keys).map_err(|e| e.to_string()));
         }
         self.password_tick();
+        self.screen_lock_tick()?;
         self.take_results();
         // Resume only on the command list: a menu that suspended output must find it paused.
         // v7.7 ticket 241: the one automatic repair, once output has resumed. It goes through
@@ -10898,6 +10910,10 @@ impl Terminal {
         Ok(())
     }
     fn run_mode(&mut self, mappings: &[Mapping], confirm_feedback: bool) -> Result<()> {
+        // v9 ticket 39: never behind the lock; the unlock resumes.
+        if self.held_by_lock()? {
+            return Ok(());
+        }
         if self.dictation.pending() {
             return Err(
                 "validation: Flow operation still pending; wait or /pause to cancel before resuming"
