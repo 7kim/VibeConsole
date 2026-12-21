@@ -27,6 +27,7 @@ run = [
   "uv run scripts/check-installation.py",
   "uv run scripts/emulate/check-akai.py",
   "uv run scripts/emulate/check-xbox.py",
+  "uv run scripts/emulate/check-dictation-health.py",
 ]
 
 [tasks.gate]

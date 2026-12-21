@@ -19,7 +19,8 @@ from drive import Drive  # noqa: E402
 # session's own polls (the window extension, the login service's state) are reads too.
 READS = ('"gsettings", "get"', '"gsettings", "list-recursively"', '"org.freedesktop.DBus.Properties.Get"',
          '"list", "source-outputs"', '"org.freedesktop.DBus.NameHasOwner"', '"org.vibeconsole.Windows.Version"',
-         '"org.vibeconsole.Windows.Focused"', '"org.vibeconsole.Windows.FocusedTitle"', '"is-enabled"')
+         '"org.vibeconsole.Windows.Focused"', '"org.vibeconsole.Windows.FocusedTitle"',
+         '"org.gnome.ScreenSaver.GetActive"', '"is-enabled"')
 
 
 def main():
