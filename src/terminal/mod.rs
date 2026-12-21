@@ -1433,6 +1433,11 @@ impl Terminal {
         } else {
             hints.to_owned()
         };
+        let hints = if self.at_menu && self.tab == 3 {
+            format!("M: next category · {hints}")
+        } else {
+            hints
+        };
         // v7.7 ticket 156: badges while their state lasts.
         let waiting = (self.agent_rows().iter())
             .filter(|row| row.state.asks())
@@ -19859,7 +19864,8 @@ fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                     rows.extend(config.prompt_categories.iter().map(|(c, _)| c.clone()));
                     let title = format!("Category for prompt {name}: the pane it shows in");
                     if let Some(i) = choose(ui, &title, &rows)?
-                        && let Err(error) = set_prompt_category(path, &dir, name, i.checked_sub(1))
+                        && let Err(error) =
+                            set_prompt_category(path, &dir, name, (i > 0).then(|| rows[i].as_str()))
                     {
                         not_saved(ui, &error)?;
                     }
@@ -19877,23 +19883,124 @@ fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
     Ok(())
 }
 
-/// v9 ticket 26: prompt `name` into category `index` of the config as it is now, or (None)
+/// v9 ticket 26: prompt `name` into its category in the config as it is now, or (None)
 /// into none, in one save; a prompt or category gone meanwhile changes nothing.
-fn set_prompt_category(path: &Path, dir: &Path, name: &str, index: Option<usize>) -> Result<()> {
+fn set_prompt_category(path: &Path, dir: &Path, name: &str, category: Option<&str>) -> Result<()> {
     if !dir.join(name).is_file() {
         return Err("file I/O: that prompt is gone; reopen Prompts".into());
     }
-    edit_categories(path, |list| {
-        for (_, prompts) in list.iter_mut() {
-            prompts.retain(|p| p != name);
+    edit_categories(path, |list| place_prompt_in_category(list, name, category))
+}
+fn place_prompt_in_category(
+    list: &mut [(String, Vec<String>)],
+    name: &str,
+    category: Option<&str>,
+) -> Result<()> {
+    let index = category
+        .map(|category| {
+            list.iter()
+                .position(|(c, _)| c == category)
+                .ok_or("file I/O: that category is gone; reopen Categories")
+        })
+        .transpose()?;
+    for (_, prompts) in list.iter_mut() {
+        prompts.retain(|p| p != name);
+    }
+    if let Some(index) = index {
+        list[index].1.push(name.to_owned());
+    }
+    Ok(())
+}
+
+fn prompt_category_step<'a>(
+    config: &'a mappings::Config,
+    name: &str,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let list = &config.prompt_categories;
+    let from = list
+        .iter()
+        .position(|(_, prompts)| prompts.iter().any(|p| p == name));
+    let to = list.get(from.map_or(0, |i| i + 1));
+    (
+        from.map(|i| list[i].0.as_str()),
+        to.map(|(name, _)| name.as_str()),
+    )
+}
+
+/// Identify the prompt and its next pane from the frame the user saw.
+struct PromptCategoryMove {
+    name: String,
+    from: Option<String>,
+    to: Option<String>,
+    single_use: bool,
+}
+impl Terminal {
+    fn prompt_category_move(&self, target: Option<Open>) -> Option<PromptCategoryMove> {
+        let Some(Open::Command(id @ PROMPT..SEQUENCE)) = target else {
+            return None;
+        };
+        let name = self
+            .prompt_names
+            .get(..self.prompt_names.len().min(ROWS - 3))?
+            .get(id - PROMPT)?;
+        let config = self.view.as_ref()?;
+        let (from, to) = prompt_category_step(config, name);
+        Some(PromptCategoryMove {
+            name: name.clone(),
+            from: from.map(str::to_owned),
+            to: to.map(str::to_owned),
+            single_use: config.single_use.contains(name),
+        })
+    }
+    fn move_prompt_to_next_category(&mut self, picked: &PromptCategoryMove) -> Result<String> {
+        let name = &picked.name;
+        let dir = crate::actions::prompts_dir_for(&self.path)?;
+        if !dir.join(name).is_file() {
+            return Err(format!("file I/O: prompt {name} is gone").into());
         }
-        if let Some(index) = index {
-            let (_, prompts) = (list.get_mut(index))
-                .ok_or("file I/O: that category is gone; reopen Categories")?;
-            prompts.push(name.to_owned());
+        let mut config = mappings::load_config(&self.path)?;
+        if picked.single_use || config.single_use.contains(name) {
+            return Ok(format!("{name} stays in Single use."));
         }
-        Ok(())
-    })
+        let (from, to) = (picked.from.as_deref(), picked.to.as_deref());
+        if [from, to].into_iter().flatten().any(|name| {
+            !config
+                .prompt_categories
+                .iter()
+                .any(|(category, _)| category == name)
+        }) {
+            return Err("file I/O: the prompt's previous or next category is gone".into());
+        }
+        if prompt_category_step(&config, name) != (from, to) {
+            return Err("file I/O: prompt categories changed; press M again".into());
+        }
+        if from.is_none() && to.is_none() {
+            return Ok("There are no prompt categories to move into.".into());
+        }
+        place_prompt_in_category(&mut config.prompt_categories, name, to)?;
+        mappings::save_config(&self.path, &config)?;
+        self.read_view(Some(config));
+        if let Some(index) = self
+            .prompt_names
+            .iter()
+            .take(ROWS - 3)
+            .position(|item| item == name)
+        {
+            let target = Some(Open::Command(PROMPT + index));
+            if let Some(row) = self
+                .tab_panes(3, 80, usize::MAX)
+                .into_iter()
+                .flat_map(|(_, entries)| entries)
+                .position(|(_, open)| open == target)
+            {
+                self.menu = row;
+            }
+        }
+        Ok(format!(
+            "Moved {name} to {}.",
+            to.unwrap_or("Saved prompts")
+        ))
+    }
 }
 /// v9 ticket 26: one change to the prompt categories, on the config as it is now, saved once.
 fn edit_categories(
@@ -25686,6 +25793,10 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
             }
             ui.take_shortcut_clashes();
         }
+        // Refresh Prompts before capturing the displayed row's name and category.
+        if ui.tab == 3 {
+            ui.tick()?;
+        }
         let running = ui.wanted_run;
         let targets = (ui.tab_panes(ui.tab, 80, usize::MAX).into_iter())
             .flat_map(|(_, entries)| entries.into_iter().map(|(_, open)| open))
@@ -25711,8 +25822,14 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
         if !opens[ui.menu] {
             ui.menu = next_row(&opens, ui.menu, 1).unwrap_or(ui.menu);
         }
-        let text = String::new();
-        ui.draw(&text)?;
+        let prompt_move = if ui.tab == 3 {
+            let picked = ui.prompt_category_move(targets[ui.menu]);
+            ui.draw_frame("")?;
+            picked
+        } else {
+            ui.draw("")?;
+            None
+        };
         // v7.7 ticket 159: a click on a tab switches to it; on a row it does what Enter does.
         // v7.7 ticket 204: how the row is opened, for a pause's cause. Find leaves "Find"
         // until the cursor moves; a click is a click.
@@ -25834,6 +25951,16 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
                 if let Some(Open::Command(command)) = targets[ui.menu] {
                     ui.star_profile(command);
                 }
+                continue;
+            }
+            Some(Key::Character(b'm' | b'M')) if let Some(picked) = &prompt_move => {
+                ui.notice = match ui.move_prompt_to_next_category(picked) {
+                    Ok(notice) => notice,
+                    Err(error) => {
+                        ui.read_view(None);
+                        format!("{error}; nothing saved")
+                    }
+                };
                 continue;
             }
             Some(Key::Character(b'/')) => {

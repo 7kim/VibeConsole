@@ -32416,6 +32416,128 @@ fn prompts_tab_has_a_pane_per_category_and_a_single_use_pane() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn prompt_move_key_cycles_categories_keeps_the_cursor_and_preserves_pads() {
+    use crate::actions::{Action, Target};
+    let (dir, mut ui, ran, pads) = configure_session("prompt-move-key");
+    let prompts = dir.join("prompts");
+    std::fs::create_dir_all(&prompts).unwrap();
+    for name in ["draft", "once"] {
+        std::fs::write(prompts.join(name), "Prompt text").unwrap();
+    }
+    let path = ui.path.clone();
+    let mut original = mappings::load_config(&path).unwrap();
+    original.prompt_categories = vec![
+        ("Writing".into(), Vec::new()),
+        ("Review".into(), Vec::new()),
+    ];
+    original.single_use = vec!["once".into()];
+    original.mappings[0] = Mapping::new_action(
+        pads[0],
+        mappings::Input::Pad,
+        Action::Prompt {
+            file: "draft".into(),
+            target: Target::Focused { shift: false },
+            enter: false,
+        },
+    )
+    .unwrap();
+    mappings::save_config(&path, &original).unwrap();
+    let saves = || vibeconsole_core::config::saves(&path);
+    let before = saves();
+    ui.at_menu = true;
+    ui.tab = 3;
+    ui.read_view(None);
+    let mut steps = VecDeque::new();
+    for (index, pane) in [Some(0), Some(1), None].into_iter().enumerate() {
+        let path = path.clone();
+        let expected = original.clone();
+        steps.push_back(Step::Key(Key::Character(b'm')));
+        steps.push_back(Step::Run(Box::new(move || {
+            let mut expected = expected;
+            if let Some(pane) = pane {
+                expected.prompt_categories[pane].1.push("draft".into());
+            }
+            assert_eq!(mappings::read_config(&path).unwrap(), expected);
+            assert_eq!(
+                vibeconsole_core::config::saves(&path),
+                before + index as u64 + 1
+            );
+        })));
+    }
+    steps.extend(
+        [
+            Key::Down,
+            Key::Character(b'm'),
+            Key::Down,
+            Key::Character(b'm'),
+            Key::Escape,
+        ]
+        .map(Step::Key),
+    );
+    ui.script = Some(Play {
+        size: Some((140, 35)),
+        steps,
+        ..Play::default()
+    });
+    assert_eq!(command_menu(&mut ui).unwrap(), None);
+    let shown = ui.script.take().unwrap().screens;
+    for (index, pane) in [
+        (1, "Writing (1)"),
+        (3, "Review (1)"),
+        (5, "Saved prompts (1)"),
+    ] {
+        assert!(
+            shown[index].contains(pane) && shown[index].contains("> draft ·"),
+            "{}",
+            shown[index]
+        );
+    }
+    assert!(shown[0].contains("M: next category"));
+    assert!(
+        shown
+            .iter()
+            .any(|frame| frame.contains("once stays in Single use"))
+    );
+    assert_eq!(saves(), before + 3);
+    assert_eq!(mappings::load_config(&path).unwrap(), original);
+    assert!(ran.try_recv().is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn category_move_refuses_when_a_prompt_or_its_next_category_disappears() {
+    let (dir, mut ui, _, _) = configure_session("prompt-category-gone");
+    let prompts = dir.join("prompts");
+    std::fs::create_dir_all(&prompts).unwrap();
+    let file = prompts.join("draft");
+    std::fs::write(&file, "Prompt text").unwrap();
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    config.prompt_categories = vec![("First".into(), Vec::new()), ("Second".into(), Vec::new())];
+    mappings::save_config(&ui.path, &config).unwrap();
+    ui.read_view(None);
+    let picked = ui
+        .prompt_category_move(Some(Open::Command(PROMPT)))
+        .unwrap();
+
+    config.prompt_categories.remove(0);
+    mappings::save_config(&ui.path, &config).unwrap();
+    let before = vibeconsole_core::config::saves(&ui.path);
+    let result = ui.move_prompt_to_next_category(&picked).unwrap_err();
+    assert!(result.to_string().contains("category is gone"), "{result}");
+    assert_eq!(vibeconsole_core::config::saves(&ui.path), before);
+    assert_eq!(mappings::read_config(&ui.path).unwrap(), config);
+
+    std::fs::remove_file(file).unwrap();
+    let result = ui.move_prompt_to_next_category(&picked).unwrap_err();
+    assert!(
+        result.to_string().contains("prompt draft is gone"),
+        "{result}"
+    );
+    assert_eq!(vibeconsole_core::config::saves(&ui.path), before);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v9 ticket 26: an agent's commands written as prompts (`/mcp`, `/clear`, `/exit`) are
 /// saved exactly as typed, slash and all, and their pads send that file unchanged.
 #[test]
