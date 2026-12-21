@@ -2741,10 +2741,18 @@ impl Terminal {
             let (numbers, at) = self.contexts.get(key)?;
             Some((numbers.clone(), at.elapsed().unwrap_or_default()))
         };
+        // CI's PTY check: whole minutes only, so an idle screen stays quiet; a row that
+        // isn't running has no time in it.
         let in_state = |name: &str, state: AgentState| {
+            let running = !matches!(
+                state,
+                AgentState::NotRunning | AgentState::OtherFolder | AgentState::StatusUnknown
+            );
             (self.agent_since.get(name))
-                .filter(|(since, _)| *since == state)
+                .filter(|(since, _)| running && *since == state)
                 .map(|(_, at)| now.saturating_duration_since(*at))
+                .filter(|lasted| *lasted >= Duration::from_secs(60))
+                .map(|lasted| Duration::from_secs(lasted.as_secs() / 60 * 60))
         };
         let waiting = |name: &str, state: AgentState| {
             (state.asks() || state == AgentState::Finished)
@@ -13891,11 +13899,19 @@ struct AgentRow {
 /// v9 ticket 03: `Opus 4.6 · $1.24 · 3 min ago`: the model, the cost so far, the numbers' age.
 fn numbers_text(numbers: &Numbers, age: Duration) -> String {
     format!(
-        "{} · {} ·{} ago",
+        "{} · {} · {}",
         numbers.model.as_deref().unwrap_or("—"),
         numbers.cost.map_or("—".into(), |c| format!("${c:.2}")),
-        wait_text(Some(age), false)
+        age_text(age)
     )
+}
+/// v9 ticket 03: how old numbers are, in whole minutes (an idle screen redraws at most once
+/// a minute): `under a minute ago`, `3 min ago`, `2 h ago`.
+fn age_text(age: Duration) -> String {
+    if age < Duration::from_secs(60) {
+        return "under a minute ago".into();
+    }
+    format!("{} ago", wait_text(Some(age), false).trim_start())
 }
 /// v9 ticket 03: a reset time: `18:30` within a day, else `Fri 09:00`.
 fn reset_text(resets: u64, now: u64) -> String {
@@ -13964,13 +13980,8 @@ fn account_lines(
                 })
                 .collect::<Vec<_>>();
             let age = now.duration_since(*at).unwrap_or_default();
-            (!windows.is_empty()).then(|| {
-                format!(
-                    "{label} · {} ·{} ago",
-                    windows.join(" · "),
-                    wait_text(Some(age), false)
-                )
-            })
+            (!windows.is_empty())
+                .then(|| format!("{label} · {} · {}", windows.join(" · "), age_text(age)))
         })
         .collect()
 }
