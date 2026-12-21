@@ -33144,6 +33144,81 @@ fn prompt_move_key_cycles_categories_keeps_the_cursor_and_preserves_pads() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v9 ticket 56: M moves only a prompt (ticket 49). On a prompt sequence, a Done prompt, New
+/// prompt and New sequence it saves nothing and the cursor stays on that row.
+#[test]
+fn prompt_move_key_on_other_rows_changes_nothing() {
+    use crate::actions::{Action, Target};
+    let (dir, mut ui, ran, _) = configure_session("prompt-move-other-rows");
+    let prompts = dir.join("prompts");
+    std::fs::create_dir_all(prompts.join("done")).unwrap();
+    std::fs::write(prompts.join("draft"), "Prompt text").unwrap();
+    std::fs::write(prompts.join("done/sent"), "Sent once").unwrap();
+    let path = ui.path.clone();
+    let mut config = mappings::load_config(&path).unwrap();
+    config.prompt_categories = vec![("Writing".into(), Vec::new())];
+    let send = Action::Prompt {
+        file: "draft".into(),
+        target: Target::Focused { shift: false },
+        enter: false,
+    };
+    config.sequences = vec![("flow".into(), vec![send.clone(), send])];
+    mappings::save_config(&path, &config).unwrap();
+    let saves = vibeconsole_core::config::saves(&path);
+    let before = config_folder(&path);
+    ui.at_menu = true;
+    ui.tab = 3;
+    ui.read_view(None);
+    // The rows the cursor stops on, in order (it starts on the first).
+    let rows = (ui.tab_panes(3, 80, usize::MAX).into_iter())
+        .flat_map(|(_, rows)| rows)
+        .filter(|(_, open)| open.is_some())
+        .map(|(lines, _)| lines.concat())
+        .collect::<Vec<_>>();
+    let at = |start: &str| {
+        rows.iter()
+            .position(|r| r.trim_start().starts_with(start))
+            .unwrap_or_else(|| panic!("{start}: {rows:?}"))
+    };
+    let mut steps = VecDeque::new();
+    let mut checks = Vec::new();
+    let mut cursor = 0;
+    for start in ["flow ·", "sent", "New prompt ·", "New sequence ·"] {
+        let row = at(start);
+        assert!(row > cursor, "{start}: {rows:?}");
+        steps.extend((cursor..row).map(|_| Step::Key(Key::Down)));
+        cursor = row;
+        steps.push_back(Step::Key(Key::Character(b'm')));
+        // The frame drawn after M, before the next step is read.
+        checks.push((start, steps.len()));
+    }
+    steps.push_back(Step::Key(Key::Escape));
+    ui.script = Some(Play {
+        size: Some((140, 35)),
+        steps,
+        ..Play::default()
+    });
+    assert_eq!(command_menu(&mut ui).unwrap(), None);
+    let shown = ui.script.take().unwrap().screens;
+    for (start, frame) in checks {
+        assert!(
+            shown[frame].contains(&format!("> {start}")),
+            "{start}: the cursor moved:\n{}",
+            plain_rows(&shown[frame]).join("\n")
+        );
+        // Review: nothing reacts at all, a notice included: the frame after M is the one before.
+        assert_eq!(
+            plain_rows(&shown[frame]),
+            plain_rows(&shown[frame - 1]),
+            "{start}: M changed the screen"
+        );
+    }
+    assert_eq!(vibeconsole_core::config::saves(&path), saves, "no save");
+    assert_unchanged(&config_folder(&path), &before, "nothing saved");
+    assert!(ran.try_recv().is_err(), "nothing ran");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn category_move_refuses_when_a_prompt_or_its_next_category_disappears() {
     let (dir, mut ui, _, _) = configure_session("prompt-category-gone");
