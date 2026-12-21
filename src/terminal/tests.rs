@@ -19574,7 +19574,20 @@ fn dictation_health_shows_every_field_and_changes_nothing() {
             rows.join("\n")
         );
     }
-    assert_eq!(files(&dir), before, "nothing saved");
+    // CI (21 Dec 2026) failed here once, its bytes cut off: say which file and how.
+    let after = files(&dir);
+    let text = |all: &[(std::ffi::OsString, Vec<u8>)]| {
+        (all.iter())
+            .map(|(n, b)| format!("{}:\n{}", n.to_string_lossy(), String::from_utf8_lossy(b)))
+            .collect::<Vec<_>>()
+    };
+    let changed = (text(&after).into_iter())
+        .filter(|f| !text(&before).contains(f))
+        .collect::<Vec<_>>();
+    assert!(
+        changed.is_empty() && after.len() == before.len(),
+        "nothing saved: {changed:#?}"
+    );
     assert!(
         ran.try_iter().next().is_none() && !ui.dictation.pending(),
         "nothing started"
