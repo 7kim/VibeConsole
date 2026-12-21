@@ -5,8 +5,8 @@ edition = "2024"
 license = "MIT"
 
 [workspace]
-members = [".", "core"]
-default-members = [".", "core"]
+members = [".", "core", "xbox"]
+default-members = [".", "core", "xbox"]
 
 # Clippy warnings allowed in the workspace (16 on 13 Dec 2026, all in app code). The one place
 # for CI (.github/scripts/clippy-budget.sh) and cargo-gate. Lower it as they're fixed; switch

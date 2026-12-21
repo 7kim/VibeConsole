@@ -1,0 +1,12 @@
+[package]
+name = "vibeconsole-xbox"
+version = "0.7.1"
+edition = "2024"
+license = "MIT"
+description = "A userspace Xbox controller driver: GIP over the USB cable, a normal program, no kernel module"
+
+[dependencies]
+evdev = "0.13.2"
+libc = { version = "0.2", default-features = false }
+nusb = "0.2.9"
+signal-hook = { version = "0.4.4", default-features = false }
