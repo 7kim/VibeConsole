@@ -1,0 +1,8 @@
+# v9 ticket 48: real replies, recorded 21 Dec 2026 on Fedora 44, GNOME 49 Wayland, unlocked.
+# One "name: reply" per line (\n: a line break); tests read them by name. session is
+# `busctl get-property … Active LockedHint`; tests make the locked and inactive replies from
+# it (locking the real screen is a desktop effect tests never make).
+display: (<('2', objectpath '/org/freedesktop/login1/session/_32')>,)
+session: b true\nb false
+gnome-get-active: (false,)
+gone-session: Error: GDBus.Error:org.freedesktop.DBus.Error.UnknownObject: Unknown object '/org/freedesktop/login1/session/_39'.

@@ -29470,6 +29470,9 @@ pub(super) struct Play {
     pub(super) lock_lines: Option<std::sync::mpsc::Sender<String>>,
     /// v9 ticket 47: how many times `GetActive` was asked.
     pub(super) lock_asked: usize,
+    /// v9 ticket 48: the lock is asked through this stand-in for `gdbus` (GNOME and logind
+    /// both) instead of `locked`.
+    pub(super) lock_runner: Option<vibeconsole_core::gamepad::Runner>,
 }
 impl Terminal {
     pub(super) fn scripted_key(&mut self) -> Result<Option<Key>> {
@@ -32782,7 +32785,7 @@ fn the_lock_signal_pauses_at_once_and_a_lost_watcher_falls_back_to_asking() {
     ui.tick().unwrap();
     assert_eq!(asked(&ui), 3, "then every STATUS_EVERY");
     let note = std::fs::read_to_string(&marker).unwrap();
-    let doctor = screen_lock_line(Ok(false), Some(note.trim().to_owned()));
+    let doctor = screen_lock_line(&LockSources::gnome(Ok(false)), Some(note.trim().to_owned()));
     assert!(
         doctor.starts_with("Screen lock: asked every 0.5 s")
             && doctor.contains("printed an unknown line"),
@@ -32864,6 +32867,221 @@ fn the_lock_signal_pauses_at_once_and_a_lost_watcher_falls_back_to_asking() {
     drop(ui);
     assert!(marker.exists(), "not this session's note");
     std::fs::remove_file(&marker).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 48: a stand-in for `gdbus` on a desktop whose GNOME screensaver doesn't answer
+/// (KDE and others): logind's replies as recorded in `testdata/logind-lock-fedora44.txt`,
+/// `display` as `user/self`'s Display, every call kept in `calls`.
+fn logind_fixture(
+    display: &'static str,
+    gnome: Option<&'static str>,
+    locked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) -> vibeconsole_core::gamepad::Runner {
+    let recorded = |name: &str| {
+        (include_str!("../../testdata/logind-lock-fedora44.txt").lines())
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+            .unwrap()
+    };
+    let session = recorded("session");
+    let gone = recorded("gone-session");
+    Box::new(move |args: &[&str]| {
+        calls.lock().unwrap().push(args.join(" "));
+        match args.last().copied() {
+            Some("org.gnome.ScreenSaver.GetActive") if gnome.is_some() => Ok(gnome.unwrap().into()),
+            Some("org.gnome.ScreenSaver.GetActive") => Err("gdbus: Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name org.gnome.ScreenSaver was not provided by any .service files".into()),
+            Some("Display") => Ok(display.to_owned()),
+            Some("LockedHint") if args.contains(&"/org/freedesktop/login1/session/_32") => {
+                let locked = locked.load(std::sync::atomic::Ordering::Relaxed);
+                Ok(session.replace("\\n", "\n").replace("b false", &format!("b {locked}")))
+            }
+            Some("LockedHint") => Err(format!("busctl: {gone}").into()),
+            _ => Err("unexpected call".into()),
+        }
+    })
+}
+
+/// v9 ticket 48: with GNOME's screensaver silent (its watcher only says the name has no
+/// owner, as on KDE), logind's LockedHint for the user's display session pauses the run, and
+/// its unlock resumes it; since no signal comes, it is asked every STATUS_EVERY.
+#[test]
+fn logind_locked_hint_pauses_the_run_when_gnome_does_not_answer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    let (dir, mut ui, _ran, _) = configure_session("lock-logind");
+    ui.terminal_run = true;
+    ui.at_menu = true;
+    ui.context_verified = false;
+    stand_in(&mut ui);
+    let clock = stop_clock(&mut ui);
+    ui.screen_lock
+        .set_marker(dir.join(screen_lock::SCREEN_LOCK_MARKER));
+    let display = include_str!("../../testdata/logind-lock-fedora44.txt")
+        .lines()
+        .find_map(|line| line.strip_prefix("display: "))
+        .unwrap();
+    let locked = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    ui.script = Some(Play {
+        lock_watch: true,
+        lock_runner: Some(logind_fixture(display, None, locked.clone(), calls.clone())),
+        ..Play::default()
+    });
+    ui.tick().unwrap();
+    let play = ui.script.as_ref().unwrap();
+    (play.lock_lines.as_ref().unwrap())
+        .send("The name org.gnome.ScreenSaver does not have an owner".into())
+        .unwrap();
+    ui.tick().unwrap();
+    assert!(ui.wanted_run, "{} {}", ui.notice, ui.error);
+    assert!(
+        (calls.lock().unwrap().iter()).any(|c| c.contains("--system")
+            && c.contains("/org/freedesktop/login1/session/_32")
+            && c.ends_with("org.freedesktop.login1.Session Active LockedHint")),
+        "{:?}",
+        calls.lock().unwrap()
+    );
+    locked.store(true, Ordering::Relaxed);
+    clock.advance(STATUS_EVERY);
+    ui.tick().unwrap();
+    assert!(
+        !ui.wanted_run && ui.run_state().starts_with("paused: the screen is locked"),
+        "logind's lock paused: {}",
+        ui.run_state()
+    );
+    locked.store(false, Ordering::Relaxed);
+    clock.advance(STATUS_EVERY);
+    ui.tick().unwrap();
+    ui.tick().unwrap();
+    assert!(
+        ui.wanted_run,
+        "the unlock resumed: {} {}",
+        ui.notice, ui.error
+    );
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 48: logind's Display is used only as a path under
+/// `/org/freedesktop/login1/session/`; anything else, or no display session, is refused
+/// with no LockedHint call. The recorded reply is read.
+#[test]
+fn a_logind_display_outside_its_sessions_is_refused_and_asks_nothing() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+    for display in [
+        "(<('2', objectpath '/org/freedesktop/login1/user/_1000')>,)",
+        "(<('2', objectpath '/org/freedesktop/login1/session/../user/self')>,)",
+        "(<('2', objectpath '/org/freedesktop/login1/session/')>,)",
+        "(<('', objectpath '/')>,)",
+        "(<'2'>,)",
+    ] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut run = logind_fixture(
+            display,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            calls.clone(),
+        );
+        let sources = screen_lock::ask_lock_sources(&mut *run);
+        assert!(sources.logind.is_err(), "{display}: {:?}", sources.logind);
+        assert!(sources.locked().is_err(), "{display}");
+        let calls = calls.lock().unwrap();
+        assert!(
+            !calls.iter().any(|c| c.contains("login1.Session")),
+            "{calls:?}"
+        );
+    }
+    let display = include_str!("../../testdata/logind-lock-fedora44.txt")
+        .lines()
+        .find_map(|line| line.strip_prefix("display: "))
+        .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut run = logind_fixture(display, None, Arc::new(AtomicBool::new(false)), calls);
+    let sources = screen_lock::ask_lock_sources(&mut *run);
+    assert_eq!(sources.logind, Ok(false));
+    assert_eq!(sources.locked(), Ok(false));
+    // Review: a display session that isn't the active one (another user switched to) counts
+    // as locked.
+    let session = include_str!("../../testdata/logind-lock-fedora44.txt")
+        .lines()
+        .find_map(|line| line.strip_prefix("session: "))
+        .unwrap();
+    let mut inactive = |args: &[&str]| -> Result<String> {
+        Ok(match args.last().copied() {
+            Some("Display") => display.to_owned(),
+            _ => session
+                .replace("\\n", "\n")
+                .replacen("b true", "b false", 1),
+        })
+    };
+    assert_eq!(
+        screen_lock::ask_lock_sources(&mut inactive).logind,
+        Ok(true)
+    );
+}
+
+/// v9 ticket 48 review: on GNOME, a lock only logind reports pauses, and since no GNOME
+/// signal will end it, logind is asked again until it says unlocked, which resumes the run.
+#[test]
+fn a_lock_only_logind_reports_is_asked_until_it_ends() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    let (dir, mut ui, _ran, _) = configure_session("lock-logind-only");
+    ui.terminal_run = true;
+    ui.at_menu = true;
+    ui.context_verified = false;
+    stand_in(&mut ui);
+    let clock = stop_clock(&mut ui);
+    ui.screen_lock
+        .set_marker(dir.join(screen_lock::SCREEN_LOCK_MARKER));
+    let recorded = |name: &str| {
+        (include_str!("../../testdata/logind-lock-fedora44.txt").lines())
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+            .unwrap()
+    };
+    let locked = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let gnome = Some(recorded("gnome-get-active"));
+    ui.script = Some(Play {
+        lock_watch: true,
+        lock_runner: Some(logind_fixture(
+            recorded("display"),
+            gnome,
+            locked.clone(),
+            calls,
+        )),
+        ..Play::default()
+    });
+    ui.tick().unwrap();
+    ui.tick().unwrap();
+    assert!(!ui.wanted_run, "logind's lock paused: {}", ui.run_state());
+    // Review: GNOME's unlock signal doesn't end a lock logind still reports.
+    let play = ui.script.as_ref().unwrap();
+    (play.lock_lines.as_ref().unwrap())
+        .send("/org/gnome/ScreenSaver: org.gnome.ScreenSaver.ActiveChanged (false,)".into())
+        .unwrap();
+    ui.tick().unwrap();
+    ui.tick().unwrap();
+    assert!(!ui.wanted_run, "still locked by logind: {}", ui.run_state());
+    locked.store(false, Ordering::Relaxed);
+    clock.advance(STATUS_EVERY);
+    ui.tick().unwrap();
+    ui.tick().unwrap();
+    assert!(
+        ui.wanted_run,
+        "asked again; the unlock resumed: {} {}",
+        ui.notice, ui.error
+    );
+    let asked = ui.script.as_ref().unwrap().lock_asked;
+    for _ in 0..4 {
+        clock.advance(STATUS_EVERY);
+        ui.tick().unwrap();
+    }
+    let play = ui.script.as_ref().unwrap();
+    assert_eq!(play.lock_asked, asked, "GNOME's watcher again, no asking");
+    drop(ui);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

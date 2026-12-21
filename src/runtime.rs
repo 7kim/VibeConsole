@@ -1643,7 +1643,7 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
             // v9 ticket 39: a desktop that doesn't say is unavailable, never guessed.
             // v9 ticket 47: and whether the session hears it at once or asks.
             out.push(crate::terminal::screen_lock_line(
-                crate::terminal::screen_lock_now(),
+                &crate::terminal::screen_lock_now(),
                 crate::terminal::screen_lock_asking(),
             ));
             // v7.8 ticket 71: Orca is asked only when an agent is hosted there.
@@ -2339,7 +2339,10 @@ mod tests {
         let asked = |answer, why: &str| {
             let lines = [
                 "vibeconsole 0.7.1".into(),
-                crate::terminal::screen_lock_line(answer, Some(why.into())),
+                crate::terminal::screen_lock_line(
+                    &crate::terminal::LockSources::gnome(answer),
+                    Some(why.into()),
+                ),
             ];
             checklist(&lines, &None, Ok(&[]))
                 .into_iter()
@@ -2356,7 +2359,10 @@ mod tests {
         let row = |answer| {
             let lines = [
                 "vibeconsole 0.7.1".into(),
-                crate::terminal::screen_lock_line(answer, None),
+                crate::terminal::screen_lock_line(
+                    &crate::terminal::LockSources::gnome(answer),
+                    None,
+                ),
             ];
             checklist(&lines, &None, Ok(&[]))
                 .into_iter()
@@ -2377,6 +2383,59 @@ mod tests {
                 && missing.contains("org.gnome.ScreenSaver was not provided")
                 && missing.ends_with("mapped controls still fire behind the lock"),
             "{missing}"
+        );
+        // v9 ticket 48: doctor names which lock sources answer.
+        let doctor = |sources| {
+            let lines = [
+                "vibeconsole 0.7.1".into(),
+                crate::terminal::screen_lock_line(&sources, None),
+            ];
+            checklist(&lines, &None, Ok(&[]))
+                .into_iter()
+                .find(|r| r.contains("Screen lock"))
+                .unwrap()
+        };
+        let both = doctor(crate::terminal::LockSources {
+            gnome: Ok(false),
+            logind: Ok(false),
+        });
+        assert!(
+            both.starts_with("🟢 Screen lock") && both.contains("GNOME and logind answer"),
+            "{both}"
+        );
+        let logind = doctor(crate::terminal::LockSources {
+            gnome: Err("gdbus: The name org.gnome.ScreenSaver was not provided".into()),
+            logind: Ok(false),
+        });
+        assert!(
+            logind.starts_with("🟡 Screen lock")
+                && logind.contains("asked every 0.5 s")
+                && logind.contains("logind answers")
+                && logind.contains(
+                    "GNOME doesn't (gdbus: The name org.gnome.ScreenSaver was not provided)"
+                )
+                && logind.contains(
+                    "pauses only if this desktop sets logind's LockedHint, which doctor can't check"
+                ),
+            "{logind}"
+        );
+        let gnome = doctor(crate::terminal::LockSources {
+            gnome: Ok(true),
+            logind: Err("no display session".into()),
+        });
+        assert!(
+            gnome.starts_with("🟢 Screen lock")
+                && gnome.contains("GNOME answers; logind doesn't (no display session)"),
+            "{gnome}"
+        );
+        let neither = doctor(crate::terminal::LockSources {
+            gnome: Err("no bus".into()),
+            logind: Err("no display session".into()),
+        });
+        assert!(
+            neither.starts_with("🔴 Screen lock")
+                && neither.contains("GNOME doesn't (no bus); logind doesn't (no display session)"),
+            "{neither}"
         );
     }
 
