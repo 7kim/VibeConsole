@@ -43,11 +43,11 @@ OpenAI and Work Louder made the **Codex Micro** for this: a $230, limited-editio
 | 🎹 Akai MPK Mini MK3 | ✅ Supported, with pad lights, octave and tempo as status lights |
 | 🎹 Any MIDI controller | ✅ Supported |
 | 🎮 Xbox controllers (USB) | ✅ Supported, with rumble, Xbox button light and headset |
+| 🎮 Xbox controllers over Bluetooth | ✅ Buttons, sticks and battery level; no headset sound or Xbox button light (both need USB and the xone driver) |
 | 🔘 Numpads, pedals, macro pads and presenters | ✅ Supported, up to 4, every key a control |
 | ⌨️ Your keyboard's Caps, Num and Scroll lights | ✅ As status lights |
-| 🎮 PlayStation 5 DualSense | 🔜 Next version |
-| 🕹️ Steam Deck | 🔜 Next version |
-| 🎮 Xbox controllers over Bluetooth | 🔜 Planned |
+| 🎮 PlayStation 5 DualSense | 🔜 Planned |
+| 🕹️ Steam Deck | 🔜 Planned |
 
 Use a MIDI controller and an Xbox controller at the same time if you like.
 
@@ -83,8 +83,9 @@ Open **Configure**, press a pad or button, and choose what it does.
 ## 🛣️ Coming next
 
 - A desktop app with a tray icon and a hints window that shows your controller in 3D, with what each button does.
-- PlayStation 5 DualSense and Steam Deck support.
 - A Windows build.
+
+PlayStation 5 DualSense and Steam Deck support are planned, with no version set yet.
 
 ---
 

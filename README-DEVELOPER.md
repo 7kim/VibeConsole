@@ -18,7 +18,7 @@
 
 ## 🧱 Layout and version
 
-This guide describes **v7.9**, the terminal edition; v7.10, a refactor of its insides, is next. `vibeconsole --version` names the crate version, then the spec version, last ticket and commit of the build (for example `vibeconsole 0.7.0 (v7.9 ticket 325 +1, commit a88331f)`).
+This guide describes the terminal edition: **v7.9**, the latest release (0.7.1), and the v9 work built on master since. v9, in progress, also brings a refactor of its insides and a desktop app. `vibeconsole --version` names the crate version, then the spec version, last ticket and commit of the build (for example `vibeconsole 0.7.0 (v7.9 ticket 325 +1, commit a88331f)`).
 
 | Path | What it holds |
 |---|---|
@@ -29,7 +29,7 @@ This guide describes **v7.9**, the terminal edition; v7.10, a refactor of its in
 | `assets/devices/` | Blender scripts and renders of the 3D device models used by the v8 app |
 | `testdata/` | Recorded Akai program dumps, every older config file version (`config/`), recorded sessions for the replay test (`replay/`) and a GNOME shortcut dump |
 
-v8 (in progress) adds a Tauri tray app with a hints window and 3D device models, plus PlayStation 5 DualSense and Steam Deck support.
+v9 (in progress) adds a Tauri tray app with a hints window and 3D device models. PlayStation 5 DualSense and Steam Deck support are planned, with no version set yet.
 
 ---
 
@@ -37,8 +37,8 @@ v8 (in progress) adds a Tauri tray app with a hints window and 3D device models,
 
 VibeConsole is a Rust terminal application that maps MIDI controllers and Xbox controllers to shortcuts, apps, audio, prompts and agent controls, with per-app profiles and status lights.
 
-- **Devices:** any MIDI device through the ALSA sequencer; Xbox controllers over USB; both at once, with one owner for held keys. The Akai MPK Mini MK3 also gets program detection and musical-setting feedback. Other MIDI devices receive no device-specific messages.
-- **Xbox:** every button, analog trigger, D-pad and stick; up to 8 layers, one at a time, each while its layer button is held (LB for layer 2 unless Xbox tuning picks another); eight programs; editable built-in defaults; mouse from a stick; rumble, the Xbox button light and the controller headset. See [Xbox controllers](#-xbox-controllers).
+- **Devices:** any MIDI device through the ALSA sequencer; Xbox controllers over USB and over Bluetooth (xpadneo); both at once, with one owner for held keys. The Akai MPK Mini MK3 also gets program detection and musical-setting feedback. Other MIDI devices receive no device-specific messages.
+- **Xbox:** every button, analog trigger, D-pad and stick; up to 8 layers, one at a time, each while its layer button is held (LB for layer 2 unless Xbox tuning picks another); eight programs; editable built-in defaults; mouse from a stick; rumble, the Xbox button light and the controller headset (the light and headset over USB only). See [Xbox controllers](#-xbox-controllers).
 - **App profiles, favourites and presets:** the focused app's profile overrides Default; lock, switch from the controller, export and import; save and load whole setups; ask Claude for a profile. **Starter packs** (Settings › Presets › Starter packs: Text editing, Desktop, Browser, Media, Coding) put ready-made buttons on one Xbox program's layer 1 after showing what they add, replace and leave out; Desktop reads GNOME's own shortcuts (`gsettings`) and leaves out, by name, any action GNOME has none for; Close window is a one-second hold; a layer button is left out. Coding sends saved prompts (`coding-*`, written on install, yours kept) to one agent, with Answer, Tell an agent and Hold to talk; Push and Undo are one-second holds; the voice actions are left out while no Flow shortcut is recorded. See [App profiles](#-app-profiles-favourites-and-presets).
 - **Agent actions:** prompts, prompt sequences (one prompt per tap), sequences of steps, tmux commands, visible terminal commands, choice and value knobs, Orca IDE actions.
 - **Status lights** on every connected device: the Akai's tempo/arpeggiator/octave, the Xbox button light and rumble, and the keyboard's Caps/Num/Scroll or Razer light.
@@ -151,29 +151,20 @@ External octave/arpeggiator/tempo edits can invalidate exact matching. This affe
 
 ## ⌨️ Terminal commands
 
-Highlight commands with Up/Down and press Enter. These are menu entries, not shell commands. They are grouped as Run, Configure, Programs, Feedback, Wispr Flow and Inspect; Up/Down skip the group headings, and the Details pane describes the highlighted command.
+Highlight commands with Up/Down and press Enter. These are menu entries, not shell commands. They sit on ten tabs, picked with the number keys; Up/Down skip the headings, and the Details pane describes the highlighted command.
 
-| Menu command | Purpose |
+| Tab | Main rows (each tab has more) |
 |---|---|
-| `/configure` | Learn controls; edit, save, or explicitly remove assignments |
-| Run / Pause | One entry: Run when paused, Pause when running; Run verifies the program, keeps piano confirmation; the first press after Run fires |
-| `/pause` | Direct pause command: release synthetic keys, cancel pending mapped actions, and remain paused |
-| `/release-all` | Clear holds/toggles while retaining running mode |
-| `/list` | Inspect saved mappings and toggle states |
-| Settings | Agent directory, Flow, variables, login service, status lights, MIDI device, Xbox tuning, app profiles, presets |
-| Agents | Add, edit or remove tmux agents; prompts; Claude Code / Codex status hooks; status lights |
-| Reset settings | Back up and clear every program's mappings and idle feedback |
-| `/get` | Inspect an observed Note control in the selected context |
-| `/detect` | Show Bank A / Bank B pads, knobs, joystick and other notes live, without mapped effects |
-| `/prog-select` | Select and verify an actual hardware program |
-| `/program-name` | Review, rename, and verify a stored program name |
-| `/feedback-idle` | Configure the selected program's idle musical settings |
-| `/feedback-check` | Run the bounded original-program feedback/restoration trial |
-| Start Wispr Flow with VibeConsole | Toggle automatic startup for interactive sessions and the login service; default On |
-| Start or repair Wispr Flow | Start Flow if it is not running, or quit and reopen it once if it is; check its helper (see below); resume on success |
-| Hold to talk › Dictation app | What Hold to talk drives: Wispr Flow (the default), Handy, OpenWhispr or Vocalinux |
-| Hold to talk › Push-to-talk shortcut | Record Wispr Flow's push-to-talk shortcut once (VibeConsole can't read Flow's); Hold to talk holds it. One this desktop can't bind is explained, with Ctrl+Space or Caps Lock offered; one that isn't the shortcut GNOME approved for Flow is warned about |
-| `/quit` | Release keys, attempt owned-feedback restoration, and restore the terminal |
+| 1 Live | Resume or Pause, Release all, Quit, Quit until next login |
+| 2 Mappings | `/configure` (learn controls; edit, save or remove assignments), `/list`, Favourites, Presets, Undo last change, History, Reload from disk, Reset settings |
+| 3 Agents | Agents (add, edit or remove; prompts; Claude Code and Codex status hooks), Install agents, Install /skills, Status lights, their sources and patterns, Default agent directory, the app tmux agents are shown in |
+| 4 Prompts | Saved prompts and sequences |
+| 5 Devices | `/prog-select` and `/program-name` (Akai and Xbox), `/feedback-idle`, `/feedback-check`, `/detect`, `/get`, MIDI device, Hard-press level, add or remove a button device |
+| 6 Apps & profiles | App profiles, and Ask Claude for a profile |
+| 7 Xbox | Xbox tuning: sticks, triggers, mouse, rumble, button light, headset and driver |
+| 8 System | Start at login, Start Wispr Flow with VibeConsole, Start or repair Wispr Flow, Dictation app, Push-to-talk shortcut, Dictation health, Sound combos, Saved passwords, Startup and user variables |
+| 9 Insights | What you used most, from your usage counts: a recap, tiles and a heatmap (empty until there are counts) |
+| 0 AI | Ask your agent for mappings, a profile, a prompt, a prompt sequence, a preset, a whole setup or an action family; to set up or map agents; about your setup; or how to improve VibeConsole. AI Recommendations |
 
 Esc cancels/returns; Ctrl+C performs handled shutdown. Configuration has learning and saved-assignment panes, with Tab/Left/Right navigation. The interface supports narrow layouts, a minimum 40×16 terminal size, and `NO_COLOR=1`. Only changed screen rows are redrawn.
 
@@ -248,7 +239,7 @@ Plug an Xbox controller in over USB. `gilrs` reads it (evdev underneath); MIDI a
 | Layer buttons | One button per layer 2–8, held for that layer: LB for layer 2 by default, any but the Xbox button, View and Menu; a button with assignments or already a layer button is refused, and any layer can be removed, its assignments moved to a layer you pick or cleared, the layers above moving down one |
 | Rumble strength / Rumble length / Test rumble | Light, medium (default) or strong; 100–2000 ms (default 300; a long pattern is three times it); Test plays one rumble with them on the controller this session owns |
 
-Headset audio over the 3.5 mm jack needs `xone`; under `xpad` it's reported as unavailable. Bluetooth controllers are not supported yet. Unplugging releases held keys; after replugging, only the next fresh press fires.
+Headset audio over the 3.5 mm jack needs `xone`; under `xpad` it's reported as unavailable. On Bluetooth (xpadneo) the controller's buttons, sticks and battery level work (rumble there isn't verified); `vibeconsole doctor` says when LT and RT may not register (gilrs's default mapping). It has no headset sound there (its firmware carries none over Bluetooth) and no Xbox button light (that needs xone over USB, cable or dongle); doctor names both. Unplugging releases held keys; after replugging, only the next fresh press fires.
 
 ---
 
@@ -321,7 +312,7 @@ Names are letters, digits and `_`, not starting with a digit; values are one lin
 
 **Agent status.** Agents → **Claude Code status hooks** / **Codex status hooks** shows whether the hooks are installed and offers **Install (merge, with backup)**: it adds only VibeConsole's missing entries to `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) and `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`), keeps every other setting and hook, writes `<file>.bak-vibeconsole-<time>` first, and refuses a file that is not valid JSON. **Copy with wl-copy** is still there if you prefer to merge by hand. `vibeconsole doctor` reports both, so a reinstall that wiped `~/.claude` shows up as missing hooks. Codex runs new hooks only after you trust them in Codex; restart running agents after installing. Hooks call `vibeconsole agent-event claude` (or `codex`) with the hook's JSON on stdin (at most 1 MiB). It keeps only `hook_event_name`, `session_id` (letters, digits, `-`, `_`) and `cwd` (an absolute path) and drops the rest, prompt text and tool input included, unsaved and unlogged; the state comes from the event name. Install replaces the old `agent-status - <state>` entries, which still work. In a VibeConsole window it only reports from a live pane in that agent's own `vibe` window (VibeConsole sets `VIBECONSOLE_AGENT` there), so other Claude/Codex sessions, and processes that outlive the window such as Codex's shared app-server daemon, do not change status. A busy agent whose window is gone (it exited, or `tmux kill-server`) goes back to idle. The screen shows busy agents only, for example `Agents: claude thinking · VibeConsole NEEDS INPUT`. A finished agent is waiting for you, so it reads **NEEDS INPUT**, like a permission question; idle and exited agents are left out. Finished clears when the attached `vibe` session shows that agent's window or a mapping sends to that agent.
 
-**Status lights** (Agents → **Status lights**, default On): while any agent is not idle, the controller's tempo, arpeggiator and octave lights show it. In v7 they show on every connected device, and keep showing on the others when one is unplugged: the Xbox button light and rumble have their own patterns per state, and your keyboard's Scroll Lock (or Caps/Num Lock) LED or a Razer light can show agent status too (put back on pause and quit). The RGB lights (a Razer keyboard, Nommo speakers and Firefly mousepad with OpenRazer's driver, and a Logitech G502's logo with logirgb) follow **one shared effect per state** and one shared **resting effect** (v7.7): pick the effect (off, static, breath with one colour, two colours or random, reactive, wave, spectrum, each with its settings), then its colour: a named one, **your own** (**Red**, **Green** and **Blue**, each 0–255, asked one after another), or a **Hex code** (`#rrggbb`). The shared list offers only effects every switched-on light shows; **Per device** gives one light its own effects instead, from everything it shows. An effect a light lacks is named and never written. **Keep effects in step** (on by default) makes breath and spectrum pulse together: VibeConsole writes them to the Razer lights as colour frames from one clock (about 20 a second), and the G502 gets the same period. An effect that sets none uses the **In-step period** row (1–20 s, default 4 s). A light whose frame write takes longer than a frame is named as unable to stay in step. Off, each light runs its own firmware effect. Status light patterns' first row, **Test the lights**, shows each state for 10 seconds on every light. Because nothing can read a Razer effect back, it goes back to the resting effect when idle, paused and on quit, with your keyboard brightness restored (the Razer keyboard shows each state at its own brightness, 0–255 per state; an outside session still busy or finished counts, so the keyboard rests only when every agent and session is idle); the G502 goes back to its own stored lighting. The Razer G light is reported unavailable: lighting it turns on game mode. The **tempo** light says what the agent is doing; the **octave** light says which agent or folder it is (each agent's octave, ±1..±4, is set when you edit the agent; Claude +1, Codex −1). When every agent is idle, the program's own idle/pad feedback comes back; pausing, changing program and quitting restore the controller as usual. Status lights stay off in programs with piano mappings and in the login service, which show status on screen only.
+**Status lights** (Agents → **Status lights**, default On): while any agent is not idle, the controller's tempo, arpeggiator and octave lights show it. In v7 they show on every connected device, and keep showing on the others when one is unplugged: the Xbox button light and rumble have their own patterns per state, and your keyboard's Scroll Lock (or Caps/Num Lock) LED or a Razer light can show agent status too (put back on pause and quit). The RGB lights (a Razer keyboard, Nommo speakers and Firefly mousepad with OpenRazer's driver, and a Logitech G502's logo with logirgb) follow **one shared effect per state** and one shared **resting effect** (v7.7): pick the effect (off, static, breath with one colour, two colours or random, reactive, wave, spectrum, each with its settings), then its colour: a named one, **your own** (**Red**, **Green** and **Blue**, each 0–255, asked one after another), or a **Hex code** (`#rrggbb`). The shared list offers only effects every switched-on light shows; **Per device** gives one light its own effects instead, from everything it shows. An effect a light lacks is named and never written. **Keep effects in step** (on by default) makes breath and spectrum pulse together: VibeConsole writes them to the Razer lights as colour frames from one clock (about 20 a second), and the G502 gets the same period. An effect that sets none uses the **In-step period** row (1–20 s, default 4 s). A light whose frame write takes longer than a frame is named as unable to stay in step. Off, each light runs its own firmware effect. Status light patterns' first row, **Test the lights**, shows each state for 10 seconds on every light. Because nothing can read a Razer effect back, it goes back to the resting effect when idle, paused and on quit, with your keyboard brightness restored (the Razer keyboard shows each state at its own brightness, 0–255 per state; an outside session still busy or finished counts, so the keyboard rests only when every agent and session is idle); the G502 goes back to its own stored lighting. The Razer G light is reported unavailable: lighting it turns on game mode. The **tempo** light says what the agent is doing; the **octave** light says which agent or folder it is (each agent's octave, ±1..±4, is set when you edit the agent; Claude +1, Codex −1). When every agent is idle, the program's own idle/pad feedback comes back; pausing, changing program and quitting restore the controller as usual. Status lights stay off in programs with piano mappings. They work the same in the login service as in a terminal, as `vibeconsole compare-modes` lists.
 
 **Status light patterns** (Settings → **Status light patterns**) also set the Xbox button light per state: any of the controller's modes (**off, steady, blink, fast-blink, slow-blink, slow-pulse, fast-pulse**), **tempo-slow / tempo-fast** (VibeConsole blinks it at the slow or fast BPM, like the MPK's tempo light, at most 8 changes a second), and a **brightness 0–50** (xone starts at 20; running and paused keep the brightness it had). slow-blink is also the paused light. Keyboard rows offer only off, steady, slow-pulse, fast-blink and blink. For the MPK they choose what each state shows: the tempo light **off / slow / fast** (two BPM values on the same screen, default 50 and 240) and the octave light **off / steady / blink / alternate** (the agent's octave and its opposite, twice a second). Defaults:
 
@@ -469,12 +460,12 @@ Do not concurrently edit an active configuration. If an interrupted save leaves 
 | Program changes feel delayed | Allow polling plus response/re-identification time; check the verified header before playing mapped controls |
 | "Knob turned faster than its action runs; extra steps skipped" | A fast knob turn sent more steps than the action queue holds; the extra steps were dropped and output keeps running. Turn more slowly for exact steps |
 | A launcher pad does not minimize, close or restore | Check `vibeconsole doctor` says the window extension is answering; after installing or updating it, log out and in once |
-| Status lights do not show | Agents → **Status lights** must be On, the header `RUNNING` on a verified program without piano mappings, and VibeConsole interactive (not the login service) |
+| Status lights do not show | Agents → **Status lights** must be On, and the header `RUNNING` on a verified program without piano mappings |
 | Xbox controller not seen | Check `vibeconsole doctor`; another program (for example Steam) may hold it; try the other driver in Settings → Xbox tuning |
 | Xbox headset or button light unavailable | Both need the `xone` driver; the light also needs **Xbox button light rule** installed |
 | Buttons do something else in one app | That app has a profile; check Settings → App profiles, or unlock a locked profile |
 
-Unsupported or unverified areas include live relative-knob editor acceptance, wrapping absolute knobs, absolute-volume mapping, CC/Program Change pad holds, joystick system actions, indistinguishable joystick directions, pedals, brightness/media/lock actions, shell commands outside tmux, hardware-verified status-light blink rates, readiness detection for agents (sequence waits are fixed), independent pad LED control, and direct Flow listening-state integration. Xbox over Bluetooth, the T3 Code and herdr families (parked), and a GUI (v8) are not available yet. Other desktop environments and MIDI devices other than the Akai have not been verified live.
+Unsupported or unverified areas include live relative-knob editor acceptance, wrapping absolute knobs, absolute-volume mapping, CC/Program Change pad holds, joystick system actions, indistinguishable joystick directions, brightness actions, hardware-verified status-light blink rates, readiness detection for agents (sequence waits are fixed), independent pad LED control, and direct Flow listening-state integration. The T3 Code and herdr action families (parked) and the desktop app (v9) are not available yet. Other desktop environments and MIDI devices other than the Akai have not been verified live.
 
 Suspend/resume, forced-kill recovery, real output-backend failure recovery, and full daily-use acceptance remain open. Exact program matching also means externally transposed/edited RAM may need deliberate recovery; do not treat the older piano-transposition procedure as approved under the new monitor.
 
@@ -482,7 +473,7 @@ Suspend/resume, forced-kill recovery, real output-backend failure recovery, and 
 
 ## ✅ Verification and acceptance
 
-Latest recorded software checks (2026-11-18, `mise run check`): **formatting, check, 190 + 173 Rust tests, the PTY terminal check and the installation check pass**, the last two under bwrap with the login service running. `mise run pty` refuses to start without bwrap (`scripts/needs-bwrap.sh`). Reproduce with `mise run check` (`mise run gate`: cargo-gate, or the same stages with plain cargo where it isn't installed; then `mise run pty`), or step by step:
+`mise run check` runs formatting, check, the Rust tests, the PTY terminal check and the installation check, the last two under bwrap, safe to run with the login service running. `mise run pty` refuses to start without bwrap (`scripts/needs-bwrap.sh`). Reproduce with `mise run check` (`mise run gate`: cargo-gate, or the same stages with plain cargo where it isn't installed; then `mise run pty`), or step by step:
 
 ```bash
 mise run gate
@@ -509,9 +500,9 @@ Rust checks use recorded/simulated MIDI, keyboard, feedback, application/audio, 
 | Automatic detection/following while paused | **Guide 23A approved:** physical Program 3 detected at startup; physical Program 1 followed while retaining PAUSED |
 | Automatic following while running, offline switch/restart, and held cleanup in the new flow | **Guide 23B/C approved** |
 | Knobs, app launching, output audio, microphone mute, Flow start/repair/continuity, and installed startup/ownership | V2 guides 08 and 10–16 approved; V3 automatic Flow startup and multi-program service await live guides |
-| V5 AI coding controls (agents/tmux prompts, focused-window prompts, commands and risky hold, sequences, choice/value knobs, agent status) | Implemented and simulated only; live checks pending. tmux command forms were exercised on a separate tmux server, and `agent-status` was run for real |
+| V5 AI coding controls (agents/tmux prompts, focused-window prompts, commands and risky hold, sequences, choice/value knobs, agent status) | Built in V5; prompts to agents, step sequences and agent status from hooks were since checked live in v7.7–v7.9 developer tests |
 | V6 (stage-named errors, first-press pads, one Flow command, replace warning, launcher errors and window control, command terminals, status feedback, Settings, variables, Prompts pane) | **All 13 V6 live tests passed** (2026-10-23/24) on the MPK mini 3 under GNOME 50.5 Wayland, including the knob-queue, launcher-restore and dialog-wrap fixes found during testing |
-| Status lights (V5 ticket 14) | Implemented and simulated only; the hardware gate was skipped and the live check is pending |
+| Status lights (V5 ticket 14) | Seen live since: the Akai's tempo and octave lights following an agent under the login service (v7.7 developer test 186, 25 Nov 2026) |
 | v7 (any MIDI, Xbox, app profiles, prompt sequences, Orca, presets, keyboard lights, Xbox driver switch) | Built and tested in simulation; live checks are v7 developer tests. Those not yet checked live are marked `ready-for-human` in `docs/v7/` |
 | Joystick, transposition, final integration, controlled failures, forced termination, suspend and remaining persistence | Joystick guide 09 partially observed; USB reconnect fix awaits live retest. Others unperformed or blocked; optional login guide 17 deferred |
 
