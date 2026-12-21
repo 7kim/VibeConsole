@@ -63,6 +63,9 @@ with tempfile.TemporaryDirectory(prefix="vibeconsole-install-") as directory:
     lsusb = fake / "lsusb"
     lsusb.write_text("#!/bin/sh\nexit 1\n")
     lsusb.chmod(0o755)
+    pkexec = fake / "pkexec"
+    pkexec.write_text("#!/bin/sh\nexit 126\n")
+    pkexec.chmod(0o755)
     env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / "config"),
                XDG_RUNTIME_DIR=str(root), PATH=str(fake) + ":" + os.environ["PATH"],
                XDG_DATA_HOME=str(root), XDG_DATA_DIRS=str(root), VIBECONSOLE_CHECK_LOG=str(log))

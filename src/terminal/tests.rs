@@ -12518,6 +12518,50 @@ fn a_driver_switch_waits_drawing_and_answering_keys_then_names_what_it_read_back
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn a_press_is_read_once_while_driver_authentication_waits() {
+    let (dir, mut ui, _, _) = configure_session("driver-auth-input");
+    let control = Control::button(3);
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    let mut mapping = Mapping::new(control, "Shift", "hold").unwrap();
+    mapping.context = mappings::xbox_context(1, 1);
+    config.mappings.push(mapping);
+    mappings::save_config(&ui.path, &config).unwrap();
+    stand_in(&mut ui);
+    stop_clock(&mut ui);
+    let (done, waiting) = std::sync::mpsc::channel();
+    ui.script = Some(Play {
+        driver_wait: Some(waiting),
+        steps: [
+            Step::XboxEdges(vec![(control, true), (control, true)], Duration::ZERO),
+            Step::Run(Box::new(move || {
+                done.send(Err("pkexec: dismissed".into())).unwrap()
+            })),
+        ]
+        .into(),
+        ..Play::default()
+    });
+    let said = switch_and_read_back(&mut ui, "xpad").unwrap();
+    assert!(said.contains("password prompt was cancelled"), "{said}");
+    assert_eq!(
+        ui.output.as_ref().unwrap().recorded,
+        [
+            (evdev::KeyCode::KEY_LEFTSHIFT, true),
+            (evdev::KeyCode::KEY_LEFTSHIFT, false),
+        ],
+        "the press fires once and cancellation releases the held output"
+    );
+    let play = ui.script.take().unwrap();
+    assert_eq!(
+        play.ran
+            .iter()
+            .filter(|line| line.starts_with("pkexec "))
+            .count(),
+        1
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.9 ticket 16: the driver page reads the link from stand-in /sys trees shaped like the
 /// real ones: on USB it offers xpad and xone; on Bluetooth it shows xpadneo in use with
 /// nothing to switch, and runs nothing. After a switch it reports the driver it read back,
@@ -25368,6 +25412,71 @@ fn rgb_rows_pick_effect_settings_then_colour_and_a_per_device_override() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn all_rgb_lights_follow_shared_effects_in_one_undoable_save() {
+    use Key::*;
+    let (dir, _, _, _) = configure_session("all-rgb-follow-shared");
+    let path = dir.join("mappings.tsv");
+    let mut config = mappings::load_config(&path).unwrap();
+    for (i, device) in config
+        .device_lights
+        .rgb_devices
+        .iter_mut()
+        .enumerate()
+        .skip(1)
+    {
+        device.on = i != 2;
+        device.own = Some(config.device_lights.rgb_shared);
+    }
+    mappings::save_config(&path, &config).unwrap();
+    let row = 19
+        + rgb_rows(
+            &config.device_lights,
+            &["Decision", "Input", "Thinking", "Finished"],
+        )
+        .iter()
+        .position(|(label, _)| label == "All lights follow the shared effects (3 have their own)")
+        .unwrap();
+    let change = |yes| {
+        let mut keys = vec![Down; row];
+        keys.push(Enter);
+        if yes {
+            keys.push(Down);
+        }
+        keys.extend([Enter, Escape]);
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        light_patterns_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty());
+        assert!(
+            ui.screens
+                .iter()
+                .any(|screen| screen.contains("Use shared effects for"))
+        );
+    };
+    let history = mappings::history(&path).len();
+    change(false);
+    assert_eq!(mappings::load_config(&path).unwrap(), config);
+    assert_eq!(mappings::history(&path).len(), history);
+
+    change(true);
+    let shared = mappings::load_config(&path).unwrap();
+    assert_eq!(
+        shared.device_lights.rgb_devices.map(|device| device.own),
+        [None; 4]
+    );
+    assert_eq!(
+        shared.device_lights.rgb_devices.map(|device| device.on),
+        config.device_lights.rgb_devices.map(|device| device.on)
+    );
+    assert_eq!(mappings::history(&path).len(), history + 1);
+    undo_last(&mut Script::default(), &path).unwrap();
+    assert_eq!(mappings::load_config(&path).unwrap(), config);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.7 ticket 211: Test the lights shows the five states in order, 10 s each, the line
 /// naming each with its seconds left and its effect in words, then gives the lights
 /// back; Esc at 15 s stops it in Needs input and gives them back at once.
@@ -29339,6 +29448,7 @@ pub(super) struct Play {
     pub(super) orca_answer_calls: Vec<Vec<String>>,
     /// wispr-flow ticket 01: what a pkexec call fails with.
     pub(super) pkexec_fails: Option<&'static str>,
+    pub(super) driver_wait: Option<std::sync::mpsc::Receiver<DriverSwitchReply>>,
     pub(super) openwhispr_owner: Option<&'static str>,
     /// v7.9 ticket 109: the fake bus owner of com.vocalinux.Vocalinux; none: unowned.
     pub(super) vocalinux_owner: Option<&'static str>,

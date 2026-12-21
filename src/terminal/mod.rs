@@ -496,6 +496,10 @@ trait Host {
     fn run(&mut self, _args: &[&str]) -> Result<String> {
         Err("unavailable here".into())
     }
+    /// Run the confirmed driver switch while the terminal keeps servicing input.
+    fn run_driver_switch(&mut self, args: &[&str]) -> Result<String> {
+        self.run(args)
+    }
     /// wispr-flow ticket 03: which push-to-talk shortcuts Flow can bind here (read only).
     fn flow_shortcuts(&mut self) -> crate::flow::Shortcuts {
         crate::flow::Shortcuts::Unknown("unavailable here".into())
@@ -7867,7 +7871,7 @@ impl Terminal {
             pad.set_gestures(&config.mappings);
             pad.set_hard_triggers(&self.xbox_layout_in(&config));
         }
-        if let Some(name) = pad.connected().first() {
+        if let Some(name) = pad.first_os_name() {
             self.notice = format!("Xbox controller ready: {name}");
             self.xbox_notice = self.notice.clone();
         }
@@ -12087,7 +12091,85 @@ Labels assigned to other controls in this program are omitted.",
         self.detecting(|ui| ui.learn_note(true, false, "Learn a piano key"))
     }
 }
+type DriverSwitchReply = std::result::Result<String, String>;
+
+impl Terminal {
+    fn wait_for_driver_switch(
+        &mut self,
+        receiver: &std::sync::mpsc::Receiver<DriverSwitchReply>,
+        read_keys: bool,
+    ) -> Result<String> {
+        loop {
+            match receiver.try_recv() {
+                Ok(result) => return result.map_err(Into::into),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err("pkexec: driver switch stopped before reporting its result".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            if read_keys {
+                self.key()?;
+            } else {
+                self.tick()?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            self.draw_frame(
+                "Switching the Xbox driver… Finish authentication in the password prompt if asked.",
+            )?;
+        }
+    }
+}
+
 impl Host for Terminal {
+    fn run_driver_switch(&mut self, args: &[&str]) -> Result<String> {
+        self.release_all()?;
+        if let Some(pad) = &mut self.gamepad {
+            pad.drain();
+        }
+        #[cfg(test)]
+        {
+            let Some(receiver) = self
+                .script
+                .as_mut()
+                .and_then(|play| play.driver_wait.take())
+            else {
+                return Host::run(self, args);
+            };
+            Host::run(self, args)?;
+            let result = self.wait_for_driver_switch(&receiver, true);
+            self.release_all()?;
+            result
+        }
+        #[cfg(not(test))]
+        let cancelled = AtomicBool::new(false);
+        #[cfg(not(test))]
+        std::thread::scope(|scope| {
+            // Desktop agents own authentication. In a console, leave stdin to pkexec.
+            let desktop = std::env::var_os("WAYLAND_DISPLAY").is_some()
+                || std::env::var_os("DISPLAY").is_some();
+            let mut args = crate::actions::strings(&args[1..]);
+            if desktop {
+                args.insert(0, "--disable-internal-agent".into());
+            }
+            let (send, receive) = std::sync::mpsc::channel();
+            let cancelled = &cancelled;
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    let result = crate::gamepad::run_driver_switch(&args, &|| {
+                        cancelled.load(Ordering::Relaxed)
+                    })
+                    .map_err(|error| error.to_string());
+                    let _ = send.send(result);
+                })
+                .map_err(stage("pkexec"))?;
+            let result = self.wait_for_driver_switch(&receive, desktop);
+            cancelled.store(true, Ordering::Relaxed);
+            let released = self.release_all();
+            let _ = worker.join();
+            released?;
+            result
+        })
+    }
     fn flow_shortcuts(&mut self) -> crate::flow::Shortcuts {
         (self.dictation.shortcuts)(&mut |args| Host::run(self, args))
     }
@@ -17350,9 +17432,9 @@ fn run_and_read_back(ui: &mut impl Ui, driver: &str) -> Result<String> {
     // v7.9 ticket 244: once set up, pkexec runs the root-owned helper with no password.
     let result = if helper {
         let helper = crate::gamepad::driver_helper_path();
-        ui.run(&["pkexec", &helper.to_string_lossy(), driver])
+        ui.run_driver_switch(&["pkexec", &helper.to_string_lossy(), driver])
     } else {
-        ui.run(&["pkexec", &exe, "xbox-driver", driver])
+        ui.run_driver_switch(&["pkexec", &exe, "xbox-driver", driver])
     };
     let message = match result {
         Err(error) => format!(
@@ -18648,6 +18730,7 @@ enum RgbRow {
     InStep,
     /// v7.7 ticket 237: its period for effects that set none.
     StepPeriod,
+    FollowShared,
 }
 fn rgb_rows(d: &crate::status::DevicePatterns, names: &[&str; 4]) -> Vec<(String, RgbRow)> {
     use crate::status::{RGB_DEVICES, rgb_name};
@@ -18708,6 +18791,15 @@ fn rgb_rows(d: &crate::status::DevicePatterns, names: &[&str; 4]) -> Vec<(String
             }
         }
     }
+    let own = d
+        .rgb_devices
+        .iter()
+        .filter(|device| device.own.is_some())
+        .count();
+    rows.push((
+        format!("All lights follow the shared effects ({own} have their own)"),
+        RgbRow::FollowShared,
+    ));
     rows.push((
         format!(
             "Keep effects in step (breath and spectrum pulse together on every RGB light): {}",
@@ -18736,6 +18828,28 @@ fn rgb_row(
     use crate::status::RGB_DEVICES;
     let short = |name: &str| name.split(" (").next().unwrap_or(name).to_owned();
     match row {
+        RgbRow::FollowShared => {
+            let names = RGB_DEVICES
+                .iter()
+                .zip(&d.rgb_devices)
+                .filter(|(_, device)| device.own.is_some())
+                .map(|((_, label, _), _)| short(label))
+                .collect::<Vec<_>>();
+            if !names.is_empty()
+                && question(
+                    ui,
+                    &format!(
+                        "Use shared effects for {}? Their light switches stay as they are.",
+                        names.join(", ")
+                    ),
+                    &strings(&["No", "Yes, use shared effects"]),
+                )? == Some(1)
+            {
+                for device in &mut d.rgb_devices {
+                    device.own = None;
+                }
+            }
+        }
         RgbRow::Switch(j) => d.rgb_devices[j].on = !d.rgb_devices[j].on,
         RgbRow::InStep => d.rgb_in_step = !d.rgb_in_step,
         RgbRow::StepPeriod => {
@@ -19274,6 +19388,9 @@ fn light_patterns_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
                     rgb_rows[index - 18].1,
                     &NAMES,
                 )?;
+                if config.device_lights == devices {
+                    return Ok(());
+                }
             } else if index == 17 {
                 keyboard_leds_menu(ui, &mut config.device_lights.keyboard_leds)?;
             } else if index > 12 {
@@ -20168,11 +20285,11 @@ fn prompt_target(
     saved: Option<&crate::actions::Target>,
 ) -> Result<Option<(crate::actions::Target, bool)>> {
     use crate::actions::Target;
-    let mut targets = mappings::load_config(path)
-        .map_err(stage("file I/O"))?
+    let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let mut targets = config
         .agents
-        .into_iter()
-        .map(|a| Target::Agent(a.name))
+        .iter()
+        .map(|a| Target::Agent(a.name.clone()))
         .collect::<Vec<_>>();
     targets.push(Target::Focused { shift: false });
     targets.push(Target::Focused { shift: true });
@@ -20192,6 +20309,20 @@ fn prompt_target(
             "Submit prompt?",
             &strings(&["Paste only", "Paste and Enter", "Back"]),
         )? {
+            Some(0)
+                if config
+                    .agents
+                    .get(target_index)
+                    .is_some_and(|agent| agent.host == mappings::Host::AppServer) =>
+            {
+                not_saved(
+                    ui,
+                    &format!(
+                        "validation: {} uses Codex app-server and requires Paste and Enter",
+                        config.agents[target_index].name
+                    ),
+                )?;
+            }
             Some(row @ 0..=1) => return Ok(Some((targets.swap_remove(target_index), row == 1))),
             _ => continue,
         }

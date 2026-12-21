@@ -26,7 +26,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from drive import Drive  # noqa: E402
 from run import BINARY, Run, describe, expose, hide, mapping, screen, without_bus  # noqa: E402
-from xbox import Xbox  # noqa: E402
+from xbox import NAME, Xbox  # noqa: E402
 
 if not shutil.which("bwrap"):
     raise SystemExit("bwrap not found: install it (sudo dnf install bubblewrap); nothing was run.")
@@ -40,7 +40,7 @@ def main():
         share = mapping(GAMEPAD, "Xbox Share", "button", 1, SHARE, "F3")
         with Run(directory, [mapping(GAMEPAD, "Xbox RT", "button", 1, RT, "F2"), share], sandbox) as run:
             # v7.8 ticket 72: a controller there at startup says so (gilrs sends no Connected).
-            run.read_until("Xbox controller ready: Microsoft Xbox One", 15)
+            run.read_until(f"Xbox controller ready: {NAME}", 15)
             print("ok: the controller there at startup shows Xbox controller ready")
             run.xbox_ready(xbox)
             assert run.recorded()[:2] == ["key KEY_ENTER down", "key KEY_ENTER up"], run.recorded()
@@ -77,7 +77,7 @@ def main():
     # Detect shows the analog controls and the Xbox button as VibeConsole reads them.
     with tempfile.TemporaryDirectory() as directory, Xbox() as xbox:
         with Run(directory, [], hide(xbox.node), ["detect"]) as detect:
-            detect.read_until("Microsoft Xbox One", 15)  # gilrs names the emulator by its ids
+            detect.read_until("Microsoft Xbox One", 15)  # the saved Detect name
             time.sleep(0.5)
             for act, token in [(lambda: xbox.trigger("LT", 0.5), "LT 50%"),
                                (lambda: xbox.trigger("RT", 1.0), "RT 100%"),
@@ -144,7 +144,7 @@ def detect_follows_the_controller():
             time.sleep(0.01)
         mark = d.mark()
         d.xbox.close()
-        d.wait("Xbox controller disconnected", 8, since=mark)
+        d.wait(f"Xbox controller disconnected: {NAME}", 8, since=mark)
         time.sleep(3.5)  # past the test's 3 s
         rows = "\n".join(d.screen())
         row = [r for r in d.screen() if "Microsoft Xbox One" in r and "disconnected" not in r]

@@ -829,18 +829,24 @@ pub(crate) fn config_base() -> Result<PathBuf> {
 }
 pub fn config_path() -> Result<PathBuf> {
     #[cfg(test)]
-    if let Some(root) = crate::stand_in() {
-        return Ok(root.join("config/vibeconsole/mappings.tsv"));
+    {
+        let root = crate::stand_in().unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("vibeconsole-test-config-{}", std::process::id()))
+        });
+        Ok(root.join("config/vibeconsole/mappings.tsv"))
     }
-    let base = config_base()?;
-    let path = base.join("vibeconsole/mappings.tsv");
-    // Copy a pre-rename KeyAI configuration once; the old file stays as a backup.
-    let old = base.join("keyai/mappings.tsv");
-    if !path.exists() && old.exists() {
-        std::fs::create_dir_all(base.join("vibeconsole"))?;
-        std::fs::copy(&old, &path)?;
+    #[cfg(not(test))]
+    {
+        let base = config_base()?;
+        let path = base.join("vibeconsole/mappings.tsv");
+        // Copy a pre-rename KeyAI configuration once; the old file stays as a backup.
+        let old = base.join("keyai/mappings.tsv");
+        if !path.exists() && old.exists() {
+            std::fs::create_dir_all(base.join("vibeconsole"))?;
+            std::fs::copy(&old, &path)?;
+        }
+        Ok(path)
     }
-    Ok(path)
 }
 
 /// The dictation app Hold to talk drives. Older configurations default to Wispr Flow.
@@ -5465,6 +5471,89 @@ pub(crate) fn is_key(keys: &[String], code: u16) -> bool {
     matches!(keys, [key] if crate::keyboard::key_code(key).is_ok_and(|k| k.0 == code))
 }
 pub(crate) const CONFIG_VERSION: u32 = 37;
+fn app_server_pastes(config: &Config) -> Vec<(&str, &str)> {
+    use crate::actions::{Action, Step, Target};
+    fn collect<'a>(action: &'a Action, agents: &[Agent], found: &mut Vec<(&'a str, &'a str)>) {
+        match action {
+            Action::Prompt {
+                file,
+                target: Target::Agent(name),
+                enter: false,
+            }
+            | Action::PromptOwn {
+                file,
+                target: Target::Agent(name),
+                enter: false,
+                ..
+            } if agents
+                .iter()
+                .any(|agent| agent.host == Host::AppServer && agent.name == *name) =>
+            {
+                found.push((file, name));
+            }
+            Action::Choice(actions) | Action::PromptSequence(actions) => {
+                for action in actions {
+                    collect(action, agents, found);
+                }
+            }
+            Action::Sequence(steps) | Action::PressSequence(steps) => {
+                for step in steps {
+                    if let Step::Do(action) = step {
+                        collect(action, agents, found);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let actions = config
+        .mappings
+        .iter()
+        .chain(config.profiles.iter().flat_map(|p| &p.mappings))
+        .map(|mapping| &mapping.action)
+        .chain(config.sequences.iter().flat_map(|(_, actions)| actions))
+        .chain(
+            config
+                .step_sequences
+                .iter()
+                .flat_map(|(_, steps)| steps)
+                .filter_map(|step| {
+                    if let Step::Do(action) = step {
+                        Some(action)
+                    } else {
+                        None
+                    }
+                }),
+        );
+    let mut found = Vec::new();
+    for action in actions {
+        collect(action, &config.agents, &mut found);
+    }
+    found
+}
+
+pub(crate) fn refuse_app_server_paste(config: &Config, existing: Option<&Path>) -> Result<()> {
+    let mut invalid = app_server_pastes(config);
+    if !invalid.is_empty()
+        && let Some(path) = existing
+    {
+        // Legacy mappings stay editable. A new paste-only delivery is refused on save.
+        let before = read_config(path)?;
+        for old in app_server_pastes(&before) {
+            if let Some(index) = invalid.iter().position(|item| *item == old) {
+                invalid.swap_remove(index);
+            }
+        }
+    }
+    if let Some((file, name)) = invalid.first() {
+        return Err(format!(
+            "prompt {file}: {name} uses Codex app-server and requires Paste and Enter"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 pub fn serialize_config(config: &Config) -> Result<String> {
     crate::button_devices::validate(&config.button_devices)?;
     // v7.9 ticket 41: keys belong to an added button device, and to Default only.
@@ -5837,6 +5926,73 @@ pub fn save_config(path: &Path, config: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    #[test]
+    fn config_path_uses_a_temporary_directory_without_a_test_desktop() {
+        let expected = std::env::temp_dir()
+            .join(format!("vibeconsole-test-config-{}", std::process::id()))
+            .join("config/vibeconsole/mappings.tsv");
+        assert_eq!(super::config_path().unwrap(), expected);
+        assert_eq!(
+            std::thread::spawn(|| super::config_path().unwrap())
+                .join()
+                .unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn saving_a_paste_only_prompt_to_app_server_names_the_agent_and_writes_nothing() {
+        use super::*;
+        use crate::actions::{Action, Target};
+        let folder = std::env::temp_dir().join(format!(
+            "vibeconsole-app-server-paste-{}",
+            std::process::id()
+        ));
+        let path = folder.join("mappings.tsv");
+        let mut agent = Agent::new("work", "codex", "work").unwrap();
+        agent.host = Host::AppServer;
+        agent.dir = Some(folder.to_string_lossy().into_owned());
+        let mut config = Config {
+            agents: vec![agent],
+            ..Config::default()
+        };
+        save_config(&path, &config).unwrap();
+        let before = config_bytes(&path);
+        let control = Control::from_note(10, 36).unwrap();
+        let prompt = |enter| Action::Prompt {
+            file: "review".into(),
+            target: Target::Agent("work".into()),
+            enter,
+        };
+        config
+            .mappings
+            .push(Mapping::new_action(control, Input::Pad, prompt(false)).unwrap());
+        let error = save_config(&path, &config).unwrap_err().to_string();
+        assert!(
+            error.contains("work uses Codex app-server") && error.contains("Paste and Enter"),
+            "{error}"
+        );
+        assert_eq!(config_bytes(&path), before);
+        config.mappings[0].action = prompt(true);
+        save_config(&path, &config).unwrap();
+        assert_eq!(load_config(&path).unwrap(), config);
+
+        // An older invalid assignment can still be loaded and corrected.
+        config.agents[0].host = Host::Tmux;
+        config.mappings[0].action = prompt(false);
+        save_config(&path, &config).unwrap();
+        let agents = path.with_file_name("agents.json");
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&agents).unwrap()).unwrap();
+        old["agents"][0]["host"] = "app-server".into();
+        std::fs::write(&agents, serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut legacy = crate::config::reload(&path).unwrap();
+        legacy.look.theme = "Gruvbox Dark".into();
+        save_config(&path, &legacy).unwrap();
+        assert_eq!(load_config(&path).unwrap(), legacy);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
     /// The saved config as TSV records, rebuilt from the JSON files (v7.7 ticket 197:
     /// `mappings.tsv` is no longer written), for tests that look for a record.
     fn saved_text(path: &Path) -> String {

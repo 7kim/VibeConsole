@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
-use vibeconsole_core::uinput::Access;
+use vibeconsole_core::{staged as stage, uinput::Access};
 
 pub use vibeconsole_core::owner::Owner;
 
@@ -227,6 +227,61 @@ fn refresh_installed_unit(
     write_unit_at(path, systemctl)
         .map_err(|e| format!("install: updating the login service unit failed: {e}"))?;
     Ok(true)
+}
+
+fn install_extension_and_unit(
+    extension: &Path,
+    unit: &Path,
+    systemctl: impl FnMut(&[&str]) -> Result<()>,
+) -> Result<bool> {
+    fs::create_dir_all(extension).map_err(stage("install: writing the window extension"))?;
+    for (name, text) in EXTENSION_FILES {
+        fs::write(extension.join(name), text)
+            .map_err(stage("install: writing the window extension"))?;
+    }
+    refresh_installed_unit(unit, systemctl)
+}
+
+fn install_driver_helper(
+    binary: &Path,
+    dir: &Path,
+    policy: &Path,
+    confirm: impl FnOnce() -> Result<bool>,
+    run: impl FnOnce(&[&str]) -> Result<String>,
+) -> Result<Option<String>> {
+    let installed = policy.is_file() && dir.join("xbox-driver").is_file();
+    if installed {
+        if !crate::gamepad::driver_helper_stale(binary, dir)
+            .map_err(stage("file I/O: Xbox driver helper"))?
+        {
+            return Ok(None);
+        }
+    } else if !confirm()? {
+        return Ok(None);
+    }
+    let binary = binary
+        .to_str()
+        .ok_or("validation: installed VibeConsole path is not UTF-8")?;
+    run(&["pkexec", binary, "xbox-driver-helper", "install"])
+        .map(Some)
+        .map_err(stage("install: updating the Xbox driver helper"))
+}
+
+fn confirm_driver_helper() -> Result<bool> {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Ok(false);
+    }
+    print!(
+        "Set up password-free Xbox driver switching for active local sessions? An administrator approves the setup. The helper can switch between xpad and xone only. [y/N] "
+    );
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 /// Settings -> Login service (ticket 21).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1337,19 +1392,26 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 "Installed {}. Installation does not enable/start login startup. Add ~/.local/bin to PATH if needed.",
                 binary.display()
             );
-            if refresh_installed_unit(&unit()?, systemctl)? {
+            let extension = extension_dir()?;
+            if install_extension_and_unit(&extension, &unit()?, systemctl)? {
                 println!("Login service unit updated; enabled/disabled is unchanged.");
             }
             println!("{}", login_doctor(unit()?.is_file(), systemctl));
-            let extension = extension_dir()?;
-            fs::create_dir_all(&extension)?;
-            for (name, text) in EXTENSION_FILES {
-                fs::write(extension.join(name), text)?;
-            }
             println!(
                 "Window control extension installed in {}. Launcher pads minimize/close only once it is enabled: log out and in once (GNOME Wayland loads new extensions at login), then run: gnome-extensions enable {EXTENSION_UUID}",
                 extension.display()
             );
+            match install_driver_helper(
+                &binary,
+                Path::new(crate::gamepad::HELPER_DIR),
+                Path::new(crate::gamepad::HELPER_POLICY),
+                confirm_driver_helper,
+                |args| crate::gamepad::run_program()(args),
+            ) {
+                Ok(Some(message)) => println!("{}", message.trim()),
+                Ok(None) => {}
+                Err(error) => eprintln!("install: Xbox driver helper: {error}"),
+            }
         }
         "startup-enable" => {
             login(Login::Enable)?;
@@ -3864,6 +3926,86 @@ mod tests {
         assert!(!refresh_installed_unit(&path, runner).unwrap());
         assert_eq!(fs::read_to_string(&path).unwrap(), "[Unit]\n");
         assert_eq!(calls.borrow().len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn installing_writes_the_extension_even_when_reloading_the_managed_unit_fails() {
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-install-stages-{}", std::process::id()));
+        let extension = dir.join("extension");
+        let unit = dir.join("unit");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&unit, service()).unwrap();
+        let error = install_extension_and_unit(&extension, &unit, |args| {
+            assert_eq!(args, ["daemon-reload"]);
+            for (name, text) in EXTENSION_FILES {
+                assert_eq!(fs::read_to_string(extension.join(name)).unwrap(), *text);
+            }
+            Err("systemctl: failed to reload".into())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("install: updating the login service unit failed"),
+            "{error}"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn installing_offers_the_driver_helper_once_and_refreshes_its_copy_on_reinstall() {
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-install-helper-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("installed");
+        let helper = dir.join("libexec");
+        let policy = dir.join("driver.policy");
+        fs::write(&binary, b"old build").unwrap();
+        let run = |args: &[&str]| {
+            assert_eq!(
+                args,
+                [
+                    "pkexec",
+                    binary.to_str().unwrap(),
+                    "xbox-driver-helper",
+                    "install"
+                ]
+            );
+            crate::gamepad::driver_helper("install", &binary, &helper, &policy)
+        };
+        assert!(
+            install_driver_helper(
+                &binary,
+                &helper,
+                &policy,
+                || Ok(false),
+                |_| panic!("declined")
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(!helper.exists() && !policy.exists());
+        assert!(
+            install_driver_helper(&binary, &helper, &policy, || Ok(true), run)
+                .unwrap()
+                .is_some()
+        );
+        fs::write(&binary, b"new build").unwrap();
+        let confirmed = || panic!("only ask before the first setup");
+        assert!(
+            install_driver_helper(&binary, &helper, &policy, confirmed, run)
+                .unwrap()
+                .is_some()
+        );
+        assert!(!crate::gamepad::driver_helper_stale(&binary, &helper).unwrap());
+        assert!(
+            install_driver_helper(&binary, &helper, &policy, confirmed, |_| panic!(
+                "already current"
+            ))
+            .unwrap()
+            .is_none()
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

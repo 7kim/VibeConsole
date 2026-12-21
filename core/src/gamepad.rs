@@ -2610,6 +2610,18 @@ pub fn run_program() -> Runner {
     })
 }
 
+/// Run the already-confirmed driver switch, waiting for its authentication agent.
+pub fn run_driver_switch(args: &[String], cancelled: &impl Fn() -> bool) -> crate::Result<String> {
+    let output = crate::actions::dispatch_bytes(
+        crate::program("pkexec"),
+        args,
+        cancelled,
+        65536,
+        std::time::Duration::MAX,
+    )?;
+    Ok(String::from_utf8_lossy(&output).into_owned())
+}
+
 /// v7 ticket 108: the controller headset's PipeWire nodes and the configured defaults,
 /// read from `pw-dump`. Nodes are found by their ALSA card name (xone's card is "Microsoft
 /// Xbox Headset"); ids are only used as `wpctl` arguments.
@@ -3320,7 +3332,7 @@ impl Pad {
             return Some(Input {
                 raw,
                 time: event.time,
-                name: pad.name().to_owned(),
+                name: pad.os_name().to_owned(),
             });
         }
     }
@@ -3537,6 +3549,18 @@ impl Pad {
             .filter(|(_, pad)| crate::ours(pad.os_name()))
             .map(|(_, pad)| pad.name().to_owned())
             .collect()
+    }
+    /// Use the OS name in connection notices. Detect's saved measurements keep their names.
+    pub fn first_os_name(&self) -> Option<String> {
+        #[cfg(any(test, feature = "fakes"))]
+        if self.queued.is_some() {
+            return Some(STAND_IN_NAME.into());
+        }
+        self.gilrs
+            .iter()
+            .flat_map(gilrs::Gilrs::gamepads)
+            .find(|(_, pad)| crate::ours(pad.os_name()))
+            .map(|(_, pad)| pad.os_name().to_owned())
     }
     /// v7.8 ticket 26: the first controller's USB vendor and product ids, as sysfs writes
     /// them (lowercase hex), when the driver reports them.
