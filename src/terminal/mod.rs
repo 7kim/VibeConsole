@@ -500,9 +500,9 @@ trait Host {
     fn flow_shortcuts(&mut self) -> crate::flow::Shortcuts {
         crate::flow::Shortcuts::Unknown("unavailable here".into())
     }
-    /// v9 ticket 05: what doctor says of dictation with `config`, read now (read only).
-    fn dictation_health(&mut self, _config: &mappings::Config) -> Vec<String> {
-        vec!["Dictation health: unavailable here".into()]
+    /// What doctor says of dictation with `config`. None when the user leaves while checking.
+    fn dictation_health(&mut self, _config: &mappings::Config) -> Result<Option<Vec<String>>> {
+        Ok(Some(vec!["Dictation health: unavailable here".into()]))
     }
     fn orca_workspace_probe(&mut self, args: &[&str; 9]) -> OrcaWorkspaceProbe {
         let answer = orca_workspace_answer(self.run(args));
@@ -12091,27 +12091,33 @@ impl Host for Terminal {
     fn flow_shortcuts(&mut self) -> crate::flow::Shortcuts {
         (self.dictation.shortcuts)(&mut |args| Host::run(self, args))
     }
-    /// Read on a thread, as status probes are: gsettings and gdbus may take seconds, and the
-    /// session goes on meanwhile (pad events, releases).
-    fn dictation_health(&mut self, config: &mappings::Config) -> Vec<String> {
-        let (health, config) = (self.dictation.health, config.clone());
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || drop(sender.send(health(&config))));
+    fn dictation_health(&mut self, config: &mappings::Config) -> Result<Option<Vec<String>>> {
+        use std::sync::mpsc::TryRecvError;
+        const CHECKING: &str = "Dictation health · Checking…\n> Back";
+        self.draw(CHECKING)?;
+        let receiver = self
+            .dictation
+            .health_probe(config)
+            .map_err(stage("Dictation health probe"))?;
         let mut lines = loop {
-            match receiver.recv_timeout(Duration::from_millis(20)) {
+            match receiver.try_recv() {
                 Ok(lines) => break lines,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(TryRecvError::Disconnected) => {
                     break vec!["Dictation health: unavailable (its check stopped)".into()];
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if let Err(error) = self.tick() {
-                        self.notice = error.to_string();
-                    }
-                }
+                Err(TryRecvError::Empty) => {}
             }
+            match self.key()? {
+                Some(Key::Escape | Key::Enter) => return Ok(None),
+                Some(Key::Click(column, row)) if self.details_row_at(column, row) == Some(1) => {
+                    return Ok(None);
+                }
+                _ => {}
+            }
+            self.draw_frame(CHECKING)?;
         };
         lines.push(self.dictation.last_repair());
-        lines
+        Ok(Some(lines))
     }
     fn usage_dir(&self) -> Option<PathBuf> {
         self.usage_dir.clone()
@@ -14683,7 +14689,9 @@ fn flow_shortcut_advice(approved: Option<&str>) -> String {
 fn dictation_health(ui: &mut impl Ui, path: &Path) -> Result<()> {
     loop {
         let config = mappings::load_config(path).map_err(stage("file I/O"))?;
-        let lines = ui.dictation_health(&config);
+        let Some(lines) = ui.dictation_health(&config)? else {
+            return Ok(());
+        };
         let problems = lines.iter().filter(|l| l.starts_with("Problem · ")).count();
         let head = match problems {
             0 => "Nothing found that stops it. Only a test in an editor shows it types.".to_owned(),

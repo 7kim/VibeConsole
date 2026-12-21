@@ -10,8 +10,12 @@ use super::FLOW_DEAF;
 use crate::Result;
 use std::{
     path::{Path, PathBuf},
+    sync::mpsc,
     time::{Duration, Instant},
 };
+
+#[cfg(test)]
+type HealthReader = dyn FnMut(&crate::mappings::Config) -> mpsc::Receiver<Vec<String>>;
 
 pub(super) struct Dictation {
     /// A Flow request is running; output stays paused until it ends.
@@ -37,8 +41,8 @@ pub(super) struct Dictation {
     pub(super) check_quit: fn() -> Result<()>,
     ready_as_is: fn() -> Result<Option<bool>>,
     pub(super) shortcuts: crate::flow::ShortcutProbe,
-    /// v9 ticket 05: doctor's dictation lines for a config (`runtime::dictation_health`).
-    pub(super) health: fn(&crate::mappings::Config) -> Vec<String>,
+    #[cfg(test)]
+    pub(super) health: Box<HealthReader>,
     pub(super) clashes: fn(&[String]) -> Vec<String>,
     /// How the last Flow request of this session ended, in its own words.
     last: Option<String>,
@@ -96,10 +100,10 @@ impl Default for Dictation {
             shortcuts: crate::flow::shortcuts,
             #[cfg(test)]
             shortcuts: |_| crate::flow::Shortcuts::Unknown("not checked in tests".into()),
-            #[cfg(not(test))]
-            health: crate::runtime::dictation_health,
             #[cfg(test)]
-            health: |_| vec!["Dictation health: not checked in tests".into()],
+            health: Box::new(|_| {
+                Self::health_reply(vec!["Dictation health: not checked in tests".into()])
+            }),
             #[cfg(not(test))]
             clashes: |keys| {
                 crate::flow::shortcut_clash_lines(
@@ -125,6 +129,25 @@ impl Default for Dictation {
 }
 
 impl Dictation {
+    /// Read off the session loop so input and releases continue during GNOME queries.
+    pub(super) fn health_probe(
+        &mut self,
+        config: &crate::mappings::Config,
+    ) -> std::io::Result<mpsc::Receiver<Vec<String>>> {
+        #[cfg(not(test))]
+        {
+            let config = config.clone();
+            let (sender, receiver) = mpsc::channel();
+            std::thread::Builder::new().spawn(move || {
+                let _ = sender.send(crate::runtime::dictation_health(&config));
+            })?;
+            Ok(receiver)
+        }
+        #[cfg(test)]
+        {
+            Ok((self.health)(config))
+        }
+    }
     /// What the desktop lets Flow bind, as last answered, and asks again: on a thread, one at
     /// a time and at most every 5 s, so a hung portal never blocks the session loop.
     pub fn desktop_shortcuts(&mut self) -> &crate::flow::Shortcuts {
@@ -320,7 +343,12 @@ impl Dictation {
         self.ready_as_is = ready;
     }
     pub fn fake_health(&mut self, health: fn(&crate::mappings::Config) -> Vec<String>) {
-        self.health = health;
+        self.health = Box::new(move |config| Self::health_reply(health(config)));
+    }
+    fn health_reply(lines: Vec<String>) -> mpsc::Receiver<Vec<String>> {
+        let (sender, receiver) = mpsc::channel();
+        sender.send(lines).unwrap();
+        receiver
     }
     pub fn fake_shortcuts(&mut self, shortcuts: crate::flow::ShortcutProbe) {
         self.shortcuts = shortcuts;

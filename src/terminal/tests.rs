@@ -19758,6 +19758,77 @@ fn dictation_health_shows_every_field_and_changes_nothing() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn dictation_health_replaces_old_lines_while_checking_and_can_leave_early() {
+    use std::sync::mpsc::channel;
+
+    let (dir, mut ui, ran, pads) = configure_session("dictation-health-checking");
+    ui.tab = 7;
+    let path = dir.join("mappings.tsv");
+    ui.handle_events(vec![Event::Press(pads[3])]).unwrap();
+    let (first, first_reply) = channel();
+    let (second, second_reply) = channel();
+    let (late, late_reply) = channel();
+    let mut replies = [first_reply, second_reply, late_reply].into_iter();
+    ui.dictation.health = Box::new(move |_| replies.next().expect("one probe per refresh"));
+    ui.script = Some(Play {
+        size: Some((120, 30)),
+        steps: [
+            Step::Events(vec![Event::Release(pads[3], crate::ReleaseType::NoteOff)]),
+            Step::Run(Box::new(move || {
+                first.send(vec!["First health result".into()]).unwrap()
+            })),
+            Step::Key(Key::Enter),
+            Step::Run(Box::new(move || {
+                second.send(vec!["Fresh health result".into()]).unwrap()
+            })),
+            Step::Key(Key::Enter),
+            Step::Key(Key::Escape),
+            Step::Key(Key::Escape),
+        ]
+        .into(),
+        ..Play::default()
+    });
+    setting(&mut ui, &path, 22).unwrap();
+    assert!(late.send(vec!["Late health result".into()]).is_err());
+    ui.at_menu = true;
+    assert_eq!(command_menu(&mut ui).unwrap(), None);
+    let screens = ui.script.take().unwrap().screens;
+    assert_eq!(screens.len(), 7);
+    for index in [0, 1, 3, 5] {
+        let screen = &screens[index];
+        assert!(
+            screen.contains("Checking…") && screen.contains("> Back"),
+            "{screen}"
+        );
+        assert!(!screen.contains("health result"), "{screen}");
+    }
+    assert!(screens[2].contains("First health result"));
+    assert!(screens[4].contains("Fresh health result"));
+    assert!(screens[6].contains("Problems (from doctor)"));
+    assert!(!screens[6].contains("Checking…"));
+    assert!(
+        !screens
+            .iter()
+            .any(|screen| screen.contains("Late health result"))
+    );
+    let shift_edges = ui
+        .output
+        .as_ref()
+        .unwrap()
+        .recorded
+        .iter()
+        .filter_map(|(key, down)| (*key == evdev::KeyCode::KEY_LEFTSHIFT).then_some(*down))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        shift_edges,
+        [true, false],
+        "the release reached the session while checking"
+    );
+    assert!(ran.try_recv().is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7 ticket 49: Settings → Agents asks where an agent lives. tmux keeps today's fields;
 /// Orca asks its kind and workspace folder; herdr uses the agent's herdr name; T3 Code is
 /// refused by name; an Orca agent without a folder is refused. Nothing partial is saved.
@@ -29207,6 +29278,7 @@ fn prompts_pane_lists_reads_creates_edits_and_deletes_safely() {
 /// back as menu keys, as they would through the focused terminal.
 pub(super) enum Step {
     Key(Key),
+    Run(Box<dyn FnOnce()>),
     InputFailed(&'static str),
     Events(Vec<Event>),
     /// v7.9 ticket 26: real time passes (a button held).
@@ -29312,6 +29384,10 @@ impl Terminal {
         self.script = Some(play);
         match step {
             Step::Key(key) => Ok(Some(key)),
+            Step::Run(run) => {
+                run();
+                Ok(None)
+            }
             Step::InputFailed(error) => Err(error.into()),
             Step::Events(events) => self.handle_events(events).map(|()| None),
             Step::Sleep(time) => {
