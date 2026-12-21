@@ -19467,10 +19467,14 @@ fn variables_menu(ui: &mut impl Ui, path: &Path, user: bool) -> Result<()> {
 }
 
 /// Saved prompts beside the configuration, sorted; editor scratch files are hidden.
+/// The saved prompts in `dir`; none while it doesn't exist. A read: it creates nothing (v9
+/// ticket 51: the status refresh reads it, so Dictation health once made `prompts/`).
 fn prompt_files(dir: &Path) -> Result<Vec<String>> {
-    std::fs::create_dir_all(dir).map_err(stage("file I/O"))?;
-    let mut files = std::fs::read_dir(dir)
-        .map_err(stage("file I/O"))?
+    let read = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        read => read.map_err(stage("file I/O"))?,
+    };
+    let mut files = read
         .filter_map(|e| e.ok())
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|name| mappings::simple_name(name) && dir.join(name).is_file())
@@ -19526,6 +19530,7 @@ fn edit_prompt_from(
                 .unwrap_or_default(),
             other => other?,
         };
+        std::fs::create_dir_all(dir)?; // the first prompt makes the folder
         std::fs::write(&scratch, old)?;
         if !prompt_box(ui, &format!("Prompt {name}"), &scratch, single.as_mut())? {
             return Ok(()); // Esc: the saved prompt (or none) stays

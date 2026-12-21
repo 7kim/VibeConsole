@@ -19509,6 +19509,28 @@ fn the_flow_button_fires_once_after_a_whole_hold_and_never_on_a_short_press() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v9 ticket 51: the running session's status refresh (every STATUS_EVERY of real time, so
+/// also inside a slow screen such as Dictation health) reads the prompt list and creates
+/// nothing: CI once found a new `prompts/` folder after Dictation health.
+#[test]
+fn the_status_refresh_reads_prompts_and_creates_no_folder() {
+    let (dir, mut ui, _, _) = configure_session("status-refresh-prompts");
+    let entries = |dir: &Path| {
+        let mut all = (std::fs::read_dir(dir).unwrap().flatten())
+            .map(|f| f.file_name())
+            .collect::<Vec<_>>();
+        all.sort();
+        all
+    };
+    let before = entries(&dir);
+    ui.status_at = Instant::now().checked_sub(STATUS_EVERY).unwrap();
+    ui.tick().unwrap();
+    assert!(ui.status_at.elapsed() < STATUS_EVERY, "the refresh ran");
+    assert_eq!(entries(&dir), before, "nothing created");
+    assert!(ui.prompt_names.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v9 ticket 05 (wispr-flow 13): 8 System › Hold to talk › Dictation health shows what doctor
 /// says of dictation, readable narrow and wide, unavailable fields named; Refresh and a new
 /// Dictation app read it again; Back leaves. Opening it starts, repairs and saves nothing.
