@@ -33633,6 +33633,77 @@ fn the_lock_signal_pauses_at_once_and_a_lost_watcher_falls_back_to_asking() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v9 ticket 58: a saved password refuses while logind says the display session is locked,
+/// even when GNOME says unlocked; GNOME's unlocked answer is still needed to type. logind's
+/// and GNOME's replies are ticket 48's recorded ones.
+#[test]
+fn a_saved_password_refuses_a_lock_logind_reports() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    let recorded_reply = |name: &str| {
+        (include_str!("../../testdata/logind-lock-fedora44.txt").lines())
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+            .unwrap()
+    };
+    let (display, unlocked) = (
+        recorded_reply("display"),
+        recorded_reply("gnome-get-active"),
+    );
+    let (dir, mut ui, clock) = password_session("password-logind-lock");
+    let locked = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let runner = |gnome| {
+        Some(logind_fixture(
+            display,
+            gnome,
+            locked.clone(),
+            calls.clone(),
+        ))
+    };
+    ui.script.as_mut().unwrap().lock_runner = runner(Some(unlocked));
+    // Both unlocked: typed, as today.
+    let before = recorded(&ui);
+    press_login(&mut ui);
+    assert!(ui.notice.contains("enter your PIN"), "{}", ui.notice);
+    xbox_taps(&mut ui, &[0, 1, 2, 3, 0, 1]);
+    until_notice(&mut ui, "Saved password login: typed");
+    assert_eq!(typed_text(&ui, before), format!("{TEST_PASSWORD}\n"));
+    // Review: while the PIN time is open, a tick asks GNOME's one call, never logind's, so
+    // input doesn't wait on the system bus.
+    ui.script.as_mut().unwrap().ran.clear();
+    clock.advance(STATUS_EVERY);
+    ui.tick().unwrap();
+    let ran = ui.script.as_ref().unwrap().ran.clone();
+    assert!(
+        ran.iter().any(|c| c.ends_with("GetActive")) && !ran.iter().any(|c| c.contains("login1")),
+        "{ran:?}"
+    );
+    // GNOME unlocked, logind locked: refused, nothing typed, and the PIN time is over.
+    locked.store(true, Ordering::Relaxed);
+    let before = recorded(&ui);
+    press_login(&mut ui);
+    until_notice(
+        &mut ui,
+        "Saved password login: nothing typed: validation: the screen is locked",
+    );
+    assert_eq!(recorded(&ui), before, "nothing typed");
+    locked.store(false, Ordering::Relaxed);
+    ui.notice.clear();
+    press_login(&mut ui);
+    assert!(ui.notice.contains("enter your PIN"), "{}", ui.notice);
+    assert_eq!(recorded(&ui), before, "nothing typed");
+    // GNOME not answering, logind unlocked: refused, naming the desktop.
+    clock.advance(Duration::from_secs(15 * 60)); // the PIN asked above runs out unanswered
+    ui.script.as_mut().unwrap().lock_runner = runner(None);
+    press_login(&mut ui);
+    until_notice(
+        &mut ui,
+        "nothing typed: process: the desktop doesn't say whether the screen is locked",
+    );
+    assert_eq!(recorded(&ui), before, "nothing typed");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v9 ticket 48: a stand-in for `gdbus` on a desktop whose GNOME screensaver doesn't answer
 /// (KDE and others): logind's replies as recorded in `testdata/logind-lock-fedora44.txt`,
 /// `display` as `user/self`'s Display, every call kept in `calls`.

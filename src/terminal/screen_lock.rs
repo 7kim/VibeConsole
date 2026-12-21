@@ -105,7 +105,7 @@ fn display_session(reply: &str) -> std::result::Result<&str, String> {
 /// logind's LockedHint for the user's display session; an error says why there is none.
 /// Review: a display session that isn't the active one on its seat (another user switched
 /// to, a greeter) counts as locked: keys would land in a session the user isn't in.
-fn logind_locked(
+pub(super) fn logind_locked(
     run: &mut dyn FnMut(&[&str]) -> Result<String>,
 ) -> std::result::Result<bool, String> {
     let reply = run(&LOGIND_DISPLAY).map_err(|e| e.to_string())?;

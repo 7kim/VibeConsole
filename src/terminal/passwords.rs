@@ -244,9 +244,22 @@ impl Terminal {
     pub(super) fn screen_locked(&mut self) -> Result<bool> {
         screen_lock_answer(Host::run(self, &SCREEN_LOCK))
     }
+    /// v9 ticket 58: on a press, logind saying locked refuses too, but GNOME's unlocked answer
+    /// is still needed (a desktop that never sets LockedHint looks unlocked to logind). Review:
+    /// only the press asks logind; the tick keeps GNOME's one call, so input never waits on it.
+    fn screen_locked_on_press(&mut self) -> Result<bool> {
+        let gnome = self.screen_locked();
+        if matches!(gnome, Ok(true)) {
+            return gnome;
+        }
+        match super::screen_lock::logind_locked(&mut |args| Host::run(self, args)) {
+            Ok(true) => Ok(true),
+            _ => gnome,
+        }
+    }
     /// The screen isn't locked and one of `name`'s windows is in front now.
     fn password_window(&mut self, name: &str) -> Result<()> {
-        match self.screen_locked() {
+        match self.screen_locked_on_press() {
             Ok(false) => {}
             Ok(true) => {
                 self.passwords.close();

@@ -12434,6 +12434,13 @@ impl Host for Terminal {
                     .map(|title| format!("('{title}',)"))
                     .ok_or("no focus scripted".into());
             }
+            // v9 ticket 58: GNOME's and logind's lock replies from ticket 48's recorded runner.
+            if let Some(run) = &mut play.lock_runner
+                && (args.last() == Some(&"org.gnome.ScreenSaver.GetActive")
+                    || args.contains(&"org.freedesktop.login1"))
+            {
+                return run(args);
+            }
             // v9 ticket 01: the window in front, the screen lock and the keyboard layout.
             match args {
                 [.., "org.vibeconsole.Windows.Focused"] if play.app.is_some() => {
