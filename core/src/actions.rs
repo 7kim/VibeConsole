@@ -4176,6 +4176,14 @@ impl Dispatcher {
             move |action, node, cancelled, _| run(action, node, cancelled),
         )
     }
+    /// v9 ticket 63: `with` for a test that also reads whether a Flow repair was confirmed.
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn with_confirmed(run: impl Fn(&Action, bool) + Send + Sync + 'static) -> Self {
+        Self::build(Arc::default(), move |action, _, _, confirmed| {
+            run(action, confirmed);
+            Ok("done".into())
+        })
+    }
     fn build(
         epoch: Arc<AtomicU64>,
         run: impl Fn(&Action, Option<&Path>, &dyn Fn() -> bool, bool) -> Result<String>

@@ -6285,10 +6285,6 @@ impl Terminal {
         // A just-started Flow was seen ready about one second after its app appeared; a busy
         // login may be slower.
         const FLOW_START_GRACE: Duration = Duration::from_secs(5);
-        self.startup_flow_within(FLOW_START_GRACE)
-    }
-    /// `grace`: how long a Flow that is still starting may take.
-    fn startup_flow_within(&mut self, grace: Duration) -> Result<()> {
         if !self.dictation.start_enabled() {
             return Ok(());
         }
@@ -6308,8 +6304,9 @@ impl Terminal {
             return Ok(());
         }
         // A running Flow that needs no restart for VibeConsole's new keyboard stays open.
-        let started = Instant::now();
-        loop {
+        // v9 ticket 63: on the session clock, so a test runs the real grace on test time.
+        let started = self.clock.now();
+        let stuck = loop {
             let ready = self.dictation.ready_as_is().map_err(|e| {
                 format!("Flow process probe failed: {e}; check the running Flow apps and retry")
             })?;
@@ -6325,17 +6322,43 @@ impl Terminal {
             if self.stop.load(Ordering::Relaxed) {
                 return Err("session stopped during Flow startup".into());
             }
-            if ready.is_none() || started.elapsed() >= grace {
-                break;
+            if ready.is_none() || self.clock.now() - started >= FLOW_START_GRACE {
+                break ready.is_some();
             }
             self.tick()?;
-            std::thread::sleep(Duration::from_millis(20));
+            self.clock.sleep(Duration::from_millis(20));
+        };
+        // v9 ticket 63: one still not ready is quit and reopened, once until Flow is started
+        // by hand (the login service tries again), and only when it is seen not recording.
+        let repaired = self.dictation.auto_repaired();
+        let begun = if stuck && !repaired {
+            if !self.flow_selected()? || !self.flow_can_quit(false) {
+                return Ok(());
+            }
+            if let Err(error) = (self.dictation.check_quit_unasked)() {
+                self.notice = error.to_string();
+                return Ok(());
+            }
+            self.start_flow_with(true)
+        } else {
+            self.start_flow()
+        };
+        if stuck || repaired {
+            self.dictation.repaired_automatically(); // `begin_flow_with` allows one again
         }
-        self.start_flow()?;
+        begun?;
         if !self.dictation.pending() {
             return Ok(());
         }
-        self.await_flow()
+        match self.await_flow() {
+            // Review: a dictation begun just before the quit leaves Flow as it was.
+            Err(error) if stuck && error.to_string().contains(crate::flow::DEFERRED) => {
+                self.error.clear();
+                self.notice = error.to_string();
+                Ok(())
+            }
+            ended => ended,
+        }
     }
     /// Waits for the Flow request `begin_flow` submitted.
     fn await_flow(&mut self) -> Result<()> {

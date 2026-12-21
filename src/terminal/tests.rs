@@ -19438,9 +19438,15 @@ fn slow_flow(
     use crate::flow::{Step, repair};
     crate::actions::Dispatcher::with(move |_, _, cancelled| {
         let step = |step| Ok(step == Step::Launch || done.load(Ordering::SeqCst));
-        repair(Ok(false), LONG_GRACE, &|| cancelled(), || Ok(()), step)
-            .map(|()| "Flow helper opened the current keyboard".into())
-            .inspect_err(|_| drop(stopping.lock()))
+        repair(
+            Ok(false),
+            Duration::from_secs(60),
+            &|| cancelled(),
+            || Ok(()),
+            step,
+        )
+        .map(|()| "Flow helper opened the current keyboard".into())
+        .inspect_err(|_| drop(stopping.lock()))
     })
 }
 
@@ -19580,7 +19586,8 @@ fn running_flow_is_preserved_on_cancel_or_while_listening() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A session at startup beside an installed Flow, whose readiness reads as `ready` says.
+/// A session at startup beside an installed Flow, whose readiness reads as `ready` says
+/// (every 20 ms), on a stopped clock: the real 5 s grace runs on test time.
 fn flow_startup(
     name: &str,
     ready: fn() -> Result<Option<bool>>,
@@ -19593,10 +19600,9 @@ fn flow_startup(
     ui.wanted_run = false;
     ui.dictation.fake_installed(|| Ok(true));
     ui.dictation.fake_ready_as_is(ready);
+    stop_clock(&mut ui);
     (dir, ui, ran)
 }
-/// Longer than any test: these waits end by what is read, not by time.
-const LONG_GRACE: Duration = Duration::from_secs(60);
 
 /// A just-started AppImage Flow gets time for its helper; the session ticks meanwhile.
 #[test]
@@ -19609,7 +19615,7 @@ fn startup_waits_for_the_appimage_flows_helper_while_the_session_runs() {
     let pad = ui.gamepad.as_mut().unwrap();
     pad.stand_in_button(Control::button(5), true);
     let before = ui.last_event.clone();
-    ui.startup_flow_within(LONG_GRACE).unwrap();
+    ui.startup_flow().unwrap();
     assert!(ran.try_recv().is_err(), "no Flow work started");
     assert!(ui.notice.contains("not restarted"), "{}", ui.notice);
     assert_ne!(ui.last_event, before, "the controller was read meanwhile");
@@ -19617,15 +19623,71 @@ fn startup_waits_for_the_appimage_flows_helper_while_the_session_runs() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v9 ticket 63: a Flow that turns ready 3 s in is used as it is.
 #[test]
-fn startup_defers_repair_when_the_appimage_flows_helper_never_starts() {
-    let (dir, mut ui, ran) = flow_startup("flow-helper-never", || Ok(Some(false)));
+fn startup_uses_a_flow_that_turns_ready_within_the_grace() {
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let (dir, mut ui, ran) = flow_startup("flow-ready-3s", || {
+        Ok(Some(READS.fetch_add(1, Ordering::SeqCst) >= 150))
+    });
+    let started = ui.clock.now();
+    ui.startup_flow().unwrap();
+    assert_eq!(ui.clock.now() - started, Duration::from_secs(3));
+    assert!(ran.try_recv().is_err(), "no Flow work started");
+    assert!(ui.notice.contains("not restarted"), "{}", ui.notice);
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 63: one that never turns ready is quit and reopened when the 5 s are over, with
+/// output paused; still stuck at a later try, it is left alone.
+#[test]
+fn startup_reopens_a_flow_that_never_turns_ready_once() {
+    use crate::actions::{Action, Dispatcher};
+    let (dir, mut ui, _) = flow_startup("flow-helper-never", || Ok(Some(false)));
+    let (sent, ran) = std::sync::mpsc::channel();
+    ui.actions = Dispatcher::with_confirmed(move |action, confirmed| {
+        sent.send((action.clone(), confirmed)).unwrap();
+    });
     ui.dictation.fake_running(|| Ok(true));
-    let (started, grace) = (Instant::now(), Duration::from_millis(100));
-    ui.startup_flow_within(grace).unwrap();
-    assert!(started.elapsed() >= grace, "not before the grace");
-    assert!(ran.try_recv().is_err());
-    assert!(ui.notice.contains("deferred"));
+    let started = ui.clock.now();
+    ui.startup_flow().unwrap();
+    assert_eq!(ui.clock.now() - started, Duration::from_secs(5));
+    // Confirmed: an unconfirmed repair never quits a running Flow.
+    assert_eq!(ran.try_recv().unwrap(), (Action::Flow, true));
+    assert!(ui.suspended && !ui.wanted_run, "output stays paused");
+    // Reopened, then closed and started by a later try, then stuck again.
+    ui.dictation.fake_running(|| Ok(false));
+    ui.dictation.fake_ready_as_is(|| Ok(None));
+    ui.startup_flow().unwrap();
+    assert_eq!(ran.try_recv().unwrap(), (Action::Flow, false));
+    ui.dictation.fake_running(|| Ok(true));
+    ui.dictation.fake_ready_as_is(|| Ok(Some(false)));
+    ui.startup_flow().unwrap();
+    assert!(ran.try_recv().is_err(), "not quit a second time");
+    assert!(ui.notice.contains("deferred"), "{}", ui.notice);
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 63: a Flow seen recording is never quit at startup.
+#[test]
+fn startup_leaves_a_recording_flow_alone() {
+    let (dir, mut ui, ran) = flow_startup("flow-stuck-recording", || Ok(Some(false)));
+    ui.dictation.fake_running(|| Ok(true));
+    ui.dictation.check_quit_unasked = || Err("Flow repair deferred: recording".into());
+    ui.startup_flow().unwrap();
+    assert!(ran.try_recv().is_err() && !ui.dictation.pending());
+    assert!(ui.notice.contains("recording"), "{}", ui.notice);
+    // Seen only by the repair's own check, just before the quit: left alone too.
+    ui.dictation.check_quit_unasked = || Ok(());
+    ui.actions = crate::actions::Dispatcher::with(|_, _, _| {
+        Err(format!("{}: Flow is recording", crate::flow::DEFERRED).into())
+    });
+    ui.notice.clear();
+    ui.startup_flow().unwrap();
+    assert!(ui.notice.contains("recording"), "{}", ui.notice);
+    assert_eq!(ui.error, "");
     drop(ui);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -19636,7 +19698,7 @@ fn startup_begins_flow_work_when_the_appimage_flow_goes_away_during_the_wait() {
     let (dir, mut ui, ran) = flow_startup("flow-app-gone", || {
         Ok((READS.fetch_add(1, Ordering::SeqCst) < 2).then_some(false))
     });
-    ui.startup_flow_within(LONG_GRACE).unwrap();
+    ui.startup_flow().unwrap();
     assert_eq!(READS.load(Ordering::SeqCst), 3);
     assert_eq!(ran.try_recv().unwrap(), crate::actions::Action::Flow);
     drop(ui);
@@ -19665,7 +19727,7 @@ fn a_stop_while_startup_waits_for_the_appimage_flows_helper_leaves_flow_alone() 
         READS.store(0, Ordering::SeqCst);
         STOP.store(false, Ordering::SeqCst);
         ui.stop = Arc::clone(&STOP);
-        let result = ui.startup_flow_within(LONG_GRACE);
+        let result = ui.startup_flow();
         assert!(ran.try_recv().is_err(), "{name}: no Flow work started");
         assert!(!ui.dictation.pending(), "{name}");
         let error = result.unwrap_err().to_string();

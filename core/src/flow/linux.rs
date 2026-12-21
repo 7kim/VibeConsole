@@ -1,7 +1,7 @@
 //! Wispr Flow on Linux: its launchers, its processes (read from `/proc`, never guessed from
 //! names), and whether its helper has VibeConsole's keyboard.
 use super::{
-    Approved, QUIT_LIMIT, Shortcuts, Step, WAIT_LIMIT, guard_quit, normalized, repair,
+    Approved, DEFERRED, QUIT_LIMIT, Shortcuts, Step, WAIT_LIMIT, guard_quit, normalized, repair,
     shortcut_line,
 };
 use crate::{
@@ -994,16 +994,32 @@ fn recording(streams: &[u8]) -> bool {
             && s["corked"] != true
     })
 }
-pub fn check_quit(confirmed: bool, cancelled: &impl Fn() -> bool) -> Result<()> {
-    let streams = dispatch_bytes(
+fn recording_streams(cancelled: &impl Fn() -> bool) -> Result<Vec<u8>> {
+    dispatch_bytes(
         crate::program("pactl"),
         &strings(&["--format=json", "list", "source-outputs"]),
         cancelled,
         262144,
         Duration::from_secs(1),
     )
-    .unwrap_or_default();
-    may_quit(&streams, confirmed)
+}
+pub fn check_quit(confirmed: bool, cancelled: &impl Fn() -> bool) -> Result<()> {
+    may_quit(&recording_streams(cancelled).unwrap_or_default(), confirmed)
+}
+/// v9 ticket 63: whether a Flow stuck at startup may be quit with nobody asked: only when the
+/// recording streams could be read and none is Flow's.
+pub fn check_quit_unasked() -> Result<()> {
+    quit_unasked(recording_streams(&|| false))
+}
+fn quit_unasked(streams: Result<Vec<u8>>) -> Result<()> {
+    let readable = |s: &Vec<u8>| serde_json::from_slice::<Vec<serde_json::Value>>(s).is_ok();
+    match streams {
+        Ok(streams) if readable(&streams) => may_quit(&streams, true),
+        _ => Err(format!(
+            "{DEFERRED}: can't tell whether Flow is recording; finish dictating and confirm repair in System"
+        )
+        .into()),
+    }
 }
 fn may_quit(streams: &[u8], confirmed: bool) -> Result<()> {
     guard_quit(recording(streams), confirmed)
@@ -1109,6 +1125,22 @@ fn start_or_repair_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v9 ticket 63: unasked, an unknown answer leaves Flow alone, as a recording one does.
+    #[test]
+    fn a_stuck_flow_is_quit_unasked_only_when_seen_not_recording() {
+        let flow = br#"[{"properties":{"application.name":"Wispr Flow"},"corked":false}]"#;
+        assert!(quit_unasked(Ok(b"[]".to_vec())).is_ok());
+        for unsure in [
+            Ok(flow.to_vec()),
+            Ok(Vec::new()),
+            Ok(b"not json".to_vec()),
+            Err("no pactl".into()),
+        ] {
+            let error = quit_unasked(unsure).unwrap_err().to_string();
+            assert!(error.starts_with(DEFERRED), "{error}");
+        }
+    }
 
     #[test]
     fn flow_is_quit_only_when_confirmed_and_not_recording() {

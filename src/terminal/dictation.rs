@@ -39,6 +39,8 @@ pub(super) struct Dictation {
     installed: fn() -> Result<bool>,
     running: fn() -> Result<bool>,
     pub(super) check_quit: fn() -> Result<()>,
+    /// v9 ticket 63: the same with nobody asked: not knowing is a no.
+    pub(super) check_quit_unasked: fn() -> Result<()>,
     ready_as_is: fn() -> Result<Option<bool>>,
     pub(super) shortcuts: crate::flow::ShortcutProbe,
     #[cfg(test)]
@@ -72,6 +74,10 @@ impl Default for Dictation {
             check_quit: || crate::flow::check_quit(true, &|| false),
             #[cfg(test)]
             check_quit: || Ok(()),
+            #[cfg(not(test))]
+            check_quit_unasked: crate::flow::check_quit_unasked,
+            #[cfg(test)]
+            check_quit_unasked: || Ok(()),
             pending: false,
             resume: false,
             failed: false,
@@ -269,6 +275,10 @@ impl Dictation {
     pub fn repair_starting(&mut self) {
         self.repair_due = false;
     }
+    /// Whether the one automatic repair was already tried.
+    pub fn auto_repaired(&self) -> bool {
+        self.auto_repaired
+    }
     /// The automatic repair was tried; no other until Flow is started by hand.
     pub fn repaired_automatically(&mut self) {
         self.auto_repaired = true;
@@ -366,9 +376,6 @@ impl Dictation {
     }
     pub fn set_pending(&mut self, pending: bool) {
         self.pending = pending;
-    }
-    pub fn auto_repaired(&self) -> bool {
-        self.auto_repaired
     }
 }
 
