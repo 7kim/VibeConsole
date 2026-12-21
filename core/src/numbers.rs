@@ -139,8 +139,25 @@ pub fn read_claude(dir: &Path, id: &str) -> Option<(Numbers, std::time::SystemTi
     Some((numbers, at))
 }
 
+/// v9 ticket 60: the day folders a Codex session's file can be in, from the start time its ID
+/// holds (a UUIDv7 begins with 48 bits of Unix milliseconds). Codex files by local day, so the
+/// UTC day and the ones either side. None for an ID of another form.
+fn start_days(id: &str) -> Option<[String; 3]> {
+    let hex = id.replace('-', "");
+    if hex.len() != 32 || hex.as_bytes()[12] != b'7' {
+        return None;
+    }
+    let ms = i64::from_str_radix(&hex[..12], 16).ok()?;
+    let day = ms / (24 * 3600 * 1000);
+    Some([day, day - 1, day + 1].map(|day| {
+        let (y, m, d) = crate::usage::civil(day);
+        format!("{y:04}/{m:02}/{d:02}")
+    }))
+}
+
 /// v9 ticket 03: Codex's session file for session `id` under `sessions`
-/// (`<CODEX_HOME>/sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl`), newest day first.
+/// (`<CODEX_HOME>/sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl`): its start day's
+/// folder first (ticket 60), then newest day first.
 pub fn codex_file(sessions: &Path, id: &str) -> Option<PathBuf> {
     if !valid_id(id) {
         return None;
@@ -153,14 +170,14 @@ pub fn codex_file(sessions: &Path, id: &str) -> Option<PathBuf> {
         entries.sort_by(|a, b| b.cmp(a));
         Some(entries)
     };
-    // Review: only the newest 31 day folders (a rollout is filed under its start day).
-    // ponytail: a session started over 31 active days ago shows no numbers; read the date
-    // from the hook's session file if that bites.
-    let days = (sorted(sessions)?.into_iter())
+    let started = (start_days(id).into_iter().flatten()).map(|day| sessions.join(day));
+    // Review: else only the newest 31 day folders (a rollout is filed under its start day).
+    // ponytail: an ID with no start time in it shows no numbers past those 31.
+    let newest = (sorted(sessions)?.into_iter())
         .flat_map(|year| sorted(&year).unwrap_or_default())
         .flat_map(|month| sorted(&month).unwrap_or_default())
         .take(31);
-    for day in days {
+    for day in started.chain(newest) {
         let found = (sorted(&day).unwrap_or_default().into_iter()).find(|file| {
             (file.file_name().and_then(|n| n.to_str()))
                 .is_some_and(|n| n.starts_with("rollout-") && n.ends_with(&end))

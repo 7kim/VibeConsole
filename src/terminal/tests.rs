@@ -7115,6 +7115,61 @@ fn a_codex_token_count_fills_its_row_and_the_account_limits() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v9 ticket 60: a Codex session's file is found by the start day its ID holds (UUIDv7), past
+/// the 31 newest day folders; an ID with no time in it is still searched for in those.
+#[test]
+fn a_codex_session_older_than_31_days_still_fills_its_row() {
+    let (dir, mut ui, _ran, _) = configure_session("live-old-codex");
+    ui.status_at = Instant::now() + Duration::from_secs(3600);
+    orca_pair(&mut ui, ["codex", "codex"], "tab60");
+    let old = "01a298be-6006-7253-86e3-60626041f7e0"; // started 21 Dec 2026
+    let timeless = "5f0c2b1e-6006-4253-86e3-60626041f7e0";
+    let hooks = [
+        hook_session(old, "codex", "/work/api", "tab60:pane1"),
+        hook_session(timeless, "codex", "/work/api", "tab60:pane2"),
+    ];
+    let sessions = dir.join("codex/sessions");
+    // 40 newer day folders.
+    for day in 0..40 {
+        let day = format!("2027/{:02}/{:02}", 1 + day / 20, 1 + day % 20);
+        std::fs::create_dir_all(sessions.join(day)).unwrap();
+    }
+    std::fs::create_dir_all(sessions.join("2026/12/21")).unwrap();
+    std::fs::create_dir_all(sessions.join("2026/12/22")).unwrap();
+    let rollout = include_str!("../../testdata/codex-rollout-fedora44.jsonl");
+    let write = |day: &str, id: &str| {
+        let file = sessions.join(day).join(format!("rollout-x-{id}.jsonl"));
+        std::fs::write(&file, rollout).unwrap();
+        file
+    };
+    // Its UTC day is the 21st; a zone ahead of UTC can file it under the 22nd.
+    write("2026/12/22", old);
+    let beyond = write("2026/12/21", timeless);
+    ui.codex_sessions = Some(sessions.clone());
+    ui.read_contexts();
+    let row = |ui: &Terminal, name: &str| {
+        let rows = live_text(ui);
+        rows.into_iter().find(|r| r.contains(name)).unwrap()
+    };
+    let (first, second) = (row(&ui, "● first"), row(&ui, "● second"));
+    assert!(
+        first.contains("91%") && first.contains("gpt-6.2-sol"),
+        "{first}"
+    );
+    assert!(!second.contains("91%"), "{second}");
+    // Within the 31 newest folders, the search finds it.
+    std::fs::remove_file(beyond).unwrap();
+    write("2027/02/01", timeless);
+    ui.codex_missing.clear();
+    ui.read_contexts();
+    let second = row(&ui, "● second");
+    assert!(second.contains("91%"), "{second}");
+    for hook in hooks {
+        std::fs::remove_file(hook).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v9 ticket 03: two Codex sessions of two accounts in two panes never mix: each row its own
 /// numbers, each account its own limits line.
 #[test]
