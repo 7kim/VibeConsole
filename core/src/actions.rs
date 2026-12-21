@@ -1669,7 +1669,7 @@ impl Action {
     }
 }
 
-fn roots() -> Vec<PathBuf> {
+pub(crate) fn data_roots() -> Vec<PathBuf> {
     let home = std::env::var_os("XDG_DATA_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -1680,7 +1680,6 @@ fn roots() -> Vec<PathBuf> {
     home.into_iter()
         .chain(std::env::split_paths(&dirs))
         .filter(|p| p.is_absolute())
-        .map(|p| p.join("applications"))
         .collect()
 }
 fn desktop(text: &str, desktops: &[&str]) -> Option<String> {
@@ -1768,7 +1767,11 @@ fn catalog_at(roots: &[PathBuf], desktops: &[&str]) -> Result<Vec<(String, Strin
 }
 pub fn catalog() -> Result<Vec<(String, String)>> {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    catalog_at(&roots(), &desktop.split(':').collect::<Vec<_>>())
+    let roots = data_roots()
+        .iter()
+        .map(|p| p.join("applications"))
+        .collect::<Vec<_>>();
+    catalog_at(&roots, &desktop.split(':').collect::<Vec<_>>())
 }
 /// v7.9 ticket 267: this user's processes, as their folders in `proc` (`/proc`; tests: a made-up
 /// one). A process may exit while it's looked at; that is not an error, it's just not listed.

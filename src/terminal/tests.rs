@@ -7134,6 +7134,8 @@ fn system_counts_definite_flow_shortcut_clashes_and_only_shows_the_fix() {
                 }
                 ["list-recursively", "org.gnome.shell.keybindings"] => Err("unread schema".into()),
                 ["list-recursively", _] => Ok(String::new()),
+                ["get", "org.freedesktop.ibus.general.hotkey", "triggers"]
+                | ["get", "org.gnome.shell", "enabled-extensions"] => Ok("@as []".into()),
                 ["get", _, "applications"] => Ok("['invalid.vibeconsole.test.no_launcher']".into()),
                 ["get", _, "shortcuts"] => Ok(
                     "[('toggle', {'shortcuts': <['<Ctrl>F11']>, 'description': <'Toggle'>})]"

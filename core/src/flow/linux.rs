@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     Result,
-    actions::{catalog, dispatch_bytes, launch, my_processes, strings},
+    actions::{catalog, data_roots, dispatch_bytes, launch, my_processes, strings},
 };
 use std::{
     fs,
@@ -90,7 +90,14 @@ pub fn shortcut_clash_lines(desktop: &str, saved: &[String], run: Run) -> Vec<St
     let list = crate::mappings::config_base()
         .map(|dir| dir.join(APPROVED))
         .map_err(|error| error.to_string());
-    clash_lines(desktop, list, saved, &launcher_ids(), run)
+    clash_lines(
+        desktop,
+        list,
+        saved,
+        &launcher_ids(),
+        &extension_roots(),
+        run,
+    )
 }
 
 fn launcher_ids() -> Vec<String> {
@@ -139,7 +146,14 @@ fn health_in(
         approved(desktop, &list.clone()?, run)
     });
     lines.extend(shortcut_line(&shortcuts, saved));
-    lines.extend(clash_lines(desktop, list, saved, apps, run));
+    lines.extend(clash_lines(
+        desktop,
+        list,
+        saved,
+        apps,
+        &extension_roots(),
+        run,
+    ));
     lines
 }
 /// Where Flow notes the version it last launched as: information, never a problem by itself.
@@ -323,17 +337,193 @@ fn plain(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-+:".contains(&b))
 }
+
+fn extension_roots() -> Vec<PathBuf> {
+    data_roots()
+        .iter()
+        .map(|p| p.join("gnome-shell/extensions"))
+        .collect()
+}
+
+/// Read a printed string array. Keep escapes in the value so validation rejects them.
+fn string_array(reply: &str) -> Option<Vec<&str>> {
+    let reply = reply.trim();
+    let mut rest = reply
+        .strip_prefix("@as ")
+        .unwrap_or(reply)
+        .strip_prefix('[')?
+        .strip_suffix(']')?
+        .trim();
+    let mut entries = Vec::new();
+    while !rest.is_empty() {
+        let quote = match rest.as_bytes()[0] {
+            quote @ (b'\'' | b'"') => quote,
+            _ => return None,
+        };
+        let mut escaped = false;
+        let end = rest.as_bytes()[1..].iter().position(|&byte| {
+            let closes = byte == quote && !escaped;
+            escaped = byte == b'\\' && !escaped;
+            closes
+        })? + 1;
+        entries.push(&rest[1..end]);
+        rest = rest[end + 1..].trim_start();
+        if !rest.is_empty() {
+            rest = rest.strip_prefix(',')?.trim_start();
+        }
+    }
+    Some(entries)
+}
+
+fn extension_settings(roots: &[PathBuf], uuid: &str) -> Result<(String, PathBuf, Vec<String>)> {
+    if matches!(uuid, "." | "..") || !uuid.split('@').all(plain) {
+        return Err("validation: invalid extension ID".into());
+    }
+    let dir = roots
+        .iter()
+        .map(|root| root.join(uuid))
+        .find_map(|dir| match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => Some(Ok(dir)),
+            Ok(_) => Some(Err("validation: extension folder is not a directory".into())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => Some(Err(crate::staged("file I/O: extension folder")(error))),
+        })
+        .ok_or("discovery: extension folder not found")??;
+    let read_file = |path: &Path| -> Result<()> {
+        if !fs::symlink_metadata(path)
+            .map_err(crate::staged("file I/O: extension schema or metadata"))?
+            .is_file()
+        {
+            return Err("validation: extension schema or metadata is not a regular file".into());
+        }
+        Ok(())
+    };
+    let metadata = dir.join("metadata.json");
+    read_file(&metadata)?;
+    let metadata: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(metadata).map_err(crate::staged("file I/O: extension metadata"))?,
+    )
+    .map_err(crate::staged("validation: extension metadata"))?;
+    let name = metadata["name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty() && !name.chars().any(char::is_control))
+        .unwrap_or(uuid)
+        .to_owned();
+    let schemas = dir.join("schemas");
+    if !fs::symlink_metadata(&schemas)
+        .map_err(crate::staged("file I/O: schema directory"))?
+        .is_dir()
+    {
+        return Err("validation: extension schema directory is not a directory".into());
+    }
+    read_file(&schemas.join("gschemas.compiled"))?;
+    let mut ids = Vec::new();
+    if let Some(schema) = metadata.get("settings-schema") {
+        ids.push(
+            schema
+                .as_str()
+                .ok_or("validation: extension schema ID is not a string")?
+                .to_owned(),
+        );
+    }
+    // An extension can ship a separate keybindings schema beside its primary schema.
+    for entry in fs::read_dir(&schemas).map_err(crate::staged("file I/O: schema directory"))? {
+        let entry = entry.map_err(crate::staged("file I/O: schema directory"))?;
+        let name = entry.file_name();
+        if let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".gschema.xml"))
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    if ids.is_empty()
+        || ids.iter().any(|id| {
+            !plain(id)
+                || id.starts_with('-')
+                || id.contains(':')
+                || id.split('.').any(str::is_empty)
+        })
+    {
+        return Err("validation: no readable extension schema ID".into());
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok((name, schemas, ids))
+}
+
+fn extension_clashes(
+    roots: &[PathBuf],
+    get: &mut impl FnMut(&[&str]) -> std::result::Result<String, String>,
+    same: impl Fn(&str) -> bool,
+    found: &mut Vec<String>,
+    unseen: &mut Vec<String>,
+) -> std::result::Result<(), String> {
+    let enabled = get(&["get", "org.gnome.shell", "enabled-extensions"])?;
+    let ids = string_array(&enabled).ok_or_else(|| {
+        format!("validation: GNOME enabled extensions: unexpected list {enabled:?}")
+    })?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    match get(&["get", "org.gnome.shell", "disable-user-extensions"])?.trim() {
+        "true" => return Ok(()),
+        "false" => {}
+        _ => return Err("validation: GNOME disable-user-extensions is not a boolean".into()),
+    }
+    let disabled = get(&["get", "org.gnome.shell", "disabled-extensions"])?;
+    let disabled =
+        string_array(&disabled).ok_or("validation: GNOME disabled extensions: unexpected list")?;
+    for uuid in ids.into_iter().filter(|id| !disabled.contains(id)) {
+        let (name, schemas, ids) = match extension_settings(roots, uuid) {
+            Ok(settings) => settings,
+            Err(error) => {
+                unseen.push(format!("GNOME extension {uuid:?}: {error}"));
+                continue;
+            }
+        };
+        let Some(directory) = schemas.to_str() else {
+            unseen.push(format!(
+                "GNOME extension {uuid:?}: validation: schema directory is not UTF-8"
+            ));
+            continue;
+        };
+        for schema in ids {
+            match get(&["--schemadir", directory, "list-recursively", &schema]) {
+                Ok(text) => {
+                    for line in text.lines() {
+                        let Some((key, value)) = line
+                            .strip_prefix(&schema)
+                            .and_then(|line| line.strip_prefix(' '))
+                            .and_then(|line| line.split_once(' '))
+                        else {
+                            continue;
+                        };
+                        if string_array(value).is_some_and(|values| values.into_iter().any(&same)) {
+                            found.push(format!("{key} ({name})"));
+                        }
+                    }
+                }
+                Err(error) => {
+                    unseen.push(format!("GNOME extension {uuid:?} schema {schema}: {error}"))
+                }
+            }
+        }
+    }
+    Ok(())
+}
 /// v9 ticket 05 (wispr-flow 17): what else holds `keys` in GNOME: its own shortcuts, custom
 /// ones, and every app's approved ones, Flow's other actions too. Flow's push-to-talk is the
 /// intended binding; an entry Flow no longer lists (`list`) or an empty binding is inactive.
 /// What can't be read is said, never counted as a clash; so is another app's binding when it
 /// has no visible launcher (`apps`, desktop IDs), as GNOME keeps removed apps' shortcuts.
-/// Input methods' and extensions' shortcuts aren't read. Read only: nothing is rebound.
+/// IBus's switch keys and enabled extensions' GSettings bindings also count. Read only.
 fn clash_lines(
     desktop: &str,
     list: std::result::Result<PathBuf, String>,
     keys: &[String],
     apps: &[String],
+    extensions: &[PathBuf],
     run: Run,
 ) -> Vec<String> {
     if !desktop.split(':').any(|d| d == "GNOME") {
@@ -346,11 +536,37 @@ fn clash_lines(
             .is_some_and(|k| normalized(&k) == saved)
     };
     let mut get = |args: &[&str]| {
-        let all = [&["timeout", "-k", "1", "2", "gsettings"][..], args].concat();
+        // --schemadir otherwise falls back to system schemas with the same ID.
+        let command: &[&str] = if args.first() == Some(&"--schemadir") {
+            &[
+                "env",
+                "-u",
+                "GSETTINGS_SCHEMA_DIR",
+                "XDG_DATA_HOME=/dev/null",
+                "XDG_DATA_DIRS=/dev/null",
+                "gsettings",
+            ]
+        } else {
+            &["gsettings"]
+        };
+        let all = [&["timeout", "-k", "1", "2"][..], command, args].concat();
         run(&all).map_err(|e| format!("process: GNOME's settings: {}", crate::unstaged(&e)))
     };
     let (mut found, mut unseen, mut customs) = (Vec::new(), Vec::new(), Vec::<String>::new());
     let mut maybe = Vec::new();
+    match get(&["get", "org.freedesktop.ibus.general.hotkey", "triggers"]) {
+        Ok(text) => match string_array(&text) {
+            Some(keys) if keys.iter().copied().any(same) => {
+                found.push("input-method switch (IBus)".into())
+            }
+            Some(_) => {}
+            None => unseen.push("validation: IBus switch shortcuts: unexpected list".into()),
+        },
+        Err(error) => unseen.push(format!("IBus switch shortcuts: {error}")),
+    }
+    if let Err(error) = extension_clashes(extensions, &mut get, same, &mut found, &mut unseen) {
+        unseen.push(format!("GNOME extensions: {error}"));
+    }
     for schema in KEYBINDINGS {
         let text = match get(&["list-recursively", schema]) {
             Ok(text) => text,
@@ -448,7 +664,7 @@ fn clash_lines(
     let why = unseen.join("; ");
     match (found.is_empty(), unseen.is_empty()) {
         (true, true) => lines.push(format!(
-            "Shortcut clashes: none for {shown} in GNOME's keyboard shortcuts, custom shortcuts and apps' approved shortcuts (input methods' and extensions' aren't read)"
+            "Shortcut clashes: none for {shown} in GNOME's keyboard shortcuts, custom shortcuts, apps' approved shortcuts, IBus switch keys and enabled extensions' GSettings keybindings"
         )),
         (true, false) => lines.push(format!(
             "Shortcut clashes: none seen for {shown}, but not all could be read ({why})"
@@ -1956,6 +2172,10 @@ mod tests {
                 ("/custom/one/ name", "'Files'"),
                 ("sources", "[('xkb', 'us')]"),
                 ("xkb-options", "@as []"),
+                ("triggers", "@as []"),
+                ("enabled-extensions", "@as []"),
+                ("disabled-extensions", "@as []"),
+                ("disable-user-extensions", "false"),
             ];
             Self(std::cell::RefCell::new(
                 (answers.iter())
@@ -1995,6 +2215,8 @@ mod tests {
                     format!("{} {key}", &schema[CUSTOM.len()..])
                 }
                 ["get", "org.gnome.desktop.input-sources", key] => key.into(),
+                ["get", "org.freedesktop.ibus.general.hotkey", "triggers"] => "triggers".into(),
+                ["get", "org.gnome.shell", key] => key.into(),
                 ["list-recursively", schema] => schema.into(),
                 _ => panic!("not a read: {args:?}"),
             };
@@ -2012,6 +2234,127 @@ mod tests {
     }
     const FLOW_LIST: &str =
         r#"{"always":["open_scratchpad:160+32","ptt:162+32"],"dictation":["dismiss:27"]}"#;
+
+    #[test]
+    fn gnome_extension_clashes_only_read_enabled_local_schemas() {
+        let tree = Tree::new("extension-clashes");
+        let root = tree.0.join("extensions");
+        let schema = "org.gnome.shell.extensions.example";
+        for (uuid, id, compiled) in [
+            ("active@example", Some(schema), true),
+            ("disabled@example", Some(schema), true),
+            ("not-listed@example", Some(schema), true),
+            ("missing@example", Some(schema), false),
+            ("bad-schema@example", Some("org.example:/outside/"), true),
+            ("fallback@example", None, true),
+        ] {
+            let dir = root.join(uuid);
+            fs::create_dir_all(dir.join("schemas")).unwrap();
+            let mut metadata = serde_json::json!({ "name": uuid });
+            if let Some(id) = id {
+                metadata["settings-schema"] = id.into();
+            } else {
+                fs::write(
+                    dir.join("schemas").join(format!("{schema}.gschema.xml")),
+                    "",
+                )
+                .unwrap();
+            }
+            fs::write(dir.join("metadata.json"), metadata.to_string()).unwrap();
+            if compiled {
+                fs::write(dir.join("schemas/gschemas.compiled"), "").unwrap();
+            }
+        }
+        std::os::unix::fs::symlink(root.join("active@example"), root.join("linked@example"))
+            .unwrap();
+        let gnome = Gnome::new();
+        gnome.set("enabled-extensions", "['active@example', 'disabled@example', 'missing@example', 'bad-schema@example', 'fallback@example', '../escape', '..', \"bad'uuid\", 'linked@example']");
+        gnome.set("disabled-extensions", "['disabled@example']");
+        let keys = crate::mappings::parse_shortcut("Ctrl+Space").unwrap();
+        let scan = |called: &mut Vec<String>| {
+            clash_lines(
+                "GNOME",
+                Err("no Flow list".into()),
+                &keys,
+                &[],
+                std::slice::from_ref(&root),
+                &mut |args| {
+                    if let [
+                        "timeout",
+                        "-k",
+                        "1",
+                        "2",
+                        "env",
+                        "-u",
+                        "GSETTINGS_SCHEMA_DIR",
+                        "XDG_DATA_HOME=/dev/null",
+                        "XDG_DATA_DIRS=/dev/null",
+                        "gsettings",
+                        "--schemadir",
+                        dir,
+                        "list-recursively",
+                        id,
+                    ] = args
+                    {
+                        assert_eq!(*id, schema);
+                        let uuid = Path::new(dir)
+                            .parent()
+                            .unwrap()
+                            .file_name()
+                            .unwrap()
+                            .to_str()
+                            .unwrap();
+                        assert!(
+                            ["active@example", "fallback@example"].contains(&uuid),
+                            "{args:?}"
+                        );
+                        called.push(uuid.into());
+                        return Ok(format!("{schema} open-menu ['<Control>space']"));
+                    }
+                    gnome.run(args)
+                },
+            )
+        };
+        let mut called = Vec::new();
+        let lines = scan(&mut called);
+        assert_eq!(called, ["active@example", "fallback@example"]);
+        for name in &called {
+            assert!(
+                lines.iter().any(|line| line.starts_with(&format!(
+                    "Problem · Shortcut clash: Ctrl+Space is also open-menu ({name})"
+                ))),
+                "{lines:?}"
+            );
+        }
+        let unread = lines
+            .iter()
+            .find(|line| line.contains("not all could be read"))
+            .unwrap();
+        for name in [
+            "missing@example",
+            "bad-schema@example",
+            "../escape",
+            "\"..\"",
+            "bad'uuid",
+            "linked@example",
+        ] {
+            assert!(unread.contains(name), "{name}: {unread}");
+        }
+        assert!(
+            !lines.iter().any(
+                |line| line.contains("disabled@example") || line.contains("not-listed@example")
+            )
+        );
+
+        gnome.set("disable-user-extensions", "true");
+        called.clear();
+        let lines = scan(&mut called);
+        assert!(called.is_empty(), "{called:?}");
+        assert!(
+            lines.iter().all(|line| !line.starts_with("Problem · ")),
+            "{lines:?}"
+        );
+    }
 
     /// v9 ticket 05 (wispr-flow 17): a clash is another active binding of the saved keys,
     /// whatever its spelling: the desktop's, a custom one, another app's, or Flow's own other
@@ -2031,6 +2374,7 @@ mod tests {
                 Ok(list.clone()),
                 &keys(saved),
                 &apps,
+                &[],
                 &mut |args| gnome.run(args),
             )
         };
@@ -2038,11 +2382,17 @@ mod tests {
         assert_eq!(
             none,
             [
-                "Shortcut clashes: none for Ctrl+Space in GNOME's keyboard shortcuts, custom shortcuts and apps' approved shortcuts (input methods' and extensions' aren't read)"
+                "Shortcut clashes: none for Ctrl+Space in GNOME's keyboard shortcuts, custom shortcuts, apps' approved shortcuts, IBus switch keys and enabled extensions' GSettings keybindings"
             ]
         );
         // Each case: one answer changed, and the clash it shows (None: still none).
         for (key, value, saved, clash) in [
+            (
+                "triggers",
+                "['<Control>space']",
+                "Ctrl+Space",
+                Some("input-method switch (IBus)"),
+            ),
             (
                 "anomaly.hex",
                 "[('dictation-x', {'shortcuts': <['<Primary>space']>, 'description': <'Dictation'>})]",
