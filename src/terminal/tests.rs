@@ -7113,6 +7113,107 @@ fn system_lists_the_flow_note_and_its_fix_starts_the_repair() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn system_counts_definite_flow_shortcut_clashes_and_only_shows_the_fix() {
+    let (dir, mut ui, _ran, _) = configure_session("shortcut-clash-problems");
+    ui.status_at = Instant::now() + Duration::from_secs(3600);
+    ui.tab = 7;
+    ui.read_problems();
+    let baseline = ui.screen("").tabs[7].clone();
+    let count = ui.problems.len();
+    let path = ui.path.clone();
+    let mut config = mappings::load_config(&path).unwrap();
+    config.flow_shortcut = mappings::parse_shortcut("Ctrl+Space").unwrap();
+    mappings::save_config(&path, &config).unwrap();
+    ui.dictation.clashes = |keys| {
+        crate::flow::shortcut_clash_lines("GNOME", keys, &mut |args| {
+            assert_eq!(args[..5], ["timeout", "-k", "1", "2", "gsettings"]);
+            match args[5..] {
+                ["list-recursively", "org.gnome.desktop.wm.keybindings"] => {
+                    Ok("org.gnome.desktop.wm.keybindings switch-windows ['<Ctrl>space']".into())
+                }
+                ["list-recursively", "org.gnome.shell.keybindings"] => Err("unread schema".into()),
+                ["list-recursively", _] => Ok(String::new()),
+                ["get", _, "applications"] => Ok("['invalid.vibeconsole.test.no_launcher']".into()),
+                ["get", _, "shortcuts"] => Ok(
+                    "[('toggle', {'shortcuts': <['<Ctrl>F11']>, 'description': <'Toggle'>})]"
+                        .into(),
+                ),
+                _ => panic!("not a scripted read: {args:?}"),
+            }
+        })
+    };
+    let settle = |ui: &mut Terminal| {
+        ui.read_problems();
+        let limit = Instant::now() + Duration::from_secs(3);
+        while ui.clash_probe.is_some() && Instant::now() < limit {
+            ui.tick().unwrap();
+            std::thread::yield_now();
+        }
+        assert!(ui.clash_probe.is_none(), "the Problems scan did not finish");
+    };
+    settle(&mut ui);
+    assert_eq!(ui.screen("").tabs[7], format!("8 System !{}", count + 1));
+    let (_, rows) = &ui.tab_panes(7, 120, usize::MAX)[0];
+    let open = rows
+        .iter()
+        .find(|(lines, _)| {
+            lines
+                .join(" ")
+                .contains("Shortcut clash: Ctrl+Space is also switch-windows")
+        })
+        .and_then(|(_, open)| *open);
+    let Some(Open::Problem(index)) = open else {
+        panic!("no selectable shortcut clash in Problems");
+    };
+    ui.menu = index;
+    ui.at_menu = true;
+    ui.script = Some(Play {
+        steps: VecDeque::from([
+            Step::Key(Key::Enter),
+            Step::Key(Key::Enter),
+            Step::Key(Key::Escape),
+        ]),
+        ..Play::default()
+    });
+    assert_eq!(command_menu(&mut ui).unwrap(), None);
+    ui.at_menu = false;
+    let script = ui.script.take().unwrap();
+    let shown = script
+        .screens
+        .iter()
+        .flat_map(|frame| plain_rows(frame))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        shown.contains("change one of them in GNOME Settings"),
+        "{shown}"
+    );
+    assert!(script.ran.is_empty(), "{:?}", script.ran);
+
+    config.flow_shortcut = mappings::parse_shortcut("Ctrl+F11").unwrap();
+    mappings::save_config(&path, &config).unwrap();
+    settle(&mut ui);
+    assert_eq!(ui.screen("").tabs[7], baseline);
+
+    static UNEXPECTED_SCAN: AtomicBool = AtomicBool::new(false);
+    ui.dictation.clashes = |_| {
+        UNEXPECTED_SCAN.store(true, Ordering::Relaxed);
+        Vec::new()
+    };
+    config.flow_shortcut.clear();
+    mappings::save_config(&path, &config).unwrap();
+    settle(&mut ui);
+    assert_eq!(ui.screen("").tabs[7], baseline);
+    config.dictation = mappings::Dictation::OpenWhispr;
+    config.flow_shortcut = mappings::parse_shortcut("Ctrl+Space").unwrap();
+    mappings::save_config(&path, &config).unwrap();
+    settle(&mut ui);
+    assert_eq!(ui.screen("").tabs[7], baseline);
+    assert!(!UNEXPECTED_SCAN.load(Ordering::Relaxed));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.7 ticket 157: two doctor problems show in System with the badge !2; Enter on one
 /// asks first, then runs its fixed command through the runner, one argument each. wispr-flow
 /// ticket 01: uinput's is the repair that lasts, naming what it writes; where an

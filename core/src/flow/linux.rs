@@ -71,10 +71,6 @@ fn portal_helper(p: &Procs) -> Option<bool> {
 /// Flow's version, and whether the desktop gives Flow the shortcut and nothing else has it.
 /// Read only: nothing is launched, quit, repaired or rebound.
 pub fn health(saved: &[String], run: Run) -> Vec<String> {
-    // The apps with a visible launcher, by desktop ID: GNOME keeps removed apps' shortcuts.
-    let apps = (catalog().unwrap_or_default().iter())
-        .filter_map(|(_, path)| Some(Path::new(path).file_stem()?.to_str()?.to_owned()))
-        .collect::<Vec<_>>();
     health_in(
         Path::new(PROC),
         launchers(),
@@ -84,9 +80,26 @@ pub fn health(saved: &[String], run: Run) -> Vec<String> {
             .each_ref()
             .map(String::as_str),
         saved,
-        &apps,
+        &launcher_ids(),
         run,
     )
+}
+
+/// The clash section of Dictation health, on its own for 8 System's background refresh.
+pub fn shortcut_clash_lines(desktop: &str, saved: &[String], run: Run) -> Vec<String> {
+    let list = crate::mappings::config_base()
+        .map(|dir| dir.join(APPROVED))
+        .map_err(|error| error.to_string());
+    clash_lines(desktop, list, saved, &launcher_ids(), run)
+}
+
+fn launcher_ids() -> Vec<String> {
+    // GNOME keeps removed apps' shortcuts. Only a visible launcher confirms the app.
+    catalog()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|(_, path)| Some(Path::new(path).file_stem()?.to_str()?.to_owned()))
+        .collect()
 }
 /// v9 ticket 05: whether a [`health`] line means dictation can't work as it is: a problem, or
 /// a Flow that isn't installed, isn't running, or runs without what takes its shortcut.

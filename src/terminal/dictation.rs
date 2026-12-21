@@ -39,6 +39,7 @@ pub(super) struct Dictation {
     pub(super) shortcuts: crate::flow::ShortcutProbe,
     /// v9 ticket 05: doctor's dictation lines for a config (`runtime::dictation_health`).
     pub(super) health: fn(&crate::mappings::Config) -> Vec<String>,
+    pub(super) clashes: fn(&[String]) -> Vec<String>,
     /// How the last Flow request of this session ended, in its own words.
     last: Option<String>,
     /// What `shortcuts` last answered, and the question in flight (wispr-flow ticket 03).
@@ -99,6 +100,16 @@ impl Default for Dictation {
             health: crate::runtime::dictation_health,
             #[cfg(test)]
             health: |_| vec!["Dictation health: not checked in tests".into()],
+            #[cfg(not(test))]
+            clashes: |keys| {
+                crate::flow::shortcut_clash_lines(
+                    &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+                    keys,
+                    &mut *crate::gamepad::run_program(),
+                )
+            },
+            #[cfg(test)]
+            clashes: |_| Vec::new(),
             last: None,
             desktop: crate::flow::Shortcuts::Unknown("not asked yet".into()),
             asked: None,

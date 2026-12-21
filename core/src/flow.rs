@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 mod linux;
 pub(crate) use linux::start_or_repair;
 pub use linux::{
-    READY_AS_IS, blocks, check_quit, health, hears, installed, ready_as_is, running, shortcuts,
+    READY_AS_IS, blocks, check_quit, health, hears, installed, ready_as_is, running,
+    shortcut_clash_lines, shortcuts,
 };
 
 /// How long Flow may take to stop, and then to be ready.

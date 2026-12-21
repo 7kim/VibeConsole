@@ -704,6 +704,8 @@ enum VoicePhase {
 /// v9 ticket 05: whether a status pad's action runs: `Ok(None)` can't be known, `Err` the
 /// probe failed, and why.
 type Sample = std::result::Result<Option<bool>, String>;
+const SHORTCUT_CLASH: &str = "Shortcut clash";
+type ClashProbe = (Vec<String>, std::sync::mpsc::Receiver<Vec<String>>);
 struct StatusProbe {
     /// Each with the action it was taken for: a layer change may have given the control another.
     mappings: BTreeMap<Control, (crate::actions::Action, Sample)>,
@@ -937,6 +939,9 @@ struct Terminal {
     /// v7.7 ticket 157: doctor's problems with a fix, read on 8 System and every 30 s.
     problems: Vec<crate::runtime::Problem>,
     problems_at: Option<Instant>,
+    clash_keys: Vec<String>,
+    clash_at: Option<Instant>,
+    clash_probe: Option<ClashProbe>,
     /// v7.7 ticket 158: every VibeConsole skill is in `~/.claude/skills` (read on 3 Agents).
     skills_installed: bool,
     /// Install status of each agent on 3 Agents.
@@ -2407,6 +2412,9 @@ impl Terminal {
             seen_saves: 0,
             problems: Vec::new(),
             problems_at: None,
+            clash_keys: Vec::new(),
+            clash_at: None,
+            clash_probe: None,
             skills_installed: false,
             agents_found: Vec::new(),
             install_plans: Vec::new(),
@@ -2562,7 +2570,9 @@ impl Terminal {
                                 }
                             }
                         }
-                        self.refresh_speaker_problem();
+                        if !self.at_menu || self.tab != 7 {
+                            self.refresh_speaker_problem();
+                        }
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
@@ -3264,6 +3274,10 @@ impl Terminal {
         let extension =
             Host::run(self, &crate::runtime::EXTENSION_PROBE).is_ok_and(|out| out.contains("true"));
         let exe = std::env::current_exe().ok();
+        let clashes = self
+            .problems
+            .extract_if(.., |p| p.stage == SHORTCUT_CLASH)
+            .collect::<Vec<_>>();
         self.problems = crate::runtime::problems(
             vibeconsole_core::uinput::check(Path::new("/")),
             crate::runtime::on_path,
@@ -3319,8 +3333,9 @@ impl Terminal {
         // v7.7 ticket 242: the login service's note that Flow can't hear its keyboard, from
         // the file doctor reads; no file, nothing listed.
         // Another Dictation app selected: no repair to offer (wispr-flow ticket 11).
+        let config = mappings::load_config(&self.path).ok();
         if let Some(note) = self.dictation.note()
-            && mappings::load_config(&self.path).map_or(true, |c| c.dictation.repairable())
+            && config.as_ref().is_none_or(|c| c.dictation.repairable())
         {
             self.problems.push(crate::runtime::Problem {
                 stage: "Wispr Flow",
@@ -3330,11 +3345,12 @@ impl Terminal {
         }
         // wispr-flow tickets 03, 08: a saved shortcut Flow can't bind here, or not the one the
         // desktop approved for it.
-        if let Ok(c) = mappings::load_config(&self.path)
-            && c.dictation.repairable()
-            && !c.flow_shortcut.is_empty()
+        let keys = config
+            .filter(|c| c.dictation.repairable())
+            .map_or_else(Vec::new, |c| c.flow_shortcut);
+        if !keys.is_empty()
             && let crate::flow::Verdict::Bad(why, approved) =
-                (self.dictation.desktop_shortcuts()).verdict(&c.flow_shortcut)
+                (self.dictation.desktop_shortcuts()).verdict(&keys)
         {
             self.problems.push(crate::runtime::Problem {
                 stage: "Flow shortcut",
@@ -3346,7 +3362,57 @@ impl Terminal {
             });
         }
         self.refresh_speaker_problem();
+        if keys == self.clash_keys {
+            self.problems.extend(clashes);
+        } else {
+            self.clash_keys = keys;
+            self.clash_at = None;
+        }
+        // System refreshes every status interval while open. Keep GNOME reads off the loop.
+        if !self.clash_keys.is_empty()
+            && self.clash_probe.is_none()
+            && self
+                .clash_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
+        {
+            let keys = self.clash_keys.clone();
+            let requested = keys.clone();
+            let scan = self.dictation.clashes;
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || drop(sender.send(scan(&keys))));
+            self.clash_at = Some(Instant::now());
+            self.clash_probe = Some((requested, receiver));
+        }
         self.problems_at = Some(Instant::now());
+    }
+    fn take_shortcut_clashes(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some((requested, probe)) = &self.clash_probe else {
+            return;
+        };
+        let lines = match probe.try_recv() {
+            Ok(lines) => lines,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Vec::new(),
+        };
+        let current = *requested == self.clash_keys
+            && mappings::load_config(&self.path)
+                .is_ok_and(|c| c.dictation.repairable() && c.flow_shortcut == *requested);
+        self.clash_probe = None;
+        if !current {
+            return;
+        }
+        self.problems.retain(|p| p.stage != SHORTCUT_CLASH);
+        self.problems.extend(lines.into_iter().filter_map(|line| {
+            let shown = line.strip_prefix("Problem · ")?;
+            let (message, fix) = shown.rsplit_once("; ")?;
+            message.strip_prefix("Shortcut clash: ")?;
+            Some(crate::runtime::Problem {
+                stage: SHORTCUT_CLASH,
+                message: message.into(),
+                fix: crate::runtime::Fix::Show(fix.into()),
+            })
+        }));
     }
     /// v7.7 ticket 157: Enter on a problem: a fixed command asks first and runs through the
     /// runner (one argument each, never a shell); a shown fix says what to run.
@@ -3647,6 +3713,12 @@ impl Terminal {
         let Some(config) = config.or_else(|| mappings::load_config(&self.path).ok()) else {
             return;
         };
+        if self.tab == 7 {
+            self.read_problems();
+        }
+        self.read_config_view(config);
+    }
+    fn read_config_view(&mut self, config: mappings::Config) {
         if let Ok(dir) = crate::actions::prompts_dir_for(&self.path) {
             self.prompt_names = prompt_files(&dir).unwrap_or_default();
             self.done_names = done_files(&dir).unwrap_or_default();
@@ -3656,9 +3728,6 @@ impl Terminal {
         }
         if self.tab == 6 {
             self.tuning_rows = tuning_items(self, &config);
-        }
-        if self.tab == 7 {
-            self.read_problems();
         }
         if self.tab == 8
             && self
@@ -4297,6 +4366,11 @@ impl Terminal {
                             .map(|(index, problem)| {
                                 let fix = match problem.fix {
                                     crate::runtime::Fix::Run { .. } => "Enter: fix (asks first)",
+                                    crate::runtime::Fix::Show(_)
+                                        if problem.stage == SHORTCUT_CLASH =>
+                                    {
+                                        "Enter: see fix"
+                                    }
                                     crate::runtime::Fix::Show(_) => "Enter: what to run",
                                     crate::runtime::Fix::Flow => {
                                         "Enter: start or repair Wispr Flow (asks first)"
@@ -4998,13 +5072,15 @@ impl Terminal {
             .as_ref()
             .is_some_and(|p| !p.connected().is_empty());
         self.refresh_hints(&config);
-        if self
-            .problems_at
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
+        if !(self.at_menu && self.tab == 7)
+            && (self.tab == 7
+                || self
+                    .problems_at
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(30)))
         {
             self.read_problems();
         }
-        self.read_view(Some(config.clone()));
+        self.read_config_view(config.clone());
         self.agent_places = config
             .agents
             .iter()
@@ -10568,6 +10644,9 @@ impl Terminal {
                 ));
             }
             return Err(STOPPED.into());
+        }
+        if !self.at_menu || self.tab != 7 {
+            self.take_shortcut_clashes();
         }
         if let Err(error) = self.follow_controller() {
             self.abandon_program()?;
@@ -25461,6 +25540,13 @@ fn next_row(opens: &[bool], from: usize, step: usize) -> Option<usize> {
 /// On Live (ticket 151) Enter on an agent goes to it and the view switch saves at once.
 fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
     loop {
+        // Keep the displayed Problems rows stable until the key for this frame is handled.
+        if ui.tab == 7 {
+            if ui.problems_at.is_none_or(|at| at.elapsed() >= STATUS_EVERY) {
+                ui.read_problems();
+            }
+            ui.take_shortcut_clashes();
+        }
         let running = ui.wanted_run;
         let targets = (ui.tab_panes(ui.tab, 80, usize::MAX).into_iter())
             .flat_map(|(_, entries)| entries.into_iter().map(|(_, open)| open))
