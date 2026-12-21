@@ -1184,6 +1184,7 @@ fn checklist(
     // Xbox headset, uinput, window extension, sound: one check each.
     for (prefix, label, missing) in [
         ("Xbox headset audio", "Xbox headset audio", "🟡"),
+        ("Xbox rumble", "Xbox rumble", "🟡"),
         ("uinput", "uinput (keys)", "🔴"),
         ("Window control extension", "Window extension", "🟡"),
         ("wpctl", "Sound (wpctl)", "🔴"),
@@ -1496,6 +1497,7 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 controllers.as_ref().map(|_| ()).map_err(Clone::clone),
             ));
             out.push(crate::gamepad::headset().to_string());
+            out.push(crate::gamepad::rumble_status(Path::new("/sys"))); // v9 ticket 54
             // v7.9 tickets 278, 290: whether the password-free switch runs the installed
             // VibeConsole, whichever build asks.
             out.push(crate::gamepad::driver_helper_line(
@@ -3665,6 +3667,50 @@ mod tests {
         assert!(
             error.contains("xpad has none") && error.contains("switch to xone"),
             "{error}"
+        );
+        // v9 ticket 54: rumble, from each one's force-feedback bits as read on 22 Dec 2026:
+        // xpadneo on Bluetooth lists FF_RUMBLE alone; xone on USB has the effects gilrs needs.
+        let ff = |root: &Path, bits: &str| {
+            let caps = root.join("class/input/input3/capabilities");
+            fs::create_dir_all(&caps).unwrap();
+            fs::write(caps.join("ff"), bits).unwrap();
+        };
+        ff(&bluetooth, "10000 0\n");
+        assert_eq!(
+            crate::gamepad::rumble_status(&bluetooth),
+            "Xbox rumble: unavailable: the controller is on Bluetooth with xpadneo, which offers \
+             only plain rumble (FF_RUMBLE); VibeConsole's rumble needs the effects most drivers add \
+             to it · connect it by USB cable"
+        );
+        ff(&usb, "107030000 0\n");
+        assert_eq!(
+            crate::gamepad::rumble_status(&usb),
+            "Xbox rumble: available"
+        );
+        ff(&usb, "0\n");
+        assert_eq!(
+            crate::gamepad::rumble_status(&usb),
+            "Xbox rumble: unavailable: the controller (xpad) has no force feedback"
+        );
+        // Review: a second controller that rumbles is enough, whichever sorts first (input3
+        // before input10), and xpad's "X-Box" names count too.
+        let both = sys("both", "0005", "hci0/0005:045E:0B13.0002", "xpadneo");
+        ff(&both, "10000 0\n");
+        let other = both.join("devices/usb2/2-2:1.0/input/input10");
+        fs::create_dir_all(other.join("capabilities")).unwrap();
+        fs::write(other.join("name"), "Microsoft X-Box One S pad\n").unwrap();
+        fs::write(other.join("capabilities/ff"), "107030000 0\n").unwrap();
+        std::os::unix::fs::symlink(&other, both.join("class/input/input10")).unwrap();
+        assert_eq!(
+            crate::gamepad::rumble_status(&both),
+            "Xbox rumble: available"
+        );
+        fs::remove_dir_all(both).unwrap();
+        let none =
+            std::env::temp_dir().join(format!("vibeconsole-doctor-none-{}", std::process::id()));
+        assert_eq!(
+            crate::gamepad::rumble_status(&none),
+            "Xbox rumble: no Xbox controller connected"
         );
         fs::remove_dir_all(bluetooth).unwrap();
         fs::remove_dir_all(usb).unwrap();

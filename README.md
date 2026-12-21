@@ -43,7 +43,7 @@ OpenAI and Work Louder made the **Codex Micro** for this: a $230, limited-editio
 | 🎹 Akai MPK Mini MK3 | ✅ Supported, with pad lights, octave and tempo as status lights |
 | 🎹 Any MIDI controller | ✅ Supported |
 | 🎮 Xbox controllers (USB) | ✅ Supported, with rumble, Xbox button light and headset |
-| 🎮 Xbox controllers over Bluetooth | ✅ Buttons, sticks and battery level; no headset sound or Xbox button light (both need USB and the xone driver) |
+| 🎮 Xbox controllers over Bluetooth | ✅ Buttons, sticks and battery level; no rumble, headset sound or Xbox button light (all three need USB) |
 | 🔘 Numpads, pedals, macro pads and presenters | ✅ Supported, up to 4, every key a control |
 | ⌨️ Your keyboard's Caps, Num and Scroll lights | ✅ As status lights |
 | 🎮 PlayStation 5 DualSense | 🔜 Planned |

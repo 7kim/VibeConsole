@@ -12145,9 +12145,16 @@ impl Devices for Terminal {
         let Some(pad) = self.gamepad.as_mut().filter(|p| !p.connected().is_empty()) else {
             return Ok("No controller connected: nothing played".into());
         };
-        pad.test_rumble(tuning)?;
+        if !pad.test_rumble(tuning)? {
+            // v9 ticket 54: e.g. xpadneo on Bluetooth, which offers only plain rumble.
+            return Ok(
+                "Nothing played: no connected controller takes VibeConsole's rumble \
+                 (on Bluetooth, xpadneo offers only plain rumble); vibeconsole doctor says why"
+                    .into(),
+            );
+        }
         Ok(format!(
-            "Rumble sent: {}, {} ms (a controller without rumble plays nothing)",
+            "Rumble sent: {}, {} ms",
             tuning.rumble_strength.word(),
             tuning.rumble_ms
         ))

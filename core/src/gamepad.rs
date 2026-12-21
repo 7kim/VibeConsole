@@ -1809,6 +1809,85 @@ pub fn xbox_link(sys: &std::path::Path) -> (Option<Link>, Option<String>) {
     }
     (None, None)
 }
+/// v9 ticket 54: whether VibeConsole's rumble reaches the first Xbox controller in `sys`
+/// (`/sys`), from its force-feedback bits. gilrs (core 0.6.8, `test_ff`) plays only on a device
+/// listing FF_SQUARE, FF_TRIANGLE, FF_SINE and FF_GAIN, which kernel drivers get from the
+/// kernel's ff-memless; xpadneo on Bluetooth lists FF_RUMBLE alone (`10000 0`, 22 Dec 2026),
+/// so nothing plays there.
+pub fn rumble_status(sys: &std::path::Path) -> String {
+    const FF_RUMBLE: usize = 0x50;
+    const GILRS: [usize; 4] = [0x58, 0x59, 0x5a, 0x60];
+    let mut inputs = std::fs::read_dir(sys.join("class/input"))
+        .map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    // By number: input3 before input10.
+    let number = |p: &std::path::PathBuf| {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        name.strip_prefix("input")
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(u32::MAX)
+    };
+    inputs.sort_by_key(number);
+    let read = |input: &std::path::Path, f: &str| {
+        std::fs::read_to_string(input.join(f))
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default()
+    };
+    // Each controller's own input ("Xbox" or xpad's "X-Box", any case; its Keyboard, Mouse
+    // and Consumer Control parts have no rumble), with its force-feedback bits: a sysfs bitmap
+    // of hex words, one `long` each, the highest first.
+    // ponytail: assumes a 64-bit kernel; a 32-bit one would need 32-bit words.
+    let pads = inputs
+        .iter()
+        .filter_map(|input| {
+            let name = read(input, "name");
+            let lower = name.to_lowercase();
+            let pad = (lower.contains("xbox") || lower.contains("x-box"))
+                && crate::ours(&name)
+                && !["Keyboard", "Mouse", "Consumer Control"]
+                    .iter()
+                    .any(|p| name.ends_with(p));
+            let words = read(input, "capabilities/ff")
+                .split_whitespace()
+                .rev()
+                .map(|w| u64::from_str_radix(w, 16).unwrap_or(0))
+                .collect::<Vec<_>>();
+            pad.then(|| (input.clone(), name, words))
+        })
+        .collect::<Vec<_>>();
+    let has = |words: &[u64], bit: usize| {
+        words
+            .get(bit / 64)
+            .is_some_and(|w| w >> (bit % 64) & 1 == 1)
+    };
+    // VibeConsole's rumble plays on every controller that takes it: one is enough.
+    if pads
+        .iter()
+        .any(|(_, _, words)| GILRS.iter().all(|bit| has(words, *bit)))
+    {
+        return "Xbox rumble: available".into();
+    }
+    let Some((input, name, words)) = pads.first() else {
+        return "Xbox rumble: no Xbox controller connected".into();
+    };
+    let hex = |f: &str| u16::from_str_radix(&read(input, f), 16).unwrap_or(0);
+    let (link, driver) = link_at(sys, name, hex("id/vendor"), hex("id/product"));
+    let driver = driver.unwrap_or_else(|| "its driver".into());
+    match (link, has(words, FF_RUMBLE)) {
+        (Some(Link::Bluetooth), true) => format!(
+            "Xbox rumble: unavailable: the controller is on Bluetooth with {driver}, which offers \
+             only plain rumble (FF_RUMBLE); VibeConsole's rumble needs the effects most drivers add \
+             to it · connect it by USB cable"
+        ),
+        (_, true) => format!(
+            "Xbox rumble: unavailable: the controller's driver ({driver}) offers only plain rumble \
+             (FF_RUMBLE); VibeConsole's rumble needs the effects most drivers add to it"
+        ),
+        (_, false) => {
+            format!("Xbox rumble: unavailable: the controller ({driver}) has no force feedback")
+        }
+    }
+}
 /// v7.8 ticket 09: xpadneo's selected profile (`ABS_PROFILE`, its raw value) when the device
 /// reports one; read only, from the controller's event device.
 pub fn profile_at(sys: &std::path::Path, name: &str, vendor: u16, product: u16) -> Option<i32> {
@@ -3477,22 +3556,24 @@ impl Pad {
             return Ok(());
         }
         match rumble_effect(rumble, &self.tuning) {
-            Some((magnitude, ms)) => self.play(magnitude, ms),
+            Some((magnitude, ms)) => self.play(magnitude, ms).map(drop),
             None => Ok(()),
         }
     }
     /// v7.8 ticket 24: Xbox tuning's Test: one short rumble with `tuning`'s strength and
     /// length, even while rumble for agents is off (only while VibeConsole owns the pad).
-    pub fn test_rumble(&mut self, tuning: &crate::mappings::Tuning) -> crate::Result<()> {
+    /// v9 ticket 54: false when no connected controller takes rumble (xpadneo on Bluetooth).
+    pub fn test_rumble(&mut self, tuning: &crate::mappings::Tuning) -> crate::Result<bool> {
         match rumble_effect(crate::status::Rumble::Short, tuning) {
             Some((magnitude, ms)) => self.play(magnitude, ms),
-            None => Ok(()),
+            None => Ok(true),
         }
     }
-    fn play(&mut self, magnitude: u16, ms: u64) -> crate::Result<()> {
+    /// Whether a controller took it (a stand-in counts as one: it has no rumble to check).
+    fn play(&mut self, magnitude: u16, ms: u64) -> crate::Result<bool> {
         use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Repeat, Replay, Ticks};
         let Some(gilrs) = self.gilrs.as_mut() else {
-            return Ok(()); // a stand-in has no rumble
+            return Ok(true); // a stand-in has no rumble
         };
         let ids = gilrs
             .gamepads()
@@ -3500,7 +3581,7 @@ impl Pad {
             .map(|(id, _)| id)
             .collect::<Vec<_>>();
         if ids.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let length = Ticks::from_ms(u32::try_from(ms).unwrap_or(u32::MAX));
         let effect = EffectBuilder::new()
@@ -3523,7 +3604,7 @@ impl Pad {
         effect.play().map_err(|e| format!("Rumble failed: {e}"))?;
         self.stop_rumble();
         self.effect = Some(effect);
-        Ok(())
+        Ok(true)
     }
     pub fn stop_rumble(&mut self) {
         if let Some(effect) = self.effect.take() {
