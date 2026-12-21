@@ -33219,6 +33219,58 @@ fn prompt_move_key_on_other_rows_changes_nothing() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v9 ticket 57: the key line shows "M: next category" only while the selected row is a prompt
+/// M moves; a prompt sequence row and another tab don't show it.
+#[test]
+fn the_prompt_move_hint_shows_only_on_prompt_rows() {
+    use crate::actions::{Action, Target};
+    let (dir, mut ui, _, _) = configure_session("prompt-move-hint");
+    let prompts = dir.join("prompts");
+    std::fs::create_dir_all(&prompts).unwrap();
+    std::fs::write(prompts.join("draft"), "Prompt text").unwrap();
+    let path = ui.path.clone();
+    let mut config = mappings::load_config(&path).unwrap();
+    let send = Action::Prompt {
+        file: "draft".into(),
+        target: Target::Focused { shift: false },
+        enter: false,
+    };
+    config.sequences = vec![("flow".into(), vec![send])];
+    mappings::save_config(&path, &config).unwrap();
+    ui.at_menu = true;
+    ui.tab = 3;
+    ui.read_view(None);
+    // draft (a prompt), Down to flow (a sequence), then 3 Agents.
+    ui.script = Some(Play {
+        size: Some((140, 35)),
+        steps: [Key::Down, Key::Character(b'3'), Key::Escape]
+            .map(Step::Key)
+            .into(),
+        ..Play::default()
+    });
+    assert_eq!(command_menu(&mut ui).unwrap(), None);
+    let shown = (ui.script.take().unwrap().screens.iter())
+        .map(|s| plain_rows(s).join("\n"))
+        .collect::<Vec<_>>();
+    let hint = "M: next category";
+    assert!(
+        shown[0].contains("> draft") && shown[0].contains(hint),
+        "{}",
+        shown[0]
+    );
+    assert!(
+        shown[1].contains("> flow") && !shown[1].contains(hint),
+        "{}",
+        shown[1]
+    );
+    assert!(
+        shown[2].contains("[3 Agents]") && !shown[2].contains(hint),
+        "{}",
+        shown[2]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn category_move_refuses_when_a_prompt_or_its_next_category_disappears() {
     let (dir, mut ui, _, _) = configure_session("prompt-category-gone");

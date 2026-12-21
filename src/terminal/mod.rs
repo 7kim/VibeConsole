@@ -774,6 +774,8 @@ struct Terminal {
     /// v7.9 ticket 07: the prompt-writing page is open, and its hint lines for the Akai and
     /// the Xbox (`PAGE_KEYS`).
     prompt_page: bool,
+    /// v9 ticket 57: the selected 4 Prompts row is a prompt M moves (its hint shows).
+    prompt_move_hint: bool,
     page_hints: [String; 2],
     /// The keys controller presses gave (ticket 07's page keys, ticket 26's menu keys), not
     /// read yet, and whether the last key read was one of them.
@@ -1449,7 +1451,7 @@ impl Terminal {
         } else {
             hints.to_owned()
         };
-        let hints = if self.at_menu && self.tab == 3 {
+        let hints = if self.at_menu && self.tab == 3 && self.prompt_move_hint {
             format!("M: next category · {hints}")
         } else {
             hints
@@ -2338,6 +2340,7 @@ impl Terminal {
             akai_last: false,
             xbox_hints: [String::new(), String::new()],
             prompt_page: false,
+            prompt_move_hint: false,
             page_hints: Default::default(),
             pad_keys: Default::default(),
             pad_key: false,
@@ -26110,9 +26113,11 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
         }
         let prompt_move = if ui.tab == 3 {
             let picked = ui.prompt_category_move(targets[ui.menu]);
+            ui.prompt_move_hint = picked.is_some();
             ui.draw_frame("")?;
             picked
         } else {
+            ui.prompt_move_hint = false;
             ui.draw("")?;
             None
         };

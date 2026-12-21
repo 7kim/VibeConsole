@@ -332,6 +332,23 @@ def long_lists(r):
     assert (r.config / "prompts/review").read_bytes() == b"Review it.\n", "the prompt file changed"
     os.write(master, b"\x1b")  # review's own menu (Edit, Delete …) back to the prompts
     read_until(master, b"> review")
+    # v9 ticket 57: the key line shows "M: next category" on a prompt row, not on another row.
+    # A resize redraws the whole frame, so `drawn` sees every row.
+    def frame(columns):
+        fcntl.ioctl(r.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
+        data, deadline = b"", time.monotonic() + 1
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                data += os.read(master, 65536)
+        return drawn(data[data.rfind(b"\x1b[2J"):], 24)
+    keys = lambda screen: next(row for row in screen if "Keys:" in row)  # noqa: E731
+    on_prompt = frame(81)
+    assert any("> review" in row for row in on_prompt), "\n".join(on_prompt)
+    assert "M: next category" in keys(on_prompt), "\n".join(on_prompt)
+    os.write(master, b"\x1b[B")  # Saved prompt sequences: "No sequences yet"
+    on_sequence = frame(80)
+    assert any("> No sequences yet" in row for row in on_sequence), "\n".join(on_sequence)
+    assert "M: next category" not in keys(on_sequence), "\n".join(on_sequence)
     go(master, "Run", "/quit")
 
 
