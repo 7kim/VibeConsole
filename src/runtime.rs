@@ -1155,9 +1155,14 @@ fn checklist(
         out.push(row(mark, "Dictation app", dictation.into()));
     }
     // v9 ticket 39: green when the desktop says when it locks, red when it doesn't.
+    // v9 ticket 47: yellow when the session asks instead of listening.
     let lock = first("Screen lock");
     if !lock.is_empty() {
-        let mark = if ok(lock) { "🟢" } else { "🔴" };
+        let mark = match lock {
+            l if ok(l) => "🟢",
+            l if l.starts_with("asked") => "🟡",
+            _ => "🔴",
+        };
         out.push(row(mark, "Screen lock", lock.into()));
     }
     // v7.9 ticket 45: red not ready, yellow almost, green ready.
@@ -1574,8 +1579,10 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 }).to_string());
             out.push("Agent terminals: tmux attach -t vibe".to_string());
             // v9 ticket 39: a desktop that doesn't say is unavailable, never guessed.
+            // v9 ticket 47: and whether the session hears it at once or asks.
             out.push(crate::terminal::screen_lock_line(
                 crate::terminal::screen_lock_now(),
+                crate::terminal::screen_lock_asking(),
             ));
             // v7.8 ticket 71: Orca is asked only when an agent is hosted there.
             if let Ok(config) = crate::mappings::load_config(&crate::mappings::config_path()?)
@@ -2264,12 +2271,30 @@ mod tests {
     /// says nothing in the checklist.
     /// v9 ticket 39: doctor names a desktop that doesn't say when the screen locks
     /// unavailable, in red, and one that does available.
+    /// v9 ticket 47: a session that asks instead of listening is yellow and says why.
     #[test]
     fn doctor_names_a_screen_lock_the_desktop_does_not_report() {
+        let asked = |answer, why: &str| {
+            let lines = [
+                "vibeconsole 0.7.1".into(),
+                crate::terminal::screen_lock_line(answer, Some(why.into())),
+            ];
+            checklist(&lines, &None, Ok(&[]))
+                .into_iter()
+                .find(|r| r.contains("Screen lock"))
+                .unwrap()
+        };
+        let asking = asked(Ok(false), "the lock watcher ended");
+        assert!(
+            asking.starts_with("🟡 Screen lock")
+                && asking.contains("asked every 0.5 s (the lock watcher ended)"),
+            "{asking}"
+        );
+        assert!(asked(Err("no bus".into()), "ended").starts_with("🔴 Screen lock"));
         let row = |answer| {
             let lines = [
                 "vibeconsole 0.7.1".into(),
-                crate::terminal::screen_lock_line(answer),
+                crate::terminal::screen_lock_line(answer, None),
             ];
             checklist(&lines, &None, Ok(&[]))
                 .into_iter()

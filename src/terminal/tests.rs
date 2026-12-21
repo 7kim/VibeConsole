@@ -29179,6 +29179,12 @@ pub(super) struct Play {
     pub(super) app: Option<&'static str>,
     pub(super) locked: Option<bool>,
     pub(super) layout: Option<&'static str>,
+    /// v9 ticket 47: the lock watcher starts; the test feeds its `gdbus monitor` lines
+    /// through `lock_lines` (dropping it ends the watcher). Off: it never starts.
+    pub(super) lock_watch: bool,
+    pub(super) lock_lines: Option<std::sync::mpsc::Sender<String>>,
+    /// v9 ticket 47: how many times `GetActive` was asked.
+    pub(super) lock_asked: usize,
 }
 impl Terminal {
     pub(super) fn scripted_key(&mut self) -> Result<Option<Key>> {
@@ -32282,6 +32288,189 @@ fn a_locked_screen_pauses_both_run_modes_and_unlocking_resumes_only_its_own_paus
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+/// v9 ticket 47: GNOME's `ActiveChanged` signal pauses the run on the tick it arrives, with
+/// no `GetActive` call between; while the watcher runs nothing is asked per tick. A watcher
+/// that prints an unknown line or ends falls back to asking every STATUS_EVERY, and doctor
+/// says so; quitting stops the watcher and clears doctor's note.
+#[test]
+fn the_lock_signal_pauses_at_once_and_a_lost_watcher_falls_back_to_asking() {
+    let (dir, mut ui, _ran, _) = configure_session("lock-signal");
+    ui.terminal_run = true;
+    ui.at_menu = true;
+    ui.context_verified = false;
+    stand_in(&mut ui);
+    let clock = stop_clock(&mut ui);
+    let marker = dir.join(screen_lock::SCREEN_LOCK_MARKER);
+    ui.screen_lock.set_marker(marker.clone());
+    ui.script = Some(Play {
+        locked: Some(false),
+        lock_watch: true,
+        ..Play::default()
+    });
+    let asked = |ui: &Terminal| ui.script.as_ref().unwrap().lock_asked;
+    let heard = |ui: &Terminal, line: &str| {
+        let play = ui.script.as_ref().unwrap();
+        play.lock_lines.as_ref().unwrap().send(line.into()).unwrap();
+    };
+    ui.tick().unwrap();
+    ui.tick().unwrap();
+    assert!(ui.wanted_run, "{} {}", ui.notice, ui.error);
+    assert_eq!(asked(&ui), 1, "the first state is asked once");
+    for line in [
+        "Monitoring signals on object /org/gnome/ScreenSaver owned by org.gnome.ScreenSaver",
+        "The name org.gnome.ScreenSaver is owned by :1.52",
+        "/org/gnome/ScreenSaver: org.gnome.ScreenSaver.WakeUpScreen ()",
+        // Review: other signals on the object, and blank lines, say nothing.
+        "/org/gnome/ScreenSaver: org.freedesktop.DBus.Properties.PropertiesChanged ('a', {}, [])",
+        "",
+    ] {
+        heard(&ui, line);
+    }
+    for _ in 0..10 {
+        clock.advance(STATUS_EVERY);
+        ui.tick().unwrap();
+    }
+    assert!(ui.wanted_run, "{} {}", ui.notice, ui.error);
+    assert_eq!(asked(&ui), 1, "no gdbus per tick while the watcher runs");
+    assert!(!marker.exists(), "doctor's note only when asking");
+
+    heard(
+        &ui,
+        "/org/gnome/ScreenSaver: org.gnome.ScreenSaver.ActiveChanged (true,)",
+    );
+    ui.tick().unwrap();
+    assert!(
+        !ui.wanted_run && ui.run_state().starts_with("paused: the screen is locked"),
+        "paused on the tick it arrived: {}",
+        ui.run_state()
+    );
+    heard(
+        &ui,
+        "/org/gnome/ScreenSaver: org.gnome.ScreenSaver.ActiveChanged (false,)",
+    );
+    ui.tick().unwrap();
+    assert!(
+        ui.wanted_run,
+        "the unlock resumed: {} {}",
+        ui.notice, ui.error
+    );
+    assert_eq!(asked(&ui), 1, "no GetActive between");
+
+    // An unknown line: asked at once, then every STATUS_EVERY, and doctor says so.
+    heard(
+        &ui,
+        "/org/gnome/ScreenSaver: org.gnome.ScreenSaver.ActiveChanged 1",
+    );
+    ui.tick().unwrap();
+    assert_eq!(asked(&ui), 2, "asked at once");
+    ui.tick().unwrap();
+    assert_eq!(asked(&ui), 2);
+    clock.advance(STATUS_EVERY);
+    ui.tick().unwrap();
+    assert_eq!(asked(&ui), 3, "then every STATUS_EVERY");
+    let note = std::fs::read_to_string(&marker).unwrap();
+    let doctor = screen_lock_line(Ok(false), Some(note.trim().to_owned()));
+    assert!(
+        doctor.starts_with("Screen lock: asked every 0.5 s")
+            && doctor.contains("printed an unknown line"),
+        "{doctor}"
+    );
+    // A lock is still heard by asking.
+    ui.script.as_mut().unwrap().locked = Some(true);
+    clock.advance(STATUS_EVERY);
+    ui.tick().unwrap();
+    assert!(!ui.wanted_run, "{}", ui.run_state());
+    ui.script.as_mut().unwrap().locked = Some(false);
+    clock.advance(STATUS_EVERY);
+    ui.tick().unwrap();
+    assert!(ui.wanted_run, "{} {}", ui.notice, ui.error);
+
+    // A watcher that ends: the same fallback, naming that.
+    ui.screen_lock = Default::default();
+    ui.screen_lock.set_marker(marker.clone());
+    ui.tick().unwrap();
+    assert!(!marker.exists(), "watching again");
+    ui.script.as_mut().unwrap().lock_lines = None;
+    let before = asked(&ui);
+    ui.tick().unwrap();
+    assert_eq!(asked(&ui), before + 1, "asked at once");
+    let note = std::fs::read_to_string(&marker).unwrap();
+    assert!(note.contains("the lock watcher ended"), "{note}");
+    assert!(ui.wanted_run, "{} {}", ui.notice, ui.error);
+
+    // Review: a lock heard during Detect pauses the run once Detect ends, with no new answer.
+    ui.screen_lock = Default::default();
+    ui.screen_lock.set_marker(marker.clone());
+    ui.tick().unwrap();
+    ui.detecting = true;
+    heard(
+        &ui,
+        "/org/gnome/ScreenSaver: org.gnome.ScreenSaver.ActiveChanged (true,)",
+    );
+    ui.tick().unwrap();
+    assert!(ui.wanted_run, "Detect left as it was");
+    ui.detecting = false;
+    ui.tick().unwrap();
+    assert!(
+        !ui.wanted_run,
+        "paused once Detect ended: {}",
+        ui.run_state()
+    );
+    heard(
+        &ui,
+        "/org/gnome/ScreenSaver: org.gnome.ScreenSaver.ActiveChanged (false,)",
+    );
+    ui.tick().unwrap();
+    assert!(ui.wanted_run, "{} {}", ui.notice, ui.error);
+
+    // Review: a first answer that fails (the shell not up yet) is asked again every
+    // STATUS_EVERY until one comes, then no more.
+    ui.screen_lock = Default::default();
+    ui.script.as_mut().unwrap().locked = None;
+    ui.tick().unwrap();
+    let before = asked(&ui);
+    for _ in 0..3 {
+        clock.advance(STATUS_EVERY);
+        ui.tick().unwrap();
+    }
+    assert_eq!(asked(&ui), before + 3, "asked until it answers");
+    ui.script.as_mut().unwrap().locked = Some(false);
+    for _ in 0..3 {
+        clock.advance(STATUS_EVERY);
+        ui.tick().unwrap();
+    }
+    assert_eq!(asked(&ui), before + 4, "then no more");
+
+    // Review: a session that never wrote doctor's note leaves another's alone.
+    std::fs::write(&marker, "another session's note\n").unwrap();
+    ui.screen_lock = Default::default();
+    assert!(marker.exists());
+    ui.screen_lock.set_marker(marker.clone());
+    ui.tick().unwrap();
+    assert!(marker.exists(), "not this session's note");
+    drop(ui);
+    assert!(marker.exists(), "not this session's note");
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 47 review: quitting clears doctor's note this session wrote.
+#[test]
+fn quitting_clears_the_lock_note_this_session_wrote() {
+    let (dir, mut ui, _ran, _) = configure_session("lock-note");
+    let marker = dir.join(screen_lock::SCREEN_LOCK_MARKER);
+    ui.screen_lock.set_marker(marker.clone());
+    ui.script = Some(Play {
+        locked: Some(false),
+        ..Play::default()
+    });
+    ui.tick().unwrap();
+    assert!(marker.exists(), "asking: the watcher didn't start");
+    drop(ui);
+    assert!(!marker.exists());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// v9 ticket 39 review: a terminal run whose resume after the unlock fails names that, not

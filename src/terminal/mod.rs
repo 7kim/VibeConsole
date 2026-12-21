@@ -3,7 +3,7 @@ mod lights;
 mod passwords;
 mod pause;
 mod screen_lock;
-pub(crate) use screen_lock::{screen_lock_line, screen_lock_now};
+pub(crate) use screen_lock::{screen_lock_asking, screen_lock_line, screen_lock_now};
 mod speaker;
 
 use crate::actions::strings;
