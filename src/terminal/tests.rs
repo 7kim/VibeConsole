@@ -27,13 +27,89 @@ fn mind_map_matches_the_terminals_lists() {
              VIBECONSOLE_WRITE_MAP=1 cargo test mind_map and republish the page"
     );
 }
-/// Every config file's bytes (v7.7 ticket 197: the JSON files, no longer
-/// `mappings.tsv`): equal before and after means nothing was saved.
-fn config_bytes(path: &Path) -> Vec<u8> {
-    vibeconsole_core::config::FILES
-        .iter()
-        .flat_map(|f| std::fs::read(path.with_file_name(f)).unwrap_or_default())
-        .collect()
+/// v9 ticket 52: everything in a folder: each entry by its path inside it, a folder as `None`,
+/// a file with its bytes. Equal before and after means nothing was saved, not even an empty
+/// new folder (ticket 51's flake was a new, empty `prompts/`).
+#[derive(Clone, PartialEq)]
+struct Folder(std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>);
+impl Folder {
+    fn of(dir: &Path) -> Self {
+        let mut entries = std::collections::BTreeMap::new();
+        let mut folders = vec![dir.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+                let at = entry.path();
+                let name = at.strip_prefix(dir).unwrap().to_path_buf();
+                if at.is_dir() {
+                    entries.insert(name, None);
+                    folders.push(at);
+                } else {
+                    entries.insert(name, Some(std::fs::read(&at).unwrap_or_default()));
+                }
+            }
+        }
+        Self(entries)
+    }
+    /// Leaves out an entry a test changes on purpose (a marker file, say), and all
+    /// inside it when it is a folder.
+    fn without(mut self, name: &str) -> Self {
+        self.0.retain(|entry, _| !entry.starts_with(name));
+        self
+    }
+}
+/// A file's text, shortened; a folder ends with `/`.
+fn entry_text(name: &Path, bytes: &Option<Vec<u8>>) -> String {
+    match bytes {
+        None => format!("{}/", name.display()),
+        Some(bytes) => {
+            let text = String::from_utf8_lossy(bytes);
+            let short = text.chars().take(160).collect::<String>();
+            let more = if short.len() < text.len() { "…" } else { "" };
+            format!("{}: {short:?}{more}", name.display())
+        }
+    }
+}
+impl std::fmt::Debug for Folder {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let entries = self.0.iter().map(|(name, bytes)| entry_text(name, bytes));
+        f.debug_list().entries(entries).finish()
+    }
+}
+/// Fails naming the entries that came, went or changed, as text.
+#[track_caller]
+fn assert_unchanged(after: &Folder, before: &Folder, what: &str) {
+    let mut differences = Vec::new();
+    for (name, bytes) in &after.0 {
+        match before.0.get(name) {
+            None => differences.push(format!("came {}", entry_text(name, bytes))),
+            Some(was) if was != bytes => differences.push(format!(
+                "changed {} (was {})",
+                entry_text(name, bytes),
+                entry_text(name, was)
+            )),
+            Some(_) => {}
+        }
+    }
+    for (name, bytes) in &before.0 {
+        if !after.0.contains_key(name) {
+            differences.push(format!("went {}", entry_text(name, bytes)));
+        }
+    }
+    assert!(differences.is_empty(), "{what}: {differences:#?}");
+}
+/// The whole config folder around the config file at `path` (v7.7 ticket 197's JSON files,
+/// and every other entry beside them).
+/// The folders `block_saves` plants (`<file>.tmp`) are left out: a save's own leftover
+/// would be a file, and that still shows.
+fn config_folder(path: &Path) -> Folder {
+    let mut folder = Folder::of(path.parent().unwrap());
+    for file in vibeconsole_core::config::FILES {
+        let planted = PathBuf::from(format!("{file}.tmp"));
+        if folder.0.get(&planted) == Some(&None) {
+            folder.0.remove(&planted);
+        }
+    }
+    folder
 }
 /// Makes every config save next to `path` fail at its first step, staging. A read-only
 /// folder does that only for a normal user (root writes into it anyway), so each file's
@@ -705,7 +781,7 @@ fn pad_label_picker_prevents_duplicate_save_and_keeps_programs_separate() {
     other_program.label = "Bank B Pad 1".into();
     let mut current = vec![other_program, saved.clone()];
     mappings::save(&path, &current).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mut candidate = Mapping::new(pad, "Shift", "toggle").unwrap();
     candidate.context = 1;
     candidate.label = saved.label.clone();
@@ -715,7 +791,7 @@ fn pad_label_picker_prevents_duplicate_save_and_keeps_programs_separate() {
             .to_string()
             .contains("duplicate physical label in context")
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     let labels = pad_labels(pad, &current, 1);
     assert!(
         !labels.contains(&saved.label),
@@ -2246,7 +2322,7 @@ fn xbox_button_restores_its_default_from_edit_and_remove() {
             .into_iter()
             .collect::<Vec<_>>()
     };
-    let before = mappings::load(&path).unwrap();
+    let before = config_folder(&path);
     // Edit -> Xbox button -> Restore… -> Cancel; leave.
     let edit = [Tab, Enter, Enter, Down, Down, Enter];
     let mut ui = Script {
@@ -2259,7 +2335,7 @@ fn xbox_button_restores_its_default_from_edit_and_remove() {
     assert!(ui.keys.is_empty(), "{screens}");
     assert!(screens.contains(restore), "{screens}");
     assert_eq!(programs(&path), [1, 2], "Cancel keeps it");
-    assert_eq!(mappings::load(&path).unwrap(), before, "and saves nothing");
+    assert_unchanged(&config_folder(&path), &before, "and saves nothing");
     assert_eq!(ui.applied, 0);
     // The same, then Restore: only Program 1's assignment is cleared, in one save.
     ui.screens.clear();
@@ -2378,7 +2454,7 @@ fn profile_xbox_button_names_the_defaults_assignment_coming_back() {
         assert!(ui.keys.is_empty(), "keys left: {:?}\n{screens}", ui.keys);
         (ui, screens)
     };
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     // Edit -> Xbox button -> the row -> Cancel.
     let edit = [Tab, Enter, Enter, Down, Down, Enter];
     let (ui, screens) = run(&[&edit[..], &[Enter, Escape]].concat());
@@ -2387,7 +2463,7 @@ fn profile_xbox_button_names_the_defaults_assignment_coming_back() {
         !screens.contains("Restore Xbox button default"),
         "{screens}"
     );
-    assert_eq!(config_bytes(&path), before, "Cancel saves nothing");
+    assert_unchanged(&config_folder(&path), &before, "Cancel saves nothing");
     assert_eq!(ui.applied, 0);
     // Remove -> Xbox button: the confirm row names it; confirming clears the profile's only.
     let (ui, screens) = run(&[Tab, Down, Enter, Enter, Down, Enter, Escape]);
@@ -2432,7 +2508,7 @@ fn saved_list_marks_stay_visible_at_80_columns() {
     risky.risky = true;
     let mut current = vec![removed, risky];
     mappings::save(&path, &current).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mut ui = Script {
         keys: [Tab, Enter, Escape, Escape].into(), // Edit saved assignment's list; leave
         ..Default::default()
@@ -2450,7 +2526,7 @@ fn saved_list_marks_stay_visible_at_80_columns() {
     };
     assert!(row("#36").contains("[INVALID: agent removed]"), "{list}");
     assert!(row("#37").contains("RISKY: hold 1 s"), "{list}");
-    assert_eq!(config_bytes(&path), before, "only drawing changes");
+    assert_unchanged(&config_folder(&path), &before, "only drawing changes");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -2481,7 +2557,7 @@ fn profile_xbox_button_row_marks_risky_and_invalid() {
             mappings: vec![guide("F6")],
         });
         mappings::save_config(&path, &config).unwrap();
-        let before = config_bytes(&path);
+        let before = config_folder(&path);
         // Edit -> Xbox button -> the row -> Cancel; Remove -> Xbox button -> Cancel.
         let edit = [Enter, Tab, Enter, Enter, Down, Down, Enter, Enter, Escape];
         let remove = [Enter, Tab, Down, Enter, Enter, Enter, Escape];
@@ -2494,7 +2570,7 @@ fn profile_xbox_button_row_marks_risky_and_invalid() {
             profile_menu(&mut ui, &path, "Orca").unwrap();
             let screens = ui.screens.join("\n----\n");
             assert!(ui.keys.is_empty(), "keys left: {:?}\n{screens}", ui.keys);
-            assert_eq!(config_bytes(&path), before, "Cancel saves nothing");
+            assert_unchanged(&config_folder(&path), &before, "Cancel saves nothing");
             screens
         })
     };
@@ -2980,7 +3056,7 @@ fn layer_buttons_are_picked_in_xbox_tuning() {
         "RB saved"
     );
     // Add layer 3: RB is already the layer 2 button; refused, nothing saved.
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let add = |ui: &mut Script, downs: usize| {
         ui.keys = [vec![Down, Enter], vec![Down; downs], vec![Enter]]
             .concat()
@@ -2992,20 +3068,20 @@ fn layer_buttons_are_picked_in_xbox_tuning() {
         error.contains("RB is already the layer 2 button"),
         "{error}"
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     // Y's hold assignment can't become a layer tap: refused, naming where.
     let mut config = mappings::load_config(&path).unwrap();
     let mut y = Mapping::new(Control::button(3), "F9", "hold").unwrap();
     y.context = mappings::GAMEPAD_CONTEXT;
     config.mappings.push(y);
     mappings::save_config(&path, &config).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let error = add(&mut ui, 3).unwrap_err().to_string();
     assert!(
         error.contains("Xbox Y is the layer 3 button, but it is assigned in Xbox controller"),
         "{error}"
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     // LT for layer 3 is saved, and named on the row.
     add(&mut ui, 6).unwrap();
     let config = mappings::load_config(&path).unwrap();
@@ -3223,7 +3299,7 @@ fn removing_layer_3_of_4_moves_its_assignments_and_layer_4_moves_down() {
 fn remove_a_layer_question_opens_on_cancel() {
     use Key::*;
     let (dir, path, row) = three_layers("remove-layer-opens-on-cancel");
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let saves = vibeconsole_core::config::saves(&path);
     let mut ui = Script {
         keys: [vec![Down; 4], vec![Enter, Down, Enter, Enter]]
@@ -3238,7 +3314,11 @@ fn remove_a_layer_question_opens_on_cancel() {
         "{:?}",
         ui.screens.last()
     );
-    assert_eq!(config_bytes(&path), before, "Enter at once saves nothing");
+    assert_unchanged(
+        &config_folder(&path),
+        &before,
+        "Enter at once saves nothing",
+    );
     assert_eq!(vibeconsole_core::config::saves(&path), saves);
     assert_eq!(
         placed(&path),
@@ -3283,18 +3363,18 @@ fn removing_a_layer_changes_nothing_on_cancel_clash_or_failed_save() {
         assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
         (ui, result)
     };
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     run(remove_layer_3(4)).1.unwrap(); // Cancel
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     let mut escape = remove_layer_3(0);
     *escape.back_mut().unwrap() = Escape;
     run(escape).1.unwrap();
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     // A is already assigned on layer 2: named; Cancel (the default row) changes nothing.
     let mut config = mappings::load_config(&path).unwrap();
     config.mappings.push(on_layer(0, "F8", 2));
     mappings::save_config(&path, &config).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mut clash = remove_layer_3(1);
     clash.push_back(Enter);
     let (ui, result) = run(clash);
@@ -3306,13 +3386,13 @@ fn removing_a_layer_changes_nothing_on_cancel_clash_or_failed_save() {
         "{:?}",
         ui.screens.last()
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     // A failed save keeps the last valid file.
     block_saves(&path);
     let mut replace = remove_layer_3(1);
     replace.extend([Down, Enter]);
     assert!(run(replace.clone()).1.is_err());
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     for file in vibeconsole_core::config::FILES {
         std::fs::remove_dir_all(path.with_file_name(format!("{file}.tmp"))).unwrap();
     }
@@ -3405,7 +3485,7 @@ fn removing_a_layer_with_12_assignments_shows_every_one() {
 fn a_clash_with_12_assignments_names_every_one_before_cancel() {
     use Key::*;
     let (dir, path, row, _, clashes) = twelve_on_layer_3("remove-layer-clash-12", true);
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mut keys = remove_layer_3(1); // Move them to layer 2 (LB): it clashes
     keys.extend([Down, Down, Enter, Escape, Up, Up, Enter]); // See every clash (12); Back; Cancel
     let mut ui = Script {
@@ -3418,7 +3498,7 @@ fn a_clash_with_12_assignments_names_every_one_before_cancel() {
     for item in &clashes {
         assert!(readable(&ui, item), "{item} in {:?}", ui.screens);
     }
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -3428,7 +3508,7 @@ fn a_clash_with_12_assignments_names_every_one_before_cancel() {
 fn back_from_see_every_assignment_lands_on_the_see_row() {
     use Key::*;
     let (dir, path, row, _, _) = twelve_on_layer_3("remove-layer-see-row", false);
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mut keys = remove_layer_3(5); // See every assignment (12)
     keys.extend([Escape, Enter, Escape, Escape]); // Back; Enter; Back; leave the question
     let mut ui = Script {
@@ -3453,7 +3533,7 @@ fn back_from_see_every_assignment_lands_on_the_see_row() {
         "{}",
         ui.screens[first_back]
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -3462,7 +3542,7 @@ fn back_from_see_every_assignment_lands_on_the_see_row() {
 fn the_clash_question_still_opens_on_cancel() {
     use Key::*;
     let (dir, path, row, _, _) = twelve_on_layer_3("remove-layer-clash-cancel", true);
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mut keys = remove_layer_3(1); // Move them to layer 2 (LB): it clashes
     keys.push_back(Enter);
     let mut ui = Script {
@@ -3472,7 +3552,7 @@ fn the_clash_question_still_opens_on_cancel() {
     tuning_choice(&mut ui, &path, row).unwrap();
     assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
     assert!(readable(&ui, "See every clash (12)"), "{:?}", ui.screens);
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -4316,7 +4396,7 @@ fn editing_marks_saved_choices_without_moving_the_mark_and_new_mappings_have_non
     let a = Control::from_note(10, 36).unwrap();
     let mut current = vec![Mapping::new(a, "Shift", "hold").unwrap()];
     mappings::save(&path, &current).unwrap();
-    let saved = config_bytes(&path);
+    let saved = config_folder(&path);
     let mut ui = Script {
         keys: [
             Tab, Enter, Enter, Enter, // Edit -> saved pad -> Change action
@@ -4341,7 +4421,7 @@ fn editing_marks_saved_choices_without_moving_the_mark_and_new_mappings_have_non
     assert!(shown("[x] Shift (saved)")); // key picker starts on the saved chord
     assert!(shown("> hold  [x] (saved)"));
     assert!(shown("> No hardware feedback  [x] (saved)"));
-    assert_eq!(config_bytes(&path), saved); // cancel changes nothing
+    assert_unchanged(&config_folder(&path), &saved, "the config folder"); // cancel changes nothing
 
     ui.screens.clear();
     ui.pads = [Control::from_note(10, 37).unwrap()].into();
@@ -5730,7 +5810,7 @@ fn ask_for_mappings_fills_empty_buttons_and_asks_before_replacing() {
     let path = dir.join("mappings.tsv");
     let pad = Control::from_note(10, 36).unwrap();
     mappings::save(&path, &[Mapping::new(pad, "Ctrl+A", "hold").unwrap()]).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let reply = |list: Vec<Mapping>| {
         format!(
             "Here you go:\n```\n{}```\n",
@@ -5769,7 +5849,7 @@ fn ask_for_mappings_fills_empty_buttons_and_asks_before_replacing() {
             .iter()
             .any(|s| s.contains("Replace?\nBank A Pad 1: Ctrl+A → Ctrl+T"))
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     // Keep the old one, then Save: only the empty button is filled.
     run(&good, vec![Enter, Down, Enter]).0.unwrap();
     let config = mappings::load_config(&path).unwrap();
@@ -5802,7 +5882,7 @@ fn ask_for_mappings_fills_empty_buttons_and_asks_before_replacing() {
     };
     assert_eq!(on(pad).as_deref(), Some("Ctrl+T"));
     // A command is refused naming the control; nothing saved.
-    let saved = config_bytes(&path);
+    let saved = config_folder(&path);
     let command = Mapping::new_action(
         Control::button(1),
         mappings::Input::Pad,
@@ -5819,7 +5899,7 @@ fn ask_for_mappings_fills_empty_buttons_and_asks_before_replacing() {
         error.contains("refused: Xbox B would run a terminal command"),
         "{error}"
     );
-    assert_eq!(config_bytes(&path), saved);
+    assert_unchanged(&config_folder(&path), &saved, "the config folder");
     std::fs::remove_dir_all(dir).unwrap();
 }
 /// v7.7 ticket 168: Set up agents sends only CLI names found on a fake PATH and git folder
@@ -5856,7 +5936,7 @@ fn ask_to_set_up_agents_sends_only_names_and_paths() {
     orca.host = mappings::Host::Orca;
     config.agents.push(orca);
     mappings::save_config(&path, &config).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let run = |claude: String, then: Vec<Key>, run_error: Option<&str>| {
         let mut keys = vec![Enter];
         keys.extend(then);
@@ -5887,7 +5967,7 @@ fn ask_to_set_up_agents_sends_only_names_and_paths() {
     assert!(!request.contains(".hidden") && !request.contains("/d/e"));
     assert!(screens.iter().any(|s| s.contains("Agent api runs claude in tmux")
             && s.contains("Sent: the names of the agent CLIs found on PATH (claude) and the paths of 2 project folders")));
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     let refused = run(
         good.clone(),
         vec![Down, Enter],
@@ -5902,10 +5982,10 @@ fn ask_to_set_up_agents_sends_only_names_and_paths() {
         )),
         "{refused}"
     );
-    assert_eq!(
-        config_bytes(&path),
-        before,
-        "the proposed tmux agent wasn't added either"
+    assert_unchanged(
+        &config_folder(&path),
+        &before,
+        "the proposed tmux agent wasn't added either",
     );
     run(good, vec![Down, Enter], None).0.unwrap(); // Save
     let config = mappings::load_config(&path).unwrap();
@@ -5916,14 +5996,14 @@ fn ask_to_set_up_agents_sends_only_names_and_paths() {
     );
     assert_eq!(config.agent_dir.as_deref(), Some(proj.as_str()));
     // Options, a CLI that wasn't found and a folder that wasn't sent are refused.
-    let saved = config_bytes(&path);
+    let saved = config_folder(&path);
     for bad in [
         format!("agent\tx\tclaude --dangerously-skip-permissions\t{proj}\t3\n"),
         format!("agent\tx\tcodex\t{proj}\t3\n"),
         "agent\tx\tclaude\t/etc\t3\n".to_string(),
     ] {
         assert!(run(bad, vec![], None).0.is_err());
-        assert_eq!(config_bytes(&path), saved);
+        assert_unchanged(&config_folder(&path), &saved, "the config folder");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -5954,7 +6034,7 @@ fn ask_to_set_up_agents_offers_replacements_and_saves_only_after_all_checks() {
         config.agents.push(agent);
     }
     mappings::save_config(&path, &config).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let history = mappings::history(&path);
     let worktrees = [&first, &second, &review, &missing]
         .map(|path| serde_json::json!({"path": path, "displayName": "workspace"}));
@@ -5995,7 +6075,7 @@ fn ask_to_set_up_agents_offers_replacements_and_saves_only_after_all_checks() {
         !offer.contains(".git/review") && !offer.contains("missing"),
         "{offer}"
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     assert_eq!(mappings::history(&path), history);
 
     let ui = run(&[Enter, Down, Enter]);
@@ -6089,13 +6169,13 @@ fn ask_to_map_agents_jumps_only_to_your_agents() {
             .octave,
         3
     );
-    let saved = config_bytes(&path);
+    let saved = config_folder(&path);
     let error = run(reply("/work/other")).0.unwrap_err().to_string();
     assert!(
         error.contains("isn't a jump to one of your agents"),
         "{error}"
     );
-    assert_eq!(config_bytes(&path), saved);
+    assert_unchanged(&config_folder(&path), &saved, "the config folder");
     std::fs::remove_dir_all(dir).unwrap();
 }
 /// v7.7 ticket 169: Ask for a prompt makes two calls: the questions, answered in text
@@ -6249,7 +6329,7 @@ fn ask_for_a_preset_a_setup_and_a_family_save_only_on_save() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let file = |list: Vec<Mapping>, name: &str| {
         format!(
             "```\n{}```\n",
@@ -6286,7 +6366,9 @@ fn ask_for_a_preset_a_setup_and_a_family_save_only_on_save() {
     assert!(screens.iter().any(|s| s.contains("not applied")));
     let preset = mappings::load_config(&beside(&path, "presets").join("Stream.preset")).unwrap();
     assert_eq!(preset.mappings[0].keys, ["Ctrl", "N"]);
-    assert_eq!(config_bytes(&path), before);
+    let after = config_folder(&path).without("presets");
+    assert_unchanged(&after, &before, "only the preset is saved");
+    let before = config_folder(&path);
     // Whole setup: Cancel saves nothing; Save fills the button.
     let mut keys = typed("I stream");
     keys.extend([Enter, Down, Space, Enter]);
@@ -6295,7 +6377,7 @@ fn ask_for_a_preset_a_setup_and_a_family_save_only_on_save() {
     let (result, _, asked) = ask(AskKind::Setup, cancel, xbox.clone());
     result.unwrap();
     assert!(asked[0].contains("A whole setup for: I stream."));
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     keys.extend([Down, Enter]);
     ask(AskKind::Setup, keys, xbox).0.unwrap();
     let config = mappings::load_config(&path).unwrap();
@@ -6363,7 +6445,7 @@ fn ask_how_to_improve_opens_claude_code_on_the_source() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let home = dir.join("home");
     let source = home.join(".local/share/vibeconsole/source");
     let source_text = source.display().to_string();
@@ -6412,7 +6494,11 @@ fn ask_how_to_improve_opens_claude_code_on_the_source() {
         [vec!["git", "-C", source_text.as_str(), "pull", "--ff-only"]]
     );
     assert!(shown[0][3].ends_with("\n---\n\nthemes"));
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(
+        &config_folder(&path).without("home"),
+        &before,
+        "the config folder",
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 /// v7.7 ticket 148: a question goes to the agent with what `describe` says; the answer is
@@ -6426,7 +6512,7 @@ fn ask_about_my_setup_answers_and_saves_nothing() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mut keys = typed("Why didn't Pad 6 fire?");
     keys.extend([Enter, Up, Enter]); // ask; Back (last row)
     let mut ui = Script {
@@ -6445,7 +6531,7 @@ fn ask_about_my_setup_answers_and_saves_nothing() {
             .iter()
             .any(|s| s.contains("nothing was changed") && s.contains("Pad 6 has no mapping"))
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
 
     // A proposed change: reviewed, then Cancel.
     let pad = Control::from_note(10, 36).unwrap();
@@ -6477,7 +6563,7 @@ fn ask_about_my_setup_answers_and_saves_nothing() {
             .iter()
             .any(|s| s.starts_with("Claude suggests profile Firefox"))
     );
-    assert_eq!(config_bytes(&path), before, "Cancel saves nothing");
+    assert_unchanged(&config_folder(&path), &before, "Cancel saves nothing");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -8384,7 +8470,7 @@ fn xbox_learn_offers_overlapping_buttons_and_keeps_single_taps() {
         Control::button(8),
     );
     let combo = crate::gamepad::button_combo(x, y).unwrap();
-    let before = config_bytes(&ui.path);
+    let before = config_folder(&ui.path);
     let batch = |edges| Step::XboxEdges(edges, Duration::ZERO);
     let select = || [Step::Key(Down), Step::Key(Enter), Step::Key(Enter)];
 
@@ -8467,7 +8553,7 @@ fn xbox_learn_offers_overlapping_buttons_and_keeps_single_taps() {
         ..Play::default()
     });
     assert!(learn_target(&mut ui, 4, &[], None).unwrap().is_none());
-    assert_eq!(config_bytes(&ui.path), before);
+    assert_unchanged(&config_folder(&ui.path), &before, "the config folder");
     assert!(ui.output.as_ref().unwrap().recorded.is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -10591,7 +10677,7 @@ fn learning_an_xbox_button_asks_its_layer_first_and_replaces_only_that_layer() {
     assert!(saved.iter().any(|m| m.context == mappings::GAMEPAD_LAYER_2
         && m.action == crate::actions::Action::OutputMute));
     // Layer 2 is taken now: learning X there asks, naming that layer's action; Cancel keeps it.
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     ui.screens.clear();
     ui.pads = [x].into();
     ui.keys = [Enter, Down, Enter, Enter, Escape].into(); // learn X, layer 2, Cancel, leave
@@ -10602,7 +10688,7 @@ fn learning_an_xbox_button_asks_its_layer_first_and_replaces_only_that_layer() {
         "{screens}"
     );
     assert!(screens.contains("Already assigned:"), "{screens}");
-    assert_eq!(config_bytes(&path), before, "Cancel changes nothing");
+    assert_unchanged(&config_folder(&path), &before, "Cancel changes nothing");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -11304,7 +11390,7 @@ fn change_mapped_input_moves_and_asks_before_replacing() {
     assert_eq!(ui.applied, 1, "one transition after the save");
 
     // To a used control (B, Enter): it asks; Cancel changes nothing.
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let edit_c = [Tab, Enter, Enter, Down, Enter]; // The move made C the newest assignment.
     ui.screens.clear();
     ui.keys = [&edit_c[..], &[Enter, Escape]].concat().into();
@@ -11318,7 +11404,7 @@ fn change_mapped_input_moves_and_asks_before_replacing() {
         "{}",
         ui.screens.join("\n----\n")
     );
-    assert_eq!(config_bytes(&path), before, "Cancel keeps both");
+    assert_unchanged(&config_folder(&path), &before, "Cancel keeps both");
     assert_eq!(ui.applied, 1, "no transition on Cancel");
     // Replace: B does Shift, C is free, nothing else is left.
     ui.keys = [&edit_c[..], &[Down, Enter, Escape]].concat().into();
@@ -11405,7 +11491,7 @@ fn change_mapped_input_swaps_two_pads_in_one_transition() {
     assert_eq!(current, [second, first]);
     assert_eq!(mappings::load(&path).unwrap(), current);
 
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     block_saves(&path);
     let expected = current.clone();
     let mut ui = Script {
@@ -11415,7 +11501,7 @@ fn change_mapped_input_swaps_two_pads_in_one_transition() {
     };
     let error = change_input(&mut ui, &path, &mut current, None, a, 0).unwrap_err();
     assert!(error.to_string().starts_with("file I/O: "));
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     assert_eq!(current, expected);
     assert_eq!(ui.applied, 0);
     std::fs::remove_dir_all(dir).unwrap();
@@ -11534,7 +11620,7 @@ fn change_mapped_input_refuses_a_swap_when_the_reverse_move_is_unsafe() {
     pad_mapping.risky = true;
     let mut current = vec![knob_mapping, pad_mapping];
     mappings::save(&path, &current).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let expected = current.clone();
     let mut ui = Script {
         keys: [Down, Down, Enter].into(), // Replace, Cancel: no Swap row to land on
@@ -11561,7 +11647,7 @@ fn change_mapped_input_refuses_a_swap_when_the_reverse_move_is_unsafe() {
     assert!(ui.keys.is_empty());
     assert_eq!(ui.applied, 0);
     assert_eq!(current, expected);
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     // Replace still works: the knob's volume moves to the pad, the knob is left empty.
     let mut ui = Script {
         keys: [Down, Enter].into(),
@@ -11593,7 +11679,7 @@ fn change_mapped_input_refuses_what_the_new_control_cant_do() {
     let a = Control::from_note(10, 36).unwrap();
     let mut current = vec![Mapping::new(a, "Shift", "hold").unwrap()];
     mappings::save(&path, &current).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mut ui = Script {
         keys: [Tab, Enter, Enter, Down, Enter, Enter, Tab, Tab, Enter].into(),
         pads: [a].into(),
@@ -11606,7 +11692,7 @@ fn change_mapped_input_refuses_what_the_new_control_cant_do() {
             .iter()
             .any(|s| s.starts_with("Not saved: validation: the assignment is on Note ch10 #36"))
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     assert_eq!(ui.applied, 0);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -11621,7 +11707,7 @@ fn a_refused_assignment_stays_in_configure_and_saves_nothing() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mut keys = vec![Enter, Enter]; // learn, layer 1 (v7 ticket 97)
     keys.extend(vec![Down; 7]); // herdr, with no agents running
     keys.extend([Enter, Enter]); // herdr -> Back
@@ -11640,7 +11726,7 @@ fn a_refused_assignment_stays_in_configure_and_saves_nothing() {
             .iter()
             .any(|s| { s.starts_with("Not saved: validation: herdr has no agents running") })
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -11734,7 +11820,7 @@ fn back_after_an_empty_prompt_name_returns_to_the_name() {
     mappings::save(&path, &[]).unwrap();
     let folder = crate::actions::prompts_dir_for(&path).unwrap();
     std::fs::create_dir_all(&folder).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mut ui = Script {
         keys: [
             Enter, Down, Down, Down, Enter, Enter, Enter, Enter, Escape, Escape, Escape, Escape,
@@ -11752,7 +11838,7 @@ fn back_after_an_empty_prompt_name_returns_to_the_name() {
     assert!(ui.screens[notice + 1].starts_with("New prompt file name"));
     assert!(ui.screens[notice + 2].starts_with("Prompt file"));
     assert!(ui.screens[notice + 3].starts_with("Action family"));
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -11837,7 +11923,7 @@ fn xbox_tuning_saves_and_a_failed_save_keeps_the_old_values() {
             .iter()
             .any(|s| s.contains("Xbox tuning: stick dead zone 20%, triggers fire at 60%"))
     );
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     block_saves(&path);
     let mut keys = to_tuning;
     keys.extend([Enter, Enter, Up, Enter, Enter, Escape]); // 21% -> Not saved -> Back
@@ -11847,7 +11933,7 @@ fn xbox_tuning_saves_and_a_failed_save_keeps_the_old_values() {
     };
     settings_menu(&mut ui, &path).unwrap();
     assert!(ui.screens.iter().any(|s| s.contains("Not saved")));
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -11900,20 +11986,20 @@ fn a_mouse_stick_copies_to_every_xbox_program_or_changes_nothing() {
     config.xbox_mouse = [mappings::MouseStick::Off; 8];
     config.tuning.sticks[1] = mappings::StickMode::sectors();
     mappings::save_config(&path, &config).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let ui = run(&[Enter]); // Not saved -> Back
     assert!(ui.screens.iter().any(|s| {
         s.contains("Not saved: validation: Program 1: tuning: the right stick moves the pointer")
     }));
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     // A failed save keeps the last valid file.
     config.tuning.sticks[1] = mappings::StickMode::Linear;
     mappings::save_config(&path, &config).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     block_saves(&path);
     let ui = run(&[Enter]);
     assert!(ui.screens.iter().any(|s| s.contains("Not saved")));
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -13110,7 +13196,7 @@ fn xbox_tuning_sets_stick_modes_and_refuses_overlapping_ranges() {
         sticks,
         [mappings::StickMode::sectors(), mappings::StickMode::Linear]
     );
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mut keys = vec![Down; 8];
     keys.push(Enter);
     keys.extend(vec![Down; 6]);
@@ -13130,7 +13216,7 @@ fn xbox_tuning_sets_stick_modes_and_refuses_overlapping_ranges() {
         "{:?}",
         ui.screens.last()
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     assert!(
         ui.screens
             .iter()
@@ -13347,12 +13433,12 @@ fn profiles_export_and_import_through_settings() {
         "vibeconsole-profile-v1\nprofile\tX\t../x\t0\n",
     )
     .unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let screens = profiles(2, vec![Enter, Enter]); // Import a profile file
     assert!(screens.iter().any(
         |s| s.contains("Not saved: validation: Bad.profile:") && s.contains("nothing imported")
     ));
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -13897,6 +13983,7 @@ fn a_new_sequence_step_is_saved_as_a_new_prompt_without_overwriting() {
         vec![Enter],
     ]
     .concat();
+    let before = config_folder(&path);
     let (result, _) = run(keys, &Action::PromptSequence(vec![plan.clone()]));
     let new = Action::PromptOwn {
         file: "follow-up".into(),
@@ -13908,7 +13995,7 @@ fn a_new_sequence_step_is_saved_as_a_new_prompt_without_overwriting() {
         result,
         Some(Action::PromptSequence(vec![plan.clone(), new.clone()]))
     );
-    assert!(!prompts.join("follow-up").exists(), "nothing saved yet");
+    assert_unchanged(&config_folder(&path), &before, "nothing saved yet");
     // A taken or bad name is refused with the reason, and no step is added.
     for name in ["plan", "../escape"] {
         let keys = [
@@ -14282,10 +14369,10 @@ fn agent_apps_are_listed_first_as_launchers() {
         crate::actions::Action::AppToggleQuit(local("com.t3tools.T3Code.desktop"))
     );
 
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let (_, screens) = pick(4, &[Escape, Escape, Escape, Escape]); // dismiss and back out
     assert!(screens.contains("herdr not installed"), "{screens}");
-    assert_eq!(config_bytes(&path), before, "nothing saved");
+    assert_unchanged(&config_folder(&path), &before, "nothing saved");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -14400,7 +14487,7 @@ fn the_hard_press_meter_shows_hits_and_suggests_a_level() {
     assert_eq!(config.hard_level(), 75);
 
     // Full Level on: every hit 127, no suggestion, the button named; Esc saves nothing.
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mut ui = Script {
         keys: [Escape].into(),
         hits: [127, 127, 127].into(),
@@ -14412,7 +14499,7 @@ fn the_hard_press_meter_shows_hits_and_suggests_a_level() {
         meter.contains("Full Level") && !meter.contains("Suggested"),
         "{meter}"
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -14424,11 +14511,11 @@ fn hard_press_meter_requires_the_selected_midi_device_to_be_active() {
     config.midi_devices = vec!["Other MIDI".into()];
     config.midi_active = Some("Other MIDI".into());
     mappings::save_config(&path, &config).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
 
     let error = hard_level_menu(&mut ui, &path).unwrap_err();
     assert!(error.to_string().contains("restart VibeConsole"));
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     assert!(!ui.detecting);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -14654,7 +14741,7 @@ fn replacing_a_pads_tap_names_its_hold_in_the_family_title() {
     hold.behavior = mappings::Behavior::Trigger;
     mappings::save(&path, &[tap, hold]).unwrap();
     let mut current = mappings::load(&path).unwrap();
-    let saved = current.clone();
+    let saved = config_folder(&path);
     // Learn › Replace › leave the family list and Learn.
     let mut ui = Script {
         keys: [Enter, Down, Enter, Escape, Escape].into(),
@@ -14669,7 +14756,7 @@ fn replacing_a_pads_tap_names_its_hold_in_the_family_title() {
         "{}",
         ui.screens.join("\n---\n")
     );
-    assert_eq!(mappings::load(&path).unwrap(), saved, "nothing saved");
+    assert_unchanged(&config_folder(&path), &saved, "nothing saved");
     // A pad with neither: "Action family" as today.
     mappings::save(&path, &[]).unwrap();
     let mut current = Vec::new();
@@ -15128,7 +15215,7 @@ fn saving_a_held_step_offers_to_hold_every_pad_that_runs_it() {
         ]
         .concat()
     };
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
 
     // Cancel: nothing changes.
     let mut ui = Script {
@@ -15137,7 +15224,7 @@ fn saving_a_held_step_offers_to_hold_every_pad_that_runs_it() {
     };
     save_step_sequence(&mut ui, &path, &held).unwrap();
     assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     let asked = (ui.screens.iter())
         .find(|s| s.contains("Hold every pad that runs it"))
         .unwrap();
@@ -15161,7 +15248,7 @@ fn saving_a_held_step_offers_to_hold_every_pad_that_runs_it() {
     for file in vibeconsole_core::config::FILES {
         let _ = std::fs::remove_dir(path.with_file_name(format!("{file}.tmp")));
     }
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
 
     // Yes: both listed, the sequence and both pads saved held, keys released.
     let mut ui = Script {
@@ -15244,7 +15331,7 @@ fn value_knob_writes_only_inside_home() {
         rows: Some(40), // every family on one screen (ticket 182)
         ..Default::default()
     };
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mut ui = script(&outside.join("value").to_string_lossy());
     // Up to decimals, then Not saved › Back, and leave the family menu and Configure.
     ui.keys = [
@@ -15264,7 +15351,11 @@ fn value_knob_writes_only_inside_home() {
         screens.contains("Not saved") && screens.contains("outside your home folder"),
         "{screens}"
     );
-    assert_eq!(config_bytes(&path), before, "the last valid config stays");
+    assert_unchanged(
+        &config_folder(&path),
+        &before,
+        "the last valid config stays",
+    );
 
     let inside = home.join("value").to_string_lossy().into_owned();
     let mut ui = script(&inside);
@@ -16108,14 +16199,14 @@ fn presets_save_load_and_refuse_bad_files() {
     presets(vec![Enter, Enter, Enter]); // Work.preset -> Load it -> Back
     assert_eq!(mappings::load(&path).unwrap(), [a]);
     std::fs::write(dir.join("presets/Bad.preset"), "not a config").unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let screens = presets(vec![Enter, Enter, Enter]); // Bad.preset -> Load -> Back
     assert!(
         screens
             .iter()
             .any(|s| s.contains("Bad.preset") && s.contains("nothing loaded"))
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     // Presets have no history: replacing or deleting one asks first, Cancel first.
     let work = dir.join("presets/Work.preset");
     let kept = std::fs::read(&work).unwrap();
@@ -16240,10 +16331,10 @@ fn program_and_all_programs_presets() {
 
     // A "program preset" holding two programs is refused whole.
     std::fs::write(dir.join("presets/Two.program-preset"), saved_text(&path)).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let screens = presets(vec![Down, Down, Enter, Enter, Enter]); // Two -> Load -> Back
     assert!(screens.contains("nothing loaded"), "{screens}");
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -16300,21 +16391,21 @@ fn claude_profiles_are_reviewed_and_bad_replies_save_nothing() {
         assert!(ui.keys.is_empty());
         ui.screens
     };
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let screens = ask(reply.replace("Ctrl+T", "Ctrl+Nope"), vec![Enter]);
     assert!(
         screens
             .iter()
             .any(|s| s.contains("Claude's profile:") && s.contains("nothing saved"))
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     let screens = ask(reply.clone(), vec![Enter]); // Cancel
     assert!(
         screens
             .iter()
             .any(|s| s.starts_with("Claude suggests profile Firefox"))
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     // v7.7 ticket 147: a terminal command from Claude is refused by name; nothing saved.
     let mut command = profile.clone();
     command.mappings = vec![
@@ -16335,7 +16426,7 @@ fn claude_profiles_are_reviewed_and_bad_replies_save_nothing() {
         ),
         "{screens:?}"
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     ask(reply, vec![Down, Enter]); // Save this profile
     assert_eq!(mappings::load_config(&path).unwrap().profiles, [profile]);
     std::fs::remove_dir_all(dir).unwrap();
@@ -16624,7 +16715,7 @@ fn knob_piano_and_joystick_configuration_save_and_failures_name_their_stage() {
     assert!(!ui.screens.iter().any(|s| s.starts_with("Status feedback")));
 
     // Failures name their stage and leave the file byte-for-byte unchanged.
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mut ui = Script {
         keys: [Down, Down, Enter].into(),
         ..Default::default()
@@ -16639,7 +16730,7 @@ fn knob_piano_and_joystick_configuration_save_and_failures_name_their_stage() {
     config.mappings.retain(|m| m.input != Input::Piano);
     mappings::save_config(&path, &config).unwrap();
     current = config.mappings.clone();
-    let before_piano = config_bytes(&path);
+    let before_piano = config_folder(&path);
     let mut ui = Script {
         keys: [Down, Enter, Enter, Escape].into(), // learn piano -> Back -> leave
         pads: [Control::note(1, 62).unwrap()].into(),
@@ -16653,7 +16744,7 @@ fn knob_piano_and_joystick_configuration_save_and_failures_name_their_stage() {
                 && s.contains("feedback comes from the idle settings"))
     );
     assert!(!ui.screens.iter().any(|s| s.starts_with("Action family"))); // refused before any choice
-    assert_eq!(config_bytes(&path), before_piano);
+    assert_unchanged(&config_folder(&path), &before_piano, "the config folder");
     block_saves(&path);
     let mut ui = Script {
         keys: [Down, Down, Enter, Down, Enter, Enter, Enter, Enter, Enter].into(),
@@ -16669,7 +16760,7 @@ fn knob_piano_and_joystick_configuration_save_and_failures_name_their_stage() {
         .unwrap_err()
         .to_string();
     assert!(error.starts_with("file I/O: "), "{error}");
-    assert_eq!(config_bytes(&path), before_piano);
+    assert_unchanged(&config_folder(&path), &before_piano, "the config folder");
     assert_ne!(before, before_piano);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -16713,7 +16804,7 @@ fn learning_an_assigned_pad_warns_and_cancel_changes_nothing() {
     let a = Control::from_note(10, 36).unwrap();
     let mut current = vec![Mapping::new(a, "Shift", "hold").unwrap()];
     mappings::save(&path, &current).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mut ui = Script {
         keys: [Enter, Enter, Escape].into(), // learn A -> Cancel (default) -> leave
         pads: [a].into(),
@@ -16727,7 +16818,7 @@ fn learning_an_assigned_pad_warns_and_cancel_changes_nothing() {
         .expect("warning shown");
     assert!(warning.contains("Shift") && warning.contains("> Cancel"));
     assert!(!ui.screens.iter().any(|s| s.starts_with("Action family")));
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     assert_eq!(current[0].keys, ["Shift"]);
     // Replace: Down to Replace, then shortcut Ctrl, hold, no feedback, pressed, save and finish.
     // The key picker starts with saved Shift selected: add Ctrl, drop Shift.
@@ -16811,7 +16902,7 @@ fn pad_prompt_and_sequence_prompt_step_save() {
         &ui.screens[screens..]
     );
     mappings::save_config(&path, &saved).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     block_saves(&path);
     ui.keys = [
         Enter, Down, Down, Down, Enter, Enter, Enter, Enter, Enter, Enter, Enter, Enter,
@@ -16822,7 +16913,7 @@ fn pad_prompt_and_sequence_prompt_step_save() {
         .unwrap_err()
         .to_string();
     assert!(error.starts_with("file I/O: "), "{error}");
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -17982,7 +18073,7 @@ fn a_saved_sequence_rename_follows_its_pads() {
         ..mappings::Config::default()
     };
     mappings::save_config(&path, &config).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mut keys = vec![Enter, Down, Enter]; // notes -> Rename
     keys.extend(vec![Backspace; 5]);
     keys.extend("daily".bytes().map(Character));
@@ -17992,7 +18083,7 @@ fn a_saved_sequence_rename_follows_its_pads() {
         ..Default::default()
     };
     saved_sequences_menu(&mut ui, &path).unwrap();
-    assert_ne!(config_bytes(&path), before, "the rename saved");
+    assert_ne!(config_folder(&path), before, "the rename saved");
     let saved = mappings::load_config(&path).unwrap();
     assert_eq!(saved.sequences[0].0, "daily");
     assert_eq!(
@@ -18046,7 +18137,7 @@ fn deleting_a_saved_sequence_in_use_lists_asks_and_clears_every_use() {
         mappings: vec![map(pad(38), 0, run())],
     });
     mappings::save_config(&path, &config).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     // notes -> Delete -> Cancel; notes -> Delete -> Delete (fails, read-only folder) -> Back.
     let delete = [Enter, Down, Down, Enter, Down, Enter];
     let mut keys = vec![Enter, Down, Down, Enter, Enter];
@@ -18074,10 +18165,10 @@ fn deleting_a_saved_sequence_in_use_lists_asks_and_clears_every_use() {
         shown(&ui, "Not saved: file I/O: cannot save"),
         "the failed save names its stage (the writer's own, v7.9 ticket 206)"
     );
-    assert_eq!(
-        config_bytes(&path),
-        before,
-        "Cancel and the failed save change nothing"
+    assert_unchanged(
+        &config_folder(&path),
+        &before,
+        "Cancel and the failed save change nothing",
     );
     assert_eq!(ui.applied, 0);
     // Yes clears every use and removes the sequence in one save.
@@ -18169,7 +18260,7 @@ fn delete_lists_akai_pads_by_name_on_a_verified_program() {
         ..mappings::Config::default()
     };
     mappings::save_config(&presets.join("Stream.preset"), &stream).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     // notes -> Delete -> Cancel -> Back.
     let mut ui = Script {
         keys: [Enter, Down, Down, Enter, Enter, Escape].into(),
@@ -18190,7 +18281,7 @@ fn delete_lists_akai_pads_by_name_on_a_verified_program() {
     );
     assert!(used.contains("Program 2 Bank A Pad 3 step 1"), "{used}");
     assert!(!used.contains("unverified"), "{used}");
-    assert_eq!(config_bytes(&path), before, "Cancel changes nothing");
+    assert_unchanged(&config_folder(&path), &before, "Cancel changes nothing");
     // v7.9 ticket 310: with no verified program the label stays honest and keeps the hold.
     let mut ui = Script {
         keys: [Enter, Down, Down, Enter, Enter, Escape].into(),
@@ -18204,7 +18295,7 @@ fn delete_lists_akai_pads_by_name_on_a_verified_program() {
         hold.channel, hold.id
     );
     assert!(used.contains(&hold), "{hold}: {used}");
-    assert_eq!(config_bytes(&path), before, "Cancel changes nothing");
+    assert_unchanged(&config_folder(&path), &before, "Cancel changes nothing");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -19142,15 +19233,7 @@ fn a_failed_flow_step_leaves_keys_released_and_says_what_to_do_by_hand() {
         let (dir, mut ui, _ran, [_, _, _, shift]) = configure_session("flow-failed-step");
         ui.terminal_run = true;
         ui.dictation.set_marker(dir.join("flow-note"));
-        let saved = |dir: &Path| {
-            let mut files = std::fs::read_dir(dir).unwrap();
-            let mut files = (files.by_ref().flatten())
-                .filter(|f| f.file_name() != "flow-note")
-                .map(|f| (f.file_name(), std::fs::read(f.path()).unwrap()))
-                .collect::<Vec<_>>();
-            files.sort();
-            files
-        };
+        let saved = |dir: &Path| Folder::of(dir).without("flow-note");
         let before = saved(&dir);
         ui.actions = crate::actions::Dispatcher::with(move |_, _, cancelled| {
             let limit = Duration::from_millis(1);
@@ -19190,7 +19273,7 @@ fn a_failed_flow_step_leaves_keys_released_and_says_what_to_do_by_hand() {
             ui.error
         );
         // v9 ticket 05: nothing saved; doctor's note says what the screen said.
-        assert_eq!(saved(&dir), before, "{why}");
+        assert_unchanged(&saved(&dir), &before, why);
         let note = ui.dictation.note().unwrap();
         assert!(ui.error.contains(&note), "{why}: {note}");
         // A retry that works clears it.
@@ -20120,18 +20203,11 @@ fn the_flow_button_fires_once_after_a_whole_hold_and_never_on_a_short_press() {
 #[test]
 fn the_status_refresh_reads_prompts_and_creates_no_folder() {
     let (dir, mut ui, _, _) = configure_session("status-refresh-prompts");
-    let entries = |dir: &Path| {
-        let mut all = (std::fs::read_dir(dir).unwrap().flatten())
-            .map(|f| f.file_name())
-            .collect::<Vec<_>>();
-        all.sort();
-        all
-    };
-    let before = entries(&dir);
+    let before = Folder::of(&dir);
     ui.status_at = Instant::now().checked_sub(STATUS_EVERY).unwrap();
     ui.tick().unwrap();
     assert!(ui.status_at.elapsed() < STATUS_EVERY, "the refresh ran");
-    assert_eq!(entries(&dir), before, "nothing created");
+    assert_unchanged(&Folder::of(&dir), &before, "nothing created");
     assert!(ui.prompt_names.is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -20153,14 +20229,7 @@ fn dictation_health_shows_every_field_and_changes_nothing() {
             "Problem · Shortcut clash: Ctrl+Space is also Dictation (anomaly.hex); change one of them".into(),
         ]
     });
-    let files = |dir: &Path| {
-        let mut all = (std::fs::read_dir(dir).unwrap().flatten())
-            .map(|f| (f.file_name(), std::fs::read(f.path()).unwrap_or_default()))
-            .collect::<Vec<_>>();
-        all.sort();
-        all
-    };
-    let before = files(&dir);
+    let before = Folder::of(&dir);
     for (width, height) in [(60, 24), (120, 30)] {
         // Up through every row (a narrow screen scrolls), Refresh on a line, then Back.
         let mut steps = (0..16).map(|_| Step::Key(Up)).collect::<Vec<_>>();
@@ -20201,20 +20270,8 @@ fn dictation_health_shows_every_field_and_changes_nothing() {
             rows.join("\n")
         );
     }
-    // CI (21 Dec 2026) failed here once, its bytes cut off: say which file and how.
-    let after = files(&dir);
-    let text = |all: &[(std::ffi::OsString, Vec<u8>)]| {
-        (all.iter())
-            .map(|(n, b)| format!("{}:\n{}", n.to_string_lossy(), String::from_utf8_lossy(b)))
-            .collect::<Vec<_>>()
-    };
-    let changed = (text(&after).into_iter())
-        .filter(|f| !text(&before).contains(f))
-        .collect::<Vec<_>>();
-    assert!(
-        changed.is_empty() && after.len() == before.len(),
-        "nothing saved: {changed:#?}"
-    );
+    // CI (21 Dec 2026) failed here once, its bytes cut off: say which entry and how.
+    assert_unchanged(&Folder::of(&dir), &before, "nothing saved");
     assert!(
         ran.try_iter().next().is_none() && !ui.dictation.pending(),
         "nothing started"
@@ -20559,7 +20616,7 @@ fn saving_an_orca_agent_checks_its_folder_with_orca() {
     config.agents.clear();
     config.agent_dir = Some(documents.clone());
     mappings::save_config(&path, &config).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let save = |run_error: Option<&str>, notice: bool| {
         let mut keys = vec![Enter]; // Add agent
         keys.extend(typed("orca-claude"));
@@ -20603,7 +20660,7 @@ fn saving_an_orca_agent_checks_its_folder_with_orca() {
             )),
             "{screens}"
         );
-    assert_eq!(config_bytes(&path), before, "nothing saved");
+    assert_unchanged(&config_folder(&path), &before, "nothing saved");
     // Orca not answering (killed after 3 s): saved, and the folder named as not checked.
     let screens = save(Some("timeout: "), true);
     assert!(
@@ -20695,7 +20752,7 @@ fn agents_tab_marks_orca_agents_whose_folder_orca_refuses() {
     assert!(!row(&shown, "on-docs").contains(mark), "{shown:?}");
     assert!(row(&shown, "docs-too").contains(mark), "{shown:?}");
     mappings::save_config(&path, &config).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     // Orca not answering, on the next visit: no mark, and the list says so.
     ui.tab = 1;
     ui.read_view(None);
@@ -20715,7 +20772,7 @@ fn agents_tab_marks_orca_agents_whose_folder_orca_refuses() {
         "all folders are asked about even when none answer"
     );
     // The check saves nothing.
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -20732,7 +20789,7 @@ fn agents_tab_checks_slow_orca_folders_with_one_deadline() {
         config.agents.push(agent);
     }
     mappings::save_config(&path, &config).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mark = "⚠ folder isn't an Orca workspace";
 
     for (third_delay, max_elapsed) in [(2, 3), (5, 4)] {
@@ -20778,7 +20835,7 @@ fn agents_tab_checks_slow_orca_folders_with_one_deadline() {
             "{shown:?}"
         );
         assert_eq!(ui.script.as_ref().unwrap().ran.len(), folders.len());
-        assert_eq!(config_bytes(&path), before);
+        assert_unchanged(&config_folder(&path), &before, "the config folder");
         eprintln!("Third Orca reply delayed {third_delay}s, Agents rows ready after {elapsed:?}");
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -20809,7 +20866,7 @@ fn agents_sublist_marks_refused_orca_folders_and_rechecks_after_an_edit() {
         config.agents.push(agent);
     }
     mappings::save_config(&path, &config).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mark = "⚠ folder isn't an Orca workspace";
     let marked = |screen: &str, name: &str| {
         let row = screen
@@ -20834,7 +20891,7 @@ fn agents_sublist_marks_refused_orca_folders_and_rechecks_after_an_edit() {
     assert!(!marked(last, "on-proj"), "{last}");
     assert!(!last.contains("weren't checked"), "{last}");
     assert_eq!(ui.ran, [show(&documents), show(&project)]);
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
 
     // An incomplete check keeps confirmed warnings and leaves unanswered folders unmarked.
     ui.keys = [Escape].into();
@@ -20844,7 +20901,7 @@ fn agents_sublist_marks_refused_orca_folders_and_rechecks_after_an_edit() {
     assert!(last.contains("Orca folders weren't checked"), "{last}");
     assert!(marked(last, "on-docs"), "{last}");
     assert!(!marked(last, "on-proj"), "{last}");
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
 
     // Edit on-docs, confirm the existing name, host and kind, then save a valid folder.
     ui.keys = [&[Enter; 5][..], &typed(&work), &[Enter, Enter, Escape]]
@@ -20897,7 +20954,7 @@ fn a_refused_orca_folder_offers_orcas_workspace_folders() {
     let local = mappings::Agent::new("local-codex", "codex", "local-codex").unwrap();
     config.agents = vec![codex, local];
     mappings::save_config(&path, &config).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     // Orca's real `worktree list --json` shape (read 4 Dec 2026), trimmed to a few fields.
     let row = |path: &str, main: bool| {
         format!(
@@ -20959,7 +21016,7 @@ fn a_refused_orca_folder_offers_orcas_workspace_folders() {
         !offer.contains(".git") && !offer.contains("/home/nobody"),
         "{offer}"
     );
-    assert_eq!(config_bytes(&path), before, "Back saves nothing");
+    assert_unchanged(&config_folder(&path), &before, "Back saves nothing");
     // Picking the second folder saves the agent with it, after Orca was asked again.
     let (_, ran) = save(&add, &[Down, Enter], Some(&list));
     assert_eq!(
@@ -20978,6 +21035,7 @@ fn a_refused_orca_folder_offers_orcas_workspace_folders() {
         (3, mappings::Host::Orca, Some(other.as_str()))
     );
     mappings::save_config(&path, &config).unwrap();
+    let before = config_folder(&path);
     // The saved name of an agent being renamed is left off its own folder.
     let mut edit = vec![Enter, Enter];
     edit.extend(std::iter::repeat_n(Backspace, "orca-codex".len()));
@@ -20993,7 +21051,7 @@ fn a_refused_orca_folder_offers_orcas_workspace_folders() {
         offer.contains(&other) && !offer.contains("used by"),
         "{offer}"
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
 
     // Orca not listing its folders: the refusal as before, with only Back.
     let (screens, _) = save(&add, &[Enter], None);
@@ -21003,7 +21061,7 @@ fn a_refused_orca_folder_offers_orcas_workspace_folders() {
         )),
         "{screens}"
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -21027,7 +21085,6 @@ fn piano_with_idle_feedback_is_refused_at_every_config_entry() {
         ..mappings::Config::default()
     };
     mappings::save_config(&live, &good).unwrap();
-    let saved = config_bytes(&live);
 
     let mut preset: Value = serde_json::from_str(&config::preset_text(&good).unwrap()).unwrap();
     let devices = &mut preset["files"]["devices.json"];
@@ -21038,6 +21095,7 @@ fn piano_with_idle_feedback_is_refused_at_every_config_entry() {
     fs::create_dir_all(&history).unwrap();
     fs::write(history.join("1.json"), snapshot.to_string()).unwrap();
     let entries = mappings::history(&live);
+    let saved = config_folder(&live);
 
     for file in config::FILES {
         fs::write(
@@ -21059,10 +21117,10 @@ fn piano_with_idle_feedback_is_refused_at_every_config_entry() {
             error.contains("piano context must leave musical feedback unchanged"),
             "{entry}: {error}"
         );
-        assert_eq!(config_bytes(&live), saved, "{entry}");
+        assert_unchanged(&config_folder(&live), &saved, entry);
         assert_eq!(mappings::history(&live), entries, "{entry}");
     };
-    let candidate_bytes = config_bytes(&candidate);
+    let candidate_bytes = config_folder(&candidate);
     for (entry, path) in [
         ("JSON", &candidate),
         ("preset", &preset_file),
@@ -21070,7 +21128,11 @@ fn piano_with_idle_feedback_is_refused_at_every_config_entry() {
     ] {
         refused(entry, mappings::load_config(path).unwrap_err().to_string());
     }
-    assert_eq!(config_bytes(&candidate), candidate_bytes);
+    assert_unchanged(
+        &config_folder(&candidate),
+        &candidate_bytes,
+        "the config folder",
+    );
     assert_eq!(fs::read_to_string(&legacy).unwrap(), old);
     assert!(
         config::FILES
@@ -21104,7 +21166,7 @@ fn history_checks_an_orca_folder_before_restoring_a_setup() {
     old.agents.push(agent);
     mappings::save_config(&path, &old).unwrap();
     mappings::save_config(&path, &current).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let history = mappings::history(&path);
     let mut ui = Script {
         keys: [Enter].into(),
@@ -21119,7 +21181,7 @@ fn history_checks_an_orca_folder_before_restoring_a_setup() {
         "{error}"
     );
     assert_eq!(ui.argv[0][7], format!("path:{documents}"));
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     assert_eq!(mappings::history(&path), history);
 
     let project = dir.join("project");
@@ -21133,7 +21195,11 @@ fn history_checks_an_orca_folder_before_restoring_a_setup() {
     ui.keys = [Escape].into(); // Undo opens the picker directly.
     assert!(undo_last(&mut ui, &path).unwrap().is_none());
     assert!(ui.keys.is_empty());
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(
+        &config_folder(&path).without("project"),
+        &before,
+        "the config folder",
+    );
     assert_eq!(mappings::history(&path), history);
 
     ui.keys = [Enter, Enter].into(); // Restore, then dismiss the unchecked-folder notice.
@@ -21190,7 +21256,7 @@ fn settings_save_directory_flow_and_variables_and_refuse_bad_input() {
         keys: keys.into(),
         ..Default::default()
     };
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     settings_menu(&mut ui, &path).unwrap();
     assert!(ui.keys.is_empty());
     let notes = ui
@@ -21199,7 +21265,7 @@ fn settings_save_directory_flow_and_variables_and_refuse_bad_input() {
         .filter(|s| s.starts_with("Not saved:"))
         .count();
     assert!(notes >= 3, "{notes}");
-    assert!(refused > 0 && !before.is_empty());
+    assert!(refused > 0 && !before.0.is_empty());
     let config = mappings::load_config(&path).unwrap();
     assert_eq!(config.agent_dir.as_deref(), Some(work.as_str()));
     assert!(!config.start_flow);
@@ -24777,7 +24843,6 @@ fn a_flow_shortcut_the_desktop_cant_bind_is_explained_before_saving() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mappings.tsv");
-    let file = dir.join("settings.json");
     let unknown = || Shortcuts::Unknown("the session type isn't known".into());
     // Records `keys` over a saved Alt+Space, then presses `then` in what follows.
     let record = |desktop: Shortcuts, app, keys: &[&str], then: &[Key]| {
@@ -24785,7 +24850,7 @@ fn a_flow_shortcut_the_desktop_cant_bind_is_explained_before_saving() {
         config.dictation = app;
         config.flow_shortcut = vec!["Alt".into(), "Space".into()];
         mappings::save_config(&path, &config).unwrap();
-        let before = std::fs::read(&file).unwrap();
+        let before = config_folder(&path);
         let mut ui = Script {
             flow_shortcuts: Some(desktop),
             keys: [&[Enter, Down, Enter, Enter], then].concat().into(),
@@ -24797,7 +24862,7 @@ fn a_flow_shortcut_the_desktop_cant_bind_is_explained_before_saving() {
         };
         setting(&mut ui, &path, 16).unwrap();
         assert!(ui.keys.is_empty(), "{keys:?}: a screen was missing");
-        let same = std::fs::read(&file).unwrap() == before;
+        let same = config_folder(&path) == before;
         let saved = mappings::load_config(&path)
             .unwrap()
             .flow_shortcut
@@ -26445,13 +26510,13 @@ fn own_colour_is_red_green_blue_or_a_hex_code() {
     };
     let lights = || std::fs::read(dir.join("lights.json")).unwrap_or_default();
 
-    // Esc at Green: nothing saved, the file as it was.
-    let before = lights();
+    // Esc at Green: nothing saved, the folder as it was.
+    let before = config_folder(&path);
     let mut keys = to_colour(5);
     keys.extend(typed("10"));
     keys.extend([Escape, Escape]);
     run(keys);
-    assert_eq!(lights(), before, "Esc partway saves nothing");
+    assert_unchanged(&config_folder(&path), &before, "Esc partway saves nothing");
 
     let mut keys = to_colour(5);
     for wrong in ["256", "-1", "ab"] {
@@ -27714,29 +27779,9 @@ fn a_failed_use_up_leaves_everything_as_it_was() {
         std::thread::sleep(Duration::from_millis(50));
         ui.take_results();
     };
-    // Everything a use-up touches: the prompt, the saved config's files, Done's tree.
-    let snapshot = || {
-        let mut done = Vec::new();
-        let mut stack = vec![prompts.join("done")];
-        while let Some(at) = stack.pop() {
-            for entry in std::fs::read_dir(&at).unwrap() {
-                let entry = entry.unwrap().path();
-                if entry.is_dir() {
-                    stack.push(entry.clone());
-                }
-                done.push(entry);
-            }
-        }
-        done.sort();
-        let files = vibeconsole_core::config::FILES.map(|f| std::fs::read(dir.join(f)).ok());
-        // Undo steps too: a failure leaves none for what never happened.
-        let mut history = (std::fs::read_dir(dir.join("history")).into_iter().flatten())
-            .map(|e| e.unwrap().path())
-            .collect::<Vec<_>>();
-        history.sort();
-        let prompt = std::fs::read(prompts.join("fix-bug")).ok();
-        (prompt, files, done, history)
-    };
+    // Everything a use-up touches: the prompt, the saved config's files, Done's tree and
+    // undo steps (a failure leaves none for what never happened).
+    let snapshot = || Folder::of(&dir);
     let before = snapshot();
     let mode = |at: &Path, mode| {
         std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode)).unwrap()
@@ -27765,7 +27810,15 @@ fn a_failed_use_up_leaves_everything_as_it_was() {
             "{stage}: {}",
             ui.error
         );
-        assert!(before == snapshot(), "{stage}: everything as it was");
+        // ponytail: the rolled-back save leaves its empty `history/` folder (found by ticket
+        // 52); only that empty folder is let through, any step inside it still shows.
+        let mut after = snapshot();
+        if !before.0.contains_key(Path::new("history"))
+            && after.0.get(Path::new("history")) == Some(&None)
+        {
+            after.0.remove(Path::new("history"));
+        }
+        assert_unchanged(&after, &before, &format!("{stage}: everything as it was"));
         let saved = mappings::load_config(&path).unwrap();
         assert_eq!(saved.single_use, ["fix-bug"], "{stage}");
         assert_eq!(saved.mappings.len(), 1, "{stage}: its pad stays");
@@ -28108,7 +28161,7 @@ fn single_use_switches_on_and_off_from_a_prompts_menu() {
     assert!(!shown.contains("moves to Done"), "{shown}");
     assert!(shown.contains("Single use · off"), "{shown}");
     // A failed save (read-only folder) keeps the file and the flag off, and says so.
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     ui.keys = [&[Enter][..], &switch, &[Enter, Escape, Escape]]
         .concat()
         .into();
@@ -28117,7 +28170,7 @@ fn single_use_switches_on_and_off_from_a_prompts_menu() {
     unblock_config_saves(&path);
     ran.unwrap();
     assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     assert!(
         ui.screens
             .iter()
@@ -28148,7 +28201,7 @@ fn single_use_refuses_a_gone_prompt_and_keeps_another_writers_save() {
     let switch = [Enter, Down, Down, Down, Enter];
 
     let gone = prompt.clone();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let mut ui = Script {
         keys: [&switch[..], &[Enter, Escape]].concat().into(),
         change: Some((4, Box::new(move || std::fs::remove_file(gone).unwrap()))),
@@ -28162,7 +28215,9 @@ fn single_use_refuses_a_gone_prompt_and_keeps_another_writers_save() {
         "{:?}",
         ui.screens.last()
     );
-    assert_eq!(config_bytes(&path), before, "config unchanged");
+    // The prompt itself went by the test's own hand, the other writer's.
+    let after = config_folder(&path).without("prompts/plan");
+    assert_unchanged(&after, &before.without("prompts/plan"), "config unchanged");
 
     std::fs::write(&prompt, "Plan it.\n").unwrap();
     let other = path.clone();
@@ -28246,7 +28301,7 @@ fn single_use_switches_on_a_prompts_edit_page() {
     assert_eq!(once(), ["plan"]);
 
     // A failed config save (read-only folder) keeps the text and the flag, and says so.
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     ui.keys = [
         &edit[..],
         &[Character(b'?'), CtrlT, CtrlS, Enter, Escape, Escape],
@@ -28264,7 +28319,7 @@ fn single_use_switches_on_a_prompts_edit_page() {
         "{:?}",
         ui.screens.last()
     );
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     assert_eq!(text(), "Plan it.\n!");
     assert!(!dir.join("prompts/.plan.edit").exists(), "no scratch left");
     std::fs::remove_dir_all(dir).unwrap();
@@ -28421,7 +28476,7 @@ fn deleting_a_prompt_in_use_lists_asks_and_clears_every_use() {
     });
     config.sequences = vec![("notes".into(), vec![send("review"), send("plan")])];
     mappings::save_config(&path, &config).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     // review -> Delete -> Cancel; review -> Delete -> Delete (fails, read-only folder) -> Back.
     let delete = [Enter, Down, Down, Enter, Down, Enter];
     let mut keys = vec![Enter, Down, Down, Enter, Enter, Escape];
@@ -28449,10 +28504,10 @@ fn deleting_a_prompt_in_use_lists_asks_and_clears_every_use() {
         shown(&ui, "Not saved: file I/O: cannot save"),
         "the failed save names its stage (the writer's own, v7.9 ticket 206)"
     );
-    assert_eq!(
-        config_bytes(&path),
-        before,
-        "Cancel and the failed save change nothing"
+    assert_unchanged(
+        &config_folder(&path),
+        &before,
+        "Cancel and the failed save change nothing",
     );
     assert!(prompts.join("review").exists());
     assert_eq!(ui.applied, 0);
@@ -28715,7 +28770,7 @@ fn deleting_a_saved_step_sequence_lists_asks_and_removes_its_steps() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mappings.tsv");
     mappings::save_config(&path, &step_sequence_config()).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let delete = [Enter, Down, Down, Enter]; // greet › Delete
     let mut keys = vec![Down; 4];
     keys.push(Enter);
@@ -28747,7 +28802,7 @@ fn deleting_a_saved_step_sequence_lists_asks_and_removes_its_steps() {
     }
     assert_eq!(ui.applied, 1, "Cancel changed nothing; Delete applied once");
     let saved = mappings::load_config(&path).unwrap();
-    assert_ne!(config_bytes(&path), before);
+    assert_ne!(config_folder(&path), before);
     assert_eq!(
         saved.step_sequences,
         vec![("morning".to_string(), vec![Step::Wait(200)])]
@@ -28864,7 +28919,7 @@ fn prompt_sequence_rows_count_the_uses_listed_by_delete() {
         )],
     }];
     mappings::save_config(&path, &config).unwrap();
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     ui.tab = 3; // 4 Prompts
     ui.read_view(None);
     let rows = |ui: &Terminal| {
@@ -28899,7 +28954,7 @@ fn prompt_sequence_rows_count_the_uses_listed_by_delete() {
     for usage in ["Note ch10 #37", "step 1, 2", "profile Orca:"] {
         assert!(confirm.contains(usage), "{confirm}");
     }
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
 
     config
         .step_sequences
@@ -28971,7 +29026,7 @@ fn renaming_or_deleting_a_prompt_sequence_follows_its_next_prompt_steps() {
         Action::Sequence(vec![next("standup"), Step::Wait(100)])
     );
     // Delete lists both steps; Cancel changes nothing.
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     let screens = run(vec![Down, Down, Enter, Enter]); // Delete, Cancel
     for used in [
         "step sequence daily (left with no steps, deleted)",
@@ -28979,7 +29034,7 @@ fn renaming_or_deleting_a_prompt_sequence_follows_its_next_prompt_steps() {
     ] {
         assert!(screens.contains(used), "{used}: {screens}");
     }
-    assert_eq!(config_bytes(&path), before, "Cancel changes nothing");
+    assert_unchanged(&config_folder(&path), &before, "Cancel changes nothing");
     run(vec![Down, Down, Enter, Down, Enter]); // Delete, Delete
     let saved = mappings::load_config(&path).unwrap();
     assert!(saved.sequences.is_empty() && saved.step_sequences.is_empty());
@@ -29069,7 +29124,7 @@ fn renaming_a_prompt_sequence_warns_about_presets_before_saving() {
     ];
     let contents = || files.map(|name| std::fs::read(presets.join(name)).unwrap());
     let before = contents();
-    let saved = config_bytes(&path);
+    let saved = config_folder(&path);
     let history = mappings::history(&path);
     let screens = rename(0, &[Enter]); // Cancel is selected by default.
     let warning = screens.last().unwrap();
@@ -29082,7 +29137,7 @@ fn renaming_a_prompt_sequence_warns_about_presets_before_saving() {
         assert!(warning.contains(expected), "{warning}");
     }
     assert!(!warning.contains("preset Other"), "{warning}");
-    assert_eq!(config_bytes(&path), saved);
+    assert_unchanged(&config_folder(&path), &saved, "the config folder");
     assert_eq!(mappings::history(&path), history);
     assert_eq!(contents(), before);
 
@@ -29093,7 +29148,7 @@ fn renaming_a_prompt_sequence_warns_about_presets_before_saving() {
     );
     assert_eq!(mappings::history(&path).len(), history.len() + 1);
     assert_eq!(contents(), before);
-    let renamed = config_bytes(&path);
+    let renamed = config_folder(&path);
     for (row, expected) in [
         (2, "sends the next prompt of notes"),
         (3, "uses saved sequence notes"),
@@ -29113,7 +29168,7 @@ fn renaming_a_prompt_sequence_warns_about_presets_before_saving() {
             "{:?}",
             ui.screens
         );
-        assert_eq!(config_bytes(&path), renamed);
+        assert_unchanged(&config_folder(&path), &renamed, "the config folder");
     }
     assert_eq!(contents(), before);
     std::fs::remove_dir_all(dir).unwrap();
@@ -29219,7 +29274,7 @@ fn deleting_a_prompt_with_12_uses_lists_every_one() {
     let config = mappings::load_config(&path).unwrap();
     let uses = mappings::uses_of(&config, None, &|a: &Action| *a == review);
     assert_eq!(uses.len(), 12);
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     // review › Delete › See every use (12), scrolled to its end › Back › Cancel › leave.
     let mut ui = Script {
         keys: [Enter, Down, Down, Enter, Down, Down, Enter].into(),
@@ -29233,7 +29288,7 @@ fn deleting_a_prompt_with_12_uses_lists_every_one() {
     for item in &uses {
         assert!(readable(&ui, item), "{item} in {:?}", ui.screens);
     }
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     assert!(prompts.join("review").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -29281,20 +29336,10 @@ fn deleting_a_prompt_lists_its_presets_in_see_every_use() {
         &|a: &Action| *a == review,
     );
     assert_eq!(uses.len(), 12);
-    let files = |dir: &Path| {
-        let mut files = (std::fs::read_dir(dir).into_iter().flatten())
-            .map(|e| {
-                let e = e.unwrap();
-                (e.file_name(), std::fs::read(e.path()).unwrap())
-            })
-            .collect::<Vec<_>>();
-        files.sort();
-        files
-    };
     // review › Delete › See every use (12), scrolled to its end › Back › Cancel › leave.
     // The list's pages, as one text.
     let see = || {
-        let before = (config_bytes(&path), files(&presets));
+        let before = config_folder(&path);
         let mut ui = Script {
             keys: [Enter, Down, Down, Enter, Down, Down, Enter].into(),
             ..Default::default()
@@ -29304,7 +29349,7 @@ fn deleting_a_prompt_lists_its_presets_in_see_every_use() {
         prompts_menu(&mut ui, &path).unwrap();
         assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
         assert!(readable(&ui, "See every use (12)"), "{:?}", ui.screens);
-        assert_eq!((config_bytes(&path), files(&presets)), before);
+        assert_unchanged(&config_folder(&path), &before, "Cancel saves nothing");
         assert!(prompts.join("review").exists());
         (ui.screens.iter())
             .filter(|s| s.contains("See every use:"))
@@ -29384,17 +29429,7 @@ fn deleting_an_unused_prompt_named_by_presets_offers_see_every_preset() {
         mappings::save_config(&presets.join(format!("{name}.preset")), &preset).unwrap();
     }
     std::fs::write(presets.join("Broken.preset"), "not a preset\n").unwrap();
-    let files = || {
-        let mut files = (std::fs::read_dir(&presets).unwrap())
-            .map(|e| {
-                let e = e.unwrap();
-                (e.file_name(), std::fs::read(e.path()).unwrap())
-            })
-            .collect::<Vec<_>>();
-        files.sort();
-        files
-    };
-    let before = (config_bytes(&path), files());
+    let before = config_folder(&path);
     // review › Delete › See every preset (7), scrolled to its end › Back › Cancel › leave.
     let mut ui = Script {
         keys: [Enter, Down, Down, Enter, Down, Down, Enter].into(),
@@ -29406,7 +29441,7 @@ fn deleting_an_unused_prompt_named_by_presets_offers_see_every_preset() {
     assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
     assert!(readable(&ui, "See every preset (7)"), "{:?}", ui.screens);
     assert!(!readable(&ui, "See every use"), "{:?}", ui.screens);
-    assert_eq!((config_bytes(&path), files()), before);
+    assert_unchanged(&config_folder(&path), &before, "Cancel saves nothing");
     assert!(prompts.join("review").exists());
     let listed = (ui.screens.iter())
         .filter(|s| s.contains("See every preset:"))
@@ -29460,7 +29495,7 @@ fn deleting_a_sound_combo_with_2_uses_lists_them_in_the_title() {
     let config = mappings::load_config(&path).unwrap();
     let uses = mappings::uses_of(&config, None, &|a: &Action| *a == headset);
     assert_eq!(uses.len(), 2);
-    let before = config_bytes(&path);
+    let before = config_folder(&path);
     // headset › Delete › Cancel › Back.
     let mut ui = Script {
         keys: [Enter, Down, Down, Enter, Enter, Down, Down, Down, Enter].into(),
@@ -29476,7 +29511,7 @@ fn deleting_a_sound_combo_with_2_uses_lists_them_in_the_title() {
         "{asked}"
     );
     assert!(!asked.contains("See every use"), "{asked}");
-    assert_eq!(config_bytes(&path), before);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -29512,18 +29547,7 @@ fn deleting_a_prompt_lists_presets_that_name_it_and_changes_none() {
     preset("Stream.preset", "review");
     preset("Other.program-preset", "plan");
     std::fs::write(presets.join("Broken.preset"), "not a preset\n").unwrap();
-    let files = |dir: &Path| {
-        let mut files = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| {
-                let e = e.unwrap();
-                (e.file_name(), std::fs::read(e.path()).unwrap())
-            })
-            .collect::<Vec<_>>();
-        files.sort();
-        files
-    };
-    let before = files(&presets);
+    let before = Folder::of(&presets);
     // review -> Delete -> Delete -> (back at the list) Esc.
     let mut ui = Script {
         keys: [Enter, Down, Down, Enter, Down, Enter, Escape].into(),
@@ -29553,7 +29577,7 @@ fn deleting_a_prompt_lists_presets_that_name_it_and_changes_none() {
         "a preset that doesn't name it: {asked}"
     );
     assert!(!prompts.join("review").exists(), "deleted all the same");
-    assert_eq!(files(&presets), before, "no preset changed");
+    assert_unchanged(&Folder::of(&presets), &before, "no preset changed");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -29624,18 +29648,7 @@ fn deleting_a_sequence_or_combo_lists_presets_that_use_it() {
     };
     mappings::save_config(&presets.join("Steps.preset"), &steps).unwrap();
     std::fs::write(presets.join("Broken.preset"), "not a preset\n").unwrap();
-    let files = |dir: &Path| {
-        let mut files = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| {
-                let e = e.unwrap();
-                (e.file_name(), std::fs::read(e.path()).unwrap())
-            })
-            .collect::<Vec<_>>();
-        files.sort();
-        files
-    };
-    let before = files(&presets);
+    let before = Folder::of(&presets);
     let asked = |ui: &Script, title: &str| {
         assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
         (ui.screens.iter())
@@ -29690,7 +29703,7 @@ fn deleting_a_sequence_or_combo_lists_presets_that_use_it() {
     let shown = asked(&ui, "Delete prompt review?");
     assert!(!shown.contains("preset Steps"), "{shown}");
     assert!(!prompts.join("review").exists());
-    assert_eq!(files(&presets), before, "no preset changed");
+    assert_unchanged(&Folder::of(&presets), &before, "no preset changed");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -30737,7 +30750,7 @@ fn dispatch_menu_errors_show_the_failing_stage() {
             play.steps.push_back(Step::Key(Key::Enter)); // Back on the error screen
         }
         ui.script = Some(play);
-        let before = config_bytes(&path);
+        let before = config_folder(&path);
         let result = dispatch_menu(&mut ui, &path, &mut current, command);
         let play = ui.script.take().unwrap();
         let screens = play.screens.join("\n");
@@ -30774,10 +30787,10 @@ fn dispatch_menu_errors_show_the_failing_stage() {
             }
         }
         assert!(play.steps.is_empty(), "command {command}: {screens}");
-        assert_eq!(
-            config_bytes(&path),
-            before,
-            "command {command} changed the config"
+        assert_unchanged(
+            &config_folder(&path),
+            &before,
+            &format!("command {command} changed the config"),
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -32413,7 +32426,7 @@ fn every_refusal_types_nothing_and_says_why() {
     }
     let (dir, mut ui, clock) = password_session("password-refused");
     let before = recorded(&ui);
-    let files = config_bytes(&ui.path);
+    let files = config_folder(&ui.path);
     ui.script.as_mut().unwrap().app = Some("firefox.desktop");
     press_login(&mut ui);
     until_notice(
@@ -32472,7 +32485,13 @@ fn every_refusal_types_nothing_and_says_why() {
     {
         m.context = mappings::xbox_context(1, 1);
     }
+    assert_unchanged(
+        &config_folder(&ui.path),
+        &files,
+        "no file beside the config",
+    );
     mappings::save_config(&ui.path, &config).unwrap();
+    let files = config_folder(&ui.path);
     let error = ui.press_from_socket("xbox:RB").unwrap_err().to_string();
     assert!(error.contains("requires physical input"), "{error}");
     ui.suspend().unwrap();
@@ -32493,10 +32512,10 @@ fn every_refusal_types_nothing_and_says_why() {
     xbox_taps(&mut ui, &[5]);
     until_notice(&mut ui, "password store: unavailable");
     assert_eq!(typed_text(&ui, before), "", "nothing was ever typed");
-    assert_eq!(
-        config_bytes(&ui.path).len(),
-        files.len(),
-        "no file beside the config"
+    assert_unchanged(
+        &config_folder(&ui.path),
+        &files,
+        "no file beside the config",
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
