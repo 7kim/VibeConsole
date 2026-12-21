@@ -252,7 +252,7 @@ impl Terminal {
         if matches!(gnome, Ok(true)) {
             return gnome;
         }
-        match super::screen_lock::logind_locked(&mut |args| Host::run(self, args)) {
+        match super::screen_lock::logind_locked(&mut |args| Host::run(self, args), &mut None) {
             Ok(true) => Ok(true),
             _ => gnome,
         }

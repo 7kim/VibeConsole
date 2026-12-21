@@ -33797,6 +33797,128 @@ fn logind_locked_hint_pauses_the_run_when_gnome_does_not_answer() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v9 ticket 59: asked every STATUS_EVERY, logind's display session is read once and
+/// remembered; when it goes away (the recorded unknown-object reply), Display is read again
+/// and a lock on the new session pauses. A locked answer isn't remembered.
+#[test]
+fn logind_display_session_is_remembered_between_asks() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    let (dir, mut ui, _ran, _) = configure_session("lock-logind-remembered");
+    ui.terminal_run = true;
+    ui.at_menu = true;
+    ui.context_verified = false;
+    stand_in(&mut ui);
+    let clock = stop_clock(&mut ui);
+    ui.screen_lock
+        .set_marker(dir.join(screen_lock::SCREEN_LOCK_MARKER));
+    let display = include_str!("../../testdata/logind-lock-fedora44.txt")
+        .lines()
+        .find_map(|line| line.strip_prefix("display: "))
+        .unwrap();
+    let (locked, moved) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut recorded = logind_fixture(display, None, locked.clone(), calls.clone());
+    // Once `moved`, session _32 has gone and Display names _33 (answered as _32 was).
+    let (old, new) = (
+        "/org/freedesktop/login1/session/_32",
+        "/org/freedesktop/login1/session/_33",
+    );
+    let moving = moved.clone();
+    let runner: vibeconsole_core::gamepad::Runner = Box::new(move |args: &[&str]| {
+        if !moving.load(Ordering::Relaxed) {
+            return recorded(args);
+        }
+        let args = (args.iter())
+            .map(|a| match *a {
+                a if a == old => "/org/freedesktop/login1/session/_39",
+                a if a == new => old,
+                a => a,
+            })
+            .collect::<Vec<_>>();
+        recorded(&args).map(|reply| reply.replace(old, new))
+    });
+    ui.script = Some(Play {
+        lock_watch: true,
+        lock_runner: Some(runner),
+        ..Play::default()
+    });
+    ui.tick().unwrap();
+    let play = ui.script.as_ref().unwrap();
+    (play.lock_lines.as_ref().unwrap())
+        .send("The name org.gnome.ScreenSaver does not have an owner".into())
+        .unwrap();
+    let count = |what: &str| {
+        (calls.lock().unwrap().iter())
+            .filter(|c| c.ends_with(what))
+            .count()
+    };
+    for _ in 0..8 {
+        clock.advance(STATUS_EVERY);
+        ui.tick().unwrap();
+    }
+    assert!(ui.wanted_run, "{} {}", ui.notice, ui.error);
+    let asked = count("Active LockedHint");
+    assert_eq!(asked, 9, "{:?}", calls.lock().unwrap());
+    assert_eq!(
+        count(" Display"),
+        1,
+        "nine asks, one read: {:?}",
+        calls.lock().unwrap()
+    );
+    // The tenth ask: the session has gone and the new one is locked: Display is read again
+    // in that ask, and it pauses.
+    moved.store(true, Ordering::Relaxed);
+    locked.store(true, Ordering::Relaxed);
+    clock.advance(STATUS_EVERY);
+    ui.tick().unwrap();
+    assert!(
+        !ui.wanted_run && ui.run_state().starts_with("paused: the screen is locked"),
+        "the new session's lock paused: {}",
+        ui.run_state()
+    );
+    assert_eq!(count(" Display"), 2, "{:?}", calls.lock().unwrap());
+    // Locked isn't remembered: each ask reads Display till it says unlocked, which resumes.
+    clock.advance(STATUS_EVERY);
+    ui.tick().unwrap();
+    assert_eq!(count(" Display"), 3, "{:?}", calls.lock().unwrap());
+    locked.store(false, Ordering::Relaxed);
+    clock.advance(STATUS_EVERY);
+    ui.tick().unwrap();
+    ui.tick().unwrap();
+    assert!(
+        ui.wanted_run,
+        "the unlock resumed: {} {}",
+        ui.notice, ui.error
+    );
+    for _ in 0..5 {
+        clock.advance(STATUS_EVERY);
+        ui.tick().unwrap();
+    }
+    assert_eq!(count(" Display"), 4, "{:?}", calls.lock().unwrap());
+    assert!(ui.wanted_run);
+    // Ten asks, one read (the unlocked one and nine after); review: the eleventh reads
+    // Display again, in case it moved while that session stays active.
+    for _ in 0..4 {
+        clock.advance(STATUS_EVERY);
+        ui.tick().unwrap();
+    }
+    assert_eq!(
+        count(" Display"),
+        4,
+        "ten asks, one read: {:?}",
+        calls.lock().unwrap()
+    );
+    clock.advance(STATUS_EVERY);
+    ui.tick().unwrap();
+    assert_eq!(count(" Display"), 5, "{:?}", calls.lock().unwrap());
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v9 ticket 48: logind's Display is used only as a path under
 /// `/org/freedesktop/login1/session/`; anything else, or no display session, is refused
 /// with no LockedHint call. The recorded reply is read.
@@ -33818,7 +33940,7 @@ fn a_logind_display_outside_its_sessions_is_refused_and_asks_nothing() {
             Arc::new(AtomicBool::new(false)),
             calls.clone(),
         );
-        let sources = screen_lock::ask_lock_sources(&mut *run);
+        let sources = screen_lock::ask_lock_sources(&mut *run, &mut None);
         assert!(sources.logind.is_err(), "{display}: {:?}", sources.logind);
         assert!(sources.locked().is_err(), "{display}");
         let calls = calls.lock().unwrap();
@@ -33833,7 +33955,7 @@ fn a_logind_display_outside_its_sessions_is_refused_and_asks_nothing() {
         .unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let mut run = logind_fixture(display, None, Arc::new(AtomicBool::new(false)), calls);
-    let sources = screen_lock::ask_lock_sources(&mut *run);
+    let sources = screen_lock::ask_lock_sources(&mut *run, &mut None);
     assert_eq!(sources.logind, Ok(false));
     assert_eq!(sources.locked(), Ok(false));
     // Review: a display session that isn't the active one (another user switched to) counts
@@ -33851,7 +33973,7 @@ fn a_logind_display_outside_its_sessions_is_refused_and_asks_nothing() {
         })
     };
     assert_eq!(
-        screen_lock::ask_lock_sources(&mut inactive).logind,
+        screen_lock::ask_lock_sources(&mut inactive, &mut None).logind,
         Ok(true)
     );
 }

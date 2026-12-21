@@ -105,11 +105,39 @@ fn display_session(reply: &str) -> std::result::Result<&str, String> {
 /// logind's LockedHint for the user's display session; an error says why there is none.
 /// Review: a display session that isn't the active one on its seat (another user switched
 /// to, a greeter) counts as locked: keys would land in a session the user isn't in.
+/// v9 ticket 59: `session` remembers the path between asks (with how many asks it answered),
+/// so an ask runs `busctl` alone. It is trusted only while it says active and unlocked; any
+/// other answer (gone, unknown, locked, inactive) forgets it and Display is read again in the
+/// same ask. Review: and only for [`REMEMBERED_ASKS`], so a Display that moved to another
+/// session while the old one stays active (another seat, a remote login) is read within 5 s.
 pub(super) fn logind_locked(
     run: &mut dyn FnMut(&[&str]) -> Result<String>,
+    session: &mut Option<(String, u8)>,
 ) -> std::result::Result<bool, String> {
+    if let Some((path, asks)) = session.take()
+        && asks < REMEMBERED_ASKS
+        && session_locked(run, &path) == Ok(false)
+    {
+        *session = Some((path, asks + 1));
+        return Ok(false);
+    }
     let reply = run(&LOGIND_DISPLAY).map_err(|e| e.to_string())?;
-    let session = display_session(&reply)?;
+    let path = display_session(&reply)?;
+    let locked = session_locked(run, path)?;
+    if !locked {
+        *session = Some((path.to_owned(), 1));
+    }
+    Ok(locked)
+}
+
+/// v9 ticket 59 review: the asks one Display reading answers (10 × STATUS_EVERY: 5 s).
+const REMEMBERED_ASKS: u8 = 10;
+
+/// Active and LockedHint of one display session (a path [`display_session`] passed).
+fn session_locked(
+    run: &mut dyn FnMut(&[&str]) -> Result<String>,
+    session: &str,
+) -> std::result::Result<bool, String> {
     // Review: busctl prints one typed value a line, so no string property can pass for one.
     let both = [
         "busctl",
@@ -132,11 +160,15 @@ pub(super) fn logind_locked(
 }
 
 /// v9 ticket 48: GNOME's and logind's answers, each through `run`.
-pub(crate) fn ask_lock_sources(run: &mut dyn FnMut(&[&str]) -> Result<String>) -> LockSources {
+/// v9 ticket 59: `session`, logind's display session remembered between asks (None: read).
+pub(crate) fn ask_lock_sources(
+    run: &mut dyn FnMut(&[&str]) -> Result<String>,
+    session: &mut Option<(String, u8)>,
+) -> LockSources {
     LockSources {
         gnome: passwords::screen_lock_answer(run(&passwords::SCREEN_LOCK))
             .map_err(|e| e.to_string()),
-        logind: logind_locked(run),
+        logind: logind_locked(run, session),
     }
 }
 
@@ -149,6 +181,9 @@ pub(super) struct ScreenLock {
     gnome: bool,
     /// Review: logind said locked at the last answer; a GNOME signal doesn't end that lock.
     logind_locked: bool,
+    /// v9 ticket 59: logind's display session path, remembered between asks (each ask runs
+    /// beside the session, one at a time).
+    logind_session: std::sync::Arc<std::sync::Mutex<Option<(String, u8)>>>,
     asked_at: Option<Instant>,
     /// v9 ticket 47: GNOME's ActiveChanged signal, heard as it comes; None: asked every
     /// STATUS_EVERY instead (`asking` says why), or not started yet.
@@ -225,7 +260,10 @@ impl Terminal {
             Some(play) => {
                 play.lock_asked += 1;
                 match &mut play.lock_runner {
-                    Some(run) => ask_lock_sources(&mut **run),
+                    Some(run) => ask_lock_sources(
+                        &mut **run,
+                        &mut self.screen_lock.logind_session.lock().unwrap(),
+                    ),
                     None => {
                         LockSources::gnome(play.locked.ok_or_else(|| "no lock scripted".into()))
                     }
@@ -234,8 +272,14 @@ impl Terminal {
             None => LockSources::gnome(Err("gdbus: not started in tests".into())),
         });
         #[cfg(not(test))]
+        let session = self.screen_lock.logind_session.clone();
+        #[cfg(not(test))]
         std::thread::spawn(move || {
-            let _ = send.send(ask_lock_sources(&mut *crate::gamepad::run_program()));
+            let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = send.send(ask_lock_sources(
+                &mut *crate::gamepad::run_program(),
+                &mut session,
+            ));
             crate::wake::wake();
         });
         answer
@@ -421,7 +465,7 @@ impl Terminal {
 /// v9 ticket 39: doctor's line: whether the desktop says when the screen locks (ticket 48:
 /// GNOME and logind).
 pub(crate) fn screen_lock_now() -> LockSources {
-    ask_lock_sources(&mut *crate::gamepad::run_program())
+    ask_lock_sources(&mut *crate::gamepad::run_program(), &mut None)
 }
 /// v9 ticket 47: the session's note that it asks instead of listening, if one is kept.
 pub(crate) fn screen_lock_asking() -> Option<String> {
