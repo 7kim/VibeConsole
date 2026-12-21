@@ -44,8 +44,12 @@ cargo test --locked
 '''
 
 [tasks.check]
-description = "The gate (mise run gate), then the PTY checks"
-run = ["mise run gate", "mise run pty"]
+description = "The gate (mise run gate), the built spec check, then the PTY checks"
+run = ["mise run gate", "mise run built-spec", "mise run pty"]
+
+[tasks.built-spec]
+description = "v9 ticket 42: the built spec names every tab, tab row and action family, and each finished ticket once (skipped where the local docs aren't)"
+run = "python3 -I scripts/check-built-spec.py"
 
 [tasks.idle]
 description = "Release build, then its idle CPU and terminal bytes over 10 s (name two binaries to compare)"
