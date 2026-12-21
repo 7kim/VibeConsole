@@ -8,7 +8,10 @@ recorded model only, and a user prompt that must never be read out.
 
 # claude-statusline.json
 
-v9 ticket 03. Claude Code's status line input as its docs give it
-(https://code.claude.com/docs/en/statusline: `session_id`, `model.display_name`,
-`cost.total_cost_usd`, `context_window`, `rate_limits.five_hour` and `seven_day` with
-`used_percentage` and `resets_at`). Tests fill SESSION, MODEL, COST, USED, FIVE, WEEK and RESET.
+v9 ticket 62. A real Claude Code status line input, recorded 22 Dec 2026 on Fedora 44 with
+Claude Code 2.1.354 (plan Pro), after one short prompt in an empty folder. Every field name is
+as sent. Replaced: the session and prompt IDs, the session's name, every path, and what tests
+fill (SESSION, MODEL, COST, USED, FIVE, WEEK and RESET); the other values are as recorded.
+The session's first input had no `rate_limits`. Its `used_percentage` was 15
+at 60,290 input tokens of a 1,000,000 `context_window_size`, so it isn't their ratio.
+Its docs: https://code.claude.com/docs/en/statusline.

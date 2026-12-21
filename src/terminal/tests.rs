@@ -6894,7 +6894,7 @@ fn hook_session(id: &str, kind: &str, cwd: &str, pane: &str) -> PathBuf {
     file
 }
 /// v9 ticket 03: Claude's status line for session `id`, from `testdata/claude-statusline.json`
-/// (its docs' schema), through what `vibeconsole statusline` writes, under config folder
+/// (a real one, scrubbed), through what `vibeconsole statusline` writes, under config folder
 /// `account`.
 fn claude_line(id: &str, account: &str, model: &str, cost: &str, used: &str, five: &str) {
     let reset = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
