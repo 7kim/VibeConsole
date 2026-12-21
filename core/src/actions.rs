@@ -5734,12 +5734,14 @@ mod tests {
     /// v7 ticket 49: a herdr-hosted agent is found in `herdr agent list` and prompted with
     /// `herdr agent prompt`; one that isn't running is reported (VibeConsole can't start a
     /// herdr agent: `herdr agent start` needs a pane), and herdr missing says so.
-    /// v9 ticket 50: what the real agents did with that send. Claude Code 2.1.353 and Codex
-    /// 0.179.0 each got `/mcp`, `/mcp` with a newline (as some saved prompts end), `/clear`
+    /// v9 ticket 50: what the real agents did with that send. Claude Code and Codex (versions
+    /// in the fixtures' README) each got `/mcp`, `/mcp` with a newline (as some saved prompts end), `/clear`
     /// and `/exit` through the keys below (scripts/record-slash-commands.py), each from an
     /// empty input box; the panes after the paste (`-pasted`) and after Enter are in
     /// testdata/slash-commands/, scrubbed. Each paste reached the input box, and each Enter
     /// ran it as a command: its own output shows and the box no longer holds the text.
+    /// `mise run slash-commands` (ticket 66) runs this on new panes, in VIBECONSOLE_SLASH_PANES,
+    /// and reads the printed lines.
     #[test]
     fn recorded_slash_commands_ran_in_claude_and_codex() {
         // The recorder's keys: a change to the send makes these fixtures out of date.
@@ -5798,16 +5800,31 @@ mod tests {
                 _ => false,
             }
         }
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/slash-commands");
-        let read = |name: String| fs::read_to_string(dir.join(name)).unwrap();
+        let dir = std::env::var_os("VIBECONSOLE_SLASH_PANES").map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/slash-commands"),
+            PathBuf::from,
+        );
+        let mut failed = String::new();
+        let read = |name: String| fs::read_to_string(dir.join(name));
         for agent in ["claude", "codex"] {
             for case in ["mcp", "mcp-newline", "clear", "exit"] {
-                let pasted = read(format!("{agent}-{case}-pasted.txt"));
-                let after = read(format!("{agent}-{case}.txt"));
-                assert!(
-                    ran(agent, case, &pasted, &after),
-                    "{agent} {case}:\n{after}"
-                );
+                let (Ok(pasted), Ok(after)) = (
+                    read(format!("{agent}-{case}-pasted.txt")),
+                    read(format!("{agent}-{case}.txt")),
+                ) else {
+                    println!("slash {agent} {case}: not recorded");
+                    failed += &format!("{agent} {case}: no panes\n");
+                    continue;
+                };
+                if !ran(agent, case, &pasted, &after) {
+                    let mark = if agent == "claude" { "❯" } else { "›" };
+                    let command = format!("/{}", case.trim_end_matches("-newline"));
+                    let left = input_box(&after, mark).is_some_and(|b| b.contains(&command));
+                    let verdict = ["not seen to run", "left as text"][usize::from(left)];
+                    println!("slash {agent} {case}: {verdict}");
+                    failed += &format!("{agent} {case}:\n{after}\n");
+                    continue;
+                }
                 // Had Enter left it in the box, or the paste not arrived, it isn't a run.
                 assert!(
                     !ran(agent, case, &pasted, &pasted),
@@ -5817,8 +5834,10 @@ mod tests {
                     !ran(agent, case, &after, &after),
                     "{agent} {case}: paste lost"
                 );
+                println!("slash {agent} {case}: ran");
             }
         }
+        assert!(failed.is_empty(), "{failed}");
     }
     #[test]
     fn herdr_hosted_agents_are_prompted_by_name_and_never_started() {

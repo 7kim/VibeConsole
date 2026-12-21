@@ -2,28 +2,44 @@
   >_ OpenAI Codex (v0.179.0)
      /tmp/vc-slash/work-codex
 
+[removed]
+
 /mcp
 
 🔌  MCP Tools
-  • example-server: connected (2 tools)
+
+[removed]
+[removed]
+[removed]
+[removed]
+[removed]
+[removed]
+[removed]
+
   Use /mcp verbose for tools and resources.
 
 /mcp
 
 🔌  MCP Tools
-  • example-server: connected (2 tools)
+
+[removed]
+[removed]
+[removed]
+[removed]
+[removed]
+[removed]
+[removed]
+
   Use /mcp verbose for tools and resources.
-
-
 
 
 
 
 
   Local  ^x b cycle
-
+[removed]
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 › Ask Codex to do anything
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   GPT-6.2-Sol medium · Granular approval
-  ← for agents · ? for shortcuts                                                                                                       ⚠ 1 warning · f2 to view
+  ← for agents · ? for shortcuts

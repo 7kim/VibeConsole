@@ -20,12 +20,13 @@ description = "Build the release binary, stop VibeConsole, install it, start the
 run = "scripts/install.sh"
 
 [tasks.pty]
-description = "The isolated PTY (it builds the debug binary first), installation, recorder cleanup and emulator checks (Python through uv)"
+description = "The isolated PTY (it builds the debug binary first), installation, slash-command recorder and emulator checks (Python through uv)"
 run = [
   "scripts/needs-bwrap.sh",
   "uv run scripts/check-terminal.py",
   "uv run scripts/check-installation.py",
   "uv run scripts/check-record-cleanup.py",
+  "uv run scripts/check-slash-scrub.py",
   "uv run scripts/emulate/check-akai.py",
   "uv run scripts/emulate/check-xbox.py",
   "uv run scripts/emulate/check-dictation-health.py",
@@ -76,6 +77,11 @@ run = "scripts/packages.sh"
 description = "The test suite against a sentinel config: reports reads and any write (--each: each test alone)"
 # mise ticket 05. `mise run config-isolation --each` passes --each to the script.
 run = "scripts/check-config-isolation.sh"
+
+[tasks.slash-commands]
+description = "By hand, after a Claude Code or Codex update: do slash commands still run in both? Starts the real agents (--save: replace the recorded panes)"
+# v9 ticket 66. Never in another task, cargo-gate or CI: it uses the user's own logins.
+run = "uv run scripts/slash-commands.py"
 
 [tasks.logs]
 description = "Today's VibeConsole journal: the login service, its Started/Stopped lines and every terminal run (extra arguments go to journalctl)"

@@ -8,7 +8,8 @@ login service's. VibeConsole itself isn't run. Before any key goes in, the pane 
 agent's input box and no dialog (the Codex update offer was once accepted by a scripted Enter).
 Each case starts at an empty input box with no dialog open. The pane is saved after the paste
 (OUT/<agent>-<case>-pasted.txt: the text arrived) and after Enter (OUT/<agent>-<case>.txt),
-then scrubbed before going into testdata/. A failed tmux call stops the run.
+then scrubbed before going into testdata/. A failed tmux call stops that agent's
+cases; the other agent is still recorded, and the run fails.
 
 Afterwards this run's sessions, and Claude's trust for its scratch folder, are deleted with
 each agent's own command (v9 ticket 65); anything left is printed and the run fails.
@@ -212,23 +213,30 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda number, _: sys.exit(128 + number))
     tmux("new-session", "-d", "-s", "rec", "-n", "shell", "-x", "160", "-y", "45")
-    try:
-        record(
+    agents = [
+        (
             "claude",
             lambda work: ["claude"],
             lambda s: "❯" in s and "trust" not in s.lower(),
             lambda s: "trust" in s.lower() or "update" in s.lower(),
-            out,
-            root,
-        )
-        record(
+        ),
+        (
             "codex",
             lambda work: ["codex", "-c", f'projects."{work}".trust_level="trusted"'],
             lambda s: "›" in s and "update" not in s.lower(),
             lambda s: "update" in s.lower() or "trust" in s.lower() or "[y/n]" in s.lower(),
-            out,
-            root,
-        )
+        ),
+    ]
+    stopped = False
+    try:
+        for agent in agents:
+            try:
+                record(*agent, out, root)
+            except SystemExit as e:
+                if not isinstance(e.code, str):
+                    raise  # a signal: stop here
+                stopped = True
+                print(e.code, file=sys.stderr)
     finally:
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, signal.SIG_IGN)  # a second one doesn't cut the cleanup short
@@ -236,7 +244,7 @@ def main():
         shutil.rmtree(root, ignore_errors=True)
         for item in left:
             print(f"cleanup: left behind: {item}", file=sys.stderr)
-    if left:
+    if left or stopped:
         raise SystemExit(1)
 
 

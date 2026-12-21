@@ -2,6 +2,8 @@
   >_ OpenAI Codex (v0.179.0)
      /tmp/vc-slash/work-codex
 
+[removed]
+
   To get started, describe a task or try one of these commands:
 
   /init - create an AGENTS.md file with instructions for Codex
@@ -35,10 +37,9 @@
 
 
 
-
-
 › /mcp  list MCP tools; /mcp verbose or /mcp login <name> [--environment <id>]
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 › /mcp
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   GPT-6.2-Sol medium · Granular approval
+
