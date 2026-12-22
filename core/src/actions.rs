@@ -254,7 +254,8 @@ pub enum Action {
     OrcaJump {
         agent: String,
         folder: String,
-        /// Live resolves a specific pane. Saved mappings resolve by kind and workspace.
+        /// Live resolves a specific pane. Saved mappings resolve by `@` agent name, or
+        /// kind and workspace (`jump_target`).
         pane: Option<String>,
     },
     /// v7 ticket 21: a launcher pad whose tap minimizes/restores like `AppToggle`, and whose
@@ -1135,7 +1136,7 @@ impl Action {
                 Err("T3 command must be a name like chat.new".into())
             }
             Self::OrcaJump { agent, folder, pane }
-                if !crate::mappings::simple_name(agent)
+                if !crate::mappings::simple_name(agent.strip_prefix('@').unwrap_or(agent))
                     || !Path::new(folder).is_absolute()
                     || folder.len() > 4096
                     || folder.chars().any(char::is_control)
@@ -1637,7 +1638,10 @@ impl Action {
             Self::Nothing => "No action (built-in default silenced)".into(),
             Self::SavedSequence(name) => format!("Saved prompt sequence {name} (one step per tap)"),
             Self::MicrophoneMute => "Toggle default microphone mute".into(),
-            Self::OrcaJump { agent, folder, .. } => format!("Orca: jump to {agent} in {folder}"),
+            Self::OrcaJump { agent, folder, .. } => match agent.strip_prefix('@') {
+                Some(name) => format!("Orca: jump to {name}"),
+                None => format!("Orca: jump to {agent} in {folder}"),
+            },
             Self::T3(command) => format!("T3 Code: {command}"),
             Self::AppToggleQuit(path) => format!(
                 "{}: tap minimizes/restores, hold 1 s quits",
@@ -2731,6 +2735,61 @@ fn orca_jump(
     Ok(format!("Orca: switched to {agent} in {folder}"))
 }
 
+/// v9 ticket 102: the terminal of the one session an agent names. An ended one is refused;
+/// nothing is started and no other session is taken.
+fn orca_chosen(
+    kind: &str,
+    session: &str,
+    mut orca: impl FnMut(&[String]) -> Result<String>,
+) -> Result<String> {
+    let reply = orca_reply(orca(&strings(&["worktree", "ps", "--json"])))
+        .map_err(|e| format!("Orca worktree ps (is Orca running?): {e}"))?;
+    let live = crate::status::orca_live_sessions(&reply)
+        .ok_or("Orca worktree ps: its reply doesn't say which sessions are live")?;
+    let live = crate::status::orca_session(&live, kind, session)?.ok_or_else(|| {
+        format!("Orca: the chosen {kind} session has ended; choose another in 3 Agents")
+    })?;
+    let list = orca_reply(orca(&strings(&["terminal", "list", "--json"])))
+        .map_err(|e| format!("Orca terminal list (is Orca running?): {e}"))?;
+    let list = serde_json::from_str(&list)?;
+    orca_terminal_handle(&list, kind, &live.workspace, Some(&live.pane))
+}
+/// v9 ticket 102: what a saved jump means, as (kind, folder, chosen session): `@name` is that
+/// Orca agent as it is now; anything else is a kind, as before, with the session chosen for it
+/// when only one agent of that kind is in the folder.
+fn jump_target(
+    config: &crate::mappings::Config,
+    agent: &str,
+    folder: &str,
+) -> Result<(String, String, Option<String>)> {
+    let mut orca = (config.agents.iter()).filter(|a| a.host == crate::mappings::Host::Orca);
+    if let Some(name) = agent.strip_prefix('@') {
+        let named = orca.find(|a| a.name == name).ok_or_else(|| {
+            format!("Orca agent {name} was renamed or removed; edit this mapping")
+        })?;
+        let folder = config
+            .agent_directory(named)?
+            .unwrap_or_else(|| folder.into());
+        return Ok((named.launch.clone(), folder, named.session.clone()));
+    }
+    let mut here = orca.filter(|a| {
+        a.launch == agent && config.agent_directory(a).ok().flatten().as_deref() == Some(folder)
+    });
+    let session = match (here.next(), here.next()) {
+        // One without a folder of its own may have chosen a session in another.
+        (Some(only), None) if only.dir.is_some() => only.session.clone(),
+        _ => None,
+    };
+    Ok((agent.into(), folder.into(), session))
+}
+/// v9 ticket 102: runs Orca's CLI. `worktree ps` carries every agent's last messages, so its
+/// reply passes the 64 KB other commands are held to.
+fn orca_command(args: &[String], cancelled: &impl Fn() -> bool) -> Result<String> {
+    let command = crate::program(&orca_program()?);
+    let data = dispatch_bytes(command, args, cancelled, 8 << 20, DISPATCH_LIMIT)?;
+    Ok(String::from_utf8_lossy(&data).trim().to_string())
+}
+
 /// Resolves a unique terminal, optionally requiring an exact local pane.
 pub fn orca_terminal_handle(
     reply: &serde_json::Value,
@@ -3426,6 +3485,13 @@ fn reach_agent(agent_name: &str, cancelled: &dyn Fn() -> bool) -> Result<Reached
             .map(|(window, id, started)| Reached::Tmux(window, id, started))
         }
         crate::mappings::Host::Orca => {
+            // v9 ticket 102: a chosen session needs no folder.
+            if let Some(session) = &agent.session {
+                return orca_chosen(&agent.launch, session, |args| {
+                    orca_command(args, &cancelled)
+                })
+                .map(Reached::Orca);
+            }
             let folder = config.agent_directory(agent)?.ok_or_else(|| {
                 format!("Orca agent {agent_name} needs a folder; set one in Settings or Agents")
             })?;
@@ -4536,9 +4602,20 @@ fn perform(
             agent,
             folder,
             pane,
-        } => orca_jump(agent, folder, pane.as_deref(), |args| {
-            command(&orca_program()?, args, &cancelled)
-        }),
+        } => {
+            let mut orca = |args: &[String]| orca_command(args, &cancelled);
+            if pane.is_some() {
+                return orca_jump(agent, folder, pane.as_deref(), orca);
+            }
+            let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
+            let (kind, folder, session) = jump_target(&config, agent, folder)?;
+            let Some(session) = session else {
+                return orca_jump(&kind, &folder, None, orca);
+            };
+            let handle = orca_chosen(&kind, &session, &mut orca)?;
+            orca(&strings(&["terminal", "switch", "--terminal", &handle]))?;
+            Ok(format!("Orca: switched to the chosen {kind} session"))
+        }
         Action::TmuxJump(window) => tmux_jump(window, &mut tmux_status, &mut open_terminal),
         Action::Shortcut => Err("shortcut belongs to keyboard output".into()),
         Action::Nothing => Ok(String::new()), // v7 ticket 111: a silenced default
@@ -5493,6 +5570,115 @@ mod tests {
         .unwrap();
         assert_eq!(calls[1], ["terminal", "switch", "--terminal", "selected"]);
         assert!(orca_jump("omp", "/work/app", Some("tab:gone"), |_| Ok(list.into())).is_err());
+    }
+
+    /// v9 ticket 102: with two sessions of one kind in a folder, the chosen one's own terminal is
+    /// found; one that ended is refused, and neither another session nor a new one stands in.
+    #[test]
+    fn a_chosen_orca_session_is_reached_or_said_to_have_ended() {
+        let ps = |second: &str| {
+            format!(
+                r#"{{"ok":true,"result":{{"hostScope":{{"hostIds":["local"]}},"worktrees":[
+                {{"hostId":"local","path":"/work/app","repo":"app","agents":[
+                {{"agentType":"claude","orcaSessionId":"id-1","paneKey":"tab1:leaf","state":"idle","hasLivePty":true}},
+                {{"agentType":"claude","orcaSessionId":"id-2","paneKey":"tab2:leaf","state":"idle","hasLivePty":{second}}}]}}]}}}}"#
+            )
+        };
+        let list = r#"{"ok":true,"result":{"terminals":[
+            {"handle":"term_1","worktreePath":"/work/app","agentIdentity":"claude","tabId":"tab1","leafId":"leaf","executionHostId":"local"},
+            {"handle":"term_2","worktreePath":"/work/app","agentIdentity":"claude","tabId":"tab2","leafId":"leaf","executionHostId":"local"}]}}"#;
+        let mut calls = Vec::new();
+        let mut reach = |ps: String| {
+            calls.clear();
+            let handle = orca_chosen("claude", "id-2", |args| {
+                calls.push(args.join(" "));
+                Ok(if args[0] == "worktree" {
+                    ps.clone()
+                } else {
+                    list.into()
+                })
+            });
+            (handle.map_err(|e| e.to_string()), calls.clone())
+        };
+        let (handle, _) = reach(ps("true"));
+        assert_eq!(handle.unwrap(), "term_2");
+        let (ended, calls) = reach(ps("false"));
+        assert_eq!(
+            ended.unwrap_err(),
+            "Orca: the chosen claude session has ended; choose another in 3 Agents"
+        );
+        assert_eq!(calls, ["worktree ps --json"], "nothing is started or sent");
+        let (unknown, _) = reach("{}".into());
+        assert!(
+            !unknown.unwrap_err().contains("ended"),
+            "not known, so not said"
+        );
+        // A live session without an ID may be the chosen one.
+        let (unknown, _) = reach(ps("true").replace(r#""orcaSessionId":"id-2","#, ""));
+        assert_eq!(
+            unknown.unwrap_err(),
+            "Orca: which claude session is the chosen one can't be told (a live one has no ID)"
+        );
+    }
+
+    /// v9 ticket 102: a saved jump names an agent (`@name`) or a kind. A name goes to that
+    /// agent's session and folder as they are now, so two agents in one folder have a pad each;
+    /// a kind follows a choice only while one agent of that kind is there, and never means an
+    /// agent that happens to be called that.
+    #[test]
+    fn a_saved_jump_follows_the_session_its_agent_names() {
+        let agent = |name: &str, session: Option<&str>| {
+            let mut agent = crate::mappings::Agent::new(name, "claude", name).unwrap();
+            agent.host = crate::mappings::Host::Orca;
+            agent.dir = Some("/work/app".into());
+            agent.session = session.map(Into::into);
+            agent
+        };
+        let to = |agents: &[crate::mappings::Agent], jump: &str, folder: &str| {
+            let config = crate::mappings::Config {
+                agents: agents.to_vec(),
+                ..Default::default()
+            };
+            jump_target(&config, jump, folder).map_err(|e| e.to_string())
+        };
+        let is = |kind: &str, folder: &str, id: Option<&str>| {
+            Ok((kind.to_owned(), folder.to_owned(), id.map(str::to_owned)))
+        };
+        let two = [agent("one", Some("id-1")), agent("two", Some("id-2"))];
+        let app = "/work/app";
+        assert_eq!(to(&two, "@one", app), is("claude", app, Some("id-1")));
+        assert_eq!(to(&two, "@two", app), is("claude", app, Some("id-2")));
+        assert_eq!(to(&two, "claude", app), is("claude", app, None));
+        assert_eq!(
+            to(&two[..1], "claude", app),
+            is("claude", app, Some("id-1"))
+        );
+        assert_eq!(
+            to(&two[..1], "claude", "/other"),
+            is("claude", "/other", None)
+        );
+        // One without a folder may have chosen a session anywhere: not this folder's kind.
+        let mut anywhere = agent("one", Some("id-1"));
+        anywhere.dir = None;
+        let config = crate::mappings::Config {
+            agents: vec![anywhere],
+            agent_dir: Some(app.into()),
+            ..Default::default()
+        };
+        assert_eq!(jump_target(&config, "claude", app).unwrap().2, None);
+        // Its folder changed after the pad was saved.
+        assert_eq!(to(&two, "@one", "/old"), is("claude", app, Some("id-1")));
+        // An agent called codex that runs claude isn't the kind codex.
+        let codex = [agent("codex", Some("id-1"))];
+        assert_eq!(to(&codex, "codex", app), is("codex", app, None));
+        assert_eq!(
+            to(&two, "@gone", app).unwrap_err(),
+            "Orca agent gone was renamed or removed; edit this mapping"
+        );
+        let jump = Action::parse("orca-jump:@one:/work/app").unwrap();
+        assert_eq!(jump.encode(), "orca-jump:@one:/work/app");
+        assert_eq!(jump.description(), "Orca: jump to one");
+        assert!(Action::parse("orca-jump:@../x:/work").is_err());
     }
 
     /// v7 ticket 49: a prompt reaches an Orca-hosted agent through Orca's CLI, every value

@@ -93,7 +93,7 @@ Where an agent lives: tmux, Orca, herdr or a Codex app-server.
 _Avoid_: Backend, provider
 
 **Agent state**:
-What an agent is doing, one value per agent read by every page and light: needs a decision, needs input, thinking, finished, idle, not running, in another folder or unknown.
+What an agent is doing, one value per agent read by every page and light: needs a decision, needs input, thinking, finished, idle, not running, in another folder, its chosen session ended, or unknown.
 _Avoid_: Status (alone), agent mode
 
 **Hook report**:

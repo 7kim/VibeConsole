@@ -296,6 +296,8 @@ struct Script {
     /// what `orca worktree list` prints (None: as any other command).
     orca_refuses: Vec<String>,
     orca_list: Option<String>,
+    /// What `orca worktree ps --json` says (v9 ticket 102).
+    orca_ps: Option<String>,
     /// T3 Code's key file (v7 ticket 17).
     t3: String,
     /// herdr's agents (v7 ticket 18).
@@ -566,6 +568,9 @@ impl Host for Script {
         }
         if let (Some(list), [.., "worktree", "list", "--json"]) = (&self.orca_list, args) {
             return Ok(list.clone());
+        }
+        if let (Some(ps), [.., "worktree", "ps", "--json"]) = (&self.orca_ps, args) {
+            return Ok(ps.clone());
         }
         match &self.run_error {
             Some(error) => Err(error.clone().into()),
@@ -10555,6 +10560,9 @@ fn live_agents_sort_go_to_the_agent_and_switch_to_cards() {
                 project: "VibeConsole".into(),
                 pane: "tab:leaf".into(),
                 state: AgentState::NeedsDecision,
+                id: None,
+                title: None,
+                updated: None,
             },
             Some(docs.clone()),
         ),
@@ -14682,9 +14690,15 @@ fn menus_read_from_named_lists_show_the_same_rows() {
     };
     let pad = Control::from_note(vibeconsole_core::PAD_CHANNEL, 36).unwrap();
     assert!(
-        orca_mapping(&mut orca, pad, mappings::Input::Pad, None)
-            .unwrap()
-            .is_none()
+        orca_mapping(
+            &mut orca,
+            Path::new("/nowhere"),
+            pad,
+            mappings::Input::Pad,
+            None,
+        )
+        .unwrap()
+        .is_none()
     );
     assert_eq!(
         rows(&orca.screens, "Orca"),
@@ -17771,6 +17785,7 @@ fn effort_knob_says_what_it_typed_and_never_starts_an_idle_agent() {
         dir: None,
         octave: 1,
         host,
+        session: None,
     };
     let config = mappings::Config {
         agents: vec![
@@ -21213,6 +21228,7 @@ fn an_app_server_agent_with_no_server_shows_not_running() {
             dir: Some(work.clone()),
             octave: 1,
             host: mappings::Host::AppServer,
+            session: None,
         }],
         ..mappings::Config::default()
     };
@@ -21280,11 +21296,15 @@ fn saving_an_orca_agent_checks_its_folder_with_orca() {
                 ["timeout --kill-after=1 3 orca worktree list --json"]
             );
         } else {
-            // The newly saved folder is checked when the Agents list returns.
-            assert_eq!(
-                &ui.ran[1..],
-                [show.replace("--kill-after=1", "--signal=KILL")]
-            );
+            // v9 ticket 102: a checked folder is asked for its sessions. The newly saved
+            // folder is checked when the Agents list returns.
+            let ps = "timeout --kill-after=1 3 orca worktree ps --json".to_owned();
+            let check = show.replace("--kill-after=1", "--signal=KILL");
+            let expected = match run_error {
+                None => vec![ps, check],
+                Some(_) => vec![check],
+            };
+            assert_eq!(ui.ran[1..], expected);
         }
         ui.screens.join("\n----\n")
     };
@@ -21314,6 +21334,274 @@ fn saving_an_orca_agent_checks_its_folder_with_orca() {
         (agents.len(), agents[0].host, agents[0].dir.as_deref()),
         (1, mappings::Host::Orca, None)
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Orca's reply with a Claude session per (id, title, state) in `folder`.
+fn orca_claudes(folder: &str, sessions: &[(&str, &str, &str)]) -> String {
+    let agents = (sessions.iter())
+        .map(|(id, title, state)| {
+            format!(
+                r#"{{"agentType":"claude","orcaSessionId":"{id}","paneKey":"tab-{id}:leaf","conversationName":"{title}","state":"{state}","updatedAt":1000,"hasLivePty":true}}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        r#"{{"ok":true,"result":{{"hostScope":{{"hostIds":["local"]}},"worktrees":[{{"hostId":"local","path":"{folder}","repo":"app","agents":[{agents}]}}]}}}}"#
+    )
+}
+
+/// v9 ticket 102: with two Claude sessions in one folder, adding the agent asks which one it is,
+/// by title, state and last activity; Choose session changes it later; its row and light follow
+/// that one; and when it ends the row says so while the other session still runs.
+#[test]
+fn an_orca_agent_is_the_session_you_choose_until_that_one_ends() {
+    use Key::*;
+    let (dir, mut ui, _ran, _) = configure_session("orca-which-session");
+    let path = dir.join("mappings.tsv");
+    let folder = std::env::temp_dir().to_str().unwrap().to_owned();
+    let mut config = mappings::load_config(&path).unwrap();
+    config.agents.clear();
+    config.agent_dir = Some(folder.clone());
+    mappings::save_config(&path, &config).unwrap();
+    let both = [
+        ("id-1", "Fix lights", "working"),
+        ("id-2", "Write docs", "done"),
+    ];
+    let run = |keys: Vec<Key>, live: &[(&str, &str, &str)]| {
+        let mut script = Script {
+            keys: keys.into(),
+            orca_ps: Some(orca_claudes(&folder, live)),
+            ..Default::default()
+        };
+        agent_choice(&mut script, &path, 0).unwrap();
+        assert!(script.keys.is_empty(), "{}", script.screens.join("\n---\n"));
+        script.screens.join("\n---\n")
+    };
+    let chosen = || {
+        mappings::load_config(&path).unwrap().agents[0]
+            .session
+            .clone()
+    };
+    // Add agent: the second session. (One session has nothing to choose: ticket 67's test.)
+    let mut keys = typed("orca-claude");
+    keys.extend([Enter, Down, Enter]); // Orca
+    keys.extend(typed("claude"));
+    keys.extend([Enter, Enter, Enter]); // the default folder, octave
+    keys.extend([Down, Down, Enter]);
+    let screens = run(keys, &both);
+    assert!(screens.contains("Fix lights · WORKING · "), "{screens}");
+    assert!(screens.contains("Write docs · FINISHED · "), "{screens}");
+    assert_eq!(chosen().as_deref(), Some("id-2"));
+
+    let config = mappings::load_config(&path).unwrap();
+    ui.agent_states = vec![("orca-claude".into(), "orca-claude".into(), AgentState::Idle)];
+    ui.agent_places = vec![(mappings::Host::Orca, None)];
+    let mut row = |live: &[(&str, &str, &str)]| {
+        let live = crate::status::orca_live_sessions(&orca_claudes(&folder, live)).unwrap();
+        ui.orca_places = orca_places(&config, Some(&live), &[]);
+        ui.agent_states[0].2 = AgentState::Thinking;
+        // Another session's hook in the folder is not this agent's state.
+        ui.apply_orca_places(&[("orca-claude".into(), AgentState::NeedsInput)]);
+        let row = ui.agent_rows().remove(0);
+        let light = ui.agent_states[0].2;
+        // Only an ended one is pressed: a live one's jump would run the real `orca`.
+        let went = (row.state == AgentState::SessionEnded)
+            .then(|| ui.go_to_agent(&row).unwrap_err().to_string());
+        (row.state.label(), light, went)
+    };
+    assert_eq!(row(&both).0, "FINISHED");
+    assert_eq!(row(&both).1, AgentState::Finished);
+    let (word, light, went) = row(&both[..1]);
+    assert_eq!((word, light), ("SESSION ENDED", AgentState::Idle));
+    assert_eq!(
+        went.unwrap(),
+        "Orca: the session chosen for orca-claude has ended; choose another in 3 Agents"
+    );
+
+    // Not known isn't ended: a live session without an ID, or no answer from Orca.
+    let unnamed = orca_claudes(&folder, &both[..1]).replace(r#""orcaSessionId":"id-1","#, "");
+    for live in [crate::status::orca_live_sessions(&unnamed), None] {
+        ui.orca_places = orca_places(&config, live.as_deref(), &[]);
+        assert_eq!(ui.agent_rows()[0].state.label(), "STATUS UNKNOWN");
+    }
+
+    // Choose session says it ended; Esc keeps the choice; another one replaces it; the first
+    // row goes back to the folder rule.
+    let menu = [Down, Down, Enter];
+    let screens = run([&menu[..], &[Escape]].concat(), &both[..1]);
+    assert!(screens.contains("has ended"), "{screens}");
+    assert_eq!(chosen().as_deref(), Some("id-2"));
+    run([&menu[..], &[Down, Enter]].concat(), &both[..1]);
+    assert_eq!(chosen().as_deref(), Some("id-1"));
+    run([&menu[..], &[Up, Enter]].concat(), &both);
+    assert_eq!(chosen(), None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 102: one missed answer from Orca keeps what was known, so a waiting agent's light
+/// doesn't go out and alert again; a second says nothing is known.
+#[test]
+fn one_missed_answer_from_orca_changes_nothing() {
+    let live = crate::status::orca_live_sessions(&orca_claudes("/w", &[("id-1", "a", "waiting")]));
+    let mut known = OrcaKnown::default();
+    let mut after = |answer: Option<Vec<crate::status::OrcaSession>>| {
+        known.answered(answer);
+        known.live.is_some()
+    };
+    assert!(!after(None));
+    assert!(after(live.clone()));
+    assert!(after(None));
+    assert!(after(live));
+    assert!(after(None));
+    assert!(!after(None));
+}
+
+/// v9 ticket 102: an agent with no folder of its own matches sessions anywhere, so all of them
+/// are offered; a new default folder drops the choice made for the old one.
+#[test]
+fn an_agent_without_a_folder_is_offered_every_session_and_a_new_default_drops_it() {
+    use Key::*;
+    let dir = std::env::temp_dir().join(format!("vibeconsole-session-any-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("new")).unwrap();
+    let path = dir.join("mappings.tsv");
+    let mut agent = mappings::Agent::new("one", "claude", "one").unwrap();
+    agent.host = mappings::Host::Orca;
+    let config = mappings::Config {
+        agents: vec![agent],
+        agent_dir: Some(dir.to_str().unwrap().into()),
+        ..mappings::Config::default()
+    };
+    mappings::save_config(&path, &config).unwrap();
+    let mut ui = Script {
+        keys: [Down, Down, Enter, Down, Enter].into(),
+        orca_ps: Some(orca_claudes("/elsewhere", &[("id-9", "Far away", "idle")])),
+        ..Default::default()
+    };
+    agent_choice(&mut ui, &path, 0).unwrap();
+    let current = mappings::load_config(&path).unwrap();
+    assert_eq!(current.agents[0].session.as_deref(), Some("id-9"));
+    // The same session without its ID: Choose session can't tell either.
+    let unnamed = orca_claudes("/elsewhere", &[("id-9", "Far away", "idle")]);
+    let mut ui = Script {
+        keys: [Down, Down, Enter, Escape].into(),
+        orca_ps: Some(unnamed.replace(r#""orcaSessionId":"id-9","#, "")),
+        ..Default::default()
+    };
+    agent_choice(&mut ui, &path, 0).unwrap();
+    let screens = ui.screens.join("\n");
+    assert!(
+        !screens.contains("has ended") && screens.contains("can't be told"),
+        "{screens}"
+    );
+    // A refused default folder, then the agent's old one picked: nothing moved.
+    let same = dir.to_str().unwrap().to_owned();
+    let refused = dir.join("new").to_str().unwrap().to_owned();
+    let mut next = current.clone();
+    next.agent_dir = Some(refused.clone());
+    let mut ui = Script {
+        keys: [Enter].into(),
+        orca_refuses: vec![refused],
+        orca_list: Some(format!(
+            r#"{{"result":{{"worktrees":[{{"path":"{same}"}}]}}}}"#
+        )),
+        ..Default::default()
+    };
+    assert!(save_changed_agent_folders(&mut ui, &path, &current, next).unwrap());
+    let kept = mappings::load_config(&path).unwrap().agents[0].clone();
+    assert_eq!(
+        (kept.dir, kept.session.as_deref()),
+        (Some(same), Some("id-9"))
+    );
+    let mut next = current.clone();
+    next.agent_dir = Some(dir.join("new").to_str().unwrap().into());
+    assert!(save_changed_agent_folders(&mut Script::default(), &path, &current, next).unwrap());
+    assert_eq!(
+        mappings::load_config(&path).unwrap().agents[0].session,
+        None
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 102: Edit keeps the chosen session while the agent stays in its folder, and drops
+/// it when its folder changes.
+#[test]
+fn editing_an_orca_agent_keeps_its_session_only_in_the_same_folder() {
+    use Key::*;
+    let dir = std::env::temp_dir().join(format!("vibeconsole-session-kept-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    let path = dir.join("mappings.tsv");
+    let mut agent = mappings::Agent::new("one", "claude", "one").unwrap();
+    agent.host = mappings::Host::Orca;
+    agent.dir = Some(dir.to_str().unwrap().into());
+    agent.session = Some("id-1".into());
+    let config = mappings::Config {
+        agents: vec![agent],
+        ..mappings::Config::default()
+    };
+    mappings::save_config(&path, &config).unwrap();
+    let edit = |folder: &str| {
+        let mut keys = vec![Enter, Enter, Enter, Enter]; // Edit, name, host, kind
+        keys.extend(typed(folder));
+        keys.extend([Enter, Enter]); // folder, octave
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        agent_choice(&mut ui, &path, 0).unwrap();
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n---\n"));
+        mappings::load_config(&path).unwrap().agents[0].clone()
+    };
+    assert_eq!(edit("").session.as_deref(), Some("id-1"));
+    let moved = edit("/a");
+    assert!(moved.dir.unwrap().ends_with("/a"));
+    assert_eq!(moved.session, None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 102: Jump to an agent offers the agents that name a session, by name.
+#[test]
+fn a_pad_can_jump_to_an_agent_with_its_own_session() {
+    use Key::*;
+    let dir = std::env::temp_dir().join(format!("vibeconsole-jump-name-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    let mut agent = mappings::Agent::new("two", "claude", "two").unwrap();
+    agent.host = mappings::Host::Orca;
+    agent.dir = Some("/work/a".into());
+    agent.session = Some("id-2".into());
+    let config = mappings::Config {
+        agents: vec![agent],
+        ..mappings::Config::default()
+    };
+    mappings::save_config(&path, &config).unwrap();
+    let mut ui = Script {
+        keys: [Down, Enter, Down, Enter].into(),
+        orca: vec![("claude".into(), "/work/a".into())],
+        ..Default::default()
+    };
+    let pad = Control::from_note(vibeconsole_core::PAD_CHANNEL, 36).unwrap();
+    let mapping = orca_mapping(&mut ui, &path, pad, mappings::Input::Pad, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(mapping.action.encode(), "orca-jump:@two:/work/a");
+    // Without any folder it is still offered; `Map agents` accepts the jump it offers.
+    let mut config = config;
+    config.agents[0].dir = None;
+    mappings::save_config(&path, &config).unwrap();
+    let mut ui = Script {
+        keys: [Down, Enter, Enter].into(),
+        ..Default::default()
+    };
+    let mapping = orca_mapping(&mut ui, &path, pad, mappings::Input::Pad, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(mapping.action.encode(), "orca-jump:@two:/");
+    mappings::check_agent_mappings("", &[mapping], &config).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -21555,6 +21843,8 @@ fn agents_sublist_marks_refused_orca_folders_and_rechecks_after_an_edit() {
             show(&documents),
             show(&project),
             show(&work).replace("--signal=KILL", "--kill-after=1"),
+            // v9 ticket 102: which session, once the folder is right.
+            "timeout --kill-after=1 3 orca worktree ps --json".into(),
             show(&documents),
             show(&project),
             show(&work)
@@ -21660,7 +21950,8 @@ fn a_refused_orca_folder_offers_orcas_workspace_folders() {
             show(&other).replace("--kill-after=1", "--signal=KILL"),
             show(&documents),
             listed.clone(),
-            show(&other)
+            show(&other),
+            "timeout --kill-after=1 3 orca worktree ps --json".into()
         ]
     );
     let agents = mappings::load_config(&path).unwrap().agents;
@@ -28167,6 +28458,7 @@ fn a_single_use_prompt_sent_once_moves_to_done_with_its_note() {
             dir: None,
             octave: 1,
             host: mappings::Host::Tmux,
+            session: None,
         }],
         mappings: vec![
             Mapping::new_action(once, mappings::Input::Pad, prompt("fix-bug")).unwrap(),
@@ -28642,6 +28934,9 @@ fn a_single_use_prompt_to_an_orca_agent_notes_its_session() {
         project: "api".into(),
         pane: pane.into(),
         state: AgentState::Finished,
+        id: None,
+        title: None,
+        updated: None,
     };
     ui.orca_places
         .insert("orca-claude".into(), OrcaPlace::Live(live, None));
@@ -32491,6 +32786,7 @@ fn live_says_terminal_turns_are_not_seen_while_codex_hooks_are_missing() {
         dir: Some(std::env::temp_dir().to_str().unwrap().into()),
         octave: 1,
         host: mappings::Host::AppServer,
+        session: None,
     }];
     mappings::save_config(&path, &config).unwrap();
     let live = |ui: &mut Terminal| {

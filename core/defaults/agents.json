@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "default_agent": "Claude Code",
   "agent_model": "",
   "agent_installer": "auto",
@@ -11,7 +11,8 @@
       "window": "claude",
       "dir": null,
       "octave": 1,
-      "host": "tmux"
+      "host": "tmux",
+      "session": null
     },
     {
       "name": "codex",
@@ -19,7 +20,8 @@
       "window": "codex",
       "dir": null,
       "octave": -1,
-      "host": "tmux"
+      "host": "tmux",
+      "session": null
     }
   ]
 }

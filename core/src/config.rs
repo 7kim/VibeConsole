@@ -81,8 +81,9 @@ pub const MAPPINGS_VERSION: u64 = 24;
 /// v14 (v9 ticket 68) adds `rumble_triggers`; older files load it off.
 pub const DEVICES_VERSION: u64 = 14;
 /// agents.json: v2 (v7.8 ticket 47) adds `agent_installer`; v1 files load Auto. v3 (v7.9
-/// ticket 141) adds host `app-server`; v2 files load unchanged.
-pub const AGENTS_VERSION: u64 = 3;
+/// ticket 141) adds host `app-server`; v2 files load unchanged. v4 (v9 ticket 102) adds an Orca
+/// agent's `session`; older files load none.
+pub const AGENTS_VERSION: u64 = 4;
 /// The files, in the order they are applied: each one's references (variables, MIDI
 /// devices, idle settings) are in place before it is checked.
 pub const FILES: [&str; 5] = [
@@ -1682,6 +1683,7 @@ fn agents(config: &Config) -> Value {
                 "dir": a.dir,
                 "octave": a.octave,
                 "host": a.host.text(),
+                "session": a.session,
             })
         })
         .collect::<Vec<_>>();
@@ -1727,7 +1729,9 @@ fn apply_agents(at: &Obj, config: &mut Config) -> Result<()> {
     }
     let mut agents = Vec::new();
     for a in at.objects("agents")? {
-        a.only(&["name", "launch", "window", "dir", "octave", "host"])?;
+        a.only(&[
+            "name", "launch", "window", "dir", "octave", "host", "session",
+        ])?;
         let mut agent = a.check(
             "name",
             mappings::Agent::new(a.str("name")?, a.str("launch")?, a.str("window")?),
@@ -1738,6 +1742,9 @@ fn apply_agents(at: &Obj, config: &mut Config) -> Result<()> {
         }
         agent.octave = a.int("octave")?;
         agent.host = a.check("host", mappings::Host::parse(a.str("host")?))?;
+        if at.int::<u64>("version")? >= 4 {
+            agent.session = optional(&a, "session")?;
+        }
         agents.push(agent);
     }
     at.check("agents", mappings::validate_agents(&agents))?;
@@ -3642,6 +3649,47 @@ mod tests {
         assert!(error.contains("agent_installer"), "{error}");
     }
 
+    /// v9 ticket 102: agents.json v4 saves the Orca session an agent names; a v3 file, which has
+    /// none, loads unchanged; a bad ID, or one on an agent outside Orca, is refused by name.
+    #[test]
+    fn agents_json_v4_keeps_the_chosen_orca_session_and_v3_loads_without_one() {
+        let dir = folder("orca-session");
+        let path = dir.join("mappings.tsv");
+        let mut config = agents_changed();
+        mappings::save_config(&path, &config).unwrap();
+        let file = dir.join("agents.json");
+        super::forget(&file);
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+        let mut v3: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(v3["version"], 4);
+        v3["version"] = 3.into();
+        for agent in v3["agents"].as_array_mut().unwrap() {
+            agent.as_object_mut().unwrap().remove("session");
+        }
+        fs::write(&file, serde_json::to_string_pretty(&v3).unwrap()).unwrap();
+        super::forget(&file);
+        let at = |config: &Config, name: &str| {
+            config.agents.iter().position(|a| a.name == name).unwrap()
+        };
+        let review = at(&config, "review");
+        config.agents[review].session = None;
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+        let helper = at(&config, "helper");
+        for (agent, id) in [
+            (review, "--all"),
+            (review, ""),
+            (review, "a b"),
+            (helper, "ok-1"),
+        ] {
+            let mut bad = config.clone();
+            bad.agents[agent].session = Some(id.into());
+            let error = mappings::save_config(&path, &bad).unwrap_err().to_string();
+            assert!(error.contains(&bad.agents[agent].name), "{error}");
+            assert!(error.contains("session"), "{error}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.9 ticket 141: agents.json v3 saves host app-server; a v2 file loads unchanged.
     /// app-server with a non-Codex launch, or with no folder, is refused naming the agent,
     /// and the last valid file stays.
@@ -3653,9 +3701,11 @@ mod tests {
         mappings::save_config(&path, &config).unwrap();
         let file = dir.join("agents.json");
         let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(saved["version"], 3);
         let mut v2 = saved.clone();
         v2["version"] = 2.into();
+        for agent in v2["agents"].as_array_mut().unwrap() {
+            agent.as_object_mut().unwrap().remove("session");
+        }
         fs::write(&file, serde_json::to_string_pretty(&v2).unwrap()).unwrap();
         super::forget(&file);
         assert_eq!(mappings::load_config(&path).unwrap(), config);
@@ -4681,6 +4731,7 @@ mod tests {
         orca.host = mappings::Host::Orca;
         orca.dir = Some("${PROJ}/api".into());
         orca.octave = 3;
+        orca.session = Some("bd42e81a-e5ef".into());
         let mut herdr = mappings::Agent::new("helper", "codex", "helper").unwrap();
         herdr.host = mappings::Host::Herdr;
         herdr.octave = -2;
@@ -4739,6 +4790,7 @@ mod tests {
 
         // The full move: every part from one v34 file, nothing lost, the TSV kept.
         let mut all = agents_changed();
+        all.agents[2].session = None; // the TSV has none (v9 ticket 102)
         let (lights, settings) = (lit(), changed());
         all.status_lights = lights.status_lights;
         all.light_folders = lights.light_folders;

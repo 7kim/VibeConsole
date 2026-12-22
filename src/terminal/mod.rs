@@ -2769,7 +2769,10 @@ impl Terminal {
         let in_state = |name: &str, state: AgentState| {
             let running = !matches!(
                 state,
-                AgentState::NotRunning | AgentState::OtherFolder | AgentState::StatusUnknown
+                AgentState::NotRunning
+                    | AgentState::OtherFolder
+                    | AgentState::SessionEnded
+                    | AgentState::StatusUnknown
             );
             (self.agent_since.get(name))
                 .filter(|(since, _)| running && *since == state)
@@ -2823,6 +2826,7 @@ impl Terminal {
                 let state = match place {
                     Some(OrcaPlace::NotRunning) => AgentState::NotRunning,
                     Some(OrcaPlace::OtherFolder(_)) => AgentState::OtherFolder,
+                    Some(OrcaPlace::Ended) => AgentState::SessionEnded,
                     Some(OrcaPlace::Live(session, _)) => session.state,
                     _ if host == mappings::Host::Orca => AgentState::StatusUnknown,
                     _ => *state,
@@ -2874,6 +2878,7 @@ impl Terminal {
                 AgentState::Idle
                 | AgentState::NotRunning
                 | AgentState::OtherFolder
+                | AgentState::SessionEnded
                 | AgentState::StatusUnknown => 3,
                 AgentState::Finished => 4,
             };
@@ -3251,7 +3256,7 @@ impl Terminal {
                     .orca_places
                     .get(&row.name)
                     .and_then(OrcaPlace::live)
-                    .ok_or_else(|| format!("Orca: no unique live pane for {}", row.name))?;
+                    .ok_or_else(|| self.no_orca_pane(&row.name))?;
                 self.actions.submit(
                     Action::OrcaJump {
                         agent: session.kind.clone(),
@@ -4148,6 +4153,10 @@ impl Terminal {
                         .orca_check
                         .as_ref()
                         .map_or("", |check| check.mark(agent.host, directory.as_deref()));
+                    let mark = match self.orca_places.get(&agent.name) {
+                        Some(OrcaPlace::Ended) => " · ⚠ its session ended",
+                        _ => mark,
+                    };
                     let folder = AgentRow {
                         name: String::new(),
                         project: String::new(),
@@ -5258,7 +5267,12 @@ impl Terminal {
                 .filter(|a| a.host == mappings::Host::Orca)
                 .filter_map(|a| {
                     let folder = config.agent_directory(a).ok()??;
-                    Some((a.name.clone(), a.launch.clone(), folder))
+                    // v9 ticket 102: one that names its session takes no other's state.
+                    let name = match a.session {
+                        None => a.name.clone(),
+                        Some(_) => String::new(),
+                    };
+                    Some((name, a.launch.clone(), folder))
                 })
                 .collect::<Vec<_>>();
             crate::status::hosted_states(sessions, &orca)
@@ -5487,11 +5501,20 @@ impl Terminal {
                 _ => format!("spd-say: {e}").into(),
             })
     }
+    /// Why there is no pane to go to for an Orca agent.
+    fn no_orca_pane(&self, agent: &str) -> String {
+        match self.orca_places.get(agent) {
+            Some(OrcaPlace::Ended) => format!(
+                "Orca: the session chosen for {agent} has ended; choose another in 3 Agents"
+            ),
+            _ => format!("Orca: no unique live pane for {agent}"),
+        }
+    }
     /// Orca agents take their light state from their place, else from the hooks.
     fn apply_orca_places(&mut self, hosted: &[(String, AgentState)]) {
         for (name, _, state) in &mut self.agent_states {
             match self.orca_places.get(name) {
-                Some(OrcaPlace::NotRunning | OrcaPlace::OtherFolder(_)) => {
+                Some(OrcaPlace::NotRunning | OrcaPlace::OtherFolder(_) | OrcaPlace::Ended) => {
                     *state = AgentState::Idle
                 }
                 Some(OrcaPlace::Live(live, _)) if live.state != AgentState::StatusUnknown => {
@@ -9487,7 +9510,7 @@ impl Terminal {
                     .and_then(OrcaPlace::live)
                     .map(|(pane, _)| pane.clone())
                 else {
-                    self.notice = format!("Orca: no unique live pane for {agent}");
+                    self.notice = self.no_orca_pane(&agent);
                     return Ok(false);
                 };
                 let worktree = format!("path:{}", pane.workspace);
@@ -13457,7 +13480,7 @@ fn step_editor(
                     10 => {
                         let any = Control::from_note(vibeconsole_core::PAD_CHANNEL, 36)
                             .ok_or("no pad")?;
-                        orca_mapping(ui, any, mappings::Input::Pad, None)?
+                        orca_mapping(ui, path, any, mappings::Input::Pad, None)?
                             .map(|m| Step::Do(m.action))
                     }
                     11 => t3_action(ui, None)?.map(Step::Do),
@@ -14158,6 +14181,8 @@ pub(crate) enum OrcaPlace {
     OtherFolder(Vec<String>),
     /// v7.8 ticket 71: more than one live pane matched (their workspaces); never a guess.
     Several(Vec<String>),
+    /// v9 ticket 102: the session chosen for it isn't live; no other is taken.
+    Ended,
     /// Orca didn't answer, or the agent's folder is invalid.
     Unknown,
 }
@@ -14199,7 +14224,18 @@ fn orca_place(
     let (Some(live), Ok(folder)) = (live, folder) else {
         return OrcaPlace::Unknown;
     };
+    let chosen =
+        (agent.session.as_deref()).map(|id| crate::status::orca_session(live, &agent.launch, id));
+    let named = match chosen {
+        None => None,
+        Some(Ok(Some(named))) => Some(named),
+        Some(Ok(None)) => return OrcaPlace::Ended,
+        Some(Err(_)) => return OrcaPlace::Unknown,
+    };
     let mut panes = live.iter().filter(|pane| {
+        if let Some(named) = named {
+            return pane.pane == named.pane;
+        }
         pane.kind == agent.launch
             && folder
                 .as_ref()
@@ -14242,8 +14278,13 @@ fn orca_place(
 #[cfg(not(test))]
 fn orca_snapshot() -> Option<Vec<crate::status::OrcaSession>> {
     use std::sync::Mutex;
-    static CACHE: Mutex<(Option<Instant>, Option<Vec<crate::status::OrcaSession>>)> =
-        Mutex::new((None, None));
+    static CACHE: Mutex<(Option<Instant>, OrcaKnown)> = Mutex::new((
+        None,
+        OrcaKnown {
+            live: None,
+            missed: false,
+        },
+    ));
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if cache
         .0
@@ -14252,10 +14293,27 @@ fn orca_snapshot() -> Option<Vec<crate::status::OrcaSession>> {
         cache.0 = Some(Instant::now());
         std::thread::spawn(|| {
             let sessions = orca_live();
-            CACHE.lock().unwrap_or_else(|e| e.into_inner()).1 = sessions;
+            let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache.1.answered(sessions);
         });
     }
-    cache.1.clone()
+    cache.1.live.clone()
+}
+/// v9 ticket 102: what Orca last said is live. One missed answer keeps it, so a slow moment
+/// doesn't put a waiting agent's light out and alert again; the second says nothing is known.
+#[derive(Default)]
+struct OrcaKnown {
+    live: Option<Vec<crate::status::OrcaSession>>,
+    missed: bool,
+}
+impl OrcaKnown {
+    fn answered(&mut self, answer: Option<Vec<crate::status::OrcaSession>>) {
+        let missed = answer.is_none();
+        if !missed || self.missed {
+            self.live = answer;
+        }
+        self.missed = missed;
+    }
 }
 
 /// Orca's live agent panes, or None when its CLI is missing, slow, fails or answers
@@ -14386,7 +14444,17 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
     }
     let existing = config.agents.get(index).cloned();
     let operation = if existing.is_some() {
-        choose(ui, "Agent", &strings(&["Edit", "Remove", "Back"]))?
+        let mut rows = strings(&["Edit", "Remove"]);
+        if existing.as_ref().map(|a| a.host) == Some(mappings::Host::Orca) {
+            rows.push("Choose session".into());
+        }
+        let session = rows.len();
+        rows.push("Back".into());
+        let picked = choose(ui, "Agent", &rows)?;
+        if session == 3 && picked == Some(2) {
+            return choose_orca_session(ui, path, index, true);
+        }
+        picked
     } else {
         Some(0)
     };
@@ -14530,6 +14598,11 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 refused = folder.is_some() && checked.is_err();
                 unchecked = checked?;
             }
+            if let Some(old) = &existing
+                && (old.host, &old.launch, &old.dir) == (agent.host, &agent.launch, &agent.dir)
+            {
+                agent.session = old.session.clone();
+            }
             if let Some(old) = &existing {
                 // v7.8 ticket 28: a rename keeps the devices that follow it, in the same save.
                 for follows in &mut config.device_lights.follows {
@@ -14568,10 +14641,104 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
             (Ok(()), Some(notice)) => {
                 choose(ui, &notice, &strings(&["Back"]))?;
             }
+            (Ok(()), None) if host == mappings::Host::Orca => {
+                choose_orca_session(ui, path, index, false)?;
+            }
             (Ok(()), None) => {}
         }
         return Ok(());
     }
+}
+
+/// v9 ticket 102: which Orca session agent `index` is, among the live ones of its kind in its
+/// folder. Saved by Orca's ID, so a new title changes nothing. Not `asked` (after a save): only
+/// when there is something to choose.
+fn choose_orca_session(ui: &mut impl Ui, path: &Path, index: usize, asked: bool) -> Result<()> {
+    let mut config = mappings::load_config(path)?;
+    let agent = config.agents.get(index).ok_or("no such agent")?;
+    if !asked && agent.session.is_some() {
+        return Ok(());
+    }
+    let folder = config.agent_directory(agent)?.unwrap_or_default();
+    #[cfg(test)]
+    let program: Result<String> = Ok("orca".into()); // scripted runners never start it
+    #[cfg(not(test))]
+    let program = crate::actions::orca_program();
+    let live = program
+        .and_then(|orca| {
+            ui.run(&[
+                "timeout",
+                "--kill-after=1",
+                "3",
+                &orca,
+                "worktree",
+                "ps",
+                "--json",
+            ])
+        })
+        .ok()
+        .and_then(|reply| crate::status::orca_live_sessions(&reply));
+    let Some(live) = live else {
+        return match asked {
+            true => not_saved(ui, &format!("process: {ORCA_NO_ANSWER}")),
+            false => Ok(()),
+        };
+    };
+    let sessions = (live.iter())
+        // Without a folder of its own it matches anywhere, as `orca_place` does.
+        .filter(|s| {
+            s.kind == agent.launch
+                && (agent.dir.is_none() || Path::new(&s.workspace).starts_with(&folder))
+        })
+        .filter_map(|s| Some((s.id.clone()?, s)))
+        .collect::<Vec<_>>();
+    if !asked && sessions.len() < 2 {
+        return Ok(());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut rows = vec![format!("None: the only {} session running", agent.launch)];
+    rows.extend(sessions.iter().map(|(_, s)| {
+        let mut row = format!(
+            "{} · {}",
+            s.title.as_deref().unwrap_or("(no title)"),
+            s.state.label()
+        );
+        if let Some(at) = s.updated {
+            let age = now.saturating_sub(Duration::from_millis(at));
+            row += &format!(" · {}", age_text(age));
+        }
+        if s.workspace != folder {
+            row += &format!(" · {}", folder_name(&s.workspace));
+        }
+        row
+    }));
+    let mut title = format!(
+        "Which session is {}?\nIts state, jumps and prompts follow the one you choose.",
+        agent.name
+    );
+    let saved = match &agent.session {
+        None => Some(0),
+        Some(id) => sessions
+            .iter()
+            .position(|(live, _)| live == id)
+            .map(|at| at + 1),
+    };
+    if let (None, Some(id)) = (saved, &agent.session) {
+        title += &match crate::status::orca_session(&live, &agent.launch, id) {
+            Err(error) => format!("\n{error}"),
+            Ok(_) => "\nThe session chosen before has ended.".into(),
+        };
+    }
+    let Some(picked) = choose_saved(ui, &title, rows, saved)? else {
+        return Ok(());
+    };
+    config.agents[index].session = picked.checked_sub(1).map(|at| sessions[at].0.clone());
+    if let Err(error) = mappings::save_config(path, &config) {
+        not_saved(ui, &error)?;
+    }
+    Ok(())
 }
 
 /// v7.9 ticket 127: the folders Orca has as workspaces (`orca worktree list`, 3 s at most,
@@ -14675,6 +14842,7 @@ fn save_changed_agent_folders(
     let mut picked = BTreeSet::new();
     'retry: loop {
         let mut unchecked = Vec::new();
+        let mut moved = Vec::new();
         for (index, agent) in next
             .agents
             .iter()
@@ -14691,6 +14859,13 @@ fn save_changed_agent_folders(
             // A picked folder still needs a fresh check if it matches the agent's old folder.
             if previous.as_ref() == Some(&folder) && !picked.contains(&index) {
                 continue;
+            }
+            // v9 ticket 102: the session chosen in the old folder isn't this one's.
+            if previous.as_ref() != Some(&folder)
+                && (current.agents.iter())
+                    .any(|a| a.name == agent.name && a.session == agent.session)
+            {
+                moved.push(index);
             }
             match check_orca_agent_folder(ui, &agent.name, folder.as_deref()) {
                 Ok(notice) => unchecked.extend(notice),
@@ -14711,6 +14886,9 @@ fn save_changed_agent_folders(
                 }
                 Err(error) => return Err(error),
             }
+        }
+        for index in moved {
+            next.agents[index].session = None;
         }
         mappings::save_config(path, &next)?;
         if !unchecked.is_empty() {
@@ -23952,6 +24130,7 @@ fn orca_rows() -> Vec<String> {
 /// The Orca family (v7 ticket 15): Orca's Linux default keys, "needs me" and agent jump.
 fn orca_mapping(
     ui: &mut impl Ui,
+    path: &Path,
     pad: Control,
     input: mappings::Input,
     stars: Option<&Path>,
@@ -23970,13 +24149,25 @@ fn orca_mapping(
     let action = match choice {
         0 => orca_needs_me()?,
         1 => {
-            let agents = ui.orca_agents()?;
+            let mut agents = ui.orca_agents()?;
+            let open = agents.len();
+            // v9 ticket 102: an agent that names its session is a jump of its own, by name.
+            let config = mappings::load_config(path)?;
+            for agent in config.agents.iter().filter(|a| a.session.is_some()) {
+                // Found by name: a folder is only shown.
+                let folder = config.agent_directory(agent)?.unwrap_or_else(|| "/".into());
+                agents.push((format!("@{}", agent.name), folder));
+            }
             if agents.is_empty() {
                 return Err("validation: Orca has no agent terminals open; start one first".into());
             }
             let names = agents
                 .iter()
-                .map(|(agent, folder)| format!("{agent} in {folder}"))
+                .enumerate()
+                .map(|(n, (agent, folder))| match n < open {
+                    true => format!("{agent} in {folder}"),
+                    false => format!("{} (its chosen session)", &agent[1..]),
+                })
                 .collect::<Vec<_>>();
             let Some(index) = choose(ui, "Jump to which agent?", &names)? else {
                 return Ok(None);
@@ -24903,7 +25094,7 @@ fn assignment_action(
         };
         Mapping::new_action(pad, input, action).map_err(stage("validation"))?
     } else if family == 8 {
-        let Some(mapping) = orca_mapping(ui, pad, input, Some(path))? else {
+        let Some(mapping) = orca_mapping(ui, path, pad, input, Some(path))? else {
             return Ok(None);
         };
         mapping

@@ -2197,7 +2197,12 @@ pub fn map_agents_request(
     for agent in &config.agents {
         let action = match agent.host {
             Host::Orca => crate::actions::Action::OrcaJump {
-                agent: agent.launch.clone(),
+                // v9 ticket 102: by name, so two agents in one folder have a jump each.
+                agent: if agent.session.is_some() {
+                    format!("@{}", agent.name)
+                } else {
+                    agent.launch.clone()
+                },
                 folder: config.agent_directory(agent)?.unwrap_or_else(|| "/".into()),
                 pane: None,
             },
@@ -2264,8 +2269,10 @@ pub fn check_agent_mappings(
             crate::actions::Action::OrcaJump { agent, folder, .. } => {
                 config.agents.iter().any(|a| {
                     a.host == Host::Orca
-                        && &a.launch == agent
-                        && config.agent_directory(a).ok().flatten().as_ref() == Some(folder)
+                        && (agent.strip_prefix('@') == Some(&a.name)
+                            || &a.launch == agent
+                                && config.agent_directory(a).ok().flatten().as_ref()
+                                    == Some(folder))
                 })
             }
             crate::actions::Action::HerdrFocus(name) => config
@@ -3672,6 +3679,9 @@ pub struct Agent {
     /// Where the agent lives (v7 ticket 49). Orca: `launch` is the Orca agent kind (e.g.
     /// `claude`) and the folder is its workspace. herdr: `name` is herdr's agent name.
     pub host: Host,
+    /// v9 ticket 102: the one Orca session (`orcaSessionId`) this agent is, when several share
+    /// its folder; None is the session of its kind in its folder.
+    pub session: Option<String>,
 }
 /// Where an agent lives (v7 ticket 49). T3 Code has no supported way to send a prompt, so
 /// it can't host one.
@@ -3731,6 +3741,7 @@ impl Agent {
             // Spec defaults: Claude +1, Codex −1.
             octave: if name == "codex" { -1 } else { 1 },
             host: Host::Tmux,
+            session: None,
         })
     }
 }
@@ -3864,6 +3875,15 @@ pub(crate) fn validate_agents(agents: &[Agent]) -> Result<()> {
         Agent::new(&agent.name, &agent.launch, &agent.window)?;
         agent.dir.as_deref().map(directory_syntax).transpose()?;
         crate::status::valid_octave(agent.octave)?;
+        if let Some(id) = &agent.session
+            && (agent.host != Host::Orca || !crate::status::valid_id(id))
+        {
+            return Err(format!(
+                "agent {}: its session must be an Orca session ID, on an Orca agent",
+                agent.name
+            )
+            .into());
+        }
         match agent.host {
             Host::Orca if !simple_name(&agent.launch) => {
                 return Err(format!(

@@ -17,13 +17,15 @@ pub enum AgentState {
     NotRunning,
     /// An Orca-hosted agent whose live pane is in another folder.
     OtherFolder,
+    /// v9 ticket 102: an Orca agent whose chosen session is no longer live.
+    SessionEnded,
     /// An Orca-hosted agent whose state Orca didn't give in a word VibeConsole knows.
     StatusUnknown,
 }
 
 impl AgentState {
     /// Every state, in declaration order.
-    pub const ALL: [AgentState; 8] = [
+    pub const ALL: [AgentState; 9] = [
         Self::Idle,
         Self::Thinking,
         Self::NeedsInput,
@@ -31,6 +33,7 @@ impl AgentState {
         Self::NeedsDecision,
         Self::NotRunning,
         Self::OtherFolder,
+        Self::SessionEnded,
         Self::StatusUnknown,
     ];
 
@@ -44,6 +47,7 @@ impl AgentState {
             Self::NeedsDecision => "needs-decision",
             Self::NotRunning => "not-running",
             Self::OtherFolder => "other-folder",
+            Self::SessionEnded => "session-ended",
             Self::StatusUnknown => "status-unknown",
         }
     }
@@ -57,6 +61,7 @@ impl AgentState {
             Self::Finished => "FINISHED",
             Self::NotRunning => "NOT RUNNING",
             Self::OtherFolder => "OTHER FOLDER",
+            Self::SessionEnded => "SESSION ENDED",
             Self::StatusUnknown => "STATUS UNKNOWN",
             Self::Idle => "IDLE",
         }
@@ -704,18 +709,43 @@ pub struct OrcaSession {
     pub project: String,
     pub pane: String,
     pub state: AgentState,
+    /// v9 ticket 102: Orca's own ID for the session, its conversation's title and when it last
+    /// did something (ms since 1970); only to choose one, so each may be missing.
+    pub id: Option<String>,
+    pub title: Option<String>,
+    pub updated: Option<u64>,
 }
 
+/// v9 ticket 102: the live session an agent names; None when it ended. An error when a live
+/// one of its kind has no ID, so it may be the one.
+pub fn orca_session<'a>(
+    live: &'a [OrcaSession],
+    kind: &str,
+    id: &str,
+) -> crate::Result<Option<&'a OrcaSession>> {
+    let of_kind = || live.iter().filter(|s| s.kind == kind);
+    let found = of_kind().find(|s| s.id.as_deref() == Some(id));
+    if found.is_none() && of_kind().any(|s| s.id.is_none()) {
+        return Err(format!(
+            "Orca: which {kind} session is the chosen one can't be told (a live one has no ID)"
+        )
+        .into());
+    }
+    Ok(found)
+}
+
+/// An ID Orca gives a pane or a session, never read as an option.
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
 pub(crate) fn valid_pane(pane: &str) -> bool {
-    pane.split_once(':').is_some_and(|(tab, leaf)| {
-        [tab, leaf].iter().all(|id| {
-            !id.is_empty()
-                && id.len() <= 128
-                && id
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-        })
-    })
+    pane.split_once(':')
+        .is_some_and(|(tab, leaf)| valid_id(tab) && valid_id(leaf))
 }
 
 /// Orca's local live panes. An incomplete reply cannot establish absence.
@@ -764,6 +794,13 @@ pub fn orca_live_sessions(text: &str) -> Option<Vec<OrcaSession>> {
                 pane: pane.into(),
                 state: orca_state(agent["state"].as_str().unwrap_or_default())
                     .unwrap_or(AgentState::StatusUnknown),
+                id: (agent["orcaSessionId"].as_str())
+                    .filter(|id| valid_id(id))
+                    .map(Into::into),
+                title: (agent["conversationName"].as_str())
+                    .map(|t| t.chars().filter(|c| !c.is_control()).collect::<String>())
+                    .filter(|t| !t.trim().is_empty()),
+                updated: agent["updatedAt"].as_u64(),
             });
         }
     }
@@ -971,7 +1008,8 @@ fn sessions_in(dir: &Path, alive: impl Fn(u32) -> bool) -> Vec<Session> {
 /// v7 ticket 59: sessions that belong to one Orca-hosted agent, matched by host facts only:
 /// the same agent kind, inside the agent's folder (the most specific folder wins). `hosted`
 /// is (agent name, kind, folder). Returns each matched agent's most urgent state, and the
-/// sessions left for folder lights; a session two agents could claim stays a folder session.
+/// sessions left for folder lights; a session two agents could claim stays a folder session,
+/// as does one an agent with no name here (v9 ticket 102: it names its own session) could.
 pub fn hosted_states(
     sessions: Vec<Session>,
     hosted: &[(String, String, String)],
@@ -998,6 +1036,10 @@ pub fn hosted_states(
             rest.push(session); // none, or ambiguous: light by folder only
             continue;
         };
+        if name.is_empty() {
+            rest.push(session);
+            continue;
+        }
         match states.iter_mut().find(|(n, _)| n == name) {
             Some(entry) if urgency(session.state) > urgency(entry.1) => entry.1 = session.state,
             Some(_) => {}
@@ -3621,6 +3663,26 @@ mod tests {
             id: String::new(),
         }];
         assert_eq!(with_fallback(hooks, found).len(), 3);
+    }
+
+    /// v9 ticket 102: a session in the folder of an agent that names its own (no name here)
+    /// stays a folder session: not that agent's, nor another agent's there.
+    #[test]
+    fn a_session_beside_a_chosen_one_still_lights_its_folder() {
+        let waiting = || {
+            vec![Session {
+                state: AgentState::NeedsInput,
+                cwd: "/work/app".into(),
+                kind: "claude",
+                pane: None,
+                id: String::new(),
+            }]
+        };
+        let at = |name: &str| (name.to_owned(), "claude".to_owned(), "/work/app".to_owned());
+        for hosted in [vec![at("")], vec![at(""), at("other")]] {
+            let (states, rest) = hosted_states(waiting(), &hosted);
+            assert_eq!((states.len(), rest.len()), (0, 1), "{hosted:?}");
+        }
     }
 
     /// v7 ticket 59: a session from Claude in an Orca-hosted agent's folder lights that

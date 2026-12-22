@@ -1860,10 +1860,13 @@ fn orca_doctor(
                         .unwrap_or_default()
                 ),
                 Some(OrcaPlace::Several(workspaces)) => format!(
-                    "status unknown: more than one live {kind} pane ({}); {} its folder",
+                    "status unknown: more than one live {kind} pane ({}); {} its folder or choose its session in 3 Agents",
                     workspaces.join(", "),
                     if agent.dir.is_some() { "narrow" } else { "set" }
                 ),
+                Some(OrcaPlace::Ended) => {
+                    "the session chosen for it has ended; choose another in 3 Agents".to_owned()
+                }
                 Some(OrcaPlace::Unknown) | None => match config.agent_directory(agent) {
                     Err(error) => format!("status unknown: its folder: {error}"),
                     Ok(_) => "status unknown".to_owned(),
@@ -2190,11 +2193,13 @@ mod tests {
                 ("orca-codex", "codex", None),
                 ("orca-omp", "omp", Some("/x/Elsewhere")),
                 ("orca-opencode", "opencode", None),
+                ("orca-ended", "opencode", None),
             ]
             .map(|(name, kind, dir)| {
                 let mut agent = crate::mappings::Agent::new(name, kind, name).unwrap();
                 agent.host = crate::mappings::Host::Orca;
                 agent.dir = dir.map(Into::into);
+                agent.session = (name == "orca-ended").then(|| "gone".into());
                 agent
             })
             .to_vec(),
@@ -2204,9 +2209,9 @@ mod tests {
             {"hostId":"local","path":"/x/Documents/VibeConsole","repo":"VibeConsole","agents":[
                 {"agentType":"claude","paneKey":"a:claude","state":"working","hasLivePty":true},
                 {"agentType":"omp","paneKey":"a:omp","state":"idle","hasLivePty":true},
-                {"agentType":"opencode","paneKey":"a:opencode","state":"idle","hasLivePty":true}]},
+                {"agentType":"opencode","orcaSessionId":"id-a","paneKey":"a:opencode","state":"idle","hasLivePty":true}]},
             {"hostId":"local","path":"/x/Trading","repo":"Trading","agents":[
-                {"agentType":"opencode","paneKey":"b:opencode","state":"idle","hasLivePty":true}]}
+                {"agentType":"opencode","orcaSessionId":"id-b","paneKey":"b:opencode","state":"idle","hasLivePty":true}]}
         ]}}"#;
         let live = crate::status::orca_live_sessions(reply).unwrap();
         assert_eq!(
@@ -2215,7 +2220,8 @@ mod tests {
                 "Orca agent orca-claude: live in /x/Documents/VibeConsole (WORKING)",
                 "Orca agent orca-codex: not running (no live codex pane in Orca)",
                 "Orca agent orca-omp: running only in another folder: /x/Documents/VibeConsole (its folder is /x/Elsewhere)",
-                "Orca agent orca-opencode: status unknown: more than one live opencode pane (/x/Documents/VibeConsole, /x/Trading); set its folder",
+                "Orca agent orca-opencode: status unknown: more than one live opencode pane (/x/Documents/VibeConsole, /x/Trading); set its folder or choose its session in 3 Agents",
+                "Orca agent orca-ended: the session chosen for it has ended; choose another in 3 Agents",
             ]
         );
         assert_eq!(
