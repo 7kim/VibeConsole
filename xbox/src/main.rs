@@ -1,5 +1,5 @@
-//! v9 ticket 02: `vibeconsole-xbox`, run by hand as root (sudo). Takes the first Xbox controller
-//! on the cable from its kernel driver, gives games one virtual controller through uinput, and
+//! v9 ticket 02: `vibeconsole-xbox`, run by hand as root (sudo). Takes one Xbox controller
+//! on the cable (the first, or `--serial`/`--port`) from its kernel driver, gives games one virtual controller through uinput, and
 //! on exit stops the motors and hands the controller back to the kernel driver.
 use evdev::{AttributeSet, BusType, EventSummary, FFEffectCode, FFEffectKind, InputId, UInputCode};
 use evdev::{UinputAbsSetup, uinput::VirtualDevice};
@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use vibeconsole_xbox::{gip, pad, triggers};
+use vibeconsole_xbox::{choice, gip, pad, triggers};
 
 /// GIP's interface: vendor class, subclass 0x47, protocol 0xD0 ([MS-GIPUSB] §2.2.9.1).
 const GIP_INTERFACE: (u8, u8, u8) = (0xFF, 0x47, 0xD0);
@@ -41,6 +41,14 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
+    let options = choice::parse(std::env::args().skip(1))?;
+    let mut devices = controllers()?;
+    let found = devices.iter().map(|(f, ..)| f.clone()).collect::<Vec<_>>();
+    let chosen = choice::choose(&found, &options.which)?;
+    if options.list {
+        found.iter().for_each(|f| println!("{f}"));
+        return Ok(());
+    }
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [
         signal_hook::consts::SIGINT,
@@ -50,23 +58,20 @@ fn run() -> Result<()> {
         signal_hook::flag::register(signal, Arc::clone(&stop))
             .map_err(|e| format!("signals: {e}"))?;
     }
-    let (info, number) = nusb::list_devices()
-        .wait()
-        .map_err(|e| format!("find: cannot list USB devices: {e}"))?
-        .find_map(|d| {
-            let gip = d
-                .interfaces()
-                .find(|i| (i.class(), i.subclass(), i.protocol()) == GIP_INTERFACE)?;
-            Some((d.clone(), gip.interface_number()))
-        })
-        .ok_or("find: no Xbox controller on the cable (no GIP interface on USB)")?;
-    let (vendor, product) = (info.vendor_id(), info.product_id());
+    let _lock = choice::lock(choice::LOCK.as_ref(), options.check)?;
+    if options.check {
+        return Ok(());
+    }
+    let (this, info, number) = devices.swap_remove(chosen);
+    let (vendor, product) = this.id;
     let version = info.device_version();
-    println!(
-        "found {vendor:04x}:{product:04x} on bus {} device {}",
-        info.busnum(),
-        info.device_address()
-    );
+    println!("taking {this}");
+    if found.len() > 1 && options.which == choice::Which::First {
+        println!(
+            "it is the first of {}; --list shows them, --serial or --port chooses one",
+            found.len()
+        );
+    }
     let device = info
         .open()
         .wait()
@@ -76,12 +81,7 @@ fn run() -> Result<()> {
         .active_configuration()
         .map_err(|e| format!("open: {e}"))?
         .configuration_value();
-    let port = info
-        .sysfs_path()
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy();
-    let name = format!("{port}:{config}.{number}");
+    let name = format!("{}:{config}.{number}", this.port);
     // Before the controller is taken: whatever ends this process, even kill -9, the watcher sees
     // its pipe close and hands the controller back.
     let exe = std::env::current_exe().map_err(|e| format!("watcher: {e}"))?;
@@ -100,6 +100,30 @@ fn run() -> Result<()> {
     drop(watcher.stdin.take());
     let _ = watcher.wait();
     result
+}
+
+/// Every Xbox controller on USB, with its device and GIP interface. Reads sysfs only.
+fn controllers() -> Result<Vec<(choice::Found, nusb::DeviceInfo, u8)>> {
+    let devices = nusb::list_devices()
+        .wait()
+        .map_err(|e| format!("find: cannot list USB devices: {e}"))?;
+    Ok(devices
+        .filter_map(|d| {
+            let number = d
+                .interfaces()
+                .find(|i| (i.class(), i.subclass(), i.protocol()) == GIP_INTERFACE)?
+                .interface_number();
+            let port = d.sysfs_path().file_name().unwrap_or_default();
+            let found = choice::Found {
+                id: (d.vendor_id(), d.product_id()),
+                bus: d.busnum(),
+                device: d.device_address(),
+                port: port.to_string_lossy().into(),
+                serial: d.serial_number().map(Into::into),
+            };
+            Some((found, d, number))
+        })
+        .collect())
 }
 
 /// `--watch <interface>`: the hand-back. Waits for the driver to end (its pipe closes, however
