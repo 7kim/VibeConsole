@@ -16992,7 +16992,7 @@ fn ask_prompt(ui: &mut impl Ui, path: &Path) -> Result<()> {
     if prompt_files(&dir)?.iter().any(|f| f == name.trim()) {
         return Err(format!("prompt {} already exists; nothing saved", name.trim()).into());
     }
-    edit_prompt_from(ui, &dir, name.trim(), Some(&body), None)
+    edit_prompt_from(ui, &dir, name.trim(), Some(&body), None).map(|_| ())
 }
 /// An agent's prompt reply as prompt text: code fence lines dropped, trimmed.
 fn prompt_from_reply(reply: &str) -> String {
@@ -20078,7 +20078,7 @@ fn prompt_name(name: &str) -> bool {
 /// Edit (or create) prompt `name` on a hidden copy, then rename it into place: a failed or
 /// empty edit keeps the old prompt.
 fn edit_prompt(ui: &mut impl Ui, dir: &Path, name: &str) -> Result<()> {
-    edit_prompt_from(ui, dir, name, None, None)
+    edit_prompt_from(ui, dir, name, None, None).map(|_| ())
 }
 /// `start` (v7.7 ticket 169): the text a new prompt opens with, e.g. one an agent wrote.
 /// `config` (v7.9 ticket 284): a saved prompt's config, so the page switches its Single use,
@@ -20089,13 +20089,13 @@ fn edit_prompt_from(
     name: &str,
     start: Option<&str>,
     config: Option<&Path>,
-) -> Result<()> {
+) -> Result<bool> {
     if !prompt_name(name) {
         return Err(PROMPT_NAME_RULE.into());
     }
     let target = dir.join(name);
     let scratch = dir.join(format!(".{name}.edit"));
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<bool> {
         let was = match config {
             Some(path) => Some(
                 (mappings::load_config(path)
@@ -20117,7 +20117,7 @@ fn edit_prompt_from(
         std::fs::create_dir_all(dir)?; // the first prompt makes the folder
         std::fs::write(&scratch, old)?;
         if !prompt_box(ui, &format!("Prompt {name}"), &scratch, single.as_mut())? {
-            return Ok(()); // Esc: the saved prompt (or none) stays
+            return Ok(false); // Esc: the saved prompt (or none) stays
         }
         if std::fs::read(&scratch)?.iter().all(u8::is_ascii_whitespace) {
             return Err("validation: prompt is empty; nothing saved".into());
@@ -20132,7 +20132,7 @@ fn edit_prompt_from(
             }
             return Err(error.into());
         }
-        Ok(())
+        Ok(true)
     })();
     let _ = std::fs::remove_file(&scratch);
     result.map_err(stage("file I/O"))
@@ -20216,7 +20216,8 @@ fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                     choose(ui, &format!("{name}\n\n{text}"), &strings(&["Back"]))?;
                 }
                 Some(1) => match edit_prompt_from(ui, &dir, name, None, Some(path)) {
-                    Ok(()) => break Ok(()),
+                    Ok(true) => break Ok(()),
+                    Ok(false) => {}
                     Err(error) => not_saved(ui, &error)?,
                 },
                 Some(2) => match delete_prompt(ui, path, &dir, name) {
@@ -20415,27 +20416,29 @@ fn categories_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
                 Ok(())
             })
         };
-        let result = match choose(ui, &title, &rows)? {
-            Some(0) => category_name_entry(ui, path, Some(name)),
-            Some(1) => moved(-1),
-            Some(2) => moved(1),
-            Some(3) => {
-                let count = match prompts.len() {
-                    1 => "its 1 prompt goes".to_owned(),
-                    n => format!("its {n} prompts go"),
-                };
-                let title = format!(
-                    "Delete category {name}?\nNo prompt or pad is deleted: {count} back to Saved prompts."
-                );
-                match question(ui, &title, &strings(&["Cancel", "Delete"]))? {
-                    Some(1) => edit_categories(path, |list| {
-                        list.retain(|(n, _)| n != name);
-                        Ok(())
-                    }),
-                    _ => Ok(()),
+        let result = loop {
+            break match choose(ui, &title, &rows)? {
+                Some(0) => category_name_entry(ui, path, Some(name)),
+                Some(1) => moved(-1),
+                Some(2) => moved(1),
+                Some(3) => {
+                    let count = match prompts.len() {
+                        1 => "its 1 prompt goes".to_owned(),
+                        n => format!("its {n} prompts go"),
+                    };
+                    let title = format!(
+                        "Delete category {name}?\nNo prompt or pad is deleted: {count} back to Saved prompts."
+                    );
+                    match question(ui, &title, &strings(&["Cancel", "Delete"]))? {
+                        Some(1) => edit_categories(path, |list| {
+                            list.retain(|(n, _)| n != name);
+                            Ok(())
+                        }),
+                        _ => continue,
+                    }
                 }
-            }
-            _ => Ok(()),
+                _ => Ok(()),
+            };
         };
         if let Err(error) = result {
             not_saved(ui, &error)?;
