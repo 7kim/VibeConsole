@@ -4873,6 +4873,7 @@ fn a_walk_of_the_tabs_opens_every_old_command_and_settings_row() {
             ASK_SETUP,
             ASK_FAMILY,
             ASK_IMPROVE,
+            CREATE_SKILL,
             DEFAULT_AGENT_SWITCH,
         ])
         .chain(
@@ -5507,6 +5508,7 @@ fn every_ask_carries_its_own_skill_for_every_agent() {
         AskKind::Improve,
         AskKind::About,
         AskKind::Recommendations,
+        AskKind::CreateSkill,
     ];
     let sent = |agent: &str, installed: bool| {
         let mut config = mappings::Config::default();
@@ -5535,11 +5537,7 @@ fn every_ask_carries_its_own_skill_for_every_agent() {
         assert!(request.starts_with(&format!(
             "VibeConsole's instructions for this ask (the {name} skill):\n\n---\nname: {name}\n"
         )));
-        assert_eq!(
-            request.matches("\nname: vibeconsole-ask-").count(),
-            1,
-            "{name}"
-        );
+        assert_eq!(request.matches("\nname: vibeconsole-").count(), 1, "{name}");
         assert!(
             !request.contains("Use the vibeconsole-ask-"),
             "{name}: only Claude Code is told"
@@ -5598,7 +5596,7 @@ fn every_ask_carries_its_own_skill_for_every_agent() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
-/// v7.7 ticket 185: AI settings list the twelve asks with their own skills and say the
+/// v7.7 ticket 185: AI settings list every ask with their own skills and say the
 /// skill goes to the default agent, for Claude Code and for Codex.
 #[test]
 fn ai_settings_show_each_asks_skill() {
@@ -6613,6 +6611,102 @@ fn ask_for_a_sequence_sends_only_skill_names_and_top_prompts() {
     assert_eq!(
         std::fs::read_to_string(prompts.join("ship-it")).unwrap(),
         "Run /review then commit\n"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+/// v9 ticket 97: one sentence becomes a skill all three agents find, with its prompt; Cancel or
+/// Esc at each step, a bad or taken name and a malformed reply save nothing; what VibeConsole
+/// can't do goes on to Ask how to improve VibeConsole.
+#[test]
+fn create_a_skill_saves_only_on_save() {
+    use Key::*;
+    let dir = std::env::temp_dir().join(format!("vibeconsole-ai-skill-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (home, path) = (dir.join("home"), dir.join("config/mappings.tsv"));
+    std::fs::create_dir_all(home.join(".agents/skills/mine")).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    mappings::save(&path, &[]).unwrap();
+    let text = "skill\texplain-copied\ndescription\tUse when the user wants copied text explained.\nreads\tclipboard\ncommand\tmake report\nbody\nExplain the text, then run `make report`.\nend body\n";
+    let run = |keys: Vec<Key>, replies: &[&str]| {
+        let mut ui = Script {
+            keys: keys.into(),
+            replies: replies.iter().map(|r| r.to_string()).collect(),
+            lookup: (String::new(), Some(home.clone()), None),
+            rows: Some(60),
+            ..Default::default()
+        };
+        let result = ask_for(&mut ui, &path, AskKind::CreateSkill);
+        assert!(ui.keys.is_empty());
+        (result, ui.screens, ui.asked)
+    };
+    let before = config_folder(&path);
+    let nothing = |what: &str| {
+        assert_unchanged(&config_folder(&path), &before, what);
+        assert!(!home.join(".claude").exists(), "{what}");
+        assert_eq!(home.join(".agents/skills").read_dir().unwrap().count(), 1);
+    };
+    // Each step on the way to Save, and what stops there.
+    let wish = [typed("explain what I copied"), vec![Enter]].concat();
+    let answered = [wish.clone(), typed("simply"), vec![Enter]].concat();
+    let reviewed = [answered.clone(), vec![Down, Enter]].concat();
+    for (step, stop) in [
+        (&vec![], Escape),
+        (&wish, Escape),
+        (&answered, Enter), // Cancel at the review
+        (&reviewed, Enter), // Cancel at the command
+    ] {
+        let keys = [step.clone(), vec![stop]].concat();
+        run(keys, &["Q: How simple?", text]).0.unwrap();
+        nothing("a cancelled step");
+    }
+    for (from, to, why) in [
+        ("explain-copied", "../explain", "lowercase letters"),
+        ("explain-copied", "vibeconsole-lights", "VibeConsole's own"),
+        ("explain-copied", "mine", "is taken"),
+        ("explain-copied", "done", "Done list"),
+        ("reads\tclipboard\n", "", "doesn't say what it reads"),
+    ] {
+        let bad = text.replace(from, to);
+        let error = run(answered.clone(), &["Q: How simple?", &bad])
+            .0
+            .unwrap_err();
+        assert!(error.to_string().contains(why), "{error}");
+        nothing(why);
+    }
+    // Save, with the command's own yes.
+    let saved = [reviewed, vec![Down, Enter, Enter]].concat();
+    let (result, screens, asked) = run(saved, &["Q: How simple?", text]);
+    result.unwrap();
+    assert!(asked[0].contains("The user wants a skill: explain what I copied"));
+    assert!(asked[1].contains("Q: How simple?\nA: simply\n"));
+    let shows = |part: &str| assert!(screens.iter().any(|s| s.contains(part)), "{part}");
+    shows("vibeconsole-create-skill skill went with it");
+    shows("${CLIPBOARD}");
+    shows(crate::skills::MATERIAL_RULE);
+    shows("run this shell command:\nmake report");
+    let skill = std::fs::read_to_string(home.join(".claude/skills/explain-copied/SKILL.md"));
+    assert!(skill.unwrap().contains(crate::skills::MATERIAL_RULE));
+    assert!(
+        home.join(".agents/skills/explain-copied/SKILL.md")
+            .is_file()
+    );
+    let prompts = crate::actions::prompts_dir_for(&path).unwrap();
+    assert_eq!(prompt_files(&prompts).unwrap(), ["explain-copied"]);
+    // Not possible yet: said plainly, then on to Improve with the same wish.
+    let keys = [wish, vec![Down, Enter, Escape]].concat();
+    let (result, screens, asked) = run(keys, &["cannot\tIt can't move windows."]);
+    result.unwrap();
+    assert_eq!(asked.len(), 1);
+    assert!(
+        screens
+            .iter()
+            .any(|s| s.contains("can't do this yet: It can't move windows."))
+    );
+    assert!(
+        screens
+            .last()
+            .unwrap()
+            .contains("do better?\n> explain what I copied")
     );
     std::fs::remove_dir_all(dir).unwrap();
 }

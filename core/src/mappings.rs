@@ -2330,6 +2330,7 @@ pub fn skills_in(dir: &Path) -> Vec<(String, String)> {
                 .find_map(|l| l.strip_prefix("description:"))
                 .unwrap_or_default()
                 .trim()
+                .trim_matches('"')
                 .chars()
                 .filter(|c| !c.is_control())
                 .take(200)

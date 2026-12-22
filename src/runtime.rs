@@ -78,7 +78,7 @@ pub fn session() -> Result<Session<Owner, fn(&[&str]) -> Result<()>>> {
     )
 }
 
-fn home() -> Result<PathBuf> {
+pub fn home() -> Result<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -509,7 +509,7 @@ pub fn compare_text(rows: &[ModeRow]) -> String {
 }
 /// v7.7 ticket 158: the VibeConsole skills (the hub, the focused ones, one per Ask), embedded at build time: (path under
 /// `~/.claude/skills`, text). A test keeps this list equal to the repo's `.claude/skills`.
-pub const SKILLS: [(&str, &str); 30] = [
+pub const SKILLS: [(&str, &str); 31] = [
     // v7.8 ticket 31: adding a new MIDI device or gamepad.
     (
         "vibeconsole-add-controller/SKILL.md",
@@ -631,6 +631,10 @@ pub const SKILLS: [(&str, &str); 30] = [
         "vibeconsole-ask-setup-agents/SKILL.md",
         include_str!("../.claude/skills/vibeconsole-ask-setup-agents/SKILL.md"),
     ),
+    (
+        "vibeconsole-create-skill/SKILL.md",
+        include_str!("../.claude/skills/vibeconsole-create-skill/SKILL.md"),
+    ),
 ];
 /// v7.7 ticket 158: Install /skills into `home`'s `.claude/skills`: missing files are
 /// written, a file that differs is backed up first (`<file>.bak-vibeconsole-<time>`) and
@@ -705,7 +709,7 @@ pub fn install_skills(home: &Path) -> Result<String> {
     })
 }
 /// v7.9 ticket 85: Claude Code's skills folder, then the one Codex and Oh My Pi read.
-fn skill_roots(home: &Path) -> [PathBuf; 2] {
+pub fn skill_roots(home: &Path) -> [PathBuf; 2] {
     [home.join(".claude/skills"), home.join(".agents/skills")]
 }
 /// v7.7 ticket 158: installed means every skill file is there and equal, in both folders.

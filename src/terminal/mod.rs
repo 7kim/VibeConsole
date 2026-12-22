@@ -4759,6 +4759,11 @@ impl Terminal {
                         Some(ASK_FAMILY),
                     ),
                     one(
+                        "Create a skill… · describe it; Claude Code, Codex and Oh My Pi use it"
+                            .into(),
+                        Some(CREATE_SKILL),
+                    ),
+                    one(
                         format!(
                             "Ask {agent} about my setup… · \"Why didn't Pad 6 fire?\" · read-only"
                         ),
@@ -16337,6 +16342,7 @@ enum AskKind {
     Improve,
     About,
     Recommendations,
+    CreateSkill,
 }
 fn ask_for(ui: &mut impl Ui, path: &Path, kind: AskKind) -> Result<()> {
     match kind {
@@ -16347,7 +16353,8 @@ fn ask_for(ui: &mut impl Ui, path: &Path, kind: AskKind) -> Result<()> {
         AskKind::Prompt => ask_prompt(ui, path),
         AskKind::Sequence => ask_sequence(ui, path),
         AskKind::Family => ask_family(ui, path),
-        AskKind::Improve => ask_improve(ui, path),
+        AskKind::Improve => ask_improve(ui, ""),
+        AskKind::CreateSkill => ask_create_skill(ui, path),
         AskKind::SetupAgents => ask_setup_agents(ui, path),
         AskKind::About => ask_about(ui, path),
         AskKind::Recommendations => ask_recommendations(ui, path),
@@ -16377,7 +16384,7 @@ fn ask(ui: &mut impl Ui, path: &Path, kind: AskKind, request: &str) -> Result<St
     .map_err(stage("process"))
 }
 /// v7.7 ticket 185: the AI tab's asks as AI settings names them, each with its kind.
-const ASK_SKILL_ROWS: [(&str, AskKind); 12] = [
+const ASK_SKILL_ROWS: [(&str, AskKind); 13] = [
     ("Ask for a profile", AskKind::Profile),
     ("Ask for mappings", AskKind::Mappings),
     ("Ask to set up agents", AskKind::SetupAgents),
@@ -16387,6 +16394,7 @@ const ASK_SKILL_ROWS: [(&str, AskKind); 12] = [
     ("Ask for a preset", AskKind::Preset),
     ("Ask for a whole setup", AskKind::Setup),
     ("Ask for an action family", AskKind::Family),
+    ("Create a skill", AskKind::CreateSkill),
     ("Ask about my setup", AskKind::About),
     ("Ask how to improve VibeConsole", AskKind::Improve),
     ("AI Recommendations", AskKind::Recommendations),
@@ -16406,6 +16414,7 @@ fn skill_name(kind: AskKind) -> &'static str {
         AskKind::Improve => "vibeconsole-ask-improve",
         AskKind::About => "vibeconsole-ask-about",
         AskKind::Recommendations => "vibeconsole-ask-recommendations",
+        AskKind::CreateSkill => "vibeconsole-create-skill",
     }
 }
 /// v7.7 ticket 183: `request` with its kind's skill text in front (and, when `named`, the
@@ -17289,6 +17298,99 @@ fn ask_prompt(ui: &mut impl Ui, path: &Path) -> Result<()> {
     }
     edit_prompt_from(ui, &dir, name.trim(), Some(&body), None).map(|_| ())
 }
+/// v9 ticket 97: Create a skill: what it should do, up to three questions, then the skill and
+/// its prompt to read; each shell command in it needs its own yes, then Save. Esc or Cancel at
+/// any step saves nothing. What VibeConsole can't do yet is said, with the way to ask for it.
+fn ask_create_skill(ui: &mut impl Ui, path: &Path) -> Result<()> {
+    let Some(wish) = text_entry(ui, "What should the skill do?", "")? else {
+        return Ok(());
+    };
+    let wish = wish.trim().chars().take(500).collect::<String>();
+    if wish.is_empty() {
+        return Ok(());
+    }
+    let mut answers = String::new();
+    ui.draw("Asking your agent… this can take a minute.")?;
+    let mut reply = ask(
+        ui,
+        path,
+        AskKind::CreateSkill,
+        &format!(
+            "The user wants a skill: {wish}\n\nBefore writing it, ask up to three short questions whose answers you need, one per line, each starting with `Q:`. Reply with only the questions, or with only the `cannot` line."
+        ),
+    )?;
+    let questions = mappings::questions_from_reply(&reply);
+    if !questions.is_empty() || !reply.lines().any(|l| l.starts_with("cannot\t")) {
+        for question in questions {
+            let Some(answer) = text_entry(ui, &question, "")? else {
+                return Ok(());
+            };
+            answers += &format!(
+                "Q: {question}\nA: {}\n",
+                answer.trim().chars().take(500).collect::<String>()
+            );
+        }
+        ui.draw("Asking your agent… this can take a minute.")?;
+        reply = ask(
+            ui,
+            path,
+            AskKind::CreateSkill,
+            &format!(
+                "Write the skill. The user wants: {wish}\n{answers}\nReply with only the skill in the reply format, or with only the `cannot` line."
+            ),
+        )?;
+    }
+    let skill = match crate::skills::from_reply(&reply)? {
+        crate::skills::Reply::Skill(skill) => skill,
+        crate::skills::Reply::Cannot(why) => {
+            let title = format!("VibeConsole can't do this yet: {why}\nNothing was saved.");
+            let rows = strings(&["Back", "Ask how to improve VibeConsole"]);
+            return match choose(ui, &title, &rows)? {
+                Some(1) => ask_improve(ui, &wish),
+                _ => Ok(()),
+            };
+        }
+    };
+    let (programs, home, _) = ui.lookup_env();
+    let home = home.ok_or("validation: no home folder to save the skill in; nothing saved")?;
+    skill.check_name(path, &home)?;
+    let agent = mappings::load_config(path)?.look.default_agent;
+    let title = format!(
+        "{agent} wrote this. {}\n\n{}",
+        sent_skill(AskKind::CreateSkill),
+        skill.review()
+    );
+    let every = title.lines().map(str::to_owned).collect::<Vec<_>>();
+    let commands = skill.commands(&programs);
+    let save = match commands.len() {
+        0 => "Save".to_owned(),
+        n => format!("Save (asks about its {n} shell commands first)"),
+    };
+    let rows = ["Cancel".to_owned(), save];
+    if question_listing(
+        ui,
+        &title,
+        "See the whole skill",
+        &every,
+        every.len(),
+        &rows,
+    )? != Some(1)
+    {
+        return Ok(());
+    }
+    for command in &commands {
+        let title = format!("The skill tells the agent to run this shell command:\n{command}");
+        let every = command.lines().map(str::to_owned).collect::<Vec<_>>();
+        let rows = strings(&["Cancel", "Yes, keep this command"]);
+        let see = "See the whole command";
+        if question_listing(ui, &title, see, &every, every.len(), &rows)? != Some(1) {
+            return Ok(());
+        }
+    }
+    let saved = skill.save(path, &home)?;
+    choose(ui, &saved, &strings(&["Back"]))?;
+    Ok(())
+}
 /// An agent's prompt reply as prompt text: code fence lines dropped, trimmed.
 fn prompt_from_reply(reply: &str) -> String {
     reply
@@ -17706,8 +17808,9 @@ const SOURCE_URL: &str = "https://github.com/7kim/vibeconsole";
 /// `~/.local/share/vibeconsole/source` and Claude Code opens on it in a visible terminal with
 /// the wish as its first message. Every program gets its arguments one by one, never through
 /// a shell. VibeConsole saves nothing.
-fn ask_improve(ui: &mut impl Ui, _path: &Path) -> Result<()> {
-    let Some(wish) = text_entry(ui, "What should VibeConsole do better?", "")? else {
+/// `start`: the wish to open with (v9 ticket 97: what Create a skill couldn't do).
+fn ask_improve(ui: &mut impl Ui, start: &str) -> Result<()> {
+    let Some(wish) = text_entry(ui, "What should VibeConsole do better?", start)? else {
         return Ok(());
     };
     // A leading `-` would read as an option of `claude`.
@@ -26045,6 +26148,8 @@ const ASK_IMPROVE: usize = 17 * ROWS;
 const DEFAULT_AGENT_SWITCH: usize = 18 * ROWS;
 /// v7.7 ticket 176: 3 Agents › Install agents, one row per `mappings::AgentKind`.
 const INSTALL_AGENT: usize = 19 * ROWS;
+/// v9 ticket 97: 0 AI › Create a skill.
+const CREATE_SKILL: usize = 20 * ROWS;
 /// Done has no list limit. Reserve the upper half of command IDs for its rows.
 const DONE_PROMPT: usize = usize::MAX / 2 + 1;
 /// Opens tab row `id` (`SETTING..`): one Settings row, or one row of the Agents, Prompts,
@@ -26066,7 +26171,7 @@ fn tab_row(ui: &mut impl Ui, path: &Path, id: usize) -> Result<()> {
             ok => ok,
         },
         ASK_MAPPINGS | ASK_SETUP_AGENTS | ASK_MAP_AGENTS | ASK_PROMPT | ASK_SEQUENCE
-        | ASK_PRESET | ASK_SETUP | ASK_FAMILY | ASK_IMPROVE => {
+        | ASK_PRESET | ASK_SETUP | ASK_FAMILY | ASK_IMPROVE | CREATE_SKILL => {
             let kind = match id / ROWS * ROWS {
                 ASK_MAPPINGS => AskKind::Mappings,
                 ASK_SETUP_AGENTS => AskKind::SetupAgents,
@@ -26076,6 +26181,7 @@ fn tab_row(ui: &mut impl Ui, path: &Path, id: usize) -> Result<()> {
                 ASK_PRESET => AskKind::Preset,
                 ASK_SETUP => AskKind::Setup,
                 ASK_FAMILY => AskKind::Family,
+                CREATE_SKILL => AskKind::CreateSkill,
                 _ => AskKind::Improve,
             };
             match ask_for(ui, path, kind) {

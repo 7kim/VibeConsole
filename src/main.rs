@@ -2,6 +2,7 @@ mod control_socket;
 mod keyboard_keys;
 mod listening;
 mod runtime;
+mod skills;
 mod terminal;
 use mappings::{config_path, load};
 use vibeconsole_core::{
@@ -111,6 +112,10 @@ fn help(color: bool) -> String {
                 (
                     "install-skills",
                     "Copy VibeConsole's skills to ~/.claude/skills and ~/.agents/skills (changed ones backed up)".into(),
+                ),
+                (
+                    "skill-add",
+                    "[--save] <file>  Check a skill an agent wrote for you and show it; --save saves it (each shell command needs your yes)".into(),
                 ),
                 (
                     "uninstall",
@@ -364,6 +369,11 @@ fn main() -> Result<()> {
     }
     if args.first().is_some_and(|s| s == "agent-event") {
         return status::event_command(&args[1..]);
+    }
+    // v9 ticket 97: the vibeconsole-create-skill skill runs it; no session, no owner lock.
+    if args.first().is_some_and(|s| s == "skill-add") {
+        plain_output();
+        return skills::command(&args[1..]);
     }
     // v7.7 ticket 162: Claude Code runs it for its status line; nothing else is opened.
     if args.first().is_some_and(|s| s == "statusline") {
@@ -733,6 +743,7 @@ mod tests {
                 "agent-status",
                 "agent-event",
                 "statusline",
+                "skill-add",
                 "daemon",
                 "xbox-driver",
                 "xbox-driver-switch",
@@ -877,6 +888,7 @@ mod tests {
             "vibeconsole-ask-sequence",
             "vibeconsole-ask-setup",
             "vibeconsole-ask-setup-agents",
+            "vibeconsole-create-skill",
             "vibeconsole-doctor",
             "vibeconsole-hardware-test",
             "vibeconsole-lights",
