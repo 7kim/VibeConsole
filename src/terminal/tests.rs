@@ -28808,7 +28808,7 @@ fn a_failed_use_up_leaves_everything_as_it_was() {
     let _ = std::fs::remove_dir_all(&dir);
     let path = dir.join("mappings.tsv");
     let prompts = dir.join("prompts");
-    std::fs::create_dir_all(prompts.join("done/notes")).unwrap();
+    std::fs::create_dir_all(&prompts).unwrap();
     std::fs::write(prompts.join("fix-bug"), "Fix the bug.\n").unwrap();
     let pad = Control::from_note(10, 36).unwrap();
     let mut config = mappings::Config {
@@ -28853,7 +28853,6 @@ fn a_failed_use_up_leaves_everything_as_it_was() {
     // Everything a use-up touches: the prompt, the saved config's files, Done's tree and
     // undo steps (a failure leaves none for what never happened).
     let snapshot = || Folder::of(&dir);
-    let before = snapshot();
     let mode = |at: &Path, mode| {
         std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode)).unwrap()
     };
@@ -28865,13 +28864,26 @@ fn a_failed_use_up_leaves_everything_as_it_was() {
         }
     }
     // The save's own writer names its stage; the move is file I/O on the prompt.
+    // v9 ticket 83: neither leaves an empty folder it made (Done isn't there yet at the first),
+    // and a `history/` already there stays, empty or with its steps.
+    let done = prompts.join("done");
+    let (notes, history) = (done.join("notes"), dir.join("history"));
+    let step = history.join("00000000000000000001.json");
     let cases = [
-        (dir.clone(), "file I/O: cannot save"),
-        (prompts.join("done"), "file I/O: fix-bug: "),
+        (&dir, None, "file I/O: cannot save"),
+        (&done, Some(&notes), "file I/O: fix-bug: "),
+        (&done, Some(&history), "file I/O: fix-bug: "),
+        (&done, Some(&step), "file I/O: fix-bug: "),
     ];
-    for (locked, stage) in cases {
-        mode(&locked, 0o555);
-        let unlock = Unlock(locked);
+    for (locked, there, stage) in cases {
+        match there {
+            Some(file) if file.extension().is_some() => std::fs::write(file, "{}").unwrap(),
+            Some(folder) => std::fs::create_dir_all(folder).unwrap(),
+            None => {}
+        }
+        let before = snapshot();
+        mode(locked, 0o555);
+        let unlock = Unlock(locked.clone());
         send(&mut ui);
         drop(unlock);
         assert!(
@@ -28881,15 +28893,8 @@ fn a_failed_use_up_leaves_everything_as_it_was() {
             "{stage}: {}",
             ui.error
         );
-        // ponytail: the rolled-back save leaves its empty `history/` folder (found by ticket
-        // 52); only that empty folder is let through, any step inside it still shows.
-        let mut after = snapshot();
-        if !before.0.contains_key(Path::new("history"))
-            && after.0.get(Path::new("history")) == Some(&None)
-        {
-            after.0.remove(Path::new("history"));
-        }
-        assert_unchanged(&after, &before, &format!("{stage}: everything as it was"));
+        let what = format!("{stage} {there:?}: everything as it was");
+        assert_unchanged(&snapshot(), &before, &what);
         let saved = mappings::load_config(&path).unwrap();
         assert_eq!(saved.single_use, ["fix-bug"], "{stage}");
         assert_eq!(saved.mappings.len(), 1, "{stage}: its pad stays");
@@ -28994,11 +28999,10 @@ fn a_step_sequence_uses_up_its_single_use_prompt() {
     );
     assert!(ui.error.contains("stays where it was"), "{}", ui.error);
     assert!(prompts.join("fix-bug").is_file());
-    let done = (std::fs::read_dir(prompts.join("done")).unwrap())
-        .chain(std::fs::read_dir(prompts.join("done/notes")).unwrap())
-        .filter(|e| e.as_ref().unwrap().path().is_file())
-        .count();
-    assert_eq!(done, 0, "no file or note left in Done");
+    assert!(
+        !prompts.join("done").exists(),
+        "nothing left in Done, nor Done itself"
+    );
     let saved = mappings::load_config(&path).unwrap();
     assert_eq!((saved.mappings.len(), saved.single_use.len()), (2, 2));
 

@@ -7988,6 +7988,12 @@ impl Terminal {
         let old = config.clone();
         let dir = crate::actions::prompts_dir_for(&self.path).map_err(stage("file I/O"))?;
         let (done, notes) = (dir.join(DONE), dir.join(DONE).join("notes"));
+        // v9 ticket 83: a failure also removes the folders this made, if empty (`remove_dir`).
+        let missing = |dir: &Path| (!dir.exists()).then(|| dir.to_path_buf());
+        let (new_done, new_history) = (
+            [&notes, &done].map(|d| missing(d)),
+            missing(&mappings::history_dir(&self.path)),
+        );
         std::fs::create_dir_all(&notes).map_err(stage("file I/O"))?;
         #[cfg(test)]
         let state = (self.lookup_home.as_ref())
@@ -8000,6 +8006,9 @@ impl Terminal {
         let forget = |moves: &[(&str, String, PathBuf)]| {
             for (_, _, note) in moves {
                 let _ = std::fs::remove_file(note);
+            }
+            for made in new_done.iter().flatten() {
+                let _ = std::fs::remove_dir(made);
             }
         };
         for &(file, target) in &used {
@@ -8054,6 +8063,9 @@ impl Terminal {
                 if history.iter().all(|(kept, _)| *kept != entry) {
                     let _ = std::fs::remove_file(entry);
                 }
+            }
+            if let Some(made) = &new_history {
+                let _ = std::fs::remove_dir(made);
             }
         };
         config
