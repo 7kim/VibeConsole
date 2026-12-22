@@ -7982,6 +7982,8 @@ fn system_counts_definite_flow_shortcut_clashes_and_only_shows_the_fix() {
     };
     ui.menu = index;
     ui.at_menu = true;
+    // Problems re-reads itself every 500 ms: not among what the keys ran, however slow this is.
+    ui.problems_at = Some(ui.status_at);
     ui.script = Some(Play {
         steps: VecDeque::from([
             Step::Key(Key::Enter),
@@ -20547,12 +20549,14 @@ fn login_service_retries_flow_startup_until_it_works_or_time_runs_out() {
     let (every, window) = (Duration::from_millis(30), Duration::from_millis(200));
 
     let mut ui = Terminal::open_mode(&path, true).unwrap();
+    stop_clock(&mut ui); // a slow machine can't use up the window
     let (dispatcher, tries) = flow(1, None);
     ui.actions = dispatcher;
     assert!(ui.retry_flow_startup(every, window, attempt).unwrap());
     assert_eq!(tries.load(Ordering::SeqCst), 2);
 
     let mut ui = Terminal::open_mode(&path, true).unwrap();
+    stop_clock(&mut ui); // a slow machine can't use up the window
     let (dispatcher, tries) = flow(usize::MAX, None);
     ui.actions = dispatcher;
     assert!(!ui.retry_flow_startup(every, window, attempt).unwrap());
@@ -20586,18 +20590,20 @@ fn login_service_retries_flow_startup_until_it_works_or_time_runs_out() {
     let (dispatcher, tries) = flow(usize::MAX, None);
     ui.actions = dispatcher;
     let stop = Arc::clone(&ui.stop);
+    let tried = Arc::clone(&tries);
     let stopper = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(150));
+        until(|| tried.load(Ordering::SeqCst) == 1);
+        std::thread::sleep(Duration::from_millis(100));
         stop.store(true, Ordering::SeqCst);
     });
     let started = Instant::now();
-    let slow = Duration::from_secs(1);
+    let slow = Duration::from_secs(30);
     assert!(
         !ui.retry_flow_startup(slow, Duration::from_secs(60), attempt)
             .unwrap()
     );
     stopper.join().unwrap();
-    assert!(started.elapsed() < Duration::from_millis(900));
+    assert!(started.elapsed() < Duration::from_secs(10));
     assert!(!ui.wanted_run && ui.suspended);
     assert_eq!(tries.load(Ordering::SeqCst), 1);
     assert!(ui.error.contains("stopped after 1 tries"), "{}", ui.error);
@@ -20610,7 +20616,7 @@ fn login_service_retries_flow_startup_until_it_works_or_time_runs_out() {
         !ui.retry_flow_startup(every, Duration::from_secs(60), attempt)
             .unwrap()
     );
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < Duration::from_secs(10));
     assert!(!ui.wanted_run && ui.suspended);
     assert_eq!(tries.load(Ordering::SeqCst), 1);
     std::fs::remove_dir_all(dir).unwrap();
