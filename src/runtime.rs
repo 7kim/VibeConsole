@@ -150,8 +150,9 @@ fn extension_dir() -> Result<PathBuf> {
     Ok(base.join("gnome-shell/extensions").join(EXTENSION_UUID))
 }
 /// v7.9 ticket 240: how long past quit's app-server stop at its longest the login service gets
-/// before systemd kills it (37 s + 8 s = `TimeoutStopSec=45`).
-const UNIT_STOP_MARGIN: std::time::Duration = std::time::Duration::from_secs(8);
+/// before systemd kills it (37 s + 16 s = `TimeoutStopSec=53`). v9 ticket 92: up to 8 s of it
+/// may go to reopening a Flow that a repair quit.
+const UNIT_STOP_MARGIN: std::time::Duration = std::time::Duration::from_secs(16);
 fn service() -> String {
     service_for(crate::app_server::STOP_WORST_CASE)
 }
@@ -3987,20 +3988,20 @@ mod tests {
     }
 
     /// v7.9 ticket 200: the written unit gives quit's app-server stop (5 s interrupt, SIGKILL
-    /// 30 s after SIGTERM, then a 2 s reader wait: 37 s, `STOP_WORST_CASE`) 45 s; every other
+    /// 30 s after SIGTERM, then a 2 s reader wait: 37 s, `STOP_WORST_CASE`) 53 s; every other
     /// line stays word for word.
     #[test]
-    fn written_unit_gives_the_app_server_stop_45_seconds() {
+    fn written_unit_gives_the_app_server_stop_53_seconds() {
         let dir = std::env::temp_dir().join(format!("vibeconsole-unit45-{}", std::process::id()));
         let path = dir.join("systemd/user/vibeconsole.service");
         write_unit_at(&path, |_| Ok(())).unwrap();
         let written = fs::read_to_string(&path).unwrap();
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(
-            written.replace("\nTimeoutStopSec=45\n", "\nTimeoutStopSec=15\n"),
+            written.replace("\nTimeoutStopSec=53\n", "\nTimeoutStopSec=15\n"),
             "# Managed by VibeConsole\n[Unit]\nDescription=VibeConsole controller shortcuts\nAfter=graphical-session.target pipewire.service wireplumber.service\nPartOf=graphical-session.target\n\n[Service]\nType=simple\nExecStart=\"%h/.local/bin/vibeconsole\" daemon\nRestart=no\n# SIGTERM goes to the main process only, so its handled shutdown restores controller feedback\nKillMode=mixed\nTimeoutStopSec=15\n\n[Install]\nWantedBy=graphical-session.target\n"
         );
-        assert!(written.contains("\nTimeoutStopSec=45\n"));
+        assert!(written.contains("\nTimeoutStopSec=53\n"));
     }
 
     /// v7.9 ticket 240: the unit's stop timeout follows the stop's worst case: 10 s more of
@@ -4009,10 +4010,10 @@ mod tests {
     fn a_longer_app_server_stop_raises_the_unit_stop_timeout() {
         let worst = crate::app_server::STOP_WORST_CASE;
         let longer = service_for(worst + std::time::Duration::from_secs(10));
-        assert!(service().contains("\nTimeoutStopSec=45\n"));
+        assert!(service().contains("\nTimeoutStopSec=53\n"));
         assert_eq!(
             longer,
-            service().replace("\nTimeoutStopSec=45\n", "\nTimeoutStopSec=55\n")
+            service().replace("\nTimeoutStopSec=53\n", "\nTimeoutStopSec=63\n")
         );
     }
 

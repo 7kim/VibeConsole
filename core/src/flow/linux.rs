@@ -1,8 +1,8 @@
 //! Wispr Flow on Linux: its launchers, its processes (read from `/proc`, never guessed from
 //! names), and whether its helper has VibeConsole's keyboard.
 use super::{
-    Approved, DEFERRED, QUIT_LIMIT, Shortcuts, Step, WAIT_LIMIT, guard_quit, normalized, repair,
-    shortcut_line,
+    Approved, CANCELLED, DEFERRED, QUIT_LIMIT, Shortcuts, Step, WAIT_LIMIT, guard_quit, normalized,
+    repair, shortcut_line,
 };
 use crate::{
     Result,
@@ -12,7 +12,7 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const PROC: &str = "/proc";
@@ -1041,11 +1041,11 @@ pub(crate) fn start_or_repair(
             let args = strings(&["--quit-app"]);
             dispatch_bytes(crate::program(quitter), &args, cancelled, 65536, QUIT_LIMIT).map(drop)
         },
-        |path| launch(path, cancelled).map(drop),
+        |path, stop| launch(path, &stop).map(drop),
     )
 }
 /// `start_or_repair` on the processes in `proc`, with what it runs injected: `quit` gets the
-/// program to ask, `open` the launcher.
+/// program to ask, `open` the launcher and when to give up on it.
 fn start_or_repair_in(
     proc: &Path,
     launchers: Result<Launchers>,
@@ -1053,7 +1053,7 @@ fn start_or_repair_in(
     cancelled: &impl Fn() -> bool,
     check_quit: impl FnOnce() -> Result<()>,
     mut quit: impl FnMut(&Path) -> Result<()>,
-    mut open: impl FnMut(&str) -> Result<()>,
+    mut open: impl FnMut(&str, &dyn Fn() -> bool) -> Result<()>,
 ) -> Result<String> {
     // The launcher to open, the Flow that runs, and the program that quits it.
     let found = (|| -> Result<(String, Procs, Option<PathBuf>)> {
@@ -1077,6 +1077,10 @@ fn start_or_repair_in(
         Ok(found) => (Ok(!found.1.main.is_empty()), Some(found)),
         Err(e) => (Err(e), None),
     };
+    // v9 ticket 92: a Flow this repair quit is opened though cancelled, but a cancel never holds
+    // a stop up longer than WAIT_LIMIT, the launch included.
+    let cancelled_at = std::cell::OnceCell::new();
+    let overdue = || cancelled() && cancelled_at.get_or_init(Instant::now).elapsed() >= WAIT_LIMIT;
     let mut portal = false;
     repair(running, WAIT_LIMIT, cancelled, check_quit, |step| {
         let (path, before, quits) = found.as_ref().ok_or("Flow wasn't found")?;
@@ -1090,10 +1094,25 @@ fn start_or_repair_in(
                             .into(),
                     );
                 }
-                quit(quits)?
+                if cancelled() {
+                    return Err(CANCELLED.into());
+                }
+                match quit(quits) {
+                    // Cut short by the cancel: Flow may have got the request already.
+                    Err(_) if cancelled() => {}
+                    asked => asked?,
+                }
             }
-            Step::Stopped => return Ok(stopped(before, &processes(proc)?)),
-            Step::Launch => open(path)?,
+            Step::Stopped => {
+                overdue(); // notes when a cancel came
+                return match processes(proc) {
+                    // The quit request the cancel cut short may still show as another Flow.
+                    Err(_) if cancelled() => Ok(false),
+                    now => Ok(stopped(before, &now?)),
+                };
+            }
+            Step::Launch if quits.is_some() => open(path, &overdue)?,
+            Step::Launch => open(path, cancelled)?,
             Step::Ready => {
                 let now = processes(proc)?;
                 let right = match (now.main.first().map(|main| quitter(main)), quits) {
@@ -1273,7 +1292,7 @@ mod tests {
                     ends.iter().for_each(|pid| self.end(*pid));
                     Ok(())
                 },
-                |path| {
+                |path, _| {
                     let id = Path::new(path).strip_prefix(&self.0).unwrap();
                     asked.borrow_mut().push(format!("open {}", id.display()));
                     opens(self);
@@ -1357,6 +1376,85 @@ mod tests {
         fs::remove_file(tree.0.join(ENTRIES[0])).unwrap();
         let opened = asks(&["open wispr-flow.desktop"]);
         assert_eq!(tree.repair(&[], Tree::rpm), (Ok(hears.into()), opened));
+    }
+
+    /// v9 ticket 92: a cancel while Flow is asked to quit, or after, still opens the same Flow
+    /// once, when it has closed; the launcher isn't told to stop. A cancel before the request,
+    /// or a quit that failed on its own, quits and launches nothing.
+    #[test]
+    fn a_flow_quit_by_a_cancelled_repair_is_opened_again_once() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Cancel {
+            BeforeQuit,
+            DuringQuit,
+            WhileClosing,
+            QuitFailed,
+        }
+        for when in [
+            Cancel::BeforeQuit,
+            Cancel::DuringQuit,
+            Cancel::WhileClosing,
+            Cancel::QuitFailed,
+        ] {
+            let tree = Tree::new(&format!("flow-tree-{when:?}"));
+            tree.rpm();
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let set = |on: &std::sync::atomic::AtomicBool| {
+                on.store(true, std::sync::atomic::Ordering::SeqCst)
+            };
+            let asked = std::cell::RefCell::new(Vec::new());
+            let result = start_or_repair_in(
+                &tree.proc(),
+                Ok(tree.launchers()),
+                &tree.0.join("keyboard"),
+                &|| cancelled.load(std::sync::atomic::Ordering::SeqCst),
+                || {
+                    if when == Cancel::BeforeQuit {
+                        set(&cancelled);
+                    }
+                    Ok(())
+                },
+                |_| {
+                    asked.borrow_mut().push("quit".to_owned());
+                    if when == Cancel::QuitFailed {
+                        return Err("refused".into());
+                    }
+                    // What a cancelled quit request leaves for a moment: a second Flow app.
+                    if when == Cancel::DuringQuit {
+                        tree.image(IMAGE);
+                    }
+                    let (proc, later) = (tree.proc(), cancelled.clone());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(100));
+                        set(&later);
+                        std::thread::sleep(Duration::from_millis(100));
+                        for pid in ["10", "11", "20", "21", "22", "23"] {
+                            let _ = fs::remove_dir_all(proc.join(pid));
+                        }
+                    });
+                    if when == Cancel::DuringQuit {
+                        set(&cancelled);
+                        return Err("action cancelled".into());
+                    }
+                    Ok(())
+                },
+                |path, stop| {
+                    let id = Path::new(path).strip_prefix(&tree.0).unwrap();
+                    assert!(!stop(), "{when:?}: the launcher would be killed");
+                    asked.borrow_mut().push(format!("open {}", id.display()));
+                    Ok(())
+                },
+            );
+            let error = result.unwrap_err().to_string();
+            let asked = asked.into_inner();
+            match when {
+                Cancel::BeforeQuit => assert!(asked.is_empty(), "{asked:?}"),
+                Cancel::QuitFailed => assert_eq!(asked, ["quit"]),
+                _ => assert_eq!(asked, ["quit", "open wispr-flow.desktop"], "{when:?}"),
+            }
+            let said = error.contains("Flow operation cancelled");
+            assert_eq!(said, when != Cancel::QuitFailed, "{when:?}: {error}");
+        }
     }
 
     /// wispr-flow ticket 06: a running Flow that couldn't be reopened as the same installation
@@ -1638,7 +1736,7 @@ mod tests {
                 &|| false,
                 || Ok(()),
                 |_| never(),
-                |_| never(),
+                |_, _| never(),
             );
             let error = error.unwrap_err().to_string();
             assert!(error.contains(why), "{error}");

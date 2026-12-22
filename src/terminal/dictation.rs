@@ -30,6 +30,9 @@ pub(super) struct Dictation {
     /// Flow is started by hand.
     repair_due: bool,
     auto_repaired: bool,
+    /// v9 ticket 92: a cancelled repair may have just opened Flow: when to ask again whether
+    /// it hears, before the due repair.
+    recheck_at: Option<Instant>,
     /// The Start Wispr Flow with VibeConsole setting, from the config.
     start_enabled: bool,
     /// Startup found Wispr Flow isn't installed.
@@ -57,6 +60,9 @@ pub(super) struct Dictation {
     marker: Option<PathBuf>,
 }
 
+/// Why output resumes after a cancelled Flow request.
+pub(super) const WORK_CANCELLED: &str = "Flow work cancelled";
+
 /// What a cancel found.
 pub(super) enum Cancelled {
     /// No Flow request was running.
@@ -83,6 +89,7 @@ impl Default for Dictation {
             failed: false,
             rescue: None,
             repair_due: false,
+            recheck_at: None,
             auto_repaired: false,
             start_enabled: true,
             missing: false,
@@ -245,7 +252,7 @@ impl Dictation {
     pub fn cancel(&mut self, service: bool) -> Cancelled {
         let rescue = self.pending && self.resume && service;
         let found = if rescue {
-            self.rescue = Some("Flow work cancelled".into());
+            self.rescue = Some(WORK_CANCELLED.into());
             Cancelled::Resumes
         } else if self.pending {
             Cancelled::Paused
@@ -267,6 +274,21 @@ impl Dictation {
         self.rescue.take()
     }
 
+    /// See `recheck_at`.
+    pub fn recheck_at(&mut self, at: Option<Instant>) {
+        self.recheck_at = at;
+    }
+    /// Whether the due repair may start at `now`; a Flow that hears by then drops it.
+    pub fn repair_ready(&mut self, now: Instant, node: Option<&Path>) -> bool {
+        if self.recheck_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        if self.recheck_at.take().is_some() {
+            self.repair_due = false;
+            self.check_after_rescue(node, WORK_CANCELLED);
+        }
+        self.repair_due
+    }
     /// v7.7 ticket 241: one automatic repair is waiting for output to resume.
     pub fn repair_due(&self) -> bool {
         self.repair_due

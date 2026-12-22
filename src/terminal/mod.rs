@@ -5816,6 +5816,9 @@ impl Terminal {
         let cause = std::mem::take(&mut self.error);
         let node = self.output.as_ref().map(|o| o.node.clone());
         let flow = self.dictation.check_after_rescue(node.as_deref(), why);
+        let cancelled = why == dictation::WORK_CANCELLED;
+        let recheck = cancelled.then(|| self.clock.now() + FLOW_START_GRACE);
+        self.dictation.recheck_at(recheck);
         format!(
             "{why}{}; held keys released, queued presses dropped; output resumed. {flow}.",
             if cause.is_empty() {
@@ -5856,7 +5859,7 @@ impl Terminal {
                 self.error = "Flow work cancelled; output resumes once it has stopped".into()
             }
             Cancelled::Paused => {
-                self.error = "Flow work cancelled; output remains paused. If Flow was already quit, reopen it manually after VibeConsole's keyboard is ready, test your Flow push-to-talk key, then Run.".into()
+                self.error = "Flow work cancelled; output remains paused. If Flow was already quit, it opens again once it has closed; not back in 10 seconds, open it yourself. Test your Flow push-to-talk key, then Run.".into()
             }
             Cancelled::Nothing => {}
         }
@@ -6326,9 +6329,6 @@ impl Terminal {
         Ok(())
     }
     fn startup_flow(&mut self) -> Result<()> {
-        // A just-started Flow was seen ready about one second after its app appeared; a busy
-        // login may be slower.
-        const FLOW_START_GRACE: Duration = Duration::from_secs(5);
         if !self.dictation.start_enabled() {
             return Ok(());
         }
@@ -11060,6 +11060,10 @@ impl Terminal {
             && self.wanted_run
             && !self.dictation.pending()
             && !self.actions.busy()
+            && (self.dictation).repair_ready(
+                self.clock.now(),
+                self.output.as_ref().map(|o| o.node.as_path()),
+            )
         {
             self.dictation.repair_starting();
             match self.start_flow() {
@@ -15821,6 +15825,9 @@ fn orca_answer_key(keys: &[String]) -> Option<Option<String>> {
 /// Handy and exit; a hung one is stopped then (killed a second later if it ignores that), so
 /// the event loop, quit and held-key cleanup (keys are let go before Handy is called) wait
 /// three seconds at most on one call, never indefinitely.
+/// A just-started Flow was seen ready about one second after its app appeared; a busy login
+/// may be slower.
+const FLOW_START_GRACE: Duration = Duration::from_secs(5);
 const HANDY_LIMIT: Duration = Duration::from_secs(2);
 const HANDY_LATE: &str = "Handy didn't answer in time";
 /// One time-limited Handy call with a fixed flag, no shell. `timeout` stops it at the limit,

@@ -19866,6 +19866,84 @@ fn service_resumes_after_a_cancelled_flow_repair_and_names_the_cause() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v9 ticket 92: a session that stops while the Flow it quit is still closing releases Shift
+/// before that wait, and Flow is opened again once before the session is gone.
+#[test]
+fn a_session_stopped_while_flow_closes_releases_keys_and_reopens_flow_once() {
+    use crate::flow::{Step, repair};
+    let (dir, mut ui, _ran, [_, _, _, shift]) = configure_session("flow-stop-reopens");
+    let steps: Arc<std::sync::Mutex<Vec<Step>>> = Arc::default();
+    let seen = Arc::clone(&steps);
+    ui.actions = crate::actions::Dispatcher::with(move |_, _, cancelled| {
+        repair(
+            Ok(true),
+            Duration::from_secs(60),
+            &|| cancelled(),
+            || Ok(()),
+            |step| {
+                seen.lock().unwrap().push(step);
+                // Flow closes only once the session has stopped.
+                Ok(step != Step::Stopped || cancelled())
+            },
+        )
+        .map(|()| "Flow is ready".into())
+    });
+    ui.handle_events(vec![Event::Press(shift)]).unwrap();
+    ui.begin_flow(None).unwrap();
+    let key = (evdev::KeyCode::KEY_LEFTSHIFT, false);
+    assert_eq!(ui.output.as_ref().unwrap().recorded.last(), Some(&key));
+    until(|| steps.lock().unwrap().contains(&Step::Stopped));
+    assert!(!steps.lock().unwrap().contains(&Step::Launch));
+    drop(ui);
+    let steps = steps.lock().unwrap();
+    let count = |step| steps.iter().filter(|s| **s == step).count();
+    assert_eq!((count(Step::Quit), count(Step::Launch)), (1, 1));
+    assert_eq!(steps.last(), Some(&Step::Launch), "waited for its helper");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 92, as the service: a Flow that a cancelled repair just opened gets time to start
+/// before the automatic repair is due; one that hears by then needs none, and the note goes.
+#[test]
+fn a_flow_reopened_after_a_cancel_gets_time_before_an_automatic_repair() {
+    for (hears, repairs) in [(true, 0), (false, 1)] {
+        let (dir, mut ui, _ran, _) = configure_session("flow-cancel-grace");
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ran = Arc::clone(&runs);
+        ui.actions = crate::actions::Dispatcher::with(move |_, _, cancelled| {
+            let first = ran.fetch_add(1, Ordering::SeqCst) == 0;
+            while first && !cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok("Flow is ready".into())
+        });
+        ui.dictation.fake_hears(|_| Ok(false));
+        ui.dictation.fake_installed(|| Ok(true));
+        ui.dictation.set_marker(dir.join(FLOW_MARKER));
+        ui.at_menu = true;
+        let clock = stop_clock(&mut ui);
+        ui.begin_flow(None).unwrap();
+        until(|| ui.actions.busy());
+        ui.pause(PauseCause::PauseCommand).unwrap();
+        until(|| !ui.actions.busy());
+        ui.tick().unwrap();
+        assert!(ui.wanted_run, "{}", ui.error);
+        clock.advance(Duration::from_millis(4900));
+        ui.tick().unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "still starting");
+        if hears {
+            ui.dictation.fake_hears(|_| Ok(true));
+        }
+        clock.advance(Duration::from_millis(200));
+        ui.tick().unwrap();
+        assert_eq!(ui.dictation.pending(), repairs == 1);
+        until(|| runs.load(Ordering::SeqCst) == 1 + repairs);
+        assert_eq!(dir.join(FLOW_MARKER).exists(), !hears);
+        drop(ui);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// The official AppImage Flow already running is left alone at startup, and a "can't hear"
 /// note kept from the RPM's days goes, so `doctor` stops showing it. Not running: Flow starts.
 #[test]

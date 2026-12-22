@@ -32,6 +32,7 @@ pub enum Step {
 /// Not running: launch, then wait until ready. Running: one graceful quit and reopen first.
 /// No retry loop. `running` is an error when Flow must be left alone. `step` does or asks one
 /// [`Step`]; its answer counts only for the two that are waited for, each up to `limit`.
+/// v9 ticket 92: once Flow was asked to quit, a cancel still opens it again when it has closed.
 pub fn repair(
     running: Result<bool>,
     limit: Duration,
@@ -45,7 +46,7 @@ pub fn repair(
             check_quit()?;
             stage = Stage::Shutdown;
             step(Step::Quit).map_err(|e| format!("Flow graceful quit request: {e}"))?;
-            wait_until(limit, cancelled, || step(Step::Stopped))
+            wait_until(limit, &|| false, || step(Step::Stopped))
                 .map_err(|e| format!("Flow wait for app/helper exit: {e}"))?;
         }
         stage = Stage::Launch;
@@ -107,7 +108,7 @@ fn wait_until(
     let started = Instant::now();
     loop {
         if cancelled() {
-            return Err("Flow operation cancelled; output remains paused".into());
+            return Err(CANCELLED.into());
         }
         if ready()? {
             return Ok(());
@@ -286,6 +287,7 @@ pub fn only_modifiers(keys: &[String]) -> bool {
     !keys.is_empty() && keys.iter().all(|k| is_modifier(k))
 }
 
+const CANCELLED: &str = "Flow operation cancelled; output remains paused";
 pub const DEFERRED: &str = "Flow repair deferred";
 /// Whether a running Flow may be quit. `recording` proves activity; its absence can't rule
 /// out pending transcription, so the user must have `confirmed` too.
@@ -486,12 +488,6 @@ mod tests {
                 2, // never reopened beside a Flow still there
             ),
             (
-                None,
-                Some(Stopped),
-                "Flow wait for app/helper exit: Flow operation cancelled; output remains paused.",
-                2,
-            ),
-            (
                 Some((Launch, "no gio")),
                 None,
                 "Flow launch request: no gio.",
@@ -533,6 +529,26 @@ mod tests {
                 assert_eq!(steps, all[2..done], "{error}");
             }
         }
+        // v9 ticket 92: a cancel once Flow was asked to quit still reopens it, waits for no
+        // helper, and is reported; a Flow that never closes is never opened a second time.
+        let (result, steps) = run(Ok(true), None, Some(Quit));
+        let error = result.unwrap_err();
+        assert!(error.contains("Flow operation cancelled"), "{error}");
+        assert_eq!(steps, [Quit, Stopped, Launch]);
+        let cancelled = std::cell::Cell::new(false);
+        let mut steps = Vec::new();
+        let result = repair(
+            Ok(true),
+            LIMIT,
+            &|| cancelled.get(),
+            || Ok(()),
+            |s| {
+                cancelled.set(true);
+                steps.push(s);
+                Ok(false)
+            },
+        );
+        assert!(result.is_err() && !steps.contains(&Launch), "{steps:?}");
         let (result, steps) = run(Err("not installed".into()), None, None);
         let error = result.unwrap_err();
         let said = "not installed. Stage: discovery. Recovery: open 8 System › Dictation health";
