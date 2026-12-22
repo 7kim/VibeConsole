@@ -7175,9 +7175,18 @@ fn agent_context_and_tokens_render_and_dash_without_them() {
         .flat_map(|(l, _)| l.clone())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("Context 62% of 200k · 1.4M tokens"), "{text}");
+    // v9 ticket 90: the percentage isn't always of the window's size, so no size is named.
+    assert!(text.contains("Context 62% used · 1.4M tokens"), "{text}");
+    assert!(!text.contains("200k"), "{text}");
     assert!(text.contains("Context — · tokens —"));
     assert!(text.contains("Model — · cost —"), "v9 ticket 03: {text}");
+    // Numbers without a percentage: a dash, never 0%.
+    let (numbers, _) = ui.contexts.get_mut("claude").unwrap();
+    (numbers.used, numbers.tokens) = (None, Some(60_290));
+    let cards = ui.live_panes(120, usize::MAX).remove(1).1;
+    let text = format!("{cards:?}");
+    assert!(text.contains("Context — · 60k tokens"), "{text}");
+    assert!(!text.contains("0%"), "{text}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

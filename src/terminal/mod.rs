@@ -4938,15 +4938,16 @@ impl Terminal {
                     &format!("{} · {}{}", row.project, row.place(), row.place_suffix()),
                     width.saturating_sub(4),
                 ));
-                lines.push(match &row.context {
-                    Some((numbers, _)) => format!(
-                        "Context {} of {} · {} tokens",
-                        numbers.used.map_or("—".into(), |u| format!("{u}%")),
-                        tokens_text(numbers.size),
-                        tokens_text(numbers.tokens)
-                    ),
-                    None => "Context — · tokens —".into(),
-                });
+                let numbers = row.context.as_ref().map(|(numbers, _)| numbers);
+                // v9 ticket 90: no window size: the percentage may be of a smaller one.
+                lines.push(format!(
+                    "Context {} · {}",
+                    (numbers.and_then(|n| n.used)).map_or("—".into(), |u| format!("{u}% used")),
+                    match numbers.and_then(|n| n.tokens) {
+                        None => "tokens —".into(),
+                        tokens => format!("{} tokens", tokens_text(tokens)),
+                    }
+                ));
                 // v9 ticket 03: the model, cost and the numbers' age.
                 lines.push(match &row.context {
                     Some((numbers, age)) => numbers_text(numbers, *age),
@@ -13998,7 +13999,7 @@ struct AgentRow {
     wait: Option<Duration>,
     /// v7.7 ticket 161: how busy it was in each 7½ minutes of the last hour (▁▃▅█).
     hour: String,
-    /// v7.7 ticket 162: percent of the context window used, its size, tokens so far; `None`
+    /// v7.7 ticket 162: percent of the context used, tokens so far; `None`
     /// for an agent that doesn't report them. v9 ticket 03: all its session's numbers, and
     /// how old they are.
     context: Option<(Numbers, Duration)>,
