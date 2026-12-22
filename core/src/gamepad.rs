@@ -6194,10 +6194,19 @@ mod tests {
             assert!(text.contains(line), "{line} in {text}");
         }
         let helper = |args: &[&str]| {
-            let out = std::process::Command::new(&files[1])
-                .args(args)
-                .output()
-                .unwrap();
+            // A child another test thread is spawning holds the just-written files open until
+            // it execs: "text file busy" here, or exit 126 when the helper runs its copy.
+            let out = (0..40)
+                .find_map(|_| {
+                    match std::process::Command::new(&files[1]).args(args).output() {
+                        Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {}
+                        Ok(out) if out.status.code() == Some(126) => {}
+                        done => return Some(done.unwrap()),
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    None
+                })
+                .expect("the helper stayed busy");
             (
                 out.status.code(),
                 String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -7191,7 +7200,15 @@ mod tests {
         pad.driver_socket = Some(path.clone());
         assert_eq!(pad.test_rumble(&tuning).unwrap(), (true, true));
         drop(driver);
-        assert_eq!(pad.test_rumble(&tuning).unwrap(), (true, false), "killed");
+        // A child another test thread is spawning shares the socket until it execs, so its
+        // close can lag by a few milliseconds.
+        let killed = (0..40).any(|_| {
+            pad.test_rumble(&tuning).unwrap() == (true, false) || {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                false
+            }
+        });
+        assert!(killed, "killed");
         std::fs::remove_file(&path).unwrap();
         assert_eq!(pad.test_rumble(&tuning).unwrap(), (true, false), "gone");
     }

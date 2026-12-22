@@ -143,6 +143,18 @@ fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<i32> {
 mod tests {
     use super::*;
 
+    /// Whether a new copy starts within a second. A child another test thread is spawning
+    /// shares the lock's open files until it execs, so the release can lag by a few
+    /// milliseconds.
+    fn comes_free(path: &Path, name: &str) -> bool {
+        (0..40).any(|_| {
+            Owner::at_named(path, name, "terminal session").is_ok() || {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                false
+            }
+        })
+    }
+
     #[test]
     fn a_second_copy_names_the_owner_and_starts_once_it_is_gone() {
         let path = std::env::temp_dir().join(format!("vibeconsole-owner-{}", std::process::id()));
@@ -158,18 +170,8 @@ mod tests {
         );
         assert!(refused.contains("No keyboard was replaced"));
         drop(owner);
-        // A child another test thread is spawning shares the lock's open file until it
-        // execs, so the release can lag by a few milliseconds.
-        let again = (0..40).find_map(|_| {
-            Owner::at_named(&path, &name, "terminal session")
-                .ok()
-                .or_else(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                    None
-                })
-        });
         assert!(
-            again.is_some(),
+            comes_free(&path, &name),
             "the lock comes free once its owner is gone"
         );
         std::fs::remove_file(path).unwrap();
@@ -203,7 +205,7 @@ mod tests {
             "{refused}"
         );
         drop(service);
-        assert!(Owner::at_named(&b, &name, "terminal session").is_ok());
+        assert!(comes_free(&b, &name));
         for path in [a, b] {
             std::fs::remove_file(path).unwrap();
         }
