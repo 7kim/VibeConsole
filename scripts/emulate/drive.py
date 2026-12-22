@@ -16,8 +16,8 @@ a menu row by its label, so a test's steps become a short list.
         d.akai.pad(1); d.recorded()          # output.log: the keys it would have sent
         d.keys_during(lambda: d.akai.pad(1)) # the key lines sent from before the press
 
-It never starts or stops the login service, and checks afterwards that no `--emulated` process
-is left.
+It never starts or stops the login service, and checks afterwards that no process of its own
+run is left.
 """
 import json
 import os
@@ -32,6 +32,7 @@ import time
 import pyte
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from akai import NAME as AKAI  # noqa: E402
 from run import Run, hide, real_config as real_folder  # noqa: E402
 from xbox import vibeconsoles  # noqa: E402
 
@@ -47,9 +48,39 @@ def row_of(rows, label):
     return next((i for i, r in enumerate(rows) if row.search(r)), None)
 
 
-def emulated_left():
-    """Pids of `vibeconsole --emulated` processes still running."""
-    return [pid for pid, _, emulated in vibeconsoles() if emulated]
+def emulated_left(folder=None):
+    """The `vibeconsole --emulated` processes still running, each described; with `folder`, only
+    that run's (another check, an agent's say, may run its own beside it: v9 ticket 94)."""
+    left = []
+    for pid, _, of in vibeconsoles():
+        if of is None or folder not in (None, of):
+            continue
+        try:  # the fields after the name, which may hold spaces: state, parent, group, session
+            state, parent, group, session = Path(f"/proc/{pid}/stat").read_text().rpartition(") ")[2].split()[:4]
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # ended meanwhile
+        left.append(f"pid {pid} (parent {parent}, group {group}, session {session}, state {state}) --emulated {of}")
+    return left
+
+
+def check_ended(folder, seconds=2):
+    """Fail, naming it, when a process of the run in `folder` is still there after `seconds`."""
+    deadline = time.monotonic() + seconds
+    while (left := emulated_left(folder)) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not left, f"emulated run left running: {'; '.join(left)}"
+
+
+def clash(akai):
+    """Why a run (with an Akai emulator of its own: `akai`) can't start beside what runs now;
+    None when it can. An Akai emulator is a MIDI port every emulated run sees, and two of them
+    leave none chosen; an Xbox emulator is seen only by its own run (`hide`)."""
+    if akai and (left := emulated_left()):
+        return f"another emulated run would see this one's Akai: {'; '.join(left)}"
+    clients = Path("/proc/asound/seq/clients")
+    if clients.exists() and AKAI in clients.read_text():
+        return f"another check's Akai emulator is running ({AKAI}): this run would read it"
+    return None
 
 
 class Drive:
@@ -57,7 +88,10 @@ class Drive:
                  real_config=False, size=(110, 30)):
         """`size`: the PTY's (columns, rows), from the start (ticket 236)."""
         assert shutil.which("bwrap"), "bwrap not found: install it (sudo dnf install bubblewrap)"
-        assert not emulated_left(), f"an emulated run is already running: {emulated_left()}"
+        deadline = time.monotonic() + 5  # one on its way out, or a short check, is waited for
+        while (why := clash(akai)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not why, why
         self.real = real_folder() if real_config else None  # ticket 91: before anything starts
         self.akai_on, self.xbox_on, self.mappings, self.command = akai, xbox, list(mappings), command
         self.devices, self.tuning, self.files, self.size = devices, tuning, files, size
@@ -75,6 +109,7 @@ class Drive:
         directory = Path(self._tmp.name)
         run_dir = directory / "run"
         run_dir.mkdir()
+        self.folder = str(run_dir)  # what its command line names
         self.akai = self.xbox = None
         if self.akai_on:
             from akai import Akai
@@ -110,8 +145,8 @@ class Drive:
                     device.__exit__(*exc)
             if hasattr(self, "_tmp"):
                 self._tmp.cleanup()
-        left = emulated_left()
-        assert not left, f"emulated run left running: {left}"
+        if hasattr(self, "folder"):
+            check_ended(self.folder)
 
     def screen(self):
         """The screen as the user sees it now, one string per row."""

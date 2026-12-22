@@ -16,15 +16,18 @@ Bluetooth, Share's late "… Keyboard" device is found by the look-again and fir
 The emulator refuses to start while a VibeConsole older than ticket 01 runs (see xbox.py).
 """
 import json
+import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from drive import Drive  # noqa: E402
+from akai import Akai  # noqa: E402
+from drive import Drive, check_ended, clash  # noqa: E402
 from run import BINARY, Run, describe, expose, hide, mapping, screen, without_bus  # noqa: E402
 from xbox import NAME, Xbox  # noqa: E402
 
@@ -35,6 +38,7 @@ GAMEPAD, RT, SHARE = 239, 7, 133  # mappings::GAMEPAD_CONTEXT, gamepad::BUTTONS'
 
 
 def main():
+    left_behind()
     with tempfile.TemporaryDirectory() as directory, Xbox() as xbox:
         sandbox = hide(xbox.node)
         share = mapping(GAMEPAD, "Xbox Share", "button", 1, SHARE, "F3")
@@ -97,6 +101,53 @@ def main():
     tmux_agent_rumble()
     detect_follows_the_controller()
     combo_resumes_xbox_alone()
+
+
+def left_behind():
+    """v9 ticket 94: after a run, only a process of that run's own folder counts. One that ends
+    within the limit passes, one that stays is named, another check's run is left alone. The
+    stand-in is a script called `vibeconsole` that only sleeps."""
+    with tempfile.TemporaryDirectory() as directory:
+        script = Path(directory) / "vibeconsole"
+        script.write_text('#!/bin/sh\nsleep "$3"\n')
+        script.chmod(0o755)
+        ours, other = f"{directory}/ours", f"{directory}/other"
+
+        def ends(folder, seconds, check=lambda: check_ended(ours)):
+            """What `check` fails with while a stand-in for `folder` runs."""
+            child = subprocess.Popen([script, "--emulated", folder, str(seconds)], start_new_session=True)
+            try:
+                deadline = time.monotonic() + 5
+                while Path(f"/proc/{child.pid}/comm").read_text() != "vibeconsole\n":
+                    assert time.monotonic() < deadline, "the stand-in never started"
+                    time.sleep(0.01)
+                # An ended child stays a zombie until reaped, which no longer has a command line.
+                check()
+                return None
+            except AssertionError as error:
+                assert str(child.pid) in str(error), error
+                return str(error)
+            finally:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+
+        assert ends(ours, 0.7) is None
+        print("ok: a run's process that ends within the limit passes")
+        said = ends(ours, 30)
+        assert said and ours in said and "parent" in said and "group" in said and "state" in said, said
+        print(f"ok: one that stays fails and is named: {said}")
+        assert ends(other, 30) is None
+        print("ok: another check's emulated run, beside this one, doesn't count")
+
+        def starts():
+            assert not clash(akai=False), clash(akai=False)
+            why = clash(akai=True)
+            assert why and other in why, why
+        assert ends(other, 30, starts) is None
+        with Akai():
+            assert "Akai emulator" in (clash(akai=False) or "")
+        assert not clash(akai=False), clash(akai=False)
+        print("ok: beside another emulated run only an Akai emulator's MIDI port, which both see, stops a start")
 
 
 def combo_resumes_xbox_alone():

@@ -95,23 +95,23 @@ RULE = 'SUBSYSTEM=="input", ATTRS{name}=="VibeConsole emulator*", ENV{LIBINPUT_I
 
 
 def vibeconsoles():
-    """(pid, binary, whether it is an emulated run) of each running VibeConsole. One that ends
-    while it is read is skipped."""
+    """(pid, binary, an emulated run's folder or None) of each running VibeConsole. One that
+    ends while it is read is skipped."""
     pids = subprocess.run(["pgrep", "-x", "vibeconsole"], capture_output=True, text=True).stdout.split()
     for pid in pids:
         try:
-            emulated = b"--emulated" in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            args = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
             exe = os.readlink(f"/proc/{pid}/exe")
         except (FileNotFoundError, ProcessLookupError):
             continue
-        yield pid, exe, emulated
+        yield pid, exe, args[args.index("--emulated") + 1] if "--emulated" in args else None
 
 
 def running_builds():
     """(pid, binary, its --version) of each running VibeConsole but emulated runs (they read
     only emulators and send nothing to the desktop)."""
-    for pid, exe, emulated in vibeconsoles():
-        if emulated:
+    for pid, exe, folder in vibeconsoles():
+        if folder is not None:
             continue
         replaced = exe.endswith(" (deleted)")
         yield pid, exe, "" if replaced else subprocess.run([exe, "--version"], capture_output=True, text=True).stdout
