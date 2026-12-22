@@ -18354,10 +18354,8 @@ fn rumble_said(tuning: &mappings::Tuning, motors: bool, triggers: bool) -> Strin
         (true, true) => format!("Rumble sent, triggers too: {word}, {ms} ms"),
         (false, true) => format!("Rumble sent to the triggers only: {word}, {ms} ms"),
         (true, false) => format!("Rumble sent: {word}, {ms} ms{not_triggers}"),
-        // v9 ticket 54: e.g. xpadneo on Bluetooth, which offers only plain rumble.
         (false, false) => format!(
-            "Nothing played: no connected controller takes VibeConsole's rumble \
-             (on Bluetooth, xpadneo offers only plain rumble); vibeconsole doctor says why{not_triggers}"
+            "Nothing played: no connected controller takes rumble; vibeconsole doctor says why{not_triggers}"
         ),
     }
 }

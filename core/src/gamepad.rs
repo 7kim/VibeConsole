@@ -1830,18 +1830,11 @@ pub fn xbox_link(sys: &std::path::Path) -> (Option<Link>, Option<String>) {
     }
     (None, None)
 }
-/// v9 ticket 54: whether VibeConsole's rumble reaches the first Xbox controller in `sys`
-/// (`/sys`), from its force-feedback bits. gilrs (core 0.6.8, `test_ff`) plays only on a device
-/// listing FF_SQUARE, FF_TRIANGLE, FF_SINE and FF_GAIN, which kernel drivers get from the
-/// kernel's ff-memless; xpadneo on Bluetooth lists FF_RUMBLE alone (`10000 0`, 22 Dec 2026),
-/// so nothing plays there.
-pub fn rumble_status(sys: &std::path::Path) -> String {
-    const FF_RUMBLE: usize = 0x50;
-    const GILRS: [usize; 4] = [0x58, 0x59, 0x5a, 0x60];
+/// The inputs in `sys` (`/sys`), by number: input3 before input10.
+fn inputs(sys: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut inputs = std::fs::read_dir(sys.join("class/input"))
         .map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>())
         .unwrap_or_default();
-    // By number: input3 before input10.
     let number = |p: &std::path::PathBuf| {
         let name = p.file_name().unwrap_or_default().to_string_lossy();
         name.strip_prefix("input")
@@ -1849,64 +1842,161 @@ pub fn rumble_status(sys: &std::path::Path) -> String {
             .unwrap_or(u32::MAX)
     };
     inputs.sort_by_key(number);
-    let read = |input: &std::path::Path, f: &str| {
-        std::fs::read_to_string(input.join(f))
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default()
-    };
-    // Each controller's own input ("Xbox" or xpad's "X-Box", any case; its Keyboard, Mouse
-    // and Consumer Control parts have no rumble), with its force-feedback bits: a sysfs bitmap
-    // of hex words, one `long` each, the highest first.
-    // ponytail: assumes a 64-bit kernel; a 32-bit one would need 32-bit words.
-    let pads = inputs
-        .iter()
+    inputs
+}
+fn input_text(input: &std::path::Path, file: &str) -> String {
+    std::fs::read_to_string(input.join(file))
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+}
+fn input_id(input: &std::path::Path, file: &str) -> u16 {
+    u16::from_str_radix(&input_text(input, file), 16).unwrap_or(0)
+}
+/// v9 ticket 85: whether an input lists FF_RUMBLE, all VibeConsole's rumble needs. Its
+/// force-feedback bits are a sysfs bitmap of hex words, one `long` each, the highest first:
+/// xpadneo on Bluetooth has `10000 0` (22 Dec 2026).
+// ponytail: assumes a 64-bit kernel; a 32-bit one would need 32-bit words.
+fn takes_rumble(input: &std::path::Path) -> bool {
+    let bit = usize::from(evdev::FFEffectCode::FF_RUMBLE.0);
+    input_text(input, "capabilities/ff")
+        .split_whitespace()
+        .rev()
+        .nth(bit / 64)
+        .and_then(|w| u64::from_str_radix(w, 16).ok())
+        .is_some_and(|w| w >> (bit % 64) & 1 == 1)
+}
+/// v9 ticket 85: the event devices of `pads` (name, vendor and product, as gilrs reads them)
+/// that take rumble. Two of the same controller are both found.
+fn rumble_nodes(sys: &std::path::Path, pads: &[(String, u16, u16)]) -> Vec<std::path::PathBuf> {
+    inputs(sys)
+        .into_iter()
+        .filter(|input| {
+            let (name, vendor, product) = (
+                input_text(input, "name"),
+                input_id(input, "id/vendor"),
+                input_id(input, "id/product"),
+            );
+            pads.iter()
+                .any(|(n, v, p)| n.trim() == name && (*v, *p) == (vendor, product))
+                && takes_rumble(input)
+        })
         .filter_map(|input| {
-            let name = read(input, "name");
+            std::fs::read_dir(input)
+                .ok()?
+                .flatten()
+                .map(|e| e.file_name())
+                .find(|n| n.to_string_lossy().starts_with("event"))
+                .map(|event| std::path::Path::new("/dev/input").join(event))
+        })
+        .collect()
+}
+/// v9 tickets 54 and 85: whether VibeConsole's rumble reaches an Xbox controller in `sys`
+/// (`/sys`), from its force-feedback bits.
+pub fn rumble_status(sys: &std::path::Path) -> String {
+    // Each controller's own input ("Xbox" or xpad's "X-Box", any case; its Keyboard, Mouse
+    // and Consumer Control parts have no rumble).
+    let pads = inputs(sys)
+        .into_iter()
+        .map(|input| (input_text(&input, "name"), input))
+        .filter(|(name, _)| {
             let lower = name.to_lowercase();
-            let pad = (lower.contains("xbox") || lower.contains("x-box"))
-                && crate::ours(&name)
+            (lower.contains("xbox") || lower.contains("x-box"))
+                && crate::ours(name)
                 && !["Keyboard", "Mouse", "Consumer Control"]
                     .iter()
-                    .any(|p| name.ends_with(p));
-            let words = read(input, "capabilities/ff")
-                .split_whitespace()
-                .rev()
-                .map(|w| u64::from_str_radix(w, 16).unwrap_or(0))
-                .collect::<Vec<_>>();
-            pad.then(|| (input.clone(), name, words))
+                    .any(|p| name.ends_with(p))
         })
         .collect::<Vec<_>>();
-    let has = |words: &[u64], bit: usize| {
-        words
-            .get(bit / 64)
-            .is_some_and(|w| w >> (bit % 64) & 1 == 1)
-    };
     // VibeConsole's rumble plays on every controller that takes it: one is enough.
-    if pads
-        .iter()
-        .any(|(_, _, words)| GILRS.iter().all(|bit| has(words, *bit)))
-    {
+    if pads.iter().any(|(_, input)| takes_rumble(input)) {
         return "Xbox rumble: available".into();
     }
-    let Some((input, name, words)) = pads.first() else {
+    let Some((name, input)) = pads.first() else {
         return "Xbox rumble: no Xbox controller connected".into();
     };
-    let hex = |f: &str| u16::from_str_radix(&read(input, f), 16).unwrap_or(0);
-    let (link, driver) = link_at(sys, name, hex("id/vendor"), hex("id/product"));
-    let driver = driver.unwrap_or_else(|| "its driver".into());
-    match (link, has(words, FF_RUMBLE)) {
-        (Some(Link::Bluetooth), true) => format!(
-            "Xbox rumble: unavailable: the controller is on Bluetooth with {driver}, which offers \
-             only plain rumble (FF_RUMBLE); VibeConsole's rumble needs the effects most drivers add \
-             to it · connect it by USB cable"
-        ),
-        (_, true) => format!(
-            "Xbox rumble: unavailable: the controller's driver ({driver}) offers only plain rumble \
-             (FF_RUMBLE); VibeConsole's rumble needs the effects most drivers add to it"
-        ),
-        (_, false) => {
-            format!("Xbox rumble: unavailable: the controller ({driver}) has no force feedback")
-        }
+    let (vendor, product) = (input_id(input, "id/vendor"), input_id(input, "id/product"));
+    let driver = link_at(sys, name, vendor, product)
+        .1
+        .unwrap_or_else(|| "its driver".into());
+    format!("Xbox rumble: unavailable: the controller ({driver}) has no force feedback")
+}
+/// v9 ticket 85: a rumble effect in one controller; dropping it erases it there.
+trait Motor {
+    fn play(&mut self) -> std::io::Result<()>;
+    fn stop(&mut self) -> std::io::Result<()>;
+}
+impl Motor for evdev::FFEffect {
+    fn play(&mut self) -> std::io::Result<()> {
+        evdev::FFEffect::play(self, 1)
+    }
+    fn stop(&mut self) -> std::io::Result<()> {
+        evdev::FFEffect::stop(self)
+    }
+}
+/// Puts an effect in the controller at an event device, not yet playing.
+type Upload = fn(&std::path::Path, evdev::FFEffectData) -> std::io::Result<Box<dyn Motor>>;
+fn upload(node: &std::path::Path, effect: evdev::FFEffectData) -> std::io::Result<Box<dyn Motor>> {
+    let mut device = evdev::raw_stream::RawDevice::open(node)?;
+    Ok(Box::new(device.upload_ff_effect(effect)?))
+}
+/// How long Test rumble waits for the controllers to answer, all together: a uinput driver
+/// that hangs holds an upload for up to 30 s, in the kernel. Other rumbles never wait.
+const RUMBLE_ANSWER: std::time::Duration = std::time::Duration::from_millis(500);
+/// v9 ticket 85: one controller's rumble, on its own thread until its length is over or this is
+/// dropped; then it is stopped and erased there. Dropping never waits: held keys come first.
+struct Playing {
+    node: std::path::PathBuf,
+    _stop: std::sync::mpsc::Sender<()>,
+    /// The thread's word that its rumble plays, or why not.
+    told: std::sync::mpsc::Receiver<std::io::Result<()>>,
+}
+impl Playing {
+    fn start(
+        upload: Upload,
+        node: std::path::PathBuf,
+        magnitude: u16,
+        ms: u64,
+    ) -> std::io::Result<Self> {
+        use std::sync::mpsc::{TryRecvError, channel};
+        let effect = evdev::FFEffectData {
+            direction: 0,
+            trigger: evdev::FFTrigger::default(),
+            replay: evdev::FFReplay {
+                length: u16::try_from(ms).unwrap_or(u16::MAX),
+                delay: 0,
+            },
+            kind: evdev::FFEffectKind::Rumble {
+                strong_magnitude: magnitude,
+                weak_magnitude: 0,
+            },
+        };
+        let (stop, stopped) = channel::<()>();
+        let (tell, told) = channel();
+        let at = node.clone();
+        std::thread::Builder::new()
+            .name("rumble".into())
+            .spawn(move || {
+                let mut motor = match upload(&at, effect) {
+                    Ok(motor) => motor,
+                    Err(error) => return drop(tell.send(Err(error))),
+                };
+                // Ended while the upload hung: it never plays.
+                if stopped.try_recv() == Err(TryRecvError::Disconnected) {
+                    return;
+                }
+                let played = motor.play();
+                let plays = played.is_ok();
+                let _ = tell.send(played);
+                if plays {
+                    let _ = stopped.recv_timeout(std::time::Duration::from_millis(ms));
+                    let _ = motor.stop(); // unplugged: nothing left to stop
+                }
+            })?;
+        Ok(Self {
+            node,
+            _stop: stop,
+            told,
+        })
     }
 }
 /// v7.8 ticket 09: xpadneo's selected profile (`ABS_PROFILE`, its raw value) when the device
@@ -3145,8 +3235,12 @@ pub struct Pad {
     /// v7.9 ticket 57: a stand-in's queued input, read instead of gilrs (test builds only).
     #[cfg(any(test, feature = "fakes"))]
     queued: Option<std::collections::VecDeque<Input>>,
-    /// The rumble playing now; dropping it stops it.
-    effect: Option<gilrs::ff::Effect>,
+    /// The rumble playing now, one for each controller that took it.
+    playing: Vec<Playing>,
+    /// v9 ticket 85: how a rumble reaches a controller, and a stand-in's event devices (tests).
+    upload: Upload,
+    #[cfg(test)]
+    rumble_nodes: Option<Vec<std::path::PathBuf>>,
     /// v9 ticket 68: where VibeConsole's own Xbox driver takes trigger pulses (None for a
     /// stand-in: it never reaches a real controller), and when the last one sent is over.
     driver_socket: Option<std::path::PathBuf>,
@@ -3200,7 +3294,10 @@ impl Pad {
             gilrs,
             #[cfg(any(test, feature = "fakes"))]
             queued: None,
-            effect: None,
+            playing: Vec::new(),
+            upload,
+            #[cfg(test)]
+            rumble_nodes: None,
             driver_socket: None,
             pulse_ends: None,
             share: ShareKeys::default(),
@@ -3532,6 +3629,7 @@ impl Pad {
             let before = changes.len();
             changes.extend(change(&mut self.down, kind, &event.name));
             if matches!(kind, Kind::Disconnected) {
+                self.playing.retain(|p| p.node.exists()); // the others play on
                 self.analog.lt = 0.0;
                 self.analog.rt = 0.0;
                 self.analog.trigger_peak = [0.0; 2];
@@ -3586,7 +3684,7 @@ impl Pad {
         }
         match rumble_effect(rumble, &self.tuning) {
             Some((magnitude, ms)) => {
-                let motors = self.play(magnitude, ms);
+                let motors = self.play(magnitude, ms, false);
                 let triggers = self.pulse(ms, &self.tuning.clone());
                 motors.and(triggers).map(drop)
             }
@@ -3596,11 +3694,11 @@ impl Pad {
     /// v7.8 ticket 24: Xbox tuning's Test: one short rumble with `tuning`'s strength and
     /// length, even while rumble for agents is off (only while VibeConsole owns the pad).
     /// What took it: the main motors (v9 ticket 54: false when no connected controller takes
-    /// rumble, e.g. xpadneo on Bluetooth) and the trigger motors (v9 ticket 68).
+    /// rumble) and the trigger motors (v9 ticket 68).
     pub fn test_rumble(&mut self, tuning: &crate::mappings::Tuning) -> crate::Result<(bool, bool)> {
         match rumble_effect(crate::status::Rumble::Short, tuning) {
             Some((magnitude, ms)) => {
-                let motors = self.play(magnitude, ms);
+                let motors = self.play(magnitude, ms, true);
                 let triggers = self.pulse(ms, tuning);
                 Ok((motors?, triggers?))
             }
@@ -3626,46 +3724,69 @@ impl Pad {
         Ok(sent)
     }
     /// Whether a controller took it (a stand-in counts as one: it has no rumble to check).
-    fn play(&mut self, magnitude: u16, ms: u64) -> crate::Result<bool> {
-        use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Repeat, Replay, Ticks};
-        let Some(gilrs) = self.gilrs.as_mut() else {
-            return Ok(true); // a stand-in has no rumble
+    /// v9 ticket 85: played on each controller's own event device, as FF_RUMBLE; gilrs asks
+    /// for effects that xpadneo and VibeConsole's own driver don't list.
+    /// Only with `wait` is it known that it plays; without, a failure is the next call's error.
+    fn play(&mut self, magnitude: u16, ms: u64, wait: bool) -> crate::Result<bool> {
+        let nodes = match &self.gilrs {
+            Some(gilrs) => {
+                let pads = gilrs
+                    .gamepads()
+                    .filter(|(_, pad)| crate::ours(pad.os_name()))
+                    .filter_map(|(_, pad)| {
+                        Some((pad.os_name().into(), pad.vendor_id()?, pad.product_id()?))
+                    })
+                    .collect::<Vec<_>>();
+                rumble_nodes(std::path::Path::new("/sys"), &pads)
+            }
+            #[cfg(test)]
+            None if self.rumble_nodes.is_some() => self.rumble_nodes.clone().unwrap(),
+            None => return Ok(true), // a stand-in has no rumble
         };
-        let ids = gilrs
-            .gamepads()
-            .filter(|(_, pad)| pad.is_ff_supported() && crate::ours(pad.os_name()))
-            .map(|(id, _)| id)
-            .collect::<Vec<_>>();
-        if ids.is_empty() {
-            return Ok(false);
-        }
-        let length = Ticks::from_ms(u32::try_from(ms).unwrap_or(u32::MAX));
-        let effect = EffectBuilder::new()
-            .add_effect(BaseEffect {
-                kind: BaseEffectType::Strong { magnitude },
-                // v7.8 ticket 79: gilrs 0.11.2 still plays on ticks N (a replay of N ticks
-                // wraps to its start) and N + 1 (the tick that stops it) of `Repeat::For(N)`,
-                // 100 ms past the length; a pause as long as the rumble keeps both silent.
-                scheduling: Replay {
-                    play_for: length,
-                    with_delay: length,
-                    ..Default::default()
-                },
-                envelope: Default::default(),
+        let failed = |node: &std::path::Path, why: &dyn std::fmt::Display| {
+            format!("Rumble failed: {}: {why}", node.display())
+        };
+        // One controller that rumbles is enough, as in doctor: an error only when all failed.
+        let last = std::mem::take(&mut self.playing)
+            .into_iter()
+            .map(|p| match p.told.try_recv() {
+                Ok(Err(error)) => Err(failed(&p.node, &error)),
+                _ => Ok(()),
             })
-            .repeat(Repeat::For(length))
-            .gamepads(&ids)
-            .finish(gilrs)
-            .map_err(|e| format!("Rumble failed: {e}"))?;
-        effect.play().map_err(|e| format!("Rumble failed: {e}"))?;
-        self.stop_rumble();
-        self.effect = Some(effect);
-        Ok(true)
+            .collect::<Vec<_>>();
+        let mut errors = Vec::new();
+        for node in nodes {
+            match Playing::start(self.upload, node.clone(), magnitude, ms) {
+                Ok(playing) => self.playing.push(playing),
+                Err(error) => errors.push(failed(&node, &error)),
+            }
+        }
+        if wait {
+            let deadline = std::time::Instant::now() + RUMBLE_ANSWER;
+            self.playing.retain(|playing| {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let error = match playing.told.recv_timeout(left) {
+                    Ok(Ok(())) => return true,
+                    Ok(Err(error)) => failed(&playing.node, &error),
+                    Err(_) => failed(&playing.node, &"the controller didn't answer"),
+                };
+                errors.push(error);
+                false
+            });
+        } else if last.iter().all(Result::is_err) {
+            errors.extend(last.into_iter().filter_map(Result::err));
+            if let Some(error) = errors.into_iter().next() {
+                return Err(error.into());
+            }
+            return Ok(!self.playing.is_empty());
+        }
+        match errors.into_iter().next() {
+            Some(error) if self.playing.is_empty() => Err(error.into()),
+            _ => Ok(!self.playing.is_empty()),
+        }
     }
     pub fn stop_rumble(&mut self) {
-        if let Some(effect) = self.effect.take() {
-            let _ = effect.stop();
-        }
+        self.playing.clear();
         if let (Some(ends), Some(socket)) = (self.pulse_ends.take(), &self.driver_socket)
             && std::time::Instant::now() < ends
         {
@@ -7156,6 +7277,198 @@ mod tests {
             };
             assert_eq!(tuned.validate().is_ok(), ok, "{ms} ms");
         }
+    }
+
+    /// v9 ticket 85: what a rumble does to fake controllers (`none` refuses, `hung` never answers
+    /// in time): FF_RUMBLE on the strong motor, for its length, stopped and erased by its end, by
+    /// pause (`stop_rumble`), by unplugging that controller, by the next rumble and by quitting
+    /// or an error (drop).
+    #[test]
+    fn a_rumble_plays_as_ff_rumble_and_is_always_stopped_and_erased() {
+        use crate::status::Rumble;
+        use std::time::{Duration, Instant};
+        static LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        struct Fake(String);
+        impl Motor for Fake {
+            fn play(&mut self) -> std::io::Result<()> {
+                LOG.lock().unwrap().push(format!("{} play", self.0));
+                Ok(())
+            }
+            fn stop(&mut self) -> std::io::Result<()> {
+                LOG.lock().unwrap().push(format!("{} stop", self.0));
+                Err(std::io::Error::from_raw_os_error(libc::ENODEV)) // as when unplugged
+            }
+        }
+        impl Drop for Fake {
+            fn drop(&mut self) {
+                LOG.lock().unwrap().push(format!("{} erase", self.0));
+            }
+        }
+        fn fake(
+            node: &std::path::Path,
+            effect: evdev::FFEffectData,
+        ) -> std::io::Result<Box<dyn Motor>> {
+            let name = node.file_name().unwrap().to_str().unwrap().to_owned();
+            if name == "none" {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            if name == "hung" {
+                std::thread::sleep(RUMBLE_ANSWER * 3);
+            }
+            let evdev::FFEffectKind::Rumble {
+                strong_magnitude,
+                weak_magnitude,
+            } = effect.kind
+            else {
+                panic!("not FF_RUMBLE: {effect:?}");
+            };
+            let (ms, delay) = (effect.replay.length, effect.replay.delay);
+            LOG.lock().unwrap().push(format!(
+                "{name} upload {strong_magnitude}/{weak_magnitude} {ms} ms after {delay}"
+            ));
+            Ok(Box::new(Fake(name)))
+        }
+        // What the controllers got, sorted by controller once `n` lines are there (the threads
+        // of two controllers, or of a stopped and a new rumble, may interleave).
+        let log = |n: usize| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while LOG.lock().unwrap().len() < n && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let mut lines = std::mem::take(&mut *LOG.lock().unwrap());
+            lines.sort_by_key(|l| l.split(' ').next().unwrap().to_owned());
+            lines
+        };
+        let dir = std::env::temp_dir().join(format!("vibeconsole-motors-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for node in ["one", "two"] {
+            std::fs::write(dir.join(node), "").unwrap();
+        }
+        let on = |nodes: &[&str]| {
+            let mut pad = Pad::stand_in();
+            pad.upload = fake;
+            pad.rumble_nodes = Some(nodes.iter().map(|n| dir.join(n)).collect());
+            pad.tuning.rumble = true;
+            pad.tuning.rumble_ms = 2000;
+            pad
+        };
+        let started = ["one upload 40000/0 2000 ms after 0", "one play"];
+        let ended = ["one stop", "one erase"];
+
+        let mut pad = on(&["one"]);
+        pad.rumble(Rumble::Short).unwrap();
+        assert_eq!(log(2), started);
+        pad.stop_rumble();
+        assert_eq!(log(2), ended, "pause");
+        pad.rumble(Rumble::Short).unwrap();
+        assert_eq!(log(2), started);
+        pad.rumble(Rumble::Short).unwrap();
+        let mut both = log(4);
+        both.sort();
+        let mut expected = [started, ended].concat();
+        expected.sort();
+        assert_eq!(both, expected, "the next one ends the last");
+        drop(pad);
+        assert_eq!(log(2), ended, "quit or an error");
+
+        // Its own end, with nobody stopping it.
+        let mut pad = on(&["one"]);
+        pad.tuning.rumble_ms = 100;
+        pad.rumble(Rumble::Short).unwrap();
+        assert_eq!(log(4)[2..], ended);
+
+        // One of two is unplugged: only its rumble ends.
+        let mut pad = on(&["one", "two"]);
+        pad.rumble(Rumble::Short).unwrap();
+        assert_eq!(log(4).len(), 4);
+        std::fs::remove_file(dir.join("one")).unwrap();
+        pad.stand_in_link(false);
+        while pad.poll(false).is_some() {}
+        assert_eq!(log(2), ended);
+        pad.stop_rumble();
+        assert_eq!(log(2), ["two stop", "two erase"], "it played on until now");
+
+        // No controller takes rumble; one refuses alone; one refuses and another plays.
+        let tuning = pad.tuning.clone();
+        assert!(!on(&[]).test_rumble(&tuning).unwrap().0);
+        let refused = |error: String| {
+            error.starts_with("Rumble failed: ") && error.ends_with("none: permission denied")
+        };
+        let error = on(&["none"]).test_rumble(&tuning).unwrap_err();
+        assert!(refused(error.to_string()));
+        // An agent's rumble doesn't wait for that; the next one says it.
+        let mut pad = on(&["none"]);
+        pad.rumble(Rumble::Short).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(refused(pad.rumble(Rumble::Short).unwrap_err().to_string()));
+        assert!(on(&["none", "one"]).test_rumble(&tuning).unwrap().0);
+        assert_eq!(log(4).len(), 4);
+
+        // A driver that hangs never holds up the session; Test rumble says so, and no late
+        // upload plays.
+        let mut pad = on(&["hung"]);
+        let start = Instant::now();
+        pad.rumble(Rumble::Short).unwrap();
+        pad.stop_rumble();
+        assert!(start.elapsed() < RUMBLE_ANSWER / 2, "{:?}", start.elapsed());
+        let error = pad.test_rumble(&tuning).unwrap_err().to_string();
+        assert!(
+            error.ends_with("hung: the controller didn't answer"),
+            "{error}"
+        );
+        let late = log(4);
+        assert_eq!(late.len(), 4);
+        assert!(!late.iter().any(|l| l == "hung play"), "{late:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 85: rumble goes to the event devices of the controllers gilrs reads, also two
+    /// of the same kind, and only where FF_RUMBLE is listed (bits read on 22 Dec 2026).
+    #[test]
+    fn rumble_reaches_every_connected_controller_that_lists_ff_rumble() {
+        let sys = std::env::temp_dir().join(format!("vibeconsole-ff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sys);
+        for (n, name, product, ff) in [
+            (3, "Xbox Wireless Controller", "0b13", "10000 0"),
+            (4, "Xbox Wireless Controller Mouse", "0b13", "0"),
+            (5, "Microsoft Xbox Controller", "0b12", "10000 0"),
+            (6, "Xbox Wireless Controller", "0b13", "107030000 0"),
+            (7, "Xbox Wireless Controller", "0b20", "10000 0"),
+            (8, "Old pad", "0001", "0"),
+        ] {
+            let input = sys.join(format!("class/input/input{n}"));
+            for dir in ["id", "capabilities", &format!("event{}", n + 10), "js0"] {
+                std::fs::create_dir_all(input.join(dir)).unwrap();
+            }
+            for (file, text) in [
+                ("name", name),
+                ("id/vendor", "045e"),
+                ("id/product", product),
+                ("capabilities/ff", ff),
+            ] {
+                std::fs::write(input.join(file), format!("{text}\n")).unwrap();
+            }
+        }
+        let nodes = |pads: &[(&str, u16)]| {
+            let pads = pads
+                .iter()
+                .map(|(name, product)| ((*name).to_owned(), 0x045e, *product))
+                .collect::<Vec<_>>();
+            rumble_nodes(&sys, &pads)
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            nodes(&[("Xbox Wireless Controller", 0x0b13), ("Old pad", 1)]),
+            ["/dev/input/event13", "/dev/input/event16"]
+        );
+        assert_eq!(
+            nodes(&[("Microsoft Xbox Controller", 0x0b12)]),
+            ["/dev/input/event15"]
+        );
+        assert!(nodes(&[]).is_empty());
+        std::fs::remove_dir_all(sys).unwrap();
     }
 
     /// v9 ticket 68: with trigger rumble on, a rumble asks the driver for a trigger pulse of the

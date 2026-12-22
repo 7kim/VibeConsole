@@ -88,16 +88,21 @@ impl Drop for Requests {
 /// end. GIP's Direct Motor sets all four at once, so each change sends both.
 #[derive(Debug, Default)]
 pub struct Motors {
-    game: (u16, u16),
-    game_ends: Option<Instant>,
+    /// Each playing effect's (strong, weak) and end, by its id: a game's and VibeConsole's own.
+    games: std::collections::BTreeMap<i16, (u16, u16, Option<Instant>)>,
     triggers: u8,
     triggers_end: Option<Instant>,
 }
 
 impl Motors {
-    /// A game's rumble (strong, weak), until `ends`; None plays until the game stops it.
-    pub fn game(&mut self, strong: u16, weak: u16, ends: Option<Instant>) {
-        (self.game, self.game_ends) = ((strong, weak), ends);
+    /// A game's rumble `effect` (strong, weak; both 0 stop it), until `ends`; None plays until
+    /// the game stops it. Whether that changes what plays.
+    pub fn game(&mut self, effect: i16, strong: u16, weak: u16, ends: Option<Instant>) -> bool {
+        if (strong, weak) == (0, 0) {
+            return self.games.remove(&effect).is_some();
+        }
+        self.games.insert(effect, (strong, weak, ends));
+        true
     }
     pub fn pulse(&mut self, pulse: Pulse, now: Instant) {
         (self.triggers, self.triggers_end) = (pulse.percent, Some(now + pulse.length));
@@ -105,17 +110,20 @@ impl Motors {
     /// Ends what is over by `now`; whether anything ended, so the motors need a new message.
     pub fn expire(&mut self, now: Instant) -> bool {
         let over = |ends: Option<Instant>| ends.is_some_and(|end| now >= end);
-        let (game, triggers) = (over(self.game_ends), over(self.triggers_end));
-        if game {
-            (self.game, self.game_ends) = ((0, 0), None);
-        }
+        let playing = self.games.len();
+        self.games.retain(|_, (_, _, ends)| !over(*ends));
+        let (game, triggers) = (self.games.len() < playing, over(self.triggers_end));
         if triggers {
             (self.triggers, self.triggers_end) = (0, None);
         }
         game || triggers
     }
     pub fn rumble(&self) -> gip::Rumble {
-        let game = pad::rumble(self.game.0, self.game.1);
+        // Added up, at most full, as the kernel's ff-memless does for other drivers.
+        let (strong, weak) = self.games.values().fold((0u16, 0u16), |sum, game| {
+            (sum.0.saturating_add(game.0), sum.1.saturating_add(game.1))
+        });
+        let game = pad::rumble(strong, weak);
         if self.triggers == 0 {
             return game;
         }
@@ -161,7 +169,7 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut motors = Motors::default();
-        motors.game(u16::MAX, 0x8000, Some(at(1000)));
+        motors.game(1, u16::MAX, 0x8000, Some(at(1000)));
         assert_eq!(sent(&motors), [0, 0, 100, 50, 0xFF, 0, 0xFF]);
         motors.pulse(parse(b"triggers 30 300").unwrap(), start);
         assert_eq!(sent(&motors), [30, 30, 100, 50, 0xFF, 0, 0xFF]);
@@ -170,10 +178,35 @@ mod tests {
         assert!(motors.expire(at(1000)));
         assert_eq!(sent(&motors), [0; 7]);
         // The game stops first: the pulse plays on.
-        motors.game(u16::MAX, 0, None);
+        motors.game(1, u16::MAX, 0, None);
         motors.pulse(parse(b"triggers 30 300").unwrap(), start);
-        motors.game(0, 0, None);
+        motors.game(1, 0, 0, None);
         assert_eq!(sent(&motors), [30, 30, 0, 0, 0xFF, 0, 0xFF]);
+    }
+
+    /// v9 ticket 85: VibeConsole's rumble is an effect beside the game's; neither one's end, stop
+    /// or start silences the other.
+    #[test]
+    fn two_rumbles_play_together_and_end_apart() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut motors = Motors::default();
+        motors.game(1, 0x8000, 0x8000, None);
+        motors.game(2, 0x4000, 0, Some(at(300)));
+        assert_eq!(sent(&motors), [0, 0, 75, 50, 0xFF, 0, 0xFF]);
+        assert!(motors.expire(at(300)));
+        assert_eq!(sent(&motors), [0, 0, 50, 50, 0xFF, 0, 0xFF], "its end");
+        motors.game(2, u16::MAX, 0, Some(at(900)));
+        assert_eq!(
+            sent(&motors),
+            [0, 0, 100, 50, 0xFF, 0, 0xFF],
+            "at most full"
+        );
+        motors.game(2, 0, 0, None);
+        assert_eq!(sent(&motors), [0, 0, 50, 50, 0xFF, 0, 0xFF], "its stop");
+        assert!(motors.game(1, 0, 0, None), "erased with its stop lost");
+        assert_eq!(sent(&motors), [0; 7]);
+        assert!(!motors.game(1, 0, 0, None), "nothing more to send");
     }
 
     #[test]

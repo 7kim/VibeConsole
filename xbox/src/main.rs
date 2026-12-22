@@ -393,7 +393,12 @@ fn serve(
                     let erase = pad
                         .process_ff_erase(event)
                         .map_err(|e| format!("rumble erase: {e}"))?;
-                    effects.remove(&(erase.effect_id() as i16));
+                    let id = erase.effect_id() as i16;
+                    effects.remove(&id);
+                    // Its stop may have been lost (a full event queue): erased is silent too.
+                    if motors.game(id, 0, 0, None) {
+                        controller.motors(motors.rumble())?;
+                    }
                 }
                 EventSummary::ForceFeedback(_, code, value) => {
                     let Some(&(strong, weak, length)) = effects.get(&(code.0 as i16)) else {
@@ -402,7 +407,7 @@ fn serve(
                     let (strong, weak) = if value > 0 { (strong, weak) } else { (0, 0) };
                     // A length of 0 plays until stopped.
                     let ends = (value > 0 && !length.is_zero()).then(|| Instant::now() + length);
-                    motors.game(strong, weak, ends);
+                    motors.game(code.0 as i16, strong, weak, ends);
                     controller.motors(motors.rumble())?;
                 }
                 _ => {}

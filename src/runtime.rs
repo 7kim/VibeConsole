@@ -3691,7 +3691,7 @@ mod tests {
             "{error}"
         );
         // v9 ticket 54: rumble, from each one's force-feedback bits as read on 22 Dec 2026:
-        // xpadneo on Bluetooth lists FF_RUMBLE alone; xone on USB has the effects gilrs needs.
+        // xpadneo on Bluetooth lists FF_RUMBLE alone (v9 ticket 85: enough); xone on USB more.
         let ff = |root: &Path, bits: &str| {
             let caps = root.join("class/input/input3/capabilities");
             fs::create_dir_all(&caps).unwrap();
@@ -3700,9 +3700,7 @@ mod tests {
         ff(&bluetooth, "10000 0\n");
         assert_eq!(
             crate::gamepad::rumble_status(&bluetooth),
-            "Xbox rumble: unavailable: the controller is on Bluetooth with xpadneo, which offers \
-             only plain rumble (FF_RUMBLE); VibeConsole's rumble needs the effects most drivers add \
-             to it · connect it by USB cable"
+            "Xbox rumble: available"
         );
         ff(&usb, "107030000 0\n");
         assert_eq!(
@@ -3717,7 +3715,7 @@ mod tests {
         // Review: a second controller that rumbles is enough, whichever sorts first (input3
         // before input10), and xpad's "X-Box" names count too.
         let both = sys("both", "0005", "hci0/0005:045E:0B13.0002", "xpadneo");
-        ff(&both, "10000 0\n");
+        ff(&both, "0\n");
         let other = both.join("devices/usb2/2-2:1.0/input/input10");
         fs::create_dir_all(other.join("capabilities")).unwrap();
         fs::write(other.join("name"), "Microsoft X-Box One S pad\n").unwrap();
