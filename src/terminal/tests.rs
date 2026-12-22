@@ -306,6 +306,8 @@ struct Script {
     claude: String,
     /// v7.7 ticket 169: replies for asks of more than one call, in order; then `claude`.
     replies: VecDeque<String>,
+    /// v9 ticket 98: the highlighted and the copied text.
+    pasted: Option<[&'static str; 2]>,
     /// Every request sent to Claude (v7 ticket 141).
     asked: Vec<String>,
     /// v7.7 ticket 175: each ask's whole command, argument by argument.
@@ -626,6 +628,15 @@ impl Host for Script {
             .replies
             .pop_front()
             .unwrap_or_else(|| self.claude.clone()))
+    }
+    fn ask_agent_piped(&mut self, argv: &[String], request: &str) -> Result<String> {
+        self.agent_argv.push(argv.to_vec());
+        self.asked.push(request.to_owned());
+        Ok(self.claude.clone())
+    }
+    fn read_pasted(&mut self, primary: bool) -> Result<Vec<u8>> {
+        let texts = self.pasted.ok_or("no text")?;
+        Ok(texts[usize::from(!primary)].into())
     }
     fn write_t3_key_file(&mut self, text: &str) -> Result<String> {
         self.t3 = text.to_owned();
@@ -6708,6 +6719,141 @@ fn create_a_skill_saves_only_on_save() {
             .unwrap()
             .contains("do better?\n> explain what I copied")
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+/// v9 ticket 98: Your skills shows a new skill without a restart, runs it with the highlighted
+/// text, edits it, and names what uses it before Rename and Delete; Cancel changes nothing, and
+/// a deleted skill comes back from Deleted skills.
+#[test]
+fn your_skills_run_edit_rename_delete_and_restore() {
+    use Key::*;
+    let (dir, mut session, _ran, pads) = configure_session("your-skills");
+    let (home, path) = (dir.join("home"), dir.join("mappings.tsv"));
+    std::fs::create_dir_all(&home).unwrap();
+    let rows = |session: &mut Terminal| {
+        session.tab = 9;
+        session.read_view(None);
+        (session.tab_panes(9, 200, usize::MAX).into_iter())
+            .find(|(title, _)| title.starts_with("Your skills"))
+            .unwrap()
+            .1
+            .into_iter()
+            .map(|(lines, open)| (lines[0].trim().to_owned(), open))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&mut session), [("none yet".to_owned(), None)]);
+    let reply =
+        "skill\tsay\ndescription\tUse when asked.\nreads\tselection\nbody\nSay it.\nend body";
+    let Ok(crate::skills::Reply::Skill(skill)) = crate::skills::from_reply(reply) else {
+        panic!("the reply")
+    };
+    skill.save(&path, &home).unwrap();
+    assert_eq!(
+        rows(&mut session),
+        [(
+            "say · Use when asked.".to_owned(),
+            Some(Open::Command(MY_SKILL))
+        )]
+    );
+    let mut config = mappings::load_config(&path).unwrap();
+    let action = crate::actions::Action::parse("prompt:say:claude:enter").unwrap();
+    let mapping = Mapping::new_action(pads[1], mappings::Input::Pad, action).unwrap();
+    *(config.mappings.iter_mut().find(|m| m.control == pads[1])).unwrap() = mapping;
+    mappings::save_config(&path, &config).unwrap();
+    let play = |name: Option<&str>, keys: Vec<Key>| {
+        let mut ui = Script {
+            keys: keys.into(),
+            claude: "First line.\nSecond line.".into(),
+            pasted: Some(["THE HIGHLIGHT", "THE COPY"]),
+            lookup: ("/usr/bin:/bin".into(), Some(home.clone()), None),
+            rows: Some(60),
+            ..Default::default()
+        };
+        match name {
+            Some(name) => my_skill(&mut ui, &path, name).unwrap(),
+            None => tab_row(&mut ui, &path, DELETED_SKILLS).unwrap(),
+        }
+        assert!(ui.keys.is_empty());
+        let argv = ui.agent_argv.concat().concat();
+        assert!(!argv.contains("HIGHLIGHT"), "never an argument");
+        (ui.screens, ui.asked)
+    };
+    let shown = |screens: &[String], part: &str| {
+        assert!(
+            screens.iter().any(|s| s.contains(part)),
+            "{part}: {screens:#?}"
+        );
+    };
+    let skill = |name: &str| {
+        [".claude", ".agents"].map(|agent| {
+            std::fs::read_to_string(home.join(agent).join("skills").join(name).join("SKILL.md"))
+                .ok()
+        })
+    };
+    let before = config_folder(&path);
+    // Run.
+    let (screens, asked) = play(Some("say"), vec![Enter, Escape, Escape]);
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].contains(crate::skills::MATERIAL_RULE) && asked[0].contains("Say it."));
+    assert!(asked[0].contains("Use the say skill") && asked[0].contains("THE HIGHLIGHT"));
+    assert!(!asked[0].contains("THE COPY") && !asked[0].contains("${SELECTION}"));
+    shown(&screens, "First line.");
+    shown(
+        &screens,
+        "sent: the skill, its prompt and the highlighted text",
+    );
+    // Rename and Delete name the prompt and the pad; Cancel changes nothing.
+    let rename = [vec![Down, Down, Down, Enter], typed("-it"), vec![Enter]].concat();
+    let delete = vec![Down, Down, Down, Down, Enter];
+    for keys in [&rename, &delete] {
+        let (screens, _) = play(Some("say"), [keys.clone(), vec![Enter, Escape]].concat());
+        shown(&screens, "Used by:\nprompt say\n");
+        shown(&screens, "Note ch10 #37");
+        assert_unchanged(&config_folder(&path), &before, "Cancel");
+    }
+    // Edit: a refused text stays in the box; a new command needs its own yes.
+    let edit = [vec![Down, Down, Enter], typed("Run `ls -a`."), vec![CtrlS]].concat();
+    let no = [edit.clone(), vec![Enter, Escape, Escape]].concat();
+    shown(&play(Some("say"), no).0, "run this shell command:\nls -a");
+    assert_unchanged(&config_folder(&path), &before, "a command not kept");
+    play(Some("say"), [edit, vec![Down, Enter, Escape]].concat());
+    let text = skill("say")[0].clone().unwrap();
+    assert!(
+        text.ends_with("Say it.\nRun `ls -a`.\n") && text.contains(crate::skills::MATERIAL_RULE)
+    );
+    let bad = [
+        vec![Down, Down, Enter],
+        typed(" !`ls`"),
+        vec![CtrlS, Enter, Escape, Escape],
+    ]
+    .concat();
+    shown(&play(Some("say"), bad).0, "run by itself");
+    assert_eq!(skill("say")[0].as_ref(), Some(&text));
+    // Rename, delete, restore.
+    let (screens, _) = play(Some("say"), [rename, vec![Down, Enter, Escape]].concat());
+    shown(&screens, "Skill say-it");
+    assert!(skill("say-it").iter().all(Option::is_some) && skill("say") == [None, None]);
+    let saved = mappings::load_config(&path).unwrap();
+    assert_eq!(saved.mappings, config.mappings);
+    // Run after a rename still sends its own prompt, not another that names it.
+    std::fs::write(
+        dir.join("prompts/all-checks"),
+        "Run the tests, then /say-it",
+    )
+    .unwrap();
+    let (_, asked) = play(Some("say-it"), vec![Enter, Escape, Escape]);
+    assert!(asked[0].contains("THE HIGHLIGHT") && !asked[0].contains("Run the tests"));
+    play(Some("say-it"), [delete, vec![Down, Enter]].concat());
+    assert_eq!(skill("say-it"), [None, None]);
+    assert_eq!(
+        rows(&mut session)[1],
+        (
+            "Deleted skills (1)…".to_owned(),
+            Some(Open::Command(DELETED_SKILLS))
+        )
+    );
+    play(None, vec![Enter, Enter, Enter]);
+    assert!(skill("say-it").iter().all(Option::is_some));
     std::fs::remove_dir_all(dir).unwrap();
 }
 /// v7.7 ticket 169: a preset is saved to Presets and not applied; a whole setup and an

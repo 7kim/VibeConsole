@@ -2793,24 +2793,43 @@ pub fn xone_installed(run: &mut dyn FnMut(&[&str]) -> crate::Result<String>) -> 
 pub type Runner = Box<dyn FnMut(&[&str]) -> crate::Result<String> + Send>;
 /// The real runner: one argument per value, never a shell. A failure names the program.
 pub fn run_program() -> Runner {
-    Box::new(|args: &[&str]| {
-        let (program, rest) = args.split_first().ok_or("no program")?;
-        let output = crate::program(program)
-            .args(rest)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| format!("{program}: {e}"))?;
-        if !output.status.success() {
-            // A refusal some programs print on stdout (Orca's JSON) is kept when stderr is empty.
-            let err = String::from_utf8_lossy(if output.stderr.is_empty() {
-                &output.stdout
-            } else {
-                &output.stderr
-            });
-            return Err(format!("{program}: {}", err.trim()).into());
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Box::new(|args: &[&str]| run_with_input(args, None))
+}
+/// [`run_program`]'s runner; `input` goes to the program's standard input, where the process
+/// list can't show it (v9 ticket 98).
+pub fn run_with_input(args: &[&str], input: Option<&str>) -> crate::Result<String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let (program, rest) = args.split_first().ok_or("no program")?;
+    let mut child = crate::program(program)
+        .args(rest)
+        .stdin(input.map_or_else(Stdio::null, |_| Stdio::piped()))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{program}: {e}"))?;
+    let stdin = child.stdin.take();
+    // On its own thread: a program may answer before it has read everything. One that stops
+    // reading early says why with its status.
+    let output = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            if let (Some(mut stdin), Some(input)) = (stdin, input) {
+                let _ = stdin.write_all(input.as_bytes());
+            }
+        });
+        child.wait_with_output()
     })
+    .map_err(|e| format!("{program}: {e}"))?;
+    if !output.status.success() {
+        // A refusal some programs print on stdout (Orca's JSON) is kept when stderr is empty.
+        let err = String::from_utf8_lossy(if output.stderr.is_empty() {
+            &output.stdout
+        } else {
+            &output.stderr
+        });
+        return Err(format!("{program}: {}", err.trim()).into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Run the already-confirmed driver switch, waiting for its authentication agent.
@@ -4083,6 +4102,13 @@ impl Drop for ButtonLight {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// v9 ticket 98: a long request goes in and comes back whole, on standard input.
+    #[test]
+    fn run_with_input_gives_the_program_its_request() {
+        let long = "a line of a request\n".repeat(20_000);
+        assert_eq!(run_with_input(&["cat"], Some(&long)).unwrap(), long);
+        assert!(run_with_input(&["false"], Some(&long)).is_err());
+    }
 
     /// v7.8 ticket 81: gilrs Wired or Unknown over Bluetooth → BlueZ's level through the runner, shown
     /// as `battery 67%`; no answer → no battery part; a malformed address calls nothing.

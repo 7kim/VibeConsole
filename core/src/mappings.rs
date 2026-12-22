@@ -1365,6 +1365,15 @@ pub fn one_shot(look: &Look, request: &str) -> Result<Vec<String>> {
     argv.push(request.to_owned());
     Ok(argv)
 }
+/// v9 ticket 98: the one-shot command of an agent seen to take its request on standard input
+/// (Claude Code 2.1.356, Codex 0.179.0); None: only as an argument, which every user of the PC
+/// can read in the process list while it runs.
+pub fn one_shot_piped(look: &Look) -> Option<Vec<String>> {
+    let piped = [AgentKind::ClaudeCode, AgentKind::Codex].contains(&look.default_agent);
+    let mut argv = piped.then(|| one_shot(look, "").ok()).flatten()?;
+    argv.pop();
+    Some(argv)
+}
 /// v7.7 ticket 168: an executable file named `name` in a `PATH` directory (looked up, never
 /// run).
 pub fn executable_on_path(path_var: &str, name: &str) -> bool {
@@ -2318,6 +2327,12 @@ pub fn family_file_name(name: &str) -> String {
 /// v7.7 ticket 169: the skills in a skills folder (`<dir>/<skill>/SKILL.md`): each name and
 /// the first line of its `description:`, cut to 200 characters; 100 at most, sorted.
 pub fn skills_in(dir: &Path) -> Vec<(String, String)> {
+    let mut skills = every_skill_in(dir);
+    skills.truncate(100);
+    skills
+}
+/// [`skills_in`] with no limit (v9 ticket 98).
+pub fn every_skill_in(dir: &Path) -> Vec<(String, String)> {
     let mut skills = fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -2339,7 +2354,6 @@ pub fn skills_in(dir: &Path) -> Vec<(String, String)> {
         })
         .collect::<Vec<_>>();
     skills.sort();
-    skills.truncate(100);
     skills
 }
 /// v7.7 ticket 169: the questions in an AI reply: lines starting `Q:`, three at most, each

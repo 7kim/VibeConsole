@@ -164,7 +164,7 @@ Highlight commands with Up/Down and press Enter. These are menu entries, not she
 | 7 Xbox | Xbox tuning: sticks, triggers, mouse, rumble, button light, headset and driver |
 | 8 System | Start at login, Start Wispr Flow with VibeConsole, Start or repair Wispr Flow, Dictation app, Push-to-talk shortcut, Dictation health, Sound combos, Saved passwords, Startup and user variables |
 | 9 Insights | What you used most, from your usage counts: a recap, tiles and a heatmap (empty until there are counts) |
-| 0 AI | Ask your agent for mappings, a profile, a prompt, a prompt sequence, a preset, a whole setup or an action family; to set up or map agents; about your setup; or how to improve VibeConsole. Create a skill. AI Recommendations |
+| 0 AI | Ask your agent for mappings, a profile, a prompt, a prompt sequence, a preset, a whole setup or an action family; to set up or map agents; about your setup; or how to improve VibeConsole. Create a skill, and run, edit, rename or delete yours. AI Recommendations |
 
 Esc cancels/returns; Ctrl+C performs handled shutdown. Configuration has learning and saved-assignment panes, with Tab/Left/Right navigation. The interface supports narrow layouts, a minimum 40×16 terminal size, and `NO_COLOR=1`. Only changed screen rows are redrawn.
 

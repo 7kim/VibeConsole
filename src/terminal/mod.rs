@@ -574,6 +574,15 @@ trait Host {
             std::env::current_dir().ok(),
         )
     }
+    /// v9 ticket 98: the highlighted (`primary`) or copied text, for a skill run here.
+    fn read_pasted(&mut self, primary: bool) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        {
+            Err(format!("wl-paste: not started in tests ({primary})").into())
+        }
+        #[cfg(not(test))]
+        crate::actions::read_pasted(primary)
+    }
     /// v7.7 ticket 170: run a program (each argument one argument, no shell) in tmux window
     /// `window` in `dir`, shown in a terminal. Tests never start it.
     fn show_in_terminal(&mut self, window: &str, dir: &str, argv: &[&str]) -> Result<String> {
@@ -593,6 +602,20 @@ trait Host {
         args.extend(argv.iter().map(String::as_str));
         self.run(&args)
             .map_err(|e| format!("{} (the default agent): {e}", argv[0]).into())
+    }
+    /// v9 ticket 98: the same with the request on the agent's standard input.
+    fn ask_agent_piped(&mut self, argv: &[String], request: &str) -> Result<String> {
+        #[cfg(test)]
+        {
+            Err(format!("{}: not started in tests ({request})", argv[0]).into())
+        }
+        #[cfg(not(test))]
+        {
+            let mut args = vec!["timeout", "180"];
+            args.extend(argv.iter().map(String::as_str));
+            crate::gamepad::run_with_input(&args, Some(request))
+                .map_err(|e| format!("{} (the default agent): {e}", argv[0]).into())
+        }
     }
     /// The free-key helper's write (v7 ticket 19): backup first, then an atomic write.
     fn write_t3_key_file(&mut self, text: &str) -> Result<String> {
@@ -938,6 +961,9 @@ struct Terminal {
     view: Option<mappings::Config>,
     prompt_names: Vec<String>,
     done_names: Vec<String>,
+    /// v9 ticket 98: the skills made here (name, description), and how many are deleted.
+    my_skills: Vec<(String, String)>,
+    deleted_skills: usize,
     /// Delete's dry run copies config. Reuse its counts until the view changes.
     prompt_sequence_use_counts: OnceCell<Vec<Option<usize>>>,
     tuning_rows: Vec<String>,
@@ -2456,6 +2482,8 @@ impl Terminal {
             view: None,
             prompt_names: Vec::new(),
             done_names: Vec::new(),
+            my_skills: Vec::new(),
+            deleted_skills: 0,
             prompt_sequence_use_counts: OnceCell::new(),
             tuning_rows: Vec::new(),
             midi_used: false,
@@ -3907,6 +3935,8 @@ impl Terminal {
         self.read_config_view(config);
     }
     fn read_config_view(&mut self, config: mappings::Config) {
+        self.my_skills = crate::skills::mine(&self.path);
+        self.deleted_skills = crate::skills::deleted(&self.path).len();
         if let Ok(dir) = crate::actions::prompts_dir_for(&self.path) {
             self.prompt_names = prompt_files(&dir).unwrap_or_default();
             self.done_names = done_files(&dir).unwrap_or_default();
@@ -4776,6 +4806,18 @@ impl Terminal {
                         Some(ASK_IMPROVE),
                     ),
                 ];
+                let mut skills = (self.my_skills.iter().take(ROWS).enumerate())
+                    .map(|(i, (name, what))| one(format!("{name} · {what}"), Some(MY_SKILL + i)))
+                    .collect::<Vec<_>>();
+                if skills.is_empty() {
+                    skills.push((vec!["  none yet".into()], None));
+                }
+                if self.deleted_skills > 0 {
+                    skills.push(one(
+                        format!("Deleted skills ({})…", self.deleted_skills),
+                        Some(DELETED_SKILLS),
+                    ));
+                }
                 let settings = vec![
                     (
                         vec![format!(
@@ -4821,6 +4863,7 @@ impl Terminal {
                         ),
                         ask,
                     ),
+                    ("Your skills · made with Create a skill".into(), skills),
                     (
                         "AI Recommendations · from your usage counts and mappings".into(),
                         vec![one(
@@ -17378,18 +17421,235 @@ fn ask_create_skill(ui: &mut impl Ui, path: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    for command in &commands {
+    if !keep_commands(ui, &commands)? {
+        return Ok(());
+    }
+    let saved = skill.save(path, &home)?;
+    choose(ui, &saved, &strings(&["Back"]))?;
+    Ok(())
+}
+/// Shows each shell command of a skill in full; whether every one got its own yes.
+fn keep_commands(ui: &mut impl Ui, commands: &[String]) -> Result<bool> {
+    for command in commands {
         let title = format!("The skill tells the agent to run this shell command:\n{command}");
         let every = command.lines().map(str::to_owned).collect::<Vec<_>>();
         let rows = strings(&["Cancel", "Yes, keep this command"]);
         let see = "See the whole command";
         if question_listing(ui, &title, see, &every, every.len(), &rows)? != Some(1) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+/// v9 ticket 98: one skill the user made: run, read, edit, rename or delete it.
+fn my_skill(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
+    let mut name = name.to_owned();
+    if let Err(error) = crate::skills::file(path, &name) {
+        return not_saved(ui, &error);
+    }
+    loop {
+        let agent = mappings::load_config(path)?.look.default_agent;
+        let run = format!("Run with {agent}");
+        let rows = strings(&[&run, "Read", "Edit", "Rename", "Delete", "Back"]);
+        let picked = choose(ui, &format!("Skill {name}"), &rows)?;
+        let result = match picked {
+            Some(0) => run_skill(ui, path, &name),
+            Some(1) => crate::skills::file(path, &name).and_then(|file| {
+                let text = std::fs::read_to_string(file).map_err(stage("file I/O"))?;
+                let lines = text.lines().map(str::to_owned).collect::<Vec<_>>();
+                let rows = [wrapped_rows(ui, &lines), strings(&["Back"])].concat();
+                choose(ui, &format!("Skill {name}"), &rows).map(drop)
+            }),
+            Some(2) => edit_skill(ui, path, &name),
+            Some(3) => match rename_skill(ui, path, &name) {
+                Ok(Some(new)) => {
+                    name = new;
+                    Ok(())
+                }
+                other => other.map(drop),
+            },
+            Some(4) => match delete_skill(ui, path, &name) {
+                Ok(true) => return Ok(()),
+                other => other.map(drop),
+            },
+            _ => return Ok(()),
+        };
+        if let Err(error) = result {
+            not_saved(ui, &error)?;
+        }
+    }
+}
+/// Sends the skill and the prompt that uses it, its words filled in as a pad would, to the
+/// default agent, and shows the reply. Nothing is saved.
+fn run_skill(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
+    let text = std::fs::read_to_string(crate::skills::file(path, name)?);
+    let text = text.map_err(stage("file I/O"))?;
+    // Its own prompt: under its name, or after a rename the one that starts as VibeConsole
+    // wrote it; never another prompt that only mentions it.
+    let users = crate::skills::users(path, name)?;
+    let mut prompts = users.iter().filter(|u| u.prompt.is_some());
+    let plain = format!("Use the {name} skill");
+    let prompt = (prompts.clone().find(|u| u.prompt.as_deref() == Some(name)))
+        .or_else(|| prompts.find(|u| u.text.starts_with(&plain)))
+        .map_or(format!("{plain}."), |u| u.text.clone());
+    let sent = match (
+        prompt.contains("${SELECTION}"),
+        prompt.contains("${CLIPBOARD}"),
+    ) {
+        (false, false) => "the skill and its prompt",
+        (true, false) => "the skill, its prompt and the highlighted text",
+        (false, true) => "the skill, its prompt and the copied text",
+        (true, true) => "the skill, its prompt, the highlighted and the copied text",
+    };
+    let (prompt, _) = crate::actions::fill_pasted(&prompt, |primary| ui.read_pasted(primary))?;
+    let look = mappings::load_config(path)?.look;
+    let agent = look.default_agent;
+    let request = format!("The {name} skill, to use for this request:\n\n{text}\n---\n\n{prompt}");
+    let piped = mappings::one_shot_piped(&look);
+    if piped.is_none() && sent != "the skill and its prompt" {
+        let title = format!(
+            "{agent} gets this text on its command line, where other users of this PC could read it while it runs."
+        );
+        if question(ui, &title, &strings(&["Cancel", "Run it"]))? != Some(1) {
             return Ok(());
         }
     }
-    let saved = skill.save(path, &home)?;
-    choose(ui, &saved, &strings(&["Back"]))?;
-    Ok(())
+    ui.draw(&format!("Asking {agent}… this can take a minute."))?;
+    let reply = match piped {
+        Some(argv) => ui.ask_agent_piped(&argv, &request),
+        None => ui.ask_agent(&mappings::one_shot(&look, &request)?),
+    }
+    .map_err(stage("process"))?;
+    let lines = reply.trim().lines().map(str::to_owned).collect::<Vec<_>>();
+    let rows = [wrapped_rows(ui, &lines), strings(&["Back"])].concat();
+    let title = format!("{name}: {agent}'s reply · sent: {sent} · nothing was saved");
+    choose(ui, &title, &rows).map(drop)
+}
+/// The skill's file in the prompt box, checked like a new one: the name stays, the rule for
+/// highlighted and copied text comes back, a new shell command needs its own yes. A refused
+/// text stays in the box.
+fn edit_skill(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
+    let file = crate::skills::file(path, name)?;
+    let old = std::fs::read_to_string(&file).map_err(stage("file I/O"))?;
+    let programs = ui.lookup_env().0;
+    let known =
+        crate::skills::edited(&old, &old, name).map_or(Vec::new(), |s| s.commands(&programs));
+    let scratch = file.with_file_name(".SKILL.md.edit");
+    let result = (|| -> Result<()> {
+        std::fs::write(&scratch, &old).map_err(stage("file I/O"))?;
+        while prompt_box(ui, &format!("Skill {name}"), &scratch, None)? {
+            let new = std::fs::read_to_string(&scratch).map_err(stage("file I/O"))?;
+            match crate::skills::edited(&old, &new, name) {
+                Err(error) => not_saved(ui, &error)?,
+                Ok(skill) => {
+                    let mut commands = skill.commands(&programs);
+                    commands.retain(|c| !known.contains(c));
+                    if keep_commands(ui, &commands)? {
+                        return crate::skills::save_edit(path, &old, &skill);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&scratch);
+    result
+}
+/// What uses skill `name`: the prompts and skills that name it, then the pads and presets that
+/// send one, and the sequence steps whose own text names it.
+fn skill_uses(
+    ui: &impl Ui,
+    path: &Path,
+    name: &str,
+    users: &[crate::skills::User],
+) -> Result<Vec<String>> {
+    let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let program = ui.program();
+    let of = |names: &dyn Fn(&crate::actions::Action) -> bool| {
+        let mut uses = mappings::uses_of(&config, program.as_ref(), names);
+        uses.extend(preset_uses(path, &config, program.as_ref(), names));
+        // These lists are worded for a delete that clears them; a skill's never does.
+        for used in &mut uses {
+            for end in ["deleted", "cleared"] {
+                *used = used.replace(&format!(" (left with no steps, {end})"), "");
+            }
+        }
+        uses
+    };
+    let sends = |file: &&str| users.iter().any(|u| u.prompt.as_deref() == Some(*file));
+    let mut uses = users.iter().map(|u| u.what.clone()).collect::<Vec<_>>();
+    uses.extend(of(&|a| a.prompt_files().iter().any(sends)));
+    let own =
+        of(&|a| (a.own_prompt_texts().iter()).any(|text| crate::skills::names_skill(text, name)));
+    uses.extend(own.into_iter().map(|used| format!("{used} (its own text)")));
+    Ok(uses)
+}
+/// Asks `question` with what uses the skill in it; whether `yes` was picked.
+fn confirm_skill(
+    ui: &mut impl Ui,
+    question: &str,
+    uses: &[String],
+    after: &str,
+    yes: &str,
+) -> Result<bool> {
+    let used = match uses.is_empty() {
+        true => "No prompt or pad uses it.".to_owned(),
+        false => format!("Used by:\n{}", uses.join("\n")),
+    };
+    let title = format!("{question}\n{after}\n{used}");
+    let rows = strings(&["Cancel", yes]);
+    Ok(question_listing(ui, &title, "See every use", uses, uses.len(), &rows)? == Some(1))
+}
+/// Renames skill `name`; the new name once done.
+fn rename_skill(ui: &mut impl Ui, path: &Path, name: &str) -> Result<Option<String>> {
+    let Some(new) = text_entry(ui, &format!("New name for skill {name}"), name)? else {
+        return Ok(None);
+    };
+    let new = new.trim();
+    if new == name {
+        return Ok(None);
+    }
+    let home = skill_home(ui)?;
+    let users = crate::skills::users(path, name)?;
+    let mut uses = skill_uses(ui, path, name, &users)?;
+    let after = "The lines below that name it will say the new name. Prompts keep their own names, so your pads stay as they are. A step's own text isn't changed.";
+    uses.extend(users.iter().flat_map(|u| u.lines(name)));
+    let question = format!("Rename skill {name} to {new}?");
+    if !confirm_skill(ui, &question, &uses, after, "Rename")? {
+        return Ok(None);
+    }
+    crate::skills::rename(path, &home, name, new)?;
+    Ok(Some(new.to_owned()))
+}
+/// Moves skill `name` to Deleted skills after one yes; whether it did.
+fn delete_skill(ui: &mut impl Ui, path: &Path, name: &str) -> Result<bool> {
+    let home = skill_home(ui)?;
+    let users = crate::skills::users(path, name)?;
+    let uses = skill_uses(ui, path, name, &users)?;
+    let after = "It moves to Deleted skills, where you can restore it. What uses it stays as it is, and finds no skill until then.";
+    if !confirm_skill(ui, &format!("Delete skill {name}?"), &uses, after, "Delete")? {
+        return Ok(false);
+    }
+    crate::skills::delete(path, &home, name)?;
+    Ok(true)
+}
+fn skill_home(ui: &impl Ui) -> Result<PathBuf> {
+    Ok((ui.lookup_env().1).ok_or("validation: no home folder with the agents' skills")?)
+}
+/// v9 ticket 98: the deleted skills; picking one restores it for every agent.
+fn deleted_skills(ui: &mut impl Ui, path: &Path) -> Result<()> {
+    let names = crate::skills::deleted(path);
+    let Some(name) = choose(ui, "Deleted skills", &names)?.and_then(|i| names.get(i)) else {
+        return Ok(());
+    };
+    let rows = strings(&["Restore", "Back"]);
+    if choose(ui, &format!("Deleted skill {name}"), &rows)? != Some(0) {
+        return Ok(());
+    }
+    let home = skill_home(ui)?;
+    let name = crate::skills::restore(path, &home, name)?;
+    let done = format!("Skill {name} is back for Claude Code, Codex and Oh My Pi.");
+    choose(ui, &done, &strings(&["Back"])).map(drop)
 }
 /// An agent's prompt reply as prompt text: code fence lines dropped, trimmed.
 fn prompt_from_reply(reply: &str) -> String {
@@ -26150,6 +26410,9 @@ const DEFAULT_AGENT_SWITCH: usize = 18 * ROWS;
 const INSTALL_AGENT: usize = 19 * ROWS;
 /// v9 ticket 97: 0 AI › Create a skill.
 const CREATE_SKILL: usize = 20 * ROWS;
+/// v9 ticket 98: 0 AI › Your skills, one row each, and the deleted ones.
+const MY_SKILL: usize = 21 * ROWS;
+const DELETED_SKILLS: usize = 22 * ROWS;
 /// Done has no list limit. Reserve the upper half of command IDs for its rows.
 const DONE_PROMPT: usize = usize::MAX / 2 + 1;
 /// Opens tab row `id` (`SETTING..`): one Settings row, or one row of the Agents, Prompts,
@@ -26189,6 +26452,10 @@ fn tab_row(ui: &mut impl Ui, path: &Path, id: usize) -> Result<()> {
                 ok => ok,
             }
         }
+        DELETED_SKILLS => match deleted_skills(ui, path) {
+            Err(error) => not_saved(ui, &error),
+            ok => ok,
+        },
         INSTALL_AGENT => match install_agent(ui, path, row) {
             Err(error) => not_saved(ui, &error),
             ok => ok,
@@ -27060,6 +27327,12 @@ fn dispatch_menu(
             let dir = crate::actions::prompts_dir_for(path)?;
             let name = ui.done_names.get(id - DONE_PROMPT).ok_or("validation: Done prompt unavailable")?.clone();
             done_action(ui, &dir, &name)
+        }),
+        // By the name shown: the folder may have changed since.
+        id @ MY_SKILL..DELETED_SKILLS => ui.menu_fires(false, |ui| {
+            let name = ui.my_skills.get(id - MY_SKILL).ok_or("validation: skill unavailable")?;
+            let name = name.0.clone();
+            my_skill(ui, path, &name)
         }),
         SETTING.. => {
             // v7 ticket 144: mapped controls fire in Settings, as in /configure; v7.7

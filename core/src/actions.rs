@@ -981,6 +981,23 @@ impl Action {
             _ => Vec::new(),
         }
     }
+    /// v9 ticket 98: the texts sequence steps keep of their own ([`Self::PromptOwn`]).
+    pub fn own_prompt_texts(&self) -> Vec<&str> {
+        match self {
+            Self::PromptOwn { text, .. } => vec![text],
+            Self::Choice(choices) | Self::PromptSequence(choices) => {
+                choices.iter().flat_map(Self::own_prompt_texts).collect()
+            }
+            Self::Sequence(steps) | Self::PressSequence(steps) => steps
+                .iter()
+                .flat_map(|step| match step {
+                    Step::Do(action) => action.own_prompt_texts(),
+                    _ => Vec::new(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
     /// (command line, directory) of each tmux command this action runs, sequence steps included.
     pub fn commands(&self) -> Vec<(&str, &str)> {
         match self {
@@ -3707,15 +3724,23 @@ fn with_pasted<T>(
 fn with_pasted_in<T>(
     dir: impl FnOnce() -> Result<PathBuf>,
     path: &Path,
-    mut read: impl FnMut(bool) -> Result<Vec<u8>>,
+    read: impl FnMut(bool) -> Result<Vec<u8>>,
     send: impl FnOnce(&Path) -> Result<T>,
 ) -> Result<(T, Option<String>)> {
     let text = String::from_utf8(read_prompt(path)?)?;
     if !has_pasted_word(&text) {
         return Ok((send(path)?, None));
     }
+    let (out, clipboard) = fill_pasted(&text, read)?;
+    Ok((with_own_text_in(&dir()?, &out, send)?, clipboard))
+}
+/// `text` with both words filled in, each read once, and the clipboard text it read, if any.
+pub fn fill_pasted(
+    text: &str,
+    mut read: impl FnMut(bool) -> Result<Vec<u8>>,
+) -> Result<(String, Option<String>)> {
     let mut values: [Option<String>; 2] = [None, None];
-    let (mut out, mut rest) = (String::new(), text.as_str());
+    let (mut out, mut rest) = (String::new(), text);
     while let Some((at, i)) = (PASTED.iter().enumerate())
         .filter_map(|(i, (word, ..))| rest.find(word).map(|at| (at, i)))
         .min()
@@ -3730,7 +3755,7 @@ fn with_pasted_in<T>(
     }
     out.push_str(rest);
     let [_, clipboard] = values;
-    Ok((with_own_text_in(&dir()?, &out, send)?, clipboard))
+    Ok((out, clipboard))
 }
 /// v7.9 ticket 256: the clipboard's text before a focused-window prompt replaces it, read as
 /// `${CLIPBOARD}` is (text only, same limits); empty, not text or unreadable: None, and the
@@ -3844,6 +3869,11 @@ fn wl_paste(primary: bool, cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>> {
         limit,
         DISPATCH_LIMIT,
     )
+}
+
+/// v9 ticket 98: what a skill run from 0 AI reads: the selection (`primary`) or the clipboard.
+pub fn read_pasted(primary: bool) -> Result<Vec<u8>> {
+    wl_paste(primary, &|| false)
 }
 
 pub fn dictated_text(bytes: Vec<u8>) -> Result<String> {

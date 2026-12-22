@@ -79,17 +79,7 @@ fn parse(reply: &str) -> Result<Reply> {
         .rposition(|l| *l == "end body")
         .ok_or("it stops before end body")?;
     let body = lines[at..at + end].join("\n").trim().to_owned();
-    if body.is_empty() || body.len() > BODY_MAX {
-        return Err(format!("the body is 1 to {BODY_MAX} bytes").into());
-    }
-    if body.chars().any(|c| hidden(c) && c != '\n' && c != '\t') {
-        return Err("the body holds characters you couldn't see".into());
-    }
-    if runs_itself(&body) {
-        return Err(
-            "the body has a command Claude Code would run by itself, before you can say no".into(),
-        );
-    }
+    check_body(&body)?;
     if let Some(missing) = commands.iter().find(|c| !body.contains(c.as_str())) {
         return Err(format!("the command {missing:?} isn't in the body").into());
     }
@@ -100,6 +90,21 @@ fn parse(reply: &str) -> Result<Reply> {
         body,
         commands,
     }))
+}
+/// What a skill's instructions may hold, from an agent or the user's own edit.
+fn check_body(body: &str) -> Result<()> {
+    if body.is_empty() || body.len() > BODY_MAX {
+        return Err(format!("the body is 1 to {BODY_MAX} bytes").into());
+    }
+    if body.chars().any(|c| hidden(c) && c != '\n' && c != '\t') {
+        return Err("the body holds characters you couldn't see".into());
+    }
+    if runs_itself(body) {
+        return Err(
+            "the body has a command Claude Code would run by itself, before you can say no".into(),
+        );
+    }
+    Ok(())
 }
 /// Control characters, and the invisible or direction-changing ones a review can't show.
 /// U+FE0F stays: ordinary emoji carry it.
@@ -291,38 +296,11 @@ impl Skill {
     }
     /// Refuses a name that isn't one, VibeConsole's own, or already a skill or a prompt.
     pub fn check_name(&self, config: &Path, home: &Path) -> Result<()> {
-        let name = self.name.as_str();
-        let refuse = |why: String| Err(format!("validation: {why}; nothing saved").into());
-        let valid = (1..=64).contains(&name.len())
-            && !name.starts_with('-')
-            && !name.ends_with('-')
-            && !name.contains("--")
-            && (name.bytes()).all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        if !valid {
-            return refuse(format!("skill name {name:?}: {NAME_RULE}"));
-        }
-        if name.starts_with("vibeconsole") {
-            return refuse(format!(
-                "skill name {name}: names starting with vibeconsole are VibeConsole's own"
-            ));
-        }
-        // Its prompt has the same name, and `prompts/done` is the Done folder.
-        if name == "done" {
-            return refuse("skill name done: 4 Prompts uses it for its Done list".into());
-        }
-        let places = self.places(config, home)?;
-        // A broken link is there too.
-        match places.iter().find(|p| fs::symlink_metadata(p).is_ok()) {
-            Some(taken) => refuse(format!(
-                "the name {name} is taken: {} exists",
-                taken.display()
-            )),
-            None => Ok(()),
-        }
+        free_name(&self.name, &self.places(config, home)?)
     }
     /// Its own folder, its prompt, then its link in each agent's folder.
     fn places(&self, config: &Path, home: &Path) -> Result<[PathBuf; 4]> {
-        let [claude, agents] = runtime::skill_roots(home).map(|root| root.join(&self.name));
+        let [claude, agents] = links(home, &self.name);
         let own = folder(config)?.join(&self.name);
         let prompt = crate::actions::prompts_dir_for(config)?.join(&self.name);
         Ok([own, prompt, claude, agents])
@@ -376,11 +354,375 @@ impl Skill {
         ))
     }
 }
+fn valid_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && !name.contains("--")
+        && (name.bytes()).all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+/// Refuses a new skill's name that isn't one, is VibeConsole's own, or is in one of `places`.
+fn free_name(name: &str, places: &[PathBuf]) -> Result<()> {
+    let refuse = |why: String| Err(format!("validation: {why}; nothing saved").into());
+    if !valid_name(name) {
+        return refuse(format!("skill name {name:?}: {NAME_RULE}"));
+    }
+    if name.starts_with("vibeconsole") {
+        return refuse(format!(
+            "skill name {name}: names starting with vibeconsole are VibeConsole's own"
+        ));
+    }
+    // Its prompt has the same name, and `prompts/done` is the Done folder.
+    if name == "done" {
+        return refuse("skill name done: 4 Prompts uses it for its Done list".into());
+    }
+    // A broken link is there too.
+    match places.iter().find(|p| fs::symlink_metadata(p).is_ok()) {
+        Some(taken) => refuse(format!(
+            "the name {name} is taken: {} exists",
+            taken.display()
+        )),
+        None => Ok(()),
+    }
+}
+/// Skill `name` in each agent's folder.
+fn links(home: &Path, name: &str) -> [PathBuf; 2] {
+    runtime::skill_roots(home).map(|root| root.join(name))
+}
 /// Where the skills made with VibeConsole are kept: `skills/` beside the config.
 fn folder(config: &Path) -> Result<PathBuf> {
     let dir = config.parent().ok_or("configuration directory missing")?;
     // A link needs a full path.
     std::path::absolute(dir.join("skills")).map_err(stage("file I/O"))
+}
+
+/// v9 ticket 98: where deleted skills wait to be restored.
+fn aside(config: &Path) -> Result<PathBuf> {
+    Ok(folder(config)?.with_file_name("skills-deleted"))
+}
+/// The skills made with VibeConsole: each name and its description. Never another skill.
+pub fn mine(config: &Path) -> Vec<(String, String)> {
+    let mut all = folder(config).map_or(Vec::new(), |dir| mappings::every_skill_in(&dir));
+    all.retain(|(name, _)| valid_name(name));
+    all
+}
+/// Skill `name`'s SKILL.md.
+pub fn file(config: &Path, name: &str) -> Result<PathBuf> {
+    let file = folder(config)?.join(name).join("SKILL.md");
+    match valid_name(name) && file.is_file() {
+        true => Ok(file),
+        false => Err(format!("file I/O: skill {name} is gone; reopen 0 AI").into()),
+    }
+}
+/// A SKILL.md of VibeConsole's own form, as the user edited it from `old`. The rule isn't the
+/// user's to lose by accident: it goes back when `old` had it or the words need it.
+pub fn edited(old: &str, new: &str, name: &str) -> Result<Skill> {
+    let parsed = || -> Result<Skill> {
+        let (front, body) = (new.trim_start().strip_prefix("---\n"))
+            .and_then(|rest| rest.split_once("\n---\n"))
+            .ok_or("it starts with its name and description between two --- lines")?;
+        let mut description = None;
+        let mut named = false;
+        for line in front.lines() {
+            if let Some(value) = line.strip_prefix("name:") {
+                if value.trim() != name || named {
+                    return Err("the name changes with Rename, not here".into());
+                }
+                named = true;
+            } else if let Some(value) = line.strip_prefix("description:")
+                && description.is_none()
+            {
+                let value = value.trim();
+                let text = match value.starts_with('"') {
+                    true => serde_json::from_str::<String>(value)
+                        .map_err(|e| format!("the description's quotes: {e}"))?,
+                    false => value.to_owned(),
+                };
+                description = Some(one_line(&text, 500, "the description")?);
+            } else {
+                return Err(format!("only name and description go above: {line:?}").into());
+            }
+        }
+        if !named {
+            return Err("it has no name".into());
+        }
+        let body = body.replace(MATERIAL_RULE, "").trim().to_owned();
+        check_body(&body)?;
+        Ok(Skill {
+            name: name.to_owned(),
+            description: description.ok_or("it has no description")?,
+            reads: match old.contains(MATERIAL_RULE) {
+                true => Reads::Selection,
+                false => Reads::Nothing,
+            },
+            body,
+            commands: Vec::new(),
+        })
+    };
+    parsed().map_err(|e| format!("validation: the skill: {e}; nothing saved").into())
+}
+/// Saves an edit over `old`; a skill changed meanwhile, or a failure, keeps the file. Each
+/// agent's folder links to it, so they all see one or the other.
+pub fn save_edit(config: &Path, old: &str, skill: &Skill) -> Result<()> {
+    let file = file(config, &skill.name)?;
+    if fs::read_to_string(&file).map_err(stage("file I/O"))? != old {
+        return Err("file I/O: the skill changed while you edited it; nothing saved".into());
+    }
+    crate::actions::write_atomic(&file, &skill.text()).map_err(stage("file I/O"))
+}
+/// Where `text` names skill `name` as one: `/name`, `$name` or "name skill", never a word of
+/// ordinary text or a path.
+fn mentions(text: &str, name: &str) -> Vec<usize> {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+    (text.match_indices(name).map(|(at, _)| at))
+        .filter(|at| {
+            let (before, after) = (&text[..*at], &text[at + name.len()..]);
+            let start = (before.strip_suffix(['/', '$'])).is_some_and(|b| {
+                (b.chars().next_back()).is_none_or(|c| !part(c) && !"/.~$}".contains(c))
+            });
+            // `/name.md` is a file; `/name.` ends a sentence.
+            let file = after.strip_prefix('.').is_some_and(|a| a.starts_with(part));
+            let word = !before.ends_with(part)
+                && after
+                    .strip_prefix(" skill")
+                    .is_some_and(|a| !a.starts_with(part));
+            !after.starts_with(part) && !after.starts_with('/') && !file && (start || word)
+        })
+        .collect()
+}
+pub fn names_skill(text: &str, name: &str) -> bool {
+    !mentions(text, name).is_empty()
+}
+fn renamed(text: &str, old: &str, new: &str) -> String {
+    let mut now = text.to_owned();
+    for at in mentions(text, old).into_iter().rev() {
+        now.replace_range(at..at + old.len(), new);
+    }
+    now
+}
+/// A file of VibeConsole's that names a skill.
+pub struct User {
+    /// `prompt x`, `done prompt x` or `skill x`.
+    pub what: String,
+    /// The saved prompt's name: what a pad sends.
+    pub prompt: Option<String>,
+    path: PathBuf,
+    pub text: String,
+}
+impl User {
+    /// The lines that name skill `name`: what a rename changes.
+    pub fn lines(&self, name: &str) -> Vec<String> {
+        (self.text.lines().filter(|l| names_skill(l, name)))
+            .map(|l| format!("{}: {}", self.what, l.trim()))
+            .collect()
+    }
+}
+/// The saved prompts, the Done ones and the user's other skills that name skill `name`.
+pub fn users(config: &Path, name: &str) -> Result<Vec<User>> {
+    let prompts = crate::actions::prompts_dir_for(config)?;
+    let mut files = Vec::new();
+    for (dir, what) in [
+        (prompts.clone(), "prompt"),
+        (prompts.join("done"), "done prompt"),
+    ] {
+        let entries = match fs::read_dir(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            read => read.map_err(|e| format!("file I/O: {}: {e}", dir.display()))?,
+        };
+        let mut names = (entries.flatten())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| mappings::simple_name(n) && dir.join(n).is_file())
+            .collect::<Vec<_>>();
+        names.sort();
+        files.extend(names.into_iter().map(|n| (dir.join(&n), what, n)));
+    }
+    for (other, _) in mine(config) {
+        if other != name {
+            files.push((file(config, &other)?, "skill", other));
+        }
+    }
+    let mut found = Vec::new();
+    for (path, what, file) in files {
+        // One that can't be read might use it: say so rather than miss it.
+        let bytes = fs::read(&path).map_err(|e| format!("file I/O: {}: {e}", path.display()))?;
+        if let Ok(text) = String::from_utf8(bytes)
+            && names_skill(&text, name)
+        {
+            found.push(User {
+                what: format!("{what} {file}"),
+                prompt: (what == "prompt").then_some(file),
+                path,
+                text,
+            });
+        }
+    }
+    Ok(found)
+}
+/// The links to `own` in the agents' folders, however their path is spelled; asked before the
+/// folder moves. Anything else there isn't VibeConsole's.
+fn own_links(home: &Path, name: &str, own: &Path) -> Vec<PathBuf> {
+    let Ok(own) = fs::canonicalize(own) else {
+        return Vec::new();
+    };
+    (links(home, name).into_iter())
+        .filter(|l| l.is_symlink() && fs::canonicalize(l).is_ok_and(|to| to == own))
+        .collect()
+}
+/// Steps done, each with what takes it back.
+#[derive(Default)]
+struct Undo(Vec<Box<dyn Fn() -> std::result::Result<(), String>>>);
+impl Undo {
+    /// Runs `step` on `path`; once it worked, `back` is how to take it back.
+    fn step(
+        &mut self,
+        path: &Path,
+        step: impl FnOnce() -> Result<()>,
+        back: impl Fn() -> Result<()> + 'static,
+    ) -> Result<()> {
+        step().map_err(|e| format!("{}: {e}", path.display()))?;
+        let path = path.display().to_string();
+        (self.0).push(Box::new(move || back().map_err(|e| format!("{path}: {e}"))));
+        Ok(())
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+        let (a, b) = (from.to_owned(), to.to_owned());
+        self.step(
+            to,
+            || Ok(fs::rename(from, to)?),
+            move || Ok(fs::rename(&b, &a)?),
+        )
+    }
+    fn write(&mut self, path: &Path, old: &str, new: &str) -> Result<()> {
+        let (at, old) = (path.to_owned(), old.to_owned());
+        self.step(
+            path,
+            || crate::actions::write_atomic(path, new),
+            move || crate::actions::write_atomic(&at, &old),
+        )
+    }
+    /// A link at `link` to `own`, unless that folder already shows it (one agent's folder may
+    /// be a link to the other's).
+    fn link(&mut self, own: &Path, link: &Path) -> Result<()> {
+        if link.exists() && fs::canonicalize(link).ok() == fs::canonicalize(own).ok() {
+            return Ok(());
+        }
+        if let Some(parent) = link.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let at = link.to_owned();
+        self.step(
+            link,
+            || Ok(std::os::unix::fs::symlink(own, link)?),
+            move || Ok(fs::remove_file(&at)?),
+        )
+    }
+    /// Removes `link`, one of [`own_links`]; already gone when one agent's folder is a link to
+    /// the other's.
+    fn unlink(&mut self, link: &Path) -> Result<()> {
+        let Ok(to) = fs::read_link(link) else {
+            return Ok(());
+        };
+        let at = link.to_owned();
+        self.step(
+            link,
+            || Ok(fs::remove_file(link)?),
+            move || Ok(std::os::unix::fs::symlink(&to, &at)?),
+        )
+    }
+    /// All of `steps`, or none: a failure takes back the ones done, last first.
+    fn all(steps: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let mut undo = Self::default();
+        let Err(error) = steps(&mut undo) else {
+            return Ok(());
+        };
+        let kept = (undo.0.iter().rev())
+            .filter_map(|back| back().err())
+            .collect::<Vec<_>>();
+        Err(match kept.is_empty() {
+            true => format!("file I/O: {error}; nothing changed"),
+            false => format!(
+                "file I/O: {error}; and this couldn't be put back: {}",
+                kept.join("; ")
+            ),
+        }
+        .into())
+    }
+}
+/// Renames skill `old`: its folder, its links, and its name in its own file and in the
+/// [`users`]. The prompts keep their own names, so no pad changes.
+pub fn rename(config: &Path, home: &Path, old: &str, new: &str) -> Result<()> {
+    let text = fs::read_to_string(file(config, old)?).map_err(stage("file I/O"))?;
+    let (from, to) = (folder(config)?.join(old), folder(config)?.join(new));
+    let [a, b] = links(home, new);
+    free_name(new, &[to.clone(), a.clone(), b.clone()])?;
+    // Only the name line: a field the user added in their own editor stays.
+    let line = format!("\nname: {old}\n");
+    if !text.starts_with(&format!("---{line}")) {
+        return Err(
+            "validation: the skill's file doesn't start with its name; nothing changed".into(),
+        );
+    }
+    let named = text.replacen(&line, &format!("\nname: {new}\n"), 1);
+    let named = renamed(&named, old, new);
+    let users = users(config, old)?;
+    let old_links = own_links(home, old, &from);
+    Undo::all(|undo| {
+        undo.rename(&from, &to)?;
+        undo.write(&to.join("SKILL.md"), &text, &named)?;
+        undo.link(&to, &a)?;
+        undo.link(&to, &b)?;
+        for user in &users {
+            undo.write(&user.path, &user.text, &renamed(&user.text, old, new))?;
+        }
+        old_links.iter().try_for_each(|link| undo.unlink(link))
+    })
+}
+/// Moves skill `name` aside and takes its links away. Prompts and pads stay as they are.
+pub fn delete(config: &Path, home: &Path, name: &str) -> Result<()> {
+    file(config, name)?;
+    let (from, dir) = (folder(config)?.join(name), aside(config)?);
+    fs::create_dir_all(&dir).map_err(|e| format!("file I/O: {}: {e}", dir.display()))?;
+    // An earlier one of the same name is kept too.
+    let to = (std::iter::once(name.to_owned()))
+        .chain((2..).map(|n| format!("{name}.{n}")))
+        .map(|n| dir.join(n))
+        .find(|p| fs::symlink_metadata(p).is_err())
+        .ok_or("file I/O: no free place")?;
+    let links = own_links(home, name, &from);
+    Undo::all(|undo| {
+        undo.rename(&from, &to)?;
+        links.iter().try_for_each(|link| undo.unlink(link))
+    })
+}
+/// The deleted skills, as they are kept aside (`name`, or `name.2` for a second one).
+pub fn deleted(config: &Path) -> Vec<String> {
+    let all = aside(config).map_or(Vec::new(), |dir| mappings::every_skill_in(&dir));
+    (all.into_iter().map(|(name, _)| name))
+        .filter(|name| valid_name(deleted_name(name)))
+        .collect()
+}
+fn deleted_name(kept: &str) -> &str {
+    kept.split_once('.').map_or(kept, |(name, _)| name)
+}
+/// Puts a deleted skill back under its name, for every agent; gives that name.
+pub fn restore(config: &Path, home: &Path, kept: &str) -> Result<String> {
+    let name = deleted_name(kept);
+    let to = folder(config)?.join(name);
+    let [a, b] = links(home, name);
+    free_name(name, &[to.clone(), a.clone(), b.clone()])?;
+    if !deleted(config).iter().any(|k| k == kept) {
+        return Err("file I/O: that skill is gone; reopen Deleted skills".into());
+    }
+    let from = aside(config)?.join(kept);
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("file I/O: {}: {e}", parent.display()))?;
+    }
+    Undo::all(|undo| {
+        undo.rename(&from, &to)?;
+        undo.link(&to, &a)?;
+        undo.link(&to, &b)
+    })?;
+    Ok(name.to_owned())
 }
 
 /// `vibeconsole skill-add [--save] <file>`: the same checks from inside an agent. Without
@@ -633,6 +975,143 @@ mod tests {
         assert_eq!(fs::read_to_string(own.join("SKILL.md")).unwrap(), text);
         assert!(claude.is_symlink() && agents.is_symlink());
         fs::remove_dir_all(dir).unwrap();
+    }
+    /// v9 ticket 98: rename, delete and restore move the skill in every agent's folder or in
+    /// none; the prompts that name it follow a rename; other skills are never touched.
+    #[test]
+    fn rename_delete_and_restore_change_every_folder_or_none() {
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-my-skills-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (home, config) = (dir.join("home"), dir.join("config/mappings.tsv"));
+        fs::create_dir_all(home.join(".claude/skills/other")).unwrap();
+        let own = REPLY.replace("Say what", "On /explain-copied say what");
+        skill(&own).save(&config, &home).unwrap();
+        let prompts = dir.join("config/prompts");
+        let mine = "/explain-copied, $explain-copied; not /x/explain-copied, /explain-copied.md, explain-copied skills or explain-copied-2.";
+        fs::write(prompts.join("mine"), mine).unwrap();
+        fs::write(prompts.join("unrelated"), "explain-copied text").unwrap();
+        fs::create_dir_all(prompts.join("done")).unwrap();
+        fs::write(prompts.join("done/sent"), "/explain-copied").unwrap();
+        let names = || {
+            super::mine(&config)
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect::<Vec<_>>()
+        };
+        let shows = |name: &str| {
+            [".claude", ".agents"].map(|a| {
+                let file = home.join(a).join("skills").join(name).join("SKILL.md");
+                fs::read_to_string(file).ok()
+            })
+        };
+        let old = shows("explain-copied");
+        assert!(old[0].is_some() && old[0] == old[1]);
+        assert_eq!(names(), ["explain-copied"]);
+        // Fails at the second agent's new link: a file where its skills folder was.
+        let (agents, moved) = (home.join(".agents"), home.join("moved"));
+        fs::rename(&agents, &moved).unwrap();
+        fs::write(&agents, "in the way").unwrap();
+        let error = rename(&config, &home, "explain-copied", "say")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("file I/O: ") && error.ends_with("nothing changed"),
+            "{error}"
+        );
+        fs::remove_file(&agents).unwrap();
+        fs::rename(&moved, &agents).unwrap();
+        assert_eq!(shows("explain-copied"), old);
+        assert_eq!(shows("say"), [None, None]);
+        assert_eq!(fs::read_to_string(prompts.join("mine")).unwrap(), mine);
+        for (name, why) in [
+            ("other", "is taken"),
+            ("../x", "lowercase"),
+            ("vibeconsole-x", "own"),
+        ] {
+            let error = rename(&config, &home, "explain-copied", name)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(why), "{error}");
+        }
+        rename(&config, &home, "explain-copied", "say").unwrap();
+        assert_eq!(
+            (names(), shows("explain-copied")),
+            (vec!["say".to_owned()], [None, None])
+        );
+        let now = old[0]
+            .as_ref()
+            .unwrap()
+            .replace("name: explain-copied", "name: say");
+        let now = now.replace("On /explain-copied", "On /say");
+        assert_eq!(
+            fs::read_to_string(prompts.join("done/sent")).unwrap(),
+            "/say"
+        );
+        assert_eq!(shows("say"), [Some(now.clone()), Some(now.clone())]);
+        assert_eq!(
+            fs::read_to_string(prompts.join("mine")).unwrap(),
+            "/say, $say; not /x/explain-copied, /explain-copied.md, explain-copied skills or explain-copied-2."
+        );
+        assert!(
+            fs::read_to_string(prompts.join("explain-copied"))
+                .unwrap()
+                .contains("the say skill")
+        );
+        assert_eq!(
+            fs::read_to_string(prompts.join("unrelated")).unwrap(),
+            "explain-copied text"
+        );
+        // A link that spells the config folder another way is still VibeConsole's.
+        std::os::unix::fs::symlink(dir.join("config"), dir.join("same")).unwrap();
+        fs::remove_file(home.join(".claude/skills/say")).unwrap();
+        let spelled = dir.join("same/skills/say");
+        std::os::unix::fs::symlink(spelled, home.join(".claude/skills/say")).unwrap();
+        // Deleted, restored, and deleted again beside an earlier one.
+        delete(&config, &home, "say").unwrap();
+        assert_eq!((names(), shows("say")), (vec![], [None, None]));
+        assert!(!home.join(".claude/skills/say").is_symlink());
+        assert_eq!(deleted(&config), ["say"]);
+        assert_eq!(restore(&config, &home, "say").unwrap(), "say");
+        assert_eq!(shows("say"), [Some(now.clone()), Some(now.clone())]);
+        fs::create_dir_all(dir.join("config/skills-deleted/say")).unwrap();
+        delete(&config, &home, "say").unwrap();
+        assert_eq!(deleted(&config), ["say.2"]);
+        fs::create_dir_all(home.join(".agents/skills/say")).unwrap();
+        assert!(
+            restore(&config, &home, "say.2")
+                .unwrap_err()
+                .to_string()
+                .contains("is taken")
+        );
+        assert_eq!(deleted(&config), ["say.2"]);
+        assert!(home.join(".claude/skills/other").is_dir());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    /// v9 ticket 98: an edit keeps the rule, the name and the checks.
+    #[test]
+    fn an_edit_is_checked_like_a_reply() {
+        let old = skill(REPLY).text();
+        let without = old
+            .replace(MATERIAL_RULE, "")
+            .replace("Say what", "Tell what");
+        let new = edited(&old, &without, "explain-copied").unwrap().text();
+        assert_eq!(new, old.replace("Say what", "Tell what"));
+        assert_eq!(edited(&new, &new, "explain-copied").unwrap().text(), new);
+        for (from, to, why) in [
+            ("name: explain-copied", "name: other", "with Rename"),
+            (
+                "---\n\n",
+                "allowed-tools: Bash\n---\n\n",
+                "only name and description",
+            ),
+            ("Say what", "!`ls` Say what", "run by itself"),
+            ("---\n", "", "between two --- lines"),
+        ] {
+            assert!(old.contains(from), "{from}");
+            let error = edited(&old, &old.replacen(from, to, 1), "explain-copied").unwrap_err();
+            assert!(error.to_string().contains(why), "{error}");
+        }
     }
     /// The shipped skill's example is a reply its checker takes.
     #[test]
