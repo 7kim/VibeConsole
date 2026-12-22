@@ -20263,11 +20263,11 @@ fn pause_and_resume_rewrite_the_run_state_file_with_the_cause() {
     let (dir, mut ui, _ran, _) = configure_session("run-state-file");
     let file = dir.join("state").join(RUN_STATE);
     let read = || std::fs::read_to_string(&file).unwrap();
-    write_run_state(&file, &ui.run_state()).unwrap();
+    write_run_state(&file, &ui.run_state(), Duration::ZERO).unwrap();
     assert_eq!(read(), "running (Program 1 verified)\n");
     ui.pause(PauseCause::LightsFailed).unwrap();
     ui.error = "Status lights failed: test; paused".into();
-    write_run_state(&file, &ui.run_state()).unwrap();
+    write_run_state(&file, &ui.run_state(), Duration::ZERO).unwrap();
     assert_eq!(
         read(),
         "paused: status lights failed · Status lights failed: test; paused\n"
@@ -20276,7 +20276,7 @@ fn pause_and_resume_rewrite_the_run_state_file_with_the_cause() {
     assert_eq!(leftovers, 1, "no staging file left behind");
     ui.wanted_run = true;
     ui.suspended = false;
-    write_run_state(&file, &ui.run_state()).unwrap();
+    write_run_state(&file, &ui.run_state(), Duration::ZERO).unwrap();
     assert_eq!(read(), "running (Program 1 verified)\n");
     drop(ui);
     std::fs::remove_dir_all(dir).unwrap();
@@ -20330,6 +20330,57 @@ fn a_flow_retry_writes_its_try_to_the_run_state_file() {
             && state.contains("failed after 12 tries: Flow launch request: no portal"),
         "{state}"
     );
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 93: `startup-status` counts from the first try at every later one, a slow try
+/// included; running or paused after it counts from that change.
+#[test]
+fn startup_status_counts_the_whole_flow_wait_then_starts_over() {
+    let (dir, mut ui, _ran, _) = configure_session("run-state-whole-wait");
+    let clock = stop_clock(&mut ui);
+    let file = dir.join("state").join(RUN_STATE);
+    ui.run_state_file = Some(file.clone());
+    let line = || crate::runtime::run_state_line(Ok(&file));
+    let mut seen = Vec::new();
+    let ready = ui.retry_flow_startup(Duration::from_secs(5), Duration::from_secs(60), |_| {
+        seen.push(line());
+        if seen.len() == 2 {
+            clock.advance(Duration::from_secs(8));
+        }
+        match seen.len() {
+            4 => Ok(()),
+            _ => Err("Flow launch request: no portal".into()),
+        }
+    });
+    assert!(ready.unwrap());
+    let tries = [(0, 1), (5, 2), (18, 3), (23, 4)].map(|(secs, n)| {
+        format!("Run state: paused for {secs} s: trying Wispr Flow, try {n} of 12")
+    });
+    assert_eq!(seen, tries);
+    let left = std::fs::read_dir(file.parent().unwrap()).unwrap().count();
+    assert_eq!(left, 1, "no staging file left behind");
+    let age = || {
+        std::fs::metadata(&file)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .elapsed()
+            .unwrap()
+    };
+    ui.wanted_run = true;
+    ui.suspended = false;
+    ui.write_state(ui.run_state());
+    assert!(age() < Duration::from_secs(5), "running since {:?}", age());
+
+    // Never up: paused counts from the end of the tries.
+    let failed = |_: &mut Terminal| Err("Flow launch request: no portal".into());
+    let (every, window) = (Duration::from_secs(5), Duration::from_secs(60));
+    assert!(!ui.retry_flow_startup(every, window, failed).unwrap());
+    assert!(line().contains("paused for 55 s: trying"), "{}", line());
+    ui.write_state(ui.run_state());
+    assert!(line().contains("paused for 0 s: "), "{}", line());
     drop(ui);
     std::fs::remove_dir_all(dir).unwrap();
 }

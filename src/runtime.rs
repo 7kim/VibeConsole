@@ -989,9 +989,9 @@ fn startup_run_line(code: Option<i32>, file: std::result::Result<&Path, String>)
 }
 /// v7.7 ticket 224: the service's run state from the file it writes on each change; read
 /// only. A file that can't be read says why, never guessed.
-fn run_state_line(file: std::result::Result<&Path, String>) -> String {
-    // v7.7 ticket 248: the service rewrites the file only on a change, so its age is how
-    // long this state has lasted; an unreadable time means no duration, never a guess.
+pub(crate) fn run_state_line(file: std::result::Result<&Path, String>) -> String {
+    // v7.7 ticket 248: the service rewrites the file only on a change (v9 ticket 93: or a new
+    // Flow try, keeping the first one's time), so its age is how long this state has lasted; an unreadable time means no duration, never a guess.
     let since = file
         .as_ref()
         .ok()

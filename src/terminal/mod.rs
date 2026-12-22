@@ -1160,6 +1160,10 @@ impl Terminal {
     }
     /// v7.7 ticket 224: `state` to the service's run-state file, only when it changed.
     fn write_state(&mut self, state: String) {
+        self.write_state_lasting(state, Duration::ZERO);
+    }
+    /// v9 ticket 93: a state that has already lasted `lasted`.
+    fn write_state_lasting(&mut self, state: String, lasted: Duration) {
         let Some(file) = self
             .run_state_file
             .as_ref()
@@ -1167,7 +1171,7 @@ impl Terminal {
         else {
             return;
         };
-        if let Err(error) = write_run_state(file, &state) {
+        if let Err(error) = write_run_state(file, &state, lasted) {
             eprintln!("run state not written for startup-status: {error}");
         }
         self.stated = state;
@@ -6431,7 +6435,8 @@ impl Terminal {
         mut attempt: impl FnMut(&mut Self) -> Result<()>,
     ) -> Result<bool> {
         // v9 ticket 04: the session clock, so a test runs the real timings on test time.
-        let deadline = self.clock.now() + window;
+        let began = self.clock.now();
+        let deadline = began + window;
         let most = (window.as_millis())
             .div_ceil(every.as_millis().max(1))
             .max(1);
@@ -6440,7 +6445,9 @@ impl Terminal {
             tries += 1;
             // v9 ticket 64: the service's main loop, which writes the state, starts after this.
             if self.dictation.start_enabled() {
-                self.write_state(format!("paused: trying Wispr Flow, try {tries} of {most}"));
+                let state = format!("paused: trying Wispr Flow, try {tries} of {most}");
+                // v9 ticket 93: the tries are one wait.
+                self.write_state_lasting(state, self.clock.now() - began);
             }
             let mut error = match attempt(self) {
                 Ok(()) => return Ok(true),
@@ -19268,9 +19275,21 @@ fn quit_login(ui: &mut impl Ui, until_next_login: bool) -> Result<()> {
 }
 
 /// v7.7 ticket 224: the run state, saved atomically (a reader never sees half a line).
-fn write_run_state(file: &Path, state: &str) -> Result<()> {
+/// v9 ticket 93: the file's age is how long the state has lasted (`run_state_line`), so it is
+/// set before the file is in place. Counted back from now: a clock set meanwhile doesn't count.
+fn write_run_state(file: &Path, state: &str, lasted: Duration) -> Result<()> {
     std::fs::create_dir_all(file.parent().unwrap_or(file))?;
-    crate::actions::write_atomic(file, &format!("{state}\n"))
+    let staged = file.with_extension("new");
+    let write = || {
+        std::fs::write(&staged, format!("{state}\n"))?;
+        let since = std::time::SystemTime::now() - lasted;
+        (std::fs::File::options().write(true).open(&staged)?).set_modified(since)?;
+        std::fs::rename(&staged, file)
+    };
+    write().map_err(|e: io::Error| {
+        let _ = std::fs::remove_file(&staged);
+        e.into()
+    })
 }
 /// v7.7 ticket 224: the service's run state, in `status::state_dir()`, for `startup-status`.
 pub const RUN_STATE: &str = "run-state";
