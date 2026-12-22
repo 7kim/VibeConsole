@@ -6402,7 +6402,13 @@ impl Terminal {
         }
         // A running Flow that needs no restart for VibeConsole's new keyboard stays open.
         // v9 ticket 63: on the session clock, so a test runs the real grace on test time.
-        let started = self.clock.now();
+        let mut started = self.clock.now();
+        // v9 ticket 95: the desktop may be opening this Flow at the same moment, and its app
+        // shows only seconds later: launched now, two would stay open.
+        let mut awaiting_login_flow = self.service() && self.dictation.login_flow_due();
+        if awaiting_login_flow {
+            self.pause(PauseCause::FlowRepair)?;
+        }
         let stuck = loop {
             let ready = self.dictation.ready_as_is().map_err(|e| {
                 format!("Flow process probe failed: {e}; check the running Flow apps and retry")
@@ -6419,7 +6425,12 @@ impl Terminal {
             if self.stop.load(Ordering::Relaxed) {
                 return Err("session stopped during Flow startup".into());
             }
-            if ready.is_none() || self.clock.now() - started >= FLOW_START_GRACE {
+            if awaiting_login_flow && (ready.is_some() || self.dictation.running()?) {
+                awaiting_login_flow = false; // it came: its own full grace from here
+                started = self.clock.now();
+            } else if (ready.is_none() && !awaiting_login_flow)
+                || self.clock.now() - started >= FLOW_START_GRACE
+            {
                 break ready.is_some();
             }
             self.tick()?;
@@ -6454,6 +6465,8 @@ impl Terminal {
                 self.notice = error.to_string();
                 Ok(())
             }
+            // v9 ticket 95: Flow opened itself just before the launch: waited for like any other.
+            Err(error) if error.to_string().contains(crate::flow::DEFERRED) => self.startup_flow(),
             ended => ended,
         }
     }
@@ -15894,7 +15907,8 @@ fn orca_answer_key(keys: &[String]) -> Option<Option<String>> {
 /// the event loop, quit and held-key cleanup (keys are let go before Handy is called) wait
 /// three seconds at most on one call, never indefinitely.
 /// A just-started Flow was seen ready about one second after its app appeared; a busy login
-/// may be slower.
+/// may be slower. Also how long its app may take to appear at login (v9 ticket 95): an
+/// AppImage was seen to take about two seconds.
 const FLOW_START_GRACE: Duration = Duration::from_secs(5);
 const HANDY_LIMIT: Duration = Duration::from_secs(2);
 const HANDY_LATE: &str = "Handy didn't answer in time";

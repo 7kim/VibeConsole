@@ -45,6 +45,11 @@ pub(super) struct Dictation {
     /// v9 ticket 63: the same with nobody asked: not knowing is a no.
     pub(super) check_quit_unasked: fn() -> Result<()>,
     ready_as_is: fn() -> Result<Option<bool>>,
+    /// v9 ticket 95: whether the desktop opens the same Flow at login.
+    opens_at_login: fn() -> bool,
+    /// This run has asked that: only its first try waits for that Flow. The next comes 5 s
+    /// later, as long as the wait itself.
+    login_asked: bool,
     pub(super) shortcuts: crate::flow::ShortcutProbe,
     #[cfg(test)]
     pub(super) health: Box<HealthReader>,
@@ -109,6 +114,11 @@ impl Default for Dictation {
             ready_as_is: crate::flow::ready_as_is,
             #[cfg(test)]
             ready_as_is: || Ok(None),
+            #[cfg(not(test))]
+            opens_at_login: crate::flow::opens_at_login,
+            #[cfg(test)]
+            opens_at_login: || false,
+            login_asked: false,
             #[cfg(not(test))]
             shortcuts: crate::flow::shortcuts,
             #[cfg(test)]
@@ -221,6 +231,11 @@ impl Dictation {
     /// running; `Some(false)` still starting.
     pub fn ready_as_is(&self) -> Result<Option<bool>> {
         (self.ready_as_is)()
+    }
+    /// v9 ticket 95: whether to wait for the Flow the desktop opens at login; true at most
+    /// once a run.
+    pub fn login_flow_due(&mut self) -> bool {
+        !std::mem::replace(&mut self.login_asked, true) && (self.opens_at_login)()
     }
 
     /// v7.7 ticket 241: a repair started by hand allows one automatic repair again.
@@ -373,6 +388,9 @@ impl Dictation {
     }
     pub fn fake_ready_as_is(&mut self, ready: fn() -> Result<Option<bool>>) {
         self.ready_as_is = ready;
+    }
+    pub fn fake_opens_at_login(&mut self, opens: fn() -> bool) {
+        self.opens_at_login = opens;
     }
     pub fn fake_health(&mut self, health: fn(&crate::mappings::Config) -> Vec<String>) {
         self.health = Box::new(move |config| Self::health_reply(health(config)));

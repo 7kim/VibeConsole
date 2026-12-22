@@ -711,6 +711,45 @@ pub fn installed() -> Result<bool> {
     Ok(launcher()?.is_some())
 }
 
+/// v9 ticket 95: whether the desktop opens the Flow VibeConsole would launch by itself at
+/// login. Entries are only read, never run or changed; what can't be read counts as none.
+/// ponytail: `OnlyShowIn`, `NotShowIn` and `TryExec` aren't read; one they keep from starting
+/// costs one 5 s wait.
+pub fn opens_at_login() -> bool {
+    opens_at_login_in(launcher().ok().flatten(), &autostart_dirs())
+}
+/// `dirs`: the login entry folders, first wins: an entry hides a later folder's of its name.
+fn opens_at_login_in(launcher: Option<String>, dirs: &[PathBuf]) -> bool {
+    let mut flows = launcher.map_or_else(Vec::new, |path| opens(&path));
+    flows.retain(is_flow);
+    let mut seen = std::collections::HashSet::new();
+    (dirs.iter())
+        .filter_map(|dir| fs::read_dir(dir).ok())
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == "desktop"))
+        .filter(|entry| entry.path().is_file()) // reading a pipe would hang
+        .filter(|entry| seen.insert(entry.file_name()))
+        .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+        .any(|text| {
+            let fields = crate::actions::entry_fields(&text);
+            fields.get("Hidden") != Some(&"true")
+                && fields.get("X-GNOME-Autostart-enabled") != Some(&"false")
+                && (programs(&text).iter()).any(|p| flows.iter().any(|flow| same_file(p, flow)))
+        })
+}
+/// The desktop's login entry folders, the user's first.
+fn autostart_dirs() -> Vec<PathBuf> {
+    let system = std::env::var_os("XDG_CONFIG_DIRS")
+        .filter(|dirs| !dirs.is_empty())
+        .unwrap_or_else(|| "/etc/xdg".into());
+    (crate::mappings::config_base().into_iter())
+        .chain(std::env::split_paths(&system))
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("autostart"))
+        .collect()
+}
+
 // The old unofficial RPM: fixed paths; its helper reads keyboard devices.
 const RPM_APP: &str = "/usr/lib/wispr-flow/wispr-flow";
 const RPM_COMMAND: &str = "/usr/bin/wispr-flow";
@@ -798,8 +837,11 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// The programs and files a launcher's `Exec` names: absolute paths as they are, the rest as
 /// found on PATH. Read only: nothing here is run.
 fn opens(launcher: &str) -> Vec<PathBuf> {
-    let text = fs::read_to_string(launcher).unwrap_or_default();
-    let fields = crate::actions::entry_fields(&text);
+    programs(&fs::read_to_string(launcher).unwrap_or_default())
+}
+/// [`opens`], from the launcher's text.
+fn programs(text: &str) -> Vec<PathBuf> {
+    let fields = crate::actions::entry_fields(text);
     let exec = fields.get("Exec").copied().unwrap_or_default();
     let path = std::env::var_os("PATH").unwrap_or_default();
     // Quoted arguments are every second piece.
@@ -817,15 +859,16 @@ fn opens(launcher: &str) -> Vec<PathBuf> {
         })
         .collect()
 }
+/// Whether a program a launcher names is a Flow: the RPM's command, or an AppImage.
+fn is_flow(p: &PathBuf) -> bool {
+    p == Path::new(RPM_COMMAND)
+        || (p.canonicalize().as_ref().unwrap_or(p).extension()).is_some_and(|e| e == "AppImage")
+}
 /// Whether the Flow that came up (`new`, its [`quitter`]) may be what `launcher` opens: no when
 /// that names another Flow; one that names none (a script) can't tell.
 fn may_open(launcher: &str, new: &Path) -> bool {
-    let flow = |p: &PathBuf| {
-        p == Path::new(RPM_COMMAND)
-            || (p.canonicalize().as_ref().unwrap_or(p).extension()).is_some_and(|e| e == "AppImage")
-    };
     let named = opens(launcher);
-    named.iter().any(|p| same_file(p, new)) || !named.iter().any(flow)
+    named.iter().any(|p| same_file(p, new)) || !named.iter().any(is_flow)
 }
 fn main_args(args: &[u8]) -> bool {
     !args
@@ -1228,6 +1271,17 @@ mod tests {
         fn proc(&self) -> PathBuf {
             self.0.join("proc")
         }
+        /// Login entry `id` in the autostart folder `dir`, which runs `program`.
+        fn login(&self, dir: &str, id: &str, program: &str, more: &str) {
+            fs::create_dir_all(self.0.join(dir)).unwrap();
+            let program = self.0.join(program);
+            let text = format!("[Desktop Entry]\nExec={} --x\n{more}\n", program.display());
+            fs::write(self.0.join(dir).join(id), text).unwrap();
+        }
+        fn opens_at_login(&self) -> bool {
+            let dirs = ["user", "system"].map(|dir| self.0.join(dir));
+            opens_at_login_in(self.launchers().into_iter().flatten().next(), &dirs)
+        }
         fn start(&self, pid: u32, parent: u32, exe: &str) {
             let p = self.proc().join(pid.to_string());
             fs::create_dir_all(p.join("fd")).unwrap();
@@ -1604,6 +1658,93 @@ mod tests {
             found[0].is_absolute() && found[0].ends_with("sh"),
             "{found:?}"
         );
+    }
+
+    /// v9 ticket 95: a login entry counts when it is on and opens the Flow VibeConsole would
+    /// launch, whatever its name; the user's hides the system's of the same name.
+    #[test]
+    fn a_login_entry_counts_only_when_it_is_on_and_opens_the_same_flow() {
+        type Case = (&'static str, fn(&Tree), bool);
+        let cases: [Case; 10] = [
+            ("missing", |_| (), false),
+            (
+                "on",
+                |t| {
+                    let on = "X-GNOME-Autostart-enabled=true";
+                    t.login("user", ENTRIES[0], "Flow.AppImage", on)
+                },
+                true,
+            ),
+            (
+                "renamed",
+                |t| t.login("user", "dictation.desktop", "Flow.AppImage", ""),
+                true,
+            ),
+            (
+                "system",
+                |t| t.login("system", ENTRIES[0], "Flow.AppImage", ""),
+                true,
+            ),
+            (
+                "hidden",
+                |t| t.login("user", ENTRIES[0], "Flow.AppImage", "Hidden=true"),
+                false,
+            ),
+            (
+                "off",
+                |t| {
+                    let off = "X-GNOME-Autostart-enabled=false";
+                    t.login("user", ENTRIES[0], "Flow.AppImage", off)
+                },
+                false,
+            ),
+            (
+                "hidden-over-system",
+                |t| {
+                    t.login("system", ENTRIES[0], "Flow.AppImage", "");
+                    t.login("user", ENTRIES[0], "Flow.AppImage", "Hidden=true");
+                },
+                false,
+            ),
+            (
+                "another-flow",
+                |t| t.login("user", ENTRIES[0], "Other.AppImage", ""),
+                false,
+            ),
+            (
+                "another-app",
+                |t| {
+                    t.exec(ENTRIES[0], "env A=1 /x/Flow.AppImage");
+                    t.login("user", "app.desktop", "/usr/bin/env", "");
+                },
+                false,
+            ),
+            (
+                "unreadable",
+                |t| {
+                    fs::create_dir_all(t.0.join("user").join(ENTRIES[0])).unwrap();
+                    fs::write(t.0.join("user/bad.desktop"), [0xff, 0xfe]).unwrap();
+                },
+                false,
+            ),
+        ];
+        for (name, build, expected) in cases {
+            let tree = Tree::new(&format!("flow-login-{name}"));
+            build(&tree);
+            assert_eq!(tree.opens_at_login(), expected, "{name}");
+        }
+        // The user's folder is read before the system's.
+        let dirs = autostart_dirs();
+        let own = crate::mappings::config_base().unwrap().join("autostart");
+        assert_eq!(dirs[0], own);
+        assert!(dirs.len() > 1 && dirs.iter().all(|dir| dir.ends_with("autostart")));
+        // No launcher: there is no Flow VibeConsole would launch.
+        let tree = Tree::new("flow-login-no-launcher");
+        tree.login("user", ENTRIES[0], "Flow.AppImage", "");
+        for id in ENTRIES {
+            fs::remove_file(tree.0.join(id)).unwrap();
+        }
+        assert!(!tree.opens_at_login());
     }
 
     /// wispr-flow ticket 06: `doctor` names the launcher a repair would open, and when there is

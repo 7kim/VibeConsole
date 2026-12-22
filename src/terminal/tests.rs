@@ -20427,6 +20427,191 @@ fn a_stop_while_startup_waits_for_the_appimage_flows_helper_leaves_flow_alone() 
     }
 }
 
+/// v9 ticket 95: with Flow's own login entry on, the login service waits for that Flow: one
+/// that appears 2 s in and turns ready 2 s later is used, also when both took longer than one
+/// grace together; output is paused meanwhile.
+#[test]
+fn startup_waits_for_the_flow_its_login_entry_opens() {
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    type Ready = fn() -> Result<Option<bool>>;
+    // Read every 20 ms: 100 reads are 2 s.
+    let cases: [(&str, Ready, u64); 2] = [
+        (
+            "flow-login-2s",
+            || {
+                let n = READS.fetch_add(1, Ordering::SeqCst);
+                Ok((n >= 100).then_some(n >= 200))
+            },
+            4000,
+        ),
+        // Late: seen at 4.8 s, ready 4.8 s after that, inside its own full grace.
+        (
+            "flow-login-late",
+            || {
+                let n = READS.fetch_add(1, Ordering::SeqCst);
+                Ok((n >= 240).then_some(n >= 480))
+            },
+            9600,
+        ),
+    ];
+    for (name, ready, took) in cases {
+        READS.store(0, Ordering::SeqCst);
+        let (dir, mut ui, ran) = flow_startup(name, ready);
+        ui.dictation.fake_opens_at_login(|| true);
+        let started = ui.clock.now();
+        ui.startup_flow().unwrap();
+        assert_eq!(
+            ui.clock.now() - started,
+            Duration::from_millis(took),
+            "{name}"
+        );
+        assert!(ran.try_recv().is_err(), "{name}: no Flow work started");
+        assert!(ui.notice.contains("not restarted"), "{name}: {}", ui.notice);
+        assert!(ui.suspended && !ui.wanted_run, "{name}: output was paused");
+        drop(ui);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// v9 ticket 95: the login entry's Flow appears late in the wait and never turns ready: it is
+/// reopened only after its own full grace.
+#[test]
+fn a_login_flow_that_appears_late_gets_its_full_grace_before_a_reopen() {
+    use crate::actions::{Action, Dispatcher};
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let (dir, mut ui, _) = flow_startup("flow-login-stuck", || {
+        Ok((READS.fetch_add(1, Ordering::SeqCst) >= 240).then_some(false))
+    });
+    let (sent, ran) = std::sync::mpsc::channel();
+    ui.actions = Dispatcher::with_confirmed(move |action, confirmed| {
+        sent.send((action.clone(), confirmed)).unwrap();
+    });
+    ui.dictation.fake_opens_at_login(|| true);
+    ui.dictation
+        .fake_running(|| Ok(READS.load(Ordering::SeqCst) > 240));
+    let started = ui.clock.now();
+    ui.startup_flow().unwrap();
+    // Seen at 4.8 s, then 5 s of its own.
+    assert_eq!(ui.clock.now() - started, Duration::from_millis(9800));
+    assert_eq!(ran.try_recv().unwrap(), (Action::Flow, true));
+    assert!(ran.try_recv().is_err(), "reopened once");
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 95: no Flow by the end of the wait: launched once, and a later try doesn't wait
+/// again. With no login entry on, in a terminal session, or beside a running Flow that can't
+/// be used as it is (the old RPM's), nothing is waited for.
+#[test]
+fn startup_launches_flow_once_when_its_login_entry_brings_none() {
+    let (dir, mut ui, ran) = flow_startup("flow-login-none", || Ok(None));
+    ui.dictation.fake_opens_at_login(|| true);
+    let started = ui.clock.now();
+    ui.startup_flow().unwrap();
+    assert_eq!(ui.clock.now() - started, Duration::from_secs(5));
+    assert_eq!(ran.try_iter().count(), 1);
+    ui.startup_flow().unwrap();
+    assert_eq!(ui.clock.now() - started, Duration::from_secs(5));
+    assert_eq!(ran.try_iter().count(), 1, "the later try's own launch");
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+
+    type Set = fn(&mut Terminal);
+    let cases: [(&str, Set, usize); 3] = [
+        ("flow-login-off", |_| (), 1),
+        (
+            "flow-login-terminal",
+            |ui| {
+                ui.dictation.fake_opens_at_login(|| true);
+                ui.terminal_run = true;
+            },
+            1,
+        ),
+        (
+            "flow-login-rpm",
+            |ui| {
+                ui.dictation.fake_opens_at_login(|| true);
+                ui.dictation.fake_running(|| Ok(true));
+            },
+            0,
+        ),
+    ];
+    for (name, set, launches) in cases {
+        let (dir, mut ui, ran) = flow_startup(name, || Ok(None));
+        set(&mut ui);
+        let started = ui.clock.now();
+        ui.startup_flow().unwrap();
+        let took = ui.clock.now() - started;
+        assert!(took <= Duration::from_millis(20), "{name}: {took:?}");
+        assert_eq!(ran.try_iter().count(), launches, "{name}");
+        drop(ui);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// v9 ticket 95: a Flow that opens itself just as VibeConsole goes to launch it refuses the
+/// launch ("deferred"): it is waited for and used, and the service doesn't stay paused.
+#[test]
+fn a_flow_that_opens_itself_during_the_launch_is_used() {
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let (dir, mut ui, _) = flow_startup("flow-login-launch-race", || {
+        Ok(SEEN
+            .load(Ordering::SeqCst)
+            .then(|| READS.fetch_add(1, Ordering::SeqCst) >= 50))
+    });
+    ui.actions = crate::actions::Dispatcher::with(|_, _, _| {
+        assert!(!SEEN.swap(true, Ordering::SeqCst), "asked for once");
+        Err(format!("{}: dictation activity is unknown", crate::flow::DEFERRED).into())
+    });
+    ui.dictation
+        .fake_running(|| Ok(SEEN.load(Ordering::SeqCst)));
+    ui.dictation.fake_opens_at_login(|| true);
+    let (every, window) = (Duration::from_secs(5), Duration::from_secs(60));
+    let up = ui.retry_flow_startup(every, window, Terminal::startup_flow);
+    assert!(up.unwrap(), "{}", ui.error);
+    assert!(ui.notice.contains("not restarted"), "{}", ui.notice);
+    assert_eq!(ui.error, "");
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 95: a stop during the wait for the login entry's Flow launches nothing, and a key
+/// held when it began is up.
+#[test]
+fn a_stop_while_startup_waits_for_the_login_flow_launches_nothing() {
+    static STOP: std::sync::LazyLock<Arc<AtomicBool>> = std::sync::LazyLock::new(Arc::default);
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let (dir, mut ui, ran, pads) = configure_session("flow-login-stop");
+    ui.handle_events(vec![Event::Press(pads[3])]).unwrap(); // Shift, held
+    let held = |ui: &Terminal| ui.output.as_ref().unwrap().keyboard.active(pads[3]);
+    assert!(held(&ui));
+    ui.dictation.fake_installed(|| Ok(true));
+    ui.dictation.fake_opens_at_login(|| true);
+    ui.dictation.fake_ready_as_is(|| {
+        if READS.fetch_add(1, Ordering::SeqCst) == 50 {
+            STOP.store(true, Ordering::SeqCst);
+        }
+        Ok(None)
+    });
+    let clock = stop_clock(&mut ui);
+    ui.stop = Arc::clone(&STOP);
+    let started = clock.now();
+    let (every, window) = (Duration::from_secs(5), Duration::from_secs(60));
+    let up = ui.retry_flow_startup(every, window, |ui| {
+        let tried = ui.startup_flow();
+        assert!(!held(ui), "released during the wait");
+        tried
+    });
+    assert!(!up.unwrap());
+    assert_eq!(clock.now() - started, Duration::from_secs(1));
+    assert_eq!(READS.load(Ordering::SeqCst), 51, "ended at once");
+    assert!(ran.try_recv().is_err(), "no Flow work started");
+    assert!(ui.error.contains("stopped after 1 tries"), "{}", ui.error);
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.7 ticket 224: the run state `startup-status` shows: running with its program, and
 /// paused after a cancelled Flow repair under the service with why.
 #[test]
