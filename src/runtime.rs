@@ -1532,11 +1532,14 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 Path::new("/sys"),
             ));
             // v7 ticket 113: the keyboard's lock-key LED (opened only, nothing sent) and RGB.
+            // v9 ticket 67: the keyboards named here also get USB lines.
+            let mut usb = vibeconsole_core::usb::Known::default();
             found.push(match crate::keyboard::LockLights::open() {
-                Ok(lights) => Ok(format!(
-                    "Keyboard light: available ({})",
-                    lights.names().join(", ")
-                )),
+                Ok(lights) => {
+                    let names = lights.names();
+                    usb.boards.extend(names.iter().map(ToString::to_string));
+                    Ok(format!("Keyboard light: available ({})", names.join(", ")))
+                }
                 Err(e) => Err(format!("Keyboard light: {e}")),
             });
             // v7 ticket 128: a Razer keyboard's M and G lights, and RGB.
@@ -1545,21 +1548,24 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 [] => Err(
                     "Keyboard M light: unavailable: OpenRazer's razerkbd driver isn't loaded, or its macro_led_state isn't writable (VibeConsole never installs it)".into()
                 ),
-                leds => Ok(format!(
-                    "Keyboard M light: available ({})",
-                    leds.iter()
-                        .map(|l| l.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )),
+                leds => {
+                    let names = leds.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+                    let line = format!("Keyboard M light: available ({})", names.join(", "));
+                    usb.boards.extend(names);
+                    Ok(line)
+                }
             });
             // v7 ticket 128: opened only (brightness read), nothing sent.
             found.push(
                 crate::keyboard::RgbKeyboards::open(razer, crate::status::Rgb::SPECTRUM)
-                    .map(|rgb| format!(
-                        "RGB keyboard: available ({}; on pause and quit it goes back to the resting effect you pick in Status light patterns)",
-                        rgb.names().join(", ")
-                    ))
+                    .map(|rgb| {
+                        let names = rgb.names();
+                        usb.boards.extend(names.iter().map(ToString::to_string));
+                        format!(
+                            "RGB keyboard: available ({}; on pause and quit it goes back to the resting effect you pick in Status light patterns)",
+                            names.join(", ")
+                        )
+                    })
                     .map_err(|e| e.to_string()),
             );
             // v7.7 ticket 189: the Razer speakers and mousepad, opened only, nothing sent: each
@@ -1707,6 +1713,11 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
             // v7.9 ticket 45: working without a keyboard, from the saved config and the pads.
             match crate::mappings::load_config(&crate::mappings::config_path()?) {
                 Ok(config) => {
+                    usb.ids.extend(
+                        (config.button_devices.iter())
+                            .filter(|id| id.bus == 3)
+                            .map(|id| (id.vendor, id.product)),
+                    );
                     // Scanned only (read from /sys, never grabbed).
                     let devices = vibeconsole_core::button_devices::scan();
                     // v7.9 ticket 41: each added button device and whether it is connected.
@@ -1743,19 +1754,30 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 }
                 Err(e) => out.push(format!("Keyboard-free: unavailable: config: {e}")),
             }
-            // v7.8 ticket 08: a checklist by default; every line with --all.
-            match flags {
-                [] => println!(
-                    "{}",
-                    checklist(
-                        &out,
-                        &here_commit(),
-                        controllers.as_deref().map_err(String::as_str)
-                    )
-                    .join("\n")
-                ),
-                _ => println!("{}", out.join("\n")),
+            // v9 ticket 67: each device's USB descriptors, in both; serials in full (the user's
+            // choice, 22 Dec 2026).
+            for pad in controllers.iter().flatten() {
+                match pad.bus_ids() {
+                    (3, vendor, product) => usb.ids.push((vendor, product)),
+                    (5, ..) => usb.bluetooth.push(pad.name.clone()),
+                    _ => {}
+                }
             }
+            let usb = vibeconsole_core::usb::report(Path::new("/sys/bus/usb/devices"), &usb);
+            // v7.8 ticket 08: a checklist by default; every line with --all.
+            if flags.is_empty() {
+                out = checklist(
+                    &out,
+                    &here_commit(),
+                    controllers.as_deref().map_err(String::as_str),
+                );
+                let more = out.pop(); // the "More:" line stays last
+                out.extend(usb);
+                out.extend(more);
+            } else {
+                out.extend(usb);
+            }
+            println!("{}", out.join("\n"));
         }
         _ => return Err("unknown setup command".into()),
     }

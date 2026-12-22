@@ -1658,14 +1658,20 @@ pub struct ControllerConnection {
 }
 
 impl ControllerConnection {
+    /// Its input bus (3 USB, 5 Bluetooth), vendor and product, from the SDL UUID.
+    pub fn bus_ids(&self) -> (u16, u16, u16) {
+        let [bus, vendor, product] =
+            [0, 4, 8].map(|i| u16::from_le_bytes([self.uuid[i], self.uuid[i + 1]]));
+        (bus, vendor, product)
+    }
     /// The four kernel input IDs the SDL UUID is built from; "unknown" without a UUID.
     fn ids(&self) -> String {
         if self.uuid == [0; 16] {
             return "bus, vendor, product and version unknown".into();
         }
         // The Linux backend builds the SDL UUID from the kernel's input IDs.
-        let [bus, vendor, product, version] =
-            [0, 4, 8, 12].map(|i| u16::from_le_bytes([self.uuid[i], self.uuid[i + 1]]));
+        let (bus, vendor, product) = self.bus_ids();
+        let version = u16::from_le_bytes([self.uuid[12], self.uuid[13]]);
         format!(
             "bus {bus:04x} · vendor {vendor:04x} · product {product:04x} · version {version:04x}"
         )

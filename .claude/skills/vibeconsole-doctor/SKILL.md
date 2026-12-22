@@ -5,7 +5,7 @@ description: Use when the user pastes or asks about `vibeconsole doctor` output,
 
 # Reading `vibeconsole doctor`
 
-`vibeconsole doctor` prints one line per area: 🟢 works, 🟡 works with limits, 🔴 missing, each with its check's own reason. For any 🟡 or 🔴, run `vibeconsole doctor --all` (every check's full line) and go line by line. Report only what a line says; never guess.
+`vibeconsole doctor` prints one line per area: 🟢 works, 🟡 works with limits, 🔴 missing, each with its check's own reason, then a **USB devices** part. For any 🟡 or 🔴, run `vibeconsole doctor --all` (every check's full line) and go line by line. Report only what a line says; never guess.
 
 | Line | Meaning | Fix |
 |---|---|---|
@@ -21,6 +21,7 @@ description: Use when the user pastes or asks about `vibeconsole doctor` output,
 | `Keyboard G light` unavailable | lighting it turns on game mode, which turns off the Super key | by design |
 | `Login service` | whether it starts at login | `vibeconsole startup-enable` |
 | `Window control extension` | launcher pads can minimize or close | log out and in once, then `gnome-extensions enable vibeconsole@vibeconsole.local` |
+| `USB devices` | what each device's USB descriptors say: firmware, serial, interfaces, drivers and endpoints. `unreadable`: that field couldn't be read; `none reported`: the device has none | nothing to fix; the serials are shown in full, so leave them out of public posts |
 | hooks not installed | agent states won't update | run `vibeconsole install` |
 
 Only one VibeConsole runs at a time: if the port is busy, run `vibeconsole startup-stop` first.

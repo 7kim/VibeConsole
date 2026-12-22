@@ -1,0 +1,52 @@
+# A sysfs tree (/sys/bus/usb/devices) for doctor's USB lines, v9 ticket 67. `path = text`, `path = hex:…` for
+# binary files, `path -> name` for a driver link. The Akai is recorded from the real one on 22 Dec 2026. The two
+# Xbox controllers are rebuilt from `lsusb -v` of the real ones on 21 Dec 2026, with made-up serials; what that
+# didn't show is assumed: the power fields, each interface's setting in use, and that xone-wired holds 0 and 1.
+
+3-4.1/idVendor = 045e
+3-4.1/idProduct = 0b12
+3-4.1/bcdDevice = 0509
+3-4.1/busnum = 3
+3-4.1/devnum = 18
+3-4.1/manufacturer = Microsoft
+3-4.1/product = Controller
+3-4.1/serial = 3031323334353637383930313233
+3-4.1/bConfigurationValue = 1
+3-4.1/descriptors = hex:12010002ff47d0405e04120b09050102030109027700030100a0fa0904000002ff47d00007050203400004070582034000040904000102ff47d00007050203400004070582034000020904010000ff47d0000904010102ff47d00007050301e40001070583014000010904020000ff47d0000904020102ff47d0000705040240000007058402400000
+3-4.1/3-4.1:1.0/bAlternateSetting = 1
+3-4.1/3-4.1:1.0/driver -> xone-wired
+3-4.1/3-4.1:1.1/bAlternateSetting = 0
+3-4.1/3-4.1:1.1/driver -> xone-wired
+3-4.1/3-4.1:1.2/bAlternateSetting = 0
+
+3-4.2/idVendor = 045e
+3-4.2/idProduct = 0b12
+3-4.2/bcdDevice = 0509
+3-4.2/busnum = 3
+3-4.2/devnum = 19
+3-4.2/manufacturer = Microsoft
+3-4.2/product = Controller
+3-4.2/serial = 3938373635343332313039383736
+3-4.2/bConfigurationValue = 1
+3-4.2/descriptors = hex:12010002ff47d0405e04120b09050102030109027700030100a0fa0904000002ff47d00007050203400004070582034000040904000102ff47d00007050203400004070582034000020904010000ff47d0000904010102ff47d00007050301e40001070583014000010904020000ff47d0000904020102ff47d0000705040240000007058402400000
+3-4.2/3-4.2:1.0/bAlternateSetting = 1
+3-4.2/3-4.2:1.0/driver -> xone-wired
+3-4.2/3-4.2:1.1/bAlternateSetting = 0
+3-4.2/3-4.2:1.1/driver -> xone-wired
+3-4.2/3-4.2:1.2/bAlternateSetting = 0
+
+3-3.3/idVendor = 09e8
+3-3.3/idProduct = 1049
+3-3.3/bcdDevice = 0200
+3-3.3/busnum = 3
+3-3.3/devnum = 9
+3-3.3/manufacturer = AKAI
+3-3.3/product = MPK mini 3
+3-3.3/bConfigurationValue = 1
+3-3.3/descriptors = hex:1201000200000040e809491000020102000109028500030100803209040000020300000009211101000122340007058103200001070501032000010904010000010100000924010001090001020904020002010300000724010001410006240201010006240202020009240301030102010009240302040101010009050202200000000005250101010905830220000000000525010103
+3-3.3/3-3.3:1.0/bAlternateSetting = 0
+3-3.3/3-3.3:1.0/driver -> usbhid
+3-3.3/3-3.3:1.1/bAlternateSetting = 0
+3-3.3/3-3.3:1.1/driver -> snd-usb-audio
+3-3.3/3-3.3:1.2/bAlternateSetting = 0
+3-3.3/3-3.3:1.2/driver -> snd-usb-audio
