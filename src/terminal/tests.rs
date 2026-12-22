@@ -20555,26 +20555,29 @@ fn login_service_retries_flow_startup_until_it_works_or_time_runs_out() {
         });
         (dispatcher, tries)
     };
-    let (every, window) = (Duration::from_millis(30), Duration::from_millis(200));
+    // v9 ticket 89: the service's own timings, on test time: a slow machine can't change a count.
+    let (every, window) = (Duration::from_secs(5), Duration::from_secs(60));
+    let session = || {
+        let mut ui = Terminal::open_mode(&path, true).unwrap();
+        let clock = stop_clock(&mut ui);
+        (ui, clock)
+    };
 
-    let mut ui = Terminal::open_mode(&path, true).unwrap();
-    stop_clock(&mut ui); // a slow machine can't use up the window
+    let (mut ui, _) = session();
     let (dispatcher, tries) = flow(1, None);
     ui.actions = dispatcher;
     assert!(ui.retry_flow_startup(every, window, attempt).unwrap());
     assert_eq!(tries.load(Ordering::SeqCst), 2);
 
-    let mut ui = Terminal::open_mode(&path, true).unwrap();
-    stop_clock(&mut ui); // a slow machine can't use up the window
+    let (mut ui, _) = session();
     let (dispatcher, tries) = flow(usize::MAX, None);
     ui.actions = dispatcher;
     assert!(!ui.retry_flow_startup(every, window, attempt).unwrap());
     assert!(!ui.wanted_run);
-    let tried = tries.load(Ordering::SeqCst);
-    assert!((2..=8).contains(&tried), "{tried} tries");
+    assert_eq!(tries.load(Ordering::SeqCst), 12, "every 5 s for 60 s");
     assert_eq!(ui.error.matches("Automatic Flow startup failed").count(), 1);
     assert!(
-        ui.error.contains(&format!("after {tried} tries"))
+        ui.error.contains("after 12 tries")
             && ui
                 .error
                 .contains("Flow launch: desktop session unavailable"),
@@ -20583,7 +20586,7 @@ fn login_service_retries_flow_startup_until_it_works_or_time_runs_out() {
     );
 
     // A running app appeared after the startup probe. The worker deferred before quitting.
-    let mut ui = Terminal::open_mode(&path, true).unwrap();
+    let (mut ui, _) = session();
     let mut deferred = 0;
     assert!(
         !ui.retry_flow_startup(every, window, |_| {
@@ -20594,38 +20597,35 @@ fn login_service_retries_flow_startup_until_it_works_or_time_runs_out() {
     );
     assert_eq!(deferred, 1);
 
-    // A stop during the wait between tries launches nothing more.
-    let mut ui = Terminal::open_mode(&path, true).unwrap();
+    // A stop during the wait between tries launches nothing more. The wait is too long to end
+    // by itself, so the stop, sent once the wait has begun, is what ends it.
+    let (mut ui, clock) = session();
     let (dispatcher, tries) = flow(usize::MAX, None);
     ui.actions = dispatcher;
     let stop = Arc::clone(&ui.stop);
-    let tried = Arc::clone(&tries);
+    let began = clock.now();
+    let long = Duration::from_secs(365 * 24 * 3600);
+    let waiting = clock.clone();
     let stopper = std::thread::spawn(move || {
-        until(|| tried.load(Ordering::SeqCst) == 1);
-        std::thread::sleep(Duration::from_millis(100));
+        while waiting.now() == began {
+            std::thread::yield_now();
+        }
         stop.store(true, Ordering::SeqCst);
     });
-    let started = Instant::now();
-    let slow = Duration::from_secs(30);
-    assert!(
-        !ui.retry_flow_startup(slow, Duration::from_secs(60), attempt)
-            .unwrap()
-    );
+    assert!(!ui.retry_flow_startup(long, long * 2, attempt).unwrap());
     stopper.join().unwrap();
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(clock.now() - began < long, "the stop ended the wait");
     assert!(!ui.wanted_run && ui.suspended);
     assert_eq!(tries.load(Ordering::SeqCst), 1);
     assert!(ui.error.contains("stopped after 1 tries"), "{}", ui.error);
 
-    let mut ui = Terminal::open_mode(&path, true).unwrap();
+    // A stop during the try itself: no wait, no second try.
+    let (mut ui, clock) = session();
     let (dispatcher, tries) = flow(usize::MAX, Some(Arc::clone(&ui.stop)));
     ui.actions = dispatcher;
-    let started = Instant::now();
-    assert!(
-        !ui.retry_flow_startup(every, Duration::from_secs(60), attempt)
-            .unwrap()
-    );
-    assert!(started.elapsed() < Duration::from_secs(10));
+    let began = clock.now();
+    assert!(!ui.retry_flow_startup(every, window, attempt).unwrap());
+    assert_eq!(clock.now(), began, "it didn't wait");
     assert!(!ui.wanted_run && ui.suspended);
     assert_eq!(tries.load(Ordering::SeqCst), 1);
     std::fs::remove_dir_all(dir).unwrap();
