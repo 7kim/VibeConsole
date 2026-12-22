@@ -22511,7 +22511,7 @@ fn status_light_patterns_menu_sets_device_switches_and_xbox_patterns() {
 #[test]
 fn xbox_rows_offer_every_mode_and_keyboard_rows_only_on_off() {
     use Key::*;
-    let dir = std::env::temp_dir().join(format!("vibeconsole-modes-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vibeconsole-xbox-modes-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mappings.tsv");
@@ -25593,6 +25593,8 @@ fn a_dictation_app_changed_outside_never_drives_both() {
 
     // Changed while System's repair question is open: Flow is left alone.
     ui.terminal_run = true;
+    static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PATH.set(path.clone()).unwrap();
     ui.dictation.check_quit = || {
         static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         assert_eq!(
@@ -25600,15 +25602,10 @@ fn a_dictation_app_changed_outside_never_drives_both() {
             0,
             "asked after the change"
         );
-        let path = std::env::temp_dir()
-            .join(format!(
-                "vibeconsole-provider-outside-{}",
-                std::process::id()
-            ))
-            .join("mappings.tsv");
-        let mut config = mappings::load_config(&path)?;
+        let path = PATH.get().unwrap();
+        let mut config = mappings::load_config(path)?;
         config.dictation = mappings::Dictation::OpenWhispr;
-        mappings::save_config(&path, &config)
+        mappings::save_config(path, &config)
     };
     ui.script.as_mut().unwrap().steps =
         VecDeque::from([Step::Key(Key::Down), Step::Key(Key::Enter)]);
@@ -27715,7 +27712,10 @@ fn rgb_shared_list_follows_the_lights_that_are_on_and_the_logo_settings() {
 fn a_changed_resting_effect_shows_at_once_while_paused() {
     use crate::keyboard::RgbKeyboards;
     use crate::status::Rgb;
-    let dir = std::env::temp_dir().join(format!("vibeconsole-rgb-rest-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "vibeconsole-rgb-rest-paused-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let effects = ["none", "spectrum", "wave", "static", "breath", "reactive"];
     let device = |path: PathBuf, name: &str| {
@@ -31144,6 +31144,19 @@ type Waited = std::rc::Rc<std::cell::Cell<Option<Instant>>>;
 fn refreshed_while_waiting(waited: &Waited, asked: Instant) -> bool {
     waited.get().is_some_and(|at| at >= asked + STATUS_EVERY)
 }
+/// v9 ticket 91: tests run side by side in one process, so two sessions of the same name
+/// (two tests', say) must not save into one folder.
+#[test]
+fn two_sessions_of_the_same_name_never_share_a_folder() {
+    let (first, _one, ..) = configure_session("same-name");
+    std::fs::write(first.join("mine"), "").unwrap();
+    let (second, _two, ..) = configure_session("same-name");
+    assert_ne!(first, second);
+    assert!(first.join("mine").exists(), "the second session wiped it");
+    for dir in [first, second] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
 fn configure_session(
     name: &str,
 ) -> (
@@ -31152,7 +31165,11 @@ fn configure_session(
     std::sync::mpsc::Receiver<crate::actions::Action>,
     [Control; 4],
 ) {
-    let dir = std::env::temp_dir().join(format!("vibeconsole-{name}-{}", std::process::id()));
+    // v9 ticket 91: numbered, so two tests using one name don't share a folder.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("vibeconsole-{name}-{}-{next}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mappings.tsv");
