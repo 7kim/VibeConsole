@@ -15262,15 +15262,14 @@ fn hard_level_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     mappings::save_config(path, &config).map_err(stage("file I/O"))
 }
 
-/// v7.8 ticket 25: 8 System › Sound combos: use or delete a saved combo, or make one: a
-/// card's mode first (set now, so the devices it brings are listed), then a speaker and a
-/// microphone from what PipeWire lists, then a name. v7.9 ticket 09: Rename rewrites the
+/// v7.8 ticket 25: 8 System › Sound combos: use, edit or delete a saved combo, or make one
+/// ([`pick_combo`]). v7.9 ticket 09: Rename rewrites the
 /// name in every control and sequence step that switches to it, in one atomic save; Delete
 /// lists those uses, asks, and clears them with the combo in one atomic save.
 fn sound_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
-    use vibeconsole_core::sound::{self, CardMode, Combo};
+    use vibeconsole_core::sound;
     loop {
-        let mut config = mappings::load_config(path)?;
+        let config = mappings::load_config(path)?;
         let mut rows = (config.sound_combos.iter())
             .map(|c| {
                 let mode = c
@@ -15292,7 +15291,7 @@ fn sound_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         }
         if pick < count {
             let combo = config.sound_combos[pick].clone();
-            let what = strings(&["Use now", "Rename", "Delete", "Back"]);
+            let what = strings(&["Use now", "Edit", "Rename", "Delete", "Back"]);
             let result = match choose(ui, &format!("Sound combo {}", combo.name), &what)? {
                 Some(0) => {
                     let line = sound::apply(&combo, &mut |argv| ui.sound_tool(argv))
@@ -15300,8 +15299,9 @@ fn sound_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
                     choose(ui, &line, &strings(&["Back"]))?;
                     Ok(())
                 }
-                Some(1) => rename_combo(ui, path, config, &combo.name),
-                Some(2) => delete_combo(ui, path, config, &combo.name),
+                Some(1) => pick_combo(ui, path, Some(&combo)),
+                Some(2) => rename_combo(ui, path, config, &combo.name),
+                Some(3) => delete_combo(ui, path, config, &combo.name),
                 _ => Ok(()),
             };
             if let Err(error) = result {
@@ -15309,79 +15309,169 @@ fn sound_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
             }
             continue;
         }
-        let mut now = sound::read(&mut |argv| ui.sound_tool(argv))?;
-        let modes = (now.cards.iter())
-            .flat_map(|c| c.modes.iter().map(move |(index, mode)| (c, *index, mode)))
-            .collect::<Vec<_>>();
-        let mut mode_rows = vec!["Leave every card's mode as it is".to_owned()];
-        mode_rows.extend(
-            modes
-                .iter()
-                .map(|(c, _, mode)| format!("{}: {}", c.device.label, mode.label)),
-        );
-        let title = "Card mode first (it is set now, so the speaker and mic it brings are listed)";
-        let Some(mode) = choose(ui, title, &mode_rows)? else {
-            continue;
-        };
-        let mode = match mode.checked_sub(1).map(|i| modes[i]) {
-            None => None,
-            Some((card, index, mode)) => {
-                let picked = CardMode {
-                    card: card.device.clone(),
-                    mode: mode.clone(),
-                };
-                if card.current != Some(index) {
-                    sound::set_mode(&mut |argv| ui.sound_tool(argv), card.id, index)?;
-                    #[cfg(not(test))]
-                    std::thread::sleep(Duration::from_millis(500)); // its devices appear
-                    now = sound::read(&mut |argv| ui.sound_tool(argv))?;
-                }
-                Some(picked)
+        if let Err(error) = pick_combo(ui, path, None) {
+            not_saved(ui, &error)?;
+        }
+    }
+}
+
+/// Make a sound combo, or edit `saved` in place under its own name. A cancel or a failure
+/// saves nothing and puts back the card mode the picker set.
+fn pick_combo(
+    ui: &mut impl Ui,
+    path: &Path,
+    saved: Option<&vibeconsole_core::sound::Combo>,
+) -> Result<()> {
+    use vibeconsole_core::sound;
+    let mut changed = None;
+    let result = pick_combo_parts(ui, path, saved, &mut changed);
+    let Some((card, before, picked)) = changed.filter(|_| !matches!(result, Ok(true))) else {
+        return result.map(drop);
+    };
+    let mut run = |argv: &[&str]| ui.sound_tool(argv);
+    // The card may have been plugged in again under a new id; PipeWire unreadable (an error or
+    // no card at all): the id it had.
+    let id = match sound::read(&mut run) {
+        Ok(now) if !now.cards.is_empty() => match now.card(&card.device.name) {
+            // Another mode since, e.g. by a pad's sound combo: that one stays.
+            Some(c) if c.current.is_some_and(|m| m != picked && m != before) => {
+                return result.map(drop);
             }
-        };
-        let pick_device = |ui: &mut _, sink: bool| -> Result<Option<sound::Named>> {
-            let nodes = now
-                .nodes
-                .iter()
-                .filter(|n| n.sink == sink)
-                .collect::<Vec<_>>();
-            let what = if sink { "speaker" } else { "microphone" };
-            if nodes.is_empty() {
-                return Err(format!("validation: sound: no {what} in PipeWire").into());
+            found => found.map(|c| c.id),
+        },
+        _ => Some(card.id),
+    };
+    let back = match id {
+        Some(id) => sound::set_mode(&mut run, id, before),
+        None => Err("sound: it isn't connected".into()),
+    }
+    .map_err(|e| format!("{}'s mode was not put back: {e}", card.device.label));
+    match (result, back) {
+        (Err(error), Err(back)) => Err(format!("{error}; {back}").into()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), back) => back.map_err(stage("process")),
+    }
+}
+
+/// [`pick_combo`]'s screens: a card's mode first (set now, so the devices it brings are
+/// listed), then a speaker and a microphone from what PipeWire lists, then a new combo's
+/// name. Each opens on what `saved` has, listed as unavailable when PipeWire doesn't have it.
+/// True once saved; `changed` is the card whose mode was set, the mode it was in and the one set.
+fn pick_combo_parts(
+    ui: &mut impl Ui,
+    path: &Path,
+    saved: Option<&vibeconsole_core::sound::Combo>,
+    changed: &mut Option<(vibeconsole_core::sound::Card, u32, u32)>,
+) -> Result<bool> {
+    use vibeconsole_core::sound::{self, CardMode, Combo, Graph, Named};
+    // An edit opens on the saved row, never on the row last opened in the same list.
+    let choose_row = |ui: &mut _, title: &str, rows: Vec<String>, at: Option<usize>| {
+        let rows = mark_saved(rows, at);
+        pick(ui, title, &rows, at.unwrap_or(0), saved.is_none())
+    };
+    let mut now = sound::read(&mut |argv| ui.sound_tool(argv)).map_err(stage("process"))?;
+    let modes = (now.cards.iter())
+        .flat_map(|c| (c.modes.iter()).map(move |(index, mode)| (c.clone(), *index, mode.clone())))
+        .collect::<Vec<_>>();
+    let mut rows = vec!["Leave every card's mode as it is".to_owned()];
+    rows.extend((modes.iter()).map(|(c, _, mode)| format!("{}: {}", c.device.label, mode.label)));
+    let saved_mode = saved.and_then(|c| c.mode.as_ref());
+    let at = saved.map(|_| match saved_mode {
+        None => 0,
+        Some(m) => (modes.iter())
+            .position(|(c, _, mode)| c.device.name == m.card.name && mode.name == m.mode.name)
+            .map_or_else(
+                || {
+                    rows.push(format!("(unavailable) {}: {}", m.card.label, m.mode.label));
+                    rows.len() - 1
+                },
+                |i| i + 1,
+            ),
+    });
+    let title = "Card mode first (it is set now, so the speaker and mic it brings are listed)";
+    let Some(row) = choose_row(ui, title, rows, at)? else {
+        return Ok(false);
+    };
+    let mode = match row.checked_sub(1).map(|i| modes.get(i)) {
+        None => None,
+        Some(None) => saved_mode.cloned(), // unavailable: kept, not set
+        Some(Some((card, index, mode))) => {
+            if card.current != Some(*index) {
+                let label = &card.device.label;
+                let before = card.current.ok_or_else(|| {
+                    format!("process: sound: {label}'s mode now can't be read, so it isn't changed")
+                })?;
+                *changed = Some((card.clone(), before, *index));
+                sound::set_mode(&mut |argv| ui.sound_tool(argv), card.id, *index)
+                    .map_err(stage("process"))?;
+                #[cfg(not(test))]
+                std::thread::sleep(Duration::from_millis(500)); // its devices appear
+                now = sound::read(&mut |argv| ui.sound_tool(argv)).map_err(stage("process"))?;
             }
-            let labels = nodes
-                .iter()
-                .map(|n| n.device.label.clone())
-                .collect::<Vec<_>>();
-            Ok(choose(ui, &format!("Which {what}?"), &labels)?.map(|i| nodes[i].device.clone()))
-        };
-        let Some(speaker) = pick_device(ui, true)? else {
-            continue;
-        };
-        let Some(mic) = pick_device(ui, false)? else {
-            continue;
-        };
-        // A name that is taken or invalid asks again, keeping the picks.
-        let mut prompt = "Name (letters, digits, ., - and _)".to_owned();
-        loop {
-            let Some(name) = text_entry(ui, &prompt, "")? else {
-                break;
-            };
-            let combo = Combo {
-                name,
-                speaker: speaker.clone(),
-                mic: mic.clone(),
+            Some(CardMode {
+                card: card.device.clone(),
                 mode: mode.clone(),
-            };
-            if let Err(error) = combo.validate() {
-                prompt = format!("{error}. Name");
-            } else if config.sound_combos.iter().any(|c| c.name == combo.name) {
-                prompt = format!("{} is taken. Name", combo.name);
-            } else {
-                config.sound_combos.push(combo);
-                mappings::save_config(path, &config)?;
-                break;
-            }
+            })
+        }
+    };
+    let pick_device = |ui: &mut _, now: &Graph, sink: bool| -> Result<Option<Named>> {
+        let mut devices = (now.nodes.iter())
+            .filter(|n| n.sink == sink)
+            .map(|n| n.device.clone())
+            .collect::<Vec<_>>();
+        let mut labels = devices.iter().map(|d| d.label.clone()).collect::<Vec<_>>();
+        let at = saved.map(|c| {
+            let device = if sink { &c.speaker } else { &c.mic };
+            (devices.iter().position(|d| d.name == device.name)).unwrap_or_else(|| {
+                labels.push(format!("(unavailable) {}", device.label));
+                devices.push(device.clone());
+                devices.len() - 1
+            })
+        });
+        let what = if sink { "speaker" } else { "microphone" };
+        if devices.is_empty() {
+            return Err(format!("validation: sound: no {what} in PipeWire").into());
+        }
+        Ok(choose_row(ui, &format!("Which {what}?"), labels, at)?.map(|i| devices.swap_remove(i)))
+    };
+    let Some(speaker) = pick_device(ui, &now, true)? else {
+        return Ok(false);
+    };
+    let Some(mic) = pick_device(ui, &now, false)? else {
+        return Ok(false);
+    };
+    let mut combo = Combo {
+        name: String::new(),
+        speaker,
+        mic,
+        mode,
+    };
+    if let Some(saved) = saved {
+        combo.name = saved.name.clone();
+        let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+        let old = (config.sound_combos.iter_mut())
+            .find(|c| c.name == saved.name)
+            .ok_or_else(|| format!("file I/O: sound combo {} is gone", saved.name))?;
+        *old = combo;
+        mappings::save_config(path, &config).map_err(stage("config save"))?;
+        return Ok(true);
+    }
+    // A name that is taken or invalid asks again, keeping the picks.
+    let mut prompt = "Name (letters, digits, ., - and _)".to_owned();
+    loop {
+        let Some(name) = text_entry(ui, &prompt, "")? else {
+            return Ok(false);
+        };
+        combo.name = name;
+        let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+        if let Err(error) = combo.validate() {
+            prompt = format!("{error}. Name");
+        } else if config.sound_combos.iter().any(|c| c.name == combo.name) {
+            prompt = format!("{} is taken. Name", combo.name);
+        } else {
+            config.sound_combos.push(combo);
+            mappings::save_config(path, &config).map_err(stage("config save"))?;
+            return Ok(true);
         }
     }
 }

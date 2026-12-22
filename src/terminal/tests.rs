@@ -250,6 +250,10 @@ struct Script {
     /// v7.8 ticket 25: what `pw-dump` prints, and each sound tool call made.
     pw_dump: String,
     sound_calls: Vec<String>,
+    /// What `pw-dump` prints once `wpctl set-profile` picks a mode index, and the sound tool
+    /// call that fails (its whole line).
+    pw_dumps: Vec<(String, String)>,
+    sound_fails: Option<String>,
     /// v7.7 ticket 146: the usage log a recommendations ask reads.
     usage: Option<PathBuf>,
     /// The runtime folder Test mic records into (None: `XDG_RUNTIME_DIR` isn't set).
@@ -630,6 +634,14 @@ impl Host for Script {
     }
     fn sound_tool(&mut self, argv: &[&str]) -> Result<String> {
         self.sound_calls.push(argv.join(" "));
+        if self.sound_fails == self.sound_calls.last().cloned() {
+            return Err(format!("{}: failed in the test", argv[0]).into());
+        }
+        if argv.get(1) == Some(&"set-profile")
+            && let Some((_, dump)) = self.pw_dumps.iter().find(|(index, _)| index == argv[3])
+        {
+            self.pw_dump = dump.clone();
+        }
         Ok(if argv[0] == "pw-dump" {
             self.pw_dump.clone()
         } else {
@@ -2914,7 +2926,7 @@ fn sound_combo_renamed_everywhere_and_deleted_in_use() {
     };
     // Rename headset: "../x" refused, "tv" taken, then "hx"; Back.
     let rename = |name: &str| {
-        let mut keys = vec![Enter, Down, Enter];
+        let mut keys = vec![Enter, Down, Down, Enter];
         keys.extend([Backspace; 7]);
         keys.extend(typed(name));
         keys.push(Enter);
@@ -2953,7 +2965,10 @@ fn sound_combo_renamed_everywhere_and_deleted_in_use() {
     // Delete hx: its three uses listed; Cancel keeps everything; Delete clears them.
     let file = dir.join("mappings.json");
     let before = std::fs::read_to_string(&file).unwrap();
-    ui.keys = [Enter, Down, Down, Enter, Enter, Down, Down, Down, Enter].into();
+    ui.keys = [
+        Enter, Down, Down, Down, Enter, Enter, Down, Down, Down, Enter,
+    ]
+    .into();
     sound_menu(&mut ui, &path).unwrap();
     let screens = ui.screens.join("\n----\n");
     assert!(ui.keys.is_empty(), "{screens}");
@@ -2963,7 +2978,10 @@ fn sound_combo_renamed_everywhere_and_deleted_in_use() {
     );
     assert!(screens.contains("profile Firefox: "), "{screens}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "Cancel");
-    ui.keys = [Enter, Down, Down, Enter, Down, Enter, Down, Down, Enter].into();
+    ui.keys = [
+        Enter, Down, Down, Down, Enter, Down, Enter, Down, Down, Enter,
+    ]
+    .into();
     sound_menu(&mut ui, &path).unwrap();
     assert!(ui.keys.is_empty());
     let config = mappings::load_config(&path).unwrap();
@@ -2978,6 +2996,190 @@ fn sound_combo_renamed_everywhere_and_deleted_in_use() {
         a.map(|m| &m.action),
         Some(&Action::Nothing),
         "the button stays"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A saved sound combo edited in place: each list opens on what is saved. The new speaker
+/// replaces the old under the same name, the pad, Xbox button, app profile and sequence that
+/// use the combo stay, and Use now sets the new devices. A cancel at any list, a failed
+/// save and a failed sound tool leave the config as it was and put the card's mode back.
+#[test]
+fn sound_combo_edited_in_place_or_left_as_it_was() {
+    use crate::actions::Action;
+    use Key::*;
+    use vibeconsole_core::sound::{CardMode, Combo, Named};
+    let dir = std::env::temp_dir().join(format!("vibeconsole-combo-edit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    let named = |name: &str, label: &str| Named {
+        name: name.into(),
+        label: label.into(),
+    };
+    // The HyperX in `mode`: 1 brings its mic, 2 doesn't.
+    let dump = |mode: u32| {
+        let node = |id: u32, name: &str, label: &str, class: &str| {
+            serde_json::json!({"id": id, "type": "PipeWire:Interface:Node",
+                "info": {"props": {"node.name": name, "node.description": label, "media.class": class}}})
+        };
+        let mut objects = vec![
+            node(90, "out.nommo", "Nommo", "Audio/Sink"),
+            node(80, "out.hyperx", "HyperX", "Audio/Sink"),
+            node(91, "in.webcam", "Webcam", "Audio/Source"),
+            serde_json::json!({"id": 45, "type": "PipeWire:Interface:Device", "info": {
+                "props": {"device.name": "card.hyperx", "device.description": "HyperX", "media.class": "Audio/Device"},
+                "params": {"EnumProfile": [
+                    {"index": 1, "name": "both", "description": "Speaker and mic"},
+                    {"index": 2, "name": "speaker", "description": "Speaker only"}],
+                    "Profile": [{"index": mode}]}}}),
+        ];
+        if mode == 1 {
+            objects.push(node(81, "in.hyperx", "HyperX Mono", "Audio/Source"));
+        }
+        serde_json::Value::Array(objects).to_string()
+    };
+    let hyperx = Combo {
+        name: "headset".into(),
+        speaker: named("out.hyperx", "HyperX"),
+        mic: named("in.hyperx", "HyperX Mono"),
+        mode: Some(CardMode {
+            card: named("card.hyperx", "HyperX"),
+            mode: named("both", "Speaker and mic"),
+        }),
+    };
+    let gone = Combo {
+        name: "gone".into(),
+        speaker: named("out.gone", "Old speaker"),
+        mic: named("in.gone", "Old mic"),
+        mode: Some(CardMode {
+            card: named("card.gone", "Old card"),
+            mode: named("old", "Old mode"),
+        }),
+    };
+    let headset = Action::SoundCombo("headset".into());
+    let pad = Control::from_note(10, 36).unwrap();
+    let pad = Mapping::new_action(pad, mappings::Input::Pad, headset.clone()).unwrap();
+    let mut button =
+        Mapping::new_action(Control::button(0), mappings::Input::Pad, headset.clone()).unwrap();
+    button.context = mappings::xbox_context(1, 1);
+    let config = mappings::Config {
+        sound_combos: vec![hyperx.clone(), gone.clone()],
+        mappings: vec![pad.clone(), button],
+        profiles: vec![mappings::Profile {
+            name: "Firefox".into(),
+            apps: vec!["firefox.desktop".into()],
+            mappings: vec![pad],
+        }],
+        step_sequences: vec![("start".into(), vec![crate::actions::Step::Do(headset)])],
+        ..mappings::Config::default()
+    };
+    mappings::save_config(&path, &config).unwrap();
+    let config = mappings::load_config(&path).unwrap();
+    let before = config_folder(&path);
+    let script = |keys: &[Key]| Script {
+        keys: [&[Enter, Down, Enter], keys].concat().into(),
+        pw_dump: dump(2),
+        pw_dumps: vec![("1".into(), dump(1)), ("2".into(), dump(2))],
+        ..Default::default()
+    };
+    let (set, restored) = ("wpctl set-profile 45 1", "wpctl set-profile 45 2");
+    let profiles = |ui: &Script| {
+        (ui.sound_calls.iter())
+            .filter(|c| c.contains("set-profile"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let opened_on = |ui: &Script, title: &str, row: &str| {
+        let shown = (ui.screens.iter())
+            .find(|s| s.starts_with(title))
+            .unwrap_or_else(|| panic!("{title}: {:?}", ui.screens));
+        assert!(shown.contains(&format!("> {row}  [x] (saved)")), "{shown}");
+    };
+
+    // Esc at the mode list: no mode set. Esc at the speaker or the mic: the mode put back.
+    for (keys, expected) in [
+        (&[Escape, Escape][..], &[][..]),
+        (&[Enter, Escape, Escape], &[set, restored]),
+        (&[Enter, Enter, Escape, Escape], &[set, restored]),
+    ] {
+        let mut ui = script(keys);
+        sound_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "{:?}", ui.screens);
+        assert_eq!(profiles(&ui), expected);
+        assert_unchanged(&config_folder(&path), &before, "the config folder");
+    }
+    // PipeWire unreadable after the mode is set: put back by the id the card had. The card
+    // moved on to a third mode meanwhile (a pad's combo): that one stays.
+    for (after, expected) in [("cut off".into(), &[set, restored][..]), (dump(3), &[set])] {
+        let mut ui = script(&[Enter, Escape, Escape]);
+        ui.pw_dumps[0].1 = after;
+        sound_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "{:?}", ui.screens);
+        assert_eq!(profiles(&ui), expected);
+        assert_unchanged(&config_folder(&path), &before, "the config folder");
+    }
+    // The mode can't be set, or the save fails: told, the mode put back, nothing saved.
+    let mut ui = script(&[Enter, Enter, Escape]);
+    ui.sound_fails = Some(set.into());
+    sound_menu(&mut ui, &path).unwrap();
+    assert!(ui.keys.is_empty(), "{:?}", ui.screens);
+    assert!(
+        ui.screens
+            .join("\n")
+            .contains("Not saved: process: sound: ")
+    );
+    assert_eq!(profiles(&ui), [set, restored]);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
+    block_config_saves(&path);
+    let mut ui = script(&[Enter, Up, Enter, Enter, Enter, Escape]);
+    sound_menu(&mut ui, &path).unwrap();
+    unblock_config_saves(&path);
+    assert!(ui.keys.is_empty(), "{:?}", ui.screens);
+    assert!(
+        ui.screens
+            .join("\n")
+            .contains("Not saved: file I/O: cannot save "),
+        "{:?}",
+        ui.screens
+    );
+    assert_eq!(profiles(&ui), [set, restored]);
+    assert_unchanged(&config_folder(&path), &before, "the config folder");
+    // A mode that can't be put back is said, with the card's name.
+    let mut ui = script(&[Enter, Escape, Enter, Escape]);
+    ui.sound_fails = Some(restored.into());
+    sound_menu(&mut ui, &path).unwrap();
+    assert!(ui.keys.is_empty(), "{:?}", ui.screens);
+    assert!(
+        (ui.screens.join("\n")).contains("Not saved: process: HyperX's mode was not put back: ")
+    );
+
+    // An unavailable combo opens on its own devices, and saves unchanged on Enter.
+    let mut ui = script(&[Enter, Enter, Enter, Escape]);
+    ui.keys.push_front(Down);
+    sound_menu(&mut ui, &path).unwrap();
+    assert!(ui.keys.is_empty(), "{:?}", ui.screens);
+    opened_on(&ui, "Card mode first", "(unavailable) Old card: Old mode");
+    opened_on(&ui, "Which speaker?", "(unavailable) Old speaker");
+    opened_on(&ui, "Which microphone?", "(unavailable) Old mic");
+    assert!(profiles(&ui).is_empty());
+    assert_eq!(mappings::load_config(&path).unwrap(), config);
+
+    // The speaker changed, then Use now: only the combo differs in the saved config.
+    let mut ui = script(&[Enter, Up, Enter, Enter, Enter, Enter, Enter, Escape]);
+    sound_menu(&mut ui, &path).unwrap();
+    assert!(ui.keys.is_empty(), "{:?}", ui.screens);
+    opened_on(&ui, "Card mode first", "HyperX: Speaker and mic");
+    opened_on(&ui, "Which speaker?", "HyperX");
+    opened_on(&ui, "Which microphone?", "HyperX Mono");
+    let mut expected = config;
+    expected.sound_combos[0].speaker = named("out.nommo", "Nommo");
+    assert_eq!(mappings::load_config(&path).unwrap(), expected);
+    assert_eq!(profiles(&ui), [set], "a saved edit keeps the mode");
+    assert!(ui.screens.join("\n").contains("Sound: headset"));
+    assert_eq!(
+        ui.sound_calls[ui.sound_calls.len() - 2..],
+        ["wpctl set-default 90", "wpctl set-default 81"]
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -29883,7 +30085,10 @@ fn deleting_a_sound_combo_with_2_uses_lists_them_in_the_title() {
     let before = config_folder(&path);
     // headset › Delete › Cancel › Back.
     let mut ui = Script {
-        keys: [Enter, Down, Down, Enter, Enter, Down, Down, Down, Enter].into(),
+        keys: [
+            Enter, Down, Down, Down, Enter, Enter, Down, Down, Down, Enter,
+        ]
+        .into(),
         ..Default::default()
     };
     sound_menu(&mut ui, &path).unwrap();
@@ -30061,7 +30266,7 @@ fn deleting_a_sequence_or_combo_lists_presets_that_use_it() {
     assert!(mappings::load_config(&path).unwrap().sequences.is_empty());
     // headset -> Delete -> Delete -> Back.
     let mut ui = Script {
-        keys: [Enter, Down, Down, Enter, Down, Enter, Escape].into(),
+        keys: [Enter, Down, Down, Down, Enter, Down, Enter, Escape].into(),
         ..Default::default()
     };
     sound_menu(&mut ui, &path).unwrap();
