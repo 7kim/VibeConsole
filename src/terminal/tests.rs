@@ -17004,6 +17004,59 @@ fn learning_an_assigned_pad_warns_and_cancel_changes_nothing() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn cancelling_a_new_pad_prompt_returns_to_the_file_list() {
+    use Key::*;
+    let dir = std::env::temp_dir().join(format!(
+        "vibeconsole-cancel-pad-prompt-{}",
+        std::process::id()
+    ));
+    let path = dir.join("mappings.tsv");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("prompts")).unwrap();
+    mappings::save(&path, &[]).unwrap();
+    let before = config_folder(&path);
+    let mut idea = vec![Down, Enter];
+    idea.extend(typed("review this"));
+    idea.extend([CtrlS, Escape]);
+    for (cancel, asks) in [
+        (vec![Enter, Character(b'x'), Escape], 0),
+        (vec![Escape], 0),
+        (idea, 1),
+    ] {
+        let mut keys = vec![Enter, Down, Down, Down, Enter, Enter]; // learn pad, Prompt, New prompt
+        keys.extend(typed("discard"));
+        keys.push(Enter);
+        keys.extend(cancel);
+        keys.extend([Escape; 4]); // back out of assignment and finish
+        let mut ui = Script {
+            keys: keys.into(),
+            pads: [Control::from_note(10, 36).unwrap()].into(),
+            claude: "Review the change.".into(),
+            ..Default::default()
+        };
+        let mut current = Vec::new();
+        configure(&mut ui, &path, &mut current).unwrap();
+        assert_eq!(ui.asked.len(), asks);
+        assert_eq!(
+            ui.screens
+                .iter()
+                .filter(|s| s.starts_with("Prompt file"))
+                .count(),
+            2,
+        );
+        assert!(!ui.screens.iter().any(|s| s.starts_with("Target:")));
+        assert!(current.is_empty());
+        assert!(mappings::load(&path).unwrap().is_empty());
+        assert_unchanged(
+            &config_folder(&path),
+            &before,
+            "the config folder and prompts",
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Ticket 02: a pad prompt and a sequence prompt step both save and reload unchanged.
 #[test]
 fn pad_prompt_and_sequence_prompt_step_save() {
