@@ -79,18 +79,25 @@ pub fn guide(pressed: bool) -> InputEvent {
 }
 
 /// A Linux rumble (strong = left motor, weak = right) as GIP's motors, playing until it is
-/// stopped: the longest duration, repeated as often as GIP allows. Silence stops every motor.
+/// stopped. Silence stops every motor.
 pub fn rumble(strong: u16, weak: u16) -> Rumble {
     if (strong, weak) == (0, 0) {
         return Rumble::default();
     }
     let percent = |m: u16| (u32::from(m) * 100 / 0xFFFF) as u8;
-    Rumble {
+    rumble_until_stopped(Rumble {
         left: percent(strong),
         right: percent(weak),
+        ..Rumble::default()
+    })
+}
+
+/// The longest duration, repeated as often as GIP allows.
+pub fn rumble_until_stopped(rumble: Rumble) -> Rumble {
+    Rumble {
         duration: 0xFF,
         repeat: 0xFF,
-        ..Rumble::default()
+        ..rumble
     }
 }
 

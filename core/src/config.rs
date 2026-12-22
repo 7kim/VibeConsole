@@ -78,7 +78,8 @@ pub const MAPPINGS_VERSION: u64 = 24;
 /// v11 adds `combo_ms`; older files load 50 ms.
 /// v12 (v7.9 ticket 40) adds locally authorized button devices.
 /// v13 (v7.9 ticket 301) saves the startup Xbox program; older files start at Program 1.
-pub const DEVICES_VERSION: u64 = 13;
+/// v14 (v9 ticket 68) adds `rumble_triggers`; older files load it off.
+pub const DEVICES_VERSION: u64 = 14;
 /// agents.json: v2 (v7.8 ticket 47) adds `agent_installer`; v1 files load Auto. v3 (v7.9
 /// ticket 141) adds host `app-server`; v2 files load unchanged.
 pub const AGENTS_VERSION: u64 = 3;
@@ -926,6 +927,7 @@ fn devices(config: &Config) -> Value {
                 .map_or("LB", |(_, name)| *name)).collect::<Vec<_>>(),
             "rumble_strength": t.rumble_strength.word(),
             "rumble_ms": t.rumble_ms,
+            "rumble_triggers": t.rumble_triggers,
             "hold_ms": t.hold_ms,
             "double_ms": t.double_ms,
             "combo_ms": t.combo_ms,
@@ -1027,6 +1029,9 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
     if version >= 11 {
         keys.push("combo_ms");
     }
+    if version >= 14 {
+        keys.push("rumble_triggers");
+    }
     if version < 6 {
         keys.push("mouse");
     }
@@ -1090,6 +1095,7 @@ fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
             ..=2 => 300,
             _ => t.int("rumble_ms")?,
         },
+        rumble_triggers: version >= 14 && t.bool("rumble_triggers")?,
         // v7.9 ticket 27: v1–v7 files have none: 400 and 300 ms.
         hold_ms: if version < 8 { 400 } else { t.int("hold_ms")? },
         double_ms: if version < 8 {
@@ -2111,6 +2117,8 @@ mod tests {
 
     fn before_v12(devices: &mut Value) {
         let devices = devices.as_object_mut().unwrap();
+        let tuning = devices["tuning"].as_object_mut().unwrap();
+        tuning.remove("rumble_triggers");
         devices.remove("button_devices");
         devices.remove("xbox_startup_program");
     }
@@ -2403,6 +2411,29 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v9 ticket 68: devices.json v14 keeps the trigger rumble setting; a v13 file loads it off,
+    /// and one that names it is refused.
+    #[test]
+    fn trigger_rumble_saves_loads_and_is_off_in_older_files() {
+        let dir = folder("trigger-rumble");
+        let (path, file) = (dir.join("mappings.tsv"), dir.join("devices.json"));
+        let mut config = Config::default();
+        assert!(!config.tuning.rumble_triggers, "off by default");
+        config.tuning.rumble_triggers = true;
+        mappings::save_config(&path, &config).unwrap();
+        assert!(mappings::load_config(&path).unwrap().tuning.rumble_triggers);
+        let mut saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        saved["version"] = json!(13);
+        fs::write(&file, saved.to_string()).unwrap();
+        let error = mappings::load_config(&path).unwrap_err().to_string();
+        assert!(error.contains("rumble_triggers"), "{error}");
+        let tuning = saved["tuning"].as_object_mut().unwrap();
+        tuning.remove("rumble_triggers");
+        fs::write(&file, saved.to_string()).unwrap();
+        let older = mappings::load_config(&path).unwrap().tuning;
+        assert!(!older.rumble_triggers);
+        fs::remove_dir_all(dir).unwrap();
+    }
     /// v7.8 ticket 25: devices.json v5 keeps the sound combos; a v4 file (none) loads none; a
     /// bad name or a combo named twice is refused and the file kept; a stray field is named.
     #[test]

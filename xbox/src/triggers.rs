@@ -1,0 +1,218 @@
+//! v9 ticket 68: the trigger motors, which Linux's force feedback can't ask for. VibeConsole
+//! asks for a pulse on a local socket; it plays beside a game's own rumble and never changes it.
+use crate::{gip, pad};
+use std::io;
+use std::os::unix::net::UnixDatagram;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Where the driver listens while it holds a controller. /run is root's, so no other user can
+/// put a socket here first.
+pub const SOCKET: &str = "/run/vibeconsole-xbox.sock";
+/// The longest pulse: VibeConsole's longest rumble (2000 ms) as a long pattern (three times it).
+const LONGEST_MS: u16 = 6000;
+
+/// Both triggers at `percent` for `length`; 0 of either stops them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pulse {
+    pub percent: u8,
+    pub length: Duration,
+}
+
+/// One datagram, `triggers <percent 0-100> <ms 0-6000>`; None for anything else.
+pub fn parse(datagram: &[u8]) -> Option<Pulse> {
+    let mut words = std::str::from_utf8(datagram).ok()?.split(' ');
+    let (Some("triggers"), Some(percent), Some(ms), None) =
+        (words.next(), words.next(), words.next(), words.next())
+    else {
+        return None;
+    };
+    let (percent, ms): (u8, u16) = (percent.parse().ok()?, ms.parse().ok()?);
+    (percent <= 100 && ms <= LONGEST_MS).then(|| Pulse {
+        percent,
+        length: Duration::from_millis(u64::from(ms)),
+    })
+}
+
+/// The socket, removed when dropped.
+pub struct Requests {
+    socket: UnixDatagram,
+    path: PathBuf,
+}
+
+impl Requests {
+    /// Listens at `path`, owned by root. `group` may write to it too: the group of the user who
+    /// ran the driver with sudo. None: only root.
+    pub fn listen(path: &Path, group: Option<u32>) -> io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {} // gone, or left by a driver that was killed
+        }
+        let requests = Self {
+            socket: UnixDatagram::bind(path)?,
+            path: path.into(),
+        };
+        requests.socket.set_nonblocking(true)?;
+        if group.is_some() {
+            std::os::unix::fs::chown(path, None, group)?;
+        }
+        let mode = if group.is_some() { 0o660 } else { 0o600 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        Ok(requests)
+    }
+
+    /// The newest valid request waiting, if any. Reads a few at a time, so a flood can't hold up
+    /// the controller.
+    pub fn newest(&self) -> Option<Pulse> {
+        let mut newest = None;
+        for _ in 0..16 {
+            // Longer than any request: a cut-off datagram never parses.
+            let mut buffer = [0; 64];
+            let Ok(n) = self.socket.recv(&mut buffer) else {
+                break;
+            };
+            newest = parse(&buffer[..n]).or(newest);
+        }
+        newest
+    }
+}
+
+impl Drop for Requests {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// What the four motors should be doing: a game's rumble and a trigger pulse, each with its own
+/// end. GIP's Direct Motor sets all four at once, so each change sends both.
+#[derive(Debug, Default)]
+pub struct Motors {
+    game: (u16, u16),
+    game_ends: Option<Instant>,
+    triggers: u8,
+    triggers_end: Option<Instant>,
+}
+
+impl Motors {
+    /// A game's rumble (strong, weak), until `ends`; None plays until the game stops it.
+    pub fn game(&mut self, strong: u16, weak: u16, ends: Option<Instant>) {
+        (self.game, self.game_ends) = ((strong, weak), ends);
+    }
+    pub fn pulse(&mut self, pulse: Pulse, now: Instant) {
+        (self.triggers, self.triggers_end) = (pulse.percent, Some(now + pulse.length));
+    }
+    /// Ends what is over by `now`; whether anything ended, so the motors need a new message.
+    pub fn expire(&mut self, now: Instant) -> bool {
+        let over = |ends: Option<Instant>| ends.is_some_and(|end| now >= end);
+        let (game, triggers) = (over(self.game_ends), over(self.triggers_end));
+        if game {
+            (self.game, self.game_ends) = ((0, 0), None);
+        }
+        if triggers {
+            (self.triggers, self.triggers_end) = (0, None);
+        }
+        game || triggers
+    }
+    pub fn rumble(&self) -> gip::Rumble {
+        let game = pad::rumble(self.game.0, self.game.1);
+        if self.triggers == 0 {
+            return game;
+        }
+        gip::Rumble {
+            left_trigger: self.triggers,
+            right_trigger: self.triggers,
+            ..pad::rumble_until_stopped(game)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Direct Motor bytes for what `motors` holds, after the 6-byte head: both triggers, left,
+    /// right, duration, delay, repeat.
+    fn sent(motors: &Motors) -> [u8; 7] {
+        let bytes = gip::motors(9, motors.rumble());
+        assert_eq!(bytes[..6], [0x09, 0x00, 9, 0x09, 0x00, 0x0F]);
+        bytes[6..].try_into().unwrap()
+    }
+
+    #[test]
+    fn a_trigger_pulse_plays_both_triggers_then_stops() {
+        let start = Instant::now();
+        let mut motors = Motors::default();
+        motors.pulse(parse(b"triggers 61 300").unwrap(), start);
+        assert_eq!(sent(&motors), [61, 61, 0, 0, 0xFF, 0, 0xFF]);
+        assert!(!motors.expire(start + Duration::from_millis(299)));
+        assert!(motors.expire(start + Duration::from_millis(300)));
+        assert_eq!(sent(&motors), [0; 7], "the stop");
+        assert!(!motors.expire(start + Duration::from_secs(9)), "sent once");
+        // VibeConsole's own stop (pause, quit) ends a pulse early.
+        motors.pulse(parse(b"triggers 100 6000").unwrap(), start);
+        motors.pulse(parse(b"triggers 0 0").unwrap(), start);
+        assert!(motors.expire(start));
+        assert_eq!(sent(&motors), [0; 7]);
+    }
+
+    #[test]
+    fn a_games_rumble_is_the_same_before_during_and_after_a_pulse() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut motors = Motors::default();
+        motors.game(u16::MAX, 0x8000, Some(at(1000)));
+        assert_eq!(sent(&motors), [0, 0, 100, 50, 0xFF, 0, 0xFF]);
+        motors.pulse(parse(b"triggers 30 300").unwrap(), start);
+        assert_eq!(sent(&motors), [30, 30, 100, 50, 0xFF, 0, 0xFF]);
+        assert!(motors.expire(at(300)));
+        assert_eq!(sent(&motors), [0, 0, 100, 50, 0xFF, 0, 0xFF]);
+        assert!(motors.expire(at(1000)));
+        assert_eq!(sent(&motors), [0; 7]);
+        // The game stops first: the pulse plays on.
+        motors.game(u16::MAX, 0, None);
+        motors.pulse(parse(b"triggers 30 300").unwrap(), start);
+        motors.game(0, 0, None);
+        assert_eq!(sent(&motors), [30, 30, 0, 0, 0xFF, 0, 0xFF]);
+    }
+
+    #[test]
+    fn only_a_whole_request_in_range_is_taken() {
+        for bad in [
+            "",
+            "triggers",
+            "triggers 50",
+            "triggers 101 300",
+            "triggers 50 6001",
+            "triggers -1 300",
+            "triggers 50 300 1",
+            "triggers 50 300\n",
+            "motors 50 300",
+        ] {
+            assert_eq!(parse(bad.as_bytes()), None, "{bad:?}");
+        }
+        assert_eq!(parse(&[0xFF; 20]), None);
+    }
+
+    #[test]
+    fn the_socket_gives_the_newest_request_and_goes_when_dropped() {
+        use std::os::unix::fs::PermissionsExt;
+        let name = format!("vibeconsole-triggers-{}.sock", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        // Left behind by a driver that was killed: replaced.
+        drop(UnixDatagram::bind(&path).unwrap());
+        let requests = Requests::listen(&path, None).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "no group: only its owner");
+        assert_eq!(requests.newest(), None);
+        let client = UnixDatagram::unbound().unwrap();
+        let too_long = format!("triggers 50 300{}", " ".repeat(200));
+        for text in ["triggers 30 300", "triggers 61 900", "junk", &too_long] {
+            client.send_to(text.as_bytes(), &path).unwrap();
+        }
+        assert_eq!(requests.newest(), parse(b"triggers 61 900"));
+        assert_eq!(requests.newest(), None);
+        drop(requests);
+        assert!(!path.exists());
+    }
+}

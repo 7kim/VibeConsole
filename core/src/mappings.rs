@@ -3233,6 +3233,9 @@ pub struct Tuning {
     /// agents (a long pattern is three times `rumble_ms`). Medium, 300 ms by default.
     pub rumble_strength: RumbleStrength,
     pub rumble_ms: u16,
+    /// v9 ticket 68 (devices.json v14): VibeConsole's rumble also pulses the trigger motors,
+    /// through its own Xbox driver. Off by default.
+    pub rumble_triggers: bool,
     /// v7.9 ticket 27 (devices.json v8): how long a button with a hold is held before its hold
     /// fires, and how long after a tap a second press is its double-tap. 400 and 300 ms.
     pub hold_ms: u16,
@@ -3266,6 +3269,10 @@ impl RumbleStrength {
             Self::Medium => 40_000,
             Self::Strong => u16::MAX,
         }
+    }
+    /// v9 ticket 68: the same strength for the trigger motors, in percent.
+    pub fn percent(self) -> u8 {
+        (u32::from(self.magnitude()) * 100 / u32::from(u16::MAX)) as u8
     }
     pub fn word(self) -> &'static str {
         RUMBLE_STRENGTHS
@@ -3516,6 +3523,7 @@ impl Config {
                 layers: vec![crate::gamepad::LAYER_DEFAULT],
                 rumble_strength: RumbleStrength::Medium,
                 rumble_ms: 300,
+                rumble_triggers: false,
                 hold_ms: 400,
                 double_ms: 300,
                 combo_ms: crate::mappings::DEFAULT_COMBO_MS,
@@ -4732,6 +4740,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
             layers: vec![crate::gamepad::LAYER_DEFAULT], // devices.json v2 only
             rumble_strength: RumbleStrength::Medium,     // devices.json v3 only
             rumble_ms: 300,
+            rumble_triggers: false,
             hold_ms: 400,
             double_ms: 300,
             combo_ms: crate::mappings::DEFAULT_COMBO_MS,
@@ -6784,6 +6793,7 @@ mod tests {
                 layers: vec![crate::gamepad::LAYER_DEFAULT],
                 rumble_strength: RumbleStrength::Medium,
                 rumble_ms: 300,
+                rumble_triggers: false,
                 hold_ms: 400,
                 double_ms: 300,
                 combo_ms: crate::mappings::DEFAULT_COMBO_MS,
@@ -6812,6 +6822,7 @@ mod tests {
             layers: vec![crate::gamepad::LAYER_DEFAULT],
             rumble_strength: RumbleStrength::Medium,
             rumble_ms: 300,
+            rumble_triggers: false,
             hold_ms: 400,
             double_ms: 300,
             combo_ms: crate::mappings::DEFAULT_COMBO_MS,

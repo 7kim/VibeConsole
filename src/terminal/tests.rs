@@ -3013,6 +3013,38 @@ fn rumble_strength_length_and_test_in_xbox_tuning() {
     tuning_choice(&mut ui, &path, row("Test rumble")).unwrap();
     assert_eq!(ui.rumbles, [(mappings::RumbleStrength::Strong, 2000)]);
     assert!(ui.screens.last().unwrap().starts_with("Rumble sent"));
+    // v9 ticket 68: the trigger motors, off until picked.
+    let triggers = "Rumbles use the trigger motors (needs VibeConsole's own Xbox driver): ";
+    assert_eq!(rows[row(triggers)], format!("{triggers}Off"));
+    tuning_choice(&mut ui, &path, row(triggers)).unwrap();
+    let config = mappings::load_config(&path).unwrap();
+    assert!(config.tuning.rumble_triggers);
+    assert_eq!(
+        tuning_items(&ui, &config)[row(triggers)],
+        format!("{triggers}On")
+    );
+    // Test rumble says which motors took it, and the triggers only when they're on.
+    let said = |motors, triggers| rumble_said(&config.tuning, motors, triggers);
+    assert_eq!(
+        said(true, true),
+        "Rumble sent, triggers too: strong, 2000 ms"
+    );
+    assert_eq!(
+        said(false, true),
+        "Rumble sent to the triggers only: strong, 2000 ms"
+    );
+    let missing = "; not the triggers: VibeConsole's own Xbox driver isn't running";
+    assert_eq!(
+        said(true, false),
+        format!("Rumble sent: strong, 2000 ms{missing}")
+    );
+    assert!(
+        said(false, false).starts_with("Nothing played") && said(false, false).ends_with(missing)
+    );
+    assert_eq!(
+        rumble_said(&tuning, true, false),
+        "Rumble sent: strong, 2000 ms"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

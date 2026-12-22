@@ -3,3 +3,4 @@
 //! extension), and our own recordings; no code from xone, xpad, xpadneo or xow.
 pub mod gip;
 pub mod pad;
+pub mod triggers;

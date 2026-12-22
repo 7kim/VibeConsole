@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use vibeconsole_xbox::{gip, pad};
+use vibeconsole_xbox::{gip, pad, triggers};
 
 /// GIP's interface: vendor class, subclass 0x47, protocol 0xD0 ([MS-GIPUSB] §2.2.9.1).
 const GIP_INTERFACE: (u8, u8, u8) = (0xFF, 0x47, 0xD0);
@@ -210,11 +210,11 @@ impl Controller {
         }
         let mut buffer = Buffer::new(message.len());
         buffer.extend_from_slice(message);
-        self.out.submit(buffer);
+        // On a timeout it cancels the transfer, so the motor stop sent after that error is not
+        // taken for the old one's end.
         let done = self
             .out
-            .wait_next_complete(Duration::from_millis(500))
-            .ok_or("send: timed out")?;
+            .transfer_blocking(buffer, Duration::from_millis(500));
         done.status.map_err(|e| format!("send: {e}"))
     }
     fn motors(&mut self, rumble: gip::Rumble) -> Result<()> {
@@ -253,8 +253,20 @@ fn drive(
     controller
         .send(&gip::guide_led(seq, gip::LedPattern::On, 20))
         .map_err(|e| format!("light: {e}"))?;
+    // v9 ticket 68: only while this driver holds a controller. Without it the rest still works.
+    let group = std::env::var("SUDO_GID").ok().and_then(|g| g.parse().ok());
+    let requests = triggers::Requests::listen(triggers::SOCKET.as_ref(), group)
+        .inspect_err(|e| eprintln!("trigger motors: {}: {e}", triggers::SOCKET))
+        .ok();
     println!("started; virtual controller ready (Ctrl+C to stop)");
-    let result = serve(&mut controller, &mut reader, &mut pad, stop);
+    let result = serve(
+        &mut controller,
+        &mut reader,
+        &mut pad,
+        requests.as_ref(),
+        stop,
+    );
+    drop(requests);
     // Safety Rules: vibration is stopped on exit and on error.
     let stopped = controller.motors(gip::Rumble::default());
     result.and(stopped.map_err(|e| format!("stop motors: {e}")))
@@ -296,10 +308,11 @@ fn serve(
     controller: &mut Controller,
     reader: &mut nusb::Endpoint<Interrupt, In>,
     pad: &mut VirtualDevice,
+    requests: Option<&triggers::Requests>,
     stop: &AtomicBool,
 ) -> Result<()> {
     let mut effects = HashMap::<i16, (u16, u16, Duration)>::new();
-    let mut rumble_ends: Option<Instant> = None;
+    let mut motors = triggers::Motors::default();
     let seen_input = &mut false;
     let started = Instant::now();
     while !stop.load(Ordering::Relaxed) {
@@ -345,9 +358,12 @@ fn serve(
             buffer.clear();
             reader.submit(buffer);
         }
-        if rumble_ends.is_some_and(|end| Instant::now() >= end) {
-            rumble_ends = None;
-            controller.motors(gip::Rumble::default())?;
+        let pulse = requests.and_then(triggers::Requests::newest);
+        if let Some(pulse) = pulse {
+            motors.pulse(pulse, Instant::now());
+        }
+        if motors.expire(Instant::now()) || pulse.is_some() {
+            controller.motors(motors.rumble())?;
         }
         let events = match pad.fetch_events() {
             Ok(events) => events.collect::<Vec<_>>(),
@@ -384,9 +400,10 @@ fn serve(
                         continue;
                     };
                     let (strong, weak) = if value > 0 { (strong, weak) } else { (0, 0) };
-                    controller.motors(pad::rumble(strong, weak))?;
                     // A length of 0 plays until stopped.
-                    rumble_ends = (value > 0 && !length.is_zero()).then(|| Instant::now() + length);
+                    let ends = (value > 0 && !length.is_zero()).then(|| Instant::now() + length);
+                    motors.game(strong, weak, ends);
+                    controller.motors(motors.rumble())?;
                 }
                 _ => {}
             }

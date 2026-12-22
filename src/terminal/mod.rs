@@ -4523,6 +4523,7 @@ impl Terminal {
                         row(2),
                         row(13), // Rumble strength, length, Test rumble (v7.8 ticket 24)
                         row(14),
+                        row(21), // Trigger motors (v9 ticket 68)
                         row(15),
                         row(11),
                         head("Headset and driver"),
@@ -5521,7 +5522,7 @@ impl Terminal {
         if let Some(pad) = &mut self.gamepad
             && let Err(error) = pad.rumble(rumble)
         {
-            self.notice = error.to_string();
+            self.notice = stage("controller I/O")(error).to_string();
         }
     }
     /// v7.7 ticket 211: each light that won't show Test the lights, and why. Never guessed:
@@ -12211,19 +12212,8 @@ impl Devices for Terminal {
         let Some(pad) = self.gamepad.as_mut().filter(|p| !p.connected().is_empty()) else {
             return Ok("No controller connected: nothing played".into());
         };
-        if !pad.test_rumble(tuning)? {
-            // v9 ticket 54: e.g. xpadneo on Bluetooth, which offers only plain rumble.
-            return Ok(
-                "Nothing played: no connected controller takes VibeConsole's rumble \
-                 (on Bluetooth, xpadneo offers only plain rumble); vibeconsole doctor says why"
-                    .into(),
-            );
-        }
-        Ok(format!(
-            "Rumble sent: {}, {} ms",
-            tuning.rumble_strength.word(),
-            tuning.rumble_ms
-        ))
+        let (motors, triggers) = pad.test_rumble(tuning)?;
+        Ok(rumble_said(tuning, motors, triggers))
     }
     fn layer_buttons(&self) -> Vec<u8> {
         mappings::load_config(&self.path)
@@ -18260,6 +18250,26 @@ fn mouse_text(mouse: mappings::MouseStick) -> &'static str {
         mappings::MouseStick::Right => "right stick moves the pointer",
     }
 }
+/// What Test rumble did: whether a controller's main motors and (v9 ticket 68) the trigger
+/// motors took it. The triggers are named only when Xbox tuning has them on.
+fn rumble_said(tuning: &mappings::Tuning, motors: bool, triggers: bool) -> String {
+    let (word, ms) = (tuning.rumble_strength.word(), tuning.rumble_ms);
+    let not_triggers = if tuning.rumble_triggers {
+        "; not the triggers: VibeConsole's own Xbox driver isn't running"
+    } else {
+        ""
+    };
+    match (motors, triggers) {
+        (true, true) => format!("Rumble sent, triggers too: {word}, {ms} ms"),
+        (false, true) => format!("Rumble sent to the triggers only: {word}, {ms} ms"),
+        (true, false) => format!("Rumble sent: {word}, {ms} ms{not_triggers}"),
+        // v9 ticket 54: e.g. xpadneo on Bluetooth, which offers only plain rumble.
+        (false, false) => format!(
+            "Nothing played: no connected controller takes VibeConsole's rumble \
+             (on Bluetooth, xpadneo offers only plain rumble); vibeconsole doctor says why{not_triggers}"
+        ),
+    }
+}
 /// Xbox tuning's rows with their values (v7.7 ticket 152: also the rows of 7 Xbox); the
 /// driver and the light rule are read from the system, never a saved copy.
 fn tuning_items(ui: &impl Ui, config: &mappings::Config) -> Vec<String> {
@@ -18344,6 +18354,11 @@ fn tuning_items(ui: &impl Ui, config: &mappings::Config) -> Vec<String> {
         format!(
             "Combo time: {} ms (how close together two buttons must be pressed)",
             tuning.combo_ms
+        ),
+        // v9 ticket 68
+        format!(
+            "Rumbles use the trigger motors (needs VibeConsole's own Xbox driver): {}",
+            if tuning.rumble_triggers { "On" } else { "Off" }
         ),
     ]
 }
@@ -18685,6 +18700,7 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
             };
             config.tuning.combo_ms = u16::try_from(value)?;
         }
+        Some(21) => config.tuning.rumble_triggers = !tuning.rumble_triggers,
         // v7.9 ticket 19: clear every Xbox-button assignment, after a confirm, in one save.
         Some(17) => {
             let n = xbox_button_assignments(&config);

@@ -730,6 +730,21 @@ pub fn rumble_effect(
     };
     Some((tuning.rumble_strength.magnitude(), ms))
 }
+/// v9 ticket 68: where VibeConsole's own Xbox driver listens while it holds a controller
+/// (`xbox/src/triggers.rs`, which reads what [`ask_triggers`] sends; the two programs share no
+/// code).
+const DRIVER_SOCKET: &str = "/run/vibeconsole-xbox.sock";
+/// Asks the driver at `socket` for both triggers at `percent` for `ms`; false: not running.
+fn ask_triggers(socket: &std::path::Path, percent: u8, ms: u64) -> std::io::Result<bool> {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    let client = std::os::unix::net::UnixDatagram::unbound()?;
+    client.set_nonblocking(true)?;
+    match client.send_to(format!("triggers {percent} {ms}").as_bytes(), socket) {
+        Ok(_) => Ok(true),
+        Err(e) if matches!(e.kind(), NotFound | ConnectionRefused) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
 /// The layer key's default, LB (v7 ticket 09), as a [`BUTTONS`] index.
 pub const LAYER_DEFAULT: u8 = 4;
 /// v7.9 ticket 11: the layer (2–8) `control` switches to while held, from Xbox tuning's
@@ -3132,6 +3147,10 @@ pub struct Pad {
     queued: Option<std::collections::VecDeque<Input>>,
     /// The rumble playing now; dropping it stops it.
     effect: Option<gilrs::ff::Effect>,
+    /// v9 ticket 68: where VibeConsole's own Xbox driver takes trigger pulses (None for a
+    /// stand-in: it never reaches a real controller), and when the last one sent is over.
+    driver_socket: Option<std::path::PathBuf>,
+    pulse_ends: Option<std::time::Instant>,
     /// v7.9 ticket 18: where Share is read, and its reads not yet returned.
     share: ShareKeys,
     share_read: std::collections::VecDeque<Input>,
@@ -3171,6 +3190,8 @@ impl Pad {
             .build()
             .map_err(|e| format!("Xbox controllers unavailable: {e}"))?;
         let mut pad = Self::with(Some(gilrs));
+        // An emulated run's sandbox still sees /run: it never reaches the real driver.
+        pad.driver_socket = crate::emulated().is_none().then(|| DRIVER_SOCKET.into());
         pad.share = pad.gilrs.as_ref().map(ShareKeys::open).unwrap_or_default();
         Ok(pad)
     }
@@ -3180,6 +3201,8 @@ impl Pad {
             #[cfg(any(test, feature = "fakes"))]
             queued: None,
             effect: None,
+            driver_socket: None,
+            pulse_ends: None,
             share: ShareKeys::default(),
             share_read: Default::default(),
             share_look: ShareLook::opened(std::time::Instant::now()),
@@ -3562,18 +3585,45 @@ impl Pad {
             return Ok(());
         }
         match rumble_effect(rumble, &self.tuning) {
-            Some((magnitude, ms)) => self.play(magnitude, ms).map(drop),
+            Some((magnitude, ms)) => {
+                let motors = self.play(magnitude, ms);
+                let triggers = self.pulse(ms, &self.tuning.clone());
+                motors.and(triggers).map(drop)
+            }
             None => Ok(()),
         }
     }
     /// v7.8 ticket 24: Xbox tuning's Test: one short rumble with `tuning`'s strength and
     /// length, even while rumble for agents is off (only while VibeConsole owns the pad).
-    /// v9 ticket 54: false when no connected controller takes rumble (xpadneo on Bluetooth).
-    pub fn test_rumble(&mut self, tuning: &crate::mappings::Tuning) -> crate::Result<bool> {
+    /// What took it: the main motors (v9 ticket 54: false when no connected controller takes
+    /// rumble, e.g. xpadneo on Bluetooth) and the trigger motors (v9 ticket 68).
+    pub fn test_rumble(&mut self, tuning: &crate::mappings::Tuning) -> crate::Result<(bool, bool)> {
         match rumble_effect(crate::status::Rumble::Short, tuning) {
-            Some((magnitude, ms)) => self.play(magnitude, ms),
-            None => Ok(true),
+            Some((magnitude, ms)) => {
+                let motors = self.play(magnitude, ms);
+                let triggers = self.pulse(ms, tuning);
+                Ok((motors?, triggers?))
+            }
+            None => Ok((true, false)),
         }
+    }
+    /// v9 ticket 68: with Xbox tuning's trigger rumble on, pulses both trigger motors through
+    /// VibeConsole's own driver. False: off, or that driver isn't running.
+    fn pulse(&mut self, ms: u64, tuning: &crate::mappings::Tuning) -> crate::Result<bool> {
+        let Some(socket) = self
+            .driver_socket
+            .as_ref()
+            .filter(|_| tuning.rumble_triggers)
+        else {
+            return Ok(false);
+        };
+        let sent = ask_triggers(socket, tuning.rumble_strength.percent(), ms)
+            .map_err(|e| format!("Trigger rumble failed: {}: {e}", socket.display()))?;
+        if sent {
+            let length = std::time::Duration::from_millis(ms);
+            self.pulse_ends = Some(std::time::Instant::now() + length);
+        }
+        Ok(sent)
     }
     /// Whether a controller took it (a stand-in counts as one: it has no rumble to check).
     fn play(&mut self, magnitude: u16, ms: u64) -> crate::Result<bool> {
@@ -3615,6 +3665,11 @@ impl Pad {
     pub fn stop_rumble(&mut self) {
         if let Some(effect) = self.effect.take() {
             let _ = effect.stop();
+        }
+        if let (Some(ends), Some(socket)) = (self.pulse_ends.take(), &self.driver_socket)
+            && std::time::Instant::now() < ends
+        {
+            let _ = ask_triggers(socket, 0, 0); // the driver also ends it by itself
         }
     }
     /// v7.8 ticket 60: doctor's fallback-mapping warning for each connected controller that
@@ -4573,6 +4628,7 @@ mod tests {
             layers: vec![LAYER_DEFAULT],
             rumble_strength: crate::mappings::RumbleStrength::Medium,
             rumble_ms: 300,
+            rumble_triggers: false,
             hold_ms: 400,
             double_ms: 300,
             combo_ms: crate::mappings::DEFAULT_COMBO_MS,
@@ -4606,6 +4662,7 @@ mod tests {
             layers: vec![LAYER_DEFAULT],
             rumble_strength: crate::mappings::RumbleStrength::Medium,
             rumble_ms: 300,
+            rumble_triggers: false,
             hold_ms: 400,
             double_ms: 300,
             combo_ms: crate::mappings::DEFAULT_COMBO_MS,
@@ -5132,6 +5189,7 @@ mod tests {
             layers: vec![LAYER_DEFAULT],
             rumble_strength: crate::mappings::RumbleStrength::Medium,
             rumble_ms: 300,
+            rumble_triggers: false,
             hold_ms: 400,
             double_ms: 300,
             combo_ms: crate::mappings::DEFAULT_COMBO_MS,
@@ -7089,6 +7147,53 @@ mod tests {
             };
             assert_eq!(tuned.validate().is_ok(), ok, "{ms} ms");
         }
+    }
+
+    /// v9 ticket 68: with trigger rumble on, a rumble asks the driver for a trigger pulse of the
+    /// tuned strength and length (the words `xbox/src/triggers.rs` parses in its own tests), and
+    /// pause or quit stops one still playing. Off, or with no driver, nothing is sent and
+    /// nothing fails.
+    #[test]
+    fn trigger_rumble_asks_the_driver_and_stops_with_the_rumble() {
+        use crate::status::Rumble;
+        let path = std::env::temp_dir().join(format!("vibeconsole-pulse-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let driver = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        driver.set_nonblocking(true).unwrap();
+        let asked = || {
+            let mut buffer = [0; 64];
+            let n = driver.recv(&mut buffer).ok()?;
+            Some(String::from_utf8(buffer[..n].to_vec()).unwrap())
+        };
+        let mut pad = Pad::stand_in();
+        assert_eq!(pad.driver_socket, None, "a stand-in reaches no real driver");
+        pad.driver_socket = Some(path.clone());
+        pad.tuning.rumble = true;
+        pad.rumble(Rumble::Short).unwrap();
+        assert_eq!(asked(), None, "off by default");
+        pad.tuning.rumble_triggers = true;
+        pad.rumble(Rumble::Off).unwrap();
+        assert_eq!(asked(), None);
+        pad.rumble(Rumble::Short).unwrap();
+        assert_eq!(asked().as_deref(), Some("triggers 61 300"));
+        pad.stop_rumble();
+        assert_eq!(asked().as_deref(), Some("triggers 0 0"));
+        pad.stop_rumble();
+        assert_eq!(asked(), None, "already stopped");
+        pad.tuning.rumble_ms = 2000;
+        pad.tuning.rumble_strength = crate::mappings::RumbleStrength::Strong;
+        pad.rumble(Rumble::Long).unwrap();
+        assert_eq!(asked().as_deref(), Some("triggers 100 6000"));
+        let tuning = pad.tuning.clone();
+        drop(pad);
+        assert_eq!(asked().as_deref(), Some("triggers 0 0"), "quit");
+        let mut pad = Pad::stand_in();
+        pad.driver_socket = Some(path.clone());
+        assert_eq!(pad.test_rumble(&tuning).unwrap(), (true, true));
+        drop(driver);
+        assert_eq!(pad.test_rumble(&tuning).unwrap(), (true, false), "killed");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(pad.test_rumble(&tuning).unwrap(), (true, false), "gone");
     }
 
     /// v7 ticket 115: the built-in defaults apply in every Xbox program; a saved button
