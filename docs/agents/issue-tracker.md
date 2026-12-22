@@ -6,7 +6,7 @@ Specs, tickets and tests live as markdown files in the release folder `docs/<ver
 
 - `<version>` is the release folder: `v6.1`, `v7`, and so on. New tickets go in the highest one that `docs/README.md` lists; start the next version only when the user says so, and add its row to `docs/README.md`.
 - The spec is `docs/<version>/spec/SPEC-<version>-<name>.md`. Its header records how it was made: the user's messages (quoted), the user's decisions, and the facts checked. It restates the AGENTS.md Project rules it relies on, under **Safety Rules**. It may change a rule only with the user's agreement, and says so. Write it with `/to-spec <version>`.
-- One feature per directory, named with its version first: `docs/<version>/tickets/<version>-<feature>/issues/<NN>-<slug>.md`, numbered from `01` across the version, never a single combined tickets file. "Make this better" items filed with `x` go in `docs/<version>/tickets/<version>-ideas/issues/`.
+- One feature per directory, named with its version first: `docs/<version>/tickets/<version>-<feature>/issues/<NN>-<slug>.md`, numbered from `01` across the version, never a single combined tickets file. Ideas that became tickets go in `docs/<version>/tickets/<version>-ideas/issues/`.
 - Tickets the user sets aside move to `docs/skipped/` (`tickets/`, `agent-tests/`, `developer-tests/`, `spec/`), numbers kept, each with a `Parked:` line. Order of work skips them. `docs/skipped/README.md` says what each waits on. Git-ignored like `docs/v*/`.
 - Triage state is a `Status:` line near the top: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix` or `resolved` (see `triage-labels.md`).
 - Comments and conversation history append to the bottom under `## Comments`. The builder signs off with `### Builder · <date>`.
@@ -59,11 +59,21 @@ How: by the builder, <in `cargo test` (name the test) / with the installed build
 
 ## Filing with `x`
 
-When the user replies `x` to "make this better", file every item as a ticket; `x 2` files only item 2. Build nothing.
+When the user replies `x` to "make this better", add every item to the **Ideas** section at the end of the working version's main spec; `x 2` adds only item 2. Build nothing and write no ticket files.
 
-- Each item is one `tickets file ideas <slug> "<title>" --section "<spec heading>" --body <file> --from NN` call (NN: the ticket whose "make this better" it came from; its spec is used. No parent: `--spec <file>`. With neither, a version with two specs refuses and writes nothing): the next free number in the working version, plus its agent-test and developer-test files, all `Status: needs-triage`.
+- One line per idea: `- <date> · <the idea> · Priority: <priority> · from <ticket or "chat">`.
+- A version with no Ideas section gets one.
+- An idea becomes a ticket only when the user asks: one `tickets file ideas <slug> "<title>" --section "<spec heading>" --body <file> --from NN` call (NN: the ticket it came from. No parent: `--spec <file>`), then its line names the ticket.
 - The body file has `## Asked`, `Where`, `What`, `Today`, `Rules`, `Boxes`, `How to do` (`tickets help` lists them; a missing or extra section writes nothing).
 - When the user asks to make them ready: one `tickets set NN … ready`.
+
+## Keeping the built spec true
+
+`docs/v1-v7.9/spec/SPEC-what-is-built.md` says what VibeConsole does today. When a ticket that changes what the user sees is closed, update it in the same sitting:
+
+- Change the lines of the feature it touched, its limits included.
+- Add the ticket to that section's `Tickets:` line, with its version (`v9 02`).
+- A ticket that changes nothing the user sees needs no edit.
 
 ## When a skill says "publish to the issue tracker"
 

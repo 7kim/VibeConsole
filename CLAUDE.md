@@ -28,9 +28,9 @@ Rules:
 - Short sentences, one idea per bullet, no preamble or conclusion.
 - "How does X work?" → ASCII/UML diagram.
 - "What needs to be done" only after `approved`, `implement`, `go ahead` or a direct ask. One go-ahead, one ticket.
-- `x` files every "make this better" item as a ticket, `x 2` only item 2; build nothing. How: "Filing with `x`" in `docs/agents/issue-tracker.md`.
+- `x` adds every "make this better" item to the working version's ideas list, `x 2` only item 2; build nothing. How: "Filing with `x`" in `docs/agents/issue-tracker.md`.
 - Before the closing lines: what you skipped or didn't check, and any risk.
-- Closing lines, nothing after: `Reply x to file all as tickets, or x 2 for one.` with a "make this better", then `Say approved to start.` with a "What needs to be done".
+- Closing lines, nothing after: `Reply x to add all to the ideas list, or x 2 for one.` with a "make this better", then `Say approved to start.` with a "What needs to be done".
 
 ## Claude tools
 
