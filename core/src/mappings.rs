@@ -1782,6 +1782,23 @@ pub fn rename_next_prompt_steps(config: &mut Config, old: &str, new: &str) {
         }
     }
 }
+/// Every step that does `from` does `to`, wherever steps are kept. True when there was one.
+pub fn replace_step_actions(
+    config: &mut Config,
+    from: &crate::actions::Action,
+    to: &crate::actions::Action,
+) -> bool {
+    let mut replaced = false;
+    for (_, steps) in step_lists(config, |m| m.name(None)) {
+        for step in steps.iter_mut() {
+            if matches!(step, crate::actions::Step::Do(action) if action == from) {
+                *step = crate::actions::Step::Do(to.clone());
+                replaced = true;
+            }
+        }
+    }
+    replaced
+}
 /// v7 ticket 115: an Xbox program name is one printable line of at most 32 characters, with
 /// no tab, and not a lone `-` (which means "no name").
 pub(crate) fn validate_xbox_names(names: &[String]) -> Result<()> {

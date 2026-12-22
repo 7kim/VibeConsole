@@ -15503,11 +15503,11 @@ fn rename_combo(
         .validate()
         .map_err(stage("validation"))?;
     let (from, to) = (Action::SoundCombo(old.into()), Action::SoundCombo(new));
+    let mut renamed = mappings::replace_step_actions(&mut config, &from, &to);
     let profiles = config
         .profiles
         .iter_mut()
         .flat_map(|p| p.mappings.iter_mut());
-    let mut renamed = false;
     for action in (config.mappings.iter_mut().chain(profiles))
         .map(|m| &mut m.action)
         .chain(

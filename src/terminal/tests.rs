@@ -3000,6 +3000,65 @@ fn sound_combo_renamed_everywhere_and_deleted_in_use() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A renamed sound combo is followed by the steps that switch to it: a saved step sequence's,
+/// a pad's own steps (run at once or one per press) and an app profile's. Other combos' stay.
+#[test]
+fn sound_combo_renamed_in_every_step() {
+    use crate::actions::{Action, Step};
+    use Key::*;
+    use vibeconsole_core::sound::{Combo, Named};
+    let dir = std::env::temp_dir().join(format!("vibeconsole-combo-steps-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    let device = Named {
+        name: "x".into(),
+        label: "x".into(),
+    };
+    let config = |name: &str| {
+        let combo = |name: &str| Combo {
+            name: name.into(),
+            speaker: device.clone(),
+            mic: device.clone(),
+            mode: None,
+        };
+        let steps = || {
+            let to = |name: &str| Step::Do(Action::SoundCombo(name.into()));
+            vec![to(name), Step::Wait(100), to("tv")]
+        };
+        let pad = |note, action| {
+            let pad = Control::from_note(10, note).unwrap();
+            Mapping::new_action(pad, mappings::Input::Pad, action).unwrap()
+        };
+        mappings::Config {
+            sound_combos: vec![combo(name), combo("tv")],
+            step_sequences: vec![("start".into(), steps())],
+            mappings: vec![
+                pad(36, Action::Sequence(steps())),
+                pad(37, Action::PressSequence(steps())),
+            ],
+            profiles: vec![mappings::Profile {
+                name: "Firefox".into(),
+                apps: vec!["firefox.desktop".into()],
+                mappings: vec![pad(36, Action::Sequence(steps()))],
+            }],
+            ..mappings::Config::default()
+        }
+    };
+    mappings::save_config(&path, &config("hx")).unwrap();
+    // hx › Rename › "hx2"; Esc.
+    let mut ui = Script {
+        keys: [Enter, Down, Down, Enter, Character(b'2'), Enter, Escape].into(),
+        ..Default::default()
+    };
+    sound_menu(&mut ui, &path).unwrap();
+    assert!(ui.keys.is_empty(), "{:?}", ui.screens);
+    let renamed = mappings::load_config(&path).unwrap();
+    mappings::save_config(&path, &config("hx2")).unwrap();
+    assert_eq!(renamed, mappings::load_config(&path).unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A saved sound combo edited in place: each list opens on what is saved. The new speaker
 /// replaces the old under the same name, the pad, Xbox button, app profile and sequence that
 /// use the combo stay, and Use now sets the new devices. A cancel at any list, a failed
