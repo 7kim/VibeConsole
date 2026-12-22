@@ -460,6 +460,7 @@ Do not concurrently edit an active configuration. If an interrupted save leaves 
 | Installed command behaves differently | Rebuild, quit VibeConsole, then install the new local executable |
 | Program changes feel delayed | Allow polling plus response/re-identification time; check the verified header before playing mapped controls |
 | "Knob turned faster than its action runs; extra steps skipped" | A fast knob turn sent more steps than the action queue holds; the extra steps were dropped and output keeps running. Turn more slowly for exact steps |
+| "Flow is still being reopened; press again in a moment" | A cancelled Flow repair is still closing or reopening Flow (up to about 8 s). Actions pressed meanwhile are refused and never run later; shortcuts, pause and Panic still work |
 | A launcher pad does not minimize, close or restore | Check `vibeconsole doctor` says the window extension is answering; after installing or updating it, log out and in once |
 | Status lights do not show | 3 Agents › **Status lights** must be On, and the header `RUNNING` on a verified program without piano mappings |
 | Xbox controller not seen | Check `vibeconsole doctor`; another program (for example Steam) may hold it; try the other driver in 7 Xbox › Xbox driver |

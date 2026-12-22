@@ -910,6 +910,8 @@ struct Terminal {
     /// ponytail: one a layer change dropped never says (its line was unsent then) and stays
     /// here; a touch in the few ms before a not-yet-run line says so needs one more touch.
     overtaken_knob_lines: std::collections::HashMap<u64, (Control, String, String, usize)>,
+    /// v9 ticket 116: why presses are refused while Flow reopens was said; once a repair.
+    reopening_said: bool,
     /// Status lights' own state and Test the lights (`lights.rs`).
     lights: Lights,
     /// v7.7 ticket 212: the busy state the RGB lights show and when it began: in-step frames
@@ -2453,6 +2455,7 @@ impl Terminal {
             turn_notes: Vec::new(),
             knob_lines: Default::default(),
             overtaken_knob_lines: Default::default(),
+            reopening_said: false,
             lights: Lights::default(),
             rgb_step: (None, Instant::now()),
             pointer_moving: false,
@@ -5753,9 +5756,15 @@ impl Terminal {
     }
     fn dialed(&mut self, dialed: crate::motion::Dialed) {
         match dialed {
-            crate::motion::Dialed::Send(action, zone, count) => {
-                self.notice = format!("Choice {}/{count}: {}", zone + 1, action.description());
-                if let Err(error) = self.actions.submit(action, None) {
+            crate::motion::Dialed::Send(action, zone, count, control) => {
+                let choice = format!("Choice {}/{count}: {}", zone + 1, action.description());
+                let submitted = self.actions.submit(action, None);
+                if self.refused_by_flow(&submitted) {
+                    return;
+                }
+                self.motion.choice_sent(control, zone);
+                self.notice = choice;
+                if let Err(error) = submitted {
                     self.error = format!("Choice not sent: {error}");
                 }
             }
@@ -5797,7 +5806,6 @@ impl Terminal {
                     self.notice = format!("{what} not sent: {why}");
                     return;
                 }
-                self.notice = format!("{what} {}/{count}: {line} → {agent}", zone + 1);
                 let action = crate::actions::Action::PromptOwn {
                     file: what.to_lowercase(),
                     target: crate::actions::Target::Agent(agent.clone()),
@@ -5805,7 +5813,12 @@ impl Terminal {
                     text: line.clone(),
                 };
                 // v7.9 ticket 183: its own job, so its result says what it typed (take_results).
-                match self.actions.submit_own(action) {
+                let submitted = self.actions.submit_own(action);
+                if self.refused_by_flow(&submitted) {
+                    return;
+                }
+                self.notice = format!("{what} {}/{count}: {line} → {agent}", zone + 1);
+                match submitted {
                     Ok(id) => {
                         self.motion.sent(control, &agent, &line, zone);
                         if let Some(id) = id {
@@ -6299,7 +6312,36 @@ impl Terminal {
         Ok(app.repairable())
     }
 
+    /// v9 ticket 116: an error while a cancelled repair still reopens Flow: a second one could
+    /// open it twice. Asked before anything is paused or released.
+    fn no_flow_reopening(&self) -> Result<()> {
+        match self.actions.flow_reopening() {
+            true => Err(crate::actions::FLOW_REOPENING.into()),
+            false => Ok(()),
+        }
+    }
+    /// v9 ticket 116: whether `submitted` was refused because Flow is still being reopened;
+    /// said once a repair, however many presses.
+    fn refused_by_flow<T>(&mut self, submitted: &Result<T>) -> bool {
+        let refused =
+            (submitted.as_ref()).is_err_and(|e| e.to_string() == crate::actions::FLOW_REOPENING);
+        if refused && !std::mem::replace(&mut self.reopening_said, true) {
+            self.notice = crate::actions::FLOW_REOPENING.into();
+        }
+        refused
+    }
+
     fn request_flow(&mut self) -> Result<()> {
+        // v9 ticket 116: a notice, as an error here pauses. One still pending is left to
+        // finish: starting another pauses first, which would cancel it.
+        if self.dictation.pending() || self.actions.flow_reopening() {
+            self.notice = match self.dictation.pending() {
+                true => "A Flow repair is already running; Esc or pause cancels it",
+                false => crate::actions::FLOW_REOPENING,
+            }
+            .into();
+            return Ok(());
+        }
         if self.service() {
             return self.start_flow();
         }
@@ -6336,6 +6378,7 @@ impl Terminal {
         self.start_flow_with(confirmed)
     }
     fn start_flow(&mut self) -> Result<()> {
+        self.no_flow_reopening()?;
         if !self.flow_selected()? {
             return Ok(());
         }
@@ -6364,6 +6407,8 @@ impl Terminal {
         self.begin_flow_with(node, false)
     }
     fn begin_flow_with(&mut self, node: Option<PathBuf>, confirmed: bool) -> Result<()> {
+        self.no_flow_reopening()?;
+        self.reopening_said = false;
         // v7.7 ticket 241: a repair started by hand allows one automatic repair again.
         self.dictation.allow_auto_repair();
         let resume = self.wanted_run;
@@ -6624,7 +6669,12 @@ impl Terminal {
     }
     fn transition(&mut self, pad: Control, active: bool) -> Result<()> {
         let fired = self.fired(pad)?;
-        self.transition_mapping(pad, active, fired.as_ref())
+        let done = self.transition_mapping(pad, active, fired.as_ref());
+        // v9 ticket 116: refused, not failed: said, and output keeps running.
+        if self.refused_by_flow(&done) {
+            return Ok(());
+        }
+        done
     }
 
     fn transition_mapping(
@@ -6656,6 +6706,9 @@ impl Terminal {
                 review,
             } = action
             {
+                if active {
+                    self.no_flow_reopening()?; // before the dictation, not after it
+                }
                 if active && let Err(error) = self.start_voice(pad, agent, selection, review) {
                     self.notice = format!("Tell an agent: {error}");
                 }
@@ -6680,7 +6733,9 @@ impl Terminal {
                         .into_iter()
                         .map(str::to_owned)
                         .collect::<Vec<_>>();
-                    self.clear_finished(&agents);
+                    if !self.actions.flow_reopening() {
+                        self.clear_finished(&agents); // a refused press attends to no one
+                    }
                     let status = fired.is_some_and(|m| m.status);
                     // v7 ticket 20: a prompt sequence sends its current step, and moves on
                     // only once that step was sent. Ticket 88: once finished, a tap sends
@@ -9092,6 +9147,7 @@ impl Terminal {
             .can_tap_control(&mapping)?;
         self.count_press(control, Some(&mapping));
         self.pressed = Some((control, Instant::now()));
+        let mut refused = false;
         let result = (|| -> Result<()> {
             for event in [
                 Event::Press(control),
@@ -9100,8 +9156,13 @@ impl Terminal {
                 let output =
                     (self.output.as_mut()).ok_or("keyboard output: keyboard is unavailable")?;
                 if let Some((_, active)) = output.observe(event)? {
-                    self.transition_mapping(control, active, Some(&mapping))
-                        .map_err(|e| format!("action: {e}"))?;
+                    let done = self.transition_mapping(control, active, Some(&mapping));
+                    // v9 ticket 116: the caller is told; the release still follows, no pause.
+                    if self.refused_by_flow(&done) {
+                        refused = true;
+                        continue;
+                    }
+                    done.map_err(|e| format!("action: {e}"))?;
                 }
             }
             self.holds.release(control, Instant::now());
@@ -9111,6 +9172,9 @@ impl Terminal {
             self.pause(PauseCause::ControlSocketFailed)?;
             self.error = format!("control socket: {error}");
             return Err(error);
+        }
+        if refused {
+            return Err(crate::actions::FLOW_REOPENING.into());
         }
         Ok(())
     }
@@ -9517,6 +9581,12 @@ impl Terminal {
                 }
             },
         };
+        // v9 ticket 116: it needs the worker to show session `vibe`; refused before it half
+        // starts.
+        if next.3 == mappings::Host::Tmux && self.actions.flow_reopening() && !self.tmux_attached()
+        {
+            return self.no_flow_reopening();
+        }
         self.answer_agent(next)?;
         Ok(())
     }
@@ -9833,7 +9903,10 @@ impl Terminal {
         }
     }
     fn submit_quiet(&mut self, action: crate::actions::Action) {
-        if let Err(error) = self.actions.submit(action, None) {
+        let submitted = self.actions.submit(action, None);
+        if !self.refused_by_flow(&submitted)
+            && let Err(error) = submitted
+        {
             self.error = format!("Action rejected: {error}");
         }
     }

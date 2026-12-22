@@ -4093,6 +4093,8 @@ pub type TapRequest = (
 );
 /// `Dispatcher::submit` error when earlier requests are still waiting.
 pub const QUEUE_FULL: &str = "action queue full; request skipped";
+/// v9 ticket 116: `Dispatcher::submit` error while a cancelled Flow repair still runs.
+pub const FLOW_REOPENING: &str = "Flow is still being reopened; press again in a moment";
 
 pub struct Dispatcher {
     requests: mpsc::SyncSender<Job>,
@@ -4113,6 +4115,8 @@ pub struct Dispatcher {
     stop: Arc<AtomicBool>,
     /// v7.7 ticket 214: how many actions are running (a cancelled one until it returns).
     busy: Arc<AtomicUsize>,
+    /// v9 ticket 116: the epoch of the Flow repair the shared worker has, until it returns.
+    flow: Arc<std::sync::Mutex<Option<u64>>>,
     /// 15 Dec 2026 (developer test 152): each agent's own jobs (`lane`) run on its own
     /// worker, made on its first job, so one agent's slow start never holds up another's.
     /// Held while a job is placed and queued, so each queue's order is the press order.
@@ -4141,6 +4145,7 @@ struct Worker {
     queued: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     busy: Arc<AtomicUsize>,
+    flow: Arc<std::sync::Mutex<Option<u64>>>,
 }
 impl Worker {
     /// Waits until every job queued before `job` that it must follow has finished: all of
@@ -4193,6 +4198,9 @@ impl Worker {
                     None
                 } else {
                     w.busy.fetch_add(1, Ordering::AcqRel);
+                    if job.action.flow() {
+                        *w.flow.lock().unwrap() = Some(job.epoch);
+                    }
                     // A runner's panic is its job's error: the worker, and the jobs queued
                     // behind it (their places in the order), live on.
                     let run = || {
@@ -4205,6 +4213,9 @@ impl Worker {
                     };
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
                         .unwrap_or_else(|_| Err("the action stopped on an internal error".into()));
+                    if job.action.flow() {
+                        *w.flow.lock().unwrap() = None; // before `busy`: not busy, not refused
+                    }
                     w.busy.fetch_sub(1, Ordering::AcqRel);
                     Some(result)
                 };
@@ -4298,6 +4309,7 @@ impl Dispatcher {
             queued: Arc::default(),
             stop: Arc::default(),
             busy: Arc::default(),
+            flow: Arc::default(),
         };
         let worker = work.spawn(receiver, false);
         Self {
@@ -4310,6 +4322,7 @@ impl Dispatcher {
             queued: work.queued.clone(),
             stop: work.stop.clone(),
             busy: work.busy.clone(),
+            flow: work.flow.clone(),
             ids: AtomicU64::new(0),
             lanes: Default::default(),
             workers: std::sync::Mutex::new(vec![worker]),
@@ -4319,6 +4332,12 @@ impl Dispatcher {
     /// v7.7 ticket 214: whether an action (a cancelled one too) is still running.
     pub fn busy(&self) -> bool {
         self.busy.load(Ordering::Acquire) > 0
+    }
+    /// v9 ticket 116: whether a cancelled Flow repair is still closing or reopening Flow.
+    /// Everything submitted meanwhile is refused with [`FLOW_REOPENING`]: it would run late.
+    pub fn flow_reopening(&self) -> bool {
+        (*self.flow.lock().unwrap())
+            .is_some_and(|epoch| epoch != self.epoch.load(Ordering::Acquire))
     }
     pub fn new() -> Self {
         let (taps, tap_requests) = mpsc::sync_channel(4);
@@ -4358,6 +4377,9 @@ impl Dispatcher {
             dictated_text(text.as_bytes().to_vec())?;
         } else {
             action.validate()?;
+        }
+        if self.flow_reopening() {
+            return Err(FLOW_REOPENING.into());
         }
         let sequence = matches!(action, Action::Sequence(_))
             .then(|| format!("{}{}", if own { "own:" } else { "" }, action.encode()));
@@ -7476,6 +7498,75 @@ mod tests {
         while dispatch.busy() {
             assert!(Instant::now() < deadline, "busy stayed up after the panic");
             thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// v9 ticket 116: only a cancelled Flow repair refuses what comes after it, own jobs and
+    /// agents' prompts too, until it ends; behind it uncancelled, or behind any other cancelled
+    /// action, a press still queues and runs.
+    #[test]
+    fn only_a_cancelled_flow_repair_refuses_new_actions_until_it_ends() {
+        for (first, cancel) in [
+            (Action::Flow, true),
+            (Action::Flow, false),
+            (Action::MicrophoneMute, true),
+        ] {
+            let refuses = first.flow() && cancel;
+            let (started, runs) = mpsc::channel();
+            let release = Arc::new(AtomicBool::new(false));
+            let (go, slow) = (release.clone(), first.clone());
+            let dispatch = Dispatcher::with(move |action, _, _| {
+                started.send(action.clone()).unwrap();
+                while *action == slow && !go.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Ok("done".into())
+            });
+            let next = || runs.recv_timeout(Duration::from_secs(1)).unwrap();
+            dispatch.submit(first.clone(), None).unwrap();
+            assert_eq!(next(), first);
+            if cancel {
+                dispatch.cancel();
+            }
+            let sequence = Action::Sequence(vec![Step::Wait(100)]);
+            let prompt = Action::PromptOwn {
+                file: "p".into(),
+                target: Target::Agent("claude".into()),
+                enter: true,
+                text: "hi".into(),
+            };
+            let later = [Action::OutputMute, sequence.clone(), prompt];
+            let mut said: Vec<_> = (later.iter())
+                .map(|action| dispatch.submit(action.clone(), None))
+                .collect();
+            if refuses {
+                said.push(dispatch.submit_own(Action::OutputMute).map(drop));
+                said.push(dispatch.submit_confirmed_flow(None));
+            }
+            let queued = dispatch.sequence_running(&sequence);
+            // Before any assert: a failed one drops the dispatcher, which waits for the runner.
+            release.store(true, Ordering::Release);
+            for said in said {
+                let said = said.err().map(|e| e.to_string());
+                let want = refuses.then(|| FLOW_REOPENING.to_string());
+                assert_eq!(said, want, "{first:?} {cancel}");
+            }
+            assert_eq!(queued, !refuses);
+            if refuses {
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while dispatch.flow_reopening() {
+                    assert!(Instant::now() < deadline, "refuses after the repair ended");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                dispatch.submit(sequence.clone(), None).unwrap();
+                assert_eq!(next(), sequence);
+            } else {
+                for _ in &later {
+                    assert!(later.contains(&next()));
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(runs.try_iter().count(), 0, "nothing replays");
         }
     }
 

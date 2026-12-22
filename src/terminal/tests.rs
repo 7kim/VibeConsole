@@ -20153,6 +20153,160 @@ fn a_session_stopped_while_flow_closes_releases_keys_and_reopens_flow_once() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v9 ticket 116: Run chosen while a cancelled repair still reopens Flow: a press that needs
+/// the action worker is refused with the reason, once a wait, and never runs later; its pad
+/// shows failed, a prompt sequence and a choice knob keep their place, no second repair starts,
+/// and shortcuts work. The first press after the repair ended runs once.
+#[test]
+fn presses_while_a_cancelled_repair_reopens_flow_are_refused_and_never_run() {
+    use crate::actions::{Action, FLOW_REOPENING, Target};
+    let (dir, mut ui, _ran, [launch, down, steps, toggle]) = configure_session("flow-refuses");
+    let prompt = |file: &str| Action::Prompt {
+        file: file.into(),
+        target: Target::Focused { shift: false },
+        enter: false,
+    };
+    let sequence = vec![prompt("one"), prompt("two")];
+    let app = "/usr/share/applications/org.gnome.Calculator.desktop";
+    let knob = Control {
+        channel: 1,
+        id: 70,
+        message: crate::Message::Cc,
+        direction: 1,
+    };
+    let pad = |control, action| Mapping::new_action(control, mappings::Input::Pad, action).unwrap();
+    let launcher = Action::Application(app.into());
+    let mut launch_pad = pad(launch, launcher.clone());
+    launch_pad.status = true;
+    ui.run_mappings = vec![
+        launch_pad,
+        Mapping::new(down, "Down", "tap").unwrap(),
+        pad(steps, Action::PromptSequence(sequence.clone())),
+        pad(toggle, Action::AppToggleQuit(app.into())),
+        Mapping::new_action(
+            knob,
+            mappings::Input::Knob { step: 4 },
+            Action::Choice(sequence.clone()),
+        )
+        .unwrap(),
+    ];
+    ui.motion = crate::motion::Motion::new(&ui.run_mappings).unwrap();
+    let mut output = crate::keyboard::Output::recording(&ui.run_mappings).unwrap();
+    output.keyboard.resume();
+    ui.output = Some(output);
+    let ran: Arc<std::sync::Mutex<Vec<Action>>> = Arc::default();
+    let reopening = Arc::new(std::sync::Mutex::new(()));
+    let (log, held) = (Arc::clone(&ran), Arc::clone(&reopening));
+    ui.actions = crate::actions::Dispatcher::with(move |action, _, cancelled| {
+        log.lock().unwrap().push(action.clone());
+        if action.flow() {
+            while !cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(held.lock());
+            return Err("Flow operation cancelled".into());
+        }
+        Ok("done".into())
+    });
+    ui.terminal_run = true;
+    let clock = stop_clock(&mut ui);
+    let still_reopening = reopening.lock().unwrap();
+    ui.begin_flow(None).unwrap();
+    until(|| ui.actions.busy());
+    ui.request_flow().unwrap(); // one runs: left alone, not cancelled by the second
+    assert!(ui.dictation.pending() && !ui.actions.flow_reopening());
+    assert!(ui.notice.contains("already running"), "{}", ui.notice);
+    ui.pause(PauseCause::PauseCommand).unwrap(); // the cancel
+    resume(&mut ui); // Run
+    ui.motion.resume();
+    let press = |ui: &mut Terminal, pad| {
+        ui.handle_events(vec![
+            Event::Press(pad),
+            Event::Release(pad, crate::ReleaseType::NoteOff),
+        ])
+        .unwrap();
+    };
+
+    press(&mut ui, launch);
+    assert_eq!(ui.notice, FLOW_REOPENING);
+    assert!(ui.wanted_run && !ui.suspended, "a refusal never pauses");
+    ui.notice = "something else".into();
+    assert_eq!(ui.phases.get(&launch), Some(&Phase::Failed), "not sent");
+    for pad in [launch, steps, toggle] {
+        press(&mut ui, pad);
+    }
+    // The knob, whose first choice was sent before, rests at its second.
+    ui.motion.choice_sent(knob, 0);
+    for value in [0, 127] {
+        ui.midi_message([0xb0, 70, value]).unwrap();
+    }
+    clock.advance(Duration::from_secs(1));
+    ui.tick().unwrap();
+    assert_eq!(ui.notice, "something else", "said once a wait");
+    assert_eq!(
+        ui.positions.current(steps, &sequence),
+        Some(0),
+        "keeps its step"
+    );
+    // `vibeconsole press`: told why, twice, so the first one left nothing held.
+    let mut payload = [0; 245];
+    (payload[0x10], payload[0x24]) = (launch.channel - 1, launch.id);
+    ui.program_snapshot = Some(payload);
+    for _ in 0..2 {
+        let said = ui.press_from_socket("pad:1").unwrap_err();
+        assert_eq!(said.to_string(), FLOW_REOPENING);
+    }
+    ui.program_snapshot = None;
+    let again = ui.start_flow().unwrap_err();
+    assert_eq!(again.to_string(), FLOW_REOPENING);
+    ui.request_flow().unwrap(); // 8 System's row: an error there would pause
+    assert_eq!(ui.notice, FLOW_REOPENING);
+    assert!(ui.wanted_run, "a refused repair doesn't pause");
+    // Answer mode can't open its terminal: it doesn't half start.
+    ui.agent_places = vec![(mappings::Host::Tmux, None)];
+    ui.agent_states = vec![("asker".into(), "w1".into(), AgentState::NeedsInput)];
+    ui.script = Some(Play {
+        tmux_windows: "@1\tw1\n",
+        tmux_panes: "%7\n",
+        ..Play::default()
+    });
+    let answer = ui.answer_next().unwrap_err();
+    assert_eq!(answer.to_string(), FLOW_REOPENING);
+    assert!(ui.answer.is_none());
+    let asked = &ui.script.as_ref().unwrap().ran;
+    assert!(
+        !asked.iter().any(|r| r.contains("select-window")),
+        "{asked:?}"
+    );
+    ui.agent_states.clear();
+    ui.script = None;
+    press(&mut ui, down);
+    let key = (evdev::KeyCode::KEY_DOWN, true);
+    assert!(ui.output.as_ref().unwrap().recorded.contains(&key));
+
+    drop(still_reopening);
+    until(|| !ui.actions.busy());
+    ui.tick().unwrap();
+    assert_eq!(*ran.lock().unwrap(), [Action::Flow], "nothing replays");
+    press(&mut ui, launch);
+    until(|| ran.lock().unwrap().len() == 2);
+    // The knob still counts its first choice as sent; the refused one goes when it next
+    // moves and rests there, as a refused agent line does.
+    for value in [0, 120] {
+        ui.midi_message([0xb0, 70, value]).unwrap();
+        clock.advance(Duration::from_secs(1));
+        ui.tick().unwrap();
+    }
+    until(|| ran.lock().unwrap().len() == 3);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        *ran.lock().unwrap(),
+        [Action::Flow, launcher, prompt("two")]
+    );
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v9 ticket 92, as the service: a Flow that a cancelled repair just opened gets time to start
 /// before the automatic repair is due; one that hears by then needs none, and the note goes.
 #[test]

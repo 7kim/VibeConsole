@@ -58,8 +58,9 @@ struct Rest {
 /// What a dial asks the session to do.
 #[derive(Debug, PartialEq)]
 pub enum Dialed {
-    /// Send this choice's prompt; (zone, zone count) for the notice.
-    Send(Action, usize, usize),
+    /// Send this choice's prompt; (zone, zone count) for the notice, and its knob
+    /// (`Motion::choice_sent`).
+    Send(Action, usize, usize, Control),
     /// Atomically write `text` to `path`.
     Write(String, String),
     /// v7.9 ticket 107: type `line` and Enter into `agent`; zone of count for the notice.
@@ -271,11 +272,12 @@ impl Motion {
             let zone = rest.zone;
             rest.tried = true;
             match &dial.action {
-                Action::Choice(choices) => {
-                    dial.sent = Some(zone);
-                    dial.rest = None;
-                    out.push(Dialed::Send(choices[zone].clone(), zone, choices.len()))
-                }
+                Action::Choice(choices) => out.push(Dialed::Send(
+                    choices[zone].clone(),
+                    zone,
+                    choices.len(),
+                    dial.control,
+                )),
                 // v7.9 ticket 297: sent once the session queued it (`sent`); a refused line
                 // goes when the knob next moves beyond this rest, never by itself or on jitter.
                 Action::AgentKnob {
@@ -301,6 +303,18 @@ impl Motion {
         for dial in (self.dials.iter_mut()).filter(|d| d.says(control, agent, line, zone)) {
             dial.sent = Some(zone);
             dial.rest = dial.rest.filter(|r| r.zone != zone);
+        }
+    }
+
+    /// v9 ticket 116: the choice in `zone` of the knob on `control` was queued. One refused
+    /// isn't: the knob keeps the choice it sent before, and goes when it next moves, as an
+    /// agent knob does.
+    pub fn choice_sent(&mut self, control: Control, zone: usize) {
+        for dial in (self.dials.iter_mut())
+            .filter(|d| d.control == control && matches!(d.action, Action::Choice(_)))
+        {
+            dial.sent = Some(zone);
+            dial.rest = None;
         }
     }
 
@@ -772,8 +786,9 @@ mod tests {
         assert!(motion.settle(ms(799)).is_empty());
         assert_eq!(
             motion.settle(ms(800)),
-            [Dialed::Send(prompt("sonnet"), 0, 2)]
+            [Dialed::Send(prompt("sonnet"), 0, 2, cc(71, 1))]
         );
+        motion.choice_sent(cc(71, 1), 0);
         assert!(motion.settle(ms(5000)).is_empty());
         // Wiggle inside zone 0, and a brief visit to zone 1 that returns: nothing.
         motion.dial([0xb0, 71, 20], ms(6000));
@@ -784,8 +799,9 @@ mod tests {
         motion.dial([0xb0, 71, 100], ms(10_000));
         assert_eq!(
             motion.settle(ms(10_300)),
-            [Dialed::Send(prompt("opus"), 1, 2)]
+            [Dialed::Send(prompt("opus"), 1, 2, cc(71, 1))]
         );
+        motion.choice_sent(cc(71, 1), 1);
         // Value knob learned as decreasing: raw 127 is the low end. Unchanged values write once.
         let write = |text: &str| Dialed::Write("/tmp/vibeconsole-value".into(), text.into());
         assert_eq!(motion.dial([0xb0, 72, 127], t), [write("0.00\n")]);
