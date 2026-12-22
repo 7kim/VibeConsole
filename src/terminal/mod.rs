@@ -17085,28 +17085,29 @@ fn draft_with_ai(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Resul
 }
 /// v7.8 ticket 48: a new saved prompt `name` (checked by the caller): Write your own opens
 /// the prompt box; Draft with AI saves the reviewed draft. Esc anywhere saves nothing.
-fn write_new_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Result<()> {
+fn write_new_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Result<bool> {
     let Some((ai, single)) = authoring(ui, path, true)? else {
-        return Ok(());
+        return Ok(false);
     };
-    if !ai {
-        edit_prompt(ui, dir, name)?;
-    } else {
+    if ai {
         if !prompt_name(name) {
             return Err(PROMPT_NAME_RULE.into());
         }
-        if let Some(text) = draft_with_ai(ui, path, dir, name)? {
-            crate::actions::write_atomic(&dir.join(name), &text).map_err(stage("file I/O"))?;
-        }
+        let Some(text) = draft_with_ai(ui, path, dir, name)? else {
+            return Ok(false);
+        };
+        crate::actions::write_atomic(&dir.join(name), &text).map_err(stage("file I/O"))?;
+    } else if !edit_prompt_from(ui, dir, name, None, None)? {
+        return Ok(false);
     }
-    // v7.9 ticket 15: saved (not Esc'd), the prompt is single use or not as picked; a save
-    // that fails takes the new prompt away again, so nothing is saved partially.
+    // A failed single-use config save removes the new prompt.
     if !dir.join(name).is_file() {
-        return Ok(());
+        return Ok(false);
     }
     set_single_use(path, name, single).inspect_err(|_| {
         let _ = std::fs::remove_file(dir.join(name));
-    })
+    })?;
+    Ok(true)
 }
 /// v7.9 tickets 15, 271: prompt `name` single use or not, in one save of the config as it is
 /// now; nothing saved when it already is.
@@ -20185,7 +20186,7 @@ fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 not_saved(ui, &format!("validation: {PROMPT_NAME_RULE}"))?;
             } else {
                 match write_new_prompt(ui, path, &dir, &name) {
-                    Ok(()) => break,
+                    Ok(_) => break,
                     Err(error) => not_saved(ui, &error)?,
                 }
             }
@@ -20726,7 +20727,8 @@ fn prompt_action(
                     not_saved(ui, &"validation: a prompt with that name already exists")?;
                 } else {
                     match write_new_prompt(ui, path, &dir, &name) {
-                        Ok(()) => break name,
+                        Ok(true) => break name,
+                        Ok(false) => continue 'files,
                         Err(error) => not_saved(ui, &error)?,
                     }
                 }
