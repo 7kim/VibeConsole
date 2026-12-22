@@ -746,8 +746,11 @@ pub fn orca_live_sessions(text: &str) -> Option<Vec<OrcaSession>> {
             return None;
         }
         for agent in agents {
-            if !agent["hasLivePty"].as_bool()? {
-                continue;
+            // v9 ticket 96: null (a bot's chat) or no field is an agent without a terminal.
+            match &agent["hasLivePty"] {
+                serde_json::Value::Bool(true) => {}
+                serde_json::Value::Bool(false) | serde_json::Value::Null => continue,
+                _ => return None,
             }
             let kind = agent["agentType"].as_str()?;
             let pane = agent["paneKey"].as_str()?;
@@ -2636,6 +2639,34 @@ mod tests {
         }
         assert_eq!(last_session_in(&dir, "../x"), None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 96: Orca reports a bot's chat with `hasLivePty` null (recorded 22 Dec 2026,
+    /// names and ids replaced); it is no terminal, and it never hides the terminal agents.
+    #[test]
+    fn an_orca_bot_chat_never_hides_the_terminal_agents() {
+        let reply = |chat: &str| {
+            format!(
+                r#"{{"ok":true,"result":{{"hostScope":{{"hostIds":["local"]}},"worktrees":[
+                {{"workspaceKind":"folder-workspace","hostId":"local","path":"/home/u/.orca/bots/one","repo":"Bots","unverifiableTerminalCount":0,"agents":[
+                    {{"agentType":"claude","paneKey":"structured-agent-session-1:2","state":"done"{chat}}}]}},
+                {{"workspaceKind":"git","hostId":"local","path":"/work/app","repo":"app","unverifiableTerminalCount":0,"agents":[
+                    {{"agentType":"claude","paneKey":"tab:leaf","state":"working","hasLivePty":true}}]}},
+                {{"workspaceKind":"folder-workspace","hostId":"local","path":"/home/u/.orca/bots/two","repo":"Bots","unverifiableTerminalCount":0,"agents":[
+                    {{"agentType":"codex","paneKey":"structured-agent-session-3:4","state":"done"{chat}}}]}}]}}}}"#
+            )
+        };
+        for chat in [r#","hasLivePty":null"#, "", r#","hasLivePty":false"#] {
+            let live = orca_live_sessions(&reply(chat)).unwrap_or_else(|| panic!("{chat}"));
+            assert_eq!(live.len(), 1, "{chat}");
+            assert_eq!(
+                (&*live[0].pane, &*live[0].workspace),
+                ("tab:leaf", "/work/app")
+            );
+        }
+        // A value Orca never sends is a broken reply, not a missing terminal.
+        assert!(orca_live_sessions(&reply(r#","hasLivePty":"yes""#)).is_none());
+        assert!(orca_live_sessions(r#"{"ok":true,"result":{}}"#).is_none());
     }
     /// v7.9 ticket 268: an Orca agent's hook event (its pane in ORCA_AGENT_PANE) leaves its
     /// session id findable by that pane and program, the latest event's when several; an
