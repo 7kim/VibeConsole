@@ -27772,7 +27772,7 @@ fn prompt_box_writes_reopens_cancels_and_opens_the_editor() {
     // Reopen with Edit: the saved text; Z typed, then Esc.
     keys.extend([Enter, Down, Enter, Character(b'Z'), Escape]);
     // Edit again: ! typed, Ctrl+E opens the editor on that draft, Ctrl+S keeps its text.
-    keys.extend([Enter, Down, Enter, Character(b'!'), CtrlE, CtrlS, Escape]);
+    keys.extend([Down, Enter, Character(b'!'), CtrlE, CtrlS, Escape]);
     let mut ui = Script {
         keys: keys.into(),
         ..Default::default()
@@ -28608,11 +28608,22 @@ fn single_use_switches_on_a_prompts_edit_page() {
     assert_eq!(text(), "Plan it.\n!");
     assert_eq!(once(), ["plan"]);
 
-    // Esc: neither the text nor the flag changes.
-    ui.keys = [&edit[..], &[Character(b'?'), CtrlT, Escape, Escape]]
+    // Esc returns to the prompt actions and saves neither the text nor the flag.
+    ui.screens.clear();
+    ui.keys = [&edit[..], &[Character(b'?'), CtrlT, Escape, Escape, Escape]]
         .concat()
         .into();
     prompts_menu(&mut ui, &path).unwrap();
+    assert!(
+        ui.screens
+            .iter()
+            .rev()
+            .nth(1)
+            .is_some_and(|screen| screen.contains("Prompt plan")
+                && screen.contains("> Read")
+                && screen.contains("Delete")),
+        "Escape should return to the prompt's action menu"
+    );
     assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
     assert!(
         page(&ui, 1).contains("Single use · off"),
@@ -33206,6 +33217,25 @@ fn prompt_categories_are_made_renamed_reordered_and_deleted_keeping_prompts_and_
         categories(),
         named(&[("Commands", &["b"]), ("Flows", &["a"])])
     );
+
+    let before = config_folder(&path);
+    for cancel in [Enter, Escape] {
+        let mut keys = open.clone();
+        keys.extend([Down, Enter, Down, Down, Down, Enter, cancel]);
+        keys.extend([Escape, Escape, Escape]);
+        let ui = run(keys);
+        let confirmation = ui
+            .screens
+            .iter()
+            .rposition(|s| s.contains("Delete category Flows?"))
+            .unwrap();
+        let restored = &ui.screens[confirmation + 1];
+        assert!(
+            restored.contains("Category Flows (1 prompts)") && restored.contains("Move up"),
+            "{restored}"
+        );
+        assert_unchanged(&config_folder(&path), &before, "the config folder");
+    }
 
     // Delete Flows: a goes back to Saved prompts, no file or pad goes.
     let mut keys = open.clone();
