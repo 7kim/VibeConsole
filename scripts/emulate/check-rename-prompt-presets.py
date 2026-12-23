@@ -8,7 +8,7 @@ Run: uv run scripts/emulate/check-rename-prompt-presets.py
 Checks: the question lists the presets that use the prompt and the one that can't be read; Cancel
 changes nothing; Rename updates the config, a whole-setup preset and a one-program preset, and
 leaves the others' bytes; Undo takes all of it back and Undo again makes it once more (ticket
-130); a renamed preset loads. Emulated and isolated (drive.py).
+130), and says so on screen while the Akai runs; a renamed preset loads. Emulated and isolated (drive.py).
 """
 import json
 from pathlib import Path
@@ -85,7 +85,8 @@ def main():
             d.pick("Undo last change")
             d.wait("they are: Broken", since=since)  # it wraps
             d.pick("Back")
-            time.sleep(0.5)
+            time.sleep(1)
+            assert any(r.startswith("Undone: ") for r in d.screen()), "\n".join(d.screen())
             names = [p for p in ("review", "review2") if (prompts / p).exists()]
             return read(), names
 

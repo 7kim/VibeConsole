@@ -26420,6 +26420,8 @@ fn dispatch_menu(
             });
             match note {
                 Ok(Some(note)) => ui.notice = note,
+                // An old message, or a control's pressed there, isn't this command's.
+                Ok(None) if was_running && ui.context_verified => ui.notice.clear(),
                 Ok(None) => {}
                 Err(error) => ui.notice = stage(Stage::Validation)(error).to_string(),
             }
@@ -26488,7 +26490,13 @@ fn dispatch_menu(
     let result = result.and(followed).and_then(|()| {
         // Paused in the command's screens (View + Menu): it stays paused.
         if ui.context_verified && was_running && ui.wanted_run && resumes {
+            // Undo, History and Reload say what they did once their screens are closed, so it
+            // stays through the resume. A message from another command's screens ends here.
+            let said = ui.notice.clone();
             ui.run_mode(&ui.context_mappings(current), false)?;
+            if matches!(command, 23..=25) && ui.notice.is_empty() {
+                ui.notice = said;
+            }
         } else if command == SETTING + 18 && was_running {
             ui.reload_keyboard()?;
         } else if refresh_idle_after_menu(command, was_running, ui.context_verified) {

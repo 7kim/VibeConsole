@@ -33072,6 +33072,38 @@ fn configure_refuses_a_save_over_an_outside_change() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// What a menu command says stays on screen while the run it interrupted resumes: Undo's
+/// "Undone: …" was gone before it was ever drawn.
+#[test]
+fn a_menu_commands_message_outlives_the_resume() {
+    let (dir, mut ui, _ran, _) = configure_session("undo-message");
+    let path = dir.join("mappings.tsv");
+    let mut config = mappings::load_config(&path).unwrap();
+    config.mappings.pop();
+    mappings::save_config(&path, &config).unwrap();
+    let mut current = config.mappings;
+    ui.run_mappings = ui.context_mappings(&current);
+    ui.context_verified = true;
+    ui.wanted_run = true;
+    let (input, _midi) = midi::Input::fake();
+    ui.input = Some(input);
+    dispatch_menu(&mut ui, &path, &mut current, 23).unwrap();
+    assert!(ui.wanted_run && !ui.suspended, "{}", ui.error);
+    assert!(ui.notice.starts_with("Undone:"), "{:?}", ui.notice);
+    // The next command's own message takes its place.
+    dispatch_menu(&mut ui, &path, &mut current, 25).unwrap();
+    assert!(ui.notice.starts_with("Reloaded "), "{:?}", ui.notice);
+    // History left with Esc says nothing, and an old message doesn't come back.
+    ui.notice = "Answering claude".into();
+    ui.script = Some(Play {
+        steps: [Step::Key(Key::Escape)].into(),
+        ..Play::default()
+    });
+    dispatch_menu(&mut ui, &path, &mut current, 24).unwrap();
+    assert_eq!(ui.notice, "");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.9 ticket 173 (174): after a menu command, the session resumes on what that command
 /// saved (a preset loaded in Settings, Undo, a renamed Xbox program), never with
 /// "changed outside this session"; a change another process made while Settings was open
