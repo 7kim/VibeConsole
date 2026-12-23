@@ -14,7 +14,7 @@ const MAX_DELAY_MS: f64 = 1000.0;
 /// A gap this many times the median counts as a lost report (or a stick that stood still).
 const GAP_FACTOR: f64 = 4.0;
 
-pub const CLOCK_CHANGED: &str = "clock changed, not measured";
+pub const CLOCK_CHANGED: &str = "wrong time stamp, not measured";
 
 pub fn band(ms: f64, dropped: bool) -> &'static str {
     if dropped || ms > RED_ABOVE_MS {

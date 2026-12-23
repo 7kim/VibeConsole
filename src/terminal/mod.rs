@@ -855,7 +855,6 @@ struct Terminal {
     /// v7.9 ticket 27: buttons with a hold or double-tap deciding which.
     taps: crate::gamepad::Taps,
     button_combos: crate::gamepad::ButtonCombos,
-    gamepad_read_through: Option<Instant>,
     /// The time taps, holds and double-tap waits (Xbox buttons and pads), the Xbox button's
     /// lock and cycle, and View/Menu program picks are decided by: the system clock, or a
     /// test's stopped clock.
@@ -2429,7 +2428,6 @@ impl Terminal {
             guide: crate::gamepad::Guide::default(),
             taps: crate::gamepad::Taps::default(),
             button_combos: crate::gamepad::ButtonCombos::default(),
-            gamepad_read_through: None,
             clock: crate::gamepad::Clock::default(),
             tap_times: (400, 300),
             speaker: Speaker::default(),
@@ -8381,6 +8379,7 @@ impl Terminal {
             None => self.output = Some(crate::keyboard::Output::new(&layout)?),
         }
         if let Some(pad) = &mut self.gamepad {
+            self.button_combos.cancel_at(self.clock.now());
             pad.set_hard_triggers(&layout);
             pad.cancel_pulls_and_gestures();
         }
@@ -10519,18 +10518,21 @@ impl Terminal {
                 false => Ok(()),
             };
         }
-        // v7.8 ticket 26: on Detect, a button's delay from the kernel's stamp to now (both
-        // the realtime clock; a jump shows as not measured).
+        // v7.8 ticket 26: on Detect, a button's delay from the kernel's stamp to now (a wrong
+        // stamp shows as not measured).
         if let (Some(_), crate::gamepad::Change::Event(Event::Press(control))) =
             (&self.speed, &change)
             && let Some(stamp) =
                 (self.gamepad.as_mut()).and_then(|p| p.button_reported_at.remove(control))
         {
-            let us = |t: std::time::SystemTime| {
-                t.duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_micros() as u64)
-            };
-            let delay = crate::speed::delay_ms(us(std::time::SystemTime::now()), us(stamp));
+            let delay = stamp.and_then(|stamp| {
+                let us = self
+                    .clock
+                    .now()
+                    .saturating_duration_since(stamp)
+                    .as_micros();
+                crate::speed::delay_ms(us as u64, 0)
+            });
             self.speed_press(true, control.label(), delay);
         }
         if let crate::gamepad::Change::Event(event) | crate::gamepad::Change::TriggerAction(event) =
@@ -10549,15 +10551,6 @@ impl Terminal {
             if self.xbox_learn.is_some() {
                 let now = self.clock.now();
                 let at = self.xbox_report_time(event, now);
-                // An edge first seen after an empty drain can have a driver timestamp older than it.
-                let at = if self
-                    .gamepad_read_through
-                    .is_some_and(|drained| at < drained)
-                {
-                    now
-                } else {
-                    at
-                };
                 let window = Duration::from_millis(self.combo_time().into());
                 if let (Some(learn), Some(pad)) = (&mut self.xbox_learn, &self.gamepad) {
                     learn.event(event, at, window, &pad.tuning.layers);
@@ -10684,18 +10677,6 @@ impl Terminal {
             Vec::new()
         };
         let at = self.xbox_report_time(&event, now);
-        // Drivers can report an edge with a timestamp older than a drain that saw no
-        // such edge. Keep buffered reports in order without backdating a newly seen one.
-        let at = if self
-            .button_combos
-            .cleared_at()
-            .is_none_or(|cleared| at >= cleared)
-        {
-            self.gamepad_read_through
-                .map_or(at, |drained| at.max(drained))
-        } else {
-            at
-        };
         let events = self
             .button_combos
             .event(event, at, self.combo_time(), &combos);
@@ -10703,7 +10684,6 @@ impl Terminal {
     }
 
     fn xbox_report_time(&mut self, event: &Event, now: Instant) -> Instant {
-        let wall = self.clock.wall();
         // Compare report times even if the press and release edges were buffered.
         match event {
             Event::Press(button) | Event::Release(button, _)
@@ -10711,9 +10691,7 @@ impl Terminal {
             {
                 self.gamepad
                     .as_mut()
-                    .and_then(|pad| pad.button_reported_at.remove(button))
-                    .and_then(|stamp| wall.duration_since(stamp).ok())
-                    .and_then(|age| now.checked_sub(age))
+                    .and_then(|pad| pad.button_reported_at.remove(button)?)
                     .unwrap_or(now)
             }
             _ => now,
@@ -11124,7 +11102,6 @@ impl Terminal {
         {
             self.xbox_change(change)?;
         }
-        self.gamepad_read_through = Some(gamepad_polled_at);
         let connected = self
             .gamepad
             .as_ref()
@@ -11369,6 +11346,7 @@ Changing musical settings while running is unsupported.",
         }
         let xbox = self.xbox_layout_in(&config);
         if let Some(pad) = &mut self.gamepad {
+            self.button_combos.cancel_at(self.clock.now());
             pad.set_hard_triggers(&xbox);
             pad.cancel_pulls_and_gestures();
         }

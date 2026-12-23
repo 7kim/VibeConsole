@@ -395,7 +395,10 @@ impl ButtonCombos {
                     return Vec::new();
                 }
                 if let Some(wait) = self.waiting.get_mut(&button) {
-                    wait.released.get_or_insert((event, now));
+                    // Never before its press, whose time is when it was read if its stamp was
+                    // wrong: `tick` puts them in order of time.
+                    let at = now.max(wait.since);
+                    wait.released.get_or_insert((event, at));
                     return Vec::new();
                 }
                 vec![(event, now)]
@@ -3277,13 +3280,11 @@ pub struct Pad {
     pub tuning: crate::mappings::Tuning,
     hard_triggers: [bool; 2],
     pulls: [TriggerPull; 2],
-    trigger_transition: std::time::SystemTime,
+    trigger_transition: std::time::Instant,
     /// v9 ticket 118: when a poll last found no report waiting; a later report is no older.
     /// Its kernel stamp can be: gilrs writes the rumble state every 50 ms, and the kernel may
     /// give the next report such a write's time (`input_event_dispose` keeps it until a SYN).
-    /// Trigger pulls and recordings use it; button combos correct their stamps themselves
-    /// (`gamepad_read_through`).
-    nothing_waited: std::time::SystemTime,
+    nothing_waited: std::time::Instant,
     buffered_event: Option<gilrs::Event>,
     pending: std::vec::IntoIter<Change>,
     /// v7 ticket 76: stick gestures, timed from `opened`.
@@ -3292,9 +3293,10 @@ pub struct Pad {
     /// v9 ticket 118: trigger pulls and stick gestures take their time from here, and the
     /// stand-in stamps its reports with it: the session's own [`Clock`].
     pub time: Clock,
-    /// The kernel report time for the last edge of each button. Detect takes press times,
+    /// The kernel report time for the last edge of each button, None when it was wrong
+    /// (`nothing_waited`). Detect takes press times,
     /// and combo decisions also use release times when replaying a solo gesture.
-    pub button_reported_at: std::collections::HashMap<Control, std::time::SystemTime>,
+    pub button_reported_at: std::collections::HashMap<Control, Option<std::time::Instant>>,
     /// v7.8 ticket 26: while Detect's speed test runs (Some), each right-stick report's stamp,
     /// read before gilrs's filters drop small moves.
     pub reports: Option<Vec<std::time::SystemTime>>,
@@ -3334,8 +3336,8 @@ impl Pad {
             tuning: crate::mappings::Tuning::default(),
             hard_triggers: [false; 2],
             pulls: Default::default(),
-            trigger_transition: std::time::SystemTime::now(),
-            nothing_waited: std::time::UNIX_EPOCH,
+            trigger_transition: std::time::Instant::now(),
+            nothing_waited: std::time::Instant::now(),
             buffered_event: None,
             pending: Vec::new().into_iter(),
             gestures: Gestures::default(),
@@ -3413,6 +3415,13 @@ impl Pad {
         };
         self.queued.as_mut().expect("a stand-in").push_back(input);
     }
+    /// The stand-in's newest report gets a stamp `by` older than now, as a report read late or
+    /// one the kernel stamped wrong (`Pad::nothing_waited`).
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn stand_in_older(&mut self, by: std::time::Duration) {
+        let queued = self.queued.as_mut().expect("a stand-in");
+        queued.back_mut().expect("a queued report").time -= by;
+    }
     /// v7.9 ticket 18: the key Share also sends to the desktop (Record or F12); None when no
     /// Share input was found. The stand-in is a USB controller.
     pub fn share_key(&self) -> Option<&'static str> {
@@ -3443,9 +3452,7 @@ impl Pad {
     }
     /// A transition: a trigger pull or stick gesture in progress fires nothing, now or later.
     pub fn cancel_pulls_and_gestures(&mut self) {
-        self.trigger_transition = self.time.wall();
-        // The computer's time can step back: a report from before this never counts as newer.
-        self.nothing_waited = self.nothing_waited.min(self.trigger_transition);
+        self.trigger_transition = self.time.now();
         self.pulls.iter_mut().for_each(TriggerPull::cancel);
         self.gestures.cancel();
         self.pending = Vec::new().into_iter();
@@ -3591,18 +3598,23 @@ impl Pad {
 
     fn poll_changes(&mut self, selecting_program: bool) -> Vec<Change> {
         let mut changes = Vec::new();
-        let began = self.time.wall();
+        let began = self.time.now();
         while changes.is_empty() {
             let Some(event) = self.next_input() else {
                 self.nothing_waited = began;
                 break;
             };
-            let reported = event.time.max(self.nothing_waited);
+            let read = self.time.now();
+            // None: a wrong stamp, or the computer's clock was changed since.
+            let stamped = (self.time.wall().duration_since(event.time).ok())
+                .and_then(|age| read.checked_sub(age))
+                .filter(|at| *at >= self.nothing_waited);
+            let reported = stamped.unwrap_or(self.nothing_waited);
             if let Some((control, value)) = event.raw.recorded() {
                 // Timed as `poll` times it: gestures when read, the rest when reported.
                 let age = match event.raw {
                     Raw::Motion(Motion::Axis(..)) => std::time::Duration::ZERO,
-                    _ => (self.time.wall().duration_since(reported)).unwrap_or_default(),
+                    _ => read.saturating_duration_since(reported),
                 };
                 crate::replay::xbox(control, value, age);
             }
@@ -3627,20 +3639,16 @@ impl Pad {
                             changes.extend(self.pulls[side].release(control));
                         } else if reported > self.trigger_transition {
                             // Use report time so a full pull buffered in one poll keeps its timing.
-                            let age = (self.time.wall())
-                                .duration_since(reported)
-                                .unwrap_or_default();
-                            let now = self.time.now() - age.min(self.open_for());
                             let hard = self.hard_triggers[side] && !selecting_program;
                             let pull = &mut self.pulls[side];
                             changes.extend(match physical.first() {
                                 Some(Change::Event(Event::Press(_))) => pull.start(
                                     control,
                                     value,
-                                    now,
+                                    reported,
                                     self.tuning.hard_point.filter(|_| hard),
                                 ),
-                                _ => pull.update(control, value, now),
+                                _ => pull.update(control, value, reported),
                             });
                         }
                         // Older reports still update travel and the release latch above.
@@ -3685,7 +3693,12 @@ impl Pad {
                     self.press_serial = self.press_serial.wrapping_add(1);
                 }
                 if let Change::Event(Event::Press(control) | Event::Release(control, _)) = made {
-                    self.button_reported_at.insert(*control, event.time);
+                    // A wrong stamp is none at all: its readers take "now", and Detect measures
+                    // nothing. One that may be from before a transition stays, so it's dropped.
+                    // ponytail: the true time is unknown, so two buttons 80 ms apart, read in
+                    // one go with the first stamp wrong, count as together.
+                    let old = Some(reported).filter(|at| *at <= self.trigger_transition);
+                    self.button_reported_at.insert(*control, stamped.or(old));
                 }
             }
         }
@@ -4624,37 +4637,30 @@ mod tests {
         assert_eq!(*sent.borrow(), [(Key::KEY_ENTER, true)]);
     }
 
-    /// v9 ticket 118: the computer's time stepping back (a stopped clock that starts over) while
-    /// a trigger is held still lets go of its key, and a report queued before a transition
-    /// still fires nothing after it.
+    /// v9 ticket 118: the computer's time stepping back (reports then have later stamps than
+    /// now) while a trigger is held still lets go of its key, and a report queued before a
+    /// transition still fires nothing after it.
     #[test]
     fn a_clock_that_steps_back_neither_sticks_a_trigger_nor_replays_one() {
         let seconds = std::time::Duration::from_secs;
-        let early = Clock::stopped();
         let mut pad = Pad::stand_in();
         let rt = Control::button(7);
         let push = |pad: &mut Pad, value| {
             let button = gilrs::Button::RightTrigger2;
             pad.stand_in_push(Raw::Motion(Motion::Trigger(button, value)));
+            pad.queued.as_mut().unwrap().back_mut().unwrap().time += seconds(60);
         };
-        let late = || {
-            let clock = Clock::stopped();
-            clock.advance(seconds(60));
-            clock
-        };
-        pad.time = late();
+        pad.time = Clock::stopped();
         pad.cancel_pulls_and_gestures();
         pad.time.advance(seconds(1));
+        assert_eq!(pad.poll(false), None);
         push(&mut pad, 0.6);
         assert_eq!(pad.poll(false), Some(Change::Event(Event::Press(rt))));
-        pad.time = early.clone();
         push(&mut pad, 0.0);
         let up = Change::Event(Event::Release(rt, ReleaseType::ButtonUp));
         assert_eq!(pad.poll(false), Some(up));
 
-        pad.time = late();
         assert_eq!(pad.poll(false), None);
-        pad.time = early;
         push(&mut pad, 0.6);
         pad.time.advance(seconds(1));
         pad.cancel_pulls_and_gestures();
@@ -4674,8 +4680,7 @@ mod tests {
                 gilrs::Button::RightTrigger2,
                 value,
             )));
-            pad.queued.as_mut().unwrap().back_mut().unwrap().time -=
-                std::time::Duration::from_millis(late);
+            pad.stand_in_older(std::time::Duration::from_millis(late));
             pad.poll(false)
         };
         pad.time.advance(std::time::Duration::from_millis(5));

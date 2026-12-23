@@ -8,8 +8,8 @@ Run: uv run scripts/emulate/check-xbox-combo-learn.py (VIBECONSOLE_BINARY=… fo
 Checks, in drive.py's sandbox (--emulated, bwrap; both emulators; keys go to output.log, nothing
 reaches the desktop): 2 Mappings › /configure › Learn an Xbox button, X and Y pressed together and
 released: the review says "Observed Xbox combo: X + Y". Use observed control › Layer 1 › Keyboard
-shortcut F9, one tap, Pressed, Save and finish. In Live: X+Y and Y+X each type F9 once; X and Y
-tapped apart never type F9. (The first X+Y right after /configure is only reported.)
+shortcut F9, one tap, Pressed, Save and finish. In Live: X+Y, the first one after /configure too,
+and Y+X each type F9 once; X and Y tapped apart never type F9 (v9 ticket 126).
 """
 from pathlib import Path
 import json
@@ -66,11 +66,8 @@ def main():
         print("ok: saved:", json.dumps(combos[0])[:200])
         d.type("1")
         time.sleep(1)
-        # The first press after leaving /configure (a transition) is reported, not asserted:
-        # on 15 Dec it typed only Y's Tab.
-        first = d.keys_during(lambda: both(d, "X", "Y"), settle=1.0)
-        print("   first X+Y after /configure:", first)
-        for first, second in (("X", "Y"), ("Y", "X")):
+        # The first pair is also the first press after leaving /configure (a transition).
+        for first, second in (("X", "Y"), ("X", "Y"), ("Y", "X")):
             keys = d.keys_during(lambda: both(d, first, second), settle=1.0)
             assert f9(keys) == 1, (first, second, keys)
             print(f"ok: {first} then {second} together: F9 once")

@@ -9396,6 +9396,121 @@ fn xbox_combo_keyboard_output_waits_cancels_and_releases() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v9 ticket 126: the kernel can stamp the first press after a quiet spell with an older rumble
+/// write's time. With its partner 5 ms later it is still one combo, also after a slow screen
+/// draw and as the first press after a transition. Two buttons 80 ms apart, read together,
+/// fire alone; a press queued before a transition fires nothing, whatever its stamp.
+#[test]
+fn a_combo_whose_first_press_has_an_old_stamp_fires_once() {
+    use vibeconsole_core::key::Key as K;
+    let (dir, mut ui, _ran, _) = configure_session("old-stamp-combo");
+    let path = dir.join("mappings.tsv");
+    let (x, y) = (Control::button(2), Control::button(3));
+    let combo = crate::gamepad::button_combo(x, y).unwrap();
+    let mut config = mappings::load_config(&path).unwrap();
+    for (button, key, behavior) in [(x, "F5", "hold"), (y, "F6", "tap"), (combo, "F7", "tap")] {
+        let mut mapping = Mapping::new(button, key, behavior).unwrap();
+        mapping.context = mappings::Context::xbox(1, 1);
+        config.mappings.push(mapping);
+    }
+    mappings::save_config(&path, &config).unwrap();
+    stand_in(&mut ui);
+    let clock = stop_clock(&mut ui);
+    let later = |ui: &mut Terminal, ms| {
+        clock.advance(Duration::from_millis(ms));
+        ui.tick().unwrap();
+    };
+    // Queues a press or release whose stamp is `old` ms before now.
+    let edge = |ui: &mut Terminal, button, down, old| {
+        let pad = ui.gamepad.as_mut().unwrap();
+        pad.stand_in_button(button, down);
+        pad.stand_in_older(Duration::from_millis(old));
+    };
+    let let_go = |ui: &mut Terminal| {
+        edge(ui, x, false, 0);
+        edge(ui, y, false, 0);
+        later(ui, 200);
+        let sent = &mut ui.output.as_mut().unwrap().recorded;
+        std::mem::take(sent)
+            .into_iter()
+            .filter_map(|(key, down)| down.then_some(key))
+            .collect::<Vec<_>>()
+    };
+    later(&mut ui, 10_000);
+
+    // The draw takes 60 ms: X comes at its end, Y 5 ms later.
+    for together in [true, false] {
+        clock.advance(Duration::from_millis(60));
+        edge(&mut ui, x, true, 800);
+        if !together {
+            ui.tick().unwrap();
+        }
+        clock.advance(Duration::from_millis(5));
+        edge(&mut ui, y, true, 0);
+        ui.tick().unwrap();
+        assert_eq!(let_go(&mut ui), [K::KEY_F7], "read together: {together}");
+    }
+
+    // A quick tap read in one go, only its press stamped wrong: its Hold key is let go.
+    clock.advance(Duration::from_millis(60));
+    edge(&mut ui, x, true, 800);
+    edge(&mut ui, x, false, 10);
+    ui.tick().unwrap();
+    later(&mut ui, 60);
+    let sent = std::mem::take(&mut ui.output.as_mut().unwrap().recorded);
+    assert_eq!(sent, [(K::KEY_F5, true), (K::KEY_F5, false)], "a quick tap");
+
+    // The first press after a transition, stamped before it.
+    ui.reload_keyboard().unwrap();
+    later(&mut ui, 1000);
+    clock.advance(Duration::from_millis(20));
+    edge(&mut ui, x, true, 5000);
+    ui.tick().unwrap();
+    clock.advance(Duration::from_millis(5));
+    edge(&mut ui, y, true, 0);
+    ui.tick().unwrap();
+    assert_eq!(let_go(&mut ui), [K::KEY_F7], "first after a transition");
+
+    clock.advance(Duration::from_millis(100));
+    edge(&mut ui, x, true, 80);
+    edge(&mut ui, y, true, 0);
+    ui.tick().unwrap();
+    assert_eq!(let_go(&mut ui), [K::KEY_F5, K::KEY_F6], "80 ms apart");
+
+    let mut current = config.mappings.clone();
+    for (old, case) in [0, 5000]
+        .into_iter()
+        .flat_map(|old| ["pause", "resume", "configure"].map(|case| (old, case)))
+    {
+        clock.advance(Duration::from_millis(20));
+        if case != "pause" {
+            ui.pause(PauseCause::PauseCommand).unwrap();
+            later(&mut ui, 20);
+        }
+        edge(&mut ui, x, true, old);
+        clock.advance(Duration::from_millis(5));
+        match case {
+            "pause" => ui.pause(PauseCause::PauseCommand).unwrap(),
+            "resume" => {
+                ui.suspended = false; // as Resume does, before its reconnect
+                ui.prepare_connection().unwrap();
+            }
+            _ => {
+                ui.script = Some(Play {
+                    steps: [Step::Key(Key::Escape)].into(),
+                    ..Play::default()
+                });
+                ui.configure(&path, &mut current).unwrap();
+                ui.script = None;
+            }
+        }
+        resume(&mut ui);
+        later(&mut ui, 20);
+        assert_eq!(let_go(&mut ui), [], "queued before {case}, {old} ms old");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_combo_window_preserves_a_solo_double_tap_near_its_deadline() {
     use crate::gamepad::{Press, button_combo, with_press};
@@ -33502,7 +33617,7 @@ fn detect_shows_link_last_press_speed_test_and_kept_results() {
         "  Last press  A · handled 12 ms after the computer got it",
         "  Speed test  T: move the right stick for 3 s",
         "  Link        USB 12 Mb/s · polled every 1ms",
-        "  Last press  Pad 1 · clock changed, not measured",
+        "  Last press  Pad 1 · wrong time stamp, not measured",
         "Measured inside this computer.",
     ] {
         assert!(screen.contains(line), "{line:?} missing:\n{screen}");
@@ -34401,7 +34516,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 26651;
+    const TERMINAL_LINES: usize = 26629;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`.
     const HOST_USES: usize = 78;
