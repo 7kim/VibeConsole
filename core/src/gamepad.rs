@@ -3614,13 +3614,20 @@ impl Pad {
                 .and_then(|age| read.checked_sub(age))
                 .filter(|at| *at >= self.nothing_waited);
             let reported = stamped.unwrap_or(self.nothing_waited);
+            // A button's wrong stamp is none at all: its readers take "now", and Detect measures
+            // nothing. One that may be from before a transition stays, so it's dropped.
+            // ponytail: the true time is unknown, so two buttons 80 ms apart, read in
+            // one go with the first stamp wrong, count as together.
+            let button_at = stamped.or(Some(reported).filter(|at| *at <= self.trigger_transition));
             if let Some((control, value)) = event.raw.recorded() {
-                // Timed as `poll` times it: gestures when read, the rest when reported.
-                let age = match event.raw {
-                    Raw::Motion(Motion::Axis(..)) => std::time::Duration::ZERO,
-                    _ => read.saturating_duration_since(reported),
+                // Timed as `poll` times it: gestures when read, triggers when reported, buttons
+                // as a combo takes them (v9 ticket 127).
+                let at = match event.raw {
+                    Raw::Motion(Motion::Axis(..)) => read,
+                    Raw::Motion(Motion::Trigger(..)) => reported,
+                    Raw::Kind(_) => button_at.unwrap_or(read),
                 };
-                crate::replay::xbox(control, value, age);
+                crate::replay::xbox(control, value, read.saturating_duration_since(at));
             }
             let kind = match event.raw {
                 Raw::Kind(kind) => kind,
@@ -3697,12 +3704,7 @@ impl Pad {
                     self.press_serial = self.press_serial.wrapping_add(1);
                 }
                 if let Change::Event(Event::Press(control) | Event::Release(control, _)) = made {
-                    // A wrong stamp is none at all: its readers take "now", and Detect measures
-                    // nothing. One that may be from before a transition stays, so it's dropped.
-                    // ponytail: the true time is unknown, so two buttons 80 ms apart, read in
-                    // one go with the first stamp wrong, count as together.
-                    let old = Some(reported).filter(|at| *at <= self.trigger_transition);
-                    self.button_reported_at.insert(*control, stamped.or(old));
+                    self.button_reported_at.insert(*control, button_at);
                 }
             }
         }

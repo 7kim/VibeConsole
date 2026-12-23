@@ -43,8 +43,8 @@ pub fn midi(message: [u8; 3]) {
 }
 
 /// One Xbox input: a button or Share (1 down, 0 up), a trigger or stick axis (its position),
-/// or `connected` (1 or 0). `age` is how long ago it was reported, so reports read together
-/// keep their timing.
+/// or `connected` (1 or 0). `age` is how long before now the session counts it: reports read
+/// together keep their timing, and one with a wrong stamp counts as now.
 pub fn xbox(control: String, value: f32, age: Duration) {
     record("xbox", control, f64::from(value).into(), age);
 }

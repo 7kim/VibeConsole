@@ -34680,6 +34680,8 @@ fn main_menus_look_as_stored() {
 /// config files it ran with. A step that changes a result on purpose says so and runs
 /// `REPLAY_UPDATE=1 cargo test recorded_sessions`. Not replayed: menus, Akai program changes,
 /// and a trigger held through a pause, resume or reconnect (the drain reads it unrecorded).
+/// Of inputs the session read in one go, a line earlier than the one before it replays at that
+/// one's time, and a press from before a program change in the same read can still fire.
 #[test]
 fn recorded_sessions_replay_to_their_stored_result() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/replay");

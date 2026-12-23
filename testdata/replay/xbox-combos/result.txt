@@ -1,0 +1,9 @@
+key KEY_F9 down
+key KEY_F9 up
+key KEY_F9 down
+key KEY_F9 up
+key KEY_BACKSPACE down
+key KEY_TAB down
+key KEY_BACKSPACE up
+key KEY_TAB up
+light on
