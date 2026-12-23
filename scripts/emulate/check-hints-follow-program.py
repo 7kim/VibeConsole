@@ -12,6 +12,9 @@ status refresh) says "Ⓧ Back"; View + LT picks Program 2, and the first screen
 already says "Ⓑ / Ⓨ Back". Then, in a second run, a profile change: the focus probe (gdbus, recorded
 in tools.log) is answered from answers.tsv, first with no app, then with Text Editor, whose profile
 "Editor" saves Program 1's Y as Escape; the first screen naming Editor already says "Ⓑ / Ⓨ Back".
+v9 ticket 129, in a third run: X sends Period and the check types the "." the desktop would bring back;
+with the US layout (gsettings, answered from answers.tsv) the Xbox hints stay, and a "," typed after the
+next press brings the keyboard's.
 """
 import json
 from pathlib import Path
@@ -68,6 +71,7 @@ def main():
         assert "Ⓑ / Ⓨ Back" in first, first
         print("ok: the hint line changed on the same screen as the program")
     profile()
+    punctuation()
 
 
 def profile():
@@ -90,6 +94,30 @@ def profile():
         print(f"first screen with profile Editor (after {took * 1000:.0f} ms):", first)
         assert "Ⓑ / Ⓨ Back" in first, first
         print("ok: the hint line changed on the same screen as the profile")
+
+
+def punctuation():
+    layout = json.dumps(["gsettings", "get", "org.gnome.desktop.input-sources", "sources"])
+    with Drive(akai=True, xbox=True, mappings=[mapping(PROGRAM_1, "X", "button", 1, X, "Period", "tap")],
+               size=(160, 40)) as d:
+        (d.run.dir / "answers.tsv").write_text(f"{layout}\t[('xkb', 'us')]\n")
+        d.wait("RUNNING", 20)
+        layouts = lambda: sum('"gsettings", "get"' in t for t in d.run.recorded("tools.log"))
+        asked, deadline = layouts(), time.monotonic() + 15  # it is asked every 5 s
+        while layouts() == asked and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert layouts() > asked, "the layout was not asked again"
+        time.sleep(0.5)  # that answer is in
+
+        def after(typed):  # once the release is read too: it counts as the Xbox's
+            sent = d.keys_during(lambda: (d.xbox.tap("X"), time.sleep(0.05), d.type(typed)), settle=0.7)
+            assert sent == ["key KEY_DOT down", "key KEY_DOT up"], sent
+            return hint(d)
+
+        assert "Ⓑ Back" in (now := after(".")), now
+        print("ok: X's own '.' keeps the Xbox hints")
+        assert "Ⓑ Back" not in (now := after(",")), now
+        print("ok: a ',' typed by hand brings the keyboard's hints")
 
 
 if __name__ == "__main__":

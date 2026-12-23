@@ -190,21 +190,15 @@ pub(super) fn screen_lock_answer(reply: Result<String>) -> Result<bool> {
         _ => Err("unknown answer".into()),
     }
 }
-/// The layout GNOME reports, as Configure's shortcut list reads it.
-/// With several input sources it doesn't report which one is on, so none is guessed.
+/// What GNOME is asked for the layout, as Configure's shortcut list asks it.
+pub(super) const LAYOUT: [&str; 4] = [
+    "gsettings",
+    "get",
+    "org.gnome.desktop.input-sources",
+    "sources",
+];
 fn layout(ui: &mut impl Host) -> Result<Layout> {
-    let sources = ui
-        .run(&[
-            "gsettings",
-            "get",
-            "org.gnome.desktop.input-sources",
-            "sources",
-        ])
-        .ok();
-    if (sources.as_ref()).is_some_and(|out| out.matches("('").count() > 1) {
-        return Err("validation: more than one keyboard layout is set up, and the desktop doesn't say which one is on; keep one in Settings › Keyboard".into());
-    }
-    Layout::new((sources.and_then(|out| mappings::xkb_layout(&out))).as_deref())
+    Layout::reported(ui.run(&LAYOUT).ok().as_deref())
 }
 
 impl Terminal {

@@ -10650,6 +10650,88 @@ fn xbox_hints_survive_a_combination_echo() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v9 ticket 129: what a sent key types on the layout in use is its echo too, so the Xbox
+/// hints stay; another character is typed by hand, and an unknown layout guesses nothing.
+#[test]
+fn xbox_hints_survive_a_punctuation_echo() {
+    let (dir, mut ui, _ran, _) = configure_session("xbox-punctuation-echo");
+    let path = dir.join("mappings.tsv");
+    ui.refresh_hints(&mappings::load_config(&path).unwrap());
+    let keyboard = ui.screen("").hints;
+    let x = Control::button(2);
+    let press = |ui: &mut Terminal, keys: &str| {
+        let mut config = mappings::load_config(&path).unwrap();
+        config.mappings.retain(|m| m.control != x);
+        let mut m = Mapping::new(x, keys, "tap").unwrap();
+        m.context = mappings::Context::xbox(1, 1);
+        config.mappings.push(m);
+        mappings::save_config(&path, &config).unwrap();
+        ui.refresh_hints(&config);
+        ui.xbox_used(&Event::Press(x));
+        let xbox = ui.screen("").hints;
+        assert_ne!(xbox, keyboard, "{keys}");
+        xbox
+    };
+    let key = |c: char| match u8::try_from(c) {
+        Ok(byte) if c.is_ascii() => Key::Character(byte),
+        _ => Key::Unicode(c),
+    };
+    let us = [
+        ("Minus", "-_"),
+        ("Equal", "=+"),
+        ("LeftBracket", "[{"),
+        ("RightBracket", "]}"),
+        ("Backslash", "\\|"),
+        ("Semicolon", ";:"),
+        ("Apostrophe", "'\""),
+        ("Grave", "`~"),
+        ("Comma", ",<"),
+        ("Period", ".>"),
+        ("Slash", "/?"),
+        ("2", "2@"),
+    ];
+    let groups = mappings::key_groups();
+    let (_, offered) = (groups.iter().find(|(name, _)| *name == "Punctuation")).unwrap();
+    assert_eq!(
+        offered[..],
+        us[..11].iter().map(|(name, _)| *name).collect::<Vec<_>>()
+    );
+    ui.refresh.layout = vibeconsole_core::passwords::Layout::new(Some("us")).ok();
+    for (name, typed) in us {
+        for (keys, c) in [name.to_owned(), format!("Shift+{name}")]
+            .iter()
+            .zip(typed.chars())
+        {
+            let xbox = press(&mut ui, keys);
+            ui.keyboard_used(&key(c));
+            assert_eq!(ui.screen("").hints, xbox, "{c} is {keys}'s echo");
+            ui.keyboard_used(&key(c));
+            assert_eq!(ui.screen("").hints, keyboard, "one echo per press: {keys}");
+            press(&mut ui, keys);
+            ui.keyboard_used(&key('x'));
+            assert_eq!(ui.screen("").hints, keyboard, "x was typed, not {keys}");
+        }
+    }
+    // Shift alone types nothing: a key without a name after it was typed by hand.
+    press(&mut ui, "Shift");
+    ui.keyboard_used(&Key::CtrlS);
+    assert_eq!(ui.screen("").hints, keyboard);
+    // The layout decides: British Shift+3 is £, and Shift+2 isn't @ there.
+    ui.refresh.layout = vibeconsole_core::passwords::Layout::new(Some("gb")).ok();
+    let xbox = press(&mut ui, "Shift+3");
+    ui.keyboard_used(&key('£'));
+    assert_eq!(ui.screen("").hints, xbox);
+    press(&mut ui, "Shift+2");
+    ui.keyboard_used(&key('@'));
+    assert_eq!(ui.screen("").hints, keyboard, "typed by hand");
+    // Unknown: as before this ticket.
+    ui.refresh.layout = None;
+    press(&mut ui, "Period");
+    ui.keyboard_used(&key('.'));
+    assert_eq!(ui.screen("").hints, keyboard, "nothing is guessed");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.7 ticket 155: `/` Find goes to a row by its label ("presets" → 2 Mappings ›
 /// Presets) and by its old name ("settings xbox tuning" → 7 Xbox); Esc closes; the query
 /// stops at 64 characters. "What moved in 7.7" shows once for a v32 config and not again.

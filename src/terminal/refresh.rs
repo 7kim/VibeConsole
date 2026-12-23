@@ -1,15 +1,18 @@
 //! v9 ticket 128: what the session asks every [`STATUS_EVERY`] and must not wait for: the
 //! focused window's title and app (one `gdbus` each) and the controller's link, driver,
-//! battery and profile (`/sys` and its event device). Each is asked on a thread, one question
-//! of a kind at a time; the tick after the answer applies it, so a focus change stays a
-//! transition of the loop. The agents' states stay in the loop (0.5 ms, emulated: ticket 119).
+//! battery and profile (`/sys` and its event device); every [`LAYOUT_EVERY`], the keyboard
+//! layout (`gsettings`). Each is asked on a thread, one question of a kind at a time; the tick
+//! after the answer applies it, so a focus change stays a transition of the loop. The agents' states stay in the loop (0.5 ms, emulated: ticket 119).
 
 use super::*;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use vibeconsole_core::passwords::Layout;
 
 /// When a question counts as unanswered: then "can't tell". `windows_call` gives up at the
 /// same age.
 const NO_ANSWER: Duration = Duration::from_secs(2);
+/// How often the layout is asked for: it seldom changes.
+const LAYOUT_EVERY: Duration = Duration::from_secs(5);
 
 /// What a thread sends back: an error in words, since `Box<dyn Error>` can't cross threads.
 pub(super) type Answer<A> = std::result::Result<A, String>;
@@ -100,7 +103,12 @@ pub(super) struct Refresh {
     title: Ask<String>,
     pub(super) app: Ask<Option<String>>,
     pub(super) link: Ask<Vec<String>>,
-    /// Tests: the desktop asked instead of `gdbus`.
+    /// v9 ticket 129: the keyboard layout, None when it can't be told: what a sent key types
+    /// back into this terminal (`keyboard_used`), so it is asked only while a key could.
+    asked_layout: Ask<Layout>,
+    layout_at: Option<Instant>,
+    pub(super) layout: Option<Layout>,
+    /// Tests: the desktop asked instead of `gdbus` and `gsettings`.
     #[cfg(test)]
     pub(super) desktop: Option<Gdbus>,
 }
@@ -111,6 +119,19 @@ impl Refresh {
         self.title.under_way.is_none()
             && self.app.under_way.is_none()
             && self.link.under_way.is_none()
+            && self.asked_layout.under_way.is_none()
+    }
+    /// Asks for the layout's sources ([`passwords::LAYOUT`]).
+    fn sources(&self) -> impl FnOnce() -> Option<String> + Send + 'static {
+        #[cfg(test)]
+        let desktop = self.desktop.clone();
+        move || {
+            #[cfg(test)]
+            if let Some(desktop) = desktop {
+                return desktop(&strings(&passwords::LAYOUT)).ok();
+            }
+            crate::gamepad::run_program()(&passwords::LAYOUT).ok()
+        }
     }
     fn gdbus(&self) -> Gdbus {
         #[cfg(test)]
@@ -145,6 +166,33 @@ impl Terminal {
             }
         }
     }
+    /// The layout, while this run's own terminal may be in front.
+    fn follow_layout(&mut self, now: Instant) {
+        let due = |at: Instant| now.saturating_duration_since(at) >= LAYOUT_EVERY;
+        if self.asks_desktop()
+            && self.terminal_focus.or(self.own_focus) != Some(false)
+            && self.refresh.layout_at.is_none_or(due)
+        {
+            self.refresh.layout_at = Some(now);
+            let sources = self.refresh.sources();
+            self.refresh.asked_layout.ask(now, move || {
+                Layout::reported(sources().as_deref()).map_err(|e| e.to_string())
+            });
+        }
+        if let Some(layout) =
+            (self.refresh.asked_layout).heard(now, "keyboard layout unavailable: no answer")
+        {
+            self.refresh.layout = layout.ok();
+        }
+    }
+    /// Whether this run has a terminal whose place on the desktop matters.
+    fn asks_desktop(&self) -> bool {
+        #[cfg(test)]
+        if self.refresh.desktop.is_some() {
+            return true;
+        }
+        self.original.is_some()
+    }
     /// The login service has no terminal, so there is no title to ask for; a script answers at once.
     fn ask_own_focus(&mut self) {
         #[cfg(test)]
@@ -152,10 +200,7 @@ impl Terminal {
             let title = self.focused_title();
             return self.own_title_heard(title);
         }
-        let terminal = self.original.is_some();
-        #[cfg(test)]
-        let terminal = terminal || self.refresh.desktop.is_some();
-        if !terminal {
+        if !self.asks_desktop() {
             return self.own_title_heard(None);
         }
         let gdbus = self.refresh.gdbus();
@@ -178,6 +223,7 @@ impl Terminal {
         {
             self.xbox_link = link_text(&parts.unwrap_or_default());
         }
+        self.follow_layout(now);
         // While you dictate, focus moves on purpose: nothing follows it, then or afterwards.
         if self.voice.is_some() {
             self.refresh.title.forget();

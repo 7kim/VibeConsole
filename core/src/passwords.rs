@@ -381,6 +381,28 @@ impl Layout {
             keys,
         })
     }
+    /// The layout the desktop reports: `gsettings get org.gnome.desktop.input-sources
+    /// sources`' output. With several input sources it doesn't say which one is on, so none
+    /// is guessed.
+    pub fn reported(sources: Option<&str>) -> Result<Self> {
+        if sources.is_some_and(|out| out.matches("('").count() > 1) {
+            return Err("validation: more than one keyboard layout is set up, and the desktop doesn't say which one is on; keep one in Settings › Keyboard".into());
+        }
+        Self::new(sources.and_then(mappings::xkb_layout).as_deref())
+    }
+    /// What a shortcut's keys type, Shift or none held; None when any key types nothing known.
+    pub fn typed(&self, keys: &[String]) -> Option<String> {
+        let is_shift = |k: &str| matches!(k, "Shift" | "RightShift");
+        let shift = keys.iter().any(|k| is_shift(k));
+        (keys.iter().filter(|k| !is_shift(k)))
+            .map(|name| {
+                let code = crate::keyboard::key_code(name).ok()?;
+                (self.keys.iter())
+                    .find(|(_, s, k)| *s == shift && *k == code)
+                    .map(|(c, _, _)| *c)
+            })
+            .collect()
+    }
     /// The keys that type `secret`, or an error that says only that it can't be typed.
     pub fn strokes(&self, secret: &Secret) -> Result<Vec<(bool, Key)>> {
         (secret.0.chars())
@@ -409,18 +431,6 @@ type Library = [(String, Vec<Step>)];
 /// What `steps` type (`run:` steps expanded, waits skipped, several characters in one chord as
 /// fast typing is recorded): Enter is a newline, and a step that does anything else a NUL.
 fn typed(steps: &[Step], library: &Library, layout: &Layout) -> String {
-    fn chord(keys: &[String], layout: &Layout) -> Option<String> {
-        let is_shift = |k: &str| matches!(k, "Shift" | "RightShift");
-        let shift = keys.iter().any(|k| is_shift(k));
-        (keys.iter().filter(|k| !is_shift(k)))
-            .map(|name| {
-                let code = crate::keyboard::key_code(name).ok()?;
-                (layout.keys.iter())
-                    .find(|(_, s, k)| *s == shift && *k == code)
-                    .map(|(c, _, _)| *c)
-            })
-            .collect()
-    }
     fn add(steps: &[Step], library: &Library, layout: &Layout, depth: usize, out: &mut String) {
         for step in steps {
             let inner = match step {
@@ -431,7 +441,7 @@ fn typed(steps: &[Step], library: &Library, layout: &Layout) -> String {
                 (Step::Wait(_), _) => {}
                 (_, Some((_, inner))) => add(inner, library, layout, depth + 1, out),
                 (Step::Keys(keys), _) if *keys == ["Enter"] => out.push('\n'),
-                (Step::Keys(keys), _) => match chord(keys, layout) {
+                (Step::Keys(keys), _) => match layout.typed(keys) {
                     Some(text) => out.push_str(&text),
                     None => out.push('\0'),
                 },

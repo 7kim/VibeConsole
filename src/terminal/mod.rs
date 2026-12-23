@@ -7690,7 +7690,9 @@ impl Terminal {
             };
             at.elapsed() < Duration::from_millis(250)
                 && (last.eq_ignore_ascii_case(&name)
-                    || (last == "slash" && name == "/")
+                    || !name.is_empty()
+                        && (self.refresh.layout.as_ref())
+                            .is_some_and(|l| l.typed(sent).is_some_and(|typed| typed == name))
                     || modified)
         });
         if echo {
@@ -21581,12 +21583,7 @@ fn select_keys(ui: &mut impl Ui, saved: &[String]) -> Result<Option<Vec<String>>
         .1
         .extend(('A'..='Z').map(|c| (format!("{c} (Shift+{c})"), format!("Shift+{c}"))));
     let layout = ui
-        .run(&[
-            "gsettings",
-            "get",
-            "org.gnome.desktop.input-sources",
-            "sources",
-        ])
+        .run(&passwords::LAYOUT)
         .ok()
         .and_then(|out| mappings::xkb_layout(&out));
     let (symbols, left_out) = mappings::symbol_keys(layout.as_deref());

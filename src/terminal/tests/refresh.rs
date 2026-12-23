@@ -42,6 +42,9 @@ fn session(
     let clock = stop_clock(&mut ui);
     let (sent, asked) = channel();
     ui.refresh.desktop = Some(Arc::new(move |argv: &[String]| {
+        if argv[0] == "gsettings" {
+            return Ok("[('xkb', 'de')]\n".into());
+        }
         let (reply, answer) = channel();
         let method = argv.last().unwrap().rsplit('.').next().unwrap().to_owned();
         sent.send((method, reply)).unwrap();
@@ -287,5 +290,46 @@ fn an_old_answer_no_longer_proves_what_is_in_front() {
     // The loop stood still.
     clock.advance(Duration::from_millis(1001));
     assert!(!ui.answer_in_front());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 129: the layout is asked while this terminal may be in front, again after a
+/// while, and a desktop that names two is taken as unknown.
+#[test]
+fn the_layout_is_followed_while_the_terminal_may_be_in_front() {
+    let (dir, mut ui, _midi, clock, _asked) = session("layout");
+    let (sent, layouts) = channel();
+    let says = Arc::new(std::sync::Mutex::new("[('xkb', 'de')]"));
+    let said = says.clone();
+    ui.refresh.desktop = Some(Arc::new(move |argv: &[String]| match &*argv[0] {
+        "gsettings" => {
+            sent.send(()).unwrap();
+            Ok(said.lock().unwrap().to_string())
+        }
+        _ => Err("not asked here".into()),
+    }));
+    let keys = |ui: &Terminal| {
+        let layout = ui.refresh.layout.as_ref()?;
+        layout.typed(&["Shift".into(), "Period".into()])
+    };
+    ui.tick().unwrap();
+    until(&mut ui, |ui| ui.refresh.layout.is_some());
+    assert_eq!(keys(&ui).as_deref(), Some(":"), "German Shift+.");
+    for _ in 0..3 {
+        ui.tick().unwrap();
+        settled(&mut ui);
+    }
+    assert_eq!(layouts.try_iter().count(), 1, "not at every tick");
+    *says.lock().unwrap() = "[('xkb', 'us'), ('xkb', 'de')]";
+    ui.own_focus = Some(false);
+    clock.advance(Duration::from_secs(60));
+    ui.own_focus_at = Instant::now();
+    ui.hear_refresh().unwrap();
+    settled(&mut ui);
+    assert_eq!(layouts.try_iter().count(), 0, "another window is in front");
+    // The terminal's own report counts first, as for the menus' buttons.
+    ui.terminal_focus = Some(true);
+    until(&mut ui, |ui| ui.refresh.layout.is_none());
+    assert_eq!(layouts.try_iter().count(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -67,7 +67,7 @@ def main():
             run.wait_recorded("key KEY_NEXTSONG up")
             assert run.recorded()[2:4] == ["key KEY_NEXTSONG down", "key KEY_NEXTSONG up"], run.recorded()
             print("ok: a pad mapped to Next track taps KEY_NEXTSONG once")
-            tools = lambda: [t for t in run.recorded("tools.log") if "gsettings" in t or "systemctl" in t]
+            tools = lambda: [t for t in run.recorded("tools.log") if '"gsettings", "set"' in t or "systemctl" in t]
             akai.pad(3)
             deadline = time.monotonic() + 5
             while not tools() and time.monotonic() < deadline:
