@@ -5,6 +5,7 @@
 //! are kept by name (ids change) with the label shown for them; a mode is set by the index it
 //! has at that moment.
 use crate::Result;
+use crate::config::place::at;
 
 /// The longest device, card or mode name or label kept (PipeWire's are well under it).
 const MAX_NAME: usize = 200;
@@ -36,18 +37,19 @@ pub struct Combo {
 impl Combo {
     pub fn validate(&self) -> Result<()> {
         if !crate::mappings::simple_name(&self.name) {
-            return Err("a sound combo's name is letters, digits, ., - and _".into());
+            let what = "a sound combo's name is letters, digits, ., - and _";
+            return Err(at("name")(what));
         }
-        let named = [&self.speaker, &self.mic]
-            .into_iter()
-            .chain(self.mode.iter().flat_map(|m| [&m.card, &m.mode]));
-        for text in named.flat_map(|n| [&n.name, &n.label]) {
+        let mode =
+            (self.mode.iter()).flat_map(|m| [("mode.card", &m.card), ("mode.mode", &m.mode)]);
+        let named = [("speaker", &self.speaker), ("mic", &self.mic)];
+        let texts = (named.into_iter().chain(mode))
+            .flat_map(|(at, n)| [(at, "name", &n.name), (at, "label", &n.label)]);
+        for (holder, field, text) in texts {
             if text.is_empty() || text.len() > MAX_NAME || text.chars().any(char::is_control) {
-                return Err(format!(
-                    "sound combo {}: a device or mode name is invalid",
-                    self.name
-                )
-                .into());
+                let name = &self.name;
+                let what = format!("sound combo {name}: a device or mode name is invalid");
+                return Err(at(format!("{holder}.{field}"))(what));
             }
         }
         Ok(())

@@ -3,6 +3,7 @@
 //! windows it may be typed into. Nothing here prints a password, its keys or its length.
 use crate::Result;
 use crate::actions::{Action, Step};
+use crate::config::place::{at, clash};
 use crate::key::Key;
 use crate::mappings::{self, Config};
 use serde_json::{Value, json};
@@ -48,19 +49,23 @@ pub struct SavedPassword {
     pub apps: Vec<String>,
 }
 pub fn validate(passwords: &[SavedPassword]) -> Result<()> {
-    let mut seen = BTreeSet::new();
-    for password in passwords {
-        if !mappings::simple_name(&password.name) {
-            return Err("a saved password's name is letters, digits, ., - and _".into());
+    for (i, SavedPassword { name, apps }) in passwords.iter().enumerate() {
+        let field = format!("[{i}].name");
+        if !mappings::simple_name(name) {
+            let what = "a saved password's name is letters, digits, ., - and _";
+            return Err(at(field)(what));
         }
-        if !seen.insert(&password.name) {
-            return Err(format!("saved password {} exists twice", password.name).into());
+        if let Some(first) = passwords[..i].iter().position(|p| p.name == *name) {
+            let what = format!("saved password {name} exists twice");
+            return Err(clash(format!("[{first}].name"), field, what));
         }
-        if password.apps.is_empty() {
-            return Err(format!("saved password {} needs an allowed window", password.name).into());
+        if apps.is_empty() {
+            let what = format!("saved password {name} needs an allowed window");
+            return Err(at(format!("[{i}].apps"))(what));
         }
-        if let Some(bad) = password.apps.iter().find(|a| !mappings::valid_app_id(a)) {
-            return Err(format!("saved password {}: invalid app ID {bad:?}", password.name).into());
+        if let Some(bad) = apps.iter().position(|a| !mappings::valid_app_id(a)) {
+            let what = format!("saved password {name}: invalid app ID {:?}", apps[bad]);
+            return Err(at(format!("[{i}].apps[{bad}]"))(what));
         }
     }
     Ok(())

@@ -1,5 +1,6 @@
 //! Physical input used for enrollment and exclusive button-device ownership.
 use crate::Result;
+use crate::config::place::{at, clash};
 use evdev::{EventType, InputEvent, KeyCode, raw_stream::RawDevice}; // Linux only: gate with the port
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -156,19 +157,24 @@ pub fn validate(devices: &[Identity]) -> Result<()> {
         !s.trim().is_empty() && s.len() <= limit && !s.chars().any(char::is_control)
     };
     for (i, id) in devices.iter().enumerate() {
-        if !matches!(id.bus, 3 | 5)
-            || !valid_text(&id.name, 200)
-            || id.serial.as_ref().is_some_and(|s| !valid_text(s, 200))
-        {
-            return Err("invalid button device identity".into());
+        let serial = id.serial.as_ref();
+        for (field, valid) in [
+            ("bus", matches!(id.bus, 3 | 5)),
+            ("name", valid_text(&id.name, 200)),
+            ("serial", serial.is_none_or(|s| valid_text(s, 200))),
+        ] {
+            if !valid {
+                return Err(at(format!("[{i}].{field}"))(
+                    "invalid button device identity",
+                ));
+            }
         }
-        if devices[..i].iter().any(|other| {
+        if let Some(first) = devices[..i].iter().position(|other| {
             same_model(other, id)
                 && (other.serial.is_none() || id.serial.is_none() || other.serial == id.serial)
         }) {
-            return Err(
-                format!("can't tell a second {} from the one already added", id.name).into(),
-            );
+            let what = format!("can't tell a second {} from the one already added", id.name);
+            return Err(clash(format!("[{first}]"), format!("[{i}]"), what));
         }
     }
     Ok(())

@@ -1,6 +1,7 @@
 //! The five config files as types (v9 ticket 10). Each type is the file as it is written today;
 //! serde reads and writes it, and every error names the field. An older file is brought up to
 //! today's shape first (`upgrade_…`), so nothing else knows about versions.
+use super::place::{Rows, at};
 use super::*;
 use crate::actions::Action;
 use crate::feedback;
@@ -15,9 +16,9 @@ type Object = Map<String, Value>;
 fn field(name: &str, what: impl std::fmt::Display) -> Box<dyn std::error::Error> {
     format!("field `{name}`: {what}").into()
 }
-/// Run a check whose error is about this field.
+/// Run a check whose error is about this field, or one it names in it ("" for the whole file).
 fn check<T>(name: &str, result: Result<T>) -> Result<T> {
-    result.map_err(|e| field(name, e))
+    result.map_err(|e| Rows::default().named(at(name)(e)))
 }
 /// Read a typed value; `at` is where it is in the file ("" for the whole file).
 pub(super) fn read<T: DeserializeOwned + Serialize>(value: &Value, at: &str) -> Result<T> {
@@ -425,6 +426,21 @@ pub(super) struct Devices {
     sound_combos: Vec<crate::sound::Combo>,
     tuning: mappings::Tuning,
 }
+/// What an older devices file calls the fields `upgrade_devices` makes of its own.
+fn old_names(version: u64) -> Rows {
+    let mut names = Vec::new();
+    if version < 7 {
+        names.push((
+            "tuning.layer_buttons[0]".into(),
+            "tuning.layer_button".into(),
+        ));
+    }
+    if version < 6 {
+        let every = 0..mappings::XBOX_PROGRAMS;
+        names.extend(every.map(|i| (format!("xbox_mouse[{i}]"), "tuning.mouse".into())));
+    }
+    Rows(names)
+}
 fn upgrade_devices(map: &mut Object, version: u64) -> Result<()> {
     if version < 12 && map.contains_key("button_devices") {
         return Err(field("button_devices", "requires devices version 12"));
@@ -504,13 +520,14 @@ impl Devices {
             tuning: config.tuning.clone(),
         }
     }
-    fn apply(mut self, config: &mut Config) -> Result<()> {
+    fn apply(mut self, config: &mut Config, version: u64) -> Result<()> {
+        let old = old_names(version);
         check(
             "button_devices",
             crate::button_devices::validate(&self.button_devices),
         )?;
         check(
-            "midi_devices",
+            "",
             mappings::validate_devices(&self.midi_devices, self.midi_active.as_ref()),
         )?;
         config.idle = check("idle", self.idle.validate())?;
@@ -531,11 +548,11 @@ impl Devices {
             "xbox_programs",
             mappings::validate_xbox_names(&self.xbox_programs),
         )?;
-        config.tuning = check("tuning", self.tuning.validate())?;
+        config.tuning = (self.tuning.validate()).map_err(|e| old.named(at("tuning")(e)))?;
         for (i, mouse) in self.xbox_mouse.into_iter().enumerate() {
             let mut each = config.tuning.clone();
             each.mouse = mouse;
-            check(&format!("xbox_mouse[{i}]"), each.validate())?;
+            mappings::validate_tuning_in(each, i).map_err(|e| old.named(e))?;
         }
         for (i, combo) in self.sound_combos.iter().enumerate() {
             check(&format!("sound_combos[{i}]"), combo.validate())?;
@@ -608,9 +625,11 @@ impl Row {
     }
     fn mapping(self, midi_devices: &[String]) -> Result<Mapping> {
         if (self.context.device()).is_some_and(|d| d >= midi_devices.len()) {
-            return Err("mapping for an unlisted MIDI device".into());
+            return Err(at("context")("mapping for an unlisted MIDI device"));
         }
-        let keys = (self.keys.as_deref()).map_or(Ok(Vec::new()), mappings::parse_shortcut)?;
+        let keys = (self.keys.as_deref())
+            .map_or(Ok(Vec::new()), mappings::parse_shortcut)
+            .map_err(at("keys"))?;
         let mapping = Mapping {
             control: crate::Control {
                 channel: self.channel,
@@ -731,7 +750,7 @@ fn mappings_of(
     at: &str,
     midi_devices: &[String],
     version: u64,
-) -> Result<Vec<Mapping>> {
+) -> Result<Vec<(String, Mapping)>> {
     let one = |value: &Value, at: &str| -> Result<Mapping> {
         if version < 21 && value.get("saved_at_ms").is_some() {
             return Err(field(&format!("{at}.saved_at_ms"), "unknown field"));
@@ -784,7 +803,8 @@ fn mappings_of(
                 return Err(field(&format!("{at}.hard"), what));
             }
         }
-        out.extend(soft.into_iter().chain(hard));
+        out.extend(soft.map(|m| (at.clone(), m)));
+        out.extend(hard.map(|m| (format!("{at}.hard"), m)));
     }
     Ok(out)
 }
@@ -880,23 +900,33 @@ impl Mappings {
                 .collect(),
         })
     }
-    fn apply(self, config: &mut Config, version: u64) -> Result<()> {
+    fn apply(self, config: &mut Config, version: u64) -> Result<Rows> {
         use crate::actions::Step;
+        let mut places = Rows::default();
+        let mut placed = |at: &str, list: Vec<(String, Mapping)>| {
+            let each = list.into_iter().enumerate();
+            each.map(|(i, (place, mapping))| {
+                places.0.push((format!("{at}[{i}]"), place));
+                mapping
+            })
+            .collect::<Vec<_>>()
+        };
         let vars = pairs(self.vars);
         check("vars", mappings::validate_variables(&vars, "user"))?;
         let devices = &config.midi_devices;
         let mut list = mappings_of(self.mappings, "mappings", devices, version)?;
-        list.sort_by_key(|m| (m.context, m.control));
+        list.sort_by_key(|(_, m)| (m.context, m.control));
+        let list = placed("mappings", list);
         let mut profiles = Vec::new();
         for (i, p) in self.profiles.into_iter().enumerate() {
             let at = format!("profiles[{i}].mappings");
             profiles.push(mappings::Profile {
                 name: p.name,
                 apps: p.apps,
-                mappings: mappings_of(p.mappings, &at, devices, version)?,
+                mappings: placed(&at, mappings_of(p.mappings, &at, devices, version)?),
             });
         }
-        check("profiles", mappings::validate_profiles(&profiles))?;
+        (mappings::validate_profiles(&profiles)).map_err(|e| places.named(at("profiles")(e)))?;
         let lock = match self.lock {
             None => None,
             Some(name) if name == "Default" => Some(mappings::Lock::Default),
@@ -946,10 +976,6 @@ impl Mappings {
         let categories = (self.prompt_categories.into_iter())
             .map(|c| (c.name, c.prompts))
             .collect::<Vec<_>>();
-        for (i, category) in categories.iter().enumerate() {
-            let one = mappings::validate_categories(std::slice::from_ref(category));
-            check(&format!("prompt_categories[{i}]"), one)?;
-        }
         check(
             "prompt_categories",
             mappings::validate_categories(&categories),
@@ -963,7 +989,7 @@ impl Mappings {
         config.prompt_categories = categories;
         config.sequences = sequences;
         config.step_sequences = step_sequences;
-        Ok(())
+        Ok(places)
     }
 }
 
@@ -1012,10 +1038,6 @@ impl Agents {
         use mappings::AgentKind;
         if let Some(dir) = &self.agent_dir {
             check("agent_dir", mappings::directory_syntax(dir))?;
-        }
-        for (i, agent) in self.agents.iter().enumerate() {
-            let one = mappings::validate_agents(std::slice::from_ref(agent));
-            check(&format!("agents[{i}]"), one)?;
         }
         check("agents", mappings::validate_agents(&self.agents))?;
         // Lenient as in ticket 149: an agent this build doesn't know loads as the default and
@@ -1274,7 +1296,7 @@ impl LightsFile {
             rgb_step_period: self.rgb_step_period,
             follows: self.follows,
         };
-        check("xbox", devices.validate())?;
+        check("", devices.validate())?;
         Ok(Lights {
             status_lights: self.status_lights,
             patterns,
@@ -1303,19 +1325,21 @@ fn current<T: DeserializeOwned + Serialize>(
 pub(super) fn lights(value: &Value) -> Result<Lights> {
     (current::<LightsFile>(value, LIGHTS_VERSION, upgrade_lights)?.0).lights()
 }
-/// Apply one file's object onto `config`.
-pub(super) fn apply(file: &str, value: &Value, config: &mut Config) -> Result<()> {
-    match file {
+/// Apply one file's object onto `config`; where the file has its mappings, for
+/// `Config::validate`'s errors.
+pub(super) fn apply(file: &str, value: &Value, config: &mut Config) -> Result<Rows> {
+    let applied = match file {
         "settings.json" => {
             let (settings, version) = current(value, SETTINGS_VERSION, upgrade_settings)?;
             Settings::apply(settings, config, version)
         }
         "devices.json" => {
-            Devices::apply(current(value, DEVICES_VERSION, upgrade_devices)?.0, config)
+            let (devices, version) = current(value, DEVICES_VERSION, upgrade_devices)?;
+            Devices::apply(devices, config, version)
         }
         "mappings.json" => {
             let (mappings, version) = current(value, MAPPINGS_VERSION, upgrade_mappings)?;
-            Mappings::apply(mappings, config, version)
+            return Mappings::apply(mappings, config, version);
         }
         "agents.json" => Agents::apply(current(value, AGENTS_VERSION, upgrade_agents)?.0, config),
         "lights.json" => {
@@ -1329,5 +1353,6 @@ pub(super) fn apply(file: &str, value: &Value, config: &mut Config) -> Result<()
             Ok(())
         }
         _ => Err(format!("unknown config file {file}").into()),
-    }
+    };
+    applied.map(|()| Rows::default())
 }

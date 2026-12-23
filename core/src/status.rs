@@ -1,5 +1,6 @@
 //! Agent status: `vibeconsole agent-status` writes one small file per agent; the session reads them.
 use crate::Result;
+use crate::config::place::at;
 use crate::feedback::Settings;
 use std::path::{Path, PathBuf};
 
@@ -1865,38 +1866,34 @@ pub fn keyboard_light_error(word: &str) -> String {
 impl DevicePatterns {
     pub fn validate(&self) -> Result<()> {
         // v7.8 ticket 28: an agent's name (an unknown one shows every agent, with a notice).
-        if let Some(name) = self
-            .follows
-            .iter()
-            .flatten()
-            .find(|n| !crate::mappings::simple_name(n))
-        {
-            return Err(format!("lights: follows {name:?}: not an agent name").into());
+        for ((key, _), name) in FOLLOWERS.iter().zip(&self.follows) {
+            if let Some(name) = name
+                && !crate::mappings::simple_name(name)
+            {
+                let what = format!("lights: follows {name:?}: not an agent name");
+                return Err(at(format!("follows.{key}"))(what));
+            }
         }
-        if let Some(l) = self
-            .keyboard
-            .iter()
-            .find(|l| !KEYBOARD_LIGHTS.iter().any(|(_, k)| k == *l))
-        {
-            return Err(keyboard_light_error(word(&LIGHTS, *l)).into());
+        for (i, state) in BUSY.iter().enumerate() {
+            let light = self.keyboard[i];
+            if !KEYBOARD_LIGHTS.iter().any(|(_, k)| *k == light) {
+                let what = keyboard_light_error(word(&LIGHTS, light));
+                return Err(at(format!("keyboard_leds.states.{state}"))(what));
+            }
+            let b = self.xbox_brightness[i];
+            if b > XBOX_MAX_BRIGHTNESS {
+                let what =
+                    format!("Xbox light brightness must be 0–{XBOX_MAX_BRIGHTNESS}, not {b}");
+                return Err(at(format!("xbox.states.{state}.brightness"))(what));
+            }
+            let (c, ..) = self.ps5[i];
+            if !COLOURS.contains(&c) {
+                let words = COLOURS.join(", ");
+                let what = format!("light-bar colour must be one of {words}, not {c}");
+                return Err(at(format!("ps5.states.{state}.colour"))(what));
+            }
         }
-        if let Some(b) = self
-            .xbox_brightness
-            .iter()
-            .find(|b| **b > XBOX_MAX_BRIGHTNESS)
-        {
-            return Err(
-                format!("Xbox light brightness must be 0–{XBOX_MAX_BRIGHTNESS}, not {b}").into(),
-            );
-        }
-        match self.ps5.iter().find(|(c, ..)| !COLOURS.contains(c)) {
-            Some((c, ..)) => Err(format!(
-                "light-bar colour must be one of {}, not {c}",
-                COLOURS.join(", ")
-            )
-            .into()),
-            None => Ok(()),
-        }
+        Ok(())
     }
 }
 /// v7 ticket 113: the keyboard LED's pattern for these source states: the most urgent busy
@@ -1984,8 +1981,10 @@ impl Default for Patterns {
 }
 impl Patterns {
     pub fn validate(self) -> Result<Self> {
-        if !(1..=300).contains(&self.slow) || !(1..=300).contains(&self.fast) {
-            return Err("status light tempos must be 1–300 BPM".into());
+        for (field, tempo) in [("slow", self.slow), ("fast", self.fast)] {
+            if !(1..=300).contains(&tempo) {
+                return Err(at(field)("status light tempos must be 1–300 BPM"));
+            }
         }
         Ok(self)
     }

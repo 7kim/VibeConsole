@@ -1,3 +1,4 @@
+use crate::config::place::{at, clash};
 use crate::{Result, midi};
 use std::fmt;
 use std::io;
@@ -64,10 +65,14 @@ pub struct Settings {
 }
 impl Settings {
     pub fn validate(self) -> Result<Self> {
-        if self.octave.is_some_and(|n| !(-4..=4).contains(&n))
-            || self.tempo.is_some_and(|n| !(1..=300).contains(&n))
-        {
-            return Err("validation: invalid feedback: octave -4..+4, tempo 1..300".into());
+        for (field, valid) in [
+            ("octave", self.octave.is_none_or(|n| (-4..=4).contains(&n))),
+            ("tempo", self.tempo.is_none_or(|n| (1..=300).contains(&n))),
+        ] {
+            if !valid {
+                let what = "validation: invalid feedback: octave -4..+4, tempo 1..300";
+                return Err(at(field)(what));
+            }
         }
         Ok(self)
     }
@@ -117,12 +122,19 @@ impl Feedback {
         }
         .validate()?;
         if self.tempo.is_some() && self.arp == Some(false) {
-            return Err("validation: tempo blinking requires arpeggiator On".into());
+            let what = "validation: tempo blinking requires arpeggiator On";
+            return Err(clash("tempo", "arp", what));
         }
         Ok(())
     }
     pub fn enabled(self) -> bool {
         self != Self::default()
+    }
+    /// The first field it sets, if any.
+    pub(crate) fn field(self) -> Option<&'static str> {
+        (self.octave.map(|_| "octave"))
+            .or(self.tempo.map(|_| "tempo"))
+            .or(self.arp.map(|_| "arp"))
     }
 }
 impl fmt::Display for Feedback {

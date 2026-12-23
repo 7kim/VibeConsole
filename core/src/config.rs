@@ -10,6 +10,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub(crate) mod files;
+pub(crate) mod place;
 
 /// Every file's format version.
 pub const VERSION: u64 = 1;
@@ -170,9 +171,13 @@ fn read_file(dir: &Path, file: &str, config: &mut Config) -> Result<bool> {
     let validation = |e: Box<dyn std::error::Error>| {
         format!("validation: {}: {}", path.display(), crate::unstaged(&e))
     };
-    files::apply(file, &value, config).map_err(validation)?;
-    config.validate().map_err(validation)?;
+    apply(file, &value, config).map_err(validation)?;
     Ok(true)
+}
+/// Apply one file's value onto `config` and check the whole config; an error names its fields.
+fn apply(file: &str, value: &Value, config: &mut Config) -> Result<()> {
+    let rows = files::apply(file, value, config)?;
+    config.validate().map_err(|e| rows.named_in(value, e))
 }
 
 /// v7.7 ticket 197: for `doctor`: each config file and whether it loaded, then the mapping
@@ -627,8 +632,7 @@ pub fn from_preset(text: &str) -> Result<Config> {
     for file in FILES {
         if let Some(part) = preset.files.get(file) {
             let named = |e: Box<dyn std::error::Error>| format!("{file}: {e}");
-            files::apply(file, part, &mut config).map_err(named)?;
-            config.validate().map_err(named)?;
+            apply(file, part, &mut config).map_err(named)?;
         }
     }
     Ok(config)
@@ -3289,7 +3293,7 @@ mod tests {
                     "\"midi_active\": \"Launchkey\"",
                     "\"midi_active\": \"nano\"",
                 ),
-                "midi_devices",
+                "midi_active",
             ),
         ];
         for (file, bad, field) in cases {
@@ -3699,16 +3703,14 @@ mod tests {
         assert!(error.contains("too many overrides"), "{error}");
     }
 
-    /// v9 ticket 10 (enhancement 8): in every fixture and a full config's own files, each field
-    /// in turn is given a wrong value, left out, or joined by one nobody knows. Each is refused
-    /// naming the field, and the files on disk stay as they were.
-    #[test]
-    fn a_broken_field_is_refused_by_file_and_field_and_nothing_is_saved() {
+    /// Every fixture and a full config's own files: the file, its name here, what it holds and
+    /// the config it is read onto.
+    fn file_sets() -> Vec<(&'static str, String, Value, Config)> {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/config");
         let read = |name: &str| -> Value {
             serde_json::from_str(&fs::read_to_string(fixtures.join(name)).unwrap()).unwrap()
         };
-        let mut sets: Vec<(&str, String, Value, Config)> = Vec::new();
+        let mut sets = Vec::new();
         for entry in fs::read_dir(&fixtures).unwrap().flatten() {
             let name = entry.file_name().into_string().unwrap();
             let mut base = Config::default();
@@ -3728,18 +3730,33 @@ mod tests {
             sets.push((file, name.clone(), read(&name), base));
         }
         for config in [lit(), changed(), controls(), agents_changed()] {
+            // In load order, each onto the files before it.
+            let mut base = Config::default();
             for file in FILES {
                 let value = serde_json::from_str(&text(file, &config).unwrap()).unwrap();
-                sets.push((file, format!("today's {file}"), value, config.clone()));
+                let before = base.clone();
+                files::apply(file, &value, &mut base).unwrap();
+                sets.push((file, format!("today's {file}"), value, before));
             }
         }
+        sets
+    }
+    /// A file's value read onto `base` and checked, as a load does.
+    fn load(file: &str, value: &Value, base: &Config) -> crate::Result<Config> {
+        let mut config = base.clone();
+        super::apply(file, value, &mut config)?;
+        Ok(config)
+    }
+
+    /// v9 ticket 10 (enhancement 8): in every fixture and a full config's own files, each field
+    /// in turn is given a wrong value, left out, or joined by one nobody knows. Each is refused
+    /// naming the field, and the files on disk stay as they were.
+    #[test]
+    fn a_broken_field_is_refused_by_file_and_field_and_nothing_is_saved() {
+        let sets = file_sets();
         let mut broken = 0;
         for (file, name, good, base) in &sets {
-            let load = |value: &Value| {
-                let mut config = base.clone();
-                files::apply(file, value, &mut config)?;
-                config.validate().map(|()| config)
-            };
+            let load = |value: &Value| load(file, value, base);
             load(good).unwrap_or_else(|e| panic!("{name}: {e}"));
             let mut refused = |value: &Value, path: &[String], how: &str| {
                 let place = path.join(".");
@@ -3819,6 +3836,326 @@ mod tests {
             fs::write(dir.join(file), good).unwrap();
         }
         mappings::load_config(&path).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 122: in the same files, each number and each word is given values that aren't
+    /// allowed. One is refused naming exactly that field, and no error names a field the file
+    /// hasn't got.
+    #[test]
+    fn each_value_not_allowed_is_refused_by_its_exact_field() {
+        // Read as the nearest allowed choice, with a notice or as the default (v9 ticket 10).
+        let lenient = [
+            "theme",
+            "agents_view",
+            "default_agent",
+            "agent_model",
+            "xbox_startup_program",
+        ];
+        let mut tried = 0;
+        std::thread::scope(|scope| {
+            let sets = file_sets();
+            let checks = (sets.into_iter())
+                .map(|(file, name, good, base)| {
+                    scope.spawn(move || {
+                        let mut all = Vec::new();
+                        paths(&good, &[], &mut all);
+                        all.iter()
+                            .filter(|path| !lenient.contains(&path[0].as_str()))
+                            .filter(|path| not_allowed(file, &name, &good, &base, path))
+                            .count()
+                    })
+                })
+                .collect::<Vec<_>>();
+            for check in checks {
+                tried += check.join().expect("its own message is above");
+            }
+        });
+        assert!(tried > 1800, "only {tried} fields tried");
+    }
+    /// Whether the field at `path` is a number or a word; if so, a value that isn't allowed is
+    /// refused naming it.
+    fn not_allowed(file: &str, name: &str, good: &Value, base: &Config, path: &[String]) -> bool {
+        let mut value = good.clone();
+        let wrong = match at(&mut value, path) {
+            Value::Number(_) => [0, -1, 1, 5, 99, 127, 255, 301, 9999, 70_000, i64::MIN]
+                .map(|n| json!(n))
+                .to_vec(),
+            Value::String(_) => ["no such word", "", "\u{7}", "a\tb"]
+                .map(|w| json!(w))
+                .to_vec(),
+            _ => return false,
+        };
+        let mut place = String::new();
+        for key in path {
+            match key.parse::<u16>() {
+                Ok(i) if path[0] != "program_idle" => place += &format!("[{i}]"),
+                _ if place.is_empty() => place += key,
+                _ => place += &format!(".{key}"),
+            }
+        }
+        let (mut named, mut seen) = (false, Vec::new());
+        for wrong in wrong {
+            *at(&mut value, path) = wrong.clone();
+            let Err(error) = load(file, &value, base) else {
+                continue;
+            };
+            let error = error.to_string();
+            let fields = (error.strip_prefix("field"))
+                .map(|e| e.trim_start_matches(['s', ' ']))
+                .and_then(|e| e.split_once(": "))
+                .unwrap_or_else(|| panic!("{name}: {place} is {wrong}: no field: {error}"))
+                .0;
+            for field in fields.split(" and ") {
+                let field = field.trim_matches('`');
+                let pointer = field.replace("].", "/").replace(['.', '[', ']'], "/");
+                let pointer = format!("/{}", pointer.trim_end_matches('/'));
+                assert!(
+                    // Another version needs, or doesn't know, other fields.
+                    value.pointer(&pointer).is_some() || place == "version",
+                    "{name}: {place} is {wrong}: `{field}` isn't in the file: {error}"
+                );
+                named |= field == place;
+            }
+            seen.push(format!("{wrong}: {error}"));
+        }
+        assert!(named, "{name}: {place} is never named: {seen:#?}");
+        true
+    }
+
+    /// v9 ticket 122: where one rule reads several fields, the one that doesn't fit is named,
+    /// both of a clash, and an older file's own name for it.
+    #[test]
+    fn a_rule_on_several_fields_names_the_one_that_doesnt_fit() {
+        let row = |context: mappings::Context, input: &str, message: &str, id: u8| {
+            json!({"context": context.number(), "label": format!("{message} {id}"),
+                "input": input, "message": message, "channel": 1, "id": id, "direction": 0,
+                "behavior": "trigger", "keys": null, "octave": null, "tempo": null, "arp": null,
+                "action": "output-mute", "risky": false, "status": false})
+        };
+        let with = |mut row: Value, changes: Value| {
+            for (key, value) in changes.as_object().unwrap() {
+                row[key] = value.clone();
+            }
+            row
+        };
+        let xbox = mappings::Context::try_from(239).unwrap();
+        let akai = mappings::Context::akai(0);
+        let lb = Config::default().tuning.layers[0];
+        let mut low = [crate::Control::button(0), crate::Control::button(lb)];
+        low.sort_by_key(|c| c.id);
+        let combo = crate::gamepad::button_combo(low[0], low[1]).unwrap();
+        let keys = [57, 58].map(|code| crate::Control::key(crate::button_devices::KEYBOARD, code));
+        let keys = crate::gamepad::button_combo(keys[0], keys[1]).unwrap();
+        let steps = |name: &str, steps: &str| json!({"name": name, "steps": steps});
+        let run = |name: &str| {
+            crate::actions::Action::Sequence(vec![crate::actions::Step::Run(name.into())]).encode()
+        };
+        for (key, entries, fields) in [
+            (
+                "mappings",
+                vec![with(
+                    row(xbox, "pad", "button", combo.id),
+                    json!({"direction": combo.direction}),
+                )],
+                "field `mappings[0].direction`:",
+            ),
+            (
+                "mappings",
+                vec![with(
+                    row(xbox, "pad", "button", lb),
+                    json!({"behavior": "hold", "action": "shortcut", "keys": "F1"}),
+                )],
+                "field `mappings[0].behavior`:",
+            ),
+            (
+                "mappings",
+                vec![with(row(xbox, "pad", "button", lb), json!({"risky": true}))],
+                "field `mappings[0].risky`:",
+            ),
+            (
+                "mappings",
+                vec![with(
+                    row(
+                        mappings::Context::Buttons,
+                        "pad",
+                        &keys.message.field(),
+                        keys.id,
+                    ),
+                    json!({"direction": keys.direction, "channel": keys.channel}),
+                )],
+                "field `mappings[0].id`:",
+            ),
+            (
+                "mappings",
+                vec![
+                    with(row(akai, "piano", "note", 60), json!({"channel": 2})),
+                    with(
+                        row(akai, "pad", "note", 36),
+                        json!({"channel": 10, "octave": "offset:1", "action": "shortcut",
+                            "behavior": "tap", "keys": "F1"}),
+                    ),
+                ],
+                "fields `mappings[1].octave` and `mappings[0].input`:",
+            ),
+            (
+                "step_sequences",
+                vec![steps("a", &run("b")), steps("b", &run("b"))],
+                "field `step_sequences[1].steps`:",
+            ),
+        ] {
+            let base = Config::default();
+            let mut value: Value =
+                serde_json::from_str(&text("mappings.json", &Config::default()).unwrap()).unwrap();
+            value[key] = entries.into();
+            let error = load("mappings.json", &value, &base).unwrap_err();
+            assert!(error.to_string().starts_with(fields), "{fields} {error}");
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/config");
+        for (name, changes, fields) in [
+            (
+                "devices-v5.json",
+                json!({"layer_button": "View"}),
+                "field `tuning.layer_button`:",
+            ),
+            (
+                "devices-v5.json",
+                json!({"mouse": "left", "sticks": ["angle:0-90", "linear"]}),
+                "fields `tuning.mouse` and `tuning.sticks[0]`:",
+            ),
+        ] {
+            let mut value: Value =
+                serde_json::from_str(&fs::read_to_string(fixtures.join(name)).unwrap()).unwrap();
+            value["tuning"] = with(value["tuning"].clone(), changes);
+            let error = load("devices.json", &value, &Config::default()).unwrap_err();
+            assert!(error.to_string().starts_with(fields), "{fields} {error}");
+        }
+    }
+
+    /// v9 ticket 122: a value of the right type that isn't allowed is refused by file and exact
+    /// field, a clash by both fields (as the file orders them), and nothing is saved.
+    #[test]
+    fn a_value_not_allowed_is_refused_by_its_exact_field() {
+        let dir = folder("not-allowed");
+        let path = dir.join("mappings.tsv");
+        let pad = |id| mappings::Mapping::new(crate::Control::note(10, id).unwrap(), "F1", "tap");
+        let key = crate::Control::note(10, 60).unwrap();
+        let mut config = Config {
+            mappings: vec![pad(36).unwrap(), pad(37).unwrap()],
+            profiles: vec![mappings::Profile {
+                name: "Editor".into(),
+                apps: vec!["editor.desktop".into()],
+                mappings: vec![mappings::Mapping::new(key, "F2", "tap").unwrap()],
+            }],
+            agents: vec![
+                mappings::Agent::new("claude", "claude", "one").unwrap(),
+                mappings::Agent::new("codex", "codex", "two").unwrap(),
+            ],
+            hard_levels: vec![("Akai".into(), 90)],
+            ..Config::default()
+        };
+        config.profiles[0].mappings[0].input = mappings::Input::Pad;
+        mappings::save_config(&path, &config).unwrap();
+        // Written by hand: the rows in another order than VibeConsole saves them.
+        let file = dir.join("mappings.json");
+        let mut value: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        value["mappings"].as_array_mut().unwrap().reverse();
+        fs::write(&file, value.to_string()).unwrap();
+        mappings::load_config(&path).unwrap();
+        let label = value["mappings"][1]["label"].clone();
+        for (file, at, wrong, fields) in [
+            (
+                "lights.json",
+                "/follows/xbox",
+                json!("no name"),
+                &["follows.xbox"][..],
+            ),
+            (
+                "lights.json",
+                "/xbox/states/thinking/brightness",
+                json!(99),
+                &["xbox.states.thinking.brightness"],
+            ),
+            (
+                "lights.json",
+                "/mpk/tempos/fast",
+                json!(0),
+                &["mpk.tempos.fast"],
+            ),
+            (
+                "devices.json",
+                "/hard_press/Akai",
+                json!(0),
+                &["hard_press.Akai"],
+            ),
+            (
+                "devices.json",
+                "/tuning/hold_ms",
+                json!(1),
+                &["tuning.hold_ms"],
+            ),
+            (
+                "mappings.json",
+                "/mappings/0/channel",
+                json!(99),
+                &["mappings[0].channel"],
+            ),
+            (
+                "mappings.json",
+                "/mappings/0/risky",
+                json!("yes"),
+                &["mappings[0].risky"],
+            ),
+            (
+                "mappings.json",
+                "/mappings/0/label",
+                label,
+                &["mappings[0].label", "mappings[1].label"],
+            ),
+            (
+                "mappings.json",
+                "/mappings/0/id",
+                json!(36),
+                &["mappings[0]", "mappings[1]"],
+            ),
+            (
+                "mappings.json",
+                "/profiles/0/mappings/0/input",
+                json!("piano"),
+                &["profiles[0].mappings[0].input"],
+            ),
+            (
+                "agents.json",
+                "/agents/0/name",
+                json!("a b"),
+                &["agents[0].name"],
+            ),
+            (
+                "agents.json",
+                "/agents/1/name",
+                json!("claude"),
+                &["agents[0].name", "agents[1].name"],
+            ),
+        ] {
+            let good = fs::read_to_string(dir.join(file)).unwrap();
+            let mut value: Value = serde_json::from_str(&good).unwrap();
+            *value.pointer_mut(at).unwrap() = wrong;
+            fs::write(dir.join(file), value.to_string()).unwrap();
+            let before = on_disk(&dir).unwrap();
+            let error = mappings::load_config(&path).unwrap_err().to_string();
+            assert!(error.starts_with("validation: "), "{error}");
+            assert!(error.contains(&format!("{file}: field")), "{at}: {error}");
+            for field in fields {
+                assert!(error.contains(&format!("`{field}`")), "{at}: {error}");
+            }
+            assert_eq!(on_disk(&dir).unwrap(), before, "{file}: nothing is saved");
+            fs::write(dir.join(file), good).unwrap();
+        }
+        mappings::load_config(&path).unwrap();
+        // The rules' own words, which the menus show, name no field.
+        config.agents[0].name = "a b".into();
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.starts_with("agent name/window"), "{error}");
         fs::remove_dir_all(dir).unwrap();
     }
 }

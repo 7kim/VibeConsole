@@ -1,7 +1,8 @@
+use crate::config::place::{at, clash, reworded};
 pub use crate::context::Context;
 use crate::feedback::{Feedback, Settings};
 use crate::{Control, DEVICE, Result, exchange};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -435,77 +436,86 @@ impl Mapping {
     }
     pub fn validate(&self) -> Result<()> {
         self.control.validate()?;
-        self.action.validate()?;
+        self.action.validate().map_err(at("action"))?;
+        // The feedback this mapping sets, where a rule allows none.
+        let feedback = self.feedback.field();
         if self.action == crate::actions::Action::Shortcut {
-            if self.behavior == Behavior::Trigger
-                || parse_shortcut(&self.keys.join("+"))? != self.keys
-            {
-                return Err("invalid keyboard shortcut behavior/keys".into());
+            let wrong = "invalid keyboard shortcut behavior/keys";
+            if self.behavior == Behavior::Trigger {
+                return Err(at("behavior")(wrong));
             }
-        } else if self.behavior != self.action.behavior()
-            || !self.keys.is_empty()
-            || self.feedback.enabled()
+            if parse_shortcut(&self.keys.join("+")).map_err(at("keys"))? != self.keys {
+                return Err(at("keys")(wrong));
+            }
+        } else if let Some(field) = (self.behavior != self.action.behavior())
+            .then_some("behavior")
+            .or((!self.keys.is_empty()).then_some("keys"))
+            .or(feedback)
         {
-            return Err(
-                "application/system actions require Trigger, empty keys, and no feedback".into(),
-            );
+            return Err(at(field)(
+                "application/system actions require Trigger, empty keys, and no feedback",
+            ));
         }
         // v7.8 tickets 12, 16: suspend and turning the controller off (alone or as a step) fire
         // only after a one-second hold, whatever the file says.
         if self.action.must_hold() && !self.risky {
-            return Err(format!(
+            return Err(at("risky")(format!(
                 "{}: {} must be held for one second (risky)",
                 self.control.label(),
                 self.action.description()
-            )
-            .into());
+            )));
         }
         let xbox = self.context.xbox_program().is_some() || self.context == Context::Answer;
         let key = matches!(self.control.message, crate::Message::Key(_));
+        // v7.8 ticket 23: the layer button is tuning's, checked with the whole config.
+        // v7.9 ticket 19: the Xbox button is mappable.
+        let wrong = "invalid mapping context or label";
         if xbox != (self.control.message == crate::Message::Button)
             || key != (self.context == Context::Buttons)
-            // v7.8 ticket 23: the layer button is tuning's, checked with the whole config.
-            // v7.9 ticket 19: the Xbox button is mappable.
-            || self.label.is_empty()
+        {
+            return Err(at("context")(wrong));
+        }
+        if self.label.is_empty()
             || self.label.len() > 80
             || self.label.chars().any(char::is_control)
         {
-            return Err("invalid mapping context or label".into());
+            return Err(at("label")(wrong));
         }
         use crate::Message;
         // v7.9 ticket 272: a CC's hold and double-tap (direction 2, 3) belong to a pedal only.
         let pedal_press =
             crate::gamepad::press_of(self.control).is_some() && self.control.message == Message::Cc;
-        let valid = (!pedal_press || self.input == Input::Pedal)
-            && match self.input {
+        // The field that doesn't fit the others.
+        let unless = |fits: bool, field| (!fits).then_some(field);
+        let tapped = unless(self.behavior != Behavior::Pulse, "behavior");
+        let wrong =
+            unless(!pedal_press || self.input == Input::Pedal, "direction").or_else(|| match self
+                .input
+            {
                 Input::Pad => {
-                    matches!(
+                    let press = matches!(
                         self.control.message,
                         Message::Note | Message::Button | Message::Key(_)
-                    ) && self.behavior != Behavior::Pulse
+                    );
+                    unless(press, "input").or(tapped)
                 }
-                Input::Piano => {
-                    self.control.message == Message::Note && self.behavior != Behavior::Pulse
-                }
-                Input::Pedal => {
-                    self.control.message == Message::Cc
-                        && (self.control.direction == 1 || pedal_press)
-                        && self.behavior != Behavior::Pulse
-                }
+                Input::Piano => unless(self.control.message == Message::Note, "input").or(tapped),
+                Input::Pedal => unless(self.control.message == Message::Cc, "input")
+                    .or(unless(
+                        self.control.direction == 1 || pedal_press,
+                        "direction",
+                    ))
+                    .or(tapped),
                 Input::Knob { step } | Input::RelativeKnob { step } => {
-                    self.control.message == Message::Cc
-                        && (1..=if matches!(self.input, Input::RelativeKnob { .. }) {
-                            8
-                        } else {
-                            127
-                        })
-                            .contains(&step)
-                        && (self.behavior == Behavior::Pulse
-                            || (self.behavior == Behavior::Trigger
-                                && (self.action.audio()
-                                    || (self.action.dial()
-                                        && matches!(self.input, Input::Knob { .. })))))
-                        && !self.feedback.enabled()
+                    let relative = matches!(self.input, Input::RelativeKnob { .. });
+                    let steps = 1..=if relative { 8 } else { 127 };
+                    let turns = self.behavior == Behavior::Pulse
+                        || (self.behavior == Behavior::Trigger
+                            && (self.action.audio() || (self.action.dial() && !relative)));
+                    let input = self.control.message == Message::Cc && steps.contains(&step);
+                    unless(input, "input")
+                        .or(unless(turns, "behavior"))
+                        .or(feedback)
                 }
                 Input::Joystick {
                     center,
@@ -524,42 +534,51 @@ impl Mapping {
                     } else {
                         center.saturating_sub(min)
                     };
-                    self.control.message != Message::Note
-                        && self.behavior == Behavior::Hold
-                        && !self.feedback.enabled()
+                    let input = self.control.message != Message::Note
                         && min <= center
                         && center <= max
                         && max <= limit
                         && hysteresis < deadzone
                         && deadzone
                             .checked_add(hysteresis)
-                            .is_some_and(|threshold| threshold < reach)
+                            .is_some_and(|threshold| threshold < reach);
+                    unless(self.behavior == Behavior::Hold, "behavior")
+                        .or(feedback)
+                        .or(unless(input, "input"))
                 }
-            };
+            });
         if matches!(self.action, crate::actions::Action::TellAgent { .. })
             && (!self.input.press()
                 || crate::gamepad::press_of(self.control) == Some(crate::gamepad::Press::Double)
                 || crate::gamepad::combo_buttons(self.control).is_some())
         {
-            return Err("Tell an agent requires one continuously held control".into());
+            return Err(at("action")(
+                "Tell an agent requires one continuously held control",
+            ));
         }
         if matches!(self.action, crate::actions::Action::Password { .. }) && !self.input.press() {
-            return Err("a saved password needs a pad, key, pedal or button press".into());
+            return Err(at("action")(
+                "a saved password needs a pad, key, pedal or button press",
+            ));
         }
         if self.action.dial() && !matches!(self.input, Input::Knob { .. }) {
-            return Err("choice and value actions need an absolute knob".into());
+            return Err(at("action")(
+                "choice and value actions need an absolute knob",
+            ));
         }
         if self.status && !self.action.observable() {
-            return Err("status feedback needs an action with observable state".into());
+            return Err(at("status")(
+                "status feedback needs an action with observable state",
+            ));
         }
         if self.risky && !self.input.press() {
-            return Err("only pad and piano presses can be risky".into());
+            return Err(at("risky")("only pad and piano presses can be risky"));
         }
-        if !valid
-            || ((self.input != Input::Pad || self.context.slot().is_none())
-                && self.feedback.enabled())
-        {
-            return Err("unsupported control/profile/behavior/feedback combination".into());
+        let lit = self.input == Input::Pad && self.context.slot().is_some();
+        if let Some(field) = wrong.or(feedback.filter(|_| !lit)) {
+            return Err(at(field)(
+                "unsupported control/profile/behavior/feedback combination",
+            ));
         }
         self.feedback.validate()
     }
@@ -1312,6 +1331,28 @@ pub struct Profile {
     /// Overrides only: pads and Xbox buttons, no feedback.
     pub mappings: Vec<Mapping>,
 }
+/// Every mapping, Default's and the profiles', with its place in the config.
+fn placed(config: &Config) -> impl Iterator<Item = (String, &Mapping)> {
+    let own = (config.mappings.iter().enumerate()).map(|(i, m)| (format!("mappings[{i}]"), m));
+    own.chain(
+        (config.profiles.iter().enumerate()).flat_map(|(p, profile)| {
+            (profile.mappings.iter().enumerate())
+                .map(move |(i, m)| (format!("profiles[{p}].mappings[{i}]"), m))
+        }),
+    )
+}
+/// Entry `i` of a saved list has a simple name, and no earlier entry has it.
+fn named_once<T>(list: &[(String, T)], i: usize, what: impl Fn() -> String) -> Result<()> {
+    let name = &list[i].0;
+    let field = format!("[{i}].name");
+    if !simple_name(name) {
+        return Err(at(field)(what()));
+    }
+    match list[..i].iter().position(|(n, _)| n == name) {
+        Some(first) => Err(clash(format!("[{first}].name"), field, what())),
+        None => Ok(()),
+    }
+}
 /// v7 ticket 116: saved sequence names are simple names (they can't leave anything), unique,
 /// and each holds valid prompt steps.
 pub(crate) fn validate_sequences(
@@ -1320,15 +1361,12 @@ pub(crate) fn validate_sequences(
     if sequences.len() > 256 {
         return Err("too many saved sequences (256 at most)".into());
     }
-    let mut seen = HashSet::new();
-    for (name, steps) in sequences {
-        if !simple_name(name) || !seen.insert(name.as_str()) {
-            return Err(format!(
-                "saved sequence {name:?}: a unique name of letters, digits, - and _"
-            )
-            .into());
-        }
-        crate::actions::Action::PromptSequence(steps.clone()).validate()?;
+    for (i, (name, steps)) in sequences.iter().enumerate() {
+        named_once(sequences, i, || {
+            format!("saved sequence {name:?}: a unique name of letters, digits, - and _")
+        })?;
+        (crate::actions::Action::PromptSequence(steps.clone()).validate())
+            .map_err(at(format!("[{i}].sequence")))?;
     }
     Ok(())
 }
@@ -1339,44 +1377,43 @@ pub(crate) fn validate_sequences(
 pub(crate) fn step_sequences_fit(config: &Config) -> Result<()> {
     use crate::actions::{Action, Step};
     let library = &config.step_sequences;
-    let mut seen = HashSet::new();
-    for (name, steps) in library {
-        if !simple_name(name) || !seen.insert(name.as_str()) {
-            return Err(format!(
-                "saved step sequence {name:?}: a unique name of letters, digits, - and _"
-            )
-            .into());
-        }
+    for (i, (name, steps)) in library.iter().enumerate() {
+        named_once(library, i, || {
+            format!("saved step sequence {name:?}: a unique name of letters, digits, - and _")
+        })
+        .map_err(at("step_sequences"))?;
+        let field = format!("step_sequences[{i}].steps");
         if steps.is_empty() {
-            return Err(format!("saved step sequence {name}: it has no steps").into());
+            return Err(at(field)(format!(
+                "saved step sequence {name}: it has no steps"
+            )));
         }
-        Action::Sequence(steps.clone()).validate()?;
+        (Action::Sequence(steps.clone()).validate()).map_err(at(field))?;
     }
-    let mapped = (config.mappings.iter())
-        .chain(config.profiles.iter().flat_map(|p| &p.mappings))
-        .filter_map(|m| match &m.action {
-            Action::Sequence(steps) | Action::PressSequence(steps) => {
-                Some((m.control.label(), steps))
-            }
-            _ => None,
-        });
-    let owners = (library.iter())
-        .map(|(name, steps)| (format!("saved step sequence {name}"), steps))
+    let mapped = placed(config).filter_map(|(place, m)| match &m.action {
+        Action::Sequence(steps) | Action::PressSequence(steps) => {
+            Some((format!("{place}.action"), m.control.label(), steps))
+        }
+        _ => None,
+    });
+    let owners = (library.iter().enumerate())
+        .map(|(i, (name, steps))| {
+            let place = format!("step_sequences[{i}].steps");
+            (place, format!("saved step sequence {name}"), steps)
+        })
         .chain(mapped);
-    for (owner, steps) in owners {
+    for (place, owner, steps) in owners {
         for step in steps {
             match step {
                 Step::Run(n) if !library.iter().any(|(l, _)| l == n) => {
-                    return Err(format!(
+                    return Err(at(place)(format!(
                         "{owner} runs saved step sequence {n}, which doesn't exist"
-                    )
-                    .into());
+                    )));
                 }
                 Step::NextPrompt(n) if saved_sequence(config, n).is_none() => {
-                    return Err(format!(
+                    return Err(at(place)(format!(
                         "{owner} sends the next prompt of {n}, which doesn't exist"
-                    )
-                    .into());
+                    )));
                 }
                 _ => {}
             }
@@ -1388,14 +1425,16 @@ pub(crate) fn step_sequences_fit(config: &Config) -> Result<()> {
         library: &'a [(String, Vec<crate::actions::Step>)],
         path: &mut Vec<&'a str>,
     ) -> Result<()> {
-        if let Some(at) = path.iter().position(|n| *n == name) {
-            let mut cycle = path[at..].to_vec();
+        if let Some(start) = path.iter().position(|n| *n == name) {
+            let mut cycle = path[start..].to_vec();
             cycle.push(name);
-            return Err(format!(
+            let what = format!(
                 "saved step sequences can't contain themselves: {}",
                 cycle.join(" → ")
-            )
-            .into());
+            );
+            let i = library.iter().position(|(n, _)| n == name);
+            let i = i.unwrap_or_default();
+            return Err(at(format!("step_sequences[{i}].steps"))(what));
         }
         path.push(name);
         let steps = library.iter().find(|(n, _)| n == name).map(|(_, s)| s);
@@ -1411,19 +1450,18 @@ pub(crate) fn step_sequences_fit(config: &Config) -> Result<()> {
         walk(name, library, &mut Vec::new())?;
     }
     // v7.9 ticket 78: a control that runs a saved sequence holding a held step is held too.
-    let controls = (config.mappings.iter()).chain(config.profiles.iter().flat_map(|p| &p.mappings));
-    let unheld = (controls.filter(|m| !m.risky))
-        .filter_map(|m| {
-            held_run(library, &m.action)
-                .map(|name| format!("{} runs saved step sequence {name}", m.control.label()))
+    let (places, unheld): (Vec<_>, Vec<_>) = (placed(config).filter(|(_, m)| !m.risky))
+        .filter_map(|(place, m)| {
+            let name = held_run(library, &m.action)?;
+            let what = format!("{} runs saved step sequence {name}", m.control.label());
+            Some((format!("{place}.risky"), what))
         })
-        .collect::<Vec<_>>();
-    if !unheld.is_empty() {
-        return Err(format!(
+        .unzip();
+    if let Some(place) = places.into_iter().next() {
+        return Err(at(place)(format!(
             "{}: it holds a step that must be held for one second, so these must be held too (risky)",
             unheld.join("; ")
-        )
-        .into());
+        )));
     }
     Ok(())
 }
@@ -1745,11 +1783,12 @@ pub fn replace_step_actions(
 /// v7 ticket 115: an Xbox program name is one printable line of at most 32 characters, with
 /// no tab, and not a lone `-` (which means "no name").
 pub(crate) fn validate_xbox_names(names: &[String]) -> Result<()> {
-    if names
+    if let Some(i) = names
         .iter()
-        .any(|n| n.chars().count() > 32 || n == "-" || n.chars().any(char::is_control))
+        .position(|n| n.chars().count() > 32 || n == "-" || n.chars().any(char::is_control))
     {
-        return Err("an Xbox program name is up to 32 printable characters".into());
+        let what = "an Xbox program name is up to 32 printable characters";
+        return Err(at(format!("[{i}]"))(what));
     }
     Ok(())
 }
@@ -1760,6 +1799,19 @@ impl Config {
         tuning.mouse = self.xbox_mouse[usize::from(program.clamp(1, XBOX_PROGRAMS) - 1)];
         tuning
     }
+}
+/// Xbox tuning as the Xbox program at `index` uses it, with its own mouse stick. The shared
+/// tuning is checked before, so what is refused here is that stick.
+pub(crate) fn validate_tuning_in(tuning: Tuning, index: usize) -> Result<Tuning> {
+    let mouse = tuning.mouse;
+    tuning.validate().map_err(|e| match mouse.side() {
+        Some(side) => clash(
+            format!("xbox_mouse[{index}]"),
+            format!("tuning.sticks[{side}]"),
+            e,
+        ),
+        None => at("tuning")(e),
+    })
 }
 /// The name an Xbox program shows: its own, else "Program N".
 pub fn xbox_program_name(config: &Config, program: u8) -> String {
@@ -1793,37 +1845,48 @@ pub(crate) fn validate_profiles(profiles: &[Profile]) -> Result<()> {
     if profiles.len() > 32 {
         return Err("too many app profiles (32 at most)".into());
     }
-    let mut apps = HashSet::new();
+    let mut apps = HashMap::new();
     for (i, profile) in profiles.iter().enumerate() {
-        if !valid_profile_name(&profile.name) {
-            return Err(format!("invalid profile name {:?}", profile.name).into());
+        let name = &profile.name;
+        let field = format!("[{i}].name");
+        if !valid_profile_name(name) {
+            return Err(at(field)(format!("invalid profile name {name:?}")));
         }
-        if profiles[..i].iter().any(|p| p.name == profile.name) {
-            return Err(format!("profile {} exists twice", profile.name).into());
+        if let Some(first) = profiles[..i].iter().position(|p| p.name == *name) {
+            let what = format!("profile {name} exists twice");
+            return Err(clash(format!("[{first}].name"), field, what));
         }
         if profile.mappings.len() > 512 {
-            return Err(format!("profile {}: too many overrides", profile.name).into());
+            let what = format!("profile {name}: too many overrides");
+            return Err(at(format!("[{i}].mappings"))(what));
         }
-        for app in &profile.apps {
+        for (a, app) in profile.apps.iter().enumerate() {
+            let field = format!("[{i}].apps[{a}]");
             if !valid_app_id(app) {
-                return Err(format!("invalid app ID {app:?} in profile {}", profile.name).into());
+                let what = format!("invalid app ID {app:?} in profile {name}");
+                return Err(at(field)(what));
             }
-            if !apps.insert(app.as_str()) {
-                return Err(format!("{app} is in two profiles").into());
+            if let Some(first) = apps.insert(app.as_str(), field.clone()) {
+                return Err(clash(first, field, format!("{app} is in two profiles")));
             }
         }
-        let mut seen = HashSet::new();
-        for mapping in &profile.mappings {
-            mapping.validate()?;
-            if mapping.input != Input::Pad || mapping.feedback.enabled() {
-                return Err(format!(
-                    "profile {}: overrides are pads and Xbox buttons without feedback",
-                    profile.name
-                )
-                .into());
+        for (m, mapping) in profile.mappings.iter().enumerate() {
+            let place = format!("[{i}].mappings[{m}]");
+            mapping.validate().map_err(at(place.as_str()))?;
+            let feedback = mapping.feedback.field();
+            if let Some(field) = (mapping.input != Input::Pad)
+                .then_some("input")
+                .or(feedback)
+            {
+                return Err(at(format!("{place}.{field}"))(format!(
+                    "profile {name}: overrides are pads and Xbox buttons without feedback"
+                )));
             }
-            if !seen.insert((mapping.context, mapping.control)) {
-                return Err(format!("profile {}: a control is set twice", profile.name).into());
+            let same = |o: &Mapping| (o.context, o.control) == (mapping.context, mapping.control);
+            if let Some(first) = profile.mappings[..m].iter().position(same) {
+                let first = format!("[{i}].mappings[{first}]");
+                let what = format!("profile {name}: a control is set twice");
+                return Err(clash(first, place, what));
             }
         }
     }
@@ -3278,61 +3341,60 @@ impl Tuning {
     }
 
     pub fn validate(self) -> Result<Self> {
-        for (ms, range, what) in [
-            (self.hold_ms, HOLD_MS, "hold time"),
-            (self.double_ms, DOUBLE_MS, "double-tap time"),
-            (self.combo_ms, COMBO_MS, "combo time"),
+        for (field, ms, range, what) in [
+            ("hold_ms", self.hold_ms, HOLD_MS, "hold time"),
+            ("double_ms", self.double_ms, DOUBLE_MS, "double-tap time"),
+            ("combo_ms", self.combo_ms, COMBO_MS, "combo time"),
         ] {
             if !range.contains(&ms) {
-                return Err(format!(
+                return Err(at(field)(format!(
                     "tuning: the {what} must be {}–{} ms",
                     range.start(),
                     range.end()
-                )
-                .into());
+                )));
             }
         }
         if !RUMBLE_MS.contains(&self.rumble_ms) {
-            return Err(format!(
+            return Err(at("rumble_ms")(format!(
                 "tuning: rumble length must be {}–{} ms",
                 RUMBLE_MS.start(),
                 RUMBLE_MS.end()
-            )
-            .into());
+            )));
         }
         // v7.8 ticket 23: the Xbox button cycles profiles and locks; View and Menu, held, pick
         // Xbox programs (so they never reach the layer switch).
         // v7.9 ticket 11: one button per layer 2–8, each once. v7.9 ticket 112: or none.
         if self.layers.len() > usize::from(XBOX_LAYERS - 1) {
-            return Err("tuning: layers 2 to 8 need 0 to 7 layer buttons".into());
+            return Err(at("layer_buttons")(
+                "tuning: layers 2 to 8 need 0 to 7 layer buttons",
+            ));
         }
         for (i, button) in self.layers.iter().enumerate() {
             let layer = i + 2;
+            let field = format!("layer_buttons[{i}]");
             match crate::gamepad::BUTTONS
                 .get(usize::from(*button))
                 .map(|(_, name)| *name)
             {
                 None => {
-                    return Err(
-                        format!("tuning: the layer {layer} button must be an Xbox button").into(),
-                    );
+                    let what = format!("tuning: the layer {layer} button must be an Xbox button");
+                    return Err(at(field)(what));
                 }
                 Some("Xbox") => {
-                    return Err(format!("tuning: the Xbox button can't be the layer {layer} button: it cycles profiles and locks").into());
+                    return Err(at(field)(format!(
+                        "tuning: the Xbox button can't be the layer {layer} button: it cycles profiles and locks"
+                    )));
                 }
                 Some(name @ ("View" | "Menu")) => {
-                    return Err(format!(
+                    return Err(at(field)(format!(
                         "tuning: {name} can't be the layer {layer} button: held, it picks Xbox programs"
-                    )
-                    .into());
+                    )));
                 }
                 Some(name) => {
                     if let Some(first) = self.layers[..i].iter().position(|b| b == button) {
-                        return Err(format!(
-                            "tuning: {name} is already the layer {} button",
-                            first + 2
-                        )
-                        .into());
+                        let what =
+                            format!("tuning: {name} is already the layer {} button", first + 2);
+                        return Err(clash(format!("layer_buttons[{first}]"), field, what));
                     }
                 }
             }
@@ -3341,31 +3403,33 @@ impl Tuning {
             (0, "left", MouseStick::Left),
             (1, "right", MouseStick::Right),
         ] {
-            self.sticks[stick].validate(side)?;
+            (self.sticks[stick].validate(side)).map_err(at(format!("sticks[{stick}]")))?;
             if self.mouse == mouse && self.sticks[stick] != StickMode::Linear {
-                return Err(format!(
+                return Err(at(format!("sticks[{stick}]"))(format!(
                     "tuning: the {side} stick moves the pointer, so it can't be in angle mode"
-                )
-                .into());
+                )));
             }
         }
         if self.dead_zone > 90 {
-            return Err("tuning: dead zone must be 0–90%".into());
+            return Err(at("dead_zone")("tuning: dead zone must be 0–90%"));
         }
         if !(1..=100).contains(&self.trigger) {
-            return Err("tuning: trigger fire point must be 1–100%".into());
+            return Err(at("trigger")("tuning: trigger fire point must be 1–100%"));
         }
         match self.hard_point {
             Some(hard) if (50..=100).contains(&hard) && hard > self.trigger => {}
             None if self.trigger == 100 => {}
             _ => {
-                return Err(
-                    "tuning: hard point must be 50–100% and above the trigger fire point".into(),
-                );
+                let what = "tuning: hard point must be 50–100% and above the trigger fire point";
+                // In its own range it's the two together that don't fit.
+                return Err(match self.hard_point {
+                    Some(hard) if !(50..=100).contains(&hard) => at("hard_point")(what),
+                    _ => clash("trigger", "hard_point", what),
+                });
             }
         }
         if !(1..=50).contains(&self.mouse_speed) {
-            return Err("tuning: mouse speed must be 1–50".into());
+            return Err(at("mouse_speed")("tuning: mouse speed must be 1–50"));
         }
         Ok(self)
     }
@@ -3493,18 +3557,24 @@ pub fn valid_device_name(name: &str) -> bool {
 }
 pub(crate) fn validate_devices(devices: &[String], active: Option<&String>) -> Result<()> {
     if devices.len() > crate::context::DeviceNo::ALL.count() {
-        return Err("too many MIDI devices (16 at most)".into());
+        return Err(at("midi_devices")("too many MIDI devices (16 at most)"));
     }
     for (i, name) in devices.iter().enumerate() {
         if !valid_device_name(name) {
-            return Err(format!("invalid MIDI device name {name:?}").into());
+            let what = format!("invalid MIDI device name {name:?}");
+            return Err(at(format!("midi_devices[{i}]"))(what));
         }
-        if devices[..i].contains(name) {
-            return Err(format!("MIDI device {name} listed twice").into());
+        if let Some(first) = devices[..i].iter().position(|d| d == name) {
+            let what = format!("MIDI device {name} listed twice");
+            let (first, second) = (
+                format!("midi_devices[{first}]"),
+                format!("midi_devices[{i}]"),
+            );
+            return Err(clash(first, second, what));
         }
     }
     if active.is_some_and(|a| !devices.contains(a)) {
-        return Err("the active MIDI device isn't listed".into());
+        return Err(at("midi_active")("the active MIDI device isn't listed"));
     }
     Ok(())
 }
@@ -3567,15 +3637,19 @@ pub fn herdr_name(name: &str) -> bool {
 }
 impl Agent {
     pub fn new(name: &str, launch: &str, window: &str) -> Result<Self> {
-        if !simple_name(name)
-            || !simple_name(window)
-            || launch.trim().is_empty()
-            || launch.len() > 4096
-            || launch.chars().any(char::is_control)
-        {
-            return Err(
-                "agent name/window must be simple names; launch must be one nonempty line".into(),
-            );
+        let line = !launch.trim().is_empty()
+            && launch.len() <= 4096
+            && !launch.chars().any(char::is_control);
+        for (field, valid) in [
+            ("name", simple_name(name)),
+            ("window", simple_name(window)),
+            ("launch", line),
+        ] {
+            if !valid {
+                return Err(at(field)(
+                    "agent name/window must be simple names; launch must be one nonempty line",
+                ));
+            }
         }
         Ok(Self {
             name: name.into(),
@@ -3615,19 +3689,21 @@ pub(crate) fn validate_variables(list: &[(String, String)], kind: &str) -> Resul
     if list.len() > 64 {
         return Err(format!("too many {kind} variables").into());
     }
-    let mut names = HashSet::new();
-    for (name, value) in list {
+    for (i, (name, value)) in list.iter().enumerate() {
+        let field = format!("[{i}].name");
         if !variable_name(name) {
-            return Err(format!("{kind} variable name {name:?} must be letters, digits and _, not starting with a digit").into());
+            return Err(at(field)(format!(
+                "{kind} variable name {name:?} must be letters, digits and _, not starting with a digit"
+            )));
         }
         if value.len() > 4096 || value.chars().any(char::is_control) {
-            return Err(format!(
+            return Err(at(format!("[{i}].value"))(format!(
                 "{kind} variable {name} must be one line without control characters"
-            )
-            .into());
+            )));
         }
-        if !names.insert(name) {
-            return Err(format!("duplicate {kind} variable {name}").into());
+        if let Some(first) = list[..i].iter().position(|(n, _)| n == name) {
+            let what = format!("duplicate {kind} variable {name}");
+            return Err(clash(format!("[{first}].name"), field, what));
         }
     }
     Ok(())
@@ -3713,48 +3789,47 @@ pub(crate) fn validate_agents(agents: &[Agent]) -> Result<()> {
     if agents.len() > 64 {
         return Err("too many agents".into());
     }
-    let mut names = HashSet::new();
-    let mut windows = HashSet::new();
-    for agent in agents {
-        Agent::new(&agent.name, &agent.launch, &agent.window)?;
-        agent.dir.as_deref().map(directory_syntax).transpose()?;
-        crate::status::valid_octave(agent.octave)?;
+    for (i, agent) in agents.iter().enumerate() {
+        Agent::new(&agent.name, &agent.launch, &agent.window).map_err(at(format!("[{i}]")))?;
+        (agent.dir.as_deref().map(directory_syntax).transpose())
+            .map_err(at(format!("[{i}].dir")))?;
+        crate::status::valid_octave(agent.octave).map_err(at(format!("[{i}].octave")))?;
         if let Some(id) = &agent.session
             && (agent.host != Host::Orca || !crate::status::valid_id(id))
         {
-            return Err(format!(
+            return Err(at(format!("[{i}].session"))(format!(
                 "agent {}: its session must be an Orca session ID, on an Orca agent",
                 agent.name
-            )
-            .into());
+            )));
         }
         match agent.host {
             Host::Orca if !simple_name(&agent.launch) => {
-                return Err(format!(
+                return Err(at(format!("[{i}].launch"))(format!(
                     "Orca agent {}: its kind must be one simple name (e.g. claude), not a command",
                     agent.name
-                )
-                .into());
+                )));
             }
             Host::Herdr if !herdr_name(&agent.name) => {
-                return Err(format!(
+                return Err(at(format!("[{i}].name"))(format!(
                     "herdr agent {}: herdr names are lowercase letters, digits, _ and -",
                     agent.name
-                )
-                .into());
+                )));
             }
             // The server runs `codex app-server`; launch flags would be dropped, so none.
             Host::AppServer if agent.launch != "codex" => {
-                return Err(format!(
+                return Err(at(format!("[{i}].launch"))(format!(
                     "app-server agent {}: only a Codex launch (codex, no flags) can run on app-server",
                     agent.name
-                )
-                .into());
+                )));
             }
             _ => {}
         }
-        if !names.insert(&agent.name) || !windows.insert(&agent.window) {
-            return Err("agent names and tmux windows must be unique".into());
+        let same = |field: &str, text: fn(&Agent) -> &str| {
+            let first = (agents[..i].iter()).position(|a| text(a) == text(agent))?;
+            Some((format!("[{first}].{field}"), format!("[{i}].{field}")))
+        };
+        if let Some((a, b)) = same("name", |a| &a.name).or_else(|| same("window", |a| &a.window)) {
+            return Err(clash(a, b, "agent names and tmux windows must be unique"));
         }
     }
     Ok(())
@@ -3765,33 +3840,39 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         self.validate_devices()?;
         self.validate_mappings()?;
-        flow_shortcut_valid(&self.flow_shortcut)?;
-        flow_rules(&self.flow_shortcut)?;
-        validate_agents(&self.agents)?;
+        flow_shortcut_valid(&self.flow_shortcut).map_err(at("flow_shortcut"))?;
+        flow_rules(&self.flow_shortcut).map_err(at("flow_shortcut"))?;
+        validate_agents(&self.agents).map_err(at("agents"))?;
         // v7.9 ticket 141: the app-server runs its thread in the agent's folder.
-        for agent in self.agents.iter().filter(|a| a.host == Host::AppServer) {
-            if self.agent_directory(agent)?.is_none() {
-                return Err(format!(
+        for (i, agent) in self.agents.iter().enumerate() {
+            if agent.host != Host::AppServer {
+                continue;
+            }
+            let field = match (&agent.dir, &self.agent_dir) {
+                (None, Some(_)) => "agent_dir".into(),
+                _ => format!("agents[{i}].dir"),
+            };
+            if (self.agent_directory(agent).map_err(at(field.as_str()))?).is_none() {
+                return Err(at(field)(format!(
                     "app-server agent {} needs a folder; set one in Settings or Agents",
                     agent.name
-                )
-                .into());
+                )));
             }
         }
-        validate_variables(&self.env, "startup")?;
-        validate_variables(&self.vars, "user")?;
+        validate_variables(&self.env, "startup").map_err(at("env"))?;
+        validate_variables(&self.vars, "user").map_err(at("vars"))?;
         self.validate_references()?;
         if self.tmux_app.as_ref().is_some_and(|id| !valid_app_id(id)) {
-            return Err("the tmux app must be an app's desktop ID".into());
+            return Err(at("tmux_app")("the tmux app must be an app's desktop ID"));
         }
-        self.light_patterns.validate()?;
-        crate::status::valid_octave(self.light_other)?;
-        validate_light_folders(&self.light_folders)?;
+        self.light_patterns.validate().map_err(at("mpk.tempos"))?;
+        crate::status::valid_octave(self.light_other).map_err(at("other.octave"))?;
+        validate_light_folders(&self.light_folders).map_err(at("folders"))?;
         self.device_lights.validate()?;
-        validate_favourites(&self.favourites)?;
-        validate_sequences(&self.sequences)?;
-        validate_single_use(&self.single_use)?;
-        validate_categories(&self.prompt_categories)?;
+        validate_favourites(&self.favourites).map_err(at("favourites"))?;
+        validate_sequences(&self.sequences).map_err(at("sequences"))?;
+        validate_single_use(&self.single_use).map_err(at("single_use"))?;
+        validate_categories(&self.prompt_categories).map_err(at("prompt_categories"))?;
         if !THEMES.contains(&self.look.theme.as_str()) {
             return Err(format!("unknown theme {:?}", self.look.theme).into());
         }
@@ -3802,105 +3883,122 @@ impl Config {
     }
     /// The devices, their idle settings, sound combos and tuning.
     fn validate_devices(&self) -> Result<()> {
-        crate::button_devices::validate(&self.button_devices)?;
+        crate::button_devices::validate(&self.button_devices).map_err(at("button_devices"))?;
         validate_devices(&self.midi_devices, self.midi_active.as_ref())?;
-        validate_xbox_names(&self.xbox_names)?;
-        self.idle.validate()?;
+        validate_xbox_names(&self.xbox_names).map_err(at("xbox_programs"))?;
+        self.idle.validate().map_err(at("idle"))?;
         if self.program_idle.keys().any(|id| !(1..=7).contains(id)) {
             return Err(
                 "program idle context must be 1–7; original idle belongs to context 0".into(),
             );
         }
-        for idle in self.program_idle.values() {
-            idle.validate()?;
+        for (id, idle) in &self.program_idle {
+            idle.validate().map_err(at(format!("program_idle.{id}")))?;
         }
         // v7.9 ticket 32: one level per known device, each 1–127.
         let mut named = HashSet::new();
         for (device, level) in &self.hard_levels {
             if !(device == "Akai" || self.midi_devices.contains(device)) || !named.insert(device) {
-                return Err(format!(
+                return Err(at(format!("hard_press.{device}"))(format!(
                     "hard-press level for {device:?}: not a MIDI device here (or named twice)"
-                )
-                .into());
+                )));
             }
             if !(1..=127).contains(level) {
-                return Err(format!("hard-press level for {device}: {level} is not 1–127").into());
+                let what = format!("hard-press level for {device}: {level} is not 1–127");
+                return Err(at(format!("hard_press.{device}"))(what));
             }
         }
         // v7.8 ticket 25: each sound combo is valid and named once.
         for (i, combo) in self.sound_combos.iter().enumerate() {
-            combo.validate()?;
-            if self.sound_combos[..i].iter().any(|c| c.name == combo.name) {
-                return Err(format!("a second sound combo named {}", combo.name).into());
+            combo.validate().map_err(at(format!("sound_combos[{i}]")))?;
+            let first = (self.sound_combos[..i].iter()).position(|c| c.name == combo.name);
+            if let Some(first) = first {
+                let what = format!("a second sound combo named {}", combo.name);
+                let names = [first, i].map(|i| format!("sound_combos[{i}].name"));
+                let [first, second] = names;
+                return Err(clash(first, second, what));
             }
         }
         for program in 1..=XBOX_PROGRAMS {
-            (self.tuning_in(program).validate())
-                .map_err(|e| format!("{}: {e}", xbox_program_name(self, program)))?;
+            validate_tuning_in(self.tuning_in(program), usize::from(program - 1)).map_err(
+                reworded(|e| format!("{}: {e}", xbox_program_name(self, program))),
+            )?;
         }
         Ok(())
     }
     /// The Default mappings, the profiles, and what they use.
     fn validate_mappings(&self) -> Result<()> {
         // v7.9 ticket 41: keys belong to an added button device, and to Default only.
-        if let Some(m) = (self.mappings.iter()).find(|m| {
+        if let Some((i, m)) = (self.mappings.iter().enumerate()).find(|(_, m)| {
             m.context == Context::Buttons
                 && m.control.channel <= crate::button_devices::KEYBOARD
                 && usize::from(m.control.channel) > self.button_devices.len()
         }) {
-            return Err(format!("{}: its button device isn't added", m.label).into());
+            let what = format!("{}: its button device isn't added", m.label);
+            return Err(at(format!("mappings[{i}].channel"))(what));
         }
-        for code in picked_keys(self) {
-            let name = Control::key(crate::button_devices::KEYBOARD, code).label();
-            if let Some(why) = crate::button_devices::unpickable(code) {
-                return Err(format!("{name} can't be picked: {why}").into());
+        for (i, m) in self.mappings.iter().enumerate() {
+            for code in picked_keys_of(std::iter::once(m.control)) {
+                let name = Control::key(crate::button_devices::KEYBOARD, code).label();
+                if let Some(why) = crate::button_devices::unpickable(code) {
+                    let what = format!("{name} can't be picked: {why}");
+                    // A combo's second key is in its id.
+                    let own = m.control.message == crate::Message::Key(code);
+                    let field = if own { "message" } else { "id" };
+                    return Err(at(format!("mappings[{i}].{field}"))(what));
+                }
             }
         }
         // v9 ticket 117: any other control may send a picked key, but while that key itself is
         // down the desktop ignores a second press of it.
-        for m in &self.mappings {
+        for (i, m) in self.mappings.iter().enumerate() {
             for code in picked_keys_of(std::iter::once(m.control)) {
                 if sends(&m.action, &m.keys, code, &self.step_sequences, 0) {
                     let key = crate::button_devices::key_name(code);
-                    return Err(format!(
+                    let field = if m.keys.is_empty() { "action" } else { "keys" };
+                    return Err(at(format!("mappings[{i}].{field}"))(format!(
                         "{} sends {key} while you hold {key}, so it would never arrive",
                         m.label
-                    )
-                    .into());
+                    )));
                 }
             }
         }
-        if let Some(p) = (self.profiles.iter())
-            .find(|p| p.mappings.iter().any(|m| m.context == Context::Buttons))
-        {
-            return Err(format!(
-                "profile {}: button-device keys are set in Default only",
-                p.name
-            )
-            .into());
+        for (p, profile) in self.profiles.iter().enumerate() {
+            let button = (profile.mappings.iter()).position(|m| m.context == Context::Buttons);
+            if let Some(i) = button {
+                let name = &profile.name;
+                let what = format!("profile {name}: button-device keys are set in Default only");
+                return Err(at(format!("profiles[{p}].mappings[{i}].context"))(what));
+            }
         }
         layer_button_free(self)?;
         presses_fit(self)?;
-        combos_fit(&self.mappings, &self.tuning.layers)?;
-        for profile in &self.profiles {
+        combos_fit(&self.mappings, &self.tuning.layers).map_err(at("mappings"))?;
+        for (i, profile) in self.profiles.iter().enumerate() {
             combos_fit(&profile.mappings, &self.tuning.layers)
-                .map_err(|e| format!("profile {}: {e}", profile.name))?;
+                .map_err(reworded(|e| format!("profile {}: {e}", profile.name)))
+                .map_err(at(format!("profiles[{i}].mappings")))?;
         }
         step_sequences_fit(self)?;
-        validate_profiles(&self.profiles)?;
+        validate_profiles(&self.profiles).map_err(at("profiles"))?;
         if let Some(Lock::Profile(name)) = &self.lock
             && !self.profiles.iter().any(|p| p.name == *name)
         {
-            return Err("the locked profile doesn't exist".into());
+            return Err(at("lock")("the locked profile doesn't exist"));
         }
-        let (mut controls, mut labels) = (HashSet::new(), HashSet::new());
         for (i, m) in self.mappings.iter().enumerate() {
-            m.validate()?;
-            if !controls.insert((m.context, m.control)) {
-                return Err("duplicate control assignment in context".into());
+            let place = |i: usize, field: &str| format!("mappings[{i}]{field}");
+            m.validate().map_err(at(place(i, "")))?;
+            let first = |same: &dyn Fn(&Mapping) -> bool| {
+                (self.mappings[..i].iter()).position(|o| o.context == m.context && same(o))
+            };
+            if let Some(first) = first(&|o| o.control == m.control) {
+                let what = "duplicate control assignment in context";
+                return Err(clash(place(first, ""), place(i, ""), what));
             }
-            if !labels.insert((m.context, m.label.as_str())) {
-                return Err("duplicate physical label in context".into());
+            if let Some(first) = first(&|o| o.label == m.label) {
+                let what = "duplicate physical label in context";
+                return Err(clash(place(first, ".label"), place(i, ".label"), what));
             }
             let source = |m: &Mapping| {
                 (
@@ -3910,42 +4008,54 @@ impl Config {
                     m.control.id,
                 )
             };
-            if (self.mappings[..i].iter()).any(|o| source(o) == source(m) && o.input != m.input) {
-                return Err(
-                    "ambiguous source: one emitted control has conflicting input profiles".into(),
-                );
+            if let Some(first) = first(&|o| source(o) == source(m) && o.input != m.input) {
+                let what = "ambiguous source: one emitted control has conflicting input profiles";
+                return Err(clash(place(first, ".input"), place(i, ".input"), what));
             }
-            if m.input == Input::Piano
-                && (self.idle_for(m.context).enabled()
-                    || (self.mappings.iter())
-                        .any(|o| o.context == m.context && o.feedback.enabled()))
-            {
-                return Err("piano context must leave musical feedback unchanged".into());
+            if m.input == Input::Piano {
+                let lit = (self.mappings.iter().enumerate())
+                    .filter(|(_, o)| o.context == m.context)
+                    .find_map(|(i, o)| Some(place(i, &format!(".{}", o.feedback.field()?))));
+                // The idle setting is in devices.json, so it's named only there.
+                let idle = (self.idle_for(m.context).enabled()).then(|| match m.context.number() {
+                    0 => "idle".to_owned(),
+                    n => format!("program_idle.{n}"),
+                });
+                if let Some(lit) = idle.or(lit) {
+                    let what = "piano context must leave musical feedback unchanged";
+                    return Err(clash(lit, place(i, ".input"), what));
+                }
             }
         }
-        for m in (self.mappings.iter()).chain(self.profiles.iter().flat_map(|p| &p.mappings)) {
+        for (place, m) in placed(self) {
             if (m.context.device()).is_some_and(|d| d >= self.midi_devices.len()) {
-                return Err("mapping for an unlisted MIDI device".into());
+                let what = "mapping for an unlisted MIDI device";
+                return Err(at(format!("{place}.context"))(what));
             }
             if self.tuning.hard_point.is_none() && crate::gamepad::is_hard_trigger(m.control) {
-                return Err(
-                    "tuning: lower the trigger fire point before assigning a hard press".into(),
-                );
+                let what = "tuning: lower the trigger fire point before assigning a hard press";
+                return Err(at(format!("{place}.direction"))(what));
             }
+            let action = at(format!("{place}.action"));
             // v7 ticket 116: every pad's saved sequence exists in the library.
             if let crate::actions::Action::SavedSequence(name) = &m.action
                 && !self.sequences.iter().any(|(n, _)| n == name)
             {
-                return Err(format!(
+                let what = format!(
                     "{} uses saved sequence {name}, which doesn't exist",
                     m.control.label()
-                )
-                .into());
+                );
+                return Err(action(what.into()));
             }
             // What is saved is the action's own words, so they must read back as the action.
             let words = m.action.encode();
-            if crate::actions::Action::parse(&words)? != m.action {
-                return Err(format!("{}: {words} doesn't read back the same", m.label).into());
+            match crate::actions::Action::parse(&words) {
+                Err(error) => return Err(action(error)),
+                Ok(read) if read != m.action => {
+                    let what = format!("{}: {words} doesn't read back the same", m.label);
+                    return Err(action(what.into()));
+                }
+                Ok(_) => {}
             }
         }
         Ok(())
@@ -3963,22 +4073,22 @@ impl Config {
     /// Every directory field must expand to an absolute path. Command lines are shell lines:
     /// their `${NAME}` is the shell's (user variables are exported to it), so not checked here.
     fn validate_references(&self) -> Result<()> {
-        crate::passwords::validate(&self.passwords)?;
-        for dir in self
-            .agent_dir
-            .iter()
-            .chain(self.agents.iter().filter_map(|a| a.dir.as_ref()))
+        crate::passwords::validate(&self.passwords).map_err(at("passwords"))?;
+        let own = (self.agents.iter().enumerate())
+            .filter_map(|(i, a)| Some((format!("agents[{i}].dir"), a.dir.as_ref()?)));
+        for (place, dir) in (self.agent_dir.iter())
+            .map(|dir| ("agent_dir".to_owned(), dir))
+            .chain(own)
         {
-            absolute_directory(dir, self)?;
+            absolute_directory(dir, self).map_err(at(place))?;
         }
-        for mapping in &self.mappings {
+        for (i, mapping) in self.mappings.iter().enumerate() {
             for (_, dir) in mapping.action.commands() {
-                absolute_directory(dir, self)?;
+                absolute_directory(dir, self).map_err(at(format!("mappings[{i}].action")))?;
             }
         }
         // v7.8 ticket 25: a control's sound combo exists (so a used one can't be deleted).
-        let profiles = self.profiles.iter().flat_map(|p| &p.mappings);
-        for mapping in self.mappings.iter().chain(profiles) {
+        for (place, mapping) in placed(self) {
             if let crate::actions::Action::SoundCombo(name) = &mapping.action
                 && !self.sound_combos.iter().any(|c| c.name == *name)
             {
@@ -3986,9 +4096,8 @@ impl Config {
                 let control = Some(mapping.label.clone())
                     .filter(|l| !l.is_empty())
                     .unwrap_or_else(|| mapping.control.label());
-                return Err(
-                    format!("{control} uses sound combo {name}, which doesn't exist").into(),
-                );
+                let what = format!("{control} uses sound combo {name}, which doesn't exist");
+                return Err(at(format!("{place}.action"))(what));
             }
         }
         Ok(())
@@ -4036,18 +4145,21 @@ pub fn orca_needs_me_steps() -> Vec<crate::actions::Step> {
 
 /// Folder sources: absolute, one line, each once, at most 64.
 pub fn validate_light_folders(folders: &[(String, i8)]) -> Result<()> {
-    let mut seen = HashSet::new();
     if folders.len() > 64 {
         return Err("too many status-light folders".into());
     }
-    for (folder, octave) in folders {
+    for (i, (folder, octave)) in folders.iter().enumerate() {
+        let field = format!("[{i}].folder");
         if !folder.starts_with('/') || folder.contains(['\t', '\n']) || folder.len() > 4096 {
-            return Err(format!("status-light folder {folder:?} must be one absolute path").into());
+            let what = format!("status-light folder {folder:?} must be one absolute path");
+            return Err(at(field)(what));
         }
-        if !seen.insert(folder.trim_end_matches('/')) {
-            return Err(format!("status-light folder {folder} is listed twice").into());
+        let same = |(f, _): &(String, i8)| f.trim_end_matches('/') == folder.trim_end_matches('/');
+        if let Some(first) = folders[..i].iter().position(same) {
+            let what = format!("status-light folder {folder} is listed twice");
+            return Err(clash(format!("[{first}].folder"), field, what));
         }
-        crate::status::valid_octave(*octave)?;
+        crate::status::valid_octave(*octave).map_err(at(format!("[{i}].octave")))?;
     }
     Ok(())
 }
@@ -4181,50 +4293,47 @@ pub fn check_layer_tap(mapping: &Mapping, layers: &[u8]) -> Result<()> {
     {
         return Ok(());
     }
-    if mapping
-        .context
-        .xbox_program()
-        .is_some_and(|(_, layer)| layer == 1)
-        && mapping.control.direction == 0
-        && matches!(mapping.behavior, Behavior::Tap | Behavior::Trigger)
-        && !mapping.risky
-    {
+    let first = (mapping.context.xbox_program()).is_some_and(|(_, layer)| layer == 1);
+    let field = if !first || mapping.control.direction != 0 {
+        "id"
+    } else if !matches!(mapping.behavior, Behavior::Tap | Behavior::Trigger) {
+        "behavior"
+    } else if mapping.risky {
+        "risky"
+    } else {
         return Ok(());
-    }
-    Err(format!(
+    };
+    Err(at(field)(format!(
         "{} is the layer {layer} button, but it is assigned in {}: choose a Layer 1 tap that doesn't require a hold",
         Control::button(mapping.control.id).label(),
         program_label(mapping.context),
-    )
-    .into())
+    )))
 }
 
 /// Assignments must belong to layers that exist and leave the layer buttons usable.
 fn layer_button_free(config: &Config) -> Result<()> {
     let layers = &config.tuning.layers;
-    let all = config.mappings.iter().map(|m| (m, None)).chain(
-        config
-            .profiles
-            .iter()
-            .flat_map(|p| p.mappings.iter().map(move |m| (m, Some(&p.name)))),
+    let names = (config.mappings.iter().map(|_| None)).chain(
+        (config.profiles.iter()).flat_map(|p| p.mappings.iter().map(move |_| Some(&p.name))),
     );
-    for (mapping, profile) in all {
+    for ((place, mapping), profile) in placed(config).zip(names) {
         if mapping
             .context
             .xbox_program()
             .is_some_and(|(_, layer)| usize::from(layer) > layers.len() + 1)
         {
-            return Err(format!(
+            return Err(at(format!("{place}.context"))(format!(
                 "{} {} has an assignment, but that layer has no layer button",
                 program_label(mapping.context),
                 mapping.control.label()
-            )
-            .into());
+            )));
         }
-        check_layer_tap(mapping, layers).map_err(|error| match profile {
-            Some(name) => format!("{error} (profile {name})").into(),
-            None => error,
-        })?;
+        (check_layer_tap(mapping, layers))
+            .map_err(reworded(|error| match profile {
+                Some(name) => format!("{error} (profile {name})"),
+                None => error.to_string(),
+            }))
+            .map_err(at(place))?;
     }
     Ok(())
 }
@@ -4279,10 +4388,17 @@ pub fn flow_rules(keys: &[String]) -> Result<()> {
 /// that holds its keys or needs the one-second hold (risky) is refused, naming the button.
 /// (A built-in default tap is sent as one quick press too.)
 fn presses_fit(config: &Config) -> Result<()> {
-    let lists = std::iter::once((None, &config.mappings))
-        .chain(config.profiles.iter().map(|p| (Some(&p.name), &p.mappings)));
-    for (profile, list) in lists {
-        for m in list {
+    let profiles = (config.profiles.iter().enumerate()).map(|(i, p)| {
+        (
+            format!("profiles[{i}].mappings"),
+            Some(&p.name),
+            &p.mappings,
+        )
+    });
+    let lists = std::iter::once(("mappings".to_owned(), None, &config.mappings)).chain(profiles);
+    for (rows, profile, list) in lists {
+        for (i, m) in list.iter().enumerate() {
+            let field = |i: usize, name: &str| format!("{rows}[{i}].{name}");
             let Some(press) = crate::gamepad::press_of(m.control) else {
                 continue;
             };
@@ -4292,11 +4408,12 @@ fn presses_fit(config: &Config) -> Result<()> {
                 _ => "double-tap",
             };
             // Ticket 292: a CC's tap is the pedal's only (a knob turning up is direction 1 too).
-            let tap = list.iter().find(|t| {
+            let tap_at = list.iter().position(|t| {
                 t.context == m.context
                     && t.control == button
                     && (t.control.message != crate::Message::Cc || t.input == Input::Pedal)
             });
+            let tap = tap_at.map(|i| &list[i]);
             // v7.9 ticket 286: a CC alone can't tell a pedal from a knob, so a pedal is named
             // by its tap's saved label, or its press's label without the press.
             let name = match (button.message, tap) {
@@ -4319,29 +4436,27 @@ fn presses_fit(config: &Config) -> Result<()> {
             // v7.9 ticket 272: a CC's hold or double-tap is a pedal's: no knob or joystick may
             // share its CC there (Motion would read the CC as one or the other).
             if m.control.message == crate::Message::Cc
-                && let Some(other) = list.iter().find(|o| {
+                && let Some(other) = list.iter().position(|o| {
                     o.context == m.context
                         && o.input != Input::Pedal
                         && o.control.message == crate::Message::Cc
                         && (o.control.channel, o.control.id) == (m.control.channel, m.control.id)
                 })
             {
-                return Err(format!(
+                let what = format!(
                     "{name}'s {what} is on CC{}, but {} uses that CC ({place}): remove the {what} first",
-                    m.control.id,
-                    other.label
-                )
-                .into());
+                    m.control.id, list[other].label
+                );
+                return Err(clash(field(other, "id"), field(i, "id"), what));
             }
             // v7.9 ticket 33: a double press belongs to Flow's own hands-free mode.
             if press == crate::gamepad::Press::Double
                 && m.action == crate::actions::Action::HoldToTalk
             {
-                return Err(format!(
+                return Err(at(field(i, "action"))(format!(
                     "{}: Hold to talk can't be a double-tap: Wispr Flow takes a double press as hands-free ({place})",
                     name
-                )
-                .into());
+                )));
             }
             if press == crate::gamepad::Press::Double
                 && matches!(
@@ -4350,29 +4465,39 @@ fn presses_fit(config: &Config) -> Result<()> {
                         | crate::actions::Action::TellAgent { .. }
                 )
             {
-                return Err(
-                    format!("{}: Tell an agent needs a held control ({place})", name).into(),
-                );
+                return Err(at(field(i, "action"))(format!(
+                    "{name}: Tell an agent needs a held control ({place})"
+                )));
             }
             if crate::gamepad::is_layer_key(button, &config.tuning.layers) {
-                return Err(
-                    format!("{} is a layer button: it takes no {what} ({place})", name).into(),
-                );
+                return Err(at(field(i, "direction"))(format!(
+                    "{name} is a layer button: it takes no {what} ({place})"
+                )));
             }
-            if let Some(tap) = tap.filter(|t| t.behavior == Behavior::Hold) {
-                return Err(format!(
-                    "{} holds its keys while pressed ({}), so it can't also have a {what} ({place}): change its press to tap or remove the {what}",
-                    name,
-                    tap.action_label()
-                )
-                .into());
+            let Some(tap) = tap_at else {
+                continue;
+            };
+            let with_tap =
+                |name, what: String| clash(field(tap, name), field(i, "direction"), what);
+            let tap = &list[tap];
+            if tap.behavior == Behavior::Hold {
+                return Err(with_tap(
+                    "behavior",
+                    format!(
+                        "{} holds its keys while pressed ({}), so it can't also have a {what} ({place}): change its press to tap or remove the {what}",
+                        name,
+                        tap.action_label()
+                    ),
+                ));
             }
-            if tap.is_some_and(|t| t.risky) {
-                return Err(format!(
-                    "{}'s press needs the one-second hold, so it can't also have a {what} ({place}): put the risky action on the hold",
-                    name
-                )
-                .into());
+            if tap.risky {
+                return Err(with_tap(
+                    "risky",
+                    format!(
+                        "{}'s press needs the one-second hold, so it can't also have a {what} ({place}): put the risky action on the hold",
+                        name
+                    ),
+                ));
             }
         }
     }
@@ -4380,23 +4505,24 @@ fn presses_fit(config: &Config) -> Result<()> {
 }
 
 pub(crate) fn combos_fit(mappings: &[Mapping], layers: &[u8]) -> Result<()> {
-    for m in mappings {
+    for (i, m) in mappings.iter().enumerate() {
         let Some(buttons) = crate::gamepad::combo_buttons(m.control) else {
             continue;
         };
         if !m.context.xbox_program().is_some() && m.context != Context::Buttons {
-            return Err(format!("{} needs an Xbox program layer", m.control.label()).into());
+            let what = format!("{} needs an Xbox program layer", m.control.label());
+            return Err(at(format!("[{i}].context"))(what));
         }
-        if let Some(button) = (buttons.into_iter())
-            .find(|b| b.message == crate::Message::Button && layers.contains(&b.id))
+        // A combo's first button is its id, the second its direction.
+        if let Some((button, field)) = (buttons.into_iter().zip(["id", "direction"]))
+            .find(|(b, _)| b.message == crate::Message::Button && layers.contains(&b.id))
         {
-            return Err(format!(
+            return Err(at(format!("[{i}].{field}"))(format!(
                 "{} is a layer button: it takes no combo ({} in {})",
                 button.label(),
                 m.control.label(),
                 program_label(m.context)
-            )
-            .into());
+            )));
         }
     }
     Ok(())
@@ -4408,10 +4534,11 @@ pub(crate) fn validate_favourites(favourites: &[String]) -> Result<()> {
     }
     for (i, key) in favourites.iter().enumerate() {
         if key.is_empty() || key.len() > 200 || key.chars().any(char::is_control) {
-            return Err(format!("invalid favourite {key:?}").into());
+            return Err(at(format!("[{i}]"))(format!("invalid favourite {key:?}")));
         }
-        if favourites[..i].contains(key) {
-            return Err(format!("favourite {key} listed twice").into());
+        if let Some(first) = favourites[..i].iter().position(|f| f == key) {
+            let what = format!("favourite {key} listed twice");
+            return Err(clash(format!("[{first}]"), format!("[{i}]"), what));
         }
     }
     Ok(())
@@ -4419,13 +4546,15 @@ pub(crate) fn validate_favourites(favourites: &[String]) -> Result<()> {
 
 /// v7.9 ticket 15: the prompts used once, each a prompt name in the prompts folder, once.
 pub(crate) fn validate_single_use(prompts: &[String]) -> Result<()> {
-    let mut seen = HashSet::new();
-    for name in prompts {
+    for (i, name) in prompts.iter().enumerate() {
         if !simple_name(name) {
-            return Err(format!("{name:?} isn't a prompt name").into());
+            return Err(at(format!("[{i}]"))(format!(
+                "{name:?} isn't a prompt name"
+            )));
         }
-        if !seen.insert(name) {
-            return Err(format!("names prompt {name} twice").into());
+        if let Some(first) = prompts[..i].iter().position(|p| p == name) {
+            let what = format!("names prompt {name} twice");
+            return Err(clash(format!("[{first}]"), format!("[{i}]"), what));
         }
     }
     Ok(())
@@ -4433,20 +4562,25 @@ pub(crate) fn validate_single_use(prompts: &[String]) -> Result<()> {
 /// v9 ticket 26: each category a name (one line, at most 40 characters, once) and its
 /// prompts, each a prompt name in at most one category.
 pub(crate) fn validate_categories(categories: &[(String, Vec<String>)]) -> Result<()> {
-    let (mut names, mut seen) = (HashSet::new(), HashSet::new());
-    for (name, prompts) in categories {
+    let mut seen = HashMap::new();
+    for (i, (name, prompts)) in categories.iter().enumerate() {
+        let field = format!("[{i}].name");
         if !category_name(name) {
-            return Err(format!("name: {CATEGORY_NAME_RULE}").into());
+            return Err(at(field)(format!("name: {CATEGORY_NAME_RULE}")));
         }
-        if !names.insert(name) {
-            return Err(format!("name: names category {name} twice").into());
+        if let Some(first) = categories[..i].iter().position(|(n, _)| n == name) {
+            let what = format!("name: names category {name} twice");
+            return Err(clash(format!("[{first}].name"), field, what));
         }
-        for prompt in prompts {
+        for (p, prompt) in prompts.iter().enumerate() {
+            let field = format!("[{i}].prompts[{p}]");
             if !simple_name(prompt) {
-                return Err(format!("prompts: {prompt:?} isn't a prompt name").into());
+                let what = format!("prompts: {prompt:?} isn't a prompt name");
+                return Err(at(field)(what));
             }
-            if !seen.insert(prompt) {
-                return Err("prompts: a prompt is in one category at most".into());
+            if let Some(first) = seen.insert(prompt, field.clone()) {
+                let what = "prompts: a prompt is in one category at most";
+                return Err(clash(first, field, what));
             }
         }
     }

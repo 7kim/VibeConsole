@@ -235,35 +235,34 @@ impl Control {
     pub fn validate(self) -> Result<()> {
         // Xbox controls are bounded by `gamepad::CONTROLS` (gestures go past 127, v7 ticket
         // 76); MIDI ids are 7-bit.
-        if !(1..=16).contains(&self.channel)
-            || (!matches!(self.message, Message::Button | Message::Key(_)) && self.id > 127)
-            || match self.message {
-                // 1: hard press (ticket 32); 2, 3: hold, double-tap (ticket 28)
-                Message::Note => !(0..=3).contains(&self.direction),
-                Message::Button => {
-                    self.channel != 1
-                        || !(self.direction == 0
-                            || gamepad::is_hard_trigger(self)
-                            || gamepad::press_of(self).is_some()
-                            || gamepad::combo_buttons(self).is_some())
-                        || usize::from(self.id) >= gamepad::CONTROLS
-                }
-                // 2, 3: hold, double-tap; 4–6: a combo with a second key on the same device
-                Message::Key(code) => {
-                    self.channel > button_devices::KEYBOARD + 1
-                        || !(1..=button_devices::KEY_MAX).contains(&code)
-                        || !((self.id == 0
-                            && (self.direction == 0 || gamepad::press_of(self).is_some()))
-                            || gamepad::combo_buttons(self).is_some())
-                }
-                // 2, 3: a pedal's hold, double-tap (ticket 272)
-                Message::Cc => !(-1..=3).contains(&self.direction) || self.direction == 0,
-                Message::Bend => self.id != 0 || ![-1, 1].contains(&self.direction),
+        let pressed = self.direction == 0 || gamepad::press_of(self).is_some();
+        let combo = gamepad::combo_buttons(self).is_some();
+        let wrong = match self.message {
+            _ if !(1..=16).contains(&self.channel) => Some("channel"),
+            Message::Note | Message::Cc if self.id > 127 => Some("id"),
+            // 1: hard press (ticket 32); 2, 3: hold, double-tap (ticket 28)
+            Message::Note => (!(0..=3).contains(&self.direction)).then_some("direction"),
+            Message::Button if self.channel != 1 => Some("channel"),
+            Message::Button if usize::from(self.id) >= gamepad::CONTROLS => Some("id"),
+            Message::Button => {
+                let known = pressed || gamepad::is_hard_trigger(self) || combo;
+                (!known).then_some("direction")
             }
-        {
-            return Err("invalid control identity".into());
+            // 2, 3: hold, double-tap; 4–6: a combo with a second key on the same device
+            Message::Key(_) if self.channel > button_devices::KEYBOARD + 1 => Some("channel"),
+            Message::Key(code) if !(1..=button_devices::KEY_MAX).contains(&code) => Some("message"),
+            Message::Key(_) if combo => None,
+            Message::Key(_) if !pressed => Some("direction"),
+            Message::Key(_) => (self.id != 0).then_some("id"),
+            // 2, 3: a pedal's hold, double-tap (ticket 272)
+            Message::Cc => (!matches!(self.direction, -1 | 1..=3)).then_some("direction"),
+            Message::Bend if self.id != 0 => Some("id"),
+            Message::Bend => (![-1, 1].contains(&self.direction)).then_some("direction"),
+        };
+        match wrong {
+            Some(field) => Err(config::place::at(field)("invalid control identity")),
+            None => Ok(()),
         }
-        Ok(())
     }
     pub fn label(self) -> String {
         if self.message == Message::Button {
