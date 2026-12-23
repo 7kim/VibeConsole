@@ -5929,6 +5929,9 @@ impl Terminal {
     }
     fn cancel_actions(&mut self) {
         self.actions.cancel();
+        self.actions_cancelled();
+    }
+    fn actions_cancelled(&mut self) {
         // v7.9 ticket 327: a cancelled knob line counts as sent until its job says it didn't
         // run (take_results): one pasted before the cancel is entered, never sent again.
         for (control, (id, agent, line, zone)) in self.knob_lines.drain() {
@@ -9527,6 +9530,7 @@ impl Terminal {
                 return Ok(false);
             }
         };
+        self.refresh.tmux.restart(self.clock.now()); // asked for the target before
         self.answer = Some(Answering {
             agent: agent.clone(),
             target,
@@ -9549,21 +9553,6 @@ impl Terminal {
             "Answering {agent} ({what}): D-pad moves, {accept}, B cancels, X allows for the session, Y next; hold B 1 s to leave"
         );
         Ok(true)
-    }
-    /// v7.9 ticket 36: whether a tmux client shows session `vibe`.
-    fn tmux_attached(&mut self) -> bool {
-        Host::run(
-            self,
-            &[
-                "tmux",
-                "list-clients",
-                "-t",
-                "=vibe",
-                "-F",
-                "#{client_name}",
-            ],
-        )
-        .is_ok_and(|clients| !clients.trim().is_empty())
     }
     /// The window extension must prove the agent's app is in front.
     fn answer_in_front(&self) -> bool {
@@ -9676,9 +9665,10 @@ impl Terminal {
             self.end_answer(&ended)?;
             return Ok(());
         }
+        // v9 ticket 135: it would end a dictation; afterwards, what that sends isn't cancelled.
         let in_front = self.answer_in_front();
-        if self.answer.as_ref().is_some_and(|a| a.in_front != in_front) {
-            self.release_all(ModeCause::AnswerMode)?;
+        if self.voice.is_none() && self.answer.as_ref().is_some_and(|a| a.in_front != in_front) {
+            self.release_but_dictated()?;
             if let Some(answer) = &mut self.answer {
                 answer.in_front = in_front;
             }
@@ -10992,19 +10982,6 @@ impl Terminal {
             self.ask_refresh();
             self.refresh_agent_states();
             self.probe_status();
-            // v7.9 ticket 36: whether a terminal still (or now) shows session `vibe`.
-            if matches!(
-                self.answer.as_ref().map(|a| &a.target),
-                Some(AnswerTarget::Tmux { .. })
-            ) {
-                let attached = self.tmux_attached();
-                if let Some(AnswerTarget::Tmux {
-                    attached: known, ..
-                }) = self.answer.as_mut().map(|a| &mut a.target)
-                {
-                    *known = attached;
-                }
-            }
         }
         if let Err(error) = self.follow_answer() {
             self.end_answer("")?;

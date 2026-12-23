@@ -229,7 +229,7 @@ fn a_focus_change_drops_a_queued_xbox_press() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Dictation starts while the desktop is silent: its answer is dropped, and focus still
+/// Dictation forgets the question a silent desktop holds: its answer is dropped, and focus still
 /// becomes "can't tell" instead of staying what it was.
 #[test]
 fn a_forgotten_question_still_ends_as_cant_tell() {
@@ -281,14 +281,28 @@ fn an_old_answer_no_longer_proves_what_is_in_front() {
         review: false,
         phase: VoicePhase::Recording,
     });
-    clock.advance(Duration::from_secs(30));
-    ui.hear_refresh().unwrap();
+    for _ in 0..30 {
+        clock.advance(Duration::from_secs(1));
+        ui.hear_refresh().unwrap();
+    }
     assert!(ui.answer_in_front());
     ui.voice = None;
     ui.hear_refresh().unwrap();
     assert!(ui.answer_in_front());
     // The loop stood still.
     clock.advance(Duration::from_millis(1001));
+    assert!(!ui.answer_in_front());
+    // Dictating then doesn't make it known again.
+    let (window, _peer) = crate::listening::Listener::fixture(&dir, "Listener2", "Editor");
+    ui.voice = Some(VoiceCapture {
+        window,
+        control: Control::button(2),
+        agent: "codex".into(),
+        selection: None,
+        review: false,
+        phase: VoicePhase::Recording,
+    });
+    ui.hear_refresh().unwrap();
     assert!(!ui.answer_in_front());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -331,5 +345,233 @@ fn the_layout_is_followed_while_the_terminal_may_be_in_front() {
     ui.terminal_focus = Some(true);
     until(&mut ui, |ui| ui.refresh.layout.is_none());
     assert_eq!(layouts.try_iter().count(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 135: an answered tmux agent whose app is in front, so A and X are taps; its
+/// questions come out of the receiver, and the script records what is sent.
+fn answering(
+    name: &str,
+) -> (
+    PathBuf,
+    Terminal,
+    midi::FakeMidi,
+    crate::gamepad::Clock,
+    Receiver<Question>,
+) {
+    let (dir, mut ui, midi, _, asked) = session(name);
+    ui.follow_apps = false;
+    stand_in(&mut ui);
+    let clock = stop_clock(&mut ui);
+    ui.script = Some(Play {
+        tmux_windows: "@1\tw1\n",
+        tmux_panes: "%7\n",
+        tmux_clients: "/dev/pts/3\n",
+        ..Play::default()
+    });
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    config.tmux_app = Some("firefox.desktop".into());
+    mappings::save_config(&ui.path, &config).unwrap();
+    ui.last_focus = config.tmux_app;
+    ui.agent_places = vec![(mappings::Host::Tmux, None)];
+    ui.agent_states = vec![("claude".into(), "w1".into(), AgentState::NeedsInput)];
+    ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
+    ui.answer_next().unwrap();
+    assert!(ui.answer_in_front(), "{}", ui.notice);
+    (dir, ui, midi, clock, asked)
+}
+/// The half-second refresh, and the tmux question it asks.
+fn ask_tmux(ui: &mut Terminal, asked: &Receiver<Question>) -> Sender<Result<String, String>> {
+    ui.ask_refresh();
+    let (argv, reply) = asked.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(argv, "#{client_name}");
+    reply
+}
+/// What a tap on `button` sends the agent.
+fn tapped(ui: &mut Terminal, clock: &crate::gamepad::Clock, button: u8) -> Option<String> {
+    let before = ui.script.as_ref().unwrap().ran.len();
+    clock.advance(Duration::from_millis(1));
+    for down in [true, false] {
+        xbox(ui, Control::button(button), down);
+    }
+    ui.script.as_ref().unwrap().ran.get(before).cloned()
+}
+/// As [`settled`], keeping the fake agent (`until` would make its states due again).
+fn tmux_settled(ui: &mut Terminal) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ui.refresh.idle() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+        ui.tick().unwrap();
+    }
+}
+const A: u8 = 0;
+const X: u8 = 2;
+const DOWN: u8 = 14;
+
+#[test]
+fn an_answer_is_sent_at_once_while_tmux_never_answers_and_then_needs_the_hold() {
+    let (dir, mut ui, _midi, clock, asked) = answering("silent-tmux");
+    let silent = ask_tmux(&mut ui, &asked);
+    let sends = |key: &str| Some(format!("tmux send-keys -t %7 {key}"));
+    assert_eq!(tapped(&mut ui, &clock, DOWN), sends("Down")); // waiting here would never end
+    assert_eq!(tapped(&mut ui, &clock, A), sends("Enter"));
+    clock.advance(Duration::from_secs(2));
+    ui.tick().unwrap();
+    for button in [A, X] {
+        assert_eq!(tapped(&mut ui, &clock, button), None);
+        assert!(ui.notice.contains("hold 1 s to accept"), "{}", ui.notice);
+    }
+    assert_eq!(tapped(&mut ui, &clock, DOWN), sends("Down"));
+    for _ in 0..5 {
+        clock.advance(Duration::from_secs(1));
+        ui.ask_refresh();
+        ui.tick().unwrap();
+    }
+    assert!(asked.try_recv().is_err(), "one tmux question at a time");
+    // The next target may be shown, but the question for the last one still hangs: what was
+    // seen as it was chosen isn't kept for ever.
+    ui.end_answer("").unwrap();
+    ui.answer_next().unwrap();
+    assert_eq!(tapped(&mut ui, &clock, A), sends("Enter"));
+    clock.advance(Duration::from_secs(2));
+    ui.tick().unwrap();
+    assert_eq!(tapped(&mut ui, &clock, A), None);
+    // It answers at last: dropped, and the next question counts again.
+    silent.send(Ok("/dev/pts/3\n".into())).unwrap();
+    tmux_settled(&mut ui);
+    assert!(!ui.answer_in_front());
+    ask_tmux(&mut ui, &asked)
+        .send(Ok("/dev/pts/3\n".into()))
+        .unwrap();
+    tmux_settled(&mut ui);
+    assert_eq!(tapped(&mut ui, &clock, A), sends("Enter"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_tmux_answer_for_an_earlier_target_changes_nothing() {
+    let (dir, mut ui, _midi, _clock, asked) = answering("earlier-target");
+    let gone = ask_tmux(&mut ui, &asked);
+    ui.end_answer("").unwrap();
+    ui.answer_next().unwrap();
+    gone.send(Ok(String::new())).unwrap();
+    tmux_settled(&mut ui);
+    assert!(ui.answer_in_front(), "the new target is as it was chosen");
+    // Ended: nothing starts it again, and nothing more is asked.
+    let late = ask_tmux(&mut ui, &asked);
+    ui.end_answer("").unwrap();
+    late.send(Ok("/dev/pts/3\n".into())).unwrap();
+    tmux_settled(&mut ui);
+    assert!(ui.answer.is_none());
+    ui.ask_refresh();
+    assert!(asked.try_recv().is_err() && ui.refresh.idle());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_detached_session_lets_go_and_drops_the_queued_press() {
+    for answer in [Ok(String::new()), Err("no server running".to_owned())] {
+        let (dir, mut ui, midi, clock, asked) = answering("detached");
+        midi.send(SHIFT_PAD);
+        ui.tick().unwrap();
+        assert_eq!(keys(&ui), [(K::KEY_LEFTSHIFT, true)]);
+        ask_tmux(&mut ui, &asked).send(answer).unwrap();
+        // A press comes with every tick, so also with the one that hears the answer.
+        let presses = |ui: &Terminal| {
+            let down = (K::KEY_DOWN, true);
+            keys(ui).into_iter().filter(|key| *key == down).count()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline);
+            let before = presses(&ui);
+            midi.send([0x89, 37, 0]);
+            midi.send([0x99, 37, 60]);
+            ui.tick().unwrap();
+            if keys(&ui).contains(&(K::KEY_LEFTSHIFT, false)) {
+                assert_eq!(presses(&ui), before, "the queued press is dropped");
+                break;
+            }
+            assert_eq!(presses(&ui), before + 1, "it fires until then");
+        }
+        assert_eq!(tapped(&mut ui, &clock, A), None);
+        assert!(ui.notice.contains("hold 1 s to accept"), "{}", ui.notice);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// A question under way as dictation starts, or an answer that grew old before it, neither
+/// ends the dictation nor cancels what it sends right after.
+#[test]
+fn a_silent_tmux_never_ends_a_dictation() {
+    let (dir, mut ui, _midi, clock, asked) = answering("tmux-dictation");
+    let _silent = ask_tmux(&mut ui, &asked);
+    // The desktop is slow: what is in front was known too long ago.
+    ui.follow_apps = true;
+    ui.ask_refresh();
+    let (_, app) = asked.recv_timeout(Duration::from_secs(5)).unwrap();
+    app.send(Ok(FIREFOX.into())).unwrap();
+    until(&mut ui, |ui| ui.refresh.app.known());
+    ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
+    clock.advance(Duration::from_millis(1001));
+    ui.tick().unwrap();
+    assert!(!ui.answer.as_ref().unwrap().in_front);
+    let (window, _peer) = crate::listening::Listener::fixture(&dir, "Listener", "Editor");
+    ui.voice = Some(VoiceCapture {
+        window,
+        control: Control::button(X),
+        agent: "codex".into(),
+        selection: None,
+        review: false,
+        phase: VoicePhase::Recording,
+    });
+    for _ in 0..3 {
+        clock.advance(Duration::from_secs(1));
+        ui.hear_refresh().unwrap();
+        ui.follow_answer().unwrap();
+        assert!(ui.voice.is_some() && !ui.answer.as_ref().unwrap().in_front);
+    }
+    // Shown and in front again as it ends; its text is being sent.
+    ui.voice = None;
+    ui.last_focus = Some("firefox.desktop".into());
+    ui.answer.as_mut().unwrap().in_front = true;
+    let (started, begun) = channel();
+    let (go, wait) = channel();
+    let (tell, ended) = channel();
+    let wait = std::sync::Mutex::new(wait);
+    ui.actions = crate::actions::Dispatcher::with(move |action, _, cancelled| {
+        started.send(()).unwrap();
+        wait.lock().unwrap().recv().unwrap();
+        tell.send((action.encode(), cancelled())).unwrap();
+        Ok("sent".into())
+    });
+    let soon = Duration::from_secs(5);
+    let sent = crate::actions::Action::DictatedPrompt {
+        agent: "codex".into(),
+        text: "Hello".into(),
+    };
+    // A pad's action runs, the text waits behind it.
+    let mute = crate::actions::Action::OutputMute;
+    ui.actions.submit(mute.clone(), None).unwrap();
+    ui.actions.submit_own(sent.clone()).unwrap();
+    begun.recv_timeout(soon).unwrap();
+    ui.hear_refresh().unwrap();
+    ui.follow_answer().unwrap();
+    assert!(
+        !ui.answer.as_ref().unwrap().in_front,
+        "still silent: can't tell"
+    );
+    go.send(()).unwrap();
+    assert_eq!(ended.recv_timeout(soon).unwrap(), (mute.encode(), true));
+    begun.recv_timeout(soon).unwrap();
+    go.send(()).unwrap();
+    assert_eq!(ended.recv_timeout(soon).unwrap(), (sent.encode(), false));
+    // A pause cancels the text too.
+    ui.actions.submit_own(sent.clone()).unwrap();
+    begun.recv_timeout(soon).unwrap();
+    ui.pause(PauseCause::PauseCommand).unwrap();
+    go.send(()).unwrap();
+    assert_eq!(ended.recv_timeout(soon).unwrap(), (sent.encode(), true));
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -1,6 +1,7 @@
 //! v9 ticket 128: what the session asks every [`STATUS_EVERY`] and must not wait for: the
 //! focused window's title and app (one `gdbus` each) and the controller's link, driver,
-//! battery and profile (`/sys` and its event device); every [`LAYOUT_EVERY`], the keyboard
+//! battery and profile (`/sys` and its event device); while answering a tmux agent, whether a
+//! terminal shows session `vibe` (`tmux`, v9 ticket 135); every [`LAYOUT_EVERY`], the keyboard
 //! layout (`gsettings`). Each is asked on a thread, one question of a kind at a time; the tick
 //! after the answer applies it, so a focus change stays a transition of the loop. The agents' states stay in the loop (0.5 ms, emulated: ticket 119).
 
@@ -13,6 +14,15 @@ use vibeconsole_core::passwords::Layout;
 const NO_ANSWER: Duration = Duration::from_secs(2);
 /// How often the layout is asked for: it seldom changes.
 const LAYOUT_EVERY: Duration = Duration::from_secs(5);
+/// Lists the terminals showing session `vibe`.
+const TMUX_CLIENTS: [&str; 6] = [
+    "tmux",
+    "list-clients",
+    "-t",
+    "=vibe",
+    "-F",
+    "#{client_name}",
+];
 
 /// What a thread sends back: an error in words, since `Box<dyn Error>` can't cross threads.
 pub(super) type Answer<A> = std::result::Result<A, String>;
@@ -65,6 +75,19 @@ impl<A: Send + 'static> Ask<A> {
             question.wanted = false;
         }
     }
+    /// Tests: whether an answer ever counted.
+    #[cfg(test)]
+    pub(super) fn known(&self) -> bool {
+        self.known_at.is_some()
+    }
+    /// As [`Self::forget`]; its time to answer also begins again, so what is known now holds
+    /// until then.
+    pub(super) fn restart(&mut self, now: Instant) {
+        if let Some(question) = &mut self.under_way {
+            (question.wanted, question.given_up) = (false, false);
+            question.asked = now;
+        }
+    }
     /// Whether the last answer is from more than two refreshes ago: the loop stood still, or
     /// the desktop is slow.
     pub(super) fn old(&self, now: Instant) -> bool {
@@ -96,6 +119,11 @@ impl<A: Send + 'static> Ask<A> {
     }
 }
 
+/// Whether a terminal shows session `vibe`; an error, or no answer: no.
+fn shown(clients: &Answer<String>) -> bool {
+    (clients.as_ref()).is_ok_and(|clients| !clients.trim().is_empty())
+}
+
 type Gdbus = Arc<dyn Fn(&[String]) -> Answer<String> + Send + Sync>;
 
 #[derive(Default)]
@@ -103,12 +131,13 @@ pub(super) struct Refresh {
     title: Ask<String>,
     pub(super) app: Ask<Option<String>>,
     pub(super) link: Ask<Vec<String>>,
+    pub(super) tmux: Ask<String>,
     /// v9 ticket 129: the keyboard layout, None when it can't be told: what a sent key types
     /// back into this terminal (`keyboard_used`), so it is asked only while a key could.
     asked_layout: Ask<Layout>,
     layout_at: Option<Instant>,
     pub(super) layout: Option<Layout>,
-    /// Tests: the desktop asked instead of `gdbus` and `gsettings`.
+    /// Tests: the desktop asked instead of `gdbus`, `gsettings` and `tmux`.
     #[cfg(test)]
     pub(super) desktop: Option<Gdbus>,
 }
@@ -119,18 +148,19 @@ impl Refresh {
         self.title.under_way.is_none()
             && self.app.under_way.is_none()
             && self.link.under_way.is_none()
+            && self.tmux.under_way.is_none()
             && self.asked_layout.under_way.is_none()
     }
-    /// Asks for the layout's sources ([`passwords::LAYOUT`]).
-    fn sources(&self) -> impl FnOnce() -> Option<String> + Send + 'static {
+    /// What the program `argv` prints.
+    fn output(&self, argv: &'static [&str]) -> impl FnOnce() -> Answer<String> + Send + 'static {
         #[cfg(test)]
         let desktop = self.desktop.clone();
         move || {
             #[cfg(test)]
             if let Some(desktop) = desktop {
-                return desktop(&strings(&passwords::LAYOUT)).ok();
+                return desktop(&strings(argv));
             }
-            crate::gamepad::run_program()(&passwords::LAYOUT).ok()
+            crate::gamepad::run_program()(argv).map_err(|e| e.to_string())
         }
     }
     fn gdbus(&self) -> Gdbus {
@@ -143,18 +173,49 @@ impl Refresh {
 }
 
 impl Terminal {
-    /// Asks for the controller's details and the focused app; `tick` calls it every
+    /// Asks for the controller's details, the answered tmux agent's terminal and the focused
+    /// app; `tick` calls it every
     /// [`STATUS_EVERY`].
     pub(super) fn ask_refresh(&mut self) {
         // v7.8 ticket 09: the battery and profile change while it runs; read while shown.
         if self.last_xbox {
             self.ask_link();
         }
+        self.ask_tmux();
         if self.follow_apps && self.voice.is_none() {
             let gdbus = self.refresh.gdbus();
             self.refresh.app.ask(self.clock.now(), move || {
                 crate::actions::focused_app(|argv| Ok(gdbus(argv)?)).map_err(|e| e.to_string())
             });
+        }
+    }
+    /// While answering a tmux agent: whether a terminal still (or now) shows it; a script
+    /// answers at once.
+    fn ask_tmux(&mut self) {
+        let target = self.answer.as_ref().map(|a| &a.target);
+        if self.voice.is_some() || !matches!(target, Some(AnswerTarget::Tmux { .. })) {
+            return;
+        }
+        #[cfg(test)]
+        if self.script.is_some() && self.refresh.desktop.is_none() {
+            let clients = Host::run(self, &TMUX_CLIENTS).map_err(|e| e.to_string());
+            return self.tmux_heard(clients);
+        }
+        let clients = self.refresh.output(&TMUX_CLIENTS);
+        self.refresh.tmux.ask(self.clock.now(), clients);
+    }
+    /// v7.9 ticket 36: whether a tmux client shows session `vibe`, waited for: only as a target
+    /// is chosen (and by scripts).
+    pub(super) fn tmux_attached(&mut self) -> bool {
+        let clients = Host::run(self, &TMUX_CLIENTS);
+        shown(&clients.map_err(|e| e.to_string()))
+    }
+    /// `follow_answer` then makes the change a transition.
+    fn tmux_heard(&mut self, clients: Answer<String>) {
+        if let Some(AnswerTarget::Tmux { attached, .. }) =
+            self.answer.as_mut().map(|a| &mut a.target)
+        {
+            *attached = shown(&clients);
         }
     }
     pub(super) fn ask_link(&mut self) {
@@ -174,9 +235,9 @@ impl Terminal {
             && self.refresh.layout_at.is_none_or(due)
         {
             self.refresh.layout_at = Some(now);
-            let sources = self.refresh.sources();
+            let sources = self.refresh.output(&passwords::LAYOUT);
             self.refresh.asked_layout.ask(now, move || {
-                Layout::reported(sources().as_deref()).map_err(|e| e.to_string())
+                Layout::reported(sources().ok().as_deref()).map_err(|e| e.to_string())
             });
         }
         if let Some(layout) =
@@ -228,9 +289,15 @@ impl Terminal {
         if self.voice.is_some() {
             self.refresh.title.forget();
             self.refresh.app.forget();
-            // What is known stays good meanwhile: Answer mode turning over would end the dictation.
-            self.refresh.app.known_at = self.refresh.app.known_at.map(|_| now);
+            self.refresh.tmux.forget();
+            // What is known stays good meanwhile; what was old already stays old.
+            if !self.refresh.app.old(now) {
+                self.refresh.app.known_at = self.refresh.app.known_at.map(|_| now);
+            }
             return Ok(());
+        }
+        if let Some(clients) = self.refresh.tmux.heard(now, "tmux: no answer") {
+            self.tmux_heard(clients);
         }
         // v7.7 ticket 208: every status interval (scripted sessions: on their test clock,
         // ticket 180).

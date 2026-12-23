@@ -296,7 +296,7 @@ Any pad or piano mapping can fire **Held for 1 second (risky)**: an earlier rele
 
 **Settings on other tabs** (each on the tab named):
 
-- **My tmux agents are shown in** (3 Agents): the app whose window shows tmux session `vibe`; answering an agent, A is a tap only while it's focused.
+- **My tmux agents are shown in** (3 Agents): the app whose window shows tmux session `vibe`; answering an agent, A is a tap only while it's focused and tmux says a terminal shows the session (asked every half second without holding up a press; no answer in 2 seconds counts as no).
 - **Default agent directory** (3 Agents): agents start there. Each agent can override it in 3 Agents › Agents (**Working directory**). Override, else default, else tmux's own default. A directory must exist when you save it.
 - **Start Wispr Flow with VibeConsole** (8 System).
 - **Start at login** (8 System › Login service): On/Off, the same as `startup-enable` / `startup-disable`; On also brings VibeConsole back after you quit (**Quit until next login** skips that). The row always shows the state read from `systemctl`.

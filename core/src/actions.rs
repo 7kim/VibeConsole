@@ -4118,6 +4118,8 @@ pub struct Dispatcher {
     /// Sequences queued or running; a re-press of the same sequence is ignored.
     sequences: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     epoch: Arc<AtomicU64>,
+    /// v9 ticket 135: the first epoch whose dictated text isn't cancelled (`cancel_but_dictated`).
+    dictated: Arc<AtomicU64>,
     /// v7.9 ticket 298: bumped to drop the jobs still queued, not the running one.
     queued: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
@@ -4150,12 +4152,20 @@ struct Worker {
     )>,
     sequences: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     epoch: Arc<AtomicU64>,
+    dictated: Arc<AtomicU64>,
     queued: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     busy: Arc<AtomicUsize>,
     flow: Arc<std::sync::Mutex<Option<u64>>>,
 }
 impl Worker {
+    /// Whether a cancel since `epoch` ended the `action` queued then.
+    fn overtook(&self, action: &Action, epoch: u64) -> bool {
+        match action {
+            Action::DictatedPrompt { .. } => epoch < self.dictated.load(Ordering::Acquire),
+            _ => epoch != self.epoch.load(Ordering::Acquire),
+        }
+    }
     /// Waits until every job queued before `job` that it must follow has finished: all of
     /// them for a shared job, the shared ones for an agent's (other agents' run beside it).
     /// So the press order holds as with one worker, except between two agents' own jobs.
@@ -4197,9 +4207,8 @@ impl Worker {
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(_) => break,
                 };
-                let cancelled = || {
-                    w.stop.load(Ordering::Acquire) || w.epoch.load(Ordering::Acquire) != job.epoch
-                };
+                let cancelled =
+                    || w.stop.load(Ordering::Acquire) || w.overtook(&job.action, job.epoch);
                 // Dropped (ticket 298) or cancelled while waiting its turn: it never runs.
                 let dropped = || cancelled() || w.queued.load(Ordering::Acquire) != job.queued;
                 let result = if dropped() || !w.wait_turn(&job, lane, &dropped) {
@@ -4318,6 +4327,7 @@ impl Dispatcher {
             order: Arc::default(),
             sequences: Arc::default(),
             epoch: epoch.clone(),
+            dictated: Arc::default(),
             queued: Arc::default(),
             stop: Arc::default(),
             busy: Arc::default(),
@@ -4331,6 +4341,7 @@ impl Dispatcher {
             taps: None,
             sequences: work.sequences.clone(),
             epoch,
+            dictated: work.dictated.clone(),
             queued: work.queued.clone(),
             stop: work.stop.clone(),
             busy: work.busy.clone(),
@@ -4466,7 +4477,7 @@ impl Dispatcher {
     /// A finished action: it, whether it succeeded, its text, and its id if it was `own`.
     pub fn notice(&self) -> Option<(Action, bool, String, Option<u64>)> {
         while let Ok(done) = self.notices.try_recv() {
-            if done.epoch == self.epoch.load(Ordering::Acquire) {
+            if !self.work.overtook(&done.action, done.epoch) {
                 return Some((done.action, done.ok, done.text, done.own));
             }
             if let Some(id) = done.own {
@@ -4480,6 +4491,11 @@ impl Dispatcher {
         std::mem::take(&mut self.late.lock().unwrap())
     }
     pub fn cancel(&self) {
+        self.cancel_but_dictated();
+        (self.dictated).store(self.epoch.load(Ordering::Acquire), Ordering::Release);
+    }
+    /// v9 ticket 135: every action but the text a dictation sends, which types no key.
+    pub fn cancel_but_dictated(&self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
     }
     /// v7.9 ticket 298: drop the jobs not yet started; the running one finishes and reports.

@@ -671,10 +671,6 @@ impl Terminal {
     /// and running actions too (every transition but a layer change, which drops only the
     /// queued ones).
     pub(super) fn release(&mut self, cancel: bool) -> Result<()> {
-        if cancel {
-            self.password_cancelled(); // v9 ticket 01: not on a layer change, which a PIN outlives
-        }
-        self.refuse_control_socket("session is transitioning");
         // v7.7 ticket 214: running Flow work isn't cancelled by a release (letting go of LB
         // after its 1 s hold changed the layer and cancelled the repair it had started);
         // pause and Esc still cancel it. Output is paused meanwhile, so nothing else is queued.
@@ -686,6 +682,25 @@ impl Terminal {
             // v7.9 ticket 320: only the running one still answers (a late success counts).
             self.unsend_knob_lines();
         }
+        self.let_go(cancel)
+    }
+    /// v9 ticket 135: Answer mode's agent came in front or left: a transition, but the text a
+    /// dictation sends still goes out.
+    pub(super) fn release_but_dictated(&mut self) -> Result<()> {
+        if !self.dictation.pending() {
+            self.actions.cancel_but_dictated();
+            self.actions_cancelled();
+        }
+        let result = self.let_go(true);
+        self.else_because(ModeCause::AnswerMode);
+        result
+    }
+    /// [`Self::release`] without its actions.
+    fn let_go(&mut self, cancel: bool) -> Result<()> {
+        if cancel {
+            self.password_cancelled(); // v9 ticket 01: not on a layer change, which a PIN outlives
+        }
+        self.refuse_control_socket("session is transitioning");
         self.holds.clear();
         self.guide.cancel();
         self.taps.cancel();
