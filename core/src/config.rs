@@ -434,12 +434,13 @@ fn write_all(files: &[(PathBuf, String)], history: Option<&Path>) -> Result<()> 
 }
 
 /// One history step: the text each changed file had before. A file that didn't exist yet
-/// has nothing to put back, so a first save leaves no step.
+/// has nothing to put back, so a first save leaves no step. Presets have no history.
 fn keep_history(dir: &Path, replaced: &[(&PathBuf, Option<Vec<u8>>)]) -> Result<()> {
     let files = replaced
         .iter()
         .filter_map(|(path, old)| {
             let name = path.file_name()?.to_string_lossy().into_owned();
+            FILES.contains(&name.as_str()).then_some(())?;
             Some((name, json!(String::from_utf8_lossy(old.as_ref()?))))
         })
         .collect::<Map<_, _>>();
@@ -483,17 +484,19 @@ pub fn before(entry: &Path, after: &Config) -> Result<Config> {
     Ok(config)
 }
 
-/// v9 ticket 10: saved prompt `from` is called `to`: its file, and every place the config
-/// names it, in one save. A name in use is refused and a failed save changes nothing: the prompt
-/// has both names until the config is saved, so no pad ever names a missing file. Only removing
-/// the old name can fail after that: the error says so, and the rename stands.
+/// v9 ticket 10: saved prompt `from` is called `to`: its file, and every place the config and
+/// (ticket 121) the presets name it, in one save. A name in use is refused and a failed save
+/// changes nothing: the prompt has both names until the config is saved, so no pad ever names a
+/// missing file. Only removing the old name can fail after that: the error says so, and the
+/// rename stands.
 pub fn rename_prompt(path: &Path, from: &str, to: &str) -> Result<()> {
     simple_names(from, to)?;
     let dir = crate::actions::prompts_dir_for(path)?;
     let mut config = mappings::load_config(path)?;
     config.rename_prompt(from, to);
+    let presets = renamed_presets(&folder(path)?.join("presets"), from, to)?;
     rename_files(&[(dir.join(from), dir.join(to))], || {
-        save(path, &config).map_err(crate::staged(crate::Stage::ConfigSave))
+        save_with(path, &config, &presets, true).map_err(crate::staged(crate::Stage::ConfigSave))
     })
 }
 /// v9 ticket 10: a prompt in Done (`done`, the prompts folder's) gets a new name, and its note
@@ -598,6 +601,11 @@ pub fn preset_text(config: &Config) -> Result<String> {
     mappings::refuse_pasted_words(config).map_err(|e| format!("validation: {e}"))?;
     mappings::refuse_app_server_paste(config, None)
         .map_err(crate::staged(crate::Stage::Validation))?;
+    loadable_preset_text(config)
+}
+/// [`preset_text`] without the rules that hold only for something new: a preset saved before
+/// them still loads, so changing only a name in it must still work (v9 ticket 121).
+fn loadable_preset_text(config: &Config) -> Result<String> {
     config.validate().map_err(|e| format!("validation: {e}"))?;
     // Button devices and their keys belong to this machine (v7.9 tickets 40, 41).
     let mut config = config.clone();
@@ -628,6 +636,43 @@ pub fn from_preset(text: &str) -> Result<Config> {
 /// Save a preset atomically (never into history: a preset isn't the config).
 pub fn save_preset(path: &Path, config: &Config) -> Result<()> {
     write_all(&[(path.to_path_buf(), preset_text(config)?)], None)
+}
+/// A one-program preset's ending.
+pub const PROGRAM: &str = ".program-preset";
+/// The preset files in `dir` (`.preset`, v7 ticket 47: `.program-preset`), sorted; files
+/// only, so a preset never reaches outside its folder.
+pub fn preset_files(dir: &Path) -> Vec<String> {
+    let mut files = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".preset") || name.ends_with(PROGRAM))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    files.sort();
+    files
+}
+/// v9 ticket 121: the presets in `dir` whose controls name prompt `from`, with their text once
+/// it is called `to`. One that can't be read is left out, so it stays as it is.
+fn renamed_presets(dir: &Path, from: &str, to: &str) -> Result<Vec<(PathBuf, String)>> {
+    let mut changed = Vec::new();
+    for file in preset_files(dir) {
+        let path = dir.join(&file);
+        let Ok(old) = mappings::load_config(&path) else {
+            continue;
+        };
+        let mut new = old.clone();
+        new.rename_prompt(from, to);
+        // Only what loading a preset brings in counts as using the prompt (`apply_preset`).
+        if new.mappings != old.mappings || new.profiles != old.profiles {
+            let text = loadable_preset_text(&new).map_err(|e| format!("{e} (preset {file})"))?;
+            changed.push((path, text));
+        }
+    }
+    Ok(changed)
 }
 
 // ---- the shipped defaults

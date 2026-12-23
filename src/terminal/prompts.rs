@@ -614,8 +614,8 @@ fn new_prompt_name(ui: &mut impl Ui, name: &str) -> Result<Option<String>> {
     Ok(None)
 }
 /// v9 ticket 10: Rename: the file and every pad, sequence and step sequence that uses it, in
-/// one save. Presets keep the old name, so the ones that would break are listed first. Whether
-/// it was renamed.
+/// one save, with the presets whose controls name it (ticket 121): those are listed first.
+/// Whether it was renamed.
 fn rename_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Result<bool> {
     let Some(new) = new_prompt_name(ui, name)? else {
         return Ok(false);
@@ -625,9 +625,9 @@ fn rename_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Resul
     }
     let old = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     let names = |a: &crate::actions::Action| a.prompt_files().contains(&name);
-    let presets = preset_uses(path, &old, ui.program().as_ref(), &names);
+    let presets = preset_uses(path, &<_>::default(), ui.program().as_ref(), &names);
     let title = format!(
-        "Rename prompt {name} to {new}?\nPresets aren't changed: their controls report a missing prompt once loaded.\n{}",
+        "Rename prompt {name} to {new}?\nPresets that use it are updated too; an unreadable one stays as it is.\n{}",
         presets.join("\n")
     );
     let options = strings(&["Cancel", "Rename"]);

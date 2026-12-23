@@ -38,6 +38,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
+use vibeconsole_core::config::{PROGRAM, preset_files};
 use vibeconsole_core::numbers::{self, Numbers};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -15861,27 +15862,6 @@ fn pick_app(ui: &mut impl Ui) -> Result<Option<String>> {
         .map(Some)
         .ok_or_else(|| "validation: that app has no desktop ID".into())
 }
-/// Settings -> Presets (v7 tickets 25, 47): a program preset is the selected program's
-/// mappings and loads back into the selected program only; an all-programs preset is the
-/// whole setup (mappings, app profiles and their MIDI devices) and replaces it, keeping
-/// settings. A bad or wrong-kind file is refused whole; a load says it succeeded.
-const PROGRAM: &str = ".program-preset";
-/// The preset files in `dir` (`.preset`, v7 ticket 47: `.program-preset`), sorted; files
-/// only, so a preset never reaches outside its folder.
-fn preset_files(dir: &Path) -> Vec<String> {
-    let mut files = std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|name| name.ends_with(".preset") || name.ends_with(PROGRAM))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    files.sort();
-    files
-}
 /// v7.9 ticket 56: each saved preset whose mappings `names`, with its uses, and each preset
 /// that can't be read, as unreadable. Presets are only read, never changed. Ticket 105: only
 /// what loading brings in (`apply_preset`: mappings and app profiles), never a preset's own
@@ -15919,6 +15899,10 @@ fn preset_uses(
     found
 }
 
+/// Settings -> Presets (v7 tickets 25, 47): a program preset is the selected program's
+/// mappings and loads back into the selected program only; an all-programs preset is the
+/// whole setup (mappings, app profiles and their MIDI devices) and replaces it, keeping
+/// settings. A bad or wrong-kind file is refused whole; a load says it succeeded.
 fn presets_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     loop {
         let dir = beside(path, "presets");

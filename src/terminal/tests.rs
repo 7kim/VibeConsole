@@ -34554,7 +34554,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 26629;
+    const TERMINAL_LINES: usize = 26613;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`.
     const HOST_USES: usize = 78;
@@ -36871,10 +36871,11 @@ fn renaming_a_prompt_follows_every_use_in_one_save() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// v9 ticket 10: presets keep a prompt's old name, so Rename lists the ones that name it and
-/// asks; Cancel is first.
+/// v9 tickets 10 and 121: a rename follows into every preset that uses the prompt, in one save
+/// with the config. The question lists those presets first; the others keep their bytes, one
+/// that can't be read is named and stays, and Cancel or a failed write changes nothing.
 #[test]
-fn renaming_a_prompt_lists_the_presets_that_name_it() {
+fn renaming_a_prompt_updates_the_presets_that_name_it() {
     use crate::actions::{Action, Target};
     use Key::*;
     let dir = std::env::temp_dir().join(format!(
@@ -36889,41 +36890,116 @@ fn renaming_a_prompt_lists_the_presets_that_name_it() {
         std::fs::create_dir_all(folder).unwrap();
     }
     std::fs::write(prompts.join("review"), "Review it.\n").unwrap();
-    let pad = Control::from_note(10, 36).unwrap();
-    let send = Action::Prompt {
-        file: "review".into(),
+    let pad = |note, action| {
+        let pad = Control::from_note(10, note).unwrap();
+        let mut m = Mapping::new_action(pad, mappings::Input::Pad, action).unwrap();
+        m.context = mappings::Context::akai(1);
+        m
+    };
+    let send = |file: &str| Action::Prompt {
+        file: file.into(),
         target: Target::Focused { shift: false },
         enter: false,
     };
-    let preset = mappings::Config {
-        mappings: vec![Mapping::new_action(pad, mappings::Input::Pad, send).unwrap()],
+    let notes = pad(38, Action::SavedSequence("notes".into()));
+    let setup = |name: &str| mappings::Config {
+        mappings: vec![pad(36, send(name)), pad(37, send("plan"))],
+        profiles: vec![mappings::Profile {
+            name: "browser".into(),
+            apps: vec!["firefox.desktop".into()],
+            mappings: vec![pad(36, send(name))],
+        }],
+        sequences: vec![("notes".into(), vec![send(name)])],
         ..mappings::Config::default()
     };
-    mappings::save_config(&presets.join("Stream.preset"), &preset).unwrap();
-    let kept = Folder::of(&presets);
-    for rename in [false, true] {
+    let program = |name: &str| mappings::program_preset(&setup(name), mappings::Context::akai(1));
+    mappings::save_config(&path, &setup("review")).unwrap();
+    mappings::save_config(&presets.join("Stream.preset"), &setup("review")).unwrap();
+    mappings::save_config(&presets.join("Live.program-preset"), &program("review")).unwrap();
+    // One from before the JSON files, one that runs a sequence of the config, one that only
+    // files the prompt under a category (loading a preset leaves both), one that is broken.
+    let old = vibeconsole_core::exchange::serialize_config(&setup("review")).unwrap();
+    std::fs::write(presets.join("Old.preset"), old).unwrap();
+    // One that loads, but holds what a save refuses since v7.9 ticket 34.
+    let early = |name: &str, line: &str| {
+        let mut command = pad(
+            39,
+            Action::parse(&format!("command:dev:/work:{line}")).unwrap(),
+        );
+        command.risky = true;
+        let mut early = setup(name);
+        early.mappings.push(command);
+        early
+    };
+    let text = vibeconsole_core::config::preset_text(&early("review", "make")).unwrap();
+    std::fs::write(
+        presets.join("Early.preset"),
+        text.replace(":make", ":${CLIPBOARD}"),
+    )
+    .unwrap();
+    let runs = mappings::Config {
+        mappings: vec![notes],
+        sequences: setup("review").sequences,
+        prompt_categories: vec![("Work".into(), vec!["review".into()])],
+        ..mappings::Config::default()
+    };
+    mappings::save_config(&presets.join("Runs.preset"), &runs).unwrap();
+    std::fs::write(presets.join("Broken.preset"), "not a preset\n").unwrap();
+
+    let before = Folder::of(&dir);
+    let rename = |after: &[Key]| {
         let mut keys = vec![Enter];
         keys.extend(vec![Down; 5]);
         keys.extend([Enter, Character(b'2'), Enter]);
-        keys.extend(match rename {
-            false => vec![Enter, Escape, Escape],
-            true => vec![Down, Enter, Escape],
-        });
+        keys.extend(after);
         let mut ui = Script {
             keys: keys.into(),
             ..Default::default()
         };
         prompts_menu(&mut ui, &path).unwrap();
         assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
-        let asked = ui
-            .screens
-            .iter()
-            .find(|s| s.contains("Rename prompt review to review2?"));
-        assert!(asked.unwrap().contains("preset Stream: "), "{asked:?}");
-        assert_eq!(prompts.join("review2").exists(), rename);
-        assert_eq!(prompts.join("review").exists(), !rename);
-        assert_unchanged(&Folder::of(&presets), &kept, "presets are never changed");
+        let asked = (ui.screens.iter())
+            .find(|s| s.contains("Rename prompt review to review2?"))
+            .unwrap();
+        for listed in ["Stream: ", "Live: ", "Old: ", "Broken: unreadable"] {
+            assert!(asked.contains(&format!("preset {listed}")), "{asked}");
+        }
+        assert!(asked.contains("updated too"), "{asked}");
+        assert!(!asked.contains("preset Runs"), "{asked}");
+        ui.screens.join("\n----\n")
+    };
+    rename(&[Enter, Escape, Escape]); // Cancel is selected by default
+    assert_unchanged(&Folder::of(&dir), &before, "cancelled");
+
+    // A folder where Stream's new text is staged: the last preset can't be written.
+    let blocked = presets.join("Stream.preset.tmp");
+    std::fs::create_dir_all(blocked.join("in-the-way")).unwrap();
+    let screens = rename(&[Down, Enter, Enter, Escape]);
+    assert!(
+        screens.contains("file I/O: cannot save ") && screens.contains("Stream.preset"),
+        "{screens}"
+    );
+    std::fs::remove_dir_all(&blocked).unwrap();
+    assert_unchanged(&Folder::of(&dir), &before, "a write that failed");
+
+    rename(&[Down, Enter, Escape]);
+    assert!(prompts.join("review2").exists() && !prompts.join("review").exists());
+    let load = |file: &str| mappings::load_config(&presets.join(file)).unwrap();
+    assert_eq!(mappings::load_config(&path).unwrap(), setup("review2"));
+    assert_eq!(load("Stream.preset"), setup("review2"));
+    assert_eq!(load("Old.preset"), setup("review2"));
+    assert_eq!(load("Early.preset"), early("review2", "${CLIPBOARD}"));
+    assert_eq!(load("Live.program-preset"), program("review2"));
+    let now = Folder::of(&presets);
+    for kept in ["Runs.preset", "Broken.preset"] {
+        let was = &before.0[&Path::new("presets").join(kept)];
+        assert_eq!(&now.0[Path::new(kept)], was, "{kept}");
     }
+    // The step in History holds the config only, so it can still be undone.
+    let undone = undo_last(&mut Script::default(), &path).unwrap().unwrap();
+    assert!(undone.starts_with("Undone:"), "{undone}");
+    assert_eq!(mappings::load_config(&path).unwrap(), setup("review"));
+    assert_unchanged(&Folder::of(&presets), &now, "Undo leaves presets alone");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
