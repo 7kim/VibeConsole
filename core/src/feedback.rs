@@ -302,6 +302,8 @@ struct Owned {
     mask: [bool; 4],
     previous: Payload,
     uncertain: bool,
+    /// A write was tried.
+    changed: bool,
 }
 impl Owned {
     fn new(original: Payload) -> Self {
@@ -311,6 +313,7 @@ impl Owned {
             mask: [false; 4],
             previous: original,
             uncertain: false,
+            changed: false,
         }
     }
     fn prepare(&self, fresh: Payload, settings: Settings) -> Result<Payload> {
@@ -360,6 +363,7 @@ impl Owned {
         self.previous = fresh;
         self.last = next;
         self.uncertain = true;
+        self.changed = true;
     }
     fn confirmed(&mut self, next: Payload) {
         for (i, offset) in OFFSETS.iter().enumerate() {
@@ -693,6 +697,8 @@ struct Work {
     pending: Option<Settings>,
     stop: bool,
     abandon: bool,
+    /// Once the worker ends: whether it tried to change the device.
+    changed: bool,
 }
 enum Notice {
     Program(ProgramObservation),
@@ -768,17 +774,33 @@ impl Controller {
     /// reads back, so a test sees owned feedback written and put back.
     #[cfg(any(test, feature = "fakes"))]
     pub fn fake_ram(ram: Arc<Mutex<Payload>>) -> Self {
-        struct Ram(Arc<Mutex<Payload>>);
+        Self::fake_losable(ram, Arc::default())
+    }
+    /// v9 ticket 131: `fake_ram` that is unplugged once `lost`.
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn fake_losable(
+        ram: Arc<Mutex<Payload>>,
+        lost: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        struct Ram(Arc<Mutex<Payload>>, Arc<std::sync::atomic::AtomicBool>);
+        impl Ram {
+            fn there(&self) -> Result<std::sync::MutexGuard<'_, Payload>> {
+                match self.1.load(std::sync::atomic::Ordering::Relaxed) {
+                    true => Err("controller I/O: device unplugged".into()),
+                    false => Ok(self.0.lock().unwrap()),
+                }
+            }
+        }
         impl Transport for Ram {
             fn read(&mut self) -> Result<Payload> {
-                Ok(*self.0.lock().unwrap())
+                Ok(*self.there()?)
             }
             fn write(&mut self, payload: &Payload) -> Result<()> {
-                *self.0.lock().unwrap() = *payload;
+                *self.there()? = *payload;
                 Ok(())
             }
         }
-        Self::spawn(Ram(ram))
+        Self::spawn(Ram(ram, lost))
     }
     /// v7.7 ticket 204: a controller that was unplugged: every read and write fails.
     #[cfg(any(test, feature = "fakes"))]
@@ -946,7 +968,12 @@ impl Controller {
                 }
             }
             // Caller releases synthetic keys before stopping this worker.
-            if shared.0.lock().unwrap().abandon {
+            let abandoned = {
+                let mut work = shared.0.lock().unwrap();
+                work.changed = owned.changed;
+                work.abandon
+            };
+            if abandoned {
                 return Ok("Preset changed externally; old feedback snapshot discarded without restoration".into());
             }
             if !owned.mask.iter().any(|owned| *owned) {
@@ -1044,7 +1071,31 @@ impl Controller {
             None => Ok("Controller worker already closed".into()),
         }
     }
+    /// v9 ticket 131: `finish`, and what is then known of the lights, for the crash line.
+    /// Waits for the worker: an Akai that doesn't answer gives up after 2 s a question.
+    pub fn finish_after_crash(&mut self) -> String {
+        let finished = self.finish();
+        let work = self.work.0.lock().unwrap();
+        match finished {
+            Err(error) => format!("the Akai's lights aren't confirmed: {error}"),
+            Ok(_) if !work.changed => NO_LIGHTS.into(),
+            Ok(_) if work.abandon => {
+                // Why the worker gave up, unless the session has already read and shown it.
+                let failed = self.notices.try_iter().filter_map(|notice| match notice {
+                    Notice::Failed(why) => Some(why),
+                    _ => None,
+                });
+                let why = failed.last();
+                let why = why.unwrap_or("its program changed or it stopped answering".into());
+                format!("the Akai's lights aren't confirmed: {why}")
+            }
+            Ok(_) => "the Akai's lights restored and read back".into(),
+        }
+    }
 }
+/// What the crash line says when nothing on an Akai was VibeConsole's at the crash. It doesn't
+/// say the Akai is as it was: an earlier restore may have failed, which had its own error.
+pub const NO_LIGHTS: &str = "none of the Akai's lights were held";
 impl Drop for Controller {
     fn drop(&mut self) {
         if self.worker.is_some() {
@@ -1436,7 +1487,11 @@ mod tests {
                 ..Settings::default()
             })
             .unwrap();
-        controller.finish().unwrap();
+        // v9 ticket 131: nor does a crash then call its lights restored.
+        assert_eq!(
+            controller.finish_after_crash(),
+            "the Akai's lights aren't confirmed: its program changed or it stopped answering"
+        );
         assert_eq!(*ram.lock().unwrap(), slots[0]);
         assert_eq!(
             writes.lock().unwrap().len(),

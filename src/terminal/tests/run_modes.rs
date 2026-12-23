@@ -171,39 +171,50 @@ fn learn_waits_while_the_akais_program_is_detected_again() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The fake Akai's program: octave 0, tempo 120.
+const ORIGINAL: [u8; 245] = {
+    let mut p = [0; 245];
+    (p[0x13], p[0x1C]) = (4, 120);
+    p
+};
+type Ram = Arc<std::sync::Mutex<[u8; 245]>>;
+/// A verified fake Akai in a running session: its RAM (with the session's octave on it, if
+/// `change`), its unplug switch and its MIDI.
+fn with_akai(ui: &mut Terminal, change: bool) -> (Ram, Arc<AtomicBool>, midi::FakeMidi) {
+    ui.context_verified = true;
+    let (input, midi) = midi::Input::fake();
+    ui.input = Some(input);
+    let ram = Arc::new(std::sync::Mutex::new(ORIGINAL));
+    let lost = Arc::new(AtomicBool::new(false));
+    let mut akai = crate::feedback::Controller::fake_losable(ram.clone(), lost.clone());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while akai.baseline.is_none() {
+        akai.poll().unwrap();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    if change {
+        let octave = crate::feedback::Settings {
+            octave: Some(2),
+            ..Default::default()
+        };
+        akai.set(octave).unwrap();
+        while *ram.lock().unwrap() == ORIGINAL {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+    ui.controller = Some(akai);
+    scripted(ui, []);
+    (ram, lost, midi)
+}
+
 /// The Akai shows its own octave again, the held key is up and the journal says where.
 #[test]
 fn a_crash_releases_held_keys_and_restores_the_akais_lights() {
     for worker in [false, true] {
         let (dir, mut ui, _ran, _) = configure_session("crash");
-        ui.context_verified = true;
-        let (input, midi) = midi::Input::fake();
-        ui.input = Some(input);
-        let original = {
-            let mut p = [0; 245];
-            (p[0x13], p[0x1C]) = (4, 120);
-            p
-        };
-        let ram = Arc::new(std::sync::Mutex::new(original));
-        ui.controller = Some(crate::feedback::Controller::fake_ram(Arc::clone(&ram)));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let wait = |ui: &mut Terminal, ready: &dyn Fn(&Terminal) -> bool| {
-            while !ready(ui) {
-                ui.controller.as_mut().unwrap().poll().unwrap();
-                assert!(Instant::now() < deadline);
-                std::thread::yield_now();
-            }
-        };
-        wait(&mut ui, &|ui| {
-            ui.controller.as_ref().unwrap().baseline.is_some()
-        });
-        let octave = crate::feedback::Settings {
-            octave: Some(2),
-            ..Default::default()
-        };
-        ui.controller.as_mut().unwrap().set(octave).unwrap();
-        wait(&mut ui, &|_| *ram.lock().unwrap() != original);
-        scripted(&mut ui, []);
+        let (ram, _, midi) = with_akai(&mut ui, true);
         midi.send(SHIFT_PAD);
         let error = crash::guarded(&mut ui, |ui| {
             ui.tick()?;
@@ -231,7 +242,50 @@ fn a_crash_releases_held_keys_and_restores_the_akais_lights() {
             "{lines:?}"
         );
         drop(ui); // as the session does next
-        assert_eq!(*ram.lock().unwrap(), original, "{bug}: the Akai as it was");
+        assert_eq!(*ram.lock().unwrap(), ORIGINAL, "{bug}: the Akai as it was");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// v9 ticket 131: the crash line says the Akai's lights are restored only when they read back so.
+#[test]
+fn a_crash_says_what_is_known_of_the_akais_lights() {
+    const NONE: &str = "none of the Akai's lights were held";
+    for (change, end, says) in [
+        (true, "answers", "the Akai's lights restored and read back"),
+        (
+            true,
+            "unplugged",
+            "the Akai's lights aren't confirmed: controller I/O: Hardware restoration \
+             unavailable/unconfirmed: controller I/O: device unplugged",
+        ),
+        (false, "answers", NONE),
+        (false, "no Akai", NONE),
+    ] {
+        let (dir, mut ui, _ran, _) = configure_session("crash-lights");
+        let (ram, lost, midi) = with_akai(&mut ui, change);
+        if end == "no Akai" {
+            ui.controller = None;
+        }
+        midi.send(SHIFT_PAD);
+        let error = crash::guarded(&mut ui, |ui| {
+            ui.tick()?;
+            lost.store(end == "unplugged", Ordering::Relaxed);
+            panic!("a bug");
+        })
+        .unwrap_err()
+        .to_string();
+        let says = format!("held keys released, {says}");
+        assert!(
+            error.starts_with(&format!("crash: a bug; {says};")),
+            "{error}"
+        );
+        assert_eq!(keys(&ui), LET_GO, "{says}");
+        let lines = ui.script.take().unwrap().modes;
+        assert!(lines.last().unwrap().ends_with(&says), "{lines:?}");
+        drop(ui);
+        let restored = *ram.lock().unwrap() == ORIGINAL;
+        assert_eq!(restored, end != "unplugged", "{says}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

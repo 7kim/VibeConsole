@@ -98,11 +98,23 @@ impl Terminal {
         // What crashed may crash again here: then the output closes, which lets its keys go.
         let cleaned = catch_unwind(AssertUnwindSafe(|| self.transition(RunMode::Quitting)));
         let cleaned = match cleaned {
-            Ok(Ok(())) => "held keys released, lights restored".into(),
-            Ok(Err(error)) => format!("cleanup failed: {error}"),
+            // The keys are up by now, so the Akai may take its time.
+            Ok(ended) => {
+                let keys = match ended {
+                    Ok(()) => "held keys released".into(),
+                    Err(error) => format!("cleanup failed: {error}"),
+                };
+                let lights = catch_unwind(AssertUnwindSafe(|| match &mut self.controller {
+                    Some(controller) => controller.finish_after_crash(),
+                    None => vibeconsole_core::feedback::NO_LIGHTS.into(),
+                }));
+                let lights = lights.unwrap_or("the Akai's lights aren't confirmed".into());
+                format!("{keys}, {lights}")
+            }
             Err(_) => {
                 self.output = None;
-                "cleanup crashed too; the keyboard was closed".to_owned()
+                "cleanup crashed too; the keyboard was closed, the Akai's lights aren't confirmed"
+                    .into()
             }
         };
         let event = match event.is_empty() {
