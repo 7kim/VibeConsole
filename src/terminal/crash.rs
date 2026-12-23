@@ -7,6 +7,7 @@ use super::{RunMode, Terminal};
 use crate::Result;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use vibeconsole_core::{Stage, staged};
 
@@ -43,6 +44,14 @@ fn watch(crash: &Crash) {
         crate::wake::wake();
     }));
 }
+/// v9 ticket 123: the crash an emulated run is asked for, once: what its folder's `crash` file
+/// holds (`scripts/emulate/check-crash.py`). Any other run has no such folder and asks nothing.
+pub(super) fn take_asked(emulated: Option<&Path>) -> Option<String> {
+    let file = emulated?.join("crash");
+    let word = std::fs::read_to_string(&file).ok()?;
+    std::fs::remove_file(file).ok()?;
+    Some(word)
+}
 /// Runs the session. However it ends, held keys are let go and owned feedback restored.
 pub(super) fn guarded(
     ui: &mut Terminal,
@@ -65,8 +74,13 @@ pub(super) fn guarded(
 
 impl Terminal {
     /// A worker's crash ends the session here; its mode is kept, since the way out of the open
-    /// screens changes it.
+    /// screens changes it. Here an emulated run also makes the crash it is asked for.
     pub(super) fn stop_if_crashed(&mut self) -> Result<()> {
+        match take_asked(vibeconsole_core::emulated()).as_deref() {
+            Some("session") => panic!("the emulated run was asked to"),
+            Some("worker") => drop(std::thread::spawn(|| panic!("a worker was asked to"))),
+            _ => {}
+        }
         let Some(what) = self.crashed() else {
             return Ok(());
         };

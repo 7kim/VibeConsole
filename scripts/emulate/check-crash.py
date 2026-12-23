@@ -1,0 +1,57 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["pyte"]
+# ///
+"""v9 ticket 123: the real binary, made to crash, lets go of a held Shift and gives the Akai its
+octave and tempo back. Run: uv run scripts/emulate/check-crash.py
+
+A `crash` file in the emulated run's folder, holding `session` or `worker`, makes the session
+panic, or a new thread beside it; only `--emulated` reads it. In drive.py's sandbox: no login service, no real config, no
+journal, so the run's journal lines are read from journal.log beside output.log.
+"""
+from pathlib import Path
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from akai import load_programs  # noqa: E402
+from drive import Drive  # noqa: E402
+from run import mapping  # noqa: E402
+
+OCTAVE, TEMPO = 0x13, slice(0x1B, 0x1D)  # in the program's payload, as VibeConsole reads it
+IDLE = {"octave": 2, "tempo": 90, "arp": True}
+
+
+def crash(thread):
+    ram = load_programs()[1]
+    pad = mapping(0, "Bank A Pad 1", "note", ram[0x10] + 1, ram[0x24], "Shift")
+    with Drive(akai=True, mappings=[pad], devices={"idle": IDLE}) as d:
+        akai, run = d.akai, d.run
+        before = bytes(akai.ram)
+        d.wait("Pads fire on their next press", 15)
+        deadline = time.monotonic() + 10
+        while akai.ram[OCTAVE] == before[OCTAVE] or akai.ram[TEMPO] == before[TEMPO]:
+            assert time.monotonic() < deadline, "the run never changed the octave and tempo"
+            time.sleep(0.05)
+        akai.pad_down(1)
+        d.wait_recorded("key KEY_LEFTSHIFT down")
+        assert d.recorded() == ["key KEY_LEFTSHIFT down"], d.recorded()
+        mark = d.mark()
+        # Whole at once: the run never reads a half-written word.
+        (run.dir / "crash.new").write_text(thread)
+        (run.dir / "crash.new").rename(run.dir / "crash")
+        code = run.child.wait(timeout=10)
+        assert code == 1, code
+        d.wait('Error: "crash: ', since=mark)
+        assert d.recorded() == ["key KEY_LEFTSHIFT down", "key KEY_LEFTSHIFT up"], d.recorded()
+        assert bytes(akai.ram) == before, "the Akai isn't as it was"
+        [line] = [l for l in d.recorded("journal.log") if l.startswith("Crash: ")]
+        for part in (" | mode: running | ", "last event: ", "Pad 1", "held keys released, lights restored"):
+            assert part in line, (part, line)
+        assert ("(thread main)" in line) == (thread == "session"), line
+    print(f"ok: a {thread} crash let go of Shift and restored the Akai: {line}")
+
+
+if __name__ == "__main__":
+    crash("session")
+    crash("worker")

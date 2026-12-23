@@ -61,6 +61,7 @@ impl Drop for StandIn {
 /// v7.8 ticket 01: the folder of an emulated run (`vibeconsole --emulated <dir>`), set once
 /// at startup. While set, only emulator devices are picked, keys, clicks and scrolls go to
 /// `<dir>/output.log`, external programs are recorded in `<dir>/tools.log` instead of run,
+/// journal lines are kept in `<dir>/journal.log`,
 /// and nothing is written to a real device.
 static EMULATED: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 pub fn set_emulated(dir: std::path::PathBuf) {

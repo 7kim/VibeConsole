@@ -236,6 +236,21 @@ fn a_crash_releases_held_keys_and_restores_the_akais_lights() {
     }
 }
 
+/// v9 ticket 123: an emulated run's `crash` file, which makes it crash on purpose, does nothing
+/// in any other run.
+#[test]
+fn only_an_emulated_run_can_be_asked_to_crash() {
+    let (dir, mut ui, _ran, _) = configure_session("crash-asked");
+    for word in ["session", "worker"] {
+        std::fs::write(dir.join("crash"), word).unwrap();
+        assert_eq!(crash::take_asked(None), None);
+        ui.tick().unwrap(); // tests run without `--emulated`
+        assert_eq!(crash::take_asked(Some(&dir)).as_deref(), Some(word));
+        assert_eq!(crash::take_asked(Some(&dir)), None, "once");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn practice_lists_presses_and_sends_nothing() {
     let (dir, mut ui, ran, pads) = configure_session("practice");
