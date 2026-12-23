@@ -126,7 +126,7 @@ mod tests {
         ] {
             let error = crate::check_akai_usb(output).unwrap_err();
             assert!(!error.is::<Absent>());
-            let staged = crate::staged("MIDI input")(error).to_string();
+            let staged = crate::staged(crate::Stage::MidiInput)(error).to_string();
             assert!(
                 staged
                     .starts_with("MIDI input: AKAI MPK mini 3 (USB 09e8:1049) can't be checked: "),

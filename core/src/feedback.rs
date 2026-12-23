@@ -418,7 +418,7 @@ impl Programs for Hardware {
             .replies
             .recv_timeout(Duration::from_secs(2))
             .map_err(|e| {
-                let (stage, e) = crate::split_stage(&e, "controller I/O");
+                let (stage, e) = crate::split_stage(&e, crate::Stage::ControllerIo);
                 format!("{stage}: Program {slot} query failed: {e}")
             })?
             .map_err(io::Error::other)?;
@@ -509,11 +509,11 @@ fn rename_program(transport: &mut impl Programs, slot: u8, name: &str) -> Result
     let mut payload = transport.read_slot(slot)?;
     payload[..16].copy_from_slice(&name);
     transport.write_slot(slot, &payload).map_err(|e| {
-        let (stage, e) = crate::split_stage(&e, "controller I/O");
+        let (stage, e) = crate::split_stage(&e, crate::Stage::ControllerIo);
         format!("{stage}: Rename write uncertain: {e}; read the stored preset before retrying")
     })?;
     let readback = transport.read_slot(slot).map_err(|e| {
-        let (stage, e) = crate::split_stage(&e, "controller I/O");
+        let (stage, e) = crate::split_stage(&e, crate::Stage::ControllerIo);
         format!("{stage}: Rename readback failed; stored name uncertain: {e}")
     })?;
     if readback != payload {
@@ -607,7 +607,7 @@ fn change_knob_mode(
                 }
                 Ok(())
             })();
-            let (stage, error) = crate::split_stage(&error, "controller I/O");
+            let (stage, error) = crate::split_stage(&error, crate::Stage::ControllerIo);
             return Err(format!(
                 "{stage}: Knob mode change failed: {error}; restore result: {restored:?}"
             )
@@ -623,7 +623,9 @@ fn with_programs<T>(
     input: &mut midi::Input,
     operation: impl FnOnce(&mut Hardware) -> Result<T>,
 ) -> Result<T> {
-    let output = input.output().map_err(crate::staged("controller I/O"))?;
+    let output = input
+        .output()
+        .map_err(crate::staged(crate::Stage::ControllerIo))?;
     let replies = input
         .sysex
         .take()
@@ -631,7 +633,7 @@ fn with_programs<T>(
     let mut hardware = Hardware { output, replies };
     let result = operation(&mut hardware);
     input.sysex = Some(hardware.replies);
-    result.map_err(crate::staged("controller I/O"))
+    result.map_err(crate::staged(crate::Stage::ControllerIo))
 }
 pub fn select(input: &mut midi::Input, context: u8) -> Result<Payload> {
     with_programs(input, |hardware| select_program(hardware, context))
@@ -703,7 +705,9 @@ impl Controller {
         Self::start_verified(input, None)
     }
     pub fn start_verified(input: &mut midi::Input, expected: Option<Payload>) -> Result<Self> {
-        let output = input.output().map_err(crate::staged("controller I/O"))?;
+        let output = input
+            .output()
+            .map_err(crate::staged(crate::Stage::ControllerIo))?;
         let replies = input
             .sysex
             .take()
@@ -712,7 +716,9 @@ impl Controller {
         Ok(Self::spawn_verified(hardware, expected))
     }
     pub fn start_follow(input: &mut midi::Input, selected: Option<(u8, Payload)>) -> Result<Self> {
-        let output = input.output().map_err(crate::staged("controller I/O"))?;
+        let output = input
+            .output()
+            .map_err(crate::staged(crate::Stage::ControllerIo))?;
         let replies = input
             .sysex
             .take()
@@ -812,7 +818,7 @@ impl Controller {
             let mut original = match transport.read() {
                 Ok(payload) => payload,
                 Err(error) => {
-                    let (stage, error) = crate::split_stage(&error, "controller I/O");
+                    let (stage, error) = crate::split_stage(&error, crate::Stage::ControllerIo);
                     let _ = sender.send(Notice::Failed(format!(
                         "{stage}: Snapshot rejected: {error}; no update sent"
                     )));
@@ -920,7 +926,7 @@ impl Controller {
                         if follow {
                             lock.lock().unwrap().abandon = true;
                         }
-                        let (stage, error) = crate::split_stage(&error, "controller I/O");
+                        let (stage, error) = crate::split_stage(&error, crate::Stage::ControllerIo);
                         let _ = sender
                             .send(Notice::Failed(format!("{stage}: Feedback failed: {error}")));
                     }
@@ -995,7 +1001,7 @@ impl Controller {
                 Notice::Status(text) => self.status = text,
                 Notice::Failed(error) => {
                     self.status = error.clone();
-                    return Err(crate::staged("controller I/O")(error)); // v7.9 ticket 206
+                    return Err(crate::staged(crate::Stage::ControllerIo)(error)); // v7.9 ticket 206
                 }
             }
         }
@@ -1022,7 +1028,7 @@ impl Controller {
                 .map_err(
                     |_| "controller I/O: Feedback worker failed; hardware restoration unconfirmed",
                 )?
-                .map_err(crate::staged("controller I/O")),
+                .map_err(crate::staged(crate::Stage::ControllerIo)),
             None => Ok("Controller worker already closed".into()),
         }
     }

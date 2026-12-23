@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// What the store's and this module's errors name.
-pub const STAGE: &str = "password store";
+const STAGE: crate::Stage = crate::Stage::PasswordStore;
 /// A password typed by keys is offered for the move from this many characters on.
 const MIN_SPELLED: usize = 6;
 /// PBKDF2-HMAC-SHA256 rounds for a new PIN (kept beside its hash, so it can grow later).
@@ -798,7 +798,7 @@ pub fn move_spelled(
     layout: &Layout,
 ) -> Result<Vec<PathBuf>> {
     layout.strokes(text)?;
-    let mut config = mappings::load_config(path).map_err(crate::staged("file I/O"))?;
+    let mut config = mappings::load_config(path).map_err(crate::staged(crate::Stage::FileIo))?;
     let gone = replace(&mut config, text, &entry.name, layout)?;
     let name = entry.name.clone();
     config.passwords.push(entry);
@@ -964,7 +964,7 @@ mod tests {
             let error = read(&System, "login").unwrap_err().to_string();
             assert!(error.starts_with("password store: unavailable"), "{error}");
             let error = set_pin(&System, "x").unwrap_err().to_string();
-            assert!(error.starts_with(STAGE), "{error}");
+            assert!(error.starts_with(STAGE.text()), "{error}");
             return;
         }
         assert!(read(&System, "login").is_err());
@@ -1160,7 +1160,7 @@ mod tests {
             "the new entry was taken out again"
         );
         let error = move_spelled(&path, &Refuses, &text, login(), &us()).unwrap_err();
-        assert!(error.to_string().starts_with(STAGE), "{error}");
+        assert!(error.to_string().starts_with(STAGE.text()), "{error}");
         assert_eq!(all_files(dir), files);
         assert_eq!(load_config(&path).unwrap(), before);
     }

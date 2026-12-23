@@ -4930,6 +4930,7 @@ fn a_walk_of_the_tabs_opens_every_old_command_and_settings_row() {
             PASSWORDS,
             DICTATION_HEALTH,
             PROMPT_CATEGORIES,
+            PRACTICE,
         ])
         .chain(lists)
         .collect::<Vec<_>>();
@@ -8565,7 +8566,7 @@ fn akai_hints_on_every_screen() {
 #[test]
 fn prompt_page_takes_its_keys_from_any_device() {
     let (dir, mut ui, ran, [mute, down, enter, shift]) = configure_session("prompt-page");
-    ui.configuring = true; // a menu that fires mapped controls, as `menu_fires` opens it
+    ui.modes.set_configuring(true); // a menu that fires mapped controls, as `menu_fires` opens it
     let path = dir.join("mappings.tsv");
     let mut config = mappings::load_config(&path).unwrap();
     let save = Control::button(3);
@@ -8619,7 +8620,7 @@ fn prompt_page_takes_its_keys_from_any_device() {
     let recorded = &ui.output.as_ref().unwrap().recorded[before..];
     assert!(recorded.iter().all(|(_, down)| !down), "{recorded:?}");
     assert!(ran.try_recv().is_err(), "the pad's action never ran");
-    assert!(!ui.prompt_page && !ui.detecting, "the page closed");
+    assert!(!ui.prompt_page && !ui.modes.detecting(), "the page closed");
     // Ⓑ (Escape) cancels: the saved prompt stays as it was.
     ui.script.as_mut().unwrap().steps = [typed(b'z'), xtap(b)].into();
     edit_prompt_from(&mut ui, &prompts, "review", None, None).unwrap();
@@ -8647,7 +8648,7 @@ fn prompt_page_refuses_where_no_menu_resumes_output() {
             .contains("prompt page: open it from a menu"),
         "{error}"
     );
-    assert!(!ui.suspended && !ui.detecting && !ui.prompt_page);
+    assert!(!ui.suspended && !ui.modes.detecting() && !ui.prompt_page);
     assert!(ui.output.as_ref().unwrap().keyboard.running());
     assert_eq!(std::fs::read_dir(&prompts).unwrap().count(), 0);
     std::fs::remove_dir_all(dir).unwrap();
@@ -8740,10 +8741,10 @@ fn xbox_hints_say_menus_are_unavailable_until_a_focus_report() {
         "the saved Xbox keys still lead: {hints}"
     );
     // On Learn and Detect the press is captured anyway: focus isn't why, so no note.
-    ui.detecting = true;
+    ui.modes.set_detecting(true);
     let hints = ui.screen("").hints;
     assert!(!hints.contains("menus: unavailable"), "{hints}");
-    ui.detecting = false;
+    ui.modes.set_detecting(false);
     ui.focus_report(false).unwrap();
     let hints = ui.screen("").hints;
     assert!(!hints.contains("menus: unavailable"), "{hints}");
@@ -8802,7 +8803,7 @@ fn an_xbox_double_tap_fires_in_a_running_session_and_after_a_save() {
     assert_eq!(gesture(&mut ui, &double), [KEY_F5, KEY_F5]);
     // Saved in Configure while the session runs: Configure suspends output, saves,
     // then resumes it with the saved mappings.
-    ui.configuring = true;
+    ui.modes.set_configuring(true);
     ui.suspend().unwrap();
     save(&[(Press::Double, "F7")]);
     ui.resume_configure().unwrap();
@@ -8815,7 +8816,7 @@ fn an_xbox_double_tap_fires_in_a_running_session_and_after_a_save() {
             "the double-tap, not the tap"
         );
     }
-    ui.configuring = false;
+    ui.modes.set_configuring(false);
     ui.reload_keyboard().unwrap(); // a later transition changes nothing
     for _ in 0..3 {
         assert_eq!(
@@ -15561,7 +15562,7 @@ fn hard_press_meter_requires_the_selected_midi_device_to_be_active() {
     let error = hard_level_menu(&mut ui, &path).unwrap_err();
     assert!(error.to_string().contains("restart VibeConsole"));
     assert_unchanged(&config_folder(&path), &before, "the config folder");
-    assert!(!ui.detecting);
+    assert!(!ui.modes.detecting());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -18080,17 +18081,17 @@ fn xbox_buttons_fire_beside_a_verified_akai_program_without_pausing() {
     };
     ui.resolver = Some(Resolver::new(&ui.run_mappings, baseline, Settings::default()).unwrap());
     for button in [y.control, Control::button(0)] {
-        ui.transition(button, true).unwrap();
-        ui.transition(button, false).unwrap();
+        ui.act(button, true).unwrap();
+        ui.act(button, false).unwrap();
     }
-    ui.transition(x.control, true).unwrap();
+    ui.act(x.control, true).unwrap();
     assert_eq!(
         ran.recv_timeout(Duration::from_secs(2)).unwrap(),
         Action::OutputMute
     );
-    ui.transition(pad, true).unwrap(); // the Akai pad's own light still works
+    ui.act(pad, true).unwrap(); // the Akai pad's own light still works
     let stranger = Control::from_note(10, 37).unwrap();
-    assert!(ui.transition(stranger, true).is_err());
+    assert!(ui.act(stranger, true).is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -18594,8 +18595,8 @@ fn finished_sequence_waits_for_a_one_second_hold() {
     });
     ui.run_mappings = ui.context_mappings(&mappings::load_config(&path).unwrap().mappings);
     let tap = |ui: &mut Terminal| {
-        ui.transition(button, true).unwrap();
-        ui.transition(button, false).unwrap();
+        ui.act(button, true).unwrap();
+        ui.act(button, false).unwrap();
     };
     let nothing = |ran: &std::sync::mpsc::Receiver<Action>| {
         assert!(
@@ -18621,18 +18622,18 @@ fn finished_sequence_waits_for_a_one_second_hold() {
     tap(&mut ui);
     nothing(&ran);
     // A pause (it releases everything) cancels a hold in progress.
-    ui.transition(button, true).unwrap();
+    ui.act(button, true).unwrap();
     ui.release_all().unwrap();
     std::thread::sleep(Duration::from_millis(1100));
     ui.quit_holds();
-    ui.transition(button, false).unwrap();
+    ui.act(button, false).unwrap();
     tap(&mut ui);
     nothing(&ran);
     // A full hold starts it over and sends nothing; the next tap sends step 1.
-    ui.transition(button, true).unwrap();
+    ui.act(button, true).unwrap();
     std::thread::sleep(Duration::from_millis(1100));
     ui.quit_holds();
-    ui.transition(button, false).unwrap();
+    ui.act(button, false).unwrap();
     nothing(&ran);
     assert!(
         ui.notice.ends_with("sequence starts over at step 1"),
@@ -19736,7 +19737,7 @@ fn ending_the_session_is_asked_only_after_a_one_second_hold() {
     let tick = |ui: &mut Terminal| {
         let due = ui.output.as_mut().unwrap().fire_due().unwrap();
         for (pad, active) in due {
-            ui.transition(pad, active).unwrap();
+            ui.act(pad, active).unwrap();
         }
     };
     // Taps: nothing, and each says to hold it.
@@ -19929,8 +19930,8 @@ fn profile_switch_rebuilds_the_akai_lights() {
     };
     ui.resolver = Some(Resolver::new(&ui.run_mappings, baseline, Settings::default()).unwrap());
     ui.set_profile(Some("Firefox".into())).unwrap();
-    ui.transition(free_pad, true).unwrap(); // was: unknown active feedback owner
-    ui.transition(free_pad, false).unwrap();
+    ui.act(free_pad, true).unwrap(); // was: unknown active feedback owner
+    ui.act(free_pad, false).unwrap();
     let lights = |ui: &mut Terminal, pad: Control| {
         let resolver = ui.resolver.as_mut().unwrap();
         let on = resolver.transition(pad, true).unwrap();
@@ -19985,7 +19986,7 @@ fn xbox_status_lines_show_and_follow_the_layer() {
         lines[0].starts_with("  Xbox X · Run `build` in /tmp"),
         "{lines:?}"
     );
-    ui.transition(x, true).unwrap();
+    ui.act(x, true).unwrap();
     assert_eq!(
         ui.status_lines(),
         ["◆ Xbox X · Run `build` in /tmp (tmux window w) · sent  ← pressed"],
@@ -20267,10 +20268,10 @@ fn knob_steps_beyond_a_full_queue_are_skipped_but_pad_presses_still_fail() {
         Mapping::new_action(pad, mappings::Input::Pad, volume).unwrap(),
     ];
     for _ in 0..20 {
-        ui.transition(knob, true).unwrap();
+        ui.act(knob, true).unwrap();
     }
     assert!(ui.notice.contains("extra steps skipped"), "{}", ui.notice);
-    assert!(ui.transition(pad, true).is_err());
+    assert!(ui.act(pad, true).is_err());
     drop(release);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -21776,8 +21777,8 @@ fn status_feedback_follows_sent_running_stopped_and_failed() {
             }
         });
         ui.run_mappings = vec![shown.clone(), hidden.clone()];
-        ui.transition(on, true).unwrap();
-        ui.transition(off, true).unwrap();
+        ui.act(on, true).unwrap();
+        ui.act(off, true).unwrap();
         assert_eq!(ui.phases.get(&on), Some(&Phase::Sent));
         assert!(!ui.phases.contains_key(&off)); // option off: nothing tracked or shown
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -24753,7 +24754,7 @@ fn saved_sequences_run_in_place_and_steps_keep_their_pads_place() {
     )
     .unwrap();
     let sent = |ui: &mut Terminal, m: &Mapping| {
-        ui.transition_mapping(m.control, true, Some(m)).unwrap();
+        ui.act_as(m.control, true, Some(m)).unwrap();
         ran.recv_timeout(Duration::from_secs(2)).ok()
     };
     assert_eq!(
@@ -27342,9 +27343,9 @@ fn the_view_and_menu_combo_pauses_resumes_and_panics() {
         ui.run_state()
     );
     // On Detect, nothing.
-    ui.detecting = true;
+    ui.modes.set_detecting(true);
     ui.combo_toggle().unwrap();
-    ui.detecting = false;
+    ui.modes.set_detecting(false);
     ui.tick().unwrap();
     assert!(!ui.wanted_run);
     std::fs::remove_dir_all(dir).unwrap();
@@ -27520,13 +27521,13 @@ fn open_vibeconsole_runs_only_from_the_login_service() {
     );
     assert_eq!(Action::OpenVibeConsole.encode(), "open-vibeconsole");
     ui.terminal_run = true;
-    ui.transition_mapping(pad, true, Some(&mapping)).unwrap();
+    ui.act_as(pad, true, Some(&mapping)).unwrap();
     assert_eq!(ui.notice, "VibeConsole is already open in a terminal");
     std::thread::sleep(Duration::from_millis(50));
     assert!(ran.try_recv().is_err(), "nothing ran");
     ui.terminal_run = false;
     ui.notice.clear();
-    ui.transition_mapping(pad, true, Some(&mapping)).unwrap();
+    ui.act_as(pad, true, Some(&mapping)).unwrap();
     assert_eq!(
         ran.recv_timeout(Duration::from_secs(2)).unwrap(),
         Action::OpenVibeConsole
@@ -32069,12 +32070,15 @@ fn prompts_pane_lists_reads_creates_edits_and_deletes_safely() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+type Happens = Box<dyn FnOnce(&mut Terminal) -> Result<()>>;
 /// v7 ticket 112's seam: a real `Terminal` driven by scripted keys and simulated
 /// controller events. Keys VibeConsole types (recorded, never sent to the desktop) come
 /// back as menu keys, as they would through the focused terminal.
 pub(super) enum Step {
     Key(Key),
     Run(Box<dyn FnOnce()>),
+    /// v9 ticket 12: something happens to the session itself (the screen locks).
+    With(Happens),
     InputFailed(&'static str),
     Events(Vec<Event>),
     /// v7.9 ticket 26: real time passes (a button held).
@@ -32115,9 +32119,13 @@ pub(super) struct Play {
     pub(super) release_fails: bool,
     /// v7.7 ticket 203: the journal lines a terminal run wrote, never sent.
     pub(super) journal: Vec<String>,
+    /// v9 ticket 12: the journal's mode lines, apart from the status lines.
+    pub(super) modes: Vec<String>,
     /// v7.7 ticket 208: the focused window's title; None: focus can't be told.
     pub(super) focus: Option<String>,
     pub(super) voice_window: Option<crate::listening::Listener>,
+    /// v9 ticket 12: what the default agent answers an ask.
+    pub(super) agent: Option<String>,
     /// v7.7 ticket 257: tmux has no server: every tmux command fails.
     pub(super) tmux_down: bool,
     /// v7.9 ticket 154: tmux's `list-windows` reply (id, tab, name per line).
@@ -32191,6 +32199,7 @@ impl Terminal {
                 run();
                 Ok(None)
             }
+            Step::With(happens) => happens(self).map(|()| None),
             Step::InputFailed(error) => Err(error.into()),
             Step::Events(events) => self.handle_events(events).map(|()| None),
             Step::Sleep(time) => {
@@ -33111,7 +33120,7 @@ fn menu_command_errors_name_their_stage() {
     let error = output
         .tap(&[vibeconsole_core::key::Key::KEY_A])
         .unwrap_err(); // paused: keys not sent
-    let error = stage("controller I/O")(error);
+    let error = stage(Stage::ControllerIo)(error);
     assert_eq!(
         error.to_string(),
         "keyboard output: output paused; keys not sent"
@@ -33867,7 +33876,7 @@ fn renaming_or_removing_an_agent_carries_its_devices() {
 fn nothing_fires_on_a_detecting_screen_and_menus_fire_again_after() {
     use crate::actions::Action;
     let (dir, mut ui, ran, [mute, ..]) = configure_session("configure-detecting");
-    ui.configuring = true;
+    ui.modes.set_configuring(true);
     ui.script = Some(Play {
         steps: VecDeque::from([tap(mute), tap(mute)]),
         ..Play::default()
@@ -33936,7 +33945,7 @@ fn menus_fire_in_settings_and_agents_and_only_the_xbox_in_the_akai_screens() {
         ran.recv_timeout(Duration::from_millis(300)).is_err(),
         "akai screen: silent"
     );
-    assert!(!ui.akai_owned && !ui.configuring);
+    assert!(!ui.modes.akai_owned() && !ui.modes.configuring());
     // Held keys are released on entering a screen.
     ui.suspended = false;
     ui.reload_keyboard().unwrap(); // as `run_mode` does after the command
@@ -34346,7 +34355,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 26804;
+    const TERMINAL_LINES: usize = 26651;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`.
     const HOST_USES: usize = 78;
@@ -35908,10 +35917,10 @@ fn a_locked_screen_pauses_both_run_modes_and_unlocking_resumes_only_its_own_paus
         lock(&mut ui, false);
         assert!(ui.wanted_run, "{terminal}: the unlock resumed it");
         // Review: Detect captures every press and sends nothing: the lock pauses after it.
-        ui.detecting = true;
+        ui.modes.set_detecting(true);
         lock(&mut ui, true);
         assert!(ui.wanted_run, "{terminal}: Detect left as it was");
-        ui.detecting = false;
+        ui.modes.set_detecting(false);
         lock(&mut ui, true);
         assert!(!ui.wanted_run, "{terminal}: paused once Detect ended");
         lock(&mut ui, false);
@@ -36044,14 +36053,14 @@ fn the_lock_signal_pauses_at_once_and_a_lost_watcher_falls_back_to_asking() {
     ui.screen_lock = Default::default();
     ui.screen_lock.set_marker(marker.clone());
     ui.tick().unwrap();
-    ui.detecting = true;
+    ui.modes.set_detecting(true);
     heard(
         &ui,
         "/org/gnome/ScreenSaver: org.gnome.ScreenSaver.ActiveChanged (true,)",
     );
     ui.tick().unwrap();
     assert!(ui.wanted_run, "Detect left as it was");
-    ui.detecting = false;
+    ui.modes.set_detecting(false);
     ui.tick().unwrap();
     assert!(
         !ui.wanted_run,
@@ -36802,3 +36811,4 @@ fn a_renamed_prompt_keeps_each_sequences_place() {
     assert_eq!(ui.positions.current(pad, &new.sequences[0].1), Some(1));
     std::fs::remove_dir_all(dir).unwrap();
 }
+mod run_modes;

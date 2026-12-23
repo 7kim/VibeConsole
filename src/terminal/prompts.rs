@@ -8,7 +8,7 @@ use super::*;
 pub(super) fn prompt_files(dir: &Path) -> Result<Vec<String>> {
     let read = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        read => read.map_err(stage("file I/O"))?,
+        read => read.map_err(stage(Stage::FileIo))?,
     };
     let mut files = read
         .filter_map(|e| e.ok())
@@ -51,7 +51,7 @@ pub(super) fn edit_prompt_from(
         let was = match config {
             Some(path) => Some(
                 (mappings::load_config(path)
-                    .map_err(stage("file I/O"))?
+                    .map_err(stage(Stage::FileIo))?
                     .single_use)
                     .iter()
                     .any(|n| n == name),
@@ -87,7 +87,7 @@ pub(super) fn edit_prompt_from(
         Ok(true)
     })();
     let _ = std::fs::remove_file(&scratch);
-    result.map_err(stage("file I/O"))
+    result.map_err(stage(Stage::FileIo))
 }
 
 /// Agents → Prompts: list, read, create, edit, delete (ticket 13), rename (v9 ticket 10).
@@ -99,7 +99,7 @@ pub(super) fn prompts_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         rows.push("New prompt".into());
         rows.push("Saved prompt sequences…".into()); // v7 ticket 116
         rows.push(format!("Done ({})…", done_files(&dir)?.len())); // v7.9 ticket 15
-        let categories = mappings::load_config(path).map_err(stage("file I/O"))?;
+        let categories = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
         rows.push(format!(
             "Categories ({})…",
             categories.prompt_categories.len()
@@ -146,7 +146,7 @@ pub(super) fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Resu
     } else if let Some(name) = files.get(index) {
         loop {
             // v7.9 ticket 15: a single-use prompt says so.
-            let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+            let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
             let single = config.single_use.contains(name);
             // v9 ticket 26: and its category.
             let category = (config.prompt_categories.iter())
@@ -349,15 +349,15 @@ pub(super) fn edit_categories(
     path: &Path,
     change: impl FnOnce(&mut Vec<(String, Vec<String>)>) -> Result<()>,
 ) -> Result<()> {
-    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     change(&mut config.prompt_categories)?;
-    mappings::save_config(path, &config).map_err(stage("config save"))
+    mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))
 }
 /// v9 ticket 26: Prompts › Categories, the user's own, each its own pane on 4 Prompts in this
 /// order. Deleting one puts its prompts back in Saved prompts; no prompt or pad goes.
 pub(super) fn categories_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     loop {
-        let list = (mappings::load_config(path).map_err(stage("file I/O"))?).prompt_categories;
+        let list = (mappings::load_config(path).map_err(stage(Stage::FileIo))?).prompt_categories;
         let mut rows = (list.iter())
             .map(|(name, prompts)| format!("{name} ({})", prompts.len()))
             .collect::<Vec<_>>();
@@ -507,7 +507,7 @@ pub(super) fn done_action(ui: &mut impl Ui, dir: &Path, name: &str) -> Result<()
             "validation: a prompt named {name} already exists; rename or delete it first"
         )
         .into()),
-        Some(2) => std::fs::rename(done.join(name), dir.join(name)).map_err(stage("file I/O")),
+        Some(2) => std::fs::rename(done.join(name), dir.join(name)).map_err(stage(Stage::FileIo)),
         Some(3)
             if question(
                 ui,
@@ -558,7 +558,7 @@ pub(super) fn delete_done(ui: &mut impl Ui, done: &Path, name: &str) -> Result<(
         }
         Ok(Some(pending))
     };
-    if let Some(pending) = remove().map_err(stage("file I/O"))?
+    if let Some(pending) = remove().map_err(stage(Stage::FileIo))?
         && let Err(error) = std::fs::remove_file(&pending)
     {
         choose(
@@ -576,7 +576,7 @@ pub(super) fn delete_done(ui: &mut impl Ui, done: &Path, name: &str) -> Result<(
 /// v7.9 ticket 08: Delete lists every use of prompt `name`, asks, then clears those uses in
 /// one config save and removes the file only after it succeeded. Whether it was deleted.
 pub(super) fn delete_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Result<bool> {
-    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     let names = |a: &crate::actions::Action| a.prompt_files().contains(&name);
     let users = mappings::uses_of(&config, ui.program().as_ref(), &names);
     if !confirm_delete(ui, path, &config, &names, "prompt", name, &users)? {
@@ -585,15 +585,15 @@ pub(super) fn delete_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &st
     let single = config.single_use.iter().any(|n| n == name);
     let categorized = (config.prompt_categories.iter()).any(|(_, ps)| ps.iter().any(|p| p == name));
     if !users.is_empty() || single || categorized {
-        mappings::clear_uses(&mut config, &names).map_err(stage("validation"))?;
+        mappings::clear_uses(&mut config, &names).map_err(stage(Stage::Validation))?;
         config.single_use.retain(|n| n != name); // v7.9 ticket 15
         for (_, prompts) in &mut config.prompt_categories {
             prompts.retain(|p| p != name); // v9 ticket 26
         }
-        mappings::save_config(path, &config).map_err(stage("config save"))?;
-        ui.applied().map_err(stage("controller I/O"))?;
+        mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))?;
+        ui.applied().map_err(stage(Stage::ControllerIo))?;
     }
-    std::fs::remove_file(dir.join(name)).map_err(stage("file I/O"))?;
+    std::fs::remove_file(dir.join(name)).map_err(stage(Stage::FileIo))?;
     Ok(true)
 }
 
@@ -623,7 +623,7 @@ fn rename_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Resul
     if dir.join(&new).exists() {
         return Err(format!("validation: a prompt named {new} already exists").into());
     }
-    let old = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let old = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     let names = |a: &crate::actions::Action| a.prompt_files().contains(&name);
     let presets = preset_uses(path, &old, ui.program().as_ref(), &names);
     let title = format!(
@@ -645,10 +645,10 @@ fn rename_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Resul
     }
     // An error after the save (the old file couldn't be removed) still reloads what was saved.
     let renamed = vibeconsole_core::config::rename_prompt(path, name, &new);
-    let now = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let now = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     ui.renamed_prompt(&old, &now);
     if old != now {
-        ui.applied().map_err(stage("controller I/O"))?;
+        ui.applied().map_err(stage(Stage::ControllerIo))?;
     }
     renamed.map(|()| true)
 }

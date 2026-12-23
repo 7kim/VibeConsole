@@ -271,7 +271,7 @@ impl Terminal {
                 return Err(format!("{why}: {error}").into());
             }
         }
-        let config = mappings::load_config(&self.path).map_err(stage("file I/O"))?;
+        let config = mappings::load_config(&self.path).map_err(stage(Stage::FileIo))?;
         let entry = (config.passwords.iter().find(|p| p.name == name)).ok_or(
             "validation: it isn't saved in this setup; add it in 8 System › Saved passwords",
         )?;
@@ -281,7 +281,7 @@ impl Terminal {
                 .collect();
             Host::run(self, &args)
         })
-        .map_err(stage("process"))?;
+        .map_err(stage(Stage::Process))?;
         match focused {
             Some(app) if entry.apps.contains(&app) => Ok(()),
             Some(app) => Err(format!("validation: {app} isn't one of its allowed windows").into()),
@@ -741,7 +741,7 @@ fn windows_menu(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
         } else {
             return Ok(());
         }
-        mappings::save_config(path, &config).map_err(stage("config save"))?;
+        mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))?;
     }
 }
 fn delete_password(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
@@ -755,11 +755,11 @@ fn delete_password(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
     // The store first: a refusal there leaves the password listed, to delete again.
     let (store, key) = (ui.password_store(), name.to_owned());
     wait_for(ui, true, move || saved::forget(&*store, &key))?;
-    mappings::clear_uses(&mut config, &names).map_err(stage("validation"))?;
+    mappings::clear_uses(&mut config, &names).map_err(stage(Stage::Validation))?;
     config.passwords.retain(|p| p.name != name);
-    mappings::save_config(path, &config).map_err(stage("config save"))?;
+    mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))?;
     if !users.is_empty() {
-        ui.applied().map_err(stage("controller I/O"))?;
+        ui.applied().map_err(stage(Stage::ControllerIo))?;
     }
     Ok(())
 }
@@ -776,7 +776,7 @@ fn forget_all(ui: &mut impl Ui, path: &Path, mut config: mappings::Config) -> Re
     let store = ui.password_store();
     wait_for(ui, true, move || saved::forget_all(&*store))?;
     config.passwords.clear();
-    mappings::save_config(path, &config).map_err(stage("config save"))
+    mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))
 }
 /// Finds a password saved as key steps and moves it into the store: see
 /// [`saved::move_spelled`]. The text is never shown, only where it is used.
@@ -817,7 +817,7 @@ fn move_password(ui: &mut impl Ui, path: &Path, config: mappings::Config) -> Res
     let cleaned = wait_for(ui, true, move || {
         saved::move_spelled(&file, &*store, &text, entry, &layout)
     })?;
-    ui.applied().map_err(stage("controller I/O"))?;
+    ui.applied().map_err(stage(Stage::ControllerIo))?;
     choose(
         ui,
         &format!(
@@ -835,7 +835,7 @@ pub(super) fn password_action(
     saved: Option<&crate::actions::Action>,
 ) -> Result<Option<crate::actions::Action>> {
     use crate::actions::Action;
-    let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     let names = (config.passwords.iter())
         .map(|p| p.name.clone())
         .collect::<Vec<_>>();

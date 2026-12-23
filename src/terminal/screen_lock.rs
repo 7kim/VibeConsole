@@ -440,13 +440,13 @@ impl Terminal {
         self.notice = LOCKED.into();
         Ok(true)
     }
-    fn screen_lock_seen(&mut self, locked: Option<bool>) -> Result<()> {
+    pub(super) fn screen_lock_seen(&mut self, locked: Option<bool>) -> Result<()> {
         let was = std::mem::replace(&mut self.screen_lock.locked, locked);
         match locked {
             // Every answer while locked: a run resumed behind the lock (View + Menu) pauses again.
             // Every answer while locked: a run resumed behind it pauses again. Detect and the
             // speed test capture every press and send nothing: the answer after them pauses.
-            Some(true) if self.wanted_run && !self.detecting && self.speed.is_none() => {
+            Some(true) if self.wanted_run && !self.modes.detecting() && self.speed.is_none() => {
                 self.pause(PauseCause::ScreenLocked)?;
                 self.screen_lock.resume = true;
                 self.notice = LOCKED.into();

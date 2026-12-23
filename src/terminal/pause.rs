@@ -55,7 +55,7 @@ pub(super) enum PauseCause {
     /// v7.7 ticket 226: a stop signal, named as the user knows it ("SIGINT (Ctrl+C)").
     Stopped(&'static str),
     /// v7.9 ticket 99: the stage an error names failed.
-    StageFailed(String),
+    StageFailed(vibeconsole_core::Stage),
 }
 
 impl fmt::Display for PauseCause {

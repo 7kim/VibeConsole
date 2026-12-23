@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
-use vibeconsole_core::{staged as stage, uinput::Access};
+use vibeconsole_core::{Stage, staged as stage, uinput::Access};
 
 pub use vibeconsole_core::owner::Owner;
 
@@ -168,6 +168,8 @@ fn managed(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// How the journal line of a mode change starts (v9 ticket 12).
+pub const MODE_LINE: &str = "Mode: ";
 /// v7.7 ticket 203: journald's native socket. A terminal run's status lines go there, under
 /// the login service's name, so `journalctl --user -t vibeconsole` shows both.
 pub const JOURNAL: &str = "/run/systemd/journal/socket";
@@ -235,10 +237,9 @@ fn install_extension_and_unit(
     unit: &Path,
     systemctl: impl FnMut(&[&str]) -> Result<()>,
 ) -> Result<bool> {
-    fs::create_dir_all(extension).map_err(stage("install: writing the window extension"))?;
+    fs::create_dir_all(extension).map_err(stage(Stage::InstallWindowExtension))?;
     for (name, text) in EXTENSION_FILES {
-        fs::write(extension.join(name), text)
-            .map_err(stage("install: writing the window extension"))?;
+        fs::write(extension.join(name), text).map_err(stage(Stage::InstallWindowExtension))?;
     }
     refresh_installed_unit(unit, systemctl)
 }
@@ -252,9 +253,9 @@ fn install_driver_helper(
 ) -> Result<Option<String>> {
     let installed = policy.is_file() && dir.join("xbox-driver").is_file();
     if installed {
-        if !crate::gamepad::driver_helper_stale(binary, dir)
-            .map_err(stage("file I/O: Xbox driver helper"))?
-        {
+        if !crate::gamepad::driver_helper_stale(binary, dir).map_err(
+            vibeconsole_core::stage::staged_at(Stage::FileIo, "Xbox driver helper"),
+        )? {
             return Ok(None);
         }
     } else if !confirm()? {
@@ -265,7 +266,7 @@ fn install_driver_helper(
         .ok_or("validation: installed VibeConsole path is not UTF-8")?;
     run(&["pkexec", binary, "xbox-driver-helper", "install"])
         .map(Some)
-        .map_err(stage("install: updating the Xbox driver helper"))
+        .map_err(stage(Stage::InstallXboxDriver))
 }
 
 fn confirm_driver_helper() -> Result<bool> {
@@ -982,6 +983,51 @@ fn run_doctor(
     } else {
         "Run state: the login service isn't running".into()
     }
+}
+/// v9 ticket 12: doctor's last 20 mode changes, newest first, from the journal (`journalctl`'s
+/// answer to these arguments). Read only.
+fn mode_changes(mut journalctl: impl FnMut(&[&str]) -> Result<String>) -> Vec<String> {
+    let found = journalctl(&[
+        "--user",
+        "-t",
+        "vibeconsole",
+        "-g",
+        MODE_LINE,
+        "-n",
+        "20",
+        "-o",
+        "short-iso",
+        "-q",
+        "--no-pager",
+    ]);
+    let lines = match found {
+        Err(error) => return vec![format!("Mode changes: unavailable: {error}")],
+        Ok(text) => text,
+    };
+    let lines = (lines.lines())
+        .filter(|line| !line.chars().any(char::is_control))
+        .filter_map(|line| {
+            let (head, change) = line.split_once(MODE_LINE)?;
+            Some(format!("  {}  {change}", head.split(' ').next()?))
+        })
+        .take(20)
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        return vec!["Mode changes: none in the journal yet".into()];
+    }
+    let title = format!("Last {} mode changes, newest first:", lines.len());
+    std::iter::once(title).chain(lines).collect()
+}
+/// What `journalctl` prints; its exit 1 with nothing said means no line matched.
+fn journalctl(args: &[&str]) -> Result<String> {
+    let output = vibeconsole_core::program("journalctl")
+        .args(args)
+        .output()?;
+    let said = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && !said.trim().is_empty() {
+        return Err(format!("journalctl: {}", said.trim()).into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 /// v7.7 ticket 215: `startup-status`'s run-state line from systemctl's answer (0 running,
 /// 3 not running; other codes already failed in `status_outcome`).
@@ -1778,9 +1824,11 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 );
                 let more = out.pop(); // the "More:" line stays last
                 out.extend(usb);
+                out.extend(mode_changes(journalctl));
                 out.extend(more);
             } else {
                 out.extend(usb);
+                out.extend(mode_changes(journalctl));
             }
             println!("{}", out.join("\n"));
         }
@@ -2229,6 +2277,34 @@ mod tests {
         assert_eq!(
             orca_doctor(&config, None)[0],
             "Orca agent orca-claude: Orca unavailable: no answer from `orca worktree ps --json`"
+        );
+    }
+
+    /// v9 ticket 12: the last 20 mode changes, or why there are none.
+    #[test]
+    fn doctor_shows_the_last_20_mode_changes() {
+        let line = |n: usize| {
+            format!(
+                "2026-12-23T04:52:{n:02}+04:00 host vibeconsole[9]: {MODE_LINE}running → paused ({n})\n"
+            )
+        };
+        let shown = mode_changes(|args| {
+            assert!(args.windows(2).any(|a| a == ["-n", "20"]) && args.contains(&"vibeconsole"));
+            Ok((0..25).map(line).collect::<String>() + "2026 x: Mode: \u{1b}[2J\n")
+        });
+        assert_eq!(shown.len(), 21);
+        assert_eq!(shown[0], "Last 20 mode changes, newest first:");
+        assert_eq!(
+            shown[1],
+            "  2026-12-23T04:52:00+04:00  running → paused (0)"
+        );
+        assert_eq!(
+            mode_changes(|_| Ok(String::new())),
+            ["Mode changes: none in the journal yet"]
+        );
+        assert_eq!(
+            mode_changes(|_| Err("no journalctl".into())),
+            ["Mode changes: unavailable: no journalctl"]
         );
     }
 

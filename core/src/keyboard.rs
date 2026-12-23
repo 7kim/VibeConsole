@@ -359,6 +359,10 @@ impl Keyboard {
         self.held.contains(&key)
     }
 
+    /// How many keys are down now.
+    pub fn held(&self) -> usize {
+        self.held.len()
+    }
     /// Whether this keyboard holds or taps keys of its own for `control`.
     pub fn has_keys(&self, control: Control) -> bool {
         (self.assignments.iter()).any(|a| a.control == control && !a.keys.is_empty())
@@ -1390,7 +1394,7 @@ impl Output {
         let mut keyboard = Keyboard::new(mappings)?;
         keyboard.running = false;
         // v7.9 ticket 206: the virtual keyboard's errors are staged "keyboard output".
-        let mut device = create_output().map_err(crate::staged("keyboard output"))?;
+        let mut device = create_output().map_err(crate::staged(crate::Stage::KeyboardOutput))?;
         let started = std::time::Instant::now();
         let node = loop {
             match device.enumerate_dev_nodes_blocking() {
@@ -1398,14 +1402,14 @@ impl Output {
                     if let Some(path) = nodes
                         .next()
                         .transpose()
-                        .map_err(crate::staged("keyboard output"))?
+                        .map_err(crate::staged(crate::Stage::KeyboardOutput))?
                         && path.exists()
                     {
                         break path;
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(crate::staged("keyboard output")(e)),
+                Err(e) => return Err(crate::staged(crate::Stage::KeyboardOutput)(e)),
             }
             if started.elapsed() > Duration::from_secs(2) {
                 return Err("keyboard output: keyboard registration timed out".into());
@@ -1455,7 +1459,7 @@ impl Output {
             }
             send(device, pointer, give_back, recorded, key, down)
         }))
-        .map_err(crate::staged("keyboard output"))
+        .map_err(crate::staged(crate::Stage::KeyboardOutput))
     }
     pub fn observe(&mut self, event: Event) -> Result<Option<(Control, bool)>> {
         let now = self.time.now();
@@ -1468,7 +1472,7 @@ impl Output {
             }
             send(device, pointer, give_back, recorded, key, down)
         }))
-        .map_err(crate::staged("keyboard output"))
+        .map_err(crate::staged(crate::Stage::KeyboardOutput))
     }
     /// Hold a temporary chord after the session has cleared its normal assignments.
     /// Every attempted key is tracked so clear/pause also releases it on failure.
@@ -1486,7 +1490,7 @@ impl Output {
                 key,
                 true,
             )
-            .map_err(crate::staged("keyboard output"))?;
+            .map_err(crate::staged(crate::Stage::KeyboardOutput))?;
         }
         Ok(())
     }
@@ -1497,7 +1501,7 @@ impl Output {
         (self.keyboard.tap(keys, &mut |key, down| {
             send(device, pointer, give_back, recorded, key, down)
         }))
-        .map_err(crate::staged("keyboard output"))
+        .map_err(crate::staged(crate::Stage::KeyboardOutput))
     }
     /// v9 ticket 117: before a saved password's first key, every picked key is given back, so
     /// what the desktop is asked never says which ones the password holds. An error: type
@@ -1505,7 +1509,7 @@ impl Output {
     pub fn clear_way(&mut self) -> Result<()> {
         let all: Vec<_> = (1..=247).map(Key).collect(); // what the desktop can catch
         match &mut self.give_back {
-            Some(give_back) => give_back(&all).map_err(crate::staged("keyboard output")),
+            Some(give_back) => give_back(&all).map_err(crate::staged(crate::Stage::KeyboardOutput)),
             None => Ok(()),
         }
     }
@@ -1533,7 +1537,7 @@ impl Output {
                         }
                     }
                 }))
-            .map_err(crate::staged("keyboard output"))?;
+            .map_err(crate::staged(crate::Stage::KeyboardOutput))?;
             if device.is_some() {
                 // A burst overflows the reader's event buffer and loses keys.
                 thread::sleep(Duration::from_millis(5));
@@ -1549,14 +1553,14 @@ impl Output {
         let give_back = &mut self.give_back;
         self.keyboard
             .pause(&mut |key, down| send(device, pointer, give_back, recorded, key, down))
-            .map_err(crate::staged("keyboard output"))
+            .map_err(crate::staged(crate::Stage::KeyboardOutput))
     }
     pub fn clear(&mut self) -> Result<()> {
         let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
         let give_back = &mut self.give_back;
         self.keyboard
             .clear(&mut |key, down| send(device, pointer, give_back, recorded, key, down))
-            .map_err(crate::staged("keyboard output"))
+            .map_err(crate::staged(crate::Stage::KeyboardOutput))
     }
 }
 impl Drop for Output {

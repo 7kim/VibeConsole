@@ -111,7 +111,7 @@ One running VibeConsole: the terminal app or the login service, reading devices 
 _Avoid_: Daemon (the daemon is one way to run a session), instance
 
 **Run mode**:
-What a session is doing: starting, running, paused, configuring, detecting, reconnecting or quitting.
+What a session is doing: starting, running, paused, configuring, detecting, practicing, reconnecting or quitting.
 _Avoid_: State (alone), status
 
 **Transition**:

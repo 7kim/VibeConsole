@@ -1,0 +1,586 @@
+//! v9 ticket 12: one way to change mode, Practice, and a crash's cleanup.
+
+use super::*;
+use crate::feedback::ProgramObservation::{Changed, Detected};
+use crate::terminal::run_mode::RunMode;
+use vibeconsole_core::key::Key as K;
+
+const HELD: [(K, bool); 1] = [(K::KEY_LEFTSHIFT, true)];
+const LET_GO: [(K, bool); 2] = [(K::KEY_LEFTSHIFT, true), (K::KEY_LEFTSHIFT, false)];
+const SHIFT_PAD: [u8; 3] = [0x99, 39, 60];
+const DOWN_PAD: [u8; 3] = [0x99, 37, 60];
+
+fn keys(ui: &Terminal) -> Vec<(K, bool)> {
+    ui.output.as_ref().unwrap().recorded.clone()
+}
+fn scripted(ui: &mut Terminal, steps: impl IntoIterator<Item = Step>) {
+    ui.script = Some(Play {
+        steps: steps.into_iter().collect(),
+        size: Some((120, 40)),
+        ..Play::default()
+    });
+}
+/// The session's own questions to the desktop (is its window extension there), never an action.
+fn probes_only(ran: &[String]) -> bool {
+    (ran.iter()).all(|r| {
+        r.starts_with("gdbus call") && (r.contains("NameHasOwner") || r.ends_with(".Version"))
+    })
+}
+fn program(slot: u8) -> crate::feedback::ProgramObservation {
+    Detected {
+        context: Some(slot),
+        payload: [slot; 245],
+        names: (1..=8).map(|n| format!("Program {n}")).collect(),
+    }
+}
+
+#[test]
+fn every_mode_is_entered_through_one_gate_and_journaled() {
+    for (to, shown) in [
+        (
+            RunMode::Paused {
+                cause: Some(PauseCause::Combo),
+            },
+            "paused (View + Menu)",
+        ),
+        (RunMode::Configuring, "configuring"),
+        (RunMode::Detecting, "detecting"),
+        (RunMode::Practicing, "practicing"),
+        (RunMode::Quitting, "quitting"),
+    ] {
+        let (dir, mut ui, _ran, _) = configure_session("one-gate");
+        ui.context_verified = true;
+        let (input, midi) = midi::Input::fake();
+        ui.input = Some(input);
+        scripted(&mut ui, []);
+        midi.send(SHIFT_PAD);
+        ui.tick().unwrap();
+        assert_eq!(keys(&ui), HELD, "{shown}");
+        midi.send(DOWN_PAD);
+        midi.send([0x89, 37, 0]);
+        ui.transition(to.clone()).unwrap();
+        assert_eq!(ui.mode(), to);
+        assert_eq!(keys(&ui), LET_GO, "{shown}: released at once");
+        assert!(
+            matches!(ui.next_midi(), Ok(None)),
+            "{shown}: drained at once"
+        );
+        let line = format!("Mode: running → {shown} | keys released: 1 | MIDI messages dropped: 2");
+        assert_eq!(ui.script.as_ref().unwrap().modes.last(), Some(&line));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// A pad let go, or a Program Change sent, while the gate drains is still known afterwards.
+#[test]
+fn a_drained_release_and_program_change_are_not_lost() {
+    let (dir, mut ui, _ran, _) = configure_session("drained-release");
+    ui.context_verified = true;
+    let (input, midi) = midi::Input::fake();
+    ui.input = Some(input);
+    midi.send(SHIFT_PAD);
+    ui.tick().unwrap();
+    midi.send([0x89, 39, 0]);
+    ui.pause(PauseCause::PauseCommand).unwrap();
+    resume(&mut ui);
+    midi.send(SHIFT_PAD);
+    ui.tick().unwrap();
+    assert_eq!(keys(&ui)[2..], HELD, "the next press fires");
+    midi.send([0xC0, 2, 0]);
+    ui.pause(PauseCause::PauseCommand).unwrap();
+    assert!(ui.context_verified);
+    ui.tick().unwrap();
+    assert!(!ui.context_verified, "the program is unknown now");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_program_changed_on_the_akai_in_configure_keeps_configure_open() {
+    let (dir, mut ui, _ran, pads) = configure_session("configure-program");
+    let path = dir.join("mappings.tsv");
+    let mut config = mappings::load_config(&path).unwrap();
+    let mut third = Mapping::new(pads[1], "F9", "tap").unwrap();
+    third.context = mappings::Context::akai(2);
+    config.mappings.push(third);
+    mappings::save_config(&path, &config).unwrap();
+    let mut current = config.mappings;
+    ui.context_verified = true;
+    ui.follow_programs = true;
+    let mut controller = crate::feedback::Controller::fake_for_reset(Default::default());
+    controller.program = Some(program(2));
+    ui.controller = Some(controller);
+    scripted(
+        &mut ui,
+        [
+            Step::Key(Key::Other),
+            Step::Key(Key::Other),
+            tap(pads[1]),
+            Step::Key(Key::Escape),
+        ],
+    );
+    ui.configure(&path, &mut current).unwrap();
+    let play = ui.script.take().unwrap();
+    assert!(
+        play.steps.is_empty(),
+        "Configure stayed open for every step"
+    );
+    assert_eq!(ui.context, mappings::Context::akai(2));
+    assert!(ui.wanted_run && ui.context_verified);
+    assert_eq!(
+        keys(&ui),
+        [(K::KEY_F9, true), (K::KEY_F9, false)],
+        "Program 3 fires there"
+    );
+    // Seen as a change first: Learn waits for the new program instead of using the old one.
+    ui.modes.set_configuring(true);
+    ui.observe_program(Changed).unwrap();
+    assert!(ui.modes.program_pending() && !ui.context_verified);
+    ui.observe_program(program(4)).unwrap();
+    assert!(!ui.modes.program_pending() && ui.context_verified && ui.suspended);
+    // A screen that holds the Akai's own port still stops.
+    ui.modes.set_configuring(false);
+    let stopped = ui.menu_fires(true, |ui| ui.observe_program(Changed));
+    assert!(
+        stopped
+            .unwrap_err()
+            .to_string()
+            .contains("changed during operation")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A press during the detection in Configure's Learn is dropped, never saved for the old one.
+#[test]
+fn learn_waits_while_the_akais_program_is_detected_again() {
+    let (dir, mut ui, _ran, pads) = configure_session("learn-program");
+    ui.context_verified = true;
+    ui.follow_programs = true;
+    ui.modes.set_configuring(true);
+    ui.observe_program(Changed).unwrap();
+    scripted(
+        &mut ui,
+        [tap(pads[1]), Step::Key(Key::Other), Step::Key(Key::Escape)],
+    );
+    assert_eq!(ui.learn().unwrap(), None);
+    let play = ui.script.take().unwrap();
+    assert!(
+        play.screens
+            .iter()
+            .any(|s| s.contains("program changed; detecting it"))
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The Akai shows its own octave again, the held key is up and the journal says where.
+#[test]
+fn a_crash_releases_held_keys_and_restores_the_akais_lights() {
+    for worker in [false, true] {
+        let (dir, mut ui, _ran, _) = configure_session("crash");
+        ui.context_verified = true;
+        let (input, midi) = midi::Input::fake();
+        ui.input = Some(input);
+        let original = {
+            let mut p = [0; 245];
+            (p[0x13], p[0x1C]) = (4, 120);
+            p
+        };
+        let ram = Arc::new(std::sync::Mutex::new(original));
+        ui.controller = Some(crate::feedback::Controller::fake_ram(Arc::clone(&ram)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let wait = |ui: &mut Terminal, ready: &dyn Fn(&Terminal) -> bool| {
+            while !ready(ui) {
+                ui.controller.as_mut().unwrap().poll().unwrap();
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        };
+        wait(&mut ui, &|ui| {
+            ui.controller.as_ref().unwrap().baseline.is_some()
+        });
+        let octave = crate::feedback::Settings {
+            octave: Some(2),
+            ..Default::default()
+        };
+        ui.controller.as_mut().unwrap().set(octave).unwrap();
+        wait(&mut ui, &|_| *ram.lock().unwrap() != original);
+        scripted(&mut ui, []);
+        midi.send(SHIFT_PAD);
+        let error = crash::guarded(&mut ui, |ui| {
+            ui.tick()?;
+            assert_eq!(keys(ui), HELD);
+            if worker {
+                crash::note(&ui.crash, "a worker's bug".into());
+                ui.tick()?;
+                unreachable!("the tick meets it");
+            }
+            panic!("a bug");
+        })
+        .unwrap_err()
+        .to_string();
+        let bug = ["a bug", "a worker's bug"][usize::from(worker)];
+        assert!(
+            error.starts_with(&format!("crash: {bug}; held keys released")),
+            "{error}"
+        );
+        assert_eq!(keys(&ui), LET_GO, "{bug}");
+        assert_eq!(ui.mode(), RunMode::Quitting);
+        let lines = ui.script.take().unwrap().modes;
+        let line = lines.last().unwrap();
+        assert!(
+            line.starts_with(&format!("Crash: {bug} | mode: running | last event: ")),
+            "{lines:?}"
+        );
+        drop(ui); // as the session does next
+        assert_eq!(*ram.lock().unwrap(), original, "{bug}: the Akai as it was");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn practice_lists_presses_and_sends_nothing() {
+    let (dir, mut ui, ran, pads) = configure_session("practice");
+    let path = dir.join("mappings.tsv");
+    let held = Control::from_note(10, 40).unwrap();
+    let mut config = mappings::load_config(&path).unwrap();
+    let mut risky = Mapping::new(held, "F6", "tap").unwrap();
+    risky.risky = true;
+    config.mappings.push(risky);
+    mappings::save_config(&path, &config).unwrap();
+    let mut current = config.mappings;
+    ui.context_verified = true;
+    ui.run_mappings = ui.context_mappings(&current);
+    let counts = format!("{:?}", ui.usage_pending);
+    let press = |pad| Step::Events(vec![Event::Press(pad)]);
+    let release = |pad| Step::Events(vec![Event::Release(pad, crate::ReleaseType::NoteOff)]);
+    scripted(
+        &mut ui,
+        [
+            tap(pads[0]),
+            tap(pads[1]),
+            press(pads[3]),
+            release(pads[3]),
+            tap(held),
+            press(held),
+            Step::Sleep(Duration::from_millis(1050)),
+            Step::Key(Key::Other),
+            press(held), // still held as Practice closes
+            Step::Key(Key::Escape),
+        ],
+    );
+    ui.journal_mode(); // the running session's last tick
+    assert!(!dispatch_menu(&mut ui, &path, &mut current, PRACTICE).unwrap());
+    let play = ui.script.take().unwrap();
+    let last = play.screens.last().unwrap();
+    for line in [
+        "Program 1 · Down",
+        "Program 1 · Shift",
+        "F6 · hold 1 s",
+        "Pad 5: let go before 1 s: would do nothing",
+        "F6 · held 1 s: would run now",
+    ] {
+        assert!(last.contains(line), "{line}\n{last}");
+    }
+    assert!(
+        probes_only(&play.ran) && ran.try_recv().is_err(),
+        "nothing started: {:?}",
+        play.ran
+    );
+    std::thread::sleep(Duration::from_millis(1050));
+    ui.tick().unwrap();
+    assert_eq!(keys(&ui), [], "no key, also from the hold Practice left");
+    assert_eq!(format!("{:?}", ui.usage_pending), counts, "nothing counted");
+    assert!(ui.wanted_run && !ui.modes.practicing(), "running again");
+    assert!(
+        play.modes
+            .iter()
+            .any(|m| m.starts_with("Mode: running → practicing")),
+        "{:?}",
+        play.modes
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// View + Menu pauses and resumes Practice there; a run paused before stays paused after.
+#[test]
+fn practice_pauses_and_leaves_the_run_as_it_was() {
+    let (dir, mut ui, _ran, pads) = configure_session("practice-pause");
+    let path = dir.join("mappings.tsv");
+    let mut current = mappings::load_config(&path).unwrap().mappings;
+    ui.context_verified = true;
+    stand_in(&mut ui);
+    stop_clock(&mut ui);
+    let (view, menu) = (Control::button(8), Control::button(9));
+    let both = || {
+        Step::XboxEdges(
+            vec![(view, true), (menu, true), (view, false), (menu, false)],
+            Duration::ZERO,
+        )
+    };
+    let steps = || {
+        [
+            both(),
+            tap(pads[1]),
+            both(),
+            tap(pads[2]),
+            Step::Key(Key::Escape),
+        ]
+    };
+    for paused in [false, true] {
+        if paused {
+            ui.pause(PauseCause::PauseCommand).unwrap();
+        }
+        let before = keys(&ui).len();
+        scripted(&mut ui, steps());
+        assert!(!dispatch_menu(&mut ui, &path, &mut current, PRACTICE).unwrap());
+        let play = ui.script.take().unwrap();
+        let shown = play.screens.join("\n");
+        assert!(
+            shown.contains("PAUSED (View + Menu): presses show nothing"),
+            "{shown}"
+        );
+        let last = play.screens.last().unwrap();
+        assert!(
+            last.contains("· Enter") && !last.contains("· Down"),
+            "{last}"
+        );
+        assert_eq!(keys(&ui).len(), before);
+        assert_eq!(ui.wanted_run, !paused, "{:?}", ui.pause_cause);
+        if paused {
+            assert_eq!(ui.pause_cause, Some(PauseCause::PauseCommand));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Review: a pause the user chose outlasts a lock met in Practice; the unlock starts nothing.
+#[test]
+fn a_lock_in_practice_never_undoes_the_users_pause() {
+    let (dir, mut ui, _ran, _) = configure_session("practice-lock");
+    ui.context_verified = true;
+    ui.pause(PauseCause::PauseCommand).unwrap();
+    let locks = |on| {
+        Step::With(Box::new(move |ui: &mut Terminal| {
+            ui.screen_lock_seen(Some(on))
+        }))
+    };
+    scripted(&mut ui, [locks(true), locks(false), Step::Key(Key::Escape)]);
+    ui.practise(None).unwrap();
+    ui.at_menu = true;
+    ui.tick().unwrap();
+    ui.tick().unwrap();
+    assert!(!ui.wanted_run && ui.suspended);
+    assert_eq!(ui.pause_cause, Some(PauseCause::PauseCommand));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Review: a pad held into Practice and let go there fires on its next press, and one let go
+/// before never does.
+#[test]
+fn a_pad_let_go_in_practice_fires_on_its_next_press() {
+    let (dir, mut ui, _ran, pads) = configure_session("practice-held");
+    let path = dir.join("mappings.tsv");
+    let mut current = mappings::load_config(&path).unwrap().mappings;
+    ui.context_verified = true;
+    let (input, midi) = midi::Input::fake();
+    ui.input = Some(input);
+    midi.send(DOWN_PAD);
+    ui.tick().unwrap();
+    let before = keys(&ui).len();
+    let let_go = Event::Release(pads[1], crate::ReleaseType::NoteOff);
+    ui.detector.down.clear();
+    scripted(
+        &mut ui,
+        [Step::Events(vec![let_go]), Step::Key(Key::Escape)],
+    );
+    assert!(!dispatch_menu(&mut ui, &path, &mut current, PRACTICE).unwrap());
+    assert_eq!(keys(&ui).len(), before, "nothing fired in Practice");
+    midi.send(DOWN_PAD);
+    ui.tick().unwrap();
+    assert_eq!(
+        keys(&ui)[before..],
+        [(K::KEY_DOWN, true), (K::KEY_DOWN, false)]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Review: a program with a piano mapping, picked while Configure is open, doesn't pause.
+#[test]
+fn a_piano_program_picked_in_configure_does_not_pause_there() {
+    let (dir, mut ui, _ran, _) = configure_session("configure-piano");
+    let path = dir.join("mappings.tsv");
+    let mut config = mappings::load_config(&path).unwrap();
+    let mut piano = Mapping::new(Control::note(1, 60).unwrap(), "F9", "hold").unwrap();
+    piano.input = mappings::Input::Piano;
+    piano.context = mappings::Context::akai(2);
+    config.mappings.push(piano);
+    mappings::save_config(&path, &config).unwrap();
+    ui.context_verified = true;
+    ui.modes.set_configuring(true);
+    ui.observe_program(program(2)).unwrap();
+    assert!(ui.wanted_run && ui.pause_cause.is_none());
+    assert_eq!(ui.mode(), RunMode::Configuring);
+    assert!(ui.suspended, "silent: only Run confirms piano mappings");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Review: a worker's crash met inside Configure is journaled as met there.
+#[test]
+fn a_workers_crash_in_configure_names_configure() {
+    let (dir, mut ui, _ran, _) = configure_session("crash-configure");
+    let path = dir.join("mappings.tsv");
+    let mut current = mappings::load_config(&path).unwrap().mappings;
+    ui.context_verified = true;
+    let crash = Step::With(Box::new(|ui: &mut Terminal| {
+        crash::note(&ui.crash, "a worker's bug".into());
+        ui.tick()
+    }));
+    scripted(&mut ui, [crash]);
+    crash::guarded(&mut ui, |ui| ui.configure(&path, &mut current)).unwrap_err();
+    let lines = ui.script.take().unwrap().modes;
+    assert!(
+        lines.last().unwrap().contains("| mode: configuring |"),
+        "{lines:?}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Approved addition 3: an AI's setup is tried from its own review before it is saved: ask,
+/// accept the replacement, try the pad, come back, then discard or save.
+#[test]
+fn an_ai_setup_is_tried_in_practice_before_it_is_saved() {
+    let (dir, mut ui, ran, pads) = configure_session("practice-ai");
+    let path = dir.join("mappings.tsv");
+    let held = Control::from_note(10, 40).unwrap();
+    let mut config = mappings::load_config(&path).unwrap();
+    config.mappings[1] = Mapping::new(pads[1], "Ctrl+C", "tap").unwrap();
+    let mut risky = Mapping::new(held, "F6", "tap").unwrap();
+    risky.risky = true;
+    config.mappings.push(risky);
+    config.profiles.push(mappings::Profile {
+        name: "Browser".into(),
+        apps: vec!["firefox.desktop".into()],
+        mappings: vec![Mapping::new(pads[1], "Ctrl+F", "tap").unwrap()],
+    });
+    mappings::save_config(&path, &config).unwrap();
+    let saved = config_folder(&path);
+    let reply = vibeconsole_core::exchange::export_profile(&mappings::Profile {
+        name: "AI".into(),
+        apps: vec![],
+        mappings: vec![Mapping::new(pads[1], "Ctrl+S", "tap").unwrap()],
+    })
+    .unwrap();
+    ui.context_verified = true;
+    let counts = format!("{:?}", ui.usage_pending);
+    let ask = |ui: &mut Terminal, profile: Option<&str>, last: &[Key]| {
+        ui.profile = profile.map(Into::into);
+        let before = keys(ui).len();
+        let key = Step::Key;
+        let mut steps = vec![
+            key(Key::Enter), // no wish
+            key(Key::Space),
+            key(Key::Down),
+            key(Key::Space),
+            key(Key::Enter), // both devices
+            key(Key::Down),
+            key(Key::Enter), // replace it
+            key(Key::Down),
+            key(Key::Down),
+            key(Key::Enter), // Try in Practice
+            tap(pads[1]),
+            Step::Events(vec![Event::Press(held)]), // its second never ends here
+            key(Key::Escape),
+        ];
+        steps.extend(last.iter().map(|k| key(*k)));
+        scripted(ui, steps);
+        ui.script.as_mut().unwrap().agent = Some(format!("```\n{reply}```\n"));
+        ui.menu_fires(false, |ui| ask_for(ui, &path, AskKind::Mappings))
+            .unwrap();
+        let play = ui.script.take().unwrap();
+        assert!(play.steps.is_empty());
+        let (asked, others): (Vec<_>, Vec<_>) =
+            (play.ran.into_iter()).partition(|r| r.starts_with("timeout 180 "));
+        assert_eq!(asked.len(), 1);
+        assert!(
+            probes_only(&others) && ran.try_recv().is_err(),
+            "{others:?}"
+        );
+        assert_eq!(keys(ui).len(), before, "no key");
+        play.screens
+    };
+    let shown = |screens: &[String], line: &str| {
+        assert!(
+            screens.iter().any(|s| s.contains(line)),
+            "{line}\n{}",
+            screens.join("\n")
+        );
+    };
+    let screens = ask(&mut ui, None, &[Key::Escape]);
+    shown(&screens, "Program 1 · Ctrl+S");
+    shown(&screens, "the suggested setup, not saved");
+    let review = |s: &String| s.contains("Try in Practice") && s.contains("Ctrl+C → Ctrl+S");
+    assert!(
+        screens.last().is_some_and(review),
+        "back at the same review"
+    );
+    assert_unchanged(&config_folder(&path), &saved, "discarded");
+    assert_eq!(ui.fired(pads[1]).unwrap().unwrap().action_label(), "Ctrl+C");
+    let screens = ask(&mut ui, Some("Browser"), &[Key::Escape]);
+    shown(&screens, "profile Browser · Ctrl+F");
+    assert_unchanged(&config_folder(&path), &saved, "discarded");
+    ask(&mut ui, None, &[Key::Down, Key::Enter]);
+    ui.run_mappings = ui.context_mappings(&mappings::load_config(&path).unwrap().mappings);
+    assert_eq!(
+        ui.fired(pads[1]).unwrap().unwrap().action_label(),
+        "Ctrl+S",
+        "saved"
+    );
+    assert_eq!(format!("{:?}", ui.usage_pending), counts, "nothing counted");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Review: a knob turned just before Practice never sends its choice after it.
+#[test]
+fn a_knob_turned_before_practice_sends_nothing_after_it() {
+    for practise in [false, true] {
+        let (dir, mut ui, ran, _) = configure_session("practice-knob");
+        let prompt = |file: &str| crate::actions::Action::Prompt {
+            file: file.into(),
+            target: crate::actions::Target::Focused { shift: false },
+            enter: false,
+        };
+        let knob = Control {
+            message: crate::Message::Cc,
+            channel: 1,
+            id: 70,
+            direction: 1,
+        };
+        let mapping = Mapping::new_action(
+            knob,
+            mappings::Input::Knob { step: 4 },
+            crate::actions::Action::Choice(vec![prompt("one"), prompt("two")]),
+        )
+        .unwrap();
+        ui.context_verified = true;
+        ui.motion = crate::motion::Motion::new(&[mapping]).unwrap();
+        let (input, midi) = midi::Input::fake();
+        ui.input = Some(input);
+        midi.send([0xB0, 70, 10]);
+        midi.send([0xB0, 70, 100]);
+        ui.tick().unwrap();
+        if practise {
+            scripted(&mut ui, [Step::Key(Key::Escape)]);
+            ui.practise(None).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        ui.tick().unwrap();
+        let sent = ran.recv_timeout(Duration::from_millis(500));
+        assert_eq!(
+            sent.is_ok(),
+            !practise,
+            "{sent:?} {} {}",
+            ui.notice,
+            ui.error
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

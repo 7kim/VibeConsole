@@ -4219,7 +4219,7 @@ impl Worker {
                             job.confirmed_flow_repair,
                         )
                     };
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+                    let result = crate::catching(run)
                         .unwrap_or_else(|_| Err("the action stopped on an internal error".into()));
                     if job.action.flow() {
                         *w.flow.lock().unwrap() = None; // before `busy`: not busy, not refused

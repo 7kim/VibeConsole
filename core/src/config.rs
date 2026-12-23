@@ -276,7 +276,8 @@ fn save_with(
     let dir = folder(path)?;
     // The whole config is checked with every rule before any file is written.
     mappings::refuse_pasted_words(config).map_err(|e| format!("validation: {e}"))?;
-    mappings::refuse_app_server_paste(config, Some(path)).map_err(crate::staged("validation"))?;
+    mappings::refuse_app_server_paste(config, Some(path))
+        .map_err(crate::staged(crate::Stage::Validation))?;
     config.validate().map_err(|e| format!("validation: {e}"))?;
     let mut files = Vec::new();
     for file in FILES {
@@ -492,7 +493,7 @@ pub fn rename_prompt(path: &Path, from: &str, to: &str) -> Result<()> {
     let mut config = mappings::load_config(path)?;
     config.rename_prompt(from, to);
     rename_files(&[(dir.join(from), dir.join(to))], || {
-        save(path, &config).map_err(crate::staged("config save"))
+        save(path, &config).map_err(crate::staged(crate::Stage::ConfigSave))
     })
 }
 /// v9 ticket 10: a prompt in Done (`done`, the prompts folder's) gets a new name, and its note
@@ -595,7 +596,8 @@ impl<T: serde::de::DeserializeOwned + serde::Serialize> Bundle<T> {
 /// whole setup as before; loading one still merges only what `apply_preset` takes.
 pub fn preset_text(config: &Config) -> Result<String> {
     mappings::refuse_pasted_words(config).map_err(|e| format!("validation: {e}"))?;
-    mappings::refuse_app_server_paste(config, None).map_err(crate::staged("validation"))?;
+    mappings::refuse_app_server_paste(config, None)
+        .map_err(crate::staged(crate::Stage::Validation))?;
     config.validate().map_err(|e| format!("validation: {e}"))?;
     // Button devices and their keys belong to this machine (v7.9 tickets 40, 41).
     let mut config = config.clone();

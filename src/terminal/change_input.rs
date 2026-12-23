@@ -136,7 +136,7 @@ pub(super) fn change_input(
                         silent.context = from_context;
                         silent
                     })
-                    .map_err(stage("validation"))
+                    .map_err(stage(Stage::Validation))
             })
             .transpose()
     };
@@ -172,8 +172,8 @@ pub(super) fn change_input(
             (from, from_context, emptied()?),
             (to, to_context, Some(mapping)),
         ];
-        commit_all(path, current, changes, profile).map_err(stage("file I/O"))?;
-        ui.applied().map_err(stage("controller I/O"))?;
+        commit_all(path, current, changes, profile).map_err(stage(Stage::FileIo))?;
+        ui.applied().map_err(stage(Stage::ControllerIo))?;
         return Ok(finish);
     }
 
@@ -236,8 +236,8 @@ pub(super) fn change_input(
         vec![(from, from_context, left), (to, to_context, Some(moved))],
         profile,
     )
-    .map_err(stage("file I/O"))?;
-    ui.applied().map_err(stage("controller I/O"))?;
+    .map_err(stage(Stage::FileIo))?;
+    ui.applied().map_err(stage(Stage::ControllerIo))?;
     Ok(false)
 }
 

@@ -4064,7 +4064,7 @@ pub fn load_config(path: &Path) -> Result<Config> {
     } else {
         load_file(path)
     }
-    .map_err(crate::staged("file I/O"))
+    .map_err(crate::staged(crate::Stage::FileIo))
 }
 /// v7.7 ticket 198: a preset: the JSON format (`{`…) or an older TSV one.
 fn load_file(path: &Path) -> Result<Config> {
@@ -4653,7 +4653,7 @@ pub fn save_config(path: &Path, config: &Config) -> Result<()> {
     } else {
         crate::config::save_preset(path, config)
     }
-    .map_err(crate::staged("config save"))
+    .map_err(crate::staged(crate::Stage::ConfigSave))
 }
 #[cfg(test)]
 mod tests {

@@ -74,6 +74,25 @@ pub enum Dialed {
     },
 }
 
+impl std::fmt::Display for Dialed {
+    /// What it would do (v9 ticket 12: Practice lists it).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Send(action, zone, count, _) => {
+                write!(f, "Choice {}/{count}: {}", zone + 1, action.description())
+            }
+            Self::Write(path, text) => write!(f, "Value {} → {path}", text.trim_end()),
+            Self::Slash {
+                agent,
+                line,
+                zone,
+                count,
+                ..
+            } => write!(f, "{}/{count}: {line} → {agent}", zone + 1),
+        }
+    }
+}
+
 /// Zone 0..count for a 0..=127 position, equal-width.
 pub fn zone(position: u8, count: usize) -> usize {
     usize::from(position.min(127)) * count / 128

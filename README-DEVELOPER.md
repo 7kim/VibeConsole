@@ -80,7 +80,7 @@ Start explicitly paused with:
 
 Before your first commit, switch on the repository's commit hook: `git config core.hooksPath scripts/git-hooks`. It refuses a commit that credits an AI ([AGENTS.md](AGENTS.md), "Credit"); CI checks the same on every push.
 
-VibeConsole reads and writes MIDI through the ALSA sequencer (the `midir` library; building needs `alsa-lib-devel`), reads Xbox controllers through `gilrs` (building needs `systemd-devel` for libudev), uses `lsusb` for device identification, and Linux uinput for keyboard output. App launching uses `gio`; audio actions require `wpctl`; optional login startup uses the native user `systemctl`. AI coding controls use `tmux` (agents, commands) and `wl-copy` (focused-window prompts, hook copying): `sudo dnf install tmux wl-clipboard`. `doctor` reports prerequisites without creating a keyboard, injecting events, launching applications, or changing controller settings.
+VibeConsole reads and writes MIDI through the ALSA sequencer (the `midir` library; building needs `alsa-lib-devel`), reads Xbox controllers through `gilrs` (building needs `systemd-devel` for libudev), uses `lsusb` for device identification, and Linux uinput for keyboard output. App launching uses `gio`; audio actions require `wpctl`; optional login startup uses the native user `systemctl`. AI coding controls use `tmux` (agents, commands) and `wl-copy` (focused-window prompts, hook copying): `sudo dnf install tmux wl-clipboard`. `doctor` reports prerequisites and the last 20 mode changes from the journal without creating a keyboard, injecting events, launching applications, or changing controller settings.
 
 To inspect the connected device:
 
@@ -159,7 +159,7 @@ Highlight commands with Up/Down and press Enter. These are menu entries, not she
 | 2 Mappings | `/configure` (learn controls; edit, save or remove assignments), `/list`, Favourites, Presets, Undo last change, History, Reload from disk, Reset settings |
 | 3 Agents | Agents (add, edit or remove; prompts; Claude Code and Codex status hooks), Install agents, Install /skills, Status lights, their sources and patterns, Default agent directory, the app tmux agents are shown in |
 | 4 Prompts | Saved prompts and sequences |
-| 5 Devices | `/prog-select` and `/program-name` (Akai and Xbox), `/feedback-idle`, `/feedback-check`, `/detect`, `/get`, MIDI device, Hard-press level, add or remove a button device |
+| 5 Devices | `/prog-select` and `/program-name` (Akai and Xbox), `/feedback-idle`, `/feedback-check`, `/detect`, `/get`, `/practice` (lists what each press would do; sends nothing), MIDI device, Hard-press level, add or remove a button device |
 | 6 Apps & profiles | App profiles, and Ask Claude for a profile |
 | 7 Xbox | Xbox tuning: sticks, triggers, mouse, rumble, button light, headset and driver |
 | 8 System | Start at login, Start Wispr Flow with VibeConsole, Start or repair Wispr Flow, Dictation app, Push-to-talk shortcut, Dictation health, Sound combos, Saved passwords, Startup and user variables |

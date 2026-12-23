@@ -386,12 +386,18 @@ fn extension_settings(roots: &[PathBuf], uuid: &str) -> Result<(String, PathBuf,
             Ok(meta) if meta.is_dir() => Some(Ok(dir)),
             Ok(_) => Some(Err("validation: extension folder is not a directory".into())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => Some(Err(crate::staged("file I/O: extension folder")(error))),
+            Err(error) => Some(Err(crate::stage::staged_at(
+                crate::Stage::FileIo,
+                "extension folder",
+            )(error))),
         })
         .ok_or("discovery: extension folder not found")??;
     let read_file = |path: &Path| -> Result<()> {
         if !fs::symlink_metadata(path)
-            .map_err(crate::staged("file I/O: extension schema or metadata"))?
+            .map_err(crate::stage::staged_at(
+                crate::Stage::FileIo,
+                "extension schema or metadata",
+            ))?
             .is_file()
         {
             return Err("validation: extension schema or metadata is not a regular file".into());
@@ -400,10 +406,13 @@ fn extension_settings(roots: &[PathBuf], uuid: &str) -> Result<(String, PathBuf,
     };
     let metadata = dir.join("metadata.json");
     read_file(&metadata)?;
-    let metadata: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(metadata).map_err(crate::staged("file I/O: extension metadata"))?,
-    )
-    .map_err(crate::staged("validation: extension metadata"))?;
+    let metadata: serde_json::Value = serde_json::from_str(&fs::read_to_string(metadata).map_err(
+        crate::stage::staged_at(crate::Stage::FileIo, "extension metadata"),
+    )?)
+    .map_err(crate::stage::staged_at(
+        crate::Stage::Validation,
+        "extension metadata",
+    ))?;
     let name = metadata["name"]
         .as_str()
         .filter(|name| !name.trim().is_empty() && !name.chars().any(char::is_control))
@@ -411,7 +420,10 @@ fn extension_settings(roots: &[PathBuf], uuid: &str) -> Result<(String, PathBuf,
         .to_owned();
     let schemas = dir.join("schemas");
     if !fs::symlink_metadata(&schemas)
-        .map_err(crate::staged("file I/O: schema directory"))?
+        .map_err(crate::stage::staged_at(
+            crate::Stage::FileIo,
+            "schema directory",
+        ))?
         .is_dir()
     {
         return Err("validation: extension schema directory is not a directory".into());
@@ -427,8 +439,14 @@ fn extension_settings(roots: &[PathBuf], uuid: &str) -> Result<(String, PathBuf,
         );
     }
     // An extension can ship a separate keybindings schema beside its primary schema.
-    for entry in fs::read_dir(&schemas).map_err(crate::staged("file I/O: schema directory"))? {
-        let entry = entry.map_err(crate::staged("file I/O: schema directory"))?;
+    for entry in fs::read_dir(&schemas).map_err(crate::stage::staged_at(
+        crate::Stage::FileIo,
+        "schema directory",
+    ))? {
+        let entry = entry.map_err(crate::stage::staged_at(
+            crate::Stage::FileIo,
+            "schema directory",
+        ))?;
         let name = entry.file_name();
         if let Some(id) = name
             .to_str()

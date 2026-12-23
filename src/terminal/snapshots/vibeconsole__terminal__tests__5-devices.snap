@@ -19,6 +19,7 @@ Akai MPK mini · Program 1 (hardware/RAM verified) | Default | RUNNING
 │ ── Inspect                                                                                      │
 │   /detect                                                                                       │
 │   /get                                                                                          │
+│   /practice                                                                                     │
 │ ── Choose                                                                                       │
 │   MIDI device · Akai MPK mini 3 (takes effect next launch)                                      │
 │   Add a button device                                                                           │

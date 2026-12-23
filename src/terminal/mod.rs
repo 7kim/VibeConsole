@@ -1,9 +1,12 @@
 mod change_input;
+mod crash;
 mod dictation;
 mod lights;
 mod passwords;
 mod pause;
+mod practice;
 mod prompts;
+mod run_mode;
 mod screen_lock;
 #[cfg(test)]
 pub(crate) use screen_lock::LockSources;
@@ -23,6 +26,7 @@ use lights::Lights;
 use passwords::{Passwords, password_action, passwords_menu};
 use pause::{Opener, PauseCause};
 use prompts::*;
+use run_mode::{Modes, RunMode};
 use speaker::Speaker;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -376,6 +380,10 @@ trait Devices {
     /// Run, exactly as the Run command does (its gates and confirmations).
     fn run_now(&mut self) -> Result<()> {
         Ok(())
+    }
+    /// v9 ticket 12: Practice, on `candidate` instead of the saved setup if there is one.
+    fn practice(&mut self, _candidate: Option<&mappings::Config>) -> Result<()> {
+        Err("Practice: unavailable here".into())
     }
     /// v7.9 ticket 07: the prompt-writing page opens (`on`) or closes. While it is open a
     /// controller press fires nothing; one saved as Enter, Ctrl+S, Escape or Ctrl+E comes
@@ -1060,10 +1068,12 @@ struct Terminal {
     run_mappings: Vec<Mapping>,
     wanted_run: bool,
     suspended: bool,
-    /// v7 ticket 112: inside `/configure` mapped controls fire in its menus (`configuring`),
-    /// except on a screen that waits for a press to detect (`detecting`).
-    configuring: bool,
-    detecting: bool,
+    /// v9 ticket 12: the screens open over the run; only `run_mode` writes it.
+    modes: Modes,
+    /// v9 ticket 12: the Practice page's presses and unsaved setup, while it's open.
+    practice: Option<practice::Practice>,
+    crash: crash::Crash,
+    crashed_in: Option<RunMode>,
     /// Tests only: scripted keys and controller events instead of stdin.
     #[cfg(test)]
     script: Option<tests::Play>,
@@ -1087,9 +1097,6 @@ struct Terminal {
     at_menu: bool,
     /// v7.9 ticket 211: the MIDI input was lost and a reconnect is pending; cleared once open.
     midi_lost: bool,
-    /// v7 ticket 144: a screen that holds the Akai's own port (a program query, a rename, a
-    /// hardware check) is open: only the Xbox controller fires there.
-    akai_owned: bool,
     menu: usize,
     /// The active tab (v7.7 ticket 150); `menu` is the selected row inside it.
     tab: usize,
@@ -1297,17 +1304,17 @@ impl Terminal {
             // cleanup, never a panic (`print!` panics on EIO).
             let mut out = io::stdout().lock();
             if self.rendered_size != size {
-                write!(out, "\x1b[2J\x1b[H{screen}").map_err(stage("file I/O"))?;
+                write!(out, "\x1b[2J\x1b[H{screen}").map_err(stage(Stage::FileIo))?;
             } else {
                 let mut previous = self.rendered.lines();
                 for (index, row) in screen.lines().enumerate() {
                     if previous.next() != Some(row) {
                         write!(out, "\x1b[{};1H{row}\x1b[K", index + 1)
-                            .map_err(stage("file I/O"))?;
+                            .map_err(stage(Stage::FileIo))?;
                     }
                 }
             }
-            out.flush().map_err(stage("file I/O"))?;
+            out.flush().map_err(stage(Stage::FileIo))?;
             self.rendered = screen;
             self.rendered_size = size;
         }
@@ -1498,7 +1505,7 @@ impl Terminal {
             && !self.prompt_page
             && !xbox.is_empty()
             && self.voice.is_none()
-            && !self.detecting
+            && !self.modes.detecting()
             && self.speed.is_none()
             && self.terminal_focus.or(self.own_focus).is_none()
         {
@@ -1607,6 +1614,7 @@ impl Terminal {
         self.detector.observe(message)
     }
     fn reset_input_lights(&mut self) {
+        self.modes.input_changed();
         self.detector = Detector::default();
         self.input_flash = None;
         self.note_flashes.clear();
@@ -1944,7 +1952,7 @@ impl Terminal {
             let view = self.detection_view(self.size(), live);
             self.draw_frame(&view)?;
             if self.input.is_none() && self.gamepad.is_none() && !self.scripted() {
-                return Err(stage("controller I/O")(&self.error));
+                return Err(stage(Stage::ControllerIo)(&self.error));
             }
             match self.key()? {
                 Some(Key::Enter | Key::Escape) => return Ok(()),
@@ -2557,8 +2565,10 @@ impl Terminal {
             run_mappings: Vec::new(),
             wanted_run: false,
             suspended: false,
-            configuring: false,
-            detecting: false,
+            modes: Modes::default(),
+            practice: None,
+            crash: crash::Crash::default(),
+            crashed_in: None,
             #[cfg(test)]
             script: None,
             #[cfg(test)]
@@ -2578,7 +2588,6 @@ impl Terminal {
             bend: None,
             at_menu: false,
             midi_lost: false,
-            akai_owned: false,
             menu: 0,
             tab: 0,
             tab_rows: [0; 10],
@@ -4488,6 +4497,7 @@ impl Terminal {
                     head("Inspect"),
                     one("/detect".into(), Some(7)),
                     one("/get".into(), Some(6)),
+                    one("/practice".into(), Some(PRACTICE)),
                     head("Choose"),
                     one(
                         format!(
@@ -5607,7 +5617,7 @@ impl Terminal {
         if let Some(pad) = &mut self.gamepad
             && let Err(error) = pad.rumble(rumble)
         {
-            self.notice = stage("controller I/O")(error).to_string();
+            self.notice = stage(Stage::ControllerIo)(error).to_string();
         }
     }
     /// v7.7 ticket 211: each light that won't show Test the lights, and why. Never guessed:
@@ -5761,6 +5771,9 @@ impl Terminal {
         }
     }
     fn dialed(&mut self, dialed: crate::motion::Dialed) {
+        if self.modes.practicing() {
+            return self.practised(dialed.to_string());
+        }
         match dialed {
             crate::motion::Dialed::Send(action, zone, count, control) => {
                 let choice = format!("Choice {}/{count}: {}", zone + 1, action.description());
@@ -5938,13 +5951,6 @@ impl Terminal {
         // Cancelled work never answers: let the derived state show instead of a stale "sent".
         self.phases.retain(|_, phase| *phase != Phase::Sent);
     }
-    /// v7.7 ticket 204: every pause names its cause, kept for the screen, the journal line
-    /// (ticket 203) and the run state (ticket 224). Held keys are released (suspend) as before.
-    fn pause(&mut self, cause: PauseCause) -> Result<()> {
-        self.pause_cause = Some(cause);
-        self.wanted_run = false;
-        self.suspend()
-    }
     /// v7.7 ticket 265: the Akai's program watch failed. Held keys are released (a
     /// transition), but the run the user wanted stays: the Xbox runs on its own (v7 ticket
     /// 40) and the pads wait until their program is detected again. A chosen pause stays.
@@ -5961,7 +5967,7 @@ impl Terminal {
     /// while paused (on the main screen; elsewhere once you're back there). A second tap
     /// before that cancels the resume. Detect and Learn capture every press: nothing here.
     fn combo_toggle(&mut self) -> Result<()> {
-        if self.detecting || self.speed.is_some() {
+        if self.modes.detecting() || self.speed.is_some() {
             return Ok(());
         }
         if self.wanted_run {
@@ -5983,7 +5989,7 @@ impl Terminal {
     /// v7.9 ticket 25: View + Menu held two seconds: release every key and mouse button,
     /// stop rumble, restore owned lights (all `suspend`'s), pause; a pending resume is dropped.
     fn combo_panic(&mut self) -> Result<()> {
-        if self.detecting || self.speed.is_some() {
+        if self.modes.detecting() || self.speed.is_some() {
             return Ok(());
         }
         self.combo_resume = false;
@@ -6013,6 +6019,7 @@ impl Terminal {
         }
         // v7.9 ticket 89: no verified program: resume as startup does (v7 ticket 40). The
         // Xbox runs alone (`gamepad_only`, later in this tick); pads wait for their program.
+        self.drain_midi(); // nothing queued before the resume fires
         if !self.context_verified {
             self.wanted_run = true;
             return Ok(Ok(()));
@@ -6058,239 +6065,6 @@ impl Terminal {
         self.notice = format!("Settings reset. Backup: {}", backup.display());
         Ok(backup)
     }
-    fn suspend(&mut self) -> Result<()> {
-        self.suspended = true;
-        self.password_cancelled();
-        self.passwords.close(); // v9 ticket 01: the next one asks for the PIN again
-        self.answer = None; // v7.9 ticket 36: a pause or any suspend leaves answer mode
-        self.refuse_control_socket("session paused");
-        // v7.7 ticket 211: a transition ends Test the lights; the lights rest below.
-        self.lights.stop_test();
-        self.guide.cancel();
-        self.taps.cancel();
-        self.button_combos.cancel_at(self.clock.now());
-        self.layer_tap_press = None;
-        self.program_keys.cancel();
-        if let Some(lights) = &mut self.lock_lights {
-            lights.restore(); // v7 ticket 113: paused, the keyboard LED shows its own state
-        }
-        // v7 ticket 128, v7.7 ticket 189: paused, the resting effects.
-        for rgb in std::iter::once(&mut self.rgb)
-            .chain(&mut self.accessories)
-            .flatten()
-        {
-            rgb.restore();
-        }
-        if let Some(mouse) = &mut self.mouse {
-            // v7.7 ticket 190: paused, the mouse's own stored lighting.
-            mouse.want(crate::keyboard::MouseWant::Rest);
-        }
-        self.holds.clear();
-        if let Some(pad) = &mut self.gamepad {
-            pad.stop_rumble();
-            pad.cancel_trigger_pulls();
-        }
-        self.motion.pause(); // v7.9 ticket 329: Resume keeps each knob's sent level
-        // Every step runs even after one fails, so owned feedback is always restored; the
-        // first error is returned.
-        let mut first: Result<()> = Ok(());
-        if let Some(output) = &mut self.output
-            && let Err(error) = output.pause()
-        {
-            self.output = None;
-            first = Err(error);
-        }
-        self.cancel_dictation(); // v7.9 ticket 106: after the held keys are let go
-        self.button_devices.clear();
-        self.button_scan_at = None;
-        self.picked.borrow_mut().let_go(); // the desktop gets the picked keys back
-        self.catch_at = None;
-        self.cancel_actions();
-        let settings = match self.resolver.as_mut().map(|r| r.clear()) {
-            Some(Ok(settings)) => settings,
-            Some(Err(error)) => {
-                first = first.and(Err(error));
-                None
-            }
-            None => None,
-        };
-        if let (Some(controller), Some(settings)) = (&mut self.controller, settings) {
-            first = first.and(controller.set(settings));
-        }
-        // Status lights end with the output: the program's feedback goes back on the controller.
-        if let Some(controller) = &mut self.controller {
-            first = first.and(controller.light(None));
-        }
-        #[cfg(test)]
-        if self
-            .script
-            .as_mut()
-            .is_some_and(|play| std::mem::take(&mut play.release_fails))
-        {
-            first = first.and(Err(
-                "keyboard output: test device disconnected during release".into(),
-            ));
-        }
-        first
-    }
-
-    /// `/configure` from the command list. Entering and leaving are transitions: held keys
-    /// are released and the keyboard takes the saved mappings afresh.
-    fn configure(&mut self, path: &Path, current: &mut Vec<Mapping>) -> Result<()> {
-        self.suspend()?;
-        self.configuring = true;
-        let result = configure(self, path, current);
-        self.configuring = false;
-        let left = self.suspend(); // its menus ran mappings (v7 ticket 112)
-        // v7.9 ticket 97: every save Configure made (a pad, or pads held for a saved step
-        // sequence) is the session's list now; a change by another process still isn't.
-        let followed = self.follow_own_saves(path, current);
-        result?;
-        left?;
-        followed?;
-        // A reassigned pad must not keep its old action's status.
-        self.phases.clear();
-        self.probed.clear();
-        self.run_mappings = self.context_mappings(current);
-        let all = self.with_gamepad(&self.run_mappings)?;
-        if let Some(output) = &mut self.output {
-            output.keyboard.replace(&all)?;
-        }
-        Ok(())
-    }
-    /// v7 ticket 144: a command's menus with mapped controls firing, as in `/configure`
-    /// (ticket 112). Entering and leaving are transitions (held keys released, queued presses
-    /// dropped). `akai_owned` is for screens that hold the Akai's own port: there the Akai's
-    /// pads stay silent and only the Xbox fires, and the screen itself suspends output
-    /// before every controller write.
-    fn menu_fires<T>(
-        &mut self,
-        akai_owned: bool,
-        menu: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        self.suspend()?;
-        self.configuring = true;
-        self.akai_owned = akai_owned;
-        let result = menu(self);
-        self.configuring = false;
-        self.akai_owned = false;
-        let left = self.suspend();
-        let result = result?;
-        left?;
-        Ok(result)
-    }
-    /// A screen that waits for a press to detect (v7 ticket 112): the press is captured and
-    /// fires nothing. Going in is a transition (held keys released); coming out, the next
-    /// menu key read resumes output (`resume_configure`).
-    fn detecting<T>(&mut self, screen: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        self.suspend()?;
-        self.detecting = true;
-        let result = screen(self);
-        self.detecting = false;
-        result
-    }
-    /// v7 ticket 112: a `/configure` menu is about to read a key and output is suspended
-    /// (configure was just opened, a Learn step ended, or an assignment was saved): the
-    /// keyboard takes the saved mappings afresh and runs again, as after any transition.
-    fn resume_configure(&mut self) -> Result<()> {
-        if !(self.configuring && !self.detecting && self.suspended)
-            || !self.wanted_run
-            || self.dictation.pending()
-        {
-            return Ok(());
-        }
-        // Still suspended: presses queued meanwhile (a Learn screen, the editor) are read
-        // and dropped here, so none fires once output runs. No replay.
-        self.tick()?;
-        if !(self.suspended && self.wanted_run) {
-            return Ok(()); // the tick paused
-        }
-        let config = mappings::load_config(&self.path)?;
-        let mappings = self.context_mappings(&config.mappings);
-        if mappings.iter().any(|m| m.input == mappings::Input::Piano) {
-            // ponytail: piano mappings need Run's confirmation dialog, so with one saved
-            // configure stays silent as before; ask once per visit if that is ever wanted.
-            self.configuring = false;
-            return Ok(());
-        }
-        // A reassigned pad must not keep its old action's status.
-        self.phases.clear();
-        self.probed.clear();
-        self.run_mappings = mappings;
-        if self.output.is_none() {
-            // Run had nothing to fire yet (as `run_mode`): the first saved mapping needs
-            // the keyboard.
-            let all = self.with_gamepad(&self.run_mappings)?;
-            if all.is_empty() {
-                return Ok(());
-            }
-            self.output = Some(crate::keyboard::Output::new(&all)?);
-        }
-        self.suspended = false;
-        if self.context_verified && !self.akai_owned {
-            self.connecting = true; // `tick` rebuilds feedback and resumes the keyboard
-            Ok(())
-        } else {
-            self.reload_keyboard() // unverified: the Xbox layout alone (ticket 40)
-        }
-    }
-
-    fn release_all(&mut self) -> Result<()> {
-        self.release(true)
-    }
-    /// A transition: held keys released, gestures and queued input dropped. `cancel`: queued
-    /// and running actions too (every transition but a layer change, which drops only the
-    /// queued ones).
-    fn release(&mut self, cancel: bool) -> Result<()> {
-        if cancel {
-            self.password_cancelled(); // v9 ticket 01: not on a layer change, which a PIN outlives
-        }
-        self.refuse_control_socket("session is transitioning");
-        // v7.7 ticket 214: running Flow work isn't cancelled by a release (letting go of LB
-        // after its 1 s hold changed the layer and cancelled the repair it had started);
-        // pause and Esc still cancel it. Output is paused meanwhile, so nothing else is queued.
-        if self.dictation.pending() {
-        } else if cancel {
-            self.cancel_actions();
-        } else {
-            self.actions.drop_queued(); // presses queued behind the running one never run
-            // v7.9 ticket 320: only the running one still answers (a late success counts).
-            self.unsend_knob_lines();
-        }
-        self.holds.clear();
-        self.guide.cancel();
-        self.taps.cancel();
-        self.button_combos.cancel_at(self.clock.now());
-        self.discard_keys(); // v7.9 ticket 41: keys queued before this never fire
-        self.layer_tap_press = None;
-        if let Some(pad) = &mut self.gamepad {
-            pad.cancel_trigger_pulls();
-        }
-        let released = self
-            .output
-            .as_mut()
-            .map(|output| output.clear())
-            .transpose();
-        self.cancel_dictation();
-        released?;
-        #[cfg(test)]
-        if self.output.is_some()
-            && self
-                .script
-                .as_mut()
-                .is_some_and(|play| std::mem::take(&mut play.release_fails))
-        {
-            return Err("keyboard output: test device disconnected during release".into());
-        }
-        self.motion.renew(&self.run_mappings)?;
-        if let Some(resolver) = &mut self.resolver
-            && let Some(settings) = resolver.clear()?
-            && let Some(controller) = &mut self.controller
-        {
-            controller.set(settings)?;
-        }
-        Ok(())
-    }
 
     // A deferral is a notice. A command failure would pause output and release the dictation key.
     fn flow_can_quit(&mut self, running: bool) -> bool {
@@ -6308,7 +6082,7 @@ impl Terminal {
     /// wispr-flow ticket 11: whether Wispr Flow is the selected Dictation app, read from the
     /// saved config now. If not, the notice says so and Flow isn't asked about or touched.
     fn flow_selected(&mut self) -> Result<bool> {
-        let app = (mappings::load_config(&self.path).map_err(stage("file I/O"))?).dictation;
+        let app = (mappings::load_config(&self.path).map_err(stage(Stage::FileIo))?).dictation;
         if !app.repairable() {
             self.notice = format!(
                 "Wispr Flow left alone: {} is the Dictation app; VibeConsole starts and repairs only a selected Wispr Flow.",
@@ -6426,7 +6200,7 @@ impl Terminal {
         } else {
             self.actions.submit(crate::actions::Action::Flow, node)
         }
-        .map_err(stage("process"))?;
+        .map_err(stage(Stage::Process))?;
         self.dictation.started(resume);
         self.error =
             "Flow operation pending; output stays paused. Esc/pause cancels pending work.".into();
@@ -6673,9 +6447,9 @@ impl Terminal {
         }
         Ok(out)
     }
-    fn transition(&mut self, pad: Control, active: bool) -> Result<()> {
+    fn act(&mut self, pad: Control, active: bool) -> Result<()> {
         let fired = self.fired(pad)?;
-        let done = self.transition_mapping(pad, active, fired.as_ref());
+        let done = self.act_as(pad, active, fired.as_ref());
         // v9 ticket 116: refused, not failed: said, and output keeps running.
         if self.refused_by_flow(&done) {
             return Ok(());
@@ -6683,12 +6457,7 @@ impl Terminal {
         done
     }
 
-    fn transition_mapping(
-        &mut self,
-        pad: Control,
-        active: bool,
-        fired: Option<&Mapping>,
-    ) -> Result<()> {
+    fn act_as(&mut self, pad: Control, active: bool, fired: Option<&Mapping>) -> Result<()> {
         // v7.9 ticket 36: an answer-layer key goes to the agent's window, on the press.
         if let Some(m) = fired.filter(|m| {
             m.context == mappings::Context::Answer && m.action == crate::actions::Action::Shortcut
@@ -6920,7 +6689,7 @@ impl Terminal {
         if self.voice_waiting(&agent) {
             return Err(format!("{agent} is waiting; use Answer mode").into());
         }
-        let config = mappings::load_config(&self.path).map_err(stage("file I/O"))?;
+        let config = mappings::load_config(&self.path).map_err(stage(Stage::FileIo))?;
         let target = config
             .agents
             .iter()
@@ -6934,11 +6703,7 @@ impl Terminal {
                 "record Wispr Flow's push-to-talk shortcut in 8 System → Hold to talk".into(),
             );
         }
-        if !self
-            .dictation
-            .running()
-            .map_err(stage("check Wispr Flow"))?
-        {
+        if !self.dictation.running().map_err(stage(Stage::CheckFlow))? {
             return Err("Wispr Flow is not running".into());
         }
         let keys = config
@@ -6959,7 +6724,7 @@ impl Terminal {
                 )
             })
             .transpose()?;
-        let previous = self.voice_focus().map_err(stage("read window focus"))?;
+        let previous = self.voice_focus().map_err(stage(Stage::ReadFocus))?;
         if previous.is_empty() {
             return Err("the window extension could not identify the current window".into());
         }
@@ -6971,7 +6736,7 @@ impl Terminal {
         }
         #[cfg(not(test))]
         let window = crate::listening::Listener::open(previous, &agent, review)
-            .map_err(stage("open listening window"))?;
+            .map_err(stage(Stage::OpenListening))?;
         #[cfg(test)]
         let window = self
             .script
@@ -7039,9 +6804,15 @@ impl Terminal {
         let now = Instant::now();
         let mut restore = true;
         let polled = (|| -> Result<Option<crate::listening::Outcome>> {
-            let connected = voice.window.connect().map_err(stage("listening socket"))?;
+            let connected = voice
+                .window
+                .connect()
+                .map_err(stage(Stage::ListeningSocket))?;
             if connected
-                && let Some(result) = voice.window.result().map_err(stage("listening result"))?
+                && let Some(result) = voice
+                    .window
+                    .result()
+                    .map_err(stage(Stage::ListeningResult))?
             {
                 return Ok(Some(result));
             }
@@ -7057,22 +6828,20 @@ impl Terminal {
                 return Ok(None);
             }
             voice.window.next_focus_check = now + Duration::from_millis(100);
-            let focused = self
-                .voice_focus()
-                .map_err(stage("verify listening window focus"))?;
+            let focused = self.voice_focus().map_err(stage(Stage::VerifyListening))?;
             if let VoicePhase::Opening(keys) = &voice.phase {
                 if !connected {
                     return Ok(None);
                 }
                 if focused != voice.window.title {
                     self.voice_activate(&voice.window.title)
-                        .map_err(stage("activate listening window"))?;
+                        .map_err(stage(Stage::ActivateListening))?;
                     return Ok(None);
                 }
                 voice
                     .window
                     .command(b's')
-                    .map_err(stage("start listening"))?;
+                    .map_err(stage(Stage::StartListening))?;
                 self.output
                     .as_mut()
                     .ok_or("keyboard output: unavailable")?
@@ -7082,7 +6851,11 @@ impl Terminal {
                 self.notice = format!("Listening for {}… release to stop", voice.agent);
             } else if focused != voice.window.title {
                 // Receive a completed answer before treating focus movement as interruption.
-                if let Some(result) = voice.window.result().map_err(stage("listening result"))? {
+                if let Some(result) = voice
+                    .window
+                    .result()
+                    .map_err(stage(Stage::ListeningResult))?
+                {
                     return Ok(Some(result));
                 }
                 restore = false; // the user moved focus to another window
@@ -7238,7 +7011,7 @@ impl Terminal {
             return Ok(());
         }
         let app = mappings::load_config(&self.path)
-            .map_err(stage("file I/O"))?
+            .map_err(stage(Stage::FileIo))?
             .dictation;
         let assistant = action == Action::OpenWhisprAssistant;
         let label = if assistant {
@@ -7316,7 +7089,7 @@ impl Terminal {
         if let Some(gamepad) = &mut self.gamepad
             && let Err(error) = gamepad.rumble(crate::status::Rumble::Short)
         {
-            self.notice = stage("controller I/O")(error).to_string();
+            self.notice = stage(Stage::ControllerIo)(error).to_string();
         }
         Ok(())
     }
@@ -7387,7 +7160,7 @@ impl Terminal {
     /// v7.9 ticket 33: why Hold to talk can't hold Flow's shortcut now, if it can't.
     fn talk_refused(&self) -> Option<String> {
         match mappings::load_config(&self.path) {
-            Err(error) => return Some(stage("file I/O")(error).to_string()),
+            Err(error) => return Some(stage(Stage::FileIo)(error).to_string()),
             // v7.9 ticket 106: Handy needs no shortcut, only to be running.
             Ok(c) if c.dictation == mappings::Dictation::Handy => {
                 return match (self.handy_running)() {
@@ -7409,7 +7182,7 @@ impl Terminal {
             }
             // `with_gamepad`'s v7 ticket 112 rule: modifiers alone never reach this terminal.
             Ok(c)
-                if self.own_focus.unwrap_or(self.configuring)
+                if self.own_focus.unwrap_or(self.modes.configuring())
                     && crate::flow::only_modifiers(&c.flow_shortcut) =>
             {
                 return Some("not while VibeConsole's own window is in front: Flow's shortcut is only modifiers, which never reach it".into());
@@ -7431,7 +7204,7 @@ impl Terminal {
     /// v7.9 ticket 33: Hold to talk becomes a held shortcut of Flow's recorded keys.
     fn with_gamepad(&self, mappings: &[Mapping]) -> Result<Vec<Mapping>> {
         // v7 ticket 40: until a program is verified, MIDI pads stay out of the keyboard.
-        let mut all = if self.context_verified && !self.akai_owned {
+        let mut all = if self.context_verified && !self.modes.akai_owned() {
             mappings.to_vec()
         } else {
             Vec::new()
@@ -7488,7 +7261,7 @@ impl Terminal {
         // terminal is focused, on every screen; unknown, only inside menus, as before (ticket
         // 144's menus share /configure's rule). Wispr Flow's Shift hold then works on Status
         // light patterns while another app is focused.
-        if self.own_focus.unwrap_or(self.configuring) {
+        if self.own_focus.unwrap_or(self.modes.configuring()) {
             all.retain(|m| !crate::flow::only_modifiers(&m.keys));
         }
         Ok(all)
@@ -7496,7 +7269,7 @@ impl Terminal {
     /// The Xbox layout on the current layer (saved buttons over the defaults), with the
     /// focused app's profile on top.
     fn xbox_layout(&self) -> Result<Vec<Mapping>> {
-        Ok(self.xbox_layout_in(&mappings::load_config(&self.path)?))
+        Ok(self.xbox_layout_in(&self.config()?))
     }
     fn xbox_layout_in(&self, config: &mappings::Config) -> Vec<Mapping> {
         // v7.9 ticket 36: while answering, the answer layer replaces every layer and profile.
@@ -7744,8 +7517,18 @@ impl Terminal {
     fn menu_pad_on(&self) -> bool {
         self.voice.is_none()
             && self.terminal_focus.or(self.own_focus) == Some(true)
-            && !self.detecting
-            && self.speed.is_none()
+            && !self.modes.detecting()
+            && !self.captures_presses()
+    }
+    /// Learn, Detect and Practice take each press; Ⓑ held one second leaves them.
+    fn captures_presses(&self) -> bool {
+        (self.modes.detecting() && !self.prompt_page)
+            || self.speed.is_some()
+            || self.modes.practicing()
+    }
+    /// Mapped presses are decided (tap, hold, combo): output runs, or Practice lists them.
+    fn decides_presses(&self) -> bool {
+        self.wanted_run && (!self.suspended || self.modes.practicing())
     }
     /// v7.9 ticket 26: an Xbox event for the menus. With the screen in focus, a press of the
     /// D-pad, A, B, LB or RB queues its menu key, and the event (press or release) goes no
@@ -7765,7 +7548,7 @@ impl Terminal {
             return false;
         };
         let pressed = matches!(event, Event::Press(_));
-        if (self.detecting && !self.prompt_page) || self.speed.is_some() {
+        if self.captures_presses() {
             match event {
                 Event::Press(_) if key == Key::Escape => self.leave_hold = Some(Instant::now()),
                 Event::Release(..) | Event::UnmatchedRelease(_) if key == Key::Escape => {
@@ -7932,7 +7715,8 @@ impl Terminal {
                 .find(|m| m.control == control));
         }
         if let crate::Message::Key(_) = control.message {
-            return Ok(mappings::load_config(&self.path)?
+            return Ok(self
+                .config()?
                 .mappings
                 .into_iter()
                 .find(|m| m.context == mappings::Context::Buttons && m.control == control));
@@ -7945,10 +7729,7 @@ impl Terminal {
     }
     /// The open context's mappings with the focused app's profile on top (v7 ticket 12).
     fn context_mappings(&self, all: &[Mapping]) -> Vec<Mapping> {
-        let config = self
-            .profile
-            .as_ref()
-            .and_then(|_| mappings::load_config(&self.path).ok());
+        let config = self.profile.as_ref().and_then(|_| self.config().ok());
         let profile = config
             .as_ref()
             .zip(self.profile.as_deref())
@@ -7999,11 +7780,11 @@ impl Terminal {
         // Only a change in what the keyboard holds back is a transition: going from "another
         // window" to "can't tell" (a title the extension can't report) changes nothing, and
         // released keys and paused output on every such flip.
-        let before = self.own_focus.unwrap_or(self.configuring);
+        let before = self.own_focus.unwrap_or(self.modes.configuring());
         let pad = self.menu_pad_on();
         self.own_focus = own;
         self.menu_pad_follows(pad)?;
-        if own.unwrap_or(self.configuring) == before {
+        if own.unwrap_or(self.modes.configuring()) == before {
             return Ok(());
         }
         self.release_all()?;
@@ -8045,6 +7826,10 @@ impl Terminal {
     }
     /// The Xbox-button gesture's actions (v7 ticket 13). Cycling while locked moves the lock.
     fn guide_action(&mut self, action: crate::gamepad::GuideAction) -> Result<()> {
+        if self.modes.practicing() {
+            self.practised("Xbox button: would change the profile or its lock".into());
+            return Ok(());
+        }
         // v7.9 ticket 31: the gesture took the press; a mapped tap, hold or double-tap still
         // deciding on it fires nothing.
         if let Some(guide) = crate::gamepad::guide() {
@@ -8080,7 +7865,7 @@ impl Terminal {
     /// The saved set for this context and profile becomes the running one: the keyboard and
     /// (v7 ticket 53) the Akai lights follow it. Held keys were released by the caller.
     fn take_saved_mappings(&mut self) -> Result<()> {
-        let config = mappings::load_config(&self.path)?;
+        let config = self.config()?;
         self.run_mappings = self.context_mappings(&config.mappings);
         if let Some(resolver) = &mut self.resolver
             && let Some(settings) = resolver.replace(&self.run_mappings)?
@@ -8088,6 +7873,7 @@ impl Terminal {
         {
             controller.set(settings)?;
         }
+        self.practice_ready()?;
         self.reload_keyboard()
     }
     /// v7.9 ticket 15: single-use prompts were just sent, each to its target (one pad's send,
@@ -8097,7 +7883,7 @@ impl Terminal {
     /// last; any failure undoes all of it and changes nothing. The cleared controls leave the
     /// keyboard (a transition). The agent's reply is never read.
     fn use_up(&mut self, sent: &[(&str, &crate::actions::Target)]) -> Result<String> {
-        let mut config = mappings::load_config(&self.path).map_err(stage("file I/O"))?;
+        let mut config = mappings::load_config(&self.path).map_err(stage(Stage::FileIo))?;
         let mut used: Vec<(&str, &crate::actions::Target)> = Vec::new();
         for &(file, target) in sent {
             if config.single_use.iter().any(|n| n == file) && used.iter().all(|(f, _)| *f != file) {
@@ -8108,7 +7894,7 @@ impl Terminal {
             return Ok(String::new());
         }
         let old = config.clone();
-        let dir = crate::actions::prompts_dir_for(&self.path).map_err(stage("file I/O"))?;
+        let dir = crate::actions::prompts_dir_for(&self.path).map_err(stage(Stage::FileIo))?;
         let (done, notes) = (dir.join(DONE), dir.join(DONE).join("notes"));
         // v9 ticket 83: a failure also removes the folders this made, if empty (`remove_dir`).
         let missing = |dir: &Path| (!dir.exists()).then(|| dir.to_path_buf());
@@ -8116,7 +7902,7 @@ impl Terminal {
             [&notes, &done].map(|d| missing(d)),
             missing(&mappings::history_dir(&self.path)),
         );
-        std::fs::create_dir_all(&notes).map_err(stage("file I/O"))?;
+        std::fs::create_dir_all(&notes).map_err(stage(Stage::FileIo))?;
         #[cfg(test)]
         let state = (self.lookup_home.as_ref())
             .map_or_else(crate::status::state_dir, |h| Ok(h.join("run")));
@@ -8170,7 +7956,7 @@ impl Terminal {
             let note_file = notes.join(&name);
             if let Err(error) = crate::actions::write_atomic(&note_file, &note) {
                 forget(&moves);
-                return Err(stage("file I/O")(error));
+                return Err(stage(Stage::FileIo)(error));
             }
             moves.push((file, name, note_file));
         }
@@ -8198,9 +7984,9 @@ impl Terminal {
             prompts.retain(|p| used.iter().all(|(u, _)| u != p));
         }
         let saved = mappings::clear_uses(&mut config, &names)
-            .map_err(stage("validation"))
+            .map_err(stage(Stage::Validation))
             .and_then(|()| {
-                mappings::save_config(&self.path, &config).map_err(stage("config save"))
+                mappings::save_config(&self.path, &config).map_err(stage(Stage::ConfigSave))
             });
         if let Err(error) = saved {
             forget(&moves);
@@ -8250,10 +8036,13 @@ impl Terminal {
         // The cleared controls leave the keyboard; held keys go first. Other queued sends
         // aren't cancelled (`release_all` would).
         let applied = match &mut self.output {
-            Some(output) => output.clear().map_err(stage("keyboard output")),
+            Some(output) => output.clear().map_err(stage(Stage::KeyboardOutput)),
             None => Ok(()),
         }
-        .and_then(|()| self.take_saved_mappings().map_err(stage("keyboard output")));
+        .and_then(|()| {
+            self.take_saved_mappings()
+                .map_err(stage(Stage::KeyboardOutput))
+        });
         let names = moves.iter().map(|(_, n, _)| n.as_str()).collect::<Vec<_>>();
         let moved = format!(
             "moved to Prompts › Done as {}, {cleared} assignment(s) cleared",
@@ -8622,9 +8411,9 @@ impl Terminal {
     fn keys_run(&self) -> bool {
         self.wanted_run
             && !self.dictation.pending()
-            && !self.detecting
-            && !self.configuring
-            && (!self.suspended || (self.at_menu && !self.context_verified))
+            && !self.modes.detecting()
+            && !self.modes.configuring()
+            && (self.decides_presses() || (self.at_menu && !self.context_verified))
     }
 
     /// A transition drops whatever key was pressed before it.
@@ -8803,17 +8592,16 @@ impl Terminal {
         if self.passwords.takes(&event, now) {
             return Ok(());
         }
-        if self.detecting
+        if self.modes.detecting()
             || self.speed.is_some()
             || self.prompt_page
             || self.answer.is_some()
-            || self.suspended
-            || !self.wanted_run
+            || !self.decides_presses()
         {
             return self.handle_gestures(vec![(event, now)]);
         }
         let combos = match &event {
-            Event::Press(_) => (mappings::load_config(&self.path)?.mappings.into_iter())
+            Event::Press(_) => (self.config()?.mappings.into_iter())
                 .filter(|m| m.context == mappings::Context::Buttons)
                 .map(|m| m.control)
                 .filter(|&control| crate::gamepad::combo_buttons(control).is_some())
@@ -8942,7 +8730,7 @@ impl Terminal {
         if let Some(id) = selected? {
             let name = id.name.clone();
             config.button_devices.push(id);
-            mappings::save_config(path, &config).map_err(stage("file I/O"))?;
+            mappings::save_config(path, &config).map_err(stage(Stage::FileIo))?;
             self.approved_buttons = config.button_devices;
             self.notice = format!("Added {name}. Takeover waits until its keys are released.");
         }
@@ -8984,7 +8772,7 @@ impl Terminal {
             && i < config.button_devices.len()
         {
             let id = mappings::remove_button_device(&mut config, i);
-            mappings::save_config(path, &config).map_err(stage("file I/O"))?;
+            mappings::save_config(path, &config).map_err(stage(Stage::FileIo))?;
             self.approved_buttons = config.button_devices;
             let released = self.release_all();
             self.button_devices.remove(&id);
@@ -9045,7 +8833,7 @@ impl Terminal {
         } else if self.voice.is_some() {
             Some("listening window is active")
         } else if self.suspended
-            || self.detecting
+            || self.modes.detecting()
             || (!self.wanted_run && self.pause_cause.is_some())
         {
             Some("session paused")
@@ -9125,7 +8913,7 @@ impl Terminal {
                 .ok_or("pad name must be pad:1 through pad:16")?;
             let (_, program) = self
                 .program()
-                .filter(|_| !self.akai_owned)
+                .filter(|_| !self.modes.akai_owned())
                 .ok_or("no verified Akai program is active")?;
             let control = mappings::pad_controls(&program)[slot - 1];
             self.run_mappings
@@ -9185,7 +8973,7 @@ impl Terminal {
                 let output =
                     (self.output.as_mut()).ok_or("keyboard output: keyboard is unavailable")?;
                 if let Some((_, active)) = output.observe(event)? {
-                    let done = self.transition_mapping(control, active, Some(&mapping));
+                    let done = self.act_as(control, active, Some(&mapping));
                     // v9 ticket 116: the caller is told; the release still follows, no pause.
                     if self.refused_by_flow(&done) {
                         refused = true;
@@ -9238,6 +9026,10 @@ impl Terminal {
             if let Event::Press(pad) = &event {
                 self.last_press = Some(*pad);
                 self.pressed = Some((*pad, Instant::now())); // v7.7 ticket 160: the map's ◆
+            }
+            if self.modes.practicing() {
+                self.practice_event(&event)?;
+                continue;
             }
             // v7.9 ticket 07: on the prompt-writing page a press is the page's key or nothing;
             // nothing fires and nothing reaches the desktop.
@@ -9351,7 +9143,7 @@ impl Terminal {
             if let Some(output) = &mut self.output {
                 match output.observe(event) {
                     Ok(Some((pad, active))) => {
-                        if let Err(error) = self.transition(pad, active) {
+                        if let Err(error) = self.act(pad, active) {
                             self.pause(PauseCause::ActionRejected)?;
                             self.error = format!("Action/feedback rejected: {error}; paused");
                         }
@@ -9424,7 +9216,7 @@ impl Terminal {
             }
             Ok(())
         });
-        Ok(saved.err().map(|error| {
+        Ok(saved.map_err(stage(Stage::ConfigSave)).err().map(|error| {
             let unsaved = format!("{error}; startup program not saved");
             self.notice = format!("{} · {unsaved}", self.notice);
             unsaved
@@ -9484,10 +9276,9 @@ impl Terminal {
         let arm = held
             && holder == Some(control)
             && !was_holder
-            && !self.suspended
-            && self.wanted_run
-            && self.output.is_some()
-            && !self.detecting
+            && self.decides_presses()
+            && (self.output.is_some() || self.modes.practicing())
+            && !self.modes.detecting()
             && self.speed.is_none()
             && !self.prompt_page
             && self.answer.is_none();
@@ -9706,7 +9497,8 @@ impl Terminal {
                 let handle = match handle {
                     Ok(handle) => handle,
                     Err(error) => {
-                        self.notice = format!("Orca terminal list: {}", stage("process")(error));
+                        self.notice =
+                            format!("Orca terminal list: {}", stage(Stage::Process)(error));
                         return Ok(false);
                     }
                 };
@@ -9718,7 +9510,8 @@ impl Terminal {
                         navigated: reply["result"]["navigated"] == true,
                     },
                     Err(error) => {
-                        self.notice = format!("Orca terminal switch: {}", stage("process")(error));
+                        self.notice =
+                            format!("Orca terminal switch: {}", stage(Stage::Process)(error));
                         return Ok(false);
                     }
                 }
@@ -9825,7 +9618,7 @@ impl Terminal {
                         }
                         Ok(())
                     })
-                    .map_err(|e| format!("Orca terminal send: {}", stage("process")(e)))
+                    .map_err(|e| format!("Orca terminal send: {}", stage(Stage::Process)(e)))
             }
         };
         if let Err(error) = result {
@@ -9901,6 +9694,12 @@ impl Terminal {
     /// prompt sequence starts over at step 1, sending nothing (ticket 88).
     fn quit_holds(&mut self) {
         for pad in self.holds.due(Instant::now()) {
+            if self.modes.practicing() {
+                if let Err(error) = self.practice_held(pad) {
+                    self.error = error.to_string();
+                }
+                continue;
+            }
             if pad == ANSWER_LEAVE && self.answer.is_some() {
                 if let Err(error) = self.end_answer("Left answer mode (B held 1 s)") {
                     self.error = format!("Answer mode: {error}");
@@ -10126,7 +9925,7 @@ impl Terminal {
         loop {
             self.tick()?;
             if !self.context_verified {
-                return Err(stage("controller I/O")(&self.error));
+                return Err(stage(Stage::ControllerIo)(&self.error));
             }
             if let Some(baseline) = self.controller.as_ref().and_then(|c| c.baseline) {
                 let mut resolver =
@@ -10393,6 +10192,7 @@ impl Terminal {
     fn abandon_program(&mut self) -> Result<()> {
         self.resolver = None;
         self.waiting.clear(); // v7.7 ticket 269: a new detection gives its own reason
+        self.modes.program_changing();
         self.suspend()?; // release keys before joining any controller work
         self.context_verified = false;
         self.feedback_allowed = false;
@@ -10413,7 +10213,8 @@ impl Terminal {
         if !self.follow_programs {
             return Ok(());
         }
-        if self.at_menu
+        let here = self.at_menu || self.modes.follows_programs();
+        if here
             && self.controller.is_none()
             && Instant::now() >= self.follow_retry
             && let Err(error) = self.controller()
@@ -10430,7 +10231,7 @@ impl Terminal {
         let Some(observation) = controller.program.take() else {
             return Ok(());
         };
-        if !self.at_menu
+        if !here
             && !self.context_verified
             && matches!(
                 observation,
@@ -10450,11 +10251,13 @@ impl Terminal {
     }
 
     fn observe_program(&mut self, observation: crate::feedback::ProgramObservation) -> Result<()> {
+        // v9 ticket 12: a program changed on the Akai in Configure is followed there.
+        let here = self.at_menu || self.modes.follows_programs();
         match observation {
             crate::feedback::ProgramObservation::Changed => {
                 self.abandon_program()?;
                 self.notice = "Controller settings changed; detecting current program. Old holds/toggles cleared.".into();
-                if !self.at_menu {
+                if !here {
                     return Err(
                         "controller I/O: Controller changed during operation; return to commands for detection"
                             .into(),
@@ -10474,13 +10277,14 @@ impl Terminal {
                 {
                     return Ok(()); // worker restarted after an explicit selection/menu
                 }
-                if !self.at_menu {
+                if !here {
                     self.abandon_program()?;
                     return Err("controller I/O: Controller changed during operation; configuration interrupted; return to commands for detection".into());
                 }
                 self.resolver = None;
                 self.suspend()?;
                 let Some(context) = context else {
+                    self.modes.program_detected();
                     self.context_verified = false;
                     self.feedback_allowed = false;
                     self.program_snapshot = None;
@@ -10500,7 +10304,7 @@ impl Terminal {
                 self.waiting.clear();
                 self.feedback_allowed = true;
                 self.error.clear();
-                let config = mappings::load_config(&self.path)?;
+                let config = self.config()?;
                 self.idle = config.idle_for(context);
                 let profile = self
                     .profile
@@ -10513,12 +10317,14 @@ impl Terminal {
                     .iter()
                     .any(|m| m.input == mappings::Input::Piano);
                 let service_piano = piano && self.original.is_none();
-                if piano && !service_piano {
+                // `/configure` and Practice only stay silent for one; Run asks after them.
+                if piano && !service_piano && !self.modes.follows_programs() {
                     self.wanted_run = false;
                     // v7.7 ticket 204: this pause names its cause too (suspend follows).
                     self.pause_cause = Some(PauseCause::PianoNeedsRun);
                 }
-                self.suspended = !self.wanted_run || service_piano;
+                // In a menu the next key read resumes output (`resume_configure`).
+                self.suspended = !self.wanted_run || service_piano || !self.at_menu;
                 let all = self.with_gamepad(&self.run_mappings)?;
                 if self.output.is_none() && self.wanted_run && !self.suspended && !all.is_empty() {
                     self.output = Some(crate::keyboard::Output::new(&all)?);
@@ -10542,8 +10348,12 @@ impl Terminal {
                 }
                 self.reset_input_lights();
                 self.reconnected = true;
-                self.connecting = true;
-                self.prepare_connection()?;
+                self.modes.program_detected();
+                if self.at_menu {
+                    self.connecting = true;
+                    self.prepare_connection()?;
+                }
+                self.practice_ready()?;
                 self.notice = format!(
                     "Detected {} from current hardware.{}",
                     (context.slot())
@@ -10764,6 +10574,10 @@ impl Terminal {
             match program {
                 crate::gamepad::ProgramStep::Pass => {}
                 crate::gamepad::ProgramStep::Swallow => return Ok(()),
+                crate::gamepad::ProgramStep::Select(program) if self.modes.practicing() => {
+                    self.practised(format!("Would pick Xbox program {program}"));
+                    return Ok(());
+                }
                 crate::gamepad::ProgramStep::Select(program) => {
                     self.remember_xbox_program(program)?;
                     return Ok(());
@@ -10796,7 +10610,7 @@ impl Terminal {
                 }
                 _ => (false, true),
             };
-            let (action, gesture) = if self.detecting || self.speed.is_some() {
+            let (action, gesture) = if self.modes.detecting() || self.speed.is_some() {
                 (None, false)
             } else {
                 self.guide.event(event, self.clock.now(), mapped, lock)
@@ -10812,7 +10626,7 @@ impl Terminal {
         }
         match change {
             crate::gamepad::Change::Event(Event::Press(control) | Event::Release(control, _))
-                if !self.detecting
+                if !self.modes.detecting()
                     && self.speed.is_none()
                     && self
                         .gamepad
@@ -10823,7 +10637,7 @@ impl Terminal {
             }
             crate::gamepad::Change::Event(
                 Event::DuplicatePress(control) | Event::UnmatchedRelease(control),
-            ) if !self.detecting
+            ) if !self.modes.detecting()
                 && self.speed.is_none()
                 && self
                     .gamepad
@@ -10851,12 +10665,11 @@ impl Terminal {
     /// Give a mapped combo first use of its buttons, then decide any individual gestures.
     fn xbox_gesture(&mut self, event: Event) -> Result<()> {
         let now = self.clock.now();
-        if self.detecting
+        if self.modes.detecting()
             || self.speed.is_some()
             || self.prompt_page
             || self.answer.is_some()
-            || self.suspended
-            || !self.wanted_run
+            || !self.decides_presses()
         {
             return self.handle_gestures(vec![(event, now)]);
         }
@@ -10947,7 +10760,7 @@ impl Terminal {
 
     /// A mapped hold or double-tap decides after the press. Detect and Learn see it as is.
     fn gestures(&mut self, event: Event, at: Instant) -> Result<Vec<Event>> {
-        if self.voice.is_some() || self.detecting || self.speed.is_some() {
+        if self.voice.is_some() || self.modes.detecting() || self.speed.is_some() {
             return Ok(vec![event]);
         }
         let mapped = match &event {
@@ -10963,7 +10776,7 @@ impl Terminal {
         // Ticket 28: with no controller, a pad's times are the saved ones, read once a press.
         if mapped != (false, false) && self.gamepad.is_none() {
             let tuning = mappings::load_config(&self.path)
-                .map_err(stage("file I/O"))?
+                .map_err(stage(Stage::FileIo))?
                 .tuning;
             self.tap_times = (tuning.hold_ms, tuning.double_ms);
         }
@@ -11095,6 +10908,7 @@ impl Terminal {
         Ok(false)
     }
     fn tick(&mut self) -> Result<()> {
+        self.stop_if_crashed()?;
         if self.stop.load(Ordering::Relaxed) {
             let signal = match self.stopped_by.load(Ordering::Relaxed) as i32 {
                 signal_hook::consts::SIGINT => "SIGINT (Ctrl+C)",
@@ -11131,7 +10945,7 @@ impl Terminal {
         // list) only the lost input reopens, every second: nothing is written to the device;
         // the watch starts on it back at the command list.
         if self.midi_lost
-            && self.detecting
+            && self.modes.detecting()
             && self.follow_programs
             && !self.at_menu
             && !self.midi_open()
@@ -11213,7 +11027,7 @@ impl Terminal {
             }
             if self.follow_apps
                 && self.voice.is_none()
-                && let Ok(config) = mappings::load_config(&self.path)
+                && let Ok(config) = self.config()
                 && let Err(error) = self.follow_focus(&config)
             {
                 self.pause(PauseCause::ProfileChangeFailed)?;
@@ -11287,10 +11101,7 @@ impl Terminal {
         }
         // Keep draining while menus are open so held pads stay tracked during configuration.
         for _ in 0..1024 {
-            let Some(input) = &self.input else {
-                break;
-            };
-            let message = match input.next() {
+            let message = match self.next_midi() {
                 Ok(Some(message)) => message,
                 Ok(None) => break,
                 Err(error) => {
@@ -11359,7 +11170,7 @@ impl Terminal {
         match fired {
             Some(Ok(fired)) => {
                 for (pad, active) in fired {
-                    if let Err(error) = self.transition(pad, active) {
+                    if let Err(error) = self.act(pad, active) {
                         self.pause(PauseCause::ActionRejected)?;
                         self.error = format!("Action/feedback rejected: {error}; paused");
                     }
@@ -11411,6 +11222,7 @@ impl Terminal {
         self.poll_button_devices()?;
         self.poll_keyboard_keys()?;
         self.poll_control_socket();
+        self.journal_mode();
         Ok(())
     }
 
@@ -11426,7 +11238,7 @@ impl Terminal {
     /// the session's list; another process's change isn't taken in, so resuming refuses it.
     fn follow_own_saves(&mut self, path: &Path, current: &mut Vec<Mapping>) -> Result<()> {
         if vibeconsole_core::config::saved_here(path) {
-            let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+            let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
             *current = config.mappings;
             self.dictation.set_start_enabled(config.start_flow);
         }
@@ -11438,7 +11250,7 @@ impl Terminal {
     /// its usual checks. A config that doesn't load changes nothing.
     fn reload_config(&mut self, path: &Path, current: &mut Vec<Mapping>) -> Result<()> {
         self.suspend()?;
-        let config = vibeconsole_core::config::reload(path).map_err(stage("file I/O"))?;
+        let config = vibeconsole_core::config::reload(path).map_err(stage(Stage::FileIo))?;
         self.idle = config.idle_for(self.context);
         self.dictation.set_start_enabled(config.start_flow);
         *current = config.mappings;
@@ -11749,6 +11561,12 @@ Changing musical settings while running is unsupported.",
             loop {
                 self.capture = Some(Vec::new());
                 loop {
+                    if self.modes.program_pending() {
+                        match self.program_wait()? {
+                            true => continue,
+                            false => return Ok(None),
+                        }
+                    }
                     // v7 ticket 45: a pad, key or button pressed here goes to its own page.
                     if let Some(control) = self.last_press.take() {
                         return Ok(Some(Learned::Press(control)));
@@ -11955,6 +11773,13 @@ Changing musical settings while running is unsupported.",
         let (cc_before, bend_before) = (self.cc_values.clone(), self.bend);
         let mut learned = None;
         loop {
+            if self.modes.program_pending() {
+                learned = None;
+                match self.program_wait()? {
+                    true => continue,
+                    false => return Ok(None),
+                }
+            }
             // v7.9 ticket 211: the lost device is named until it is back.
             if self.reconnecting() {
                 let device = self.device.as_deref().unwrap_or("The Akai");
@@ -12023,7 +11848,7 @@ Changing musical settings while running is unsupported.",
                             .any(|button| pad.down.contains(button))
                     });
                 if !held {
-                    self.detecting = false; // v7 ticket 112: detection is over; a menu again
+                    self.detected()?; // v7 ticket 112: detection is over; a menu again
                     self.xbox_learn = None;
                     let name = mappings::control_name(
                         control,
@@ -12119,7 +11944,7 @@ Changing musical settings while running is unsupported.",
             if error.kind() == io::ErrorKind::Interrupted {
                 return Ok(None);
             }
-            return Err(stage("file I/O")(error));
+            return Err(stage(Stage::FileIo)(error));
         }
         if ready == 0 {
             return Ok(None);
@@ -12133,7 +11958,7 @@ Changing musical settings while running is unsupported.",
             if error.kind() == io::ErrorKind::Interrupted {
                 return Ok(None);
             }
-            return Err(stage("file I/O")(error));
+            return Err(stage(Stage::FileIo)(error));
         }
         if count == 0 {
             return Err("file I/O: terminal input ended".into());
@@ -12225,7 +12050,7 @@ impl Screen for Terminal {
         // v7.9 ticket 26: B held one second leaves Learn and Detect.
         if self.leave_hold.is_some_and(|at| at.elapsed() >= LEAVE_HOLD) {
             self.leave_hold = None;
-            if (self.detecting && !self.prompt_page) || self.speed.is_some() {
+            if self.captures_presses() {
                 return Ok(Some(Key::Escape));
             }
         }
@@ -12320,6 +12145,9 @@ impl Devices for Terminal {
         let mappings = self.context_mappings(&saved);
         self.run(&mappings)
     }
+    fn practice(&mut self, candidate: Option<&mappings::Config>) -> Result<()> {
+        self.practise(candidate)
+    }
     fn light_test(&mut self, state: Option<AgentState>) -> Result<Option<Vec<String>>> {
         if !self.lights.may_test(state) {
             return Ok(None);
@@ -12358,11 +12186,12 @@ impl Devices for Terminal {
             if self.input.is_none() && !self.scripted() {
                 self.input = Some(self.open_input()?);
             }
-            self.suspend()?; // a transition: held keys released; presses fire nothing
+            // Held keys released; presses fire nothing.
+            self.transition(RunMode::Detecting)?;
             self.last_press = None;
+            return Ok(());
         }
-        self.detecting = on;
-        Ok(())
+        self.detected()
     }
     fn enter_pin(&mut self, title: &str) -> Result<Option<String>> {
         self.pin_page(title)
@@ -12370,7 +12199,7 @@ impl Devices for Terminal {
     fn prompt_page(&mut self, on: bool) -> Result<()> {
         // v7.9 ticket 92: only a menu (`/configure`, `menu_fires`) resumes output after the
         // page, so running output with none around it is refused before anything changes.
-        if on && self.wanted_run && !self.suspended && !self.configuring {
+        if on && self.wanted_run && !self.suspended && !self.modes.configuring() {
             return Err(
                 "prompt page: open it from a menu; output is running and nothing would resume it; nothing changed"
                     .into(),
@@ -12379,13 +12208,13 @@ impl Devices for Terminal {
         self.prompt_page = false;
         self.pad_keys.clear();
         if on {
-            self.suspend()?; // a transition: held keys released; presses fire nothing
-            self.detecting = true;
+            // Held keys released; presses fire nothing.
+            self.transition(RunMode::Detecting)?;
             self.tick()?; // presses queued before the page are read and dropped: no replay
             self.pad_keys.clear();
             self.prompt_page = true;
         } else {
-            self.detecting = false; // the next menu key read resumes output
+            self.detected()?; // the next menu key read resumes output
         }
         Ok(())
     }
@@ -12533,7 +12362,7 @@ Labels assigned to other controls in this program are omitted.",
         .map(|i| labels[i].clone()))
     }
     fn applied(&mut self) -> Result<()> {
-        if self.configuring {
+        if self.modes.configuring() {
             self.suspend()?; // a transition; the next menu key read resumes on the new set
         }
         Ok(())
@@ -12633,7 +12462,7 @@ impl Host for Terminal {
                     .map_err(|error| error.to_string());
                     let _ = send.send(result);
                 })
-                .map_err(stage("pkexec"))?;
+                .map_err(stage(Stage::Pkexec))?;
             let result = self.wait_for_driver_switch(&receive, desktop);
             cancelled.store(true, Ordering::Relaxed);
             let released = self.release_all();
@@ -12652,7 +12481,7 @@ impl Host for Terminal {
         let receiver = self
             .dictation
             .health_probe(config)
-            .map_err(stage("Dictation health probe"))?;
+            .map_err(stage(Stage::DictationProbe))?;
         let mut lines = loop {
             match receiver.try_recv() {
                 Ok(lines) => break lines,
@@ -12775,6 +12604,9 @@ impl Host for Terminal {
                     .map(str::to_owned)
                     .ok_or_else(|| "no Orca answer reply scripted".into());
             }
+            if let (Some(reply), ["timeout", "180", ..]) = (&play.agent, args) {
+                return Ok(reply.clone());
+            }
             if play.tmux_down && args[0] == "tmux" {
                 return Err(
                     "error connecting to /tmp/tmux-1000/default (No such file or directory)".into(),
@@ -12870,7 +12702,7 @@ impl Host for Terminal {
         if self.script.is_some() {
             return Err(format!("{}: not run in tests", argv[0]).into());
         }
-        vibeconsole_core::gamepad::run_program()(argv).map_err(stage("process"))
+        vibeconsole_core::gamepad::run_program()(argv).map_err(stage(Stage::Process))
     }
     fn login(&mut self, request: crate::runtime::Login) -> Result<bool> {
         // v7.7 ticket 179: a test asks the scripted login service, never systemctl.
@@ -12904,11 +12736,11 @@ impl Host for Terminal {
             .ok_or("validation: editor needs an interactive terminal")?;
         // SAFETY: restore the saved terminal state only while the editor owns it.
         if unsafe { libc::tcsetattr(0, libc::TCSANOW, &original) } != 0 {
-            return Err(stage("file I/O")(io::Error::last_os_error()));
+            return Err(stage(Stage::FileIo)(io::Error::last_os_error()));
         }
         write!(io::stdout(), "{REPORTS_OFF}\x1b[0m\x1b[?25h\x1b[?1049l")
-            .map_err(stage("file I/O"))?;
-        io::stdout().flush().map_err(stage("file I/O"))?;
+            .map_err(stage(Stage::FileIo))?;
+        io::stdout().flush().map_err(stage(Stage::FileIo))?;
         let editor = std::env::var_os("VISUAL")
             .filter(|v| !v.is_empty())
             .or_else(|| std::env::var_os("EDITOR").filter(|v| !v.is_empty()))
@@ -12927,17 +12759,17 @@ impl Host for Terminal {
         raw.c_cc[libc::VMIN] = 1;
         raw.c_cc[libc::VTIME] = 0;
         if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) } != 0 {
-            return Err(stage("file I/O")(io::Error::last_os_error()));
+            return Err(stage(Stage::FileIo)(io::Error::last_os_error()));
         }
         write!(
             io::stdout(),
             "\x1b[?1049h\x1b[?25l\x1b[2J{REPORTS_ON}\x1b]2;{}\x07",
             self.own_title
         )
-        .map_err(stage("file I/O"))?;
-        io::stdout().flush().map_err(stage("file I/O"))?;
+        .map_err(stage(Stage::FileIo))?;
+        io::stdout().flush().map_err(stage(Stage::FileIo))?;
         self.rendered.clear();
-        if !result.map_err(stage("process"))?.success() {
+        if !result.map_err(stage(Stage::Process))?.success() {
             return Err("process: editor exited unsuccessfully".into());
         }
         Ok(())
@@ -13211,15 +13043,15 @@ fn prompt_box_keys(
         match ui.key()? {
             Some(Key::Escape) => return Ok(false),
             Some(Key::CtrlS) => {
-                std::fs::write(scratch, String::from_iter(&text)).map_err(stage("file I/O"))?;
+                std::fs::write(scratch, String::from_iter(&text)).map_err(stage(Stage::FileIo))?;
                 return Ok(true);
             }
             Some(Key::CtrlE) => {
-                std::fs::write(scratch, String::from_iter(&text)).map_err(stage("file I/O"))?;
+                std::fs::write(scratch, String::from_iter(&text)).map_err(stage(Stage::FileIo))?;
                 ui.edit_file(scratch)?;
                 ui.prompt_page(true)?; // presses made in the editor are dropped, never replayed
                 text = std::fs::read_to_string(scratch)
-                    .map_err(stage("file I/O"))?
+                    .map_err(stage(Stage::FileIo))?
                     .chars()
                     .collect();
                 at = text.len();
@@ -13320,7 +13152,7 @@ fn command_action(
         };
         line = entered;
         if let Err(error) = command(&line, "/").validate() {
-            not_saved(ui, &stage("validation")(error))?;
+            not_saved(ui, &stage(Stage::Validation)(error))?;
             continue;
         }
         while let Some(entered) = text_entry(ui, "Working directory (absolute path)", &dir)? {
@@ -13328,7 +13160,7 @@ fn command_action(
             let action = command(&line, &dir);
             match action.validate() {
                 Ok(()) => return Ok(Some(action)),
-                Err(error) => not_saved(ui, &stage("validation")(error))?,
+                Err(error) => not_saved(ui, &stage(Stage::Validation)(error))?,
             }
         }
     }
@@ -13422,7 +13254,7 @@ fn agent_knob_menu(
         return Ok(None);
     };
     let agents = (mappings::load_config(path)
-        .map_err(stage("file I/O"))?
+        .map_err(stage(Stage::FileIo))?
         .agents)
         .into_iter()
         .map(|a| a.name)
@@ -13459,7 +13291,7 @@ fn agent_knob_menu(
         };
         match action.validate() {
             Ok(()) => return Ok(Some(action)),
-            Err(error) => not_saved(ui, &stage("validation")(error))?,
+            Err(error) => not_saved(ui, &stage(Stage::Validation)(error))?,
         }
         typed = entered;
     }
@@ -13515,7 +13347,7 @@ fn value_menu(
         .1
         .ok_or("validation: Value knob: no home folder is known")?;
     if let Err(error) = crate::actions::value_path_allowed(&path, &home) {
-        not_saved(ui, &stage("validation")(error))?;
+        not_saved(ui, &stage(Stage::Validation)(error))?;
         return Ok(None);
     }
     let action = Action::Value {
@@ -13610,7 +13442,7 @@ fn step_editor(
                 }
                 listed?;
                 let library = mappings::load_config(path)
-                    .map_err(stage("file I/O"))?
+                    .map_err(stage(Stage::FileIo))?
                     .step_sequences;
                 let before = steps.len();
                 steps
@@ -13780,7 +13612,7 @@ fn store_step_sequence(
     steps: &[crate::actions::Step],
     ask: bool,
 ) -> Result<()> {
-    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     match config.step_sequences.iter().position(|(n, _)| *n == name) {
         None if !ask => {
             return Err(format!(
@@ -13845,9 +13677,9 @@ fn store_step_sequence(
             m.risky = true;
         }
     }
-    config.validate().map_err(stage("validation"))?;
-    mappings::save_config(path, &config).map_err(stage("file I/O"))?;
-    ui.applied().map_err(stage("controller I/O"))?;
+    config.validate().map_err(stage(Stage::Validation))?;
+    mappings::save_config(path, &config).map_err(stage(Stage::FileIo))?;
+    ui.applied().map_err(stage(Stage::ControllerIo))?;
     if ask {
         choose(
             ui,
@@ -13868,7 +13700,7 @@ fn saved_step_sequences(
 ) -> Result<()> {
     use crate::actions::Step;
     loop {
-        let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+        let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
         if config.step_sequences.is_empty() {
             choose(
                 ui,
@@ -13914,10 +13746,10 @@ fn saved_step_sequences(
                     return Ok(());
                 }
                 mappings::rename_step_sequence(&mut config, &name, new.trim())?;
-                config.validate().map_err(stage("validation"))?;
-                mappings::save_config(path, &config).map_err(stage("config save"))?;
+                config.validate().map_err(stage(Stage::Validation))?;
+                mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))?;
                 renamed.push((name.clone(), new.trim().to_owned()));
-                ui.applied().map_err(stage("controller I/O"))
+                ui.applied().map_err(stage(Stage::ControllerIo))
             })(),
             Some(2) => (|| {
                 let runs = |s: &Step| matches!(s, Step::Run(n) if *n == name);
@@ -13925,7 +13757,7 @@ fn saved_step_sequences(
                     m.learned_name(program.as_ref())
                         .unwrap_or_else(|| m.name(None))
                 })
-                .map_err(stage("validation"))?;
+                .map_err(stage(Stage::Validation))?;
                 let warning = match users.is_empty() {
                     true => "Nothing runs it.".to_owned(),
                     false => format!(
@@ -13943,10 +13775,10 @@ fn saved_step_sequences(
                     return Ok(());
                 }
                 config.step_sequences.retain(|(n, _)| *n != name);
-                config.validate().map_err(stage("validation"))?;
-                mappings::save_config(path, &config).map_err(stage("config save"))?;
+                config.validate().map_err(stage(Stage::Validation))?;
+                mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))?;
                 if !users.is_empty() {
-                    ui.applied().map_err(stage("controller I/O"))?;
+                    ui.applied().map_err(stage(Stage::ControllerIo))?;
                 }
                 Ok(())
             })(),
@@ -14017,7 +13849,7 @@ fn last_change(
     let Some((file, secs)) = mappings::history(path).into_iter().next() else {
         return Ok(None);
     };
-    let older = vibeconsole_core::config::before(&file, current).map_err(stage("file I/O"))?;
+    let older = vibeconsole_core::config::before(&file, current).map_err(stage(Stage::FileIo))?;
     let change = format!(
         "{} · {}",
         clock(secs),
@@ -15073,7 +14905,7 @@ fn save_changed_agent_folders(
                     else {
                         return Ok(false);
                     };
-                    existing_directory(&dir, &next).map_err(stage("validation"))?;
+                    existing_directory(&dir, &next).map_err(stage(Stage::Validation))?;
                     next.agents[index].dir = Some(dir);
                     picked.insert(index);
                     continue 'retry;
@@ -15244,7 +15076,7 @@ fn orca_workspace_answer(reply: Result<String>) -> Option<bool> {
 
 /// A rejected Settings/Agents/Prompts entry: nothing changed, so a note, not a failure that pauses.
 fn not_saved(ui: &mut impl Ui, error: &dyn std::fmt::Display) -> Result<()> {
-    let error = stage("validation")(error);
+    let error = stage(Stage::Validation)(error);
     choose(ui, &format!("Not saved: {error}"), &strings(&["Back"]))?;
     Ok(())
 }
@@ -15358,7 +15190,7 @@ fn spoken_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
             spoken.push(switch);
             spoken.sort_by_key(|s| Spoken::ALL.iter().position(|a| a == s));
         }
-        mappings::save_config(path, &config).map_err(stage("file I/O"))?;
+        mappings::save_config(path, &config).map_err(stage(Stage::FileIo))?;
     }
 }
 
@@ -15420,7 +15252,7 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
 /// Flow's own setting, so the user records the same shortcut here with the shortcut recorder;
 /// Hold to talk holds it. Clear removes it (Hold to talk then refuses, saying why).
 fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
-    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     let now = match config.flow_shortcut.is_empty() {
         true => "none recorded".to_owned(),
         false => config.flow_shortcut.join("+"),
@@ -15462,12 +15294,12 @@ fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         Some(1) => Vec::new(),
         _ => return Ok(()),
     };
-    mappings::flow_rules(&config.flow_shortcut).map_err(stage("validation"))?;
+    mappings::flow_rules(&config.flow_shortcut).map_err(stage(Stage::Validation))?;
     if let Err(why) = desktop.check(&config.flow_shortcut) {
         let mut rows = vec![format!("Keep {now} (nothing is saved)")];
         rows.extend((crate::flow::COMPATIBLE.iter()).map(|keys| format!("Use {}", keys.join("+"))));
         let refusal = [
-            format!("Not saved: {}", stage("validation")(why)),
+            format!("Not saved: {}", stage(Stage::Validation)(why)),
             "Use saves it in VibeConsole only: set the same shortcut in Flow (Flow › Settings › Shortcuts).".into(),
         ];
         let picked = question_listing(ui, &refusal.join("\n"), "See why", &refusal, 2, &rows)?;
@@ -15476,7 +15308,7 @@ fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         };
         config.flow_shortcut = crate::actions::strings(keys);
     }
-    mappings::save_config(path, &config).map_err(stage("file I/O"))
+    mappings::save_config(path, &config).map_err(stage(Stage::FileIo))
 }
 /// wispr-flow tickets 03, 08: what to do about a saved shortcut Flow can't hear here:
 /// `approved` is the one the desktop gave it, when known.
@@ -15496,7 +15328,7 @@ fn flow_shortcut_advice(approved: Option<&str>) -> String {
 /// repairs and saves nothing itself.
 fn dictation_health(ui: &mut impl Ui, path: &Path) -> Result<()> {
     loop {
-        let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+        let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
         let Some(lines) = ui.dictation_health(&config)? else {
             return Ok(());
         };
@@ -15528,7 +15360,7 @@ fn dictation_health(ui: &mut impl Ui, path: &Path) -> Result<()> {
 /// Flow holds its recorded shortcut; Handy is toggled (`handy --toggle-transcription`) on the
 /// press and the release.
 fn dictation_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
-    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     let title = format!(
         "Dictation app: {}\nWispr Flow uses its recorded push-to-talk shortcut. Handy and OpenWhispr toggle recording on press and release. On GNOME, set OpenWhispr's Activation Mode to toggle for controller Hold to talk. Leave OpenWhispr idle before pressing the control. Vocalinux starts on the press and stops on the release; turn on External Activation in Vocalinux (Settings → Shortcuts), and on GNOME set its Clipboard Paste Shortcut to Ctrl+Shift+V.",
         config.dictation.name()
@@ -15543,13 +15375,13 @@ fn dictation_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         return Ok(());
     };
     config.dictation = picked;
-    mappings::save_config(path, &config).map_err(stage("file I/O"))
+    mappings::save_config(path, &config).map_err(stage(Stage::FileIo))
 }
 /// v7.9 ticket 36: 3 Agents › My tmux agents are shown in: the app whose window shows tmux
 /// session `vibe`. Answer mode's A accepts with a tap only while it's focused; VibeConsole
 /// can't tell otherwise, so without one A needs the one-second hold.
 fn tmux_app_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
-    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     let now = config.tmux_app.as_deref().unwrap_or("not set").to_owned();
     let title = format!(
         "My tmux agents are shown in: {now}\nThe app (a terminal) whose window shows tmux session vibe. While answering an agent, A accepts with a tap only while this app is focused; otherwise A needs a one-second hold."
@@ -15563,7 +15395,7 @@ fn tmux_app_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         Some(1) => None,
         _ => return Ok(()),
     };
-    mappings::save_config(path, &config).map_err(stage("file I/O"))
+    mappings::save_config(path, &config).map_err(stage(Stage::FileIo))
 }
 /// v7.9 ticket 32: a level between the soft and the hard hits: the middle of the widest gap
 /// between them (above the softest of the two groups, at most the hardest's lowest hit).
@@ -15580,7 +15412,7 @@ fn suggest_level(hits: &[u8]) -> Option<u8> {
 /// v7.9 ticket 32: 5 Devices › Hard-press level: a live meter of the hits on the MIDI device in
 /// use, a suggested level, then use it, type one, or keep the level; saved for that device.
 fn hard_level_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
-    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     let device = config.midi_active.clone().unwrap_or_else(|| "Akai".into());
     let level = config.hard_level();
     ui.meter_mode(true, config.midi_active.as_deref())?;
@@ -15631,7 +15463,7 @@ fn hard_level_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     };
     config.hard_levels.retain(|(d, _)| *d != device);
     config.hard_levels.push((device, chosen));
-    mappings::save_config(path, &config).map_err(stage("file I/O"))
+    mappings::save_config(path, &config).map_err(stage(Stage::FileIo))
 }
 
 /// v7.8 ticket 25: 8 System › Sound combos: use, edit or delete a saved combo, or make one
@@ -15721,7 +15553,7 @@ fn pick_combo(
     match (result, back) {
         (Err(error), Err(back)) => Err(format!("{error}; {back}").into()),
         (Err(error), Ok(())) => Err(error),
-        (Ok(_), back) => back.map_err(stage("process")),
+        (Ok(_), back) => back.map_err(stage(Stage::Process)),
     }
 }
 
@@ -15741,7 +15573,7 @@ fn pick_combo_parts(
         let rows = mark_saved(rows, at);
         pick(ui, title, &rows, at.unwrap_or(0), saved.is_none())
     };
-    let mut now = sound::read(&mut |argv| ui.sound_tool(argv)).map_err(stage("process"))?;
+    let mut now = sound::read(&mut |argv| ui.sound_tool(argv)).map_err(stage(Stage::Process))?;
     let modes = (now.cards.iter())
         .flat_map(|c| (c.modes.iter()).map(move |(index, mode)| (c.clone(), *index, mode.clone())))
         .collect::<Vec<_>>();
@@ -15775,10 +15607,11 @@ fn pick_combo_parts(
                 })?;
                 *changed = Some((card.clone(), before, *index));
                 sound::set_mode(&mut |argv| ui.sound_tool(argv), card.id, *index)
-                    .map_err(stage("process"))?;
+                    .map_err(stage(Stage::Process))?;
                 #[cfg(not(test))]
                 std::thread::sleep(Duration::from_millis(500)); // its devices appear
-                now = sound::read(&mut |argv| ui.sound_tool(argv)).map_err(stage("process"))?;
+                now =
+                    sound::read(&mut |argv| ui.sound_tool(argv)).map_err(stage(Stage::Process))?;
             }
             Some(CardMode {
                 card: card.device.clone(),
@@ -15820,12 +15653,12 @@ fn pick_combo_parts(
     };
     if let Some(saved) = saved {
         combo.name = saved.name.clone();
-        let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+        let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
         let old = (config.sound_combos.iter_mut())
             .find(|c| c.name == saved.name)
             .ok_or_else(|| format!("file I/O: sound combo {} is gone", saved.name))?;
         *old = combo;
-        mappings::save_config(path, &config).map_err(stage("config save"))?;
+        mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))?;
         return Ok(true);
     }
     // A name that is taken or invalid asks again, keeping the picks.
@@ -15835,14 +15668,14 @@ fn pick_combo_parts(
             return Ok(false);
         };
         combo.name = name;
-        let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+        let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
         if let Err(error) = combo.validate() {
             prompt = format!("{error}. Name");
         } else if config.sound_combos.iter().any(|c| c.name == combo.name) {
             prompt = format!("{} is taken. Name", combo.name);
         } else {
             config.sound_combos.push(combo);
-            mappings::save_config(path, &config).map_err(stage("config save"))?;
+            mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))?;
             return Ok(true);
         }
     }
@@ -15873,7 +15706,7 @@ fn rename_combo(
     config.sound_combos[at].name = new.clone();
     config.sound_combos[at]
         .validate()
-        .map_err(stage("validation"))?;
+        .map_err(stage(Stage::Validation))?;
     let (from, to) = (Action::SoundCombo(old.into()), Action::SoundCombo(new));
     let mut renamed = mappings::replace_step_actions(&mut config, &from, &to);
     let profiles = config
@@ -15893,9 +15726,9 @@ fn rename_combo(
         *action = to.clone();
         renamed = true;
     }
-    mappings::save_config(path, &config).map_err(stage("config save"))?;
+    mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))?;
     if renamed {
-        ui.applied().map_err(stage("controller I/O"))?; // the session uses the new name
+        ui.applied().map_err(stage(Stage::ControllerIo))?; // the session uses the new name
     }
     Ok(())
 }
@@ -15915,11 +15748,11 @@ fn delete_combo(
     if !confirm_delete(ui, path, &config, &names, "sound combo", name, &users)? {
         return Ok(());
     }
-    mappings::clear_uses(&mut config, &names).map_err(stage("validation"))?;
+    mappings::clear_uses(&mut config, &names).map_err(stage(Stage::Validation))?;
     config.sound_combos.retain(|c| c.name != name);
-    mappings::save_config(path, &config).map_err(stage("config save"))?;
+    mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))?;
     if !users.is_empty() {
-        ui.applied().map_err(stage("controller I/O"))?;
+        ui.applied().map_err(stage(Stage::ControllerIo))?;
     }
     Ok(())
 }
@@ -16142,7 +15975,7 @@ fn presets_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
                 if !mappings::valid_profile_name(&name) {
                     return Err("validation: a preset name is 1–32 printable characters".into());
                 }
-                std::fs::create_dir_all(&dir).map_err(stage("file I/O"))?;
+                std::fs::create_dir_all(&dir).map_err(stage(Stage::FileIo))?;
                 let config = mappings::load_config(path)?;
                 let (file, preset) = if one {
                     (
@@ -16208,7 +16041,7 @@ fn presets_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
                         &strings(&["Cancel", "Delete"]),
                     )? == Some(1) =>
                 {
-                    std::fs::remove_file(&file).map_err(stage("file I/O"))
+                    std::fs::remove_file(&file).map_err(stage(Stage::FileIo))
                 }
                 _ => Ok(()),
             }
@@ -16246,7 +16079,7 @@ fn starter_packs(ui: &mut impl Ui, path: &Path) -> Result<()> {
     } else {
         Browser::Firefox
     };
-    let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     // v7.9 ticket 43: the Coding pack's prompts and Tell an agent go to one agent.
     let mut agent = String::new();
     if pack == 4 {
@@ -16289,7 +16122,7 @@ fn starter_packs(ui: &mut impl Ui, path: &Path) -> Result<()> {
         mappings::starter_pack(pack, program, &config, browser, &agent, &mut read)
             .map_err(|e| format!("validation: {name} pack: {e}; nothing saved"))?;
     // v7.9 ticket 43: the prompts it sends, saved on Install; one already saved is kept.
-    let prompts_dir = crate::actions::prompts_dir_for(path).map_err(stage("file I/O"))?;
+    let prompts_dir = crate::actions::prompts_dir_for(path).map_err(stage(Stage::FileIo))?;
     let new_prompts = (mappings::CODING_PROMPTS.iter())
         .filter(|(file, _)| {
             pack_mappings
@@ -16408,7 +16241,7 @@ fn starter_packs(ui: &mut impl Ui, path: &Path) -> Result<()> {
         for file in written.into_iter().chain(scratch) {
             let _ = std::fs::remove_file(file);
         }
-        return Err(stage("file I/O")(error));
+        return Err(stage(Stage::FileIo)(error));
     }
     choose(
         ui,
@@ -16444,10 +16277,14 @@ fn import_profile_file(ui: &mut impl Ui, path: &Path) -> Result<()> {
         return Ok(());
     };
     let file = dir.join(&files[index]);
-    if std::fs::metadata(&file).map_err(stage("file I/O"))?.len() > 1 << 20 {
+    if std::fs::metadata(&file)
+        .map_err(stage(Stage::FileIo))?
+        .len()
+        > 1 << 20
+    {
         return Err("validation: profile file is larger than 1 MB".into());
     }
-    let text = std::fs::read_to_string(&file).map_err(stage("file I/O"))?;
+    let text = std::fs::read_to_string(&file).map_err(stage(Stage::FileIo))?;
     let mut config = mappings::load_config(path)?;
     let profile = vibeconsole_core::exchange::import_profile(&text, &config)
         .map_err(|e| format!("validation: {}: {e}; nothing imported", files[index]))?;
@@ -16547,7 +16384,7 @@ fn ask(ui: &mut impl Ui, path: &Path, kind: AskKind, request: &str) -> Result<St
         &config.look,
         &with_skill(kind, named, &format!("{programs}\n{request}")),
     )?)
-    .map_err(stage("process"))
+    .map_err(stage(Stage::Process))
 }
 /// v7.7 ticket 185: the AI tab's asks as AI settings names them, each with its kind.
 const ASK_SKILL_ROWS: [(&str, AskKind); 13] = [
@@ -16680,8 +16517,8 @@ fn ask_recommendations(ui: &mut impl Ui, path: &Path) -> Result<()> {
                 );
                 ui.draw("Asking your agent… this can take a minute.")?;
                 let text = ask(ui, path, AskKind::Recommendations, &request)?;
-                std::fs::create_dir_all(&state).map_err(stage("file I/O"))?;
-                crate::actions::write_atomic(&cache, &text).map_err(stage("file I/O"))?;
+                std::fs::create_dir_all(&state).map_err(stage(Stage::FileIo))?;
+                crate::actions::write_atomic(&cache, &text).map_err(stage(Stage::FileIo))?;
                 reply = Some(text.clone());
                 text
             }
@@ -16733,8 +16570,8 @@ fn ask_recommendations(ui: &mut impl Ui, path: &Path) -> Result<()> {
             for what in whats {
                 kept += &format!("{today}\t{what}\n");
             }
-            std::fs::create_dir_all(&state).map_err(stage("file I/O"))?;
-            crate::actions::write_atomic(&hidden_file, &kept).map_err(stage("file I/O"))
+            std::fs::create_dir_all(&state).map_err(stage(Stage::FileIo))?;
+            crate::actions::write_atomic(&hidden_file, &kept).map_err(stage(Stage::FileIo))
         };
         match ui.key()? {
             Some(Key::Up) => cursor = cursor.saturating_sub(1),
@@ -16820,9 +16657,9 @@ fn apply_all_recommendations(
     let left = if left.is_empty() {
         String::new()
     } else {
-        format!("\n\nLeft out:\n{}", left.join("\n"))
+        format!("\nLeft out:\n{}", left.join("\n"))
     };
-    if question(
+    if !practice::review(
         ui,
         &format!(
             "Apply all {} recommendation{}?\n\n{}{left}",
@@ -16830,9 +16667,9 @@ fn apply_all_recommendations(
             if applied.len() == 1 { "" } else { "s" },
             changes.join("\n")
         ),
-        &strings(&["Cancel", "Save all"]),
-    )? != Some(1)
-    {
+        "Save all",
+        &config,
+    )? {
         return Ok(Vec::new());
     }
     mappings::save_config(path, &config)?;
@@ -16864,7 +16701,7 @@ fn review_recommendation(
     if words.is_empty() {
         return Ok(false);
     }
-    if question(
+    if !practice::review(
         ui,
         &format!(
             "{}\n{}\n\n{}",
@@ -16872,9 +16709,9 @@ fn review_recommendation(
             recommendation.why,
             words.join("\n")
         ),
-        &strings(&["Cancel", "Save"]),
-    )? != Some(1)
-    {
+        "Save",
+        &config,
+    )? {
         return Ok(false);
     }
     mappings::save_config(path, &config)?;
@@ -17297,7 +17134,7 @@ fn ask_mappings(ui: &mut impl Ui, path: &Path, kind: AskKind) -> Result<()> {
         .map(|d| d.name)
         .collect::<Vec<_>>()
         .join(" and ");
-    if question(
+    if !practice::review(
         ui,
         &format!(
             "{} suggests:\n{}\n\nSent: the controls of the {sent} and what each does now{}. {}",
@@ -17313,14 +17150,14 @@ fn ask_mappings(ui: &mut impl Ui, path: &Path, kind: AskKind) -> Result<()> {
             },
             sent_skill(kind)
         ),
-        &strings(&["Cancel", "Save"]),
-    )? != Some(1)
-    {
+        "Save",
+        &config,
+    )? {
         return Ok(());
     }
     match preset {
         Some(file) => {
-            std::fs::create_dir_all(beside(path, "presets")).map_err(stage("file I/O"))?;
+            std::fs::create_dir_all(beside(path, "presets")).map_err(stage(Stage::FileIo))?;
             mappings::save_config(&file, &config)
         }
         None => mappings::save_config(path, &config),
@@ -17578,7 +17415,7 @@ fn my_skill(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
         let result = match picked {
             Some(0) => run_skill(ui, path, &name),
             Some(1) => crate::skills::file(path, &name).and_then(|file| {
-                let text = std::fs::read_to_string(file).map_err(stage("file I/O"))?;
+                let text = std::fs::read_to_string(file).map_err(stage(Stage::FileIo))?;
                 let lines = text.lines().map(str::to_owned).collect::<Vec<_>>();
                 let rows = [wrapped_rows(ui, &lines), strings(&["Back"])].concat();
                 choose(ui, &format!("Skill {name}"), &rows).map(drop)
@@ -17606,7 +17443,7 @@ fn my_skill(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
 /// default agent, and shows the reply. Nothing is saved.
 fn run_skill(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
     let text = std::fs::read_to_string(crate::skills::file(path, name)?);
-    let text = text.map_err(stage("file I/O"))?;
+    let text = text.map_err(stage(Stage::FileIo))?;
     // Its own prompt: under its name, or after a rename the one that starts as VibeConsole
     // wrote it; never another prompt that only mentions it.
     let users = crate::skills::users(path, name)?;
@@ -17642,7 +17479,7 @@ fn run_skill(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
         Some(argv) => ui.ask_agent_piped(&argv, &request),
         None => ui.ask_agent(&mappings::one_shot(&look, &request)?),
     }
-    .map_err(stage("process"))?;
+    .map_err(stage(Stage::Process))?;
     let lines = reply.trim().lines().map(str::to_owned).collect::<Vec<_>>();
     let rows = [wrapped_rows(ui, &lines), strings(&["Back"])].concat();
     let title = format!("{name}: {agent}'s reply · sent: {sent} · nothing was saved");
@@ -17653,15 +17490,15 @@ fn run_skill(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
 /// text stays in the box.
 fn edit_skill(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
     let file = crate::skills::file(path, name)?;
-    let old = std::fs::read_to_string(&file).map_err(stage("file I/O"))?;
+    let old = std::fs::read_to_string(&file).map_err(stage(Stage::FileIo))?;
     let programs = ui.lookup_env().0;
     let known =
         crate::skills::edited(&old, &old, name).map_or(Vec::new(), |s| s.commands(&programs));
     let scratch = file.with_file_name(".SKILL.md.edit");
     let result = (|| -> Result<()> {
-        std::fs::write(&scratch, &old).map_err(stage("file I/O"))?;
+        std::fs::write(&scratch, &old).map_err(stage(Stage::FileIo))?;
         while prompt_box(ui, &format!("Skill {name}"), &scratch, None)? {
-            let new = std::fs::read_to_string(&scratch).map_err(stage("file I/O"))?;
+            let new = std::fs::read_to_string(&scratch).map_err(stage(Stage::FileIo))?;
             match crate::skills::edited(&old, &new, name) {
                 Err(error) => not_saved(ui, &error)?,
                 Ok(skill) => {
@@ -17686,7 +17523,7 @@ fn skill_uses(
     name: &str,
     users: &[crate::skills::User],
 ) -> Result<Vec<String>> {
-    let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     let program = ui.program();
     let of = |names: &dyn Fn(&crate::actions::Action) -> bool| {
         let mut uses = mappings::uses_of(&config, program.as_ref(), names);
@@ -17812,7 +17649,7 @@ fn draft_with_ai(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Resul
     let agent = mappings::load_config(path)?.look.agent_label();
     let scratch = dir.join(format!(".{name}.draft"));
     let result = (|| -> Result<Option<String>> {
-        let io = stage("file I/O");
+        let io = stage(Stage::FileIo);
         std::fs::create_dir_all(dir).map_err(&io)?;
         std::fs::write(&scratch, "").map_err(&io)?;
         let title = format!("{name}: a rough idea or a draft · Ctrl+S sends it to {agent}");
@@ -17876,7 +17713,7 @@ fn write_new_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Re
         let Some(text) = draft_with_ai(ui, path, dir, name)? else {
             return Ok(false);
         };
-        crate::actions::write_atomic(&dir.join(name), &text).map_err(stage("file I/O"))?;
+        crate::actions::write_atomic(&dir.join(name), &text).map_err(stage(Stage::FileIo))?;
     } else if !edit_prompt_from(ui, dir, name, None, None)? {
         return Ok(false);
     }
@@ -17892,7 +17729,7 @@ fn write_new_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Re
 /// v7.9 tickets 15, 271: prompt `name` single use or not, in one save of the config as it is
 /// now; nothing saved when it already is.
 fn set_single_use(path: &Path, name: &str, single: bool) -> Result<()> {
-    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     if config.single_use.iter().any(|n| n == name) == single {
         return Ok(());
     }
@@ -17900,7 +17737,7 @@ fn set_single_use(path: &Path, name: &str, single: bool) -> Result<()> {
     if single {
         config.single_use.push(name.to_owned());
     }
-    mappings::save_config(path, &config).map_err(stage("config save"))
+    mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))
 }
 /// v7.7 ticket 169: Ask for a prompt sequence. Only the installed skills' names and
 /// one-line descriptions (`~/.claude/skills`, the working folder's `.claude/skills`) and the
@@ -18003,13 +17840,14 @@ fn ask_sequence(ui: &mut impl Ui, path: &Path) -> Result<()> {
     // The new prompts first; if the config can't be saved they are taken back.
     let mut written = Vec::new();
     let result = (|| -> Result<()> {
-        std::fs::create_dir_all(&dir).map_err(stage("file I/O"))?;
+        std::fs::create_dir_all(&dir).map_err(stage(Stage::FileIo))?;
         for (name, text) in &new {
             let file = dir.join(name);
             if file.exists() || !prompt_name(name) {
                 return Err(format!("prompt {name} exists").into());
             }
-            crate::actions::write_atomic(&file, &format!("{text}\n")).map_err(stage("file I/O"))?;
+            crate::actions::write_atomic(&file, &format!("{text}\n"))
+                .map_err(stage(Stage::FileIo))?;
             written.push(file);
         }
         mappings::save_config(path, &config)
@@ -18027,7 +17865,7 @@ fn read_family(path: &Path, file: &Path) -> Result<mappings::Profile> {
     let mut bare = mappings::load_config(path)?;
     bare.profiles.clear();
     let profile = vibeconsole_core::exchange::import_profile(
-        &std::fs::read_to_string(file).map_err(stage("file I/O"))?,
+        &std::fs::read_to_string(file).map_err(stage(Stage::FileIo))?,
         &bare,
     )?;
     mappings::refuse_risky(&profile.mappings)?;
@@ -18113,9 +17951,9 @@ fn ask_family(ui: &mut impl Ui, path: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    std::fs::create_dir_all(beside(path, "families")).map_err(stage("file I/O"))?;
+    std::fs::create_dir_all(beside(path, "families")).map_err(stage(Stage::FileIo))?;
     crate::actions::write_atomic(&file, &vibeconsole_core::exchange::export_profile(&family)?)
-        .map_err(stage("file I/O"))
+        .map_err(stage(Stage::FileIo))
 }
 /// v7.7 ticket 169: /configure's "Your families": one action of a family made with 0 AI,
 /// copied onto the learned control like a favourite.
@@ -18221,7 +18059,7 @@ fn ask_improve(ui: &mut impl Ui, start: &str) -> Result<()> {
         let _ = ui.run(&["git", "-C", &dir, "pull", "--ff-only"]);
     } else {
         std::fs::create_dir_all(source.parent().unwrap_or(Path::new("/")))
-            .map_err(stage("file I/O"))?;
+            .map_err(stage(Stage::FileIo))?;
         ui.run(&["git", "clone", "--depth", "1", SOURCE_URL, &dir])
             .map_err(|e| format!("process: git clone {SOURCE_URL}: {e}"))?;
     }
@@ -18273,19 +18111,15 @@ fn review_profile(
         mappings::profile_in_words(&profile),
         sent_skill(kind)
     );
-    if question(
-        ui,
-        &format!(
-            "Claude suggests profile {} for {}:\n{summary}",
-            profile.name,
-            profile.apps.join(", ")
-        ),
-        &strings(&["Cancel", "Save this profile"]),
-    )? != Some(1)
-    {
+    let text = format!(
+        "Claude suggests profile {} for {}:\n{summary}",
+        profile.name,
+        profile.apps.join(", ")
+    );
+    config.profiles.push(profile);
+    if !practice::review(ui, &text, "Save this profile", &config)? {
         return Ok(false);
     }
-    config.profiles.push(profile);
     mappings::save_config(path, &config)?;
     Ok(true)
 }
@@ -18358,9 +18192,9 @@ fn profile_menu(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
                     .ok_or("validation: this profile no longer exists")?,
             )?;
             let dir = beside(path, "profiles");
-            std::fs::create_dir_all(&dir).map_err(stage("file I/O"))?;
+            std::fs::create_dir_all(&dir).map_err(stage(Stage::FileIo))?;
             let file = dir.join(mappings::profile_file_name(name));
-            crate::actions::write_atomic(&file, &text).map_err(stage("file I/O"))?;
+            crate::actions::write_atomic(&file, &text).map_err(stage(Stage::FileIo))?;
             choose(
                 ui,
                 &format!("Exported to {}", file.display()),
@@ -18900,7 +18734,7 @@ fn audio_test(ui: &mut impl Ui, mic: bool) -> Result<()> {
                 let dir = (ui.runtime_dir())
                     .ok_or("XDG_RUNTIME_DIR is not set")?
                     .join("vibeconsole");
-                std::fs::create_dir_all(&dir).map_err(stage("file I/O"))?;
+                std::fs::create_dir_all(&dir).map_err(stage(Stage::FileIo))?;
                 let file = dir.join("mic-test.wav");
                 let file = file.to_str().ok_or("runtime folder isn't text")?.to_owned();
                 ui.draw("Test mic: recording 5 seconds, speak now…")?;
@@ -19357,7 +19191,8 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
                 let Some(to) = remove_layer_target(ui, &config)? else {
                     return Ok(());
                 };
-                mappings::remove_layer(&mut config, to.0, to.1).map_err(stage("validation"))?;
+                mappings::remove_layer(&mut config, to.0, to.1)
+                    .map_err(stage(Stage::Validation))?;
             } else {
                 let layer = if Some(row) == add { next } else { row + 2 };
                 // The Xbox button, View and Menu have their own jobs: never offered.
@@ -19418,7 +19253,9 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
             config.tuning.rumble_ms = u16::try_from(value)?;
         }
         Some(15) => {
-            let said = ui.test_rumble(&tuning).map_err(stage("controller I/O"))?;
+            let said = ui
+                .test_rumble(&tuning)
+                .map_err(stage(Stage::ControllerIo))?;
             choose(ui, &said, &strings(&["Back"]))?;
             return Ok(());
         }
@@ -19770,7 +19607,7 @@ fn quit_login(ui: &mut impl Ui, until_next_login: bool) -> Result<()> {
         _ => why,
     };
     ui.quit_note(&format!("Login service: {why}"));
-    set.map(drop).map_err(stage("file I/O"))
+    set.map(drop).map_err(stage(Stage::FileIo))
 }
 
 /// v7.7 ticket 224: the run state, saved atomically (a reader never sees half a line).
@@ -20987,7 +20824,7 @@ fn prompt_target(
     saved: Option<&crate::actions::Target>,
 ) -> Result<Option<(crate::actions::Target, bool)>> {
     use crate::actions::Target;
-    let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     let mut targets = config
         .agents
         .iter()
@@ -21079,7 +20916,7 @@ fn reset_file_at(path: &Path, stamp: &str) -> Result<PathBuf> {
             target.sync_all()?;
             Ok(())
         };
-        if let Err(error) = copy().map_err(stage("config save")) {
+        if let Err(error) = copy().map_err(stage(Stage::ConfigSave)) {
             let _ = std::fs::remove_file(backup(file));
             for made in made {
                 let _ = std::fs::remove_file(made);
@@ -21356,7 +21193,7 @@ thread_local! {
 }
 /// v7.8 ticket 18: set a favourite in the config (saved atomically).
 fn set_star(path: &Path, key: &str, starred: bool) -> Result<()> {
-    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     if let Some(stars) = migrated_stars(&config) {
         config.favourites = stars;
     }
@@ -21367,7 +21204,7 @@ fn set_star(path: &Path, key: &str, starred: bool) -> Result<()> {
         (None, true) => config.favourites.push(key.to_owned()),
         _ => return Ok(()),
     }
-    mappings::save_config(path, &config).map_err(stage("file I/O"))
+    mappings::save_config(path, &config).map_err(stage(Stage::FileIo))
 }
 /// v7.8 ticket 18: a list whose rows can be starred with F: (label, star key; "" can't be
 /// starred). Starred rows come first with ★; the answer is the row's own index. The cursor
@@ -21550,7 +21387,7 @@ fn favourite_rows(config: &mappings::Config) -> Vec<(String, String)> {
 fn favourites_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let mut cursor = 0;
     loop {
-        let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+        let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
         let actions = favourite_rows(&config);
         let mut rows = actions
             .iter()
@@ -21622,7 +21459,7 @@ fn choose_favourite(
     path: &Path,
     actions: &[(usize, String)],
 ) -> Result<Option<usize>> {
-    let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     let mut catalogue = BTreeMap::new();
     let available = actions
         .iter()
@@ -21654,12 +21491,12 @@ fn choose_favourite(
 /// on its family (and, for Music & Sound, Mouse Actions and Fedora System, on its action);
 /// a slot with no assignment is dropped; profile stars stay. Saved once, atomically.
 fn migrate_stars(path: &Path) -> Result<()> {
-    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     let Some(stars) = migrated_stars(&config) else {
         return Ok(());
     };
     config.favourites = stars;
-    mappings::save_config(path, &config).map_err(stage("file I/O"))
+    mappings::save_config(path, &config).map_err(stage(Stage::FileIo))
 }
 
 fn migrated_stars(config: &mappings::Config) -> Option<Vec<String>> {
@@ -21970,7 +21807,7 @@ fn shortcut_mapping(
             Some(ShortcutInput::Recorded(steps)) if input.press() => {
                 return Mapping::new_action(pad, input, Action::Sequence(steps))
                     .map(Some)
-                    .map_err(stage("validation"));
+                    .map_err(stage(Stage::Validation));
             }
             Some(ShortcutInput::Recorded(steps)) => match steps.as_slice() {
                 [Step::Keys(keys)] => keys.clone(),
@@ -22006,7 +21843,7 @@ fn shortcut_mapping(
         };
         return Mapping::new(pad, &keys.join("+"), behavior)
             .map(Some)
-            .map_err(stage("validation"));
+            .map_err(stage(Stage::Validation));
     }
 }
 
@@ -23121,14 +22958,9 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
     }
 }
 
-/// Configuration failure stages (SPEC: a failure names its stage).
-/// v7.9 ticket 175 (176): "MIDI input" is MIDI's own; a failure there is a loss.
-/// The stages an error names (v7.9 ticket 206: core's list, with "keyboard output").
-use vibeconsole_core::STAGES;
-
 /// Prefixes an error with the stage it came from; one that names a stage keeps it (tickets
 /// 173, 175; v7.9 ticket 206: any stage, the one rule core uses too).
-use vibeconsole_core::staged as stage;
+use vibeconsole_core::{Stage, staged as stage};
 
 /// Action families (indexes into `FAMILIES`) a control can use; others are not offered.
 fn families(input: mappings::Input) -> Vec<usize> {
@@ -23429,7 +23261,7 @@ fn sequence_for_pad(
     path: &Path,
     saved: Option<&crate::actions::Action>,
 ) -> Result<Option<crate::actions::Action>> {
-    let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     if config.sequences.is_empty() && JUMP.with(|jump| jump.borrow().is_none()) {
         return prompt_sequence_action(ui, path, saved);
     }
@@ -23466,7 +23298,7 @@ fn sequence_for_pad(
 /// can't be deleted (the pads are named).
 fn saved_sequences_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     loop {
-        let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+        let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
         let mut rows = config
             .sequences
             .iter()
@@ -23489,11 +23321,11 @@ fn preview_prompt_sequence_delete(
     let names = |action: &Action| matches!(action, Action::SavedSequence(n) if n == name);
     let mut users = mappings::uses_of(config, program, &names);
     let mut next = config.clone();
-    mappings::clear_uses(&mut next, &names).map_err(stage("validation"))?;
+    mappings::clear_uses(&mut next, &names).map_err(stage(Stage::Validation))?;
     let sends = |step: &Step| matches!(step, Step::NextPrompt(n) if n == name);
     users.extend(
         mappings::drop_steps(&mut next, &sends, |m| m.uses_name(program))
-            .map_err(stage("validation"))?,
+            .map_err(stage(Stage::Validation))?,
     );
     next.sequences.retain(|(n, _)| n != name);
     Ok((next, users))
@@ -23503,7 +23335,7 @@ fn preview_prompt_sequence_delete(
 /// `index`, then New sequence.
 fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
     use crate::actions::{Action, Step};
-    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
 
     let result: Result<()> = (|| {
         if index == config.sequences.len() {
@@ -23612,9 +23444,9 @@ fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 if !confirm_delete(ui, path, &config, &names, "sequence", &name, &users)? {
                     return Ok(());
                 }
-                mappings::save_config(path, &next).map_err(stage("config save"))?;
+                mappings::save_config(path, &next).map_err(stage(Stage::ConfigSave))?;
                 if !users.is_empty() {
-                    ui.applied().map_err(stage("controller I/O"))?;
+                    ui.applied().map_err(stage(Stage::ControllerIo))?;
                 }
                 Ok(())
             }
@@ -23679,7 +23511,7 @@ fn prompt_sequence_action(
                 .first()
                 .map(|f| f.to_string())
                 .unwrap_or_default();
-            let dir = crate::actions::prompts_dir_for(path).map_err(stage("file I/O"))?;
+            let dir = crate::actions::prompts_dir_for(path).map_err(stage(Stage::FileIo))?;
             // A prompt of the step's name exists: an edit can go back to it, or into it. A step
             // written only in the sequence (or whose name was taken since) can only be saved
             // as a new prompt, under a name you choose.
@@ -23745,7 +23577,7 @@ fn prompt_sequence_action(
                             std::fs::create_dir_all(&dir)?;
                             crate::actions::write_atomic(&dir.join(&file), text)
                         })()
-                        .map_err(stage("file I/O"))?;
+                        .map_err(stage(Stage::FileIo))?;
                         steps[choice] = saved_step(&steps[choice]);
                     }
                 }
@@ -23774,7 +23606,7 @@ fn new_step(
     if !prompt_name(&name) {
         return Err(format!("validation: {PROMPT_NAME_RULE}").into());
     }
-    let dir = crate::actions::prompts_dir_for(path).map_err(stage("file I/O"))?;
+    let dir = crate::actions::prompts_dir_for(path).map_err(stage(Stage::FileIo))?;
     if dir.join(&name).exists() {
         return Err(format!(
             "validation: a prompt named {name} already exists; add it with Add step"
@@ -23805,7 +23637,7 @@ fn new_step(
             enter,
             text,
         };
-        step.validate().map_err(stage("validation"))?;
+        step.validate().map_err(stage(Stage::Validation))?;
         return Ok(Some(step));
     }
     let step = crate::actions::Action::Prompt {
@@ -23886,7 +23718,7 @@ fn save_new_prompt(
         }
     })();
     let _ = std::fs::remove_file(&scratch);
-    written.map_err(stage("file I/O"))?;
+    written.map_err(stage(Stage::FileIo))?;
     Ok(crate::actions::Action::Prompt {
         file: name.into(),
         target: target.clone(),
@@ -23959,7 +23791,7 @@ fn edit_step(
         Ok(if text == start { String::new() } else { text })
     })();
     let _ = std::fs::remove_file(&scratch);
-    let text = edited.map_err(stage("file I/O"))?;
+    let text = edited.map_err(stage(Stage::FileIo))?;
     if text.is_empty() {
         return Ok(step.clone()); // nothing changed: the step stays as it was
     }
@@ -23969,7 +23801,7 @@ fn edit_step(
         enter,
         text,
     };
-    edited.validate().map_err(stage("validation"))?;
+    edited.validate().map_err(stage(Stage::Validation))?;
     Ok(edited)
 }
 
@@ -24134,7 +23966,7 @@ fn orca_mapping(
         )]),
     };
     Ok(Some(
-        Mapping::new_action(pad, input, action).map_err(stage("validation"))?,
+        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?,
     ))
 }
 /// /configure for Default (`None`) or one app profile's overrides (v7 ticket 12).
@@ -24144,15 +23976,7 @@ fn configure_for(
     current: &mut Vec<Mapping>,
     profile: Option<&str>,
 ) -> Result<()> {
-    let staged = |error: Box<dyn std::error::Error>| {
-        let text = error.to_string();
-        if STAGES.iter().any(|s| text.starts_with(&format!("{s}: "))) {
-            error
-        } else {
-            stage("validation")(error)
-        }
-    };
-    migrate_stars(path).map_err(&staged)?; // v7.8 ticket 18
+    migrate_stars(path).map_err(stage(Stage::Validation))?; // v7.8 ticket 18
     loop {
         let Err(error) = configure_steps(ui, path, current, profile) else {
             return Ok(());
@@ -24162,9 +23986,9 @@ fn configure_for(
         // file untouched, so it's a note and /configure goes on. Anything else (controller,
         // file, process, a stop) is staged and pauses, as before.
         if !text.starts_with("validation: ") {
-            return Err(staged(error));
+            return Err(stage(Stage::Validation)(error));
         }
-        not_saved(ui, &text).map_err(staged)?;
+        not_saved(ui, &text).map_err(stage(Stage::Validation))?;
     }
 }
 
@@ -24220,7 +24044,7 @@ fn saved_list<'a>(
 
 /// v7 ticket 115: name an Xbox program (saved in the config, atomically; blank clears it).
 fn rename_xbox_program(ui: &mut impl Ui, path: &Path) -> Result<()> {
-    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     let names = (1..=mappings::XBOX_PROGRAMS)
         .map(|p| mappings::xbox_program_name(&config, p))
         .collect::<Vec<_>>();
@@ -24249,7 +24073,7 @@ fn learn_on(ui: &mut impl Ui, page: usize) -> Result<Option<Learned>> {
         3 => ui.learn_joystick(),
         _ => ui.learn_button().map(press),
     }
-    .map_err(stage("controller I/O"))
+    .map_err(stage(Stage::ControllerIo))
 }
 
 /// The page a learned control belongs on (v7 ticket 45): an Xbox button is an Xbox button; a
@@ -24479,7 +24303,7 @@ fn piano_refusal(
     current: &[Mapping],
     context: mappings::Context,
 ) -> Result<Option<String>> {
-    let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+    let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     let mut fed = current
         .iter()
         .filter(|m| m.context == context && m.feedback.enabled())
@@ -24725,10 +24549,11 @@ fn assignment_action(
             _ if layer_button => "tap",
             _ => "hold",
         };
-        Mapping::new(pad, mappings::MOUSE_KEYS[row].0, behavior).map_err(stage("validation"))?
+        Mapping::new(pad, mappings::MOUSE_KEYS[row].0, behavior)
+            .map_err(stage(Stage::Validation))?
     } else if family == 20 {
         use crate::actions::Action;
-        let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+        let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
         let saved = saved.map(|m| &m.action);
         let mut rows = strings(&["Hold to talk", "Tell an agent (Wispr Flow)"]);
         if config.dictation == mappings::Dictation::OpenWhispr
@@ -24801,27 +24626,27 @@ fn assignment_action(
             2 => Action::OpenWhisprAssistant,
             _ => Action::HoldToTalk,
         };
-        Mapping::new_action(pad, input, action).map_err(stage("validation"))?
+        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
     } else if family == 21 {
         // v7.9 ticket 36: Answer the waiting agent, the one agents action so far.
         Mapping::new_action(pad, input, crate::actions::Action::Answer)
-            .map_err(stage("validation"))?
+            .map_err(stage(Stage::Validation))?
     } else if family == 22 {
         let Some(action) = password_action(ui, path, saved.map(|m| &m.action))? else {
             return Ok(None);
         };
-        Mapping::new_action(pad, input, action).map_err(stage("validation"))?
+        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
     } else if family == 18 {
         let Some(action) = browser_action(ui, path, saved.map(|m| &m.action))? else {
             return Ok(None);
         };
-        Mapping::new_action(pad, input, action).map_err(stage("validation"))?
+        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
     } else if family == 17 {
         let saved_action = saved.map(|m| &m.action);
         let Some(action) = fedora_system(ui, saved_action, Some(path))? else {
             return Ok(None);
         };
-        Mapping::new_action(pad, input, action).map_err(stage("validation"))?
+        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
     } else if family == 11 {
         if !input.press() {
             return Err("validation: prompt sequences require a pad or piano press".into());
@@ -24830,10 +24655,10 @@ fn assignment_action(
         let Some(action) = sequence_for_pad(ui, path, saved.map(|m| &m.action))? else {
             return Ok(None);
         };
-        Mapping::new_action(pad, input, action).map_err(stage("validation"))?
+        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
     } else if family == 15 {
         // v7.7 ticket 182: one of 3 Agents' tmux agents, by its window.
-        let windows = tmux_rows(&mappings::load_config(path).map_err(stage("file I/O"))?);
+        let windows = tmux_rows(&mappings::load_config(path).map_err(stage(Stage::FileIo))?);
         if windows.is_empty() && JUMP.with(|jump| jump.borrow().is_none()) {
             return Err("validation: no tmux agents in 3 Agents; add one first".into());
         }
@@ -24853,7 +24678,7 @@ fn assignment_action(
             input,
             crate::actions::Action::TmuxJump(windows[index].clone()),
         )
-        .map_err(stage("validation"))?
+        .map_err(stage(Stage::Validation))?
     } else if family == 10 {
         let agents = ui.herdr_agents()?;
         if agents.is_empty() && JUMP.with(|jump| jump.borrow().is_none()) {
@@ -24875,12 +24700,12 @@ fn assignment_action(
             input,
             crate::actions::Action::HerdrFocus(agents[index].clone()),
         )
-        .map_err(stage("validation"))?
+        .map_err(stage(Stage::Validation))?
     } else if family == 9 {
         let Some(action) = t3_action(ui, Some(path))? else {
             return Ok(None);
         };
-        Mapping::new_action(pad, input, action).map_err(stage("validation"))?
+        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
     } else if family == 8 {
         let Some(mapping) = orca_mapping(ui, path, pad, input, Some(path))? else {
             return Ok(None);
@@ -24893,7 +24718,7 @@ fn assignment_action(
         let Some(action) = prompt_action(ui, path, saved.map(|m| &m.action), true)? else {
             return Ok(None);
         };
-        Mapping::new_action(pad, input, action).map_err(stage("validation"))?
+        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
     } else if family == 4 || family == 12 {
         if !input.press() {
             return Err("validation: commands require a pad or piano press".into());
@@ -24901,7 +24726,7 @@ fn assignment_action(
         let Some(action) = command_action(ui, saved.map(|m| &m.action))? else {
             return Ok(None);
         };
-        Mapping::new_action(pad, input, action).map_err(stage("validation"))?
+        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
     } else if family == 5 {
         if !input.press() {
             return Err("validation: sequences require a pad or piano press".into());
@@ -24933,7 +24758,7 @@ fn assignment_action(
         } else {
             Sequence(steps)
         };
-        Mapping::new_action(pad, input, action).map_err(stage("validation"))?
+        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
     } else if family == 19 {
         if !matches!(input, mappings::Input::Knob { .. }) {
             return Err("validation: an agent knob needs an absolute knob".into());
@@ -24941,7 +24766,7 @@ fn assignment_action(
         let Some(action) = agent_knob_menu(ui, path, saved.map(|m| &m.action))? else {
             return Ok(None);
         };
-        Mapping::new_action(pad, input, action).map_err(stage("validation"))?
+        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
     } else if family >= 6 {
         if !matches!(input, mappings::Input::Knob { .. }) {
             return Err("validation: choice and value actions need an absolute knob".into());
@@ -24954,7 +24779,7 @@ fn assignment_action(
         }) else {
             return Ok(None);
         };
-        Mapping::new_action(pad, input, action).map_err(stage("validation"))?
+        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
     } else {
         let Some(action) = action_menu(
             ui,
@@ -24967,7 +24792,7 @@ fn assignment_action(
         else {
             return Ok(None);
         };
-        Mapping::new_action(pad, input, action).map_err(stage("validation"))?
+        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
     };
     Ok(Some(mapping))
 }
@@ -25042,7 +24867,7 @@ fn review_assignment(
         steps.push(Step::FireWhen);
     }
     if let Err(error) = mappings::check_layer_tap(&mapping, &layer_buttons) {
-        not_saved(ui, &stage("validation")(error))?;
+        not_saved(ui, &stage(Stage::Validation)(error))?;
         return Ok(None);
     }
     if copied {
@@ -25117,7 +24942,7 @@ fn review_assignment(
             .is_some(),
             Step::Review => {
                 name_windows(&mut mapping, ui.program().as_ref());
-                let config = mappings::load_config(path).map_err(stage("file I/O"))?;
+                let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
                 let valid = mapping.validate().and_then(|()| {
                     for (_, dir) in mapping.action.commands() {
                         mappings::absolute_directory(dir, &config)?;
@@ -25125,7 +24950,7 @@ fn review_assignment(
                     Ok(())
                 });
                 if let Err(error) = valid {
-                    not_saved(ui, &stage("validation")(error))?;
+                    not_saved(ui, &stage(Stage::Validation)(error))?;
                     if at == 0 {
                         return Ok(None);
                     }
@@ -25363,8 +25188,8 @@ fn configure_steps(
                     };
                     if question(ui, &asked, &strings(&["Cancel", confirm]))? == Some(1) {
                         commit(path, current, pad, pad_context, None, profile)
-                            .map_err(stage("file I/O"))?;
-                        ui.applied().map_err(stage("controller I/O"))?;
+                            .map_err(stage(Stage::FileIo))?;
+                        ui.applied().map_err(stage(Stage::ControllerIo))?;
                     }
                     continue;
                 }
@@ -25394,11 +25219,11 @@ fn configure_steps(
                         mappings::Input::Pad,
                         crate::actions::Action::Nothing,
                     )
-                    .map_err(stage("validation"))?;
+                    .map_err(stage(Stage::Validation))?;
                     silent.context = pad_context; // v7.8 ticket 22: the program it was listed in
                     commit(path, current, pad, pad_context, Some(silent), profile)
-                        .map_err(stage("file I/O"))?;
-                    ui.applied().map_err(stage("controller I/O"))?;
+                        .map_err(stage(Stage::FileIo))?;
+                    ui.applied().map_err(stage(Stage::ControllerIo))?;
                 }
                 continue;
             }
@@ -25416,8 +25241,8 @@ fn configure_steps(
             )? == Some(1)
             {
                 commit(path, current, pad, pad_context, None, profile)
-                    .map_err(stage("file I/O"))?;
-                ui.applied().map_err(stage("controller I/O"))?;
+                    .map_err(stage(Stage::FileIo))?;
+                ui.applied().map_err(stage(Stage::ControllerIo))?;
             }
             continue;
         }
@@ -25674,8 +25499,8 @@ fn configure_steps(
                 continue;
             };
             commit(path, current, pad, mapping.context, Some(mapping), profile)
-                .map_err(stage("file I/O"))?;
-            ui.applied().map_err(stage("controller I/O"))?;
+                .map_err(stage(Stage::FileIo))?;
+            ui.applied().map_err(stage(Stage::ControllerIo))?;
             if finish {
                 return Ok(());
             }
@@ -25686,6 +25511,9 @@ fn configure_steps(
 
 pub fn daemon(path: &Path, current: Vec<Mapping>) -> Result<()> {
     let mut ui = Terminal::open_mode(path, true)?;
+    crash::guarded(&mut ui, |ui| daemon_in(ui, path, current))
+}
+fn daemon_in(ui: &mut Terminal, path: &Path, current: Vec<Mapping>) -> Result<()> {
     let config = mappings::load_config(path)?;
     ui.xbox_program = config.xbox_startup_program;
     ui.idle = config.idle;
@@ -25766,6 +25594,8 @@ pub fn daemon(path: &Path, current: Vec<Mapping>) -> Result<()> {
 /// A tab row that opens a Settings row (v7.7 ticket 150): `SETTING + n` runs [`setting`]
 /// `n`, so the session's dispatch stays one match on a number.
 const SETTING: usize = 100;
+/// v9 ticket 12: what a press would do, with nothing sent.
+const PRACTICE: usize = 26;
 const ADD_BUTTON_DEVICE: usize = SETTING + 19;
 const REMOVE_BUTTON_DEVICE: usize = SETTING + 20;
 const PASSWORDS: usize = SETTING + 21; // v9 ticket 01
@@ -26018,6 +25848,13 @@ const TABS: [(&str, TabRows); 10] = [
                 Some((
                     6,
                     "Inspect an observed Note control in the selected context.",
+                )),
+            ),
+            (
+                "/practice",
+                Some((
+                    PRACTICE,
+                    "List what each press would do; no key is sent and nothing starts.",
                 )),
             ),
             ("Choose", None),
@@ -26446,8 +26283,16 @@ fn quiet_stop(result: Result<()>) -> Result<()> {
 pub fn start(path: &Path, current: Vec<Mapping>, initial: &str) -> Result<()> {
     quiet_stop(session(path, current, initial))
 }
-fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> {
+fn session(path: &Path, current: Vec<Mapping>, initial: &str) -> Result<()> {
     let mut ui = Terminal::open(path)?;
+    crash::guarded(&mut ui, |ui| session_in(ui, path, current, initial))
+}
+fn session_in(
+    ui: &mut Terminal,
+    path: &Path,
+    mut current: Vec<Mapping>,
+    initial: &str,
+) -> Result<()> {
     let config = mappings::load_config(path)?;
     ui.xbox_program = config.xbox_startup_program;
     // v7.7 ticket 149: a saved value this build doesn't know loaded as its default.
@@ -26464,7 +26309,7 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
     }
     ui.use_device(&config, &current)?;
     if initial == "configure" {
-        return configure(&mut ui, path, &mut current);
+        return configure(ui, path, &mut current);
     }
     ui.context_verified = false;
     ui.follow_programs = true;
@@ -26519,7 +26364,7 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
         };
     }
     // v7.7 ticket 155: after updating, where everything went, once.
-    match what_moved_once(&mut ui, path) {
+    match what_moved_once(ui, path) {
         Ok(Some(tab)) => ui.tab = tab,
         Ok(None) => {}
         // v7.9 ticket 315: after, not over, the start's notices (the Xbox lock one shows once).
@@ -26530,7 +26375,7 @@ fn session(path: &Path, mut current: Vec<Mapping>, initial: &str) -> Result<()> 
             )
         }
     }
-    session_loop(&mut ui, path, current)
+    session_loop(ui, path, current)
 }
 
 fn session_loop(ui: &mut Terminal, path: &Path, mut current: Vec<Mapping>) -> Result<()> {
@@ -26613,6 +26458,7 @@ fn dispatch_menu(
             Ok(())
         })(),
         7 => ui.detect(),
+        PRACTICE => ui.practice(None),
         8 => ui.feedback_trial(),
         9 => (|| {
             ui.suspend()?;
@@ -26682,7 +26528,7 @@ fn dispatch_menu(
             match note {
                 Ok(Some(note)) => ui.notice = note,
                 Ok(None) => {}
-                Err(error) => ui.notice = stage("validation")(error).to_string(),
+                Err(error) => ui.notice = stage(Stage::Validation)(error).to_string(),
             }
             Ok(())
         },
@@ -26737,7 +26583,7 @@ fn dispatch_menu(
     };
     let resumes = matches!(
         command,
-        0 | 6 | 7 | 8 | 9 | 14 | 17 | 19 | 20 | 23 | 24 | 25 | SETTING..
+        0 | 6 | 7 | 8 | 9 | 14 | 17 | 19 | 20 | 23 | 24 | 25 | PRACTICE | SETTING..
     );
     // v7.9 ticket 173 (174): what these commands saved is the session's list now, so
     // resuming is a transition, never a stale set; a change by another process isn't
@@ -26747,7 +26593,8 @@ fn dispatch_menu(
         false => Ok(()),
     };
     let result = result.and(followed).and_then(|()| {
-        if ui.context_verified && was_running && resumes {
+        // Paused in the command's screens (View + Menu): it stays paused.
+        if ui.context_verified && was_running && ui.wanted_run && resumes {
             ui.run_mode(&ui.context_mappings(current), false)?;
         } else if command == SETTING + 18 && was_running {
             ui.reload_keyboard()?;
@@ -26774,11 +26621,11 @@ impl Terminal {
         }
         // v7.9 ticket 99: the cause is the stage the error names; MIDI input's is a loss
         // (ticket 175: found by the stage, not the text).
-        let (stage, detail) = vibeconsole_core::split_stage(&error, "validation");
-        let cause = if stage == "MIDI input" {
+        let (stage, detail) = vibeconsole_core::split_stage(&error, Stage::Validation);
+        let cause = if stage == Stage::MidiInput {
             PauseCause::MidiInputLost
         } else {
-            PauseCause::StageFailed(stage.to_string())
+            PauseCause::StageFailed(stage)
         };
         let cleanup = self.pause(cause);
         if self.stop.load(Ordering::Relaxed) {

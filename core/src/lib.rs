@@ -126,49 +126,22 @@ use std::{collections::HashSet, process::Command};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// The stages an error names (`<stage>: …`); a paused session says which failed. v7.9
-/// ticket 206 adds "keyboard output" (the virtual keyboard, not the controller); v9 ticket 01
-/// "password store".
-pub const STAGES: [&str; 8] = [
-    "validation",
-    "controller I/O",
-    "file I/O",
-    "config save",
-    "MIDI input",
-    "keyboard output",
-    "process",
-    passwords::STAGE,
-];
-/// v7.9 ticket 206: an error's text without the stage it names, for a message that says
-/// the stage elsewhere (no "keyboard output: … keyboard output: …").
-pub fn unstaged(error: &impl std::fmt::Display) -> String {
-    split_stage(error, "").1
+thread_local!(static CATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+/// Runs `work` and catches its panic, which is then its caller's error and no crash (v9
+/// ticket 12: the session's panic hook asks [`caught`]).
+pub fn catching<T>(work: impl FnOnce() -> T) -> std::thread::Result<T> {
+    let before = CATCHING.replace(true);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    CATCHING.set(before);
+    result
 }
-/// v7.9 ticket 206: an error's stage (`default` if it names none) and the rest of its text,
-/// so a message wrapping it keeps the inner, more exact stage.
-pub fn split_stage(
-    error: &impl std::fmt::Display,
-    default: &'static str,
-) -> (&'static str, String) {
-    let text = error.to_string();
-    match STAGES.iter().find(|s| text.starts_with(&format!("{s}: "))) {
-        Some(s) => (s, text[s.len() + 2..].to_owned()),
-        None => (default, text),
-    }
+/// This thread's panic is caught by [`catching`].
+pub fn caught() -> bool {
+    CATCHING.get()
 }
-/// v7.9 ticket 206: `name: error`, unless the error already names a stage (an inner, more
-/// exact one is kept). For a module's public functions, so every error they return is staged.
-pub fn staged<E: std::fmt::Display>(
-    name: &'static str,
-) -> impl Fn(E) -> Box<dyn std::error::Error> {
-    move |error| {
-        let text = error.to_string();
-        match STAGES.iter().any(|s| text.starts_with(&format!("{s}: "))) {
-            true => text.into(),
-            false => format!("{name}: {text}").into(),
-        }
-    }
-}
+
+pub mod stage;
+pub use stage::{Stage, split_stage, staged, unstaged};
 
 pub const PAD_CHANNEL: u8 = 10;
 pub const DEVICE: &str = "09e8:1049";
@@ -507,5 +480,5 @@ pub fn input_port_with(
 ) -> Result<String> {
     akai_connected_with(run_lsusb)
         .and_then(|()| probe())
-        .map_err(staged("MIDI input"))
+        .map_err(staged(crate::Stage::MidiInput))
 }
