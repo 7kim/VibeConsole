@@ -28,7 +28,7 @@ Generated from the code (`UPDATE_SKILLS=1 cargo test vibeconsole_skills`). `<US>
 - `answer`: Answer the waiting agent: the Xbox controller answers the tmux agent that needs you most (arrows, A Enter, B Escape, X Shift+Tab, Y next), in its window only
 - `open-vibeconsole`: Open VibeConsole: from the login service, the terminal session in a visible terminal
 - `orca-jump:claude:/tmp`: Jump to an agent in Orca IDE for a folder
-- `t3:chat.new`: Run a T3 Code command
+- `t3:chat.new`: Run a T3 Code command only while T3 Code is focused
 - `herdr-focus:claude`: Focus a herdr agent
 - `tmux-jump:claude`: Bring a tmux agent's window to the front
 - `password:login`: Type the password saved by that name into its allowed windows (`:enter` at the end presses Enter too); the password itself is never in the config

@@ -273,7 +273,7 @@ pub enum Action {
     /// the session when no terminal is attached.
     TmuxJump(String),
     /// v7 ticket 17: a T3 Code command (`chat.new`), pressed with whatever key the user's
-    /// own T3 key file binds it to, read at press time.
+    /// own T3 key file binds it to, read at press time, only while T3 Code is focused (v9 ticket 137).
     T3(String),
     /// v7.9 ticket 25 (mappings v6): from the login service, open the terminal session in a
     /// visible terminal; from a terminal session, say it's already open (the session decides).
@@ -2235,7 +2235,12 @@ impl AppIcons {
 /// v7 ticket 98: whether Orca IDE is the focused app. No app focused is "not Orca"; a desktop
 /// that can't tell is an error ("focused app unavailable"), never a guess.
 pub fn orca_in_front(focused: Result<Option<String>>) -> Result<bool> {
-    Ok(focused?.is_some_and(|id| id.to_lowercase().starts_with("orca-ide")))
+    Ok(not_in_front("Orca", focused)?.is_none())
+}
+/// Why `app` (one of `AGENT_APPS`) gets no keys: it isn't the focused app. None: it is.
+fn not_in_front(app: &str, focused: Result<Option<String>>) -> Result<Option<String>> {
+    let front = focused?.is_some_and(|id| agent_app_id(&id) == Some(app));
+    Ok((!front).then(|| format!("{app} isn't focused; nothing sent")))
 }
 /// v7 ticket 98: Orca's keys, tapped only while Orca is focused (`focused` is the window
 /// extension's answer). `Ok(None)` when they were sent; `Ok(Some(why))` when nothing was.
@@ -2245,8 +2250,8 @@ fn orca_keys(
     cancelled: &dyn Fn() -> bool,
     tap: &dyn Fn(Vec<crate::key::Key>) -> Result<()>,
 ) -> Result<Option<String>> {
-    if !orca_in_front(focused)? {
-        return Ok(Some("Orca isn't focused; nothing sent".into()));
+    if let Some(why) = not_in_front("Orca", focused)? {
+        return Ok(Some(why));
     }
     run_sequence(steps, cancelled, |step| match step {
         Step::Wait(ms) => wait(Duration::from_millis(u64::from(*ms)), cancelled),
@@ -2258,12 +2263,36 @@ fn orca_keys(
     })?;
     Ok(None)
 }
+/// v9 ticket 137: `command`'s key from T3 Code's own key file, tapped only while T3 Code is
+/// focused. `Ok(Ok(done))` when it was sent; `Ok(Err(why))` when T3 Code isn't in front.
+fn t3_press(
+    command: &str,
+    tap: &dyn Fn(Vec<crate::key::Key>) -> Result<()>,
+) -> Result<std::result::Result<String, String>> {
+    let file = t3_key_file()?;
+    let json = std::fs::read_to_string(&file)
+        .map_err(|e| format!("T3 key file {}: {e}", file.display()))?;
+    let keys = t3_keys(&json, command)?;
+    let codes = keys
+        .iter()
+        .map(|k| crate::keyboard::key_code(k))
+        .collect::<Result<_>>()?;
+    // Asked last, just before the tap.
+    if let Some(why) = not_in_front("T3 Code", focused_app(gdbus_output))? {
+        return Ok(Err(why));
+    }
+    tap(codes)?;
+    Ok(Ok(format!("T3 Code: {command} ({})", keys.join("+"))))
+}
 /// The agent apps offered first among launchers (v7 ticket 48).
 pub const AGENT_APPS: [&str; 3] = ["Orca", "T3 Code", "herdr"];
 /// Which agent app an installed entry path launches, matched by desktop ID, never by Name:
 /// GNOME's screen reader is also called "Orca" (`orca.desktop`).
 pub fn agent_app(path: &str) -> Option<&'static str> {
-    let id = desktop_id(path)?.to_lowercase();
+    agent_app_id(&desktop_id(path)?)
+}
+fn agent_app_id(id: &str) -> Option<&'static str> {
+    let id = id.to_lowercase();
     if id.starts_with("orca-ide") {
         Some("Orca")
     } else if id.starts_with("com.t3tools.t3code") || id.contains("t3_code") {
@@ -2485,6 +2514,10 @@ pub fn gdbus_output(argv: &[String]) -> Result<String> {
 }
 
 pub fn t3_key_file() -> Result<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = crate::stand_in() {
+        return Ok(root.join("t3-keybindings.json"));
+    }
     let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
     Ok(Path::new(&home).join(".t3/userdata/keybindings.json"))
 }
@@ -4556,6 +4589,10 @@ fn perform(
                     .iter()
                     .map(|k| crate::keyboard::key_code(k))
                     .collect::<Result<_>>()?),
+                // Not sent: stop here, or the next steps' keys would go to another window.
+                Step::Do(Action::T3(command)) => {
+                    t3_press(command, tap)?.map(drop).map_err(Into::into)
+                }
                 Step::Do(action) => perform(action, None, cancelled, tap).map(drop),
                 // The session expands these before a sequence reaches the worker.
                 Step::Run(_) | Step::NextPrompt(_) => {
@@ -4657,22 +4694,7 @@ fn perform(
             || launch(path, &cancelled),
         ),
         Action::AppQuit(path) => app_quit(path, |args| command("gdbus", args, &cancelled)),
-        Action::T3(command) => {
-            let keys = t3_keys(
-                &std::fs::read_to_string(t3_key_file()?).map_err(|e| {
-                    format!(
-                        "T3 key file {}: {e}",
-                        t3_key_file().unwrap_or_default().display()
-                    )
-                })?,
-                command,
-            )?;
-            tap(keys
-                .iter()
-                .map(|k| crate::keyboard::key_code(k))
-                .collect::<Result<_>>()?)?;
-            Ok(format!("T3 Code: {command} ({})", keys.join("+")))
-        }
+        Action::T3(command) => t3_press(command, tap).map(|sent| sent.unwrap_or_else(|why| why)),
         Action::HerdrFocus(name) => {
             command(
                 "herdr",
@@ -4882,7 +4904,10 @@ pub const ACTION_FORMS: [(&str, &str); 30] = [
         "orca-jump:claude:/tmp",
         "Jump to an agent in Orca IDE for a folder",
     ),
-    ("t3:chat.new", "Run a T3 Code command"),
+    (
+        "t3:chat.new",
+        "Run a T3 Code command only while T3 Code is focused",
+    ),
     ("herdr-focus:claude", "Focus a herdr agent"),
     (
         "tmux-jump:claude",
@@ -5612,6 +5637,64 @@ mod tests {
         let action = Action::T3("chat.new".into());
         assert_eq!(Action::parse(&action.encode()).unwrap(), action);
         assert!(Action::parse("t3:chat.new; rm").is_err());
+    }
+
+    /// v9 ticket 137: a T3 Code button, fired as a pad fires it, taps its key only while T3
+    /// Code is in front; alone or as a sequence step, it says why nothing was sent, and the
+    /// steps after it never reach the other window.
+    #[test]
+    fn t3_keys_are_sent_only_while_t3_code_is_focused() {
+        use crate::key::Key as K;
+        let (root, stand_in) = stand_in_desktop("t3-front");
+        let file = r#"[{"key":"mod+n","command":"chat.new"}]"#;
+        fs::write(t3_key_file().unwrap(), file).unwrap();
+        let alone = Action::T3("chat.new".into());
+        let sequence = Action::Sequence(vec![
+            Step::Do(alone.clone()),
+            Step::Keys(vec!["Enter".into()]),
+        ]);
+        let press = |action: &Action, gdbus: &str| {
+            fs::write(root.join("bin/gdbus"), gdbus).unwrap();
+            let taps = std::cell::RefCell::new(Vec::new());
+            let said = perform(action, None, &|| false, &|keys| {
+                taps.borrow_mut().push(keys);
+                Ok(())
+            });
+            (said.map_err(|e| e.to_string()), taps.into_inner())
+        };
+        let chat_new = vec![K::KEY_LEFTCTRL, K::KEY_N];
+        for id in [
+            "com.t3tools.T3Code.desktop",
+            "appimagekit_99c9-T3_Code__Nightly_.desktop",
+        ] {
+            let front = format!("echo \"('{id}',)\"");
+            let (said, taps) = press(&alone, &front);
+            assert_eq!(said.unwrap(), "T3 Code: chat.new (Ctrl+N)", "{id}");
+            assert_eq!(taps, std::slice::from_ref(&chat_new), "{id}");
+            let (said, taps) = press(&sequence, &front);
+            assert_eq!(said.unwrap(), "Sequence finished (2 steps)", "{id}");
+            assert_eq!(taps, [chat_new.clone(), vec![K::KEY_ENTER]], "{id}");
+        }
+        let away = "T3 Code isn't focused; nothing sent";
+        for (gdbus, why) in [
+            ("echo \"('org.gnome.TextEditor.desktop',)\"", away),
+            ("echo \"('orca-ide.desktop',)\"", away),
+            ("echo \"('',)\"", away),
+            ("echo no extension >&2; exit 1", "focused app unavailable"),
+            ("echo garbage", "focused app unavailable"),
+        ] {
+            let (said, taps) = press(&alone, gdbus);
+            let said = said.unwrap_or_else(|e| e);
+            assert!(said.starts_with(why), "{gdbus}: {said}");
+            assert!(taps.is_empty(), "{gdbus}: {taps:?}");
+            let (said, taps) = press(&sequence, gdbus);
+            let said = said.unwrap_err();
+            assert!(said.starts_with("step 1 (") && said.contains(why), "{said}");
+            assert!(taps.is_empty(), "{gdbus}: {taps:?}");
+        }
+        assert_eq!(fs::read_to_string(t3_key_file().unwrap()).unwrap(), file);
+        drop(stand_in);
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// v7 ticket 15: "jump to agent" finds the handle at press time from Orca's list (only
