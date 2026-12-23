@@ -335,6 +335,14 @@ impl Terminal {
         let Some((name, enter)) = self.passwords.want.clone() else {
             return;
         };
+        // v9 ticket 117: GNOME ignores a press of a key that is already down on another
+        // keyboard, so the password waits until the picked keys are up.
+        if self.passwords.answer.is_some() && self.picked.borrow().any_down() {
+            if now >= self.passwords.pressed_at + PIN_WAIT {
+                self.password_refused(&name, &"validation: a mapped keyboard key stayed down");
+            }
+            return;
+        }
         if let Some(answer) = &self.passwords.answer {
             match answer.try_recv() {
                 Ok(Answer::Ready(Ok(()))) => self.passwords.answer = None,
@@ -412,6 +420,10 @@ impl Terminal {
         if let Err(error) = self.release(false) {
             let says = format!("Saved password {name}: nothing typed");
             return self.password_output_failed(&says, &error);
+        }
+        // v9 ticket 117: a key picked on the user's own keyboard would be missing from it.
+        if let Some(Err(error)) = self.output.as_mut().map(|o| o.clear_way()) {
+            return self.password_refused(name, &error);
         }
         // Again, just before the first key.
         if let Err(error) = self.password_window(name) {

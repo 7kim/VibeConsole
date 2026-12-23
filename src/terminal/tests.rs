@@ -24607,7 +24607,7 @@ fn picked_keyboard_keys_fire_and_go_back_to_the_desktop_on_pause_and_when_lost()
     // Whether the key is down, as the keyboard itself says.
     let held = std::rc::Rc::new(std::cell::Cell::new(true));
     let keyboard = std::rc::Rc::clone(&held);
-    ui.catch_keys = Box::new(move |keys| {
+    ui.picked.borrow_mut().catch = Box::new(move |keys| {
         let (ours, theirs) = UnixStream::pair().unwrap();
         extension.borrow_mut().push((keys.to_vec(), theirs));
         let keyboard = std::rc::Rc::clone(&keyboard);
@@ -24668,7 +24668,7 @@ fn picked_keyboard_keys_fire_and_go_back_to_the_desktop_on_pause_and_when_lost()
     assert_eq!(shifts(&ui), 3);
     asked.borrow_mut().clear();
     ui.poll_keyboard_keys().unwrap();
-    assert!(shift_up(&ui) && ui.wanted_run && ui.caught.is_none());
+    assert!(shift_up(&ui) && ui.wanted_run && ui.picked.borrow().caught.is_none());
     ui.poll_keyboard_keys().unwrap();
     assert!(asked.borrow().is_empty(), "not asked again at once");
     ui.catch_at = None; // two seconds later
@@ -24683,7 +24683,7 @@ fn picked_keyboard_keys_fire_and_go_back_to_the_desktop_on_pause_and_when_lost()
     // Without the extension the session runs on and says why, once.
     ui.wanted_run = true;
     ui.suspended = false;
-    ui.catch_keys = Box::new(|_| {
+    ui.picked.borrow_mut().catch = Box::new(|_| {
         std::thread::sleep(Duration::from_millis(300)); // GNOME Shell answers slowly
         Err("the window extension isn't running".into())
     });
@@ -24701,17 +24701,17 @@ fn picked_keyboard_keys_fire_and_go_back_to_the_desktop_on_pause_and_when_lost()
     ui.catch_at = None;
     let (ours, _extension) = UnixStream::pair().unwrap();
     let mut ours = Some(ours);
-    ui.catch_keys = Box::new(move |keys| {
+    ui.picked.borrow_mut().catch = Box::new(move |keys| {
         let ours = ours.take().ok_or("the window extension isn't running")?;
         crate::keyboard_keys::Caught::new(keys, keys, ours, Box::new(|_, _| false))
     });
     ui.poll_keyboard_keys().unwrap();
     assert!(
-        ui.caught.is_some() && ui.notice.is_empty(),
+        ui.picked.borrow().caught.is_some() && ui.notice.is_empty(),
         "caught again: {}",
         ui.notice
     );
-    ui.caught = None;
+    ui.picked.borrow_mut().let_go();
     ui.catch_at = None;
     ui.poll_keyboard_keys().unwrap();
     ui.notice.clear();
@@ -24734,6 +24734,154 @@ fn picked_keyboard_keys_fire_and_go_back_to_the_desktop_on_pause_and_when_lost()
     assert!(
         ui.notice.contains("isn't running"),
         "asked for: {}",
+        ui.notice
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 117: GNOME catches a picked key whichever keyboard sends it, so what VibeConsole
+/// types itself takes that key out of the catch first, and puts it back once it is let go.
+#[test]
+fn keys_vibeconsole_types_get_past_the_keys_picked_on_the_keyboard() {
+    use evdev::KeyCode;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use vibeconsole_core::button_devices::KEYBOARD;
+
+    let (dir, mut ui, _, [.., shift]) = configure_session("typed-past-picked");
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    let nine = Control::key(KEYBOARD, KeyCode::KEY_9.0);
+    let zero = Control::key(KEYBOARD, KeyCode::KEY_0.0);
+    (config.mappings).retain(|m| m.control != shift);
+    (config.mappings).extend([
+        Mapping::new(shift, "0", "hold").unwrap(),
+        Mapping::new(nine, "Shift", "hold").unwrap(),
+        Mapping::new(zero, "A", "tap").unwrap(),
+    ]);
+    mappings::save_config(&ui.path, &config).unwrap();
+    ui.context_verified = true;
+    ui.picked_keys = mappings::picked_keys(&config);
+    ui.run_mappings = ui.context_mappings(&config.mappings);
+    ui.reload_keyboard().unwrap();
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(Vec<u16>, UnixStream)>::new()));
+    let extension = std::rc::Rc::clone(&asked);
+    let answers = std::rc::Rc::new(std::cell::Cell::new(true));
+    let answering = std::rc::Rc::clone(&answers);
+    ui.picked.borrow_mut().catch = Box::new(move |keys| {
+        if !answering.get() {
+            return Err("the desktop didn't answer".into());
+        }
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        if let Some((caught, before)) = extension.borrow_mut().last_mut() {
+            // The user's 9, pressed just before the extension let go of the last catch.
+            if keys == [KeyCode::KEY_9.0] && caught.len() == 2 {
+                before.write_all(b"10 -\n").unwrap();
+            }
+            before.shutdown(std::net::Shutdown::Both).unwrap();
+        }
+        theirs.set_nonblocking(true).unwrap();
+        extension.borrow_mut().push((keys.to_vec(), theirs));
+        crate::keyboard_keys::Caught::new(keys, keys, ours, Box::new(|_, _| true))
+    });
+    let last = || asked.borrow().last().unwrap().0.clone();
+    let typed = |ui: &Terminal, key| {
+        (ui.output.as_ref().unwrap().recorded.iter())
+            .filter(|(k, _)| *k == key)
+            .map(|(_, down)| *down)
+            .collect::<Vec<_>>()
+    };
+    let later = |ui: &mut Terminal| {
+        for (_, at) in &mut ui.picked.borrow_mut().freed {
+            *at -= Duration::from_secs(1);
+        }
+    };
+
+    ui.poll_keyboard_keys().unwrap();
+    assert_eq!(last(), [10, 11]);
+    ui.handle_events(vec![Event::Press(shift)]).unwrap();
+    assert_eq!(
+        last(),
+        [10],
+        "0 is given back before it is pressed, 9 isn't"
+    );
+    assert_eq!(typed(&ui, KeyCode::KEY_0), [true]);
+    ui.poll_keyboard_keys().unwrap();
+    assert_eq!(shifts(&ui), 1, "the user's 9 just before it isn't lost");
+    later(&mut ui);
+    ui.poll_keyboard_keys().unwrap();
+    assert_eq!(last(), [10], "not caught again while VibeConsole holds it");
+    ui.output.as_mut().unwrap().tap(&[KeyCode::KEY_9]).unwrap();
+    assert_eq!(last(), [0u16; 0]);
+    later(&mut ui);
+    ui.poll_keyboard_keys().unwrap();
+    assert_eq!(
+        last(),
+        [10],
+        "the held 0 doesn't keep 9 from being caught again"
+    );
+    ui.handle_events(vec![Event::Release(shift, crate::ReleaseType::NoteOff)])
+        .unwrap();
+    assert_eq!(typed(&ui, KeyCode::KEY_0), [true, false]);
+    ui.poll_keyboard_keys().unwrap();
+    assert_eq!(last(), [10, 11], "then the keyboard's 0 is caught again");
+    assert_eq!(shifts(&ui), 1, "the held 9 stays held, once");
+
+    // Pressed twice at once: asked for only once, and caught again only after a moment.
+    let before = asked.borrow().len();
+    for _ in 0..2 {
+        ui.handle_events(vec![Event::Press(shift)]).unwrap();
+        ui.handle_events(vec![Event::Release(shift, crate::ReleaseType::NoteOff)])
+            .unwrap();
+        ui.poll_keyboard_keys().unwrap();
+    }
+    assert_eq!(asked.borrow().len(), before + 1);
+
+    // A pause lets go of the held key and gives every picked key back.
+    ui.handle_events(vec![Event::Press(shift)]).unwrap();
+    ui.pause(PauseCause::PauseCommand).unwrap();
+    assert_eq!(typed(&ui, KeyCode::KEY_0).last(), Some(&false));
+    assert!(ui.picked.borrow().caught.is_none());
+
+    // The desktop doesn't answer: a button's key is still sent, and the session runs on.
+    ui.wanted_run = true;
+    ui.suspended = false;
+    ui.output.as_mut().unwrap().keyboard.resume();
+    ui.catch_at = None;
+    ui.poll_keyboard_keys().unwrap();
+    assert_eq!(last(), [10, 11]);
+    ui.handle_events(vec![Event::Release(shift, crate::ReleaseType::NoteOff)])
+        .unwrap();
+    let user = &mut asked
+        .borrow_mut()
+        .last_mut()
+        .unwrap()
+        .1
+        .try_clone()
+        .unwrap();
+    user.write_all(b"10 -\n").unwrap();
+    ui.poll_keyboard_keys().unwrap();
+    ui.notice.clear();
+    answers.set(false);
+    let sent = typed(&ui, KeyCode::KEY_0).len();
+    ui.handle_events(vec![Event::Press(shift)]).unwrap();
+    assert_eq!(typed(&ui, KeyCode::KEY_0).len(), sent + 1);
+    let shift_up = (evdev::KeyCode::KEY_LEFTSHIFT, false);
+    ui.poll_keyboard_keys().unwrap();
+    assert!(ui.wanted_run && ui.picked.borrow().caught.is_none());
+    assert_eq!(
+        typed(&ui, KeyCode::KEY_0).last(),
+        Some(&true),
+        "the button is still down, so its key is too"
+    );
+    assert_eq!(
+        ui.output.as_ref().unwrap().recorded.last(),
+        Some(&shift_up),
+        "what the keyboard's 9 held is let go"
+    );
+    ui.poll_keyboard_keys().unwrap();
+    assert!(
+        ui.notice.is_empty(),
+        "asked again only later: {}",
         ui.notice
     );
     std::fs::remove_dir_all(dir).unwrap();
@@ -33975,6 +34123,69 @@ fn until_notice(ui: &mut Terminal, text: &str) {
 }
 fn recorded(ui: &Terminal) -> usize {
     ui.output.as_ref().unwrap().recorded.len()
+}
+
+/// v9 ticket 117: a saved password holding a key picked on the user's own keyboard arrives
+/// whole; when the desktop doesn't give that key back, none of it is typed.
+#[test]
+fn a_saved_password_holding_a_picked_key_is_typed_whole_or_not_at_all() {
+    use std::os::unix::net::UnixStream;
+    let (dir, mut ui, _clock) = password_session("password-picked");
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    // 7 is in the password; 9 isn't, and what the desktop is asked mustn't say so.
+    for code in [evdev::KeyCode::KEY_7.0, evdev::KeyCode::KEY_9.0] {
+        let key = Control::key(vibeconsole_core::button_devices::KEYBOARD, code);
+        (config.mappings).push(Mapping::new(key, "F6", "tap").unwrap());
+    }
+    mappings::save_config(&ui.path, &config).unwrap();
+    ui.context_verified = true;
+    ui.picked_keys = mappings::picked_keys(&config);
+    ui.run_mappings = ui.context_mappings(&config.mappings);
+    ui.reload_keyboard().unwrap();
+    // What the desktop catches now; None: it doesn't answer.
+    let caught = std::rc::Rc::new(std::cell::RefCell::new(Some(Vec::new())));
+    let desktop = std::rc::Rc::clone(&caught);
+    let ends = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let extension = std::rc::Rc::clone(&ends);
+    let held = std::rc::Rc::new(std::cell::Cell::new(false));
+    let is_held = std::rc::Rc::clone(&held);
+    ui.picked.borrow_mut().catch = Box::new(move |keys| {
+        let is_held = std::rc::Rc::clone(&is_held);
+        let mut caught = desktop.borrow_mut();
+        *caught.as_mut().ok_or("the desktop didn't answer")? = keys.to_vec();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        extension.borrow_mut().push(theirs);
+        crate::keyboard_keys::Caught::new(keys, keys, ours, Box::new(move |_, _| is_held.get()))
+    });
+    ui.poll_keyboard_keys().unwrap();
+    assert_eq!(*caught.borrow(), Some(vec![8, 10]));
+
+    let before = recorded(&ui);
+    press_login(&mut ui);
+    xbox_taps(&mut ui, &[0, 1, 2, 3, 0, 1]);
+    until_notice(&mut ui, "Saved password login: typed");
+    assert_eq!(typed_text(&ui, before), format!("{TEST_PASSWORD}\n"));
+    assert_eq!(*caught.borrow(), Some(vec![]), "all were given back first");
+    for (_, at) in &mut ui.picked.borrow_mut().freed {
+        *at -= Duration::from_secs(1);
+    }
+    ui.tick().unwrap();
+    assert_eq!(
+        *caught.borrow(),
+        Some(vec![8, 10]),
+        "and is caught again after"
+    );
+
+    *caught.borrow_mut() = None;
+    let before = recorded(&ui);
+    press_login(&mut ui);
+    until_notice(
+        &mut ui,
+        "nothing typed: keyboard output: the desktop didn't answer",
+    );
+    assert_eq!(recorded(&ui), before);
+    assert!(ui.wanted_run && !ui.suspended, "the session runs on");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// The PIN comes first, its presses fire nothing and show nowhere, then one press is enough

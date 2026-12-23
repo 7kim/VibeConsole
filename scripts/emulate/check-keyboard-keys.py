@@ -52,7 +52,8 @@ class Heard:
 
     def __init__(self, name, argv, root, **env):
         self.path = root / f"{name}.log"
-        self.child = subprocess.Popen(argv, stdout=self.path.open("wb"), stderr=subprocess.STDOUT,
+        self.child = subprocess.Popen(argv, stdin=subprocess.PIPE, text=True,
+                                      stdout=self.path.open("wb"), stderr=subprocess.STDOUT,
                                       env={**os.environ, **env})
         self.seen = 0
 
@@ -170,6 +171,29 @@ def session(root, binary):
     tap(KP7)
     same("let go with Shift down, it still arrives the next time", (ours.new(), window.new()),
          (["71 down", "71 up"], []))
+    # v9 ticket 117: a caught key never reaches the window, whichever keyboard sends it, so
+    # VibeConsole takes it out of the catch before it presses it, and puts it back after.
+    def ask(keys):
+        ours.child.stdin.write(f"{keys}\n")
+        ours.child.stdin.flush()
+        ours.wait(f"ASKED {keys}\n")
+
+    ask("2 67")
+    for code in (KP7, B, KP7, KP7):
+        tap(code)
+    same("a key given back is typed, in order, once each, and fires nothing", (window.new(), ours.new()),
+         ([f"{code} {way}" for code in (KP7, B, KP7, KP7) for way in ("down", "up")], []))
+    tap(ONE)
+    same("the other picked keys stay caught", (ours.new(), window.new()), (["2 down", "2 up"], []))
+    key(KP7, True)
+    time.sleep(0.05)
+    ask("2 67 71")
+    key(KP7, False)
+    time.sleep(0.2)
+    same("let go after it is caught again, the window still gets the release", (window.new(), ours.new()),
+         (["71 down", "71 up"], []))
+    tap(KP7)
+    same("and then it is caught as before", (ours.new(), window.new()), (["71 down", "71 up"], []))
     try:
         call("org.vibeconsole.Windows", "/org/vibeconsole/Windows", "org.vibeconsole.Windows",
              "CatchKeys", GLib.Variant("(aus)", ([28], f"{os.environ['XDG_RUNTIME_DIR']}/vibeconsole/x")))

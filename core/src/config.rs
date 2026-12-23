@@ -2171,16 +2171,10 @@ mod tests {
         let preset = from_preset(&preset_text(&loaded).unwrap()).unwrap();
         assert!(preset.mappings.is_empty(), "this keyboard's keys stay here");
 
-        // Refused, and the saved file stays: a key the user can't do without, and a pad that
-        // sends a picked key (the desktop would swallow it).
+        // Refused, and the saved file stays: a key the user can't do without.
         for (control, keys, why) in [
             (key(1), "Ctrl+V", "menus need Esc"),
             (key(42), "Ctrl+V", "Shift"),
-            (
-                Control::from_note(10, 36).unwrap(),
-                "F9",
-                "picked on your keyboard",
-            ),
         ] {
             let mut bad = loaded.clone();
             bad.mappings
@@ -2188,36 +2182,38 @@ mod tests {
             let error = mappings::save_config(&path, &bad).unwrap_err().to_string();
             assert!(error.contains(why), "{error}");
         }
-        // The same for every other way of sending it: a step, a saved step sequence, Hold to
-        // talk and a media key. With Ctrl it arrives, so that stays allowed.
-        use crate::actions::{Action, Media, Step};
-        let pad = Control::from_note(10, 36).unwrap();
-        let with = |action: Action| {
-            let mut config = loaded.clone();
-            let mut mapping = Mapping::new(pad, "Ctrl+V", "tap").unwrap();
-            mapping.behavior = mappings::Behavior::Trigger;
-            mapping.action = action;
-            mapping.keys.clear();
-            config.mappings.push(mapping);
-            config
-        };
-        let f9 = || vec![Step::Keys(vec!["F9".into()])];
-        let mut saved_steps = loaded.clone();
-        saved_steps.step_sequences = vec![("jump".into(), f9())];
-        let mut flow = loaded.clone();
-        flow.flow_shortcut = vec!["F9".into()];
-        let mut media = with(Action::Media(Media::PlayPause));
-        (media.mappings).push(Mapping::new(key(164), "Ctrl+V", "tap").unwrap());
-        for bad in [with(Action::Sequence(f9())), saved_steps, flow, media] {
-            let error = mappings::save_config(&path, &bad).unwrap_err().to_string();
-            assert!(error.contains("picked on your keyboard"), "{error}");
-        }
-        let ctrl = Step::Keys(vec!["Ctrl".into(), "F9".into()]);
-        mappings::serialize_config(&with(Action::Sequence(vec![ctrl]))).unwrap();
         assert_eq!(
             fs::read_to_string(dir.join("mappings.json")).unwrap(),
             saved
         );
+        // v9 ticket 117: a pad may send a picked key, on its own or as a step.
+        use crate::actions::{Action, Step};
+        let pad = Control::from_note(10, 36).unwrap();
+        let mut sends = loaded.clone();
+        (sends.mappings).push(Mapping::new(pad, "F9", "hold").unwrap());
+        let other = Control::from_note(10, 37).unwrap();
+        let mut steps = Mapping::new(other, "F9", "tap").unwrap();
+        steps.behavior = mappings::Behavior::Trigger;
+        steps.action = Action::Sequence(vec![Step::Keys(vec!["F9".into()])]);
+        steps.keys.clear();
+        sends.mappings.push(steps);
+        mappings::save_config(&path, &sends).unwrap();
+        let saved = mappings::load_config(&path).unwrap();
+        assert!(sends.mappings.iter().all(|m| saved.mappings.contains(m)));
+        // But not F9 itself: it is still down then, and the desktop ignores a second press.
+        let mut itself = sends.clone();
+        (itself.mappings).push(Mapping::new(f9, "F9", "tap").unwrap());
+        let mut by_name = sends;
+        by_name.step_sequences = vec![("jump".into(), vec![Step::Keys(vec!["F9".into()])])];
+        let mut runs = Mapping::new(f9, "F8", "tap").unwrap();
+        runs.behavior = mappings::Behavior::Trigger;
+        runs.action = Action::Sequence(vec![Step::Run("jump".into())]);
+        runs.keys.clear();
+        by_name.mappings.push(runs);
+        for bad in [itself, by_name] {
+            let error = mappings::save_config(&path, &bad).unwrap_err().to_string();
+            assert!(error.contains("sends F9 while you hold F9"), "{error}");
+        }
 
         // Removing a button device leaves the keyboard's keys where they are.
         let mut fewer = loaded.clone();

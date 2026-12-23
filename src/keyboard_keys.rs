@@ -4,10 +4,12 @@
 //! Shift is down by then, and a held key would stick. The extension lets go when the socket closes: on pause, quit
 //! and error, and also when VibeConsole crashes.
 use crate::Result;
+use evdev::KeyCode;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::{Duration, Instant};
 
 /// The picked keys being caught. Dropping it gives them back.
 pub struct Caught {
@@ -16,6 +18,8 @@ pub struct Caught {
     pub refused: Vec<u16>,
     stream: UnixStream,
     pending: Vec<u8>,
+    /// The presses read and not yet drained, each with its input device.
+    pressed: Vec<(u16, String)>,
     /// The keys down, with the input device each was pressed on.
     down: HashMap<u16, String>,
     /// Whether a key is down on an input device now; a device that can't be read has none
@@ -58,37 +62,58 @@ impl Caught {
                 .collect(),
             stream,
             pending: Vec::new(),
+            pressed: Vec::new(),
             down: HashMap::new(),
             is_down,
         })
     }
 
-    /// The presses and releases since the last call, as (key code, down). None: the extension
-    /// let go (the screen locked, it was turned off, or GNOME Shell stopped).
-    pub fn drain(&mut self) -> Result<Option<Vec<(u16, bool)>>> {
+    /// Reads what the extension sent; false: it let go.
+    fn read(&mut self) -> Result<bool> {
         let mut buffer = [0; 4096];
+        let mut open = true;
         // Bounded, so a flood can't hold the session's loop.
         for _ in 0..16 {
             match self.stream.read(&mut buffer) {
-                Ok(0) => return Ok(None),
+                Ok(0) => {
+                    open = false;
+                    break;
+                }
                 Ok(n) => self.pending.extend(&buffer[..n]),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) if e.kind() == ErrorKind::ConnectionReset => return Ok(None),
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => {
+                    open = false;
+                    break;
+                }
                 Err(e) => return Err(e.into()),
             }
         }
         let whole = (self.pending.iter().rposition(|b| *b == b'\n')).map_or(0, |i| i + 1);
-        let mut keys = Vec::new();
         for line in String::from_utf8(self.pending.drain(..whole).collect())?.lines() {
             let (key, node) = event(line)
                 .filter(|(key, _)| self.asked.contains(key))
                 .ok_or_else(|| format!("unexpected line from the window extension: {line:?}"))?;
             // A key VibeConsole sends itself never fires a picked key.
-            if vibeconsole_core::button_devices::own_output(node) {
-                continue;
+            if !vibeconsole_core::button_devices::own_output(node) {
+                self.pressed.push((key, node.into()));
             }
-            if self.down.insert(key, node.into()).is_some() {
+        }
+        if self.pending.len() > 4096 {
+            return Err("unexpected data from the window extension".into());
+        }
+        Ok(open)
+    }
+
+    /// The presses and releases since the last call, as (key code, down). None: the extension
+    /// let go (the screen locked, it was turned off, or GNOME Shell stopped).
+    pub fn drain(&mut self) -> Result<Option<Vec<(u16, bool)>>> {
+        if !self.read()? {
+            return Ok(None);
+        }
+        let mut keys = Vec::new();
+        for (key, node) in self.pressed.drain(..) {
+            if self.down.insert(key, node).is_some() {
                 keys.push((key, false)); // let go and pressed again since the last call
             }
             keys.push((key, true));
@@ -100,10 +125,135 @@ impl Caught {
             }
             down
         });
-        if self.pending.len() > 4096 {
-            return Err("unexpected data from the window extension".into());
-        }
         Ok(Some(keys))
+    }
+
+    /// The extension let go of this catch and made `new`: goes on with it. Presses it sent
+    /// before that and the keys still down are kept, so none is lost or sticks.
+    fn take_over(&mut self, new: Self) -> Result<()> {
+        self.read()?;
+        self.asked = new.asked;
+        self.refused = new.refused;
+        self.stream = new.stream;
+        self.pending.clear();
+        Ok(())
+    }
+}
+
+/// How long after VibeConsole pressed a picked key itself that key is caught again: GNOME must
+/// have handled the press by then.
+const CATCH_AGAIN: Duration = Duration::from_millis(250);
+
+/// The catch, shared by the session and its keyboard output (v9 ticket 117): the desktop
+/// catches a picked key whichever keyboard sends it, VibeConsole's own too. So VibeConsole takes
+/// a key out of the catch before pressing it itself, and catches it again after.
+pub struct Picked {
+    pub catch: Catch,
+    pub caught: Option<Caught>,
+    /// The keys taken out of the catch, each with when VibeConsole last pressed it.
+    pub freed: Vec<(u16, Instant)>,
+    /// A catch VibeConsole let go because the desktop didn't answer.
+    lost: Option<Lost>,
+}
+
+/// The keys that were down, for the session to release, and how long until the next try.
+pub struct Lost {
+    pub down: Vec<u16>,
+    pub wait: Duration,
+}
+
+/// The slower GNOME Shell answers, the longer until it is asked again.
+pub fn next_try(asked: Instant) -> Duration {
+    Duration::from_secs(2).max(asked.elapsed() * 10)
+}
+
+impl Picked {
+    pub fn new(catch: Catch) -> Self {
+        Self {
+            catch,
+            caught: None,
+            freed: Vec::new(),
+            lost: None,
+        }
+    }
+
+    /// The desktop gets every key back. Whether any was caught.
+    pub fn let_go(&mut self) -> bool {
+        self.freed.clear();
+        let lost = self.lost.take().is_some();
+        self.caught.take().is_some() || lost
+    }
+
+    pub fn take_lost(&mut self) -> Option<Lost> {
+        self.lost.take()
+    }
+
+    /// Whether a picked key is down on the user's own keyboard.
+    pub fn any_down(&self) -> bool {
+        (self.caught.as_ref()).is_some_and(|c| !c.down.is_empty() || !c.pressed.is_empty())
+    }
+
+    /// Whether the catch, with the keys taken out of it for now, is for exactly `keys` (sorted).
+    pub fn is_for(&self, keys: &[u16]) -> bool {
+        self.caught.as_ref().is_some_and(|caught| {
+            let freed = self.freed.iter().map(|(key, _)| *key);
+            let mut all: Vec<_> = caught.asked.iter().copied().chain(freed).collect();
+            all.sort_unstable();
+            all == keys
+        })
+    }
+
+    /// Before VibeConsole presses `keys`: when it returns, the desktop catches none of them.
+    pub fn give_back(&mut self, keys: &[KeyCode]) -> Result<()> {
+        let Some(caught) = &self.caught else {
+            return Ok(());
+        };
+        let own = |key: &u16| keys.contains(&KeyCode(*key));
+        let (out, rest): (Vec<u16>, Vec<u16>) = caught.asked.iter().partition(|key| own(key));
+        if !out.is_empty() {
+            self.ask(&rest)?;
+        }
+        let now = Instant::now();
+        self.freed.extend(out.into_iter().map(|key| (key, now)));
+        for (_, at) in self.freed.iter_mut().filter(|(key, _)| own(key)) {
+            *at = now;
+        }
+        Ok(())
+    }
+
+    /// Catches each key given back again, once VibeConsole doesn't hold it (`held`) and GNOME
+    /// has seen its last press.
+    pub fn catch_again(&mut self, held: impl Fn(KeyCode) -> bool) -> Result<()> {
+        let due = |(key, at): &(u16, Instant)| at.elapsed() >= CATCH_AGAIN && !held(KeyCode(*key));
+        let (again, freed): (Vec<_>, Vec<_>) = self.freed.iter().copied().partition(due);
+        if again.is_empty() {
+            return Ok(());
+        }
+        let mut keys: Vec<_> = again.iter().map(|(key, _)| *key).collect();
+        keys.extend(self.caught.iter().flat_map(|caught| &caught.asked));
+        keys.sort_unstable();
+        self.freed = freed;
+        self.ask(&keys)
+    }
+
+    /// Asks for `keys` in place of the catch there is: the extension lets go of that one
+    /// before it answers. On an error the whole catch is let go (its socket closes), and the
+    /// session makes it again later.
+    fn ask(&mut self, keys: &[u16]) -> Result<()> {
+        let Some(caught) = &mut self.caught else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let asked = (self.catch)(keys).and_then(|new| caught.take_over(new));
+        if asked.is_err() {
+            self.lost = Some(Lost {
+                down: caught.down.keys().copied().collect(),
+                wait: next_try(started),
+            });
+            self.caught = None;
+            self.freed.clear();
+        }
+        asked
     }
 }
 
@@ -232,8 +382,20 @@ mod tests {
         let dir = std::path::Path::new(&runtime).join("vibeconsole");
         let mut caught = catch_in(&dir, &[2, 67, 71]).unwrap();
         println!("CATCHING refused={:?}", caught.refused);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        // The check asks for a key back, as before VibeConsole presses it itself.
+        let asked = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lines() {
+                let _ = asked.0.send(line.unwrap());
+            }
+        });
         while std::time::Instant::now() < until {
+            if let Ok(line) = asked.1.try_recv() {
+                let keys: Vec<u16> = line.split(' ').map(|k| k.parse().unwrap()).collect();
+                caught.take_over(catch_in(&dir, &keys).unwrap()).unwrap();
+                println!("ASKED {line}");
+            }
             match caught.drain().unwrap() {
                 Some(keys) => {
                     for (key, down) in keys {

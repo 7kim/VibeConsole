@@ -758,8 +758,7 @@ struct Terminal {
     /// v7.9 ticket 333: the keys picked on the user's own keyboard (the saved config's), and
     /// the window extension catching them while running. `catch_at`: the next try.
     picked_keys: Vec<u16>,
-    catch_keys: crate::keyboard_keys::Catch,
-    caught: Option<crate::keyboard_keys::Caught>,
+    picked: std::rc::Rc<std::cell::RefCell<crate::keyboard_keys::Picked>>,
     catch_at: Option<Instant>,
     /// What the last try said, so the same reason isn't announced every two seconds.
     catch_said: String,
@@ -2368,11 +2367,12 @@ impl Terminal {
             button_scan_at: None,
             picked_keys: mappings::read_config(path)
                 .map_or_else(|_| Vec::new(), |c| mappings::picked_keys(&c)),
-            #[cfg(not(test))]
-            catch_keys: Box::new(crate::keyboard_keys::catch),
-            #[cfg(test)]
-            catch_keys: Box::new(|_| Err("no window extension in a test".into())),
-            caught: None,
+            picked: std::rc::Rc::new(std::cell::RefCell::new(crate::keyboard_keys::Picked::new(
+                #[cfg(not(test))]
+                Box::new(crate::keyboard_keys::catch),
+                #[cfg(test)]
+                Box::new(|_| Err("no window extension in a test".into())),
+            ))),
             catch_at: None,
             catch_said: String::new(),
             detect_xbox: None,
@@ -6097,7 +6097,7 @@ impl Terminal {
         self.cancel_dictation(); // v7.9 ticket 106: after the held keys are let go
         self.button_devices.clear();
         self.button_scan_at = None;
-        self.caught = None; // the desktop gets the picked keys back
+        self.picked.borrow_mut().let_go(); // the desktop gets the picked keys back
         self.catch_at = None;
         self.cancel_actions();
         let settings = match self.resolver.as_mut().map(|r| r.clear()) {
@@ -8624,7 +8624,7 @@ impl Terminal {
     /// A transition drops whatever key was pressed before it.
     fn discard_keys(&mut self) {
         self.button_devices.discard();
-        if let Some(caught) = &mut self.caught {
+        if let Some(caught) = &mut self.picked.borrow_mut().caught {
             // An error or a closed socket shows again at the next poll.
             let _ = caught.drain();
         }
@@ -8632,7 +8632,8 @@ impl Terminal {
 
     /// v7.9 ticket 333: gives the picked keys back to the desktop, releasing what they hold.
     fn give_keys_back(&mut self) -> Result<()> {
-        if self.caught.take().is_some() {
+        let caught = self.picked.borrow_mut().let_go();
+        if caught {
             self.release_all()?;
         }
         Ok(())
@@ -8653,25 +8654,40 @@ impl Terminal {
             self.catch_said.clear();
             return self.give_keys_back();
         }
-        if (self.caught.as_ref()).is_some_and(|caught| caught.asked != keys) {
+        // Lost while VibeConsole pressed a key: only what the picked keys hold is let go, so the
+        // press goes on.
+        let lost = self.picked.borrow_mut().take_lost();
+        if let Some(lost) = lost {
+            self.catch_at = Some(Instant::now() + lost.wait);
+            let slot = vibeconsole_core::button_devices::KEYBOARD;
+            return self.fire_keys(lost.down.into_iter().map(|code| (slot, code, false)));
+        }
+        let other = {
+            let picked = self.picked.borrow();
+            picked.caught.is_some() && !picked.is_for(&keys)
+        };
+        if other {
             self.give_keys_back()?;
             self.catch_at = None;
         }
-        let Some(caught) = &mut self.caught else {
+        // v9 ticket 117: whatever the output presses gets past the catch.
+        if let Some(output) = (self.output.as_mut()).filter(|o| o.give_back.is_none()) {
+            let picked = std::rc::Rc::clone(&self.picked);
+            output.give_back = Some(Box::new(move |keys| picked.borrow_mut().give_back(keys)));
+        }
+        if self.picked.borrow().caught.is_none() {
             if (self.catch_at).is_some_and(|at| Instant::now() < at) {
                 return Ok(());
             }
             let started = Instant::now();
-            let caught = (self.catch_keys)(&keys);
-            // The call waits for GNOME Shell: the slower it answers, the longer until the next.
-            self.catch_at =
-                Some(Instant::now() + Duration::from_secs(2).max(started.elapsed() * 10));
+            let caught = (self.picked.borrow_mut().catch)(&keys);
+            self.catch_at = Some(Instant::now() + crate::keyboard_keys::next_try(started));
             let said = match caught {
                 Ok(caught) => {
                     let names = (caught.refused.iter())
                         .map(|&key| vibeconsole_core::button_devices::key_name(key))
                         .collect::<Vec<_>>();
-                    self.caught = Some(caught);
+                    self.picked.borrow_mut().caught = Some(caught);
                     match names.is_empty() {
                         true => String::new(),
                         false => format!(
@@ -8689,8 +8705,15 @@ impl Terminal {
                 self.catch_said = said;
             }
             return Ok(());
+        }
+        let drained = {
+            let mut picked = self.picked.borrow_mut();
+            let output = self.output.as_ref();
+            // Refused: the catch is lost, which the next poll sees; the next try says why.
+            let _ = picked.catch_again(|key| output.is_some_and(|o| o.keyboard.holds(key)));
+            (picked.caught.as_mut()).map_or(Ok(Some(Vec::new())), |caught| caught.drain())
         };
-        match caught.drain() {
+        match drained {
             Ok(Some(keys)) => {
                 let slot = vibeconsole_core::button_devices::KEYBOARD;
                 self.fire_keys(keys.into_iter().map(|(code, down)| (slot, code, down)))

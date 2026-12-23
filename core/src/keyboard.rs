@@ -360,6 +360,11 @@ impl Keyboard {
         Ok(std::mem::take(reconnected))
     }
 
+    /// Whether `key` is down now.
+    pub fn holds(&self, key: KeyCode) -> bool {
+        self.held.contains(&key)
+    }
+
     /// Whether this keyboard holds or taps keys of its own for `control`.
     pub fn has_keys(&self, control: Control) -> bool {
         (self.assignments.iter()).any(|a| a.control == control && !a.keys.is_empty())
@@ -490,6 +495,9 @@ fn create_output() -> Result<VirtualDevice> {
     Ok(output)
 }
 
+/// Gives these keys back to the window in front, or says why it can't.
+pub type GiveBack = Box<dyn FnMut(&[KeyCode]) -> Result<()>>;
+
 pub struct Output {
     pub keyboard: Keyboard,
     /// What times a risky hold: the system clock, or in tests the session's stopped one.
@@ -500,6 +508,9 @@ pub struct Output {
     /// a recording output, which records them with the keys).
     pointer: Option<VirtualDevice>,
     pub node: std::path::PathBuf,
+    /// v9 ticket 117: asked before each key goes down, so a key picked on the user's own
+    /// keyboard is given back by the desktop first and reaches the window.
+    pub give_back: Option<GiveBack>,
     /// Keys a recording output was asked to press (true) and release (false), in order.
     pub recorded: Vec<(KeyCode, bool)>,
     /// Inject a failed key-down in a scripted terminal test.
@@ -555,10 +566,15 @@ fn create_pointer() -> io::Result<VirtualDevice> {
 fn send(
     device: &mut Option<VirtualDevice>,
     pointer: &mut Option<VirtualDevice>,
+    give_back: &mut Option<GiveBack>,
     recorded: &mut Vec<(KeyCode, bool)>,
     key: KeyCode,
     down: bool,
 ) -> io::Result<()> {
+    if down && let Some(give_back) = give_back {
+        // Refused: the catch is let go, and the key is sent anyway; it never pauses output.
+        let _ = give_back(&[key]);
+    }
     match device {
         Some(_) if pointer_key(key) => {
             if pointer.is_none() {
@@ -1406,6 +1422,7 @@ impl Output {
             time: Default::default(),
             device: Some(device),
             pointer: None,
+            give_back: None,
             node,
             recorded: Vec::new(),
             #[cfg(any(test, feature = "fakes"))]
@@ -1422,6 +1439,7 @@ impl Output {
             time: Default::default(),
             device: None,
             pointer: None,
+            give_back: None,
             node: std::path::PathBuf::new(),
             recorded: Vec::new(),
             #[cfg(any(test, feature = "fakes"))]
@@ -1434,24 +1452,26 @@ impl Output {
     }
     pub fn fire_due(&mut self) -> Result<Vec<(Control, bool)>> {
         let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
+        let give_back = &mut self.give_back;
         (self.keyboard.fire_due(self.time.now(), &mut |key, down| {
             #[cfg(any(test, feature = "fakes"))]
             if down && std::mem::take(&mut self.fail_next_press) {
                 return Err(io::Error::other("simulated keyboard write failure"));
             }
-            send(device, pointer, recorded, key, down)
+            send(device, pointer, give_back, recorded, key, down)
         }))
         .map_err(crate::staged("keyboard output"))
     }
     pub fn observe(&mut self, event: Event) -> Result<Option<(Control, bool)>> {
         let now = self.time.now();
         let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
+        let give_back = &mut self.give_back;
         (self.keyboard.observe_at(event, now, &mut |key, down| {
             #[cfg(any(test, feature = "fakes"))]
             if down && std::mem::take(&mut self.fail_next_press) {
                 return Err(io::Error::other("simulated keyboard write failure"));
             }
-            send(device, pointer, recorded, key, down)
+            send(device, pointer, give_back, recorded, key, down)
         }))
         .map_err(crate::staged("keyboard output"))
     }
@@ -1466,6 +1486,7 @@ impl Output {
             send(
                 &mut self.device,
                 &mut self.pointer,
+                &mut self.give_back,
                 &mut self.recorded,
                 key,
                 true,
@@ -1477,10 +1498,21 @@ impl Output {
 
     pub fn tap(&mut self, keys: &[KeyCode]) -> Result<()> {
         let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
+        let give_back = &mut self.give_back;
         (self.keyboard.tap(keys, &mut |key, down| {
-            send(device, pointer, recorded, key, down)
+            send(device, pointer, give_back, recorded, key, down)
         }))
         .map_err(crate::staged("keyboard output"))
+    }
+    /// v9 ticket 117: before a saved password's first key, every picked key is given back, so
+    /// what the desktop is asked never says which ones the password holds. An error: type
+    /// nothing, or part of it would be missing.
+    pub fn clear_way(&mut self) -> Result<()> {
+        let all: Vec<_> = (1..=247).map(KeyCode).collect(); // what the desktop can catch
+        match &mut self.give_back {
+            Some(give_back) => give_back(&all).map_err(crate::staged("keyboard output")),
+            None => Ok(()),
+        }
     }
     /// v9 ticket 01: types a saved password, one (Shift, key) at a time. An emulated run's
     /// `output.log` gets only that it was typed, never its keys or how many.
@@ -1512,19 +1544,23 @@ impl Output {
                 thread::sleep(Duration::from_millis(5));
             }
         }
+        // v9 ticket 117: the wait before its keys are caught again starts at the last one.
+        let _ = self.clear_way();
         crate::emulated_log("output.log", "saved password typed");
         Ok(())
     }
     pub fn pause(&mut self) -> Result<()> {
         let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
+        let give_back = &mut self.give_back;
         self.keyboard
-            .pause(&mut |key, down| send(device, pointer, recorded, key, down))
+            .pause(&mut |key, down| send(device, pointer, give_back, recorded, key, down))
             .map_err(crate::staged("keyboard output"))
     }
     pub fn clear(&mut self) -> Result<()> {
         let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
+        let give_back = &mut self.give_back;
         self.keyboard
-            .clear(&mut |key, down| send(device, pointer, recorded, key, down))
+            .clear(&mut |key, down| send(device, pointer, give_back, recorded, key, down))
             .map_err(crate::staged("keyboard output"))
     }
 }

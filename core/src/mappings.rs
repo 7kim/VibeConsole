@@ -5524,13 +5524,6 @@ pub(crate) fn mapping_line(mapping: &Mapping) -> Result<String> {
         if mapping.status { "status" } else { "-" }
     ))
 }
-
-/// The configuration file's text, checked by parsing it back.
-/// The configuration version this build writes (and reads mapping lines as).
-/// v7.9 ticket 333: whether the shortcut is key `code` alone.
-pub(crate) fn is_key(keys: &[String], code: u16) -> bool {
-    matches!(keys, [key] if crate::keyboard::key_code(key).is_ok_and(|k| k.0 == code))
-}
 pub(crate) const CONFIG_VERSION: u32 = 37;
 fn app_server_pastes(config: &Config) -> Vec<(&str, &str)> {
     use crate::actions::{Action, Step, Target};
@@ -5615,6 +5608,41 @@ pub(crate) fn refuse_app_server_paste(config: &Config, existing: Option<&Path>) 
     Ok(())
 }
 
+/// Whether an action presses key `code` on its own (a shortcut's keys are the mapping's).
+fn sends(
+    action: &crate::actions::Action,
+    keys: &[String],
+    code: u16,
+    library: &[(String, Vec<crate::actions::Step>)],
+    depth: usize,
+) -> bool {
+    use crate::actions::{Action, Step};
+    let alone = |keys: &[String]| matches!(keys, [key] if crate::keyboard::key_code(key).is_ok_and(|k| k.0 == code));
+    match action {
+        Action::Shortcut => alone(keys),
+        Action::Media(media) => media.key().0 == code,
+        Action::Sequence(steps) | Action::PressSequence(steps) | Action::OrcaKeys(steps) => {
+            steps.iter().any(|step| match step {
+                Step::Keys(keys) => alone(keys),
+                Step::Do(action) => sends(action, &[], code, library, depth),
+                Step::Run(name) if depth < 16 => (library.iter())
+                    .find(|(n, _)| n == name)
+                    .is_some_and(|(_, steps)| {
+                        sends(
+                            &Action::Sequence(steps.clone()),
+                            &[],
+                            code,
+                            library,
+                            depth + 1,
+                        )
+                    }),
+                _ => false,
+            })
+        }
+        _ => false,
+    }
+}
+
 pub fn serialize_config(config: &Config) -> Result<String> {
     crate::button_devices::validate(&config.button_devices)?;
     // v7.9 ticket 41: keys belong to an added button device, and to Default only.
@@ -5625,30 +5653,24 @@ pub fn serialize_config(config: &Config) -> Result<String> {
     }) {
         return Err(format!("{}: its button device isn't added", m.label).into());
     }
-    let picked = picked_keys(config);
-    for &code in &picked {
+    for code in picked_keys(config) {
         let name = Control::key(crate::button_devices::KEYBOARD, code).label();
         if let Some(why) = crate::button_devices::unpickable(code) {
             return Err(format!("{name} can't be picked: {why}").into());
         }
-        // The desktop keeps a picked key from every window, VibeConsole's own press included.
-        let profiles = config.profiles.iter().flat_map(|p| &p.mappings);
-        let mapping = (config.mappings.iter().chain(profiles))
-            .find(|m| match m.action {
-                crate::actions::Action::Shortcut => is_key(&m.keys, code),
-                _ => m.action.presses(code),
-            })
-            .map(|m| m.label.clone());
-        let steps = (config.step_sequences.iter())
-            .find(|(_, steps)| steps.iter().any(|s| s.presses(code)))
-            .map(|(name, _)| format!("step sequence {name}"));
-        let flow = is_key(&config.flow_shortcut, code).then(|| "Hold to talk".into());
-        if let Some(sender) = mapping.or(steps).or(flow) {
-            return Err(format!(
-                "{sender} sends {}, which is picked on your keyboard, so it would never arrive",
-                crate::button_devices::key_name(code)
-            )
-            .into());
+    }
+    // v9 ticket 117: any other control may send a picked key, but while that key itself is down
+    // the desktop ignores a second press of it.
+    for m in &config.mappings {
+        for code in picked_keys_of(std::iter::once(m.control)) {
+            if sends(&m.action, &m.keys, code, &config.step_sequences, 0) {
+                let key = crate::button_devices::key_name(code);
+                return Err(format!(
+                    "{} sends {key} while you hold {key}, so it would never arrive",
+                    m.label
+                )
+                .into());
+            }
         }
     }
     if let Some(p) =
