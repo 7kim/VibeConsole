@@ -5446,41 +5446,7 @@ impl Terminal {
                 (a.name, a.window, state)
             })
             .collect();
-        let tmux_states = self
-            .agent_states
-            .iter()
-            .zip(&self.agent_places)
-            .filter(|(_, (host, _))| *host == mappings::Host::Tmux)
-            .map(|(state, _)| state.clone())
-            .collect::<Vec<_>>();
-        // A busy agent whose window is gone can never report again: back to idle.
-        // ponytail: one blocking tmux call per refresh while an agent is busy (a few ms);
-        // move it into the background probe if it ever stalls the loop.
-        if (tmux_states.iter()).any(|(_, _, s)| s.is_busy()) {
-            let gone = crate::status::vanished(&tmux_states, crate::actions::window_alive)
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            for (name, _, state) in &mut self.agent_states {
-                if gone.contains(name) {
-                    match crate::status::write(name, AgentState::Idle) {
-                        Ok(()) => *state = AgentState::Idle,
-                        Err(error) => self.error = format!("Agent status not cleared: {error}"),
-                    }
-                }
-            }
-        }
-        // Only ask tmux when something could be cleared.
-        if tmux_states
-            .iter()
-            .any(|(_, _, s)| *s == AgentState::Finished)
-        {
-            let attended = crate::status::attended(&tmux_states, crate::status::tmux_active())
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            self.clear_finished(&attended);
-        }
+        self.follow_tmux_agents();
         // After the tmux checks: a hosted agent has no tmux window to clear it by.
         self.apply_orca_places(&hosted);
         self.track_agents(Instant::now()); // v7.7 ticket 161
@@ -5710,12 +5676,18 @@ impl Terminal {
     }
     /// Attending to an agent (its tmux window, or a mapping sent to it) clears its finished state.
     fn clear_finished(&mut self, agents: &[String]) {
-        for (name, _, state) in &mut self.agent_states {
-            if *state == AgentState::Finished && agents.contains(name) {
-                match crate::status::write(name, AgentState::Idle) {
-                    Ok(()) => *state = AgentState::Idle,
-                    Err(error) => self.error = format!("Agent status not cleared: {error}"),
-                }
+        // The file too: a tmux agent that just finished shows as thinking (`refresh.rs`).
+        let finished = |name: &str| crate::status::read(name) == AgentState::Finished;
+        self.to_idle(|(name, _, state)| {
+            agents.contains(name) && (*state == AgentState::Finished || finished(name))
+        });
+    }
+    /// The agents `which` names go to idle, in their state files too.
+    fn to_idle(&mut self, which: impl Fn(&(String, String, AgentState)) -> bool) {
+        for agent in self.agent_states.iter_mut().filter(|a| which(a)) {
+            match crate::status::write(&agent.0, AgentState::Idle) {
+                Ok(()) => agent.2 = AgentState::Idle,
+                Err(error) => self.error = format!("Agent status not cleared: {error}"),
             }
         }
     }

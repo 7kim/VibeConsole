@@ -2312,13 +2312,12 @@ pub fn window_id<'a>(listed: &'a str, name: &str) -> Option<&'a str> {
     ids.next().filter(|_| ids.next().is_none())
 }
 
+/// Asks tmux: its arguments; whether it succeeded, and its words. Err: it couldn't be run.
+pub type Tmux<'a> = &'a mut dyn FnMut(&[&str]) -> Result<(bool, String)>;
 /// v7.9 ticket 201: the `@N` id of `vibe` window `name`, the one lookup every caller that
 /// targets an agent's own window shares. None: no tmux server, no session `vibe` or no
 /// window of that exact name; Err: tmux couldn't be run.
-pub fn vibe_window(
-    name: &str,
-    tmux: &mut dyn FnMut(&[&str]) -> Result<(bool, String)>,
-) -> Result<Option<String>> {
+pub fn vibe_window(name: &str, tmux: Tmux) -> Result<Option<String>> {
     let (ok, listed) = tmux(&["list-windows", "-t", "=vibe", "-F", WINDOW_IDS])?;
     Ok(ok
         .then(|| window_id(&listed, name))
@@ -2374,10 +2373,14 @@ pub fn tmux_key(keys: &[String]) -> Option<String> {
 
 /// Whether `vibe` window `name` has a live pane; None when tmux cannot be asked.
 pub fn window_alive(name: &str) -> Option<bool> {
-    let Some(id) = vibe_window(name, &mut tmux_status).ok()? else {
+    window_alive_by(name, &mut tmux_status)
+}
+/// [`window_alive`], asking through `tmux`.
+pub fn window_alive_by(name: &str, tmux: Tmux) -> Option<bool> {
+    let Some(id) = vibe_window(name, tmux).ok()? else {
         return Some(false);
     };
-    let (ok, panes) = tmux_status(&["list-panes", "-t", &id, "-F", "#{pane_dead}"]).ok()?;
+    let (ok, panes) = tmux(&["list-panes", "-t", &id, "-F", "#{pane_dead}"]).ok()?;
     Some(pane_alive(ok, &panes))
 }
 
@@ -3261,7 +3264,7 @@ pub fn show_program(window: &str, dir: &str, argv: &[&str]) -> Result<String> {
     )
 }
 /// tmux's answer: success, then its stdout (or stderr on failure, for the error message).
-fn tmux_status(args: &[&str]) -> Result<(bool, String)> {
+pub fn tmux_status(args: &[&str]) -> Result<(bool, String)> {
     let output = tmux(args)?;
     let text = if output.status.success() {
         &output.stdout

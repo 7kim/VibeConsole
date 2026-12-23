@@ -575,3 +575,216 @@ fn a_silent_tmux_never_ends_a_dictation() {
     assert_eq!(ended.recv_timeout(soon).unwrap(), (sent.encode(), true));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// v9 ticket 136: a session whose tmux agents are named `<name>-<word>`, each in the window of
+/// its own name, with that state reported. tmux answers from `windows` (those that exist, the
+/// one looked at first) once `hold` is off; every call is in `calls`.
+struct Tmux {
+    hold: Arc<std::sync::atomic::AtomicBool>,
+    windows: Arc<std::sync::Mutex<Vec<String>>>,
+    calls: Receiver<String>,
+}
+fn tmux_agents(
+    name: &str,
+    agents: &[(&str, AgentState)],
+) -> (
+    PathBuf,
+    Terminal,
+    midi::FakeMidi,
+    crate::gamepad::Clock,
+    Tmux,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (dir, mut ui, midi, clock, _) = session(name);
+    ui.follow_apps = false;
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    config.agents.clear();
+    for (word, state) in agents {
+        let agent = format!("{name}-{word}");
+        config
+            .agents
+            .push(mappings::Agent::new(&agent, "claude", &agent).unwrap());
+        crate::status::write(&agent, *state).unwrap();
+    }
+    mappings::save_config(&ui.path, &config).unwrap();
+    let hold = Arc::new(AtomicBool::new(true));
+    let windows = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let (sent, calls) = channel();
+    let (held, there) = (hold.clone(), windows.clone());
+    ui.refresh.desktop = Some(Arc::new(move |argv: &[String]| {
+        if argv[0] != "tmux" {
+            return Err("not asked here".into());
+        }
+        let _ = sent.send(argv[1].clone());
+        while held.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let there = there.lock().unwrap();
+        Ok(match &*argv[1] {
+            "list-windows" => (there.iter().enumerate())
+                .map(|(i, w)| format!("@{i}\t{w}\n"))
+                .collect(),
+            "list-panes" => "0\n".into(),
+            _ => format!("1 {}", there.first().map_or("", String::as_str)),
+        })
+    }));
+    ui.status_at = Instant::now() + Duration::from_secs(3600); // each test refreshes itself
+    let tmux = Tmux {
+        hold,
+        windows,
+        calls,
+    };
+    (dir, ui, midi, clock, tmux)
+}
+impl Tmux {
+    /// Refreshes, waits until tmux was asked, and holds its answer.
+    fn ask(&self, ui: &mut Terminal) {
+        self.hold.store(true, std::sync::atomic::Ordering::Release);
+        while self.calls.try_recv().is_ok() {}
+        ui.refresh_agent_states();
+        self.calls.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    /// Lets tmux answer; the next refresh hears it and asks again, which waits.
+    fn answer(&self, ui: &mut Terminal) {
+        self.hold.store(false, std::sync::atomic::Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ui.refresh.agents_answered() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.hold.store(true, std::sync::atomic::Ordering::Release);
+        ui.refresh_agent_states();
+    }
+}
+impl Drop for Tmux {
+    fn drop(&mut self) {
+        self.hold.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+/// The states on screen; their files say the same.
+fn states(ui: &Terminal) -> Vec<AgentState> {
+    (ui.agent_states.iter())
+        .map(|(name, _, state)| {
+            assert_eq!(crate::status::read(name), *state, "{name}");
+            *state
+        })
+        .collect()
+}
+use AgentState::{Finished, Idle, NeedsInput, Thinking};
+
+#[test]
+fn a_press_fires_while_tmux_never_says_which_agents_are_gone() {
+    let agents = [("a", Thinking), ("b", Finished)];
+    let (dir, mut ui, midi, clock, tmux) = tmux_agents("hung-agents", &agents);
+    tmux.ask(&mut ui); // waiting for tmux here would never end
+    midi.send(SHIFT_PAD);
+    ui.tick().unwrap();
+    assert_eq!(keys(&ui), [(K::KEY_LEFTSHIFT, true)]);
+    for _ in 0..5 {
+        clock.advance(Duration::from_secs(1));
+        ui.refresh_agent_states();
+        assert_eq!(states(&ui), [Thinking, Finished]);
+    }
+    assert!(tmux.calls.try_recv().is_err(), "one question at a time");
+    // It answers at last, that both windows are gone: too late to count.
+    tmux.answer(&mut ui);
+    assert_eq!(states(&ui), [Thinking, Finished]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_gone_window_and_a_look_at_a_finished_agent_clear_them() {
+    let agents = [
+        ("a", Thinking),
+        ("b", NeedsInput),
+        ("c", Finished),
+        ("d", Finished),
+    ];
+    let (dir, mut ui, _midi, _clock, tmux) = tmux_agents("clear-agents", &agents);
+    let there = ["c", "d", "b"].map(|w| format!("clear-agents-{w}"));
+    tmux.windows.lock().unwrap().extend(there);
+    tmux.ask(&mut ui);
+    assert_eq!(states(&ui), [Thinking, NeedsInput, Finished, Finished]);
+    tmux.answer(&mut ui);
+    assert_eq!(states(&ui), [Idle, NeedsInput, Idle, Finished]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Each agent but the last changed after tmux was asked, and tmux says every window is gone.
+#[test]
+fn an_outdated_tmux_answer_clears_no_changed_agent() {
+    let agents = [
+        ("a", Thinking),
+        ("b", Thinking),
+        ("c", Finished),
+        ("d", Thinking),
+        ("e", Thinking), // stays as it is, so it is cleared
+    ];
+    let (dir, mut ui, _midi, _clock, tmux) = tmux_agents("late-agents", &agents);
+    tmux.ask(&mut ui);
+    crate::status::write("late-agents-a", Thinking).unwrap(); // reported again
+    crate::status::write("late-agents-b", NeedsInput).unwrap(); // started again: a new state
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    config.agents[2].window = "elsewhere".into();
+    config.agents[3].host = mappings::Host::Orca;
+    mappings::save_config(&ui.path, &config).unwrap();
+    tmux.answer(&mut ui);
+    assert_eq!(states(&ui)[..3], [Thinking, NeedsInput, Finished]);
+    assert_eq!(crate::status::read("late-agents-d"), Thinking);
+    assert_eq!(ui.agent_states[4].2, Idle);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An agent that finishes while you look at its window says nothing; one you don't look at
+/// says so once tmux has answered, or won't.
+#[test]
+fn an_agent_you_look_at_finishes_without_a_word() {
+    let agents = [("a", Thinking), ("b", Thinking)];
+    let (dir, mut ui, _midi, clock, tmux) = tmux_agents("seen-agents", &agents);
+    let names = ["a", "b"].map(|w| format!("seen-agents-{w}"));
+    tmux.windows.lock().unwrap().extend(names.clone());
+    let report = |state| {
+        for name in &names {
+            crate::status::write(name, state).unwrap();
+        }
+    };
+    let shown = |ui: &Terminal| [0, 1].map(|agent: usize| ui.agent_states[agent].2);
+    tmux.ask(&mut ui);
+    tmux.answer(&mut ui);
+    report(Finished);
+    tmux.answer(&mut ui); // asked before they finished
+    assert_eq!(shown(&ui), [Thinking, Thinking]);
+    tmux.answer(&mut ui);
+    assert_eq!(shown(&ui), [Idle, Finished]);
+    // tmux hangs: "finished" is said once it is clear that it won't answer.
+    report(Thinking);
+    tmux.answer(&mut ui);
+    report(Finished);
+    tmux.answer(&mut ui);
+    ui.refresh_agent_states();
+    assert_eq!(shown(&ui), [Thinking, Thinking]);
+    clock.advance(Duration::from_secs(2));
+    ui.refresh_agent_states();
+    assert_eq!(shown(&ui), [Finished, Finished]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An agent that asked and is then finished stops asking at once, and going to it before tmux
+/// has answered clears it.
+#[test]
+fn a_finished_agent_stops_asking_before_tmux_answers() {
+    let agents = [("a", NeedsInput), ("b", Thinking)];
+    let (dir, mut ui, _midi, _clock, tmux) = tmux_agents("asked-agents", &agents);
+    let names = ["a", "b"].map(|w| format!("asked-agents-{w}"));
+    tmux.windows.lock().unwrap().extend(names.clone());
+    tmux.ask(&mut ui);
+    tmux.answer(&mut ui);
+    assert_eq!(ui.agent_states[0].2, NeedsInput);
+    crate::status::write(&names[0], Finished).unwrap();
+    ui.refresh_agent_states();
+    assert_eq!(ui.agent_states[0].2, Thinking);
+    ui.clear_finished(&names[..1]);
+    assert_eq!(ui.agent_states[0].2, Idle);
+    assert_eq!(crate::status::read(&names[0]), Idle);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -227,6 +227,15 @@ pub fn read(agent: &str) -> AgentState {
     state_dir().map_or(AgentState::NotRunning, |d| read_in(&d, agent, boot_time()))
 }
 
+/// Which report `agent`'s state file holds: a new one, of the same state too, is another file.
+/// None without a file.
+pub fn report_mark(agent: &str) -> Option<(u64, std::time::SystemTime)> {
+    use std::os::unix::fs::MetadataExt;
+    let file = state_dir().ok()?.join(format!("agent-{agent}"));
+    let file = std::fs::metadata(file).ok()?;
+    Some((file.ino(), file.modified().ok()?))
+}
+
 /// `agent-status <agent|-> <state> [ignored]`. `-` means "the agent in $VIBECONSOLE_AGENT", and
 /// does nothing outside VibeConsole's windows. The optional extra argument is the JSON Codex
 /// `notify` appends. Prints nothing: Claude Code adds UserPromptSubmit hook output to the prompt.
@@ -1195,7 +1204,7 @@ pub fn attended(
 /// `alive` answers per window, None when tmux cannot be asked (then nothing is cleared).
 pub fn vanished(
     agents: &[(String, String, AgentState)],
-    alive: impl Fn(&str) -> Option<bool>,
+    mut alive: impl FnMut(&str) -> Option<bool>,
 ) -> Vec<&str> {
     agents
         .iter()
@@ -1205,20 +1214,11 @@ pub fn vanished(
 }
 
 /// Attached flag and active window of session `vibe`, if it exists.
-pub fn tmux_active() -> Option<(bool, String)> {
-    let output = crate::program("tmux")
-        .args([
-            "display-message",
-            "-p",
-            "-t",
-            "=vibe:",
-            "#{session_attached} #{window_name}",
-        ])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    let text = String::from_utf8(output.stdout).ok()?;
+pub fn tmux_active(tmux: crate::actions::Tmux) -> Option<(bool, String)> {
+    let shown = "#{session_attached} #{window_name}";
+    let (true, text) = tmux(&["display-message", "-p", "-t", "=vibe:", shown]).ok()? else {
+        return None;
+    };
     let (attached, window) = text.trim_end().split_once(' ')?;
     Some((attached != "0", window.into()))
 }
