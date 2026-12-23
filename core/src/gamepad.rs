@@ -2016,10 +2016,14 @@ pub fn profile_at(sys: &std::path::Path, name: &str, vendor: u16, product: u16) 
     let reports = device
         .supported_absolute_axes()
         .is_some_and(|a| a.contains(evdev::AbsoluteAxisCode(ABS_PROFILE)));
-    reports
-        .then(|| device.get_abs_state().ok())??
-        .get(usize::from(ABS_PROFILE))
-        .map(|a| a.value)
+    let profile = reports
+        .then(|| device.get_abs_state().ok())
+        .flatten()
+        .and_then(|axes| axes.get(usize::from(ABS_PROFILE)).map(|a| a.value));
+    // v9 ticket 119: the kernel makes a close wait (`evdev_detach_client`'s `synchronize_rcu`;
+    // 8 ms, up to 17, emulated), and the session asks twice a second: presses never wait for it.
+    let _ = std::thread::Builder::new().spawn(move || drop(device));
+    profile
 }
 pub use gilrs::PowerInfo;
 /// v7.8 ticket 09: what follows the link: the battery (when the driver reports a level) and
