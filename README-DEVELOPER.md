@@ -159,7 +159,7 @@ Highlight commands with Up/Down and press Enter. These are menu entries, not she
 | 2 Mappings | `/configure` (learn controls; edit, save or remove assignments), `/list`, Favourites, Presets, Undo last change, History, Reload from disk, Reset settings |
 | 3 Agents | Agents (add, edit or remove; prompts; Claude Code and Codex status hooks), Install agents, Install /skills, Status lights, their sources and patterns, Default agent directory, the app tmux agents are shown in |
 | 4 Prompts | Saved prompts and sequences |
-| 5 Devices | `/prog-select` and `/program-name` (Akai and Xbox), `/feedback-idle`, `/feedback-check`, `/detect`, `/get`, `/practice` (lists what each press would do; sends nothing), MIDI device, Hard-press level, add or remove a button device |
+| 5 Devices | `/prog-select` and `/program-name` (Akai and Xbox), `/feedback-idle`, `/feedback-check`, `/detect`, `/get`, `/practice` (lists what each press would do; sends nothing; ← → try another app profile), MIDI device, Hard-press level, add or remove a button device |
 | 6 Apps & profiles | App profiles, and Ask Claude for a profile |
 | 7 Xbox | Xbox tuning: sticks, triggers, mouse, rumble, button light, headset and driver |
 | 8 System | Start at login, Start Wispr Flow with VibeConsole, Start or repair Wispr Flow, Dictation app, Push-to-talk shortcut, Dictation health, Sound combos, Saved passwords, Startup and user variables |

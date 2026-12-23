@@ -853,6 +853,243 @@ fn an_ai_setup_is_tried_in_practice_before_it_is_saved() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v9 ticket 133: → and ← choose the profile tried, for a pad and an Xbox button; leaving, by
+/// Esc or after a pause, gives the saved setup's own profile and lock back.
+#[test]
+fn practice_tries_the_profile_chosen_there_and_gives_it_back() {
+    let (view, menu) = (Control::button(8), Control::button(9));
+    let button = Control::button(3);
+    let saved_lock = mappings::Lock::Profile("Mail".into());
+    for (lock, pause) in [
+        (None, false),
+        (None, true),
+        (Some(saved_lock), false),
+        (Some(mappings::Lock::Default), false),
+    ] {
+        let (dir, mut ui, ran, pads) = configure_session("practice-profile");
+        let path = dir.join("mappings.tsv");
+        let profile = |name: &str, pad: &str, xbox: &str| {
+            let mut on_xbox = Mapping::new(button, xbox, "tap").unwrap();
+            on_xbox.context = mappings::Context::xbox(0, 1);
+            mappings::Profile {
+                name: name.into(),
+                apps: vec![format!("{name}.desktop")],
+                mappings: vec![Mapping::new(pads[1], pad, "tap").unwrap(), on_xbox],
+            }
+        };
+        let mut config = mappings::load_config(&path).unwrap();
+        config.profiles = vec![
+            profile("Browser", "Ctrl+F", "Ctrl+G"),
+            profile("Mail", "Ctrl+R", "Ctrl+N"),
+        ];
+        config.lock.clone_from(&lock);
+        mappings::save_config(&path, &config).unwrap();
+        let saved = config_folder(&path);
+        let own = config.choice(None);
+        ui.context_verified = true;
+        stand_in(&mut ui);
+        stop_clock(&mut ui);
+        ui.set_profile(own.clone()).unwrap();
+        let (input, midi) = midi::Input::fake();
+        ui.input = Some(input);
+        let mut current = config.mappings.clone();
+        let before = keys(&ui).len();
+        let both = || {
+            Step::XboxEdges(
+                vec![(view, true), (menu, true), (view, false), (menu, false)],
+                Duration::ZERO,
+            )
+        };
+        let mut steps = vec![
+            Step::Key(Key::Right), // Default
+            tap(pads[1]),
+            Step::Key(Key::Right), // Browser
+            tap(pads[1]),
+            // Pressed after the change, not queued before it.
+            Step::With(Box::new(|ui: &mut Terminal| {
+                ui.clock.advance(Duration::from_millis(1));
+                Ok(())
+            })),
+            Step::XboxTap(button),
+            Step::Key(Key::Other),
+            Step::Key(Key::Right), // Mail
+            Step::Key(Key::Right), // the one in use
+            Step::Key(Key::Left),  // Mail
+            Step::Key(Key::Left),  // Browser
+        ];
+        if pause {
+            steps.extend([both(), Step::Key(Key::Right)]); // chooses nothing while paused
+        }
+        steps.push(Step::Key(Key::Escape));
+        scripted(&mut ui, steps);
+        assert!(!dispatch_menu(&mut ui, &path, &mut current, PRACTICE).unwrap());
+        let play = ui.script.take().unwrap();
+        assert!(play.steps.is_empty());
+        let last = play.screens.last().unwrap();
+        for line in [
+            "Program 1 · Down",
+            "profile Browser · Ctrl+F",
+            "profile Browser · Ctrl+G",
+        ] {
+            assert!(last.contains(line), "{line}\n{last}");
+        }
+        let at = own.as_deref().unwrap_or("Default");
+        assert!(play.screens[0].contains(&format!("Profile: {at}, the one in use")));
+        for line in ["Profile: Mail, only here", "Mail profile · tried"] {
+            assert!(
+                play.screens.iter().any(|s| s.contains(line)),
+                "{line}\n{last}"
+            );
+        }
+        assert_eq!(
+            last.contains("Profile: Browser, only here"),
+            !pause,
+            "{last}"
+        );
+        assert!(probes_only(&play.ran) && ran.try_recv().is_err());
+        assert_eq!(keys(&ui).len(), before, "no key");
+        assert_unchanged(&config_folder(&path), &saved, "practised");
+        assert_eq!(ui.profile, own);
+        assert_eq!(ui.config().unwrap().lock, lock);
+        assert!(!ui.notice.contains("Browser"), "{}", ui.notice);
+        if pause {
+            assert!(ui.wanted_run, "Esc goes on with the run, as before");
+        }
+        // The next press fires the saved mapping.
+        midi.send(DOWN_PAD);
+        ui.tick().unwrap();
+        let fired = &keys(&ui)[before..];
+        let own_key = if at == "Mail" { K::KEY_R } else { K::KEY_DOWN };
+        assert!(
+            fired.contains(&(own_key, true)) && !fired.contains(&(K::KEY_F, true)),
+            "{at}: {fired:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// v9 ticket 133: a hold's second begun under one profile never counts for the next.
+#[test]
+fn a_hold_begun_before_the_practice_profile_changes_never_runs() {
+    let (dir, mut ui, _ran, pads) = configure_session("practice-profile-hold");
+    let path = dir.join("mappings.tsv");
+    let risky = |key: &str| {
+        let mut mapping = Mapping::new(pads[1], key, "tap").unwrap();
+        mapping.risky = true;
+        mapping
+    };
+    let mut config = mappings::load_config(&path).unwrap();
+    config.mappings[1] = risky("F6");
+    config.profiles = vec![mappings::Profile {
+        name: "Browser".into(),
+        apps: vec![],
+        mappings: vec![risky("F7")],
+    }];
+    mappings::save_config(&path, &config).unwrap();
+    ui.context_verified = true;
+    let press = || Step::Events(vec![Event::Press(pads[1])]);
+    let second = || Step::Sleep(Duration::from_millis(1050));
+    for (left, ran) in [(false, true), (true, false)] {
+        let mut steps = vec![press()];
+        steps.extend(left.then_some(Step::Key(Key::Left))); // Browser
+        steps.extend([second(), Step::Key(Key::Other), Step::Key(Key::Escape)]);
+        scripted(&mut ui, steps);
+        ui.practise(None).unwrap();
+        let play = ui.script.take().unwrap();
+        let last = play.screens.last().unwrap();
+        assert!(last.contains("F6 · hold 1 s"), "{last}");
+        assert_eq!(last.contains("would run now"), ran, "{last}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Review: an app focused during Practice decides the profile, also after the first one is back
+/// in front, and also under a choice; without one, a profile cycled to before stays.
+#[test]
+fn an_app_focused_during_practice_decides_the_profile_after_it() {
+    let (dir, mut ui, _ran, pads) = configure_session("practice-profile-focus");
+    let path = dir.join("mappings.tsv");
+    let mut config = mappings::load_config(&path).unwrap();
+    config.profiles = ["Browser", "Mail"]
+        .map(|name| mappings::Profile {
+            name: name.into(),
+            apps: vec![name.into()],
+            mappings: vec![Mapping::new(pads[1], "Ctrl+F", "tap").unwrap()],
+        })
+        .into();
+    mappings::save_config(&path, &config).unwrap();
+    ui.context_verified = true;
+    let focus = |app: Option<&'static str>| {
+        Step::With(Box::new(move |ui: &mut Terminal| {
+            let config = ui.config()?;
+            ui.follow_focus(&config, Ok(app.map(Into::into)))
+        }))
+    };
+    for choose in [false, true] {
+        for (apps, own) in [
+            (&[][..], Some("Browser")),
+            (&[Some("Mail"), None], None),
+            (&[Some("Mail")], Some("Mail")),
+        ] {
+            ui.last_focus = None;
+            ui.set_profile(Some("Browser".into())).unwrap(); // cycled to
+            let mut steps = Vec::new();
+            steps.extend(choose.then_some(Step::Key(Key::Right))); // Default
+            steps.extend(apps.iter().map(|app| focus(*app)));
+            steps.push(Step::Key(Key::Other));
+            steps.push(Step::Key(Key::Escape));
+            scripted(&mut ui, steps);
+            ui.practise(None).unwrap();
+            let play = ui.script.take().unwrap();
+            let last = play.screens.last().unwrap();
+            assert_eq!(last.contains("Default, only here"), choose, "{last}");
+            assert_eq!(ui.profile.as_deref(), own, "{choose} {apps:?}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 133: a suggested setup's own profile is tried unsaved, and its name never stays.
+#[test]
+fn practice_tries_a_suggested_profile_that_isnt_saved() {
+    let (dir, mut ui, _ran, pads) = configure_session("practice-suggested");
+    let path = dir.join("mappings.tsv");
+    let mut candidate = mappings::load_config(&path).unwrap();
+    let saved = config_folder(&path);
+    ui.context_verified = true;
+    // Without profiles the page has no line for them, and the arrows do nothing.
+    scripted(&mut ui, [Step::Key(Key::Right), Step::Key(Key::Escape)]);
+    ui.practise(None).unwrap();
+    let screens = ui.script.take().unwrap().screens;
+    assert!(
+        screens.iter().all(|s| !s.contains("Profile:")),
+        "{screens:?}"
+    );
+    candidate.profiles = vec![mappings::Profile {
+        name: "New".into(),
+        apps: vec![],
+        mappings: vec![Mapping::new(pads[1], "Ctrl+S", "tap").unwrap()],
+    }];
+    scripted(
+        &mut ui,
+        [Step::Key(Key::Left), tap(pads[1]), Step::Key(Key::Escape)],
+    );
+    ui.practise(Some(&candidate)).unwrap();
+    let play = ui.script.take().unwrap();
+    let last = play.screens.last().unwrap();
+    for line in [
+        "the suggested setup, not saved",
+        "Profile: New, only here",
+        "profile New · Ctrl+S",
+    ] {
+        assert!(last.contains(line), "{line}\n{last}");
+    }
+    assert_eq!(ui.profile, None);
+    assert_eq!(ui.fired(pads[1]).unwrap().unwrap().action_label(), "Down");
+    assert_unchanged(&config_folder(&path), &saved, "practised");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Review: a knob turned just before Practice never sends its choice after it.
 #[test]
 fn a_knob_turned_before_practice_sends_nothing_after_it() {

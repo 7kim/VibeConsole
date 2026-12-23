@@ -1,11 +1,12 @@
 //! v9 ticket 12 (v7.10 enhancement 27, approved addition 3): Practice. A press is looked up as
 //! in a run and listed; output stays suspended, so no key is sent, nothing starts and usage
-//! counts nothing. Ask's reviews open it with their unsaved setup.
+//! counts nothing. Ask's reviews open it with their unsaved setup. ← and → try another app
+//! profile (v9 ticket 133): a lock kept here only, never saved.
 
 use super::{
     Key, ModeCause, Page, PauseCause, RunMode, Screen, Terminal, Ui, mappings, question, strings,
 };
-use crate::mappings::{Config, Mapping};
+use crate::mappings::{Config, Lock, Mapping};
 use crate::{Control, Event, Result};
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -17,6 +18,10 @@ const SHOWN: usize = 12;
 pub(super) struct Practice {
     /// Ask's unsaved setup; None: the saved one.
     candidate: Option<Config>,
+    /// The profile chosen on the page, as the lock it would be; None: the one in use.
+    chosen: Option<Lock>,
+    /// The profile as Practice opened; None once another app was focused, which decides anew.
+    pub(super) before: Option<Option<String>>,
     /// Newest first.
     presses: VecDeque<String>,
 }
@@ -34,12 +39,18 @@ pub(super) fn review(ui: &mut impl Ui, text: &str, save: &str, candidate: &Confi
 }
 
 impl Terminal {
-    /// The setup in use: Practice's candidate, else the saved one.
+    /// The setup in use: Practice's candidate, else the saved one; locked on the profile
+    /// chosen there.
     pub(super) fn config(&self) -> Result<Config> {
-        match self.practice.as_ref().and_then(|p| p.candidate.as_ref()) {
-            Some(candidate) => Ok(candidate.clone()),
-            None => mappings::load_config(&self.path),
+        let practice = self.practice.as_ref();
+        let mut config = match practice.and_then(|p| p.candidate.as_ref()) {
+            Some(candidate) => candidate.clone(),
+            None => mappings::load_config(&self.path)?,
+        };
+        if let Some(chosen) = practice.and_then(|p| p.chosen.clone()) {
+            config.lock = Some(chosen);
         }
+        Ok(config)
     }
     /// The Practice page until Back. It leaves the run as it found it: paused, or wanted,
     /// unless a pause came meanwhile.
@@ -51,13 +62,21 @@ impl Terminal {
         let result = entered.and_then(|()| {
             self.practice = Some(Practice {
                 candidate: candidate.cloned(),
+                before: Some(self.profile.clone()),
                 ..Practice::default()
             });
             // An unsaved setup never reaches the Akai's lights; Run builds these again.
             self.resolver = None;
             self.practice_page()
         });
-        self.practice = None;
+        // Before the run goes on, and even if letting go failed: nothing chosen here stays.
+        let restored = self.practice.take().map_or(Ok(()), |practice| {
+            let own = self.own_profile(practice.before.clone());
+            let own = own.unwrap_or(practice.before.flatten());
+            let restored = self.try_profile(own.clone());
+            self.profile = own;
+            restored
+        });
         let left = self.close_screen(Page::Practice, self.modes.practicing());
         if !self.midi_lost {
             self.motion = motion; // each knob's sent level, as after a pause
@@ -73,11 +92,81 @@ impl Terminal {
         };
         let saved = mappings::load_config(&self.path)
             .map(|config| self.run_mappings = self.context_mappings(&config.mappings));
-        result.and(left).and(paused).and(saved)
+        result.and(restored).and(left).and(paused).and(saved)
+    }
+    /// The profile the setup gives without a choice: its lock's, the one `before`
+    /// Practice, or that of the app focused since.
+    fn own_profile(&self, before: Option<Option<String>>) -> Result<Option<String>> {
+        let config = self.config()?;
+        Ok(match before {
+            Some(profile) if config.lock.is_none() => profile,
+            _ => config.choice(self.last_focus.as_deref()),
+        })
+    }
+    fn chosen(&self) -> Option<&Lock> {
+        self.practice.as_ref()?.chosen.as_ref()
+    }
+    /// A profile change whose words stay off the screen: the page names the profile.
+    fn try_profile(&mut self, profile: Option<String>) -> Result<()> {
+        let said = (self.notice.clone(), self.error.clone());
+        self.set_profile(profile)?;
+        (self.notice, self.error) = said;
+        Ok(())
+    }
+    /// Tries the profile `chosen`; None: the one in use again.
+    fn choose_profile(&mut self, chosen: Option<Lock>) -> Result<()> {
+        let Some(practice) = &mut self.practice else {
+            return Ok(());
+        };
+        practice.chosen = chosen;
+        let before = practice.before.clone();
+        self.resolver = None; // built since by a late connection: no choice reaches the lights
+        let profile = self.own_profile(before)?;
+        self.try_profile(profile)
+    }
+    /// ← or →: the one in use, Default, then each profile, and around.
+    fn next_profile(&mut self, forward: bool) -> Result<()> {
+        let mut order = vec![None, Some(Lock::Default)];
+        let config = self.config()?;
+        order.extend((config.profiles.into_iter()).map(|p| Some(Lock::Profile(p.name))));
+        if order.len() == 2 {
+            return Ok(()); // no profile saved: nothing to choose
+        }
+        let at = (order.iter().position(|o| o.as_ref() == self.chosen())).unwrap_or(0);
+        let step = if forward { 1 } else { order.len() - 1 };
+        let next = order.swap_remove((at + step) % order.len());
+        self.choose_profile(next)
+    }
+    /// The header's word on the app profile in use, or tried here.
+    pub(super) fn profile_chip(&self) -> String {
+        let lock = self.view.as_ref().and_then(|c| c.lock.as_ref());
+        match (self.chosen(), lock, &self.profile) {
+            (Some(Lock::Profile(name)), ..) => format!("{name} profile · tried"),
+            (Some(Lock::Default), ..) => "Default · tried".into(),
+            (None, Some(Lock::Profile(name)), _) => format!("{name} profile · locked"),
+            (None, Some(Lock::Default), _) => "Default · locked".into(),
+            (None, None, Some(name)) => format!("{name} profile · focused"),
+            (None, None, None) => "Default".into(),
+        }
+    }
+    /// The page's line on the profile tried; empty without any profile.
+    fn tried_profile(&self) -> Result<String> {
+        if self.config()?.profiles.is_empty() {
+            return Ok(String::new());
+        }
+        let name = self.profile.as_deref().unwrap_or("Default");
+        Ok(match self.chosen().is_some() {
+            true => format!("\nProfile: {name}, only here · ← → try another"),
+            false => format!("\nProfile: {name}, the one in use · ← → try another"),
+        })
     }
     fn practice_page(&mut self) -> Result<()> {
         self.practice_ready()?;
         loop {
+            // A pause ends the choice too: what goes on after it is the setup's own.
+            if !self.wanted_run && self.chosen().is_some() {
+                self.choose_profile(None)?;
+            }
             if std::mem::take(&mut self.combo_resume) && !self.held_by_lock()? {
                 self.transition(RunMode::Practicing, ModeCause::ComboResumed)?;
                 self.practice_ready()?;
@@ -99,11 +188,16 @@ impl Terminal {
                 .flat_map(|p| &p.presses)
                 .map(|line| format!("\n{line}"))
                 .collect::<String>();
+            let profile = self.tried_profile()?;
             self.draw(&format!(
-                "{tried}\n{state}\nEsc, Enter or Ⓑ held 1 s: back.\n{presses}"
+                "{tried}\n{state}{profile}\nEsc, Enter or Ⓑ held 1 s: back.\n{presses}"
             ))?;
-            if matches!(self.key()?, Some(Key::Escape | Key::Enter)) {
-                return Ok(());
+            match self.key()? {
+                Some(Key::Escape | Key::Enter) => return Ok(()),
+                Some(key @ (Key::Left | Key::Right)) if self.wanted_run => {
+                    self.next_profile(key == Key::Right)?;
+                }
+                _ => {}
             }
         }
     }

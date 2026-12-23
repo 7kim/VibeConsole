@@ -1433,15 +1433,7 @@ impl Terminal {
             format!("{program} ({verified}){strength}")
         };
         // v7.7 ticket 160: the app profile in use, as a chip.
-        let chip = match (
-            self.view.as_ref().and_then(|c| c.lock.clone()),
-            &self.profile,
-        ) {
-            (Some(mappings::Lock::Profile(lock)), _) => format!("{lock} profile · locked"),
-            (Some(mappings::Lock::Default), _) => "Default · locked".into(),
-            (None, Some(profile)) => format!("{profile} profile · focused"),
-            (None, None) => "Default".into(),
-        };
+        let chip = self.profile_chip();
         let header = if xbox {
             // v7.8 ticket 06: `Xbox · Apps · USB · xone · RUNNING | … | 0 await release`.
             format!(
@@ -7824,6 +7816,9 @@ impl Terminal {
         };
         let changed = focused != self.last_focus;
         self.last_focus = focused.clone();
+        if changed && let Some(practice) = &mut self.practice {
+            practice.before = None;
+        }
         // A lock pins its profile whatever is focused; otherwise only a focus change moves.
         if config.lock.is_some() || changed {
             self.set_profile(config.choice(focused.as_deref()))?;

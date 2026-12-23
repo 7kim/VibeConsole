@@ -28,5 +28,6 @@ Then check, in order: `vibeconsole doctor`, `vibeconsole list` (is the control m
 
 To see which mapping wins for a control, the program's or a profile's override:
 
-1. For another app's profile, lock it first, because `/practice` puts VibeConsole's own window in front: with that app in front and no profile locked, hold the Xbox button one second. After `/practice`, the same hold unlocks it. Without an Xbox controller, read the profile's overrides in 6 Apps & profiles instead.
-2. Open 5 Devices › `/practice` and press the control. Its line names the control, the program or profile that wins, and the action.
+1. Open 5 Devices › `/practice`.
+2. For another app's profile, press → on the keyboard until the page names it. The choice counts only on that page.
+3. Press the control. Its line names the control, the program or profile that wins, and the action.
