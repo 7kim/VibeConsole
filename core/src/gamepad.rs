@@ -1778,7 +1778,7 @@ fn input_dir(
         .map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>())
         .unwrap_or_default();
     for input in inputs {
-        if read(&input, "name").ok().as_deref() != Some(name)
+        if read(&input, "name").ok().as_deref() != Some(name.trim())
             || hex(&input, "id/vendor") != Some(vendor)
             || hex(&input, "id/product") != Some(product)
         {
@@ -2189,16 +2189,46 @@ pub fn battery_source(driver: PowerInfo, shown: PowerInfo, link: Option<Link>) -
         (None, None, _) => "unavailable: the driver publishes no battery".into(),
     }
 }
+/// A controller as `/sys` names it: its kernel name, vendor and product.
+#[derive(PartialEq)]
+struct Ids(String, u16, u16);
+impl Ids {
+    fn of(pad: gilrs::Gamepad<'_>) -> Self {
+        Self(
+            pad.os_name().to_owned(),
+            pad.vendor_id().unwrap_or(0),
+            pad.product_id().unwrap_or(0),
+        )
+    }
+}
+/// v9 ticket 128: the battery from the driver as gilrs-core 0.6.8 reads it (`power_info` in
+/// src/platform/linux/gamepad.rs), but by path, so a thread without the controller can.
+fn read_driver_power(sys: &std::path::Path, ids: &Ids) -> PowerInfo {
+    let supply = input_dir(sys, &ids.0, ids.1, ids.2)
+        .and_then(|(dir, _)| std::fs::read_dir(dir.join("device/power_supply")).ok())
+        .and_then(|mut supplies| supplies.next()?.ok())
+        .map(|supply| supply.path());
+    let Some(supply) = supply.filter(|s| s.join("capacity").exists() && s.join("status").exists())
+    else {
+        return PowerInfo::Wired;
+    };
+    let Ok(level) = input_text(&supply, "capacity").parse() else {
+        return PowerInfo::Unknown;
+    };
+    match input_text(&supply, "status").as_str() {
+        "Charging" => PowerInfo::Charging(level),
+        "Discharging" => PowerInfo::Discharging(level),
+        "Full" | "Not charging" => PowerInfo::Charged,
+        _ => PowerInfo::Unknown,
+    }
+}
 /// A controller's link, driver, battery and profile, as the header and doctor show them, and
 /// where its battery comes from (v7.8 ticket 82). `wait`: read BlueZ now (one-shot commands);
 /// else its last background answer, so the session loop never waits (v7.8 ticket 84).
-fn details(pad: gilrs::Gamepad<'_>, wait: bool) -> (Vec<String>, String) {
+/// `driver_power`: the battery as gilrs reads it from the driver.
+fn details(ids: &Ids, driver_power: PowerInfo, wait: bool) -> (Vec<String>, String) {
     let sys = std::path::Path::new("/sys");
-    let ids = (
-        pad.os_name(),
-        pad.vendor_id().unwrap_or(0),
-        pad.product_id().unwrap_or(0),
-    );
+    let ids = (ids.0.as_str(), ids.1, ids.2);
     let (link, driver) = link_at(sys, ids.0, ids.1, ids.2);
     let profile = profile_at(sys, ids.0, ids.1, ids.2);
     let mut level: Box<dyn FnMut(&[String]) -> Option<u8>> = if wait {
@@ -2206,8 +2236,8 @@ fn details(pad: gilrs::Gamepad<'_>, wait: bool) -> (Vec<String>, String) {
     } else {
         Box::new(|paths: &[String]| LEVELS.level(paths, std::time::Instant::now()))
     };
-    let power = bluez_power(pad.power_info(), sys, ids.0, ids.1, ids.2, &mut level);
-    let source = battery_source(pad.power_info(), power, link);
+    let power = bluez_power(driver_power, sys, ids.0, ids.1, ids.2, &mut level);
+    let source = battery_source(driver_power, power, link);
     let parts = [link.map(|l| l.text().to_owned()), driver]
         .into_iter()
         .flatten()
@@ -3285,6 +3315,8 @@ pub struct Pad {
     hard_triggers: [bool; 2],
     pulls: [TriggerPull; 2],
     trigger_transition: std::time::Instant,
+    /// v9 ticket 128: a press reported up to here is dropped when read ([`Pad::drop_queued`]).
+    dropped_until: Option<std::time::Instant>,
     /// v9 ticket 118: when a poll last found no report waiting; a later report is no older.
     /// Its kernel stamp can be: gilrs writes the rumble state every 50 ms, and the kernel may
     /// give the next report such a write's time (`input_event_dispose` keeps it until a SYN).
@@ -3341,6 +3373,7 @@ impl Pad {
             hard_triggers: [false; 2],
             pulls: Default::default(),
             trigger_transition: std::time::Instant::now(),
+            dropped_until: None,
             nothing_waited: std::time::Instant::now(),
             buffered_event: None,
             pending: Vec::new().into_iter(),
@@ -3460,6 +3493,15 @@ impl Pad {
         self.pulls.iter_mut().for_each(TriggerPull::cancel);
         self.gestures.cancel();
         self.pending = Vec::new().into_iter();
+    }
+    /// A transition that changes what a press does: presses still unread fire nothing, as a
+    /// pad's (`drain_midi`). Layer buttons still count, so the layer follows what is held, and
+    /// so does what joins a held View or Menu, whose own mapping would fire without it.
+    /// ponytail: a layer button's whole tap left unread still fires its tap; mark its press old
+    /// for `layer_key_event` if that is ever seen.
+    pub fn drop_queued(&mut self) {
+        self.cancel_pulls_and_gestures();
+        self.dropped_until = Some(self.trigger_transition);
     }
     /// gilrs's `next_event` with its default filters (dpad axes to buttons, jitter, dead
     /// zone) and state update, as gilrs does them; while a speed test runs, each right-stick
@@ -3629,10 +3671,15 @@ impl Pad {
                 };
                 crate::replay::xbox(control, value, read.saturating_duration_since(at));
             }
+            let old = self.dropped_until.is_some_and(|until| reported <= until);
             let kind = match event.raw {
                 Raw::Kind(kind) => kind,
                 Raw::Motion(motion) => {
-                    let physical = analog(&mut self.down, &mut self.analog, motion, &self.tuning);
+                    let mut physical =
+                        analog(&mut self.down, &mut self.analog, motion, &self.tuning);
+                    if old && matches!(motion, Motion::Axis(..)) {
+                        physical.retain(|c| !matches!(c, Change::Event(Event::Press(_))));
+                    }
                     if physical
                         .iter()
                         .any(|c| matches!(c, Change::Event(Event::Press(_))))
@@ -3680,18 +3727,29 @@ impl Pad {
                     }
                     let stick = [self.analog.left, self.analog.right][side];
                     let now = self.open_for().as_millis() as u64;
-                    changes.extend(self.gestures.motion(
-                        side,
-                        stick,
-                        &self.tuning,
-                        &mut self.down,
-                        now,
-                    ));
+                    let made =
+                        (self.gestures).motion(side, stick, &self.tuning, &mut self.down, now);
+                    if old {
+                        self.gestures.cancel(); // followed, so what it began stays silent
+                    } else {
+                        changes.extend(made);
+                    }
                     continue;
                 }
             };
             let before = changes.len();
-            changes.extend(change(&mut self.down, kind, &event.name));
+            let made = change(&mut self.down, kind, &event.name);
+            if let Some(Change::Event(Event::Press(control))) = made
+                && old
+                && !selecting_program
+                && !self.is_layer_key(control)
+            {
+                // Still a press: LB held around it isn't a tap.
+                self.press_serial = self.press_serial.wrapping_add(1);
+                self.down.remove(&control); // forgotten, as `drain` does: its release is unmatched
+                continue;
+            }
+            changes.extend(made);
             if matches!(kind, Kind::Disconnected) {
                 self.playing.retain(|p| p.node.exists()); // the others play on
                 self.analog.lt = 0.0;
@@ -3734,6 +3792,7 @@ impl Pad {
                 analog(&mut self.down, &mut self.analog, motion, &self.tuning);
             }
         }
+        self.dropped_until = None; // nothing is left unread
         self.button_reported_at.clear();
         keep_held_analog(&mut self.down);
     }
@@ -3914,11 +3973,26 @@ impl Pad {
     }
     /// v7.8 tickets 06, 09: the first controller's connection, driver, battery and profile.
     pub fn details(&self) -> Vec<String> {
-        self.gilrs
-            .iter()
+        self.ask_details().map_or_else(Vec::new, |read| read())
+    }
+    /// [`Pad::details`] for another thread to read (v9 ticket 128); None with no controller.
+    pub fn ask_details(&self) -> Option<impl FnOnce() -> Vec<String> + Send + 'static> {
+        let mut pads = (self.gilrs.iter())
             .flat_map(gilrs::Gilrs::gamepads)
-            .find(|(_, pad)| crate::ours(pad.os_name()))
-            .map_or_else(Vec::new, |(_, pad)| details(pad, false).0)
+            .map(|(_, pad)| pad)
+            .filter(|pad| crate::ours(pad.os_name()));
+        let first = pads.next()?;
+        let ids = Ids::of(first);
+        // ponytail: `/sys` can't tell two of the same controller apart by name, so then gilrs,
+        // which holds this one's battery files open, reads them here and now; read by its device
+        // path instead if gilrs ever gives it.
+        let twin = pads.any(|pad| Ids::of(pad) == ids);
+        let power = twin.then(|| first.power_info());
+        Some(move || {
+            let sys = std::path::Path::new("/sys");
+            let power = power.unwrap_or_else(|| read_driver_power(sys, &ids));
+            details(&ids, power, false).0
+        })
     }
     /// Each controller's name and connection, for `describe`.
     pub fn connections(&self) -> Vec<String> {
@@ -3935,7 +4009,7 @@ impl Pad {
             .filter(|(_, pad)| crate::ours(pad.os_name()))
             .map(|(_, pad)| {
                 // v7.8 tickets 08, 09: link, driver, battery, profile; else the bus as before.
-                let (mut parts, battery_source) = details(pad, true);
+                let (mut parts, battery_source) = details(&Ids::of(pad), pad.power_info(), true);
                 if parts.is_empty() {
                     parts.push(connection(pad.uuid()));
                 }
@@ -4197,6 +4271,89 @@ mod tests {
         failing.level(&paths, Instant::now());
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(failing.level(&paths, Instant::now()), None);
+    }
+
+    /// v9 ticket 128: at a transition what is still unread fires nothing, except what a layer
+    /// button or a held View or Menu needs to stay true; the next fresh press fires.
+    #[test]
+    fn a_transition_drops_unread_presses_but_keeps_layers_and_chords() {
+        let mut pad = Pad::stand_in();
+        pad.time = Clock::stopped();
+        let clock = pad.time.clone();
+        let tick = || clock.advance(std::time::Duration::from_millis(1));
+        tick();
+        let [x, lb, menu] = [2, 4, 9].map(Control::button);
+        assert!(pad.is_layer_key(lb));
+        let read = |pad: &mut Pad, chord| {
+            std::iter::from_fn(|| pad.poll(chord))
+                .filter_map(|c| match c {
+                    Change::Event(Event::Press(control)) => Some(control),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        pad.stand_in_button(lb, true);
+        pad.stand_in_button(x, true);
+        pad.drop_queued();
+        let serial = pad.press_serial;
+        assert_eq!(read(&mut pad, false), [lb], "the layer still follows LB");
+        assert_eq!(
+            pad.press_serial,
+            serial + 2,
+            "X was pressed: LB isn't a tap"
+        );
+        pad.stand_in_button(menu, true);
+        pad.drop_queued();
+        assert_eq!(read(&mut pad, true), [menu], "it joins the held View");
+        tick();
+        pad.stand_in_button(x, false);
+        pad.stand_in_button(x, true);
+        assert_eq!(read(&mut pad, false), [x], "a fresh press fires");
+        // A stick direction already pushed waits until it is let go.
+        pad.stand_in_stick(0, 1.0, 0.0);
+        pad.drop_queued();
+        assert_eq!(read(&mut pad, false), []);
+        tick();
+        pad.stand_in_stick(0, 1.0, 0.0);
+        assert_eq!(read(&mut pad, false), []);
+        pad.stand_in_stick(0, 0.0, 0.0);
+        pad.stand_in_stick(0, 1.0, 0.0);
+        assert_eq!(read(&mut pad, false).len(), 1, "a fresh push fires");
+    }
+
+    /// v9 ticket 128: the driver's battery is read by path, and its states shown as gilrs names them.
+    #[test]
+    fn the_drivers_battery_is_read_from_its_power_supply() {
+        let root = std::env::temp_dir().join(format!("vibeconsole-supply-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let input = root.join("class/input/input9");
+        std::fs::create_dir_all(input.join("id")).unwrap();
+        for (file, text) in [
+            ("name", "Pad"),
+            ("id/vendor", "045e"),
+            ("id/product", "0b12"),
+        ] {
+            std::fs::write(input.join(file), format!("{text}\n")).unwrap();
+        }
+        let ids = Ids("Pad".into(), 0x045e, 0x0b12);
+        let read = || power_parts(read_driver_power(&root, &ids), None).join("");
+        assert!(matches!(read_driver_power(&root, &ids), PowerInfo::Wired));
+        let supply = input.join("device/power_supply/gip0.0");
+        std::fs::create_dir_all(&supply).unwrap();
+        for (level, status, shown) in [
+            ("62", "Discharging", "battery 62%"),
+            ("63", "Charging", "battery 63% charging"),
+            ("100", "Full", "battery full"),
+            ("62", "Unknown", ""),
+            ("", "Discharging", ""),
+        ] {
+            std::fs::write(supply.join("capacity"), format!("{level}\n")).unwrap();
+            std::fs::write(supply.join("status"), format!("{status}\n")).unwrap();
+            assert_eq!(read(), shown, "{level} {status}");
+        }
+        let other = Ids("Pad".into(), 0x045e, 1);
+        assert!(matches!(read_driver_power(&root, &other), PowerInfo::Wired));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

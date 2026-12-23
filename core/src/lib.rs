@@ -107,7 +107,8 @@ pub fn emulated_log(file: &str, line: &str) {
             .create(true)
             .append(true)
             .open(dir.join(file))
-            .and_then(|mut f| writeln!(f, "{line}"));
+            // One write: two stand-ins may log at once (v9 ticket 128).
+            .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
         if let Err(error) = written {
             note(format_args!("emulated run: {file}: {error}"));
         }

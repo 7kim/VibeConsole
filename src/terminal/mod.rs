@@ -6,6 +6,7 @@ mod passwords;
 mod pause;
 mod practice;
 mod prompts;
+mod refresh;
 mod run_mode;
 mod screen_lock;
 #[cfg(test)]
@@ -26,6 +27,7 @@ use lights::Lights;
 use passwords::{Passwords, password_action, passwords_menu};
 use pause::{Opener, PauseCause};
 use prompts::*;
+use refresh::Refresh;
 use run_mode::{ModeCause, Modes, Page, RunMode};
 use speaker::Speaker;
 use std::cell::OnceCell;
@@ -793,7 +795,8 @@ struct Terminal {
     /// v7 ticket 115: the Xbox program in use (1–8), its View/Menu picker, and whether the
     /// last control used was the Xbox controller's (the header names that device's program).
     xbox_program: u8,
-    /// v7.8 ticket 06: " · <link> · <driver>" of the controller in use, read on connect.
+    /// v7.8 ticket 06: " · <link> · <driver>" of the controller in use, asked on connect
+    /// and at each refresh (`refresh.rs`).
     xbox_link: String,
     program_keys: crate::gamepad::ProgramKeys,
     last_xbox: bool,
@@ -1111,6 +1114,7 @@ struct Terminal {
     /// extension can't tell. `own_title` is the title this run gives its terminal.
     own_focus: Option<bool>,
     own_focus_at: Instant,
+    refresh: Refresh,
     own_title: String,
     rendered: String,
     rendered_size: (usize, usize),
@@ -2599,6 +2603,7 @@ impl Terminal {
             own_focus_at: Instant::now()
                 .checked_sub(STATUS_EVERY)
                 .unwrap_or_else(Instant::now),
+            refresh: Refresh::default(),
             own_title: format!("VibeConsole-{}", std::process::id()),
             rendered: String::new(),
             rendered_size: (0, 0),
@@ -7768,8 +7773,8 @@ impl Terminal {
     /// v7.7 ticket 208: whether this run's own terminal is focused, from the focused window's
     /// title. A change is a transition: held keys are released, then modifier-only mappings
     /// are held back or let through.
-    fn follow_own_focus(&mut self) -> Result<()> {
-        let own = self.focused_title().map(|title| title == self.own_title);
+    fn follow_own_focus(&mut self, title: Option<String>) -> Result<()> {
+        let own = title.map(|title| title == self.own_title);
         // Only a change in what the keyboard holds back is a transition: going from "another
         // window" to "can't tell" (a title the extension can't report) changes nothing, and
         // released keys and paused output on every such flip.
@@ -7795,8 +7800,12 @@ impl Terminal {
     }
     /// Follow the focused app (v7 ticket 12): its profile, or Default. Without the window
     /// extension the focused app is "unavailable" and Default applies.
-    fn follow_focus(&mut self, config: &mappings::Config) -> Result<()> {
-        let focused = match crate::actions::focused_app(crate::actions::gdbus_output) {
+    fn follow_focus(
+        &mut self,
+        config: &mappings::Config,
+        answer: refresh::Answer<Option<String>>,
+    ) -> Result<()> {
+        let focused = match answer {
             Ok(app) => {
                 self.focus_unavailable = false;
                 app
@@ -8081,6 +8090,7 @@ impl Terminal {
             self.notice = format!("Xbox controller ready: {name}");
             self.xbox_notice = self.notice.clone();
         }
+        self.refresh.link.forget(); // it was asked of the one before
         self.xbox_link = link_text(&pad.details());
         #[cfg(test)]
         {
@@ -9558,15 +9568,18 @@ impl Terminal {
     }
     /// The window extension must prove the agent's app is in front.
     fn answer_in_front(&self) -> bool {
-        self.answer.as_ref().is_some_and(|a| match &a.target {
-            AnswerTarget::Tmux { attached, app, .. } => {
-                *attached && app.is_some() && self.last_focus == *app
-            }
-            AnswerTarget::Orca { navigated, .. } => {
-                *navigated
-                    && crate::actions::orca_in_front(Ok(self.last_focus.clone())).unwrap_or(false)
-            }
-        })
+        let known = !self.refresh.app.old(self.clock.now());
+        known
+            && self.answer.as_ref().is_some_and(|a| match &a.target {
+                AnswerTarget::Tmux { attached, app, .. } => {
+                    *attached && app.is_some() && self.last_focus == *app
+                }
+                AnswerTarget::Orca { navigated, .. } => {
+                    *navigated
+                        && crate::actions::orca_in_front(Ok(self.last_focus.clone()))
+                            .unwrap_or(false)
+                }
+            })
     }
 
     fn answer_keys(&mut self, pad: Control, keys: &[String]) {
@@ -10640,14 +10653,16 @@ impl Terminal {
             crate::gamepad::Change::Event(event) => self.xbox_gesture(event)?,
             crate::gamepad::Change::TriggerAction(event) => self.handle_events(vec![event])?,
             crate::gamepad::Change::Connected(name) => {
-                self.xbox_link =
-                    (self.gamepad.as_ref()).map_or_else(String::new, |p| link_text(&p.details()));
+                self.refresh.link.forget();
+                self.xbox_link.clear();
+                self.ask_link();
                 self.gamepad_transition(format!(
                     "Xbox controller connected: {name}; buttons fire on their next press"
                 ))?;
                 self.open_button_light();
             }
             crate::gamepad::Change::Disconnected(name) => {
+                self.refresh.link.forget();
                 self.gamepad_transition(format!(
                     "Xbox controller disconnected: {name}; held keys released"
                 ))?;
@@ -10958,15 +10973,7 @@ impl Terminal {
             self.connecting = false;
             self.error = error.to_string();
         }
-        // v7.7 ticket 208: every status interval (scripted sessions: on their test clock, ticket 180).
-        let now = self.now();
-        if self.voice.is_none() && now.saturating_duration_since(self.own_focus_at) >= STATUS_EVERY
-        {
-            self.own_focus_at = now;
-            if let Err(error) = self.follow_own_focus() {
-                self.error = format!("own terminal focus: {error}");
-            }
-        }
+        self.hear_refresh()?;
         // v7.9 ticket 52: a save (any path) rebuilds the hints now, not at the next refresh;
         // tick runs before every draw, and drawing itself never reads the config.
         let saves = vibeconsole_core::config::saves(&self.path);
@@ -10983,12 +10990,7 @@ impl Terminal {
         }
         if self.status_at.elapsed() >= STATUS_EVERY {
             self.status_at = Instant::now();
-            // v7.8 ticket 09: the battery and profile change while it runs; read while shown.
-            if self.last_xbox
-                && let Some(pad) = &self.gamepad
-            {
-                self.xbox_link = link_text(&pad.details());
-            }
+            self.ask_refresh();
             self.refresh_agent_states();
             self.probe_status();
             // v7.9 ticket 36: whether a terminal still (or now) shows session `vibe`.
@@ -11003,14 +11005,6 @@ impl Terminal {
                 {
                     *known = attached;
                 }
-            }
-            if self.follow_apps
-                && self.voice.is_none()
-                && let Ok(config) = self.config()
-                && let Err(error) = self.follow_focus(&config)
-            {
-                self.pause(PauseCause::ProfileChangeFailed)?;
-                self.error = format!("Profile change failed: {error}; paused");
             }
         }
         if let Err(error) = self.follow_answer() {

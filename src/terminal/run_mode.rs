@@ -693,7 +693,10 @@ impl Terminal {
         self.discard_keys(); // v7.9 ticket 41: keys queued before this never fire
         self.layer_tap_press = None;
         if let Some(pad) = &mut self.gamepad {
-            pad.cancel_pulls_and_gestures();
+            match cancel {
+                true => pad.drop_queued(), // as `drain_midi` below
+                false => pad.cancel_pulls_and_gestures(),
+            }
         }
         let held = |ui: &Self| ui.output.as_ref().map_or(0, |o| o.keyboard.held());
         let before = held(self);

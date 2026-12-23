@@ -37076,4 +37076,5 @@ fn a_renamed_prompt_keeps_each_sequences_place() {
     assert_eq!(ui.positions.current(pad, &new.sequences[0].1), Some(1));
     std::fs::remove_dir_all(dir).unwrap();
 }
+mod refresh;
 mod run_modes;
