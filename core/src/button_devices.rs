@@ -1,6 +1,6 @@
 //! Physical input used for enrollment and exclusive button-device ownership.
 use crate::Result;
-use evdev::{EventType, InputEvent, KeyCode, raw_stream::RawDevice};
+use evdev::{EventType, InputEvent, KeyCode, raw_stream::RawDevice}; // Linux only: gate with the port
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
@@ -99,7 +99,7 @@ fn own_output_in(sys: &Path, node: &str) -> bool {
 
 /// v7.9 ticket 41: a key's name as the user reads it: `KEY_KP7` is "Numpad 7".
 pub fn key_name(code: u16) -> String {
-    let raw = format!("{:?}", KeyCode(code));
+    let raw = format!("{:?}", crate::key::Key(code));
     let Some(name) = raw
         .strip_prefix("KEY_")
         .or_else(|| raw.strip_prefix("BTN_"))
@@ -119,12 +119,14 @@ pub fn key_name(code: u16) -> String {
     )
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Identity {
     pub name: String,
     pub bus: u16,
     pub vendor: u16,
     pub product: u16,
+    #[serde(deserialize_with = "crate::config::files::nullable")]
     pub serial: Option<String>,
 }
 
@@ -740,7 +742,7 @@ pub mod stand_in {
             }
         }
 
-        pub fn key(&self, key: KeyCode, down: bool) {
+        pub fn key(&self, key: crate::key::Key, down: bool) {
             let mut state = self.state.borrow_mut();
             state.down = down;
             state
@@ -796,6 +798,7 @@ pub mod stand_in {
 #[cfg(test)]
 mod tests {
     use super::{stand_in::Fixture, *};
+    use crate::key::Key;
 
     /// v7.9 ticket 333: what VibeConsole presses never fires a picked key; a real keyboard's
     /// and a key remapper's keys do.
@@ -831,10 +834,10 @@ mod tests {
         let working = Fixture::new("Keyboard", "usb2", "event2", true);
         gone.unplug();
         let mut boards = Keyboards::new(vec![gone.open(), working.open()]).unwrap();
-        working.key(KeyCode::KEY_KP7, true);
-        assert_eq!(boards.poll().unwrap(), [(KeyCode::KEY_KP7.0, true)]);
-        working.key(KeyCode::KEY_KP7, false);
-        assert_eq!(boards.poll().unwrap(), [(KeyCode::KEY_KP7.0, false)]);
+        working.key(Key::KEY_KP7, true);
+        assert_eq!(boards.poll().unwrap(), [(Key::KEY_KP7.0, true)]);
+        working.key(Key::KEY_KP7, false);
+        assert_eq!(boards.poll().unwrap(), [(Key::KEY_KP7.0, false)]);
         working.unplug();
         let error = boards.poll().unwrap_err().to_string();
         assert!(error.contains("no readable keyboard left"), "{error}");
@@ -847,22 +850,22 @@ mod tests {
         let sibling = Fixture::new("Numpad interface", "usb1", "event2", true);
         let keyboard = Fixture::new("Keyboard", "usb2", "event3", true);
         let mut setup = Enrollment::new(vec![pad.open(), sibling.open()]).unwrap();
-        pad.key(KeyCode::KEY_KP7, true);
+        pad.key(Key::KEY_KP7, true);
         assert!(
             matches!(setup.poll(&[]).unwrap(), Selection::Refused(reason) if reason.contains("letter keyboard"))
         );
         let mut setup = Enrollment::new(vec![pad.open(), sibling.open(), keyboard.open()]).unwrap();
-        pad.key(KeyCode::KEY_KP7, true);
+        pad.key(Key::KEY_KP7, true);
         assert!(
             matches!(setup.poll(&[]).unwrap(), Selection::Picked(name) if name.contains("Numpad"))
         );
-        sibling.key(KeyCode::KEY_ENTER, true);
+        sibling.key(Key::KEY_ENTER, true);
         assert!(
             matches!(setup.poll(&[]).unwrap(), Selection::Refused(reason) if reason.contains("different physical"))
         );
-        keyboard.key(KeyCode::KEY_ENTER, true);
+        keyboard.key(Key::KEY_ENTER, true);
         assert!(matches!(setup.poll(&[]).unwrap(), Selection::Waiting));
-        keyboard.key(KeyCode::KEY_ENTER, false);
+        keyboard.key(Key::KEY_ENTER, false);
         assert!(matches!(setup.poll(&[]).unwrap(), Selection::Confirmed(id) if id == pad.identity));
         assert!(pad.transitions().is_empty());
     }
@@ -875,19 +878,19 @@ mod tests {
         let pad = Fixture::new("Numpad", "usb1", "event1", false);
         let keyboard = Fixture::new("Keyboard", "usb2", "event2", true);
         let mut setup = Enrollment::new(vec![other.open(), pad.open(), keyboard.open()]).unwrap();
-        pad.key(KeyCode::KEY_KP7, true);
+        pad.key(Key::KEY_KP7, true);
         assert!(
             matches!(setup.poll(&[]).unwrap(), Selection::Picked(name) if name.contains("Numpad"))
         );
         other.unplug();
-        keyboard.key(KeyCode::KEY_ENTER, true);
+        keyboard.key(Key::KEY_ENTER, true);
         assert!(matches!(setup.poll(&[]).unwrap(), Selection::Waiting));
-        keyboard.key(KeyCode::KEY_ENTER, false);
+        keyboard.key(Key::KEY_ENTER, false);
         assert!(matches!(setup.poll(&[]).unwrap(), Selection::Confirmed(id) if id == pad.identity));
 
         let other = Fixture::new("Macro pad", "usb0", "event0", false);
         let mut setup = Enrollment::new(vec![other.open(), pad.open(), keyboard.open()]).unwrap();
-        pad.key(KeyCode::KEY_KP7, true);
+        pad.key(Key::KEY_KP7, true);
         assert!(matches!(setup.poll(&[]).unwrap(), Selection::Picked(_)));
         pad.unplug();
         let error = setup.poll(&[]).err().unwrap().to_string();

@@ -13,10 +13,11 @@ evdev = "0.13.2"
 libc = { version = "0.2", default-features = false }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 # v7.9 ticket 50: its de traits, to read hook JSON as a stream (already built for serde_json).
-serde = "1.0.229"
+serde = { version = "1.0.229", features = ["derive"] }
 midir = "0.11.1"
 gilrs = "0.11.2"
 keyring = "4.2.0"
 pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
 sha2 = { version = "0.11.3", default-features = false }
 getrandom = { version = "0.4.4", default-features = false }
+serde_path_to_error = "0.1.20"

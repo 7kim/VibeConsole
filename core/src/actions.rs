@@ -312,12 +312,12 @@ impl Media {
             Self::Stop => "Stop",
         }
     }
-    pub fn key(self) -> evdev::KeyCode {
+    pub fn key(self) -> crate::key::Key {
         match self {
-            Self::PlayPause => evdev::KeyCode::KEY_PLAYPAUSE,
-            Self::Next => evdev::KeyCode::KEY_NEXTSONG,
-            Self::Previous => evdev::KeyCode::KEY_PREVIOUSSONG,
-            Self::Stop => evdev::KeyCode::KEY_STOPCD,
+            Self::PlayPause => crate::key::Key::KEY_PLAYPAUSE,
+            Self::Next => crate::key::Key::KEY_NEXTSONG,
+            Self::Previous => crate::key::Key::KEY_PREVIOUSSONG,
+            Self::Stop => crate::key::Key::KEY_STOPCD,
         }
     }
 }
@@ -525,7 +525,7 @@ pub fn browser_keys(
     browser: Browser,
     what: &BrowserDo,
     focused: Result<Option<String>>,
-    tap: &dyn Fn(Vec<evdev::KeyCode>) -> Result<()>,
+    tap: &dyn Fn(Vec<crate::key::Key>) -> Result<()>,
 ) -> Result<String> {
     let keys = browser.keys(what).ok_or_else(|| {
         format!(
@@ -822,7 +822,7 @@ pub fn system(
     action: &System,
     installed: impl Fn(&str) -> bool,
     mut run: impl FnMut(&str, &[String]) -> Result<String>,
-    tap: &dyn Fn(Vec<evdev::KeyCode>) -> Result<()>,
+    tap: &dyn Fn(Vec<crate::key::Key>) -> Result<()>,
 ) -> Result<String> {
     system_at(action, Path::new("/sys"), installed, &mut run, tap)
 }
@@ -832,10 +832,10 @@ pub fn system_at(
     sys: &Path,
     installed: impl Fn(&str) -> bool,
     run: &mut dyn FnMut(&str, &[String]) -> Result<String>,
-    tap: &dyn Fn(Vec<evdev::KeyCode>) -> Result<()>,
+    tap: &dyn Fn(Vec<crate::key::Key>) -> Result<()>,
 ) -> Result<String> {
     let Some((program, mut args)) = action.command() else {
-        tap(vec![evdev::KeyCode::KEY_SYSRQ])?;
+        tap(vec![crate::key::Key::KEY_SYSRQ])?;
         return Ok("Screenshot: Print key sent".into());
     };
     if *action == System::ControllerOff {
@@ -956,6 +956,22 @@ impl Action {
                 .iter()
                 .flat_map(|step| match step {
                     Step::Do(action) => action.prompt_files(),
+                    _ => Vec::new(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+    /// The names [`Self::prompt_files`] lists, to rename them (v9 ticket 10).
+    pub(crate) fn prompt_files_mut(&mut self) -> Vec<&mut String> {
+        match self {
+            Self::Prompt { file, .. } | Self::PromptOwn { file, .. } => vec![file],
+            Self::Choice(choices) | Self::PromptSequence(choices) => {
+                (choices.iter_mut().flat_map(Self::prompt_files_mut)).collect()
+            }
+            Self::Sequence(steps) | Self::PressSequence(steps) => (steps.iter_mut())
+                .flat_map(|step| match step {
+                    Step::Do(action) => action.prompt_files_mut(),
                     _ => Vec::new(),
                 })
                 .collect(),
@@ -2227,7 +2243,7 @@ fn orca_keys(
     steps: &[Step],
     focused: Result<Option<String>>,
     cancelled: &dyn Fn() -> bool,
-    tap: &dyn Fn(Vec<evdev::KeyCode>) -> Result<()>,
+    tap: &dyn Fn(Vec<crate::key::Key>) -> Result<()>,
 ) -> Result<Option<String>> {
     if !orca_in_front(focused)? {
         return Ok(Some("Orca isn't focused; nothing sent".into()));
@@ -3753,7 +3769,7 @@ fn paste_focused(
     enter: bool,
     clipboard: Option<String>,
     cancelled: &dyn Fn() -> bool,
-    tap: &dyn Fn(Vec<evdev::KeyCode>) -> Result<()>,
+    tap: &dyn Fn(Vec<crate::key::Key>) -> Result<()>,
     wl_copy: impl FnOnce() -> Command,
 ) -> Result<()> {
     tap(crate::keyboard::paste_keys(shift))?;
@@ -3765,7 +3781,7 @@ fn paste_focused(
         copy_back(&text, wl_copy())?;
     }
     if enter {
-        tap(vec![evdev::KeyCode::KEY_ENTER])?;
+        tap(vec![crate::key::Key::KEY_ENTER])?;
     }
     Ok(())
 }
@@ -4069,7 +4085,7 @@ struct Job {
 }
 /// Keys the worker asks the session to tap on its virtual keyboard, with the reply channel.
 pub type TapRequest = (
-    Vec<evdev::KeyCode>,
+    Vec<crate::key::Key>,
     mpsc::SyncSender<std::result::Result<(), String>>,
 );
 /// `Dispatcher::submit` error when earlier requests are still waiting.
@@ -4340,7 +4356,7 @@ impl Dispatcher {
         let epoch = Arc::new(AtomicU64::new(0));
         let asked = epoch.clone();
         let mut dispatcher = Self::build(epoch, move |action, node, cancelled, confirmed| {
-            let tap = |keys: Vec<evdev::KeyCode>| tap(&taps, &asked, keys, cancelled);
+            let tap = |keys: Vec<crate::key::Key>| tap(&taps, &asked, keys, cancelled);
             perform(action, node.map(|node| (node, confirmed)), cancelled, &tap)
         });
         dispatcher.taps = Some(tap_requests);
@@ -4476,7 +4492,7 @@ impl Dispatcher {
 fn tap(
     taps: &mpsc::SyncSender<(u64, TapRequest)>,
     epoch: &AtomicU64,
-    keys: Vec<evdev::KeyCode>,
+    keys: Vec<crate::key::Key>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
     // Read before the check: if not cancelled after it, this is still the job's epoch.
@@ -4505,7 +4521,7 @@ fn perform(
     action: &Action,
     flow_keyboard: Option<(&Path, bool)>,
     cancelled: &dyn Fn() -> bool,
-    tap: &dyn Fn(Vec<evdev::KeyCode>) -> Result<()>,
+    tap: &dyn Fn(Vec<crate::key::Key>) -> Result<()>,
 ) -> Result<String> {
     match action {
         Action::OrcaKeys(steps) => orca_keys(steps, focused_app(gdbus_output), cancelled, tap)
@@ -5290,7 +5306,7 @@ mod tests {
     fn orca_keys_are_sent_only_while_orca_is_focused() {
         let needs_me = crate::mappings::orca_needs_me_steps();
         let sent = std::cell::RefCell::new(Vec::new());
-        let tap = |keys: Vec<evdev::KeyCode>| {
+        let tap = |keys: Vec<crate::key::Key>| {
             sent.borrow_mut().push(keys);
             Ok(())
         };
@@ -5302,8 +5318,8 @@ mod tests {
         assert_eq!(
             *sent.borrow(),
             [
-                vec![evdev::KeyCode::KEY_LEFTCTRL, evdev::KeyCode::KEY_J],
-                vec![evdev::KeyCode::KEY_LEFTCTRL, evdev::KeyCode::KEY_1]
+                vec![crate::key::Key::KEY_LEFTCTRL, crate::key::Key::KEY_J],
+                vec![crate::key::Key::KEY_LEFTCTRL, crate::key::Key::KEY_1]
             ]
         );
         sent.borrow_mut().clear();
@@ -6239,7 +6255,7 @@ mod tests {
     /// and recording keyboard only.
     #[test]
     fn focused_clipboard_prompt_puts_the_copied_text_back() {
-        use evdev::KeyCode;
+        use crate::key::Key;
         let dir = std::env::temp_dir().join(format!("vibeconsole-restore-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -6263,8 +6279,8 @@ mod tests {
             .unwrap();
             // The paste reads the clipboard at Ctrl+V: what the window got.
             let pasted = std::cell::RefCell::new(None);
-            let tap = |k: Vec<KeyCode>| {
-                if k == [KeyCode::KEY_LEFTCTRL, KeyCode::KEY_V] {
+            let tap = |k: Vec<Key>| {
+                if k == [Key::KEY_LEFTCTRL, Key::KEY_V] {
                     *pasted.borrow_mut() = Some(fs::read_to_string(&clipboard).unwrap());
                 }
                 keys.borrow_mut().push(k);
@@ -6277,8 +6293,8 @@ mod tests {
         let (pasted, keys, after) = fire("Explain ${CLIPBOARD}", "foo");
         assert_eq!(pasted.as_deref(), Some("Explain foo"));
         assert_eq!(after, "foo", "the copied text is back");
-        let paste = vec![KeyCode::KEY_LEFTCTRL, KeyCode::KEY_V];
-        assert_eq!(keys, [paste.clone(), vec![KeyCode::KEY_ENTER]]);
+        let paste = vec![Key::KEY_LEFTCTRL, Key::KEY_V];
+        assert_eq!(keys, [paste.clone(), vec![Key::KEY_ENTER]]);
         // Firing again pastes the same prompt, not one built on the last.
         assert_eq!(
             fire("Explain ${CLIPBOARD}", &after).0.as_deref(),
@@ -6440,8 +6456,8 @@ mod tests {
         assert_eq!(
             keys,
             [
-                (evdev::KeyCode::KEY_LEFTSHIFT, true),
-                (evdev::KeyCode::KEY_LEFTSHIFT, false)
+                (crate::key::Key::KEY_LEFTSHIFT, true),
+                (crate::key::Key::KEY_LEFTSHIFT, false)
             ]
         );
         assert_eq!(Action::parse("flow-start").unwrap(), Action::Flow);
@@ -6614,7 +6630,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        use evdev::KeyCode as K;
+        use crate::key::Key as K;
         assert_eq!(
             keys.into_inner(),
             [vec![K::KEY_LEFTCTRL, K::KEY_V], vec![K::KEY_ENTER]]
@@ -6673,7 +6689,7 @@ mod tests {
             match &action {
                 System::Screenshot => {
                     assert!(ran.is_empty());
-                    assert_eq!(taps, [vec![evdev::KeyCode::KEY_SYSRQ]]);
+                    assert_eq!(taps, [vec![crate::key::Key::KEY_SYSRQ]]);
                 }
                 _ => {
                     assert_eq!(ran.len(), 1, "{action:?}");
@@ -6802,7 +6818,7 @@ mod tests {
     /// URL opens through the browser's rpm, else its Flatpak, as one argument.
     #[test]
     fn browser_keys_only_reach_the_focused_browser() {
-        use evdev::KeyCode as K;
+        use crate::key::Key as K;
         let send = |browser, what: &BrowserDo, focused: Result<Option<String>>| {
             let taps = std::cell::RefCell::new(Vec::new());
             let notice = browser_keys(browser, what, focused, &|k| {
@@ -6913,7 +6929,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        use evdev::KeyCode as K;
+        use crate::key::Key as K;
         assert_eq!(
             taps.into_inner(),
             [vec![K::KEY_PLAYPAUSE], vec![K::BTN_LEFT]]
@@ -7156,7 +7172,7 @@ mod tests {
     /// an empty selection sends nothing.
     #[test]
     fn every_prompt_kind_fills_in_the_selection_and_clipboard() {
-        use evdev::KeyCode as K;
+        use crate::key::Key as K;
         let (root, _stand_in) = stand_in_desktop("kinds");
         let config_path = crate::mappings::config_path().unwrap();
         assert!(config_path.starts_with(&root), "{config_path:?}");
@@ -7304,7 +7320,7 @@ mod tests {
 
     #[test]
     fn typed_sequence_releases_each_chord_before_the_next() {
-        use evdev::KeyCode;
+        use crate::key::Key;
         let mut output = crate::keyboard::Output::recording(&[]).unwrap();
         output.keyboard.resume();
         let action = Action::Sequence(
@@ -7320,16 +7336,16 @@ mod tests {
         assert_eq!(
             output.into_inner().recorded,
             [
-                (KeyCode::KEY_LEFTSHIFT, true),
-                (KeyCode::KEY_T, true),
-                (KeyCode::KEY_T, false),
-                (KeyCode::KEY_LEFTSHIFT, false),
-                (KeyCode::KEY_LEFTSHIFT, true),
-                (KeyCode::KEY_H, true),
-                (KeyCode::KEY_H, false),
-                (KeyCode::KEY_LEFTSHIFT, false),
-                (KeyCode::KEY_E, true),
-                (KeyCode::KEY_E, false),
+                (Key::KEY_LEFTSHIFT, true),
+                (Key::KEY_T, true),
+                (Key::KEY_T, false),
+                (Key::KEY_LEFTSHIFT, false),
+                (Key::KEY_LEFTSHIFT, true),
+                (Key::KEY_H, true),
+                (Key::KEY_H, false),
+                (Key::KEY_LEFTSHIFT, false),
+                (Key::KEY_E, true),
+                (Key::KEY_E, false),
             ]
         );
     }
@@ -7599,14 +7615,14 @@ mod tests {
             reply.send(Ok(())).unwrap();
             keys
         });
-        tap(&taps, &epoch, vec![evdev::KeyCode::KEY_ENTER], &|| false).unwrap();
-        assert_eq!(session.join().unwrap(), [evdev::KeyCode::KEY_ENTER]);
+        tap(&taps, &epoch, vec![crate::key::Key::KEY_ENTER], &|| false).unwrap();
+        assert_eq!(session.join().unwrap(), [crate::key::Key::KEY_ENTER]);
         // A request asked before a cancel is refused, never handed to the keyboard.
         let mut dispatcher = Dispatcher::with(|_, _, _| Ok(String::new()));
         let (taps, requests) = mpsc::sync_channel(4);
         dispatcher.taps = Some(requests);
         let (reply, answer) = mpsc::sync_channel(1);
-        taps.send((0, (vec![evdev::KeyCode::KEY_V], reply)))
+        taps.send((0, (vec![crate::key::Key::KEY_V], reply)))
             .unwrap();
         dispatcher.cancel();
         assert!(dispatcher.tap_requests().is_empty());
@@ -7619,7 +7635,7 @@ mod tests {
             c.store(true, Ordering::Release);
         });
         assert!(
-            tap(&taps, &epoch, vec![evdev::KeyCode::KEY_ENTER], &|| cancel
+            tap(&taps, &epoch, vec![crate::key::Key::KEY_ENTER], &|| cancel
                 .load(Ordering::Acquire))
             .is_err()
         );

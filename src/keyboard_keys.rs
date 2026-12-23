@@ -4,12 +4,12 @@
 //! Shift is down by then, and a held key would stick. The extension lets go when the socket closes: on pause, quit
 //! and error, and also when VibeConsole crashes.
 use crate::Result;
-use evdev::KeyCode;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
+use vibeconsole_core::key::Key;
 
 /// The picked keys being caught. Dropping it gives them back.
 pub struct Caught {
@@ -41,7 +41,7 @@ fn on_device() -> IsDown {
             };
         }
         match open[node].get_key_state() {
-            Ok(keys) => keys.contains(evdev::KeyCode(key)),
+            Ok(keys) => keys.contains(evdev::KeyCode(key)), // Linux only: gate with the port
             Err(_) => {
                 open.remove(node); // unplugged
                 false
@@ -204,11 +204,11 @@ impl Picked {
     }
 
     /// Before VibeConsole presses `keys`: when it returns, the desktop catches none of them.
-    pub fn give_back(&mut self, keys: &[KeyCode]) -> Result<()> {
+    pub fn give_back(&mut self, keys: &[Key]) -> Result<()> {
         let Some(caught) = &self.caught else {
             return Ok(());
         };
-        let own = |key: &u16| keys.contains(&KeyCode(*key));
+        let own = |key: &u16| keys.contains(&Key(*key));
         let (out, rest): (Vec<u16>, Vec<u16>) = caught.asked.iter().partition(|key| own(key));
         if !out.is_empty() {
             self.ask(&rest)?;
@@ -223,8 +223,8 @@ impl Picked {
 
     /// Catches each key given back again, once VibeConsole doesn't hold it (`held`) and GNOME
     /// has seen its last press.
-    pub fn catch_again(&mut self, held: impl Fn(KeyCode) -> bool) -> Result<()> {
-        let due = |(key, at): &(u16, Instant)| at.elapsed() >= CATCH_AGAIN && !held(KeyCode(*key));
+    pub fn catch_again(&mut self, held: impl Fn(Key) -> bool) -> Result<()> {
+        let due = |(key, at): &(u16, Instant)| at.elapsed() >= CATCH_AGAIN && !held(Key(*key));
         let (again, freed): (Vec<_>, Vec<_>) = self.freed.iter().copied().partition(due);
         if again.is_empty() {
             return Ok(());

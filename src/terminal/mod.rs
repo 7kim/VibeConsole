@@ -1,7 +1,9 @@
+mod change_input;
 mod dictation;
 mod lights;
 mod passwords;
 mod pause;
+mod prompts;
 mod screen_lock;
 #[cfg(test)]
 pub(crate) use screen_lock::LockSources;
@@ -15,10 +17,12 @@ use crate::{
     mappings::{self, Mapping},
     midi,
 };
+use change_input::change_input;
 use dictation::{Cancelled, Dictation};
 use lights::Lights;
 use passwords::{Passwords, password_action, passwords_menu};
 use pause::{Opener, PauseCause};
+use prompts::*;
 use speaker::Speaker;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -388,10 +392,10 @@ trait Devices {
     fn page_hints(&self) -> Vec<String> {
         Vec::new()
     }
-    fn context(&self) -> u8 {
-        0
+    fn context(&self) -> mappings::Context {
+        mappings::Context::FIRST
     }
-    fn program(&self) -> Option<(u8, crate::feedback::Payload)> {
+    fn program(&self) -> Option<(crate::mappings::Context, crate::feedback::Payload)> {
         None
     }
     fn label(&mut self, control: Control, _current: &[Mapping]) -> Result<Option<String>> {
@@ -402,6 +406,8 @@ trait Devices {
     fn applied(&mut self) -> Result<()> {
         Ok(())
     }
+    /// v9 ticket 10: a prompt was renamed, `old` to `new`: no sequence starts over for it.
+    fn renamed_prompt(&mut self, _old: &mappings::Config, _new: &mappings::Config) {}
     /// The first control pressed (a note or an Xbox button) or moved (a CC or pitch bend).
     fn learn(&mut self) -> Result<Option<Control>>;
     /// "Learn an Xbox button" (v7 ticket 45): like `learn`, under its own title.
@@ -726,7 +732,7 @@ struct VoiceCapture {
 }
 
 enum VoicePhase {
-    Opening(Vec<evdev::KeyCode>),
+    Opening(Vec<vibeconsole_core::key::Key>),
     Recording,
     Released,
 }
@@ -743,7 +749,7 @@ struct StatusProbe {
 }
 
 struct Terminal {
-    context: u8,
+    context: mappings::Context,
     /// v7.9 ticket 36: Answer the waiting agent's answer mode, while it lasts.
     answer: Option<Answering>,
     /// Another MIDI device by name (v7 ticket 06); None is the Akai. It never gets
@@ -1134,8 +1140,8 @@ impl Terminal {
     /// recorded"; never guessed).
     fn run_state(&self) -> String {
         let program = format!(
-            "Program {} {}",
-            self.context + 1,
+            "{} {}",
+            mappings::program_label(self.context),
             if self.context_verified {
                 "verified"
             } else {
@@ -1208,8 +1214,8 @@ impl Terminal {
     /// errors name controls, actions and prompt files, never what was pasted or typed.
     fn journal_status(&mut self) {
         let program = format!(
-            "Program {} {}",
-            self.context + 1,
+            "{} {}",
+            mappings::program_label(self.context),
             if self.context_verified {
                 "verified"
             } else {
@@ -1365,7 +1371,7 @@ impl Terminal {
         let program = match (
             &self.device,
             self.program_names
-                .get(usize::from(self.context))
+                .get(usize::from(self.context.slot().unwrap_or(u8::MAX)))
                 .filter(|_| self.input.is_some()),
         ) {
             (Some(device), _) => format!("MIDI device {device}"),
@@ -2354,7 +2360,7 @@ impl Terminal {
             })
         };
         let mut terminal = Self {
-            context: 0,
+            context: mappings::Context::FIRST,
             device: None,
             gamepad: None,
             #[cfg(not(test))]
@@ -5869,7 +5875,7 @@ impl Terminal {
             _ => Some(format!("whether {agent} runs can't be told")),
         }
     }
-    fn tap(&mut self, keys: &[evdev::KeyCode]) -> Result<()> {
+    fn tap(&mut self, keys: &[vibeconsole_core::key::Key]) -> Result<()> {
         self.output
             .as_mut()
             .ok_or("virtual keyboard unavailable")?
@@ -6685,7 +6691,7 @@ impl Terminal {
     ) -> Result<()> {
         // v7.9 ticket 36: an answer-layer key goes to the agent's window, on the press.
         if let Some(m) = fired.filter(|m| {
-            m.context == mappings::ANSWER_CONTEXT && m.action == crate::actions::Action::Shortcut
+            m.context == mappings::Context::Answer && m.action == crate::actions::Action::Shortcut
         }) {
             // B's key waits for its release: held one second, B leaves without sending it.
             if active && pad != ANSWER_LEAVE {
@@ -7193,9 +7199,9 @@ impl Terminal {
                         let title = voice.window.title.clone();
                         if self.voice_focus().is_ok_and(|focused| focused == title) {
                             self.tap(&[if key == Key::Enter {
-                                evdev::KeyCode::KEY_ENTER
+                                vibeconsole_core::key::Key::KEY_ENTER
                             } else {
-                                evdev::KeyCode::KEY_ESC
+                                vibeconsole_core::key::Key::KEY_ESC
                             }])?;
                         }
                     }
@@ -7437,7 +7443,7 @@ impl Terminal {
         if !self.approved_buttons.is_empty() || !self.picked_keys.is_empty() {
             let config = mappings::load_config(&self.path)?;
             all.extend(
-                (config.mappings.into_iter()).filter(|m| m.context == mappings::BUTTON_CONTEXT),
+                (config.mappings.into_iter()).filter(|m| m.context == mappings::Context::Buttons),
             );
         }
         // v7.9 ticket 33: Hold to talk holds Flow's recorded shortcut, so the keyboard lets it
@@ -7466,7 +7472,7 @@ impl Terminal {
         // waits for the one-second hold unless the agent's app is known to be in front.
         if let Some(answer) = &self.answer {
             let keys = all.iter_mut().filter(|m| {
-                m.context == mappings::ANSWER_CONTEXT
+                m.context == mappings::Context::Answer
                     && m.action == crate::actions::Action::Shortcut
             });
             for m in keys {
@@ -7511,7 +7517,7 @@ impl Terminal {
             .profile
             .as_deref()
             .and_then(|name| config.profile(name));
-        let context = mappings::xbox_context(self.xbox_program, layer_n);
+        let context = mappings::Context::xbox(self.xbox_program, layer_n);
         mappings::overlay(&layer, profile, context)
     }
     /// v7.7 ticket 160: one map cell `width` wide: a mark (◆ pressed in the last second or
@@ -7929,7 +7935,7 @@ impl Terminal {
             return Ok(mappings::load_config(&self.path)?
                 .mappings
                 .into_iter()
-                .find(|m| m.context == mappings::BUTTON_CONTEXT && m.control == control));
+                .find(|m| m.context == mappings::Context::Buttons && m.control == control));
         }
         Ok(self
             .run_mappings
@@ -8808,7 +8814,7 @@ impl Terminal {
         }
         let combos = match &event {
             Event::Press(_) => (mappings::load_config(&self.path)?.mappings.into_iter())
-                .filter(|m| m.context == mappings::BUTTON_CONTEXT)
+                .filter(|m| m.context == mappings::Context::Buttons)
                 .map(|m| m.control)
                 .filter(|&control| crate::gamepad::combo_buttons(control).is_some())
                 .collect(),
@@ -9255,7 +9261,7 @@ impl Terminal {
                     {
                         if let Some(mapping) = self
                             .fired(*pad)?
-                            .filter(|m| m.context == mappings::ANSWER_CONTEXT)
+                            .filter(|m| m.context == mappings::Context::Answer)
                             .filter(|m| m.action == crate::actions::Action::Shortcut)
                         {
                             if answer_key_risky(&mapping, self.answer_in_front()) {
@@ -9370,7 +9376,7 @@ impl Terminal {
                     .as_ref()
                     .map(Mapping::action_label)
                     .unwrap_or_default();
-                self.notice = match fired.is_some_and(|m| m.context == mappings::ANSWER_CONTEXT) {
+                self.notice = match fired.is_some_and(|m| m.context == mappings::Context::Answer) {
                     // v7.9 ticket 36
                     true => format!(
                         "{}: hold 1 s to accept: the agent's app isn't known to be in front",
@@ -9982,8 +9988,7 @@ impl Terminal {
             self.controller = Some(if self.follow_programs {
                 crate::feedback::Controller::start_follow(
                     self.input.as_mut().unwrap(),
-                    self.program_snapshot
-                        .map(|snapshot| (self.context, snapshot)),
+                    self.context.slot().zip(self.program_snapshot),
                 )?
             } else {
                 crate::feedback::Controller::start_verified(
@@ -10061,7 +10066,8 @@ impl Terminal {
                     None => format!("Xbox · {name}"),
                 })
             }
-            Some(Picked::Akai(context)) => {
+            Some(Picked::Akai(context @ mappings::Context::Akai(slot))) => {
+                let slot = slot.get();
                 self.program_connection()?;
                 self.context_verified = false;
                 self.feedback_allowed = false;
@@ -10069,7 +10075,7 @@ impl Terminal {
                     .input
                     .as_mut()
                     .ok_or("MIDI input: disconnected during program selection")?;
-                let snapshot = crate::feedback::select(input, context)?;
+                let snapshot = crate::feedback::select(input, slot)?;
                 // Bound draining even if the controller generates continuous arpeggiator traffic.
                 for _ in 0..1024 {
                     if input.next()?.is_none() {
@@ -10096,7 +10102,7 @@ impl Terminal {
                 self.reconnected = true;
                 None
             }
-            None => None,
+            Some(Picked::Akai(_)) | None => None,
         };
         if self.context_verified {
             if was_running {
@@ -10155,7 +10161,7 @@ impl Terminal {
                 ui,
                 "Rename stored program (current RAM stays unchanged)",
                 &names,
-                ui.context as usize,
+                ui.context.slot().unwrap_or_default().into(),
             )?
             else {
                 return Ok(None);
@@ -10460,6 +10466,7 @@ impl Terminal {
                 payload,
                 names,
             } => {
+                let context = context.map(mappings::Context::akai);
                 self.program_names = names;
                 if self.context_verified
                     && context == Some(self.context)
@@ -10539,8 +10546,8 @@ impl Terminal {
                 self.prepare_connection()?;
                 self.notice = format!(
                     "Detected {} from current hardware.{}",
-                    self.program_names
-                        .get(usize::from(context))
+                    (context.slot())
+                        .and_then(|slot| self.program_names.get(usize::from(slot)))
                         .cloned()
                         .unwrap_or_else(|| mappings::program_label(context)),
                     if self
@@ -11476,7 +11483,7 @@ impl Terminal {
         self.suspend()?;
         let feedback = self.idle.enabled() || mappings.iter().any(|m| m.feedback.enabled());
         if self.service()
-            && ((self.context != 0 && self.device.is_none())
+            && ((self.context != mappings::Context::FIRST && self.device.is_none())
                 || mappings.iter().any(|m| m.input != mappings::Input::Pad))
         {
             return Err("validation: background startup supports the confirmed original pad setup only; configure other contexts/controls interactively".into());
@@ -11813,6 +11820,7 @@ Changing musical settings while running is unsupported.",
         let (context, payload) = self
             .program()
             .ok_or("select a verified program before changing knob mode")?;
+        let slot = (context.slot()).ok_or("only an Akai program has knob modes to change")?;
         let (channel, cc) = relative_source(&samples)?;
         let knobs = (0..8)
             .filter(|k| payload[0x55 + 20 * k] == cc)
@@ -11828,8 +11836,8 @@ Changing musical settings while running is unsupported.",
         if question(
             self,
             &format!(
-                "Switch Program {} Knob {knob} (CC {cc}) to Relative?",
-                context + 1
+                "Switch {} Knob {knob} (CC {cc}) to Relative?",
+                mappings::program_label(context)
             ),
             &strings(&["Cancel", "Switch and capture ticks"]),
         )? != Some(1)
@@ -11839,7 +11847,7 @@ Changing musical settings while running is unsupported.",
         self.program_connection()?;
         let next = crate::feedback::set_knob_mode(
             self.input.as_mut().ok_or("MIDI input: disconnected")?,
-            context,
+            slot,
             knob,
             cc,
             true,
@@ -11904,7 +11912,7 @@ Changing musical settings while running is unsupported.",
                 self.program_connection()?;
                 crate::feedback::set_knob_mode(
                     self.input.as_mut().ok_or("MIDI input: disconnected")?,
-                    context,
+                    slot,
                     knob,
                     cc,
                     false,
@@ -12495,10 +12503,10 @@ impl Devices for Terminal {
             result
         })
     }
-    fn context(&self) -> u8 {
+    fn context(&self) -> mappings::Context {
         self.context
     }
-    fn program(&self) -> Option<(u8, crate::feedback::Payload)> {
+    fn program(&self) -> Option<(crate::mappings::Context, crate::feedback::Payload)> {
         self.program_snapshot
             .filter(|_| self.context_verified)
             .map(|payload| (self.context, payload))
@@ -12529,6 +12537,11 @@ Labels assigned to other controls in this program are omitted.",
             self.suspend()?; // a transition; the next menu key read resumes on the new set
         }
         Ok(())
+    }
+    fn renamed_prompt(&mut self, old: &mappings::Config, new: &mappings::Config) {
+        for (was, now) in walked(old).iter().zip(walked(new)) {
+            self.positions.carry(was, &now, &|_| false);
+        }
     }
     // ponytail: knob and joystick learning stay silent from start to end (their menus sit
     // between controller writes), so they still need the keyboard's Enter.
@@ -13023,8 +13036,8 @@ enum Resume {
 /// v7.8 ticket 07: a program picked in program select.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Picked {
-    /// The Akai's program (its context, 0–7).
-    Akai(u8),
+    /// The Akai's program.
+    Akai(mappings::Context),
     /// The Xbox program (1–8).
     Xbox(u8),
 }
@@ -13050,7 +13063,7 @@ fn program_select<U: Ui>(
             .collect::<Vec<_>>()
     };
     let rows = (0..akai.len() as u8)
-        .map(Picked::Akai)
+        .map(|slot| Picked::Akai(mappings::Context::akai(slot)))
         .chain((1..=xbox.len() as u8).map(Picked::Xbox))
         .collect::<Vec<_>>();
     let initial = rows.iter().position(|p| *p == at).unwrap_or(0);
@@ -13832,7 +13845,7 @@ fn store_step_sequence(
             m.risky = true;
         }
     }
-    mappings::serialize_config(&config).map_err(stage("validation"))?;
+    config.validate().map_err(stage("validation"))?;
     mappings::save_config(path, &config).map_err(stage("file I/O"))?;
     ui.applied().map_err(stage("controller I/O"))?;
     if ask {
@@ -13901,7 +13914,7 @@ fn saved_step_sequences(
                     return Ok(());
                 }
                 mappings::rename_step_sequence(&mut config, &name, new.trim())?;
-                mappings::serialize_config(&config).map_err(stage("validation"))?;
+                config.validate().map_err(stage("validation"))?;
                 mappings::save_config(path, &config).map_err(stage("config save"))?;
                 renamed.push((name.clone(), new.trim().to_owned()));
                 ui.applied().map_err(stage("controller I/O"))
@@ -13930,7 +13943,7 @@ fn saved_step_sequences(
                     return Ok(());
                 }
                 config.step_sequences.retain(|(n, _)| *n != name);
-                mappings::serialize_config(&config).map_err(stage("validation"))?;
+                config.validate().map_err(stage("validation"))?;
                 mappings::save_config(path, &config).map_err(stage("config save"))?;
                 if !users.is_empty() {
                     ui.applied().map_err(stage("controller I/O"))?;
@@ -16068,7 +16081,7 @@ fn preset_files(dir: &Path) -> Vec<String> {
 fn preset_uses(
     path: &Path,
     config: &mappings::Config,
-    program: Option<&(u8, crate::feedback::Payload)>,
+    program: Option<&(crate::mappings::Context, crate::feedback::Payload)>,
     names: &dyn Fn(&crate::actions::Action) -> bool,
 ) -> Vec<String> {
     let dir = beside(path, "presets");
@@ -16436,7 +16449,7 @@ fn import_profile_file(ui: &mut impl Ui, path: &Path) -> Result<()> {
     }
     let text = std::fs::read_to_string(&file).map_err(stage("file I/O"))?;
     let mut config = mappings::load_config(path)?;
-    let profile = mappings::import_profile(&text, &config)
+    let profile = vibeconsole_core::exchange::import_profile(&text, &config)
         .map_err(|e| format!("validation: {}: {e}; nothing imported", files[index]))?;
     config.profiles.push(profile);
     mappings::save_config(path, &config)
@@ -16656,7 +16669,7 @@ fn ask_recommendations(ui: &mut impl Ui, path: &Path) -> Result<()> {
                     return Ok(());
                 }
                 let pad = Control::from_note(10, 36).ok_or("no example pad")?;
-                let example = mappings::export_profile(&mappings::Profile {
+                let example = vibeconsole_core::exchange::export_profile(&mappings::Profile {
                     name: "AI".into(),
                     apps: Vec::new(),
                     mappings: vec![Mapping::new(pad, "Ctrl+T", "hold")?],
@@ -16758,9 +16771,9 @@ fn stage_recommendation(
 ) -> Result<Vec<String>> {
     let profile = recommendation.text.lines().nth(1).unwrap_or_default();
     if profile.split('\t').nth(2) != Some("-") {
-        let text = mappings::profile_text_from_reply(&recommendation.text)
+        let text = vibeconsole_core::exchange::profile_text_from_reply(&recommendation.text)
             .ok_or("the reply has no profile in VibeConsole's format")?;
-        let mut profile = mappings::import_profile(&text, config)?;
+        let mut profile = vibeconsole_core::exchange::import_profile(&text, config)?;
         mappings::check_profile_controls(&mut profile, devices)?;
         mappings::refuse_risky(&profile.mappings)?;
         let words = vec![mappings::profile_in_words(&profile)];
@@ -17147,7 +17160,7 @@ fn ask_about(ui: &mut impl Ui, path: &Path) -> Result<()> {
         .trim()
         .to_owned();
     let mut lines = crate::screen::wrap(&answer, ui.width().saturating_sub(6));
-    let proposal = mappings::profile_text_from_reply(&reply);
+    let proposal = vibeconsole_core::exchange::profile_text_from_reply(&reply);
     lines.push(String::new());
     lines.push(sent_skill(AskKind::About));
     if proposal.is_some() {
@@ -17185,7 +17198,7 @@ fn ai_profile(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let request = mappings::profile_request(&app, &wish, &devices)?;
     ui.draw("Asking your agent… this can take a minute.")?;
     let reply = ask(ui, path, AskKind::Profile, &request)?;
-    let text = mappings::profile_text_from_reply(&reply)
+    let text = vibeconsole_core::exchange::profile_text_from_reply(&reply)
         .ok_or("Claude's reply has no profile in VibeConsole's format; nothing saved")?;
     review_profile(ui, path, config, &text, &devices, AskKind::Profile).map(drop)
 }
@@ -17986,7 +17999,7 @@ fn ask_sequence(ui: &mut impl Ui, path: &Path) -> Result<()> {
             })
             .collect(),
     ));
-    mappings::serialize_config(&config)?;
+    config.validate()?;
     // The new prompts first; if the config can't be saved they are taken back.
     let mut written = Vec::new();
     let result = (|| -> Result<()> {
@@ -18013,7 +18026,7 @@ fn ask_sequence(ui: &mut impl Ui, path: &Path) -> Result<()> {
 fn read_family(path: &Path, file: &Path) -> Result<mappings::Profile> {
     let mut bare = mappings::load_config(path)?;
     bare.profiles.clear();
-    let profile = mappings::import_profile(
+    let profile = vibeconsole_core::exchange::import_profile(
         &std::fs::read_to_string(file).map_err(stage("file I/O"))?,
         &bare,
     )?;
@@ -18037,7 +18050,7 @@ fn ask_family(ui: &mut impl Ui, path: &Path) -> Result<()> {
     }
     let config = mappings::load_config(path)?;
     let pad = Control::from_note(10, 36).ok_or("no placeholder pad")?;
-    let example = mappings::export_profile(&mappings::Profile {
+    let example = vibeconsole_core::exchange::export_profile(&mappings::Profile {
         name: "Example".into(),
         apps: Vec::new(),
         mappings: vec![Mapping::new(pad, "Ctrl+T", "hold")?],
@@ -18070,11 +18083,11 @@ fn ask_family(ui: &mut impl Ui, path: &Path) -> Result<()> {
     ui.draw("Asking your agent… this can take a minute.")?;
     let reply = ask(ui, path, AskKind::Family, &request)?;
     let refused = |e: Box<dyn std::error::Error>| format!("the reply: {e}; nothing saved");
-    let text = mappings::profile_text_from_reply(&reply)
+    let text = vibeconsole_core::exchange::profile_text_from_reply(&reply)
         .ok_or("the reply has no family in VibeConsole's format; nothing saved")?;
     let mut bare = config.clone();
     bare.profiles.clear();
-    let family = mappings::import_profile(&text, &bare).map_err(refused)?;
+    let family = vibeconsole_core::exchange::import_profile(&text, &bare).map_err(refused)?;
     mappings::refuse_risky(&family.mappings).map_err(refused)?;
     let file = beside(path, "families").join(mappings::family_file_name(&family.name));
     if file.exists() {
@@ -18101,7 +18114,7 @@ fn ask_family(ui: &mut impl Ui, path: &Path) -> Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(beside(path, "families")).map_err(stage("file I/O"))?;
-    crate::actions::write_atomic(&file, &mappings::export_profile(&family)?)
+    crate::actions::write_atomic(&file, &vibeconsole_core::exchange::export_profile(&family)?)
         .map_err(stage("file I/O"))
 }
 /// v7.7 ticket 169: /configure's "Your families": one action of a family made with 0 AI,
@@ -18235,7 +18248,7 @@ fn review_profile(
     devices: &[mappings::ProfileDevice],
     kind: AskKind,
 ) -> Result<bool> {
-    let mut profile = mappings::import_profile(text, &config)
+    let mut profile = vibeconsole_core::exchange::import_profile(text, &config)
         .map_err(|e| format!("Claude's profile: {e}; nothing saved"))?;
     mappings::check_profile_controls(&mut profile, devices)
         .map_err(|e| format!("Claude's profile: {e}; nothing saved"))?;
@@ -18339,7 +18352,7 @@ fn profile_menu(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
         }
         Some(3) => {
             let config = mappings::load_config(path)?;
-            let text = mappings::export_profile(
+            let text = vibeconsole_core::exchange::export_profile(
                 config
                     .profile(name)
                     .ok_or("validation: this profile no longer exists")?,
@@ -19144,10 +19157,10 @@ const GUIDE_RESTORE: &str = "Restore Xbox button default (D-pad cycles profiles,
 fn guide_restore(
     path: &Path,
     profile: Option<&str>,
-    context: u8,
+    context: mappings::Context,
     control: Control,
 ) -> Option<String> {
-    if !(mappings::gamepad_context(context) && crate::gamepad::is_guide_press(control)) {
+    if !(context.xbox_program().is_some() && crate::gamepad::is_guide_press(control)) {
         return None;
     }
     if profile.is_none() {
@@ -19168,7 +19181,7 @@ fn guide_restore(
     )
 }
 fn is_xbox_button(m: &Mapping) -> bool {
-    mappings::gamepad_context(m.context) && crate::gamepad::is_guide_press(m.control)
+    m.context.xbox_program().is_some() && crate::gamepad::is_guide_press(m.control)
 }
 fn xbox_button_assignments(config: &mappings::Config) -> usize {
     (config.mappings.iter())
@@ -20829,558 +20842,6 @@ fn variables_menu(ui: &mut impl Ui, path: &Path, user: bool) -> Result<()> {
     }
 }
 
-/// Saved prompts beside the configuration, sorted; editor scratch files are hidden.
-/// The saved prompts in `dir`; none while it doesn't exist. A read: it creates nothing (v9
-/// ticket 51: the status refresh reads it, so Dictation health once made `prompts/`).
-fn prompt_files(dir: &Path) -> Result<Vec<String>> {
-    let read = match std::fs::read_dir(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        read => read.map_err(stage("file I/O"))?,
-    };
-    let mut files = read
-        .filter_map(|e| e.ok())
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| mappings::simple_name(name) && dir.join(name).is_file())
-        .collect::<Vec<_>>();
-    files.sort();
-    Ok(files)
-}
-
-/// What a prompt name may be: it can't leave the prompts folder (v7.9 ticket 15: nor be
-/// the Done folder's name).
-const PROMPT_NAME_RULE: &str =
-    "prompt names are letters, digits, '-', '_' and '.', not starting with '.', and not done";
-fn prompt_name(name: &str) -> bool {
-    mappings::simple_name(name) && name != DONE
-}
-
-/// Edit (or create) prompt `name` on a hidden copy, then rename it into place: a failed or
-/// empty edit keeps the old prompt.
-fn edit_prompt(ui: &mut impl Ui, dir: &Path, name: &str) -> Result<()> {
-    edit_prompt_from(ui, dir, name, None, None).map(|_| ())
-}
-/// `start` (v7.7 ticket 169): the text a new prompt opens with, e.g. one an agent wrote.
-/// `config` (v7.9 ticket 284): a saved prompt's config, so the page switches its Single use,
-/// saved before the text so a failed config save keeps both; never for Done notes.
-fn edit_prompt_from(
-    ui: &mut impl Ui,
-    dir: &Path,
-    name: &str,
-    start: Option<&str>,
-    config: Option<&Path>,
-) -> Result<bool> {
-    if !prompt_name(name) {
-        return Err(PROMPT_NAME_RULE.into());
-    }
-    let target = dir.join(name);
-    let scratch = dir.join(format!(".{name}.edit"));
-    let result = (|| -> Result<bool> {
-        let was = match config {
-            Some(path) => Some(
-                (mappings::load_config(path)
-                    .map_err(stage("file I/O"))?
-                    .single_use)
-                    .iter()
-                    .any(|n| n == name),
-            ),
-            None => None,
-        };
-        let mut single = was;
-        // A new prompt starts empty; an existing one that cannot be read is never replaced.
-        let old = match std::fs::read(&target) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => start
-                .map(|t| format!("{t}\n").into_bytes())
-                .unwrap_or_default(),
-            other => other?,
-        };
-        std::fs::create_dir_all(dir)?; // the first prompt makes the folder
-        std::fs::write(&scratch, old)?;
-        if !prompt_box(ui, &format!("Prompt {name}"), &scratch, single.as_mut())? {
-            return Ok(false); // Esc: the saved prompt (or none) stays
-        }
-        if std::fs::read(&scratch)?.iter().all(u8::is_ascii_whitespace) {
-            return Err("validation: prompt is empty; nothing saved".into());
-        }
-        if let (Some(path), Some(single)) = (config, single) {
-            set_single_use(path, name, single)?;
-        }
-        if let Err(error) = std::fs::rename(&scratch, &target) {
-            // The text failed after the flag was saved: put the flag back.
-            if let (Some(path), Some(was)) = (config, was) {
-                let _ = set_single_use(path, name, was);
-            }
-            return Err(error.into());
-        }
-        Ok(true)
-    })();
-    let _ = std::fs::remove_file(&scratch);
-    result.map_err(stage("file I/O"))
-}
-
-/// Agents → Prompts: list, read, create, edit, delete (ticket 13).
-fn prompts_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
-    let dir = crate::actions::prompts_dir_for(path)?;
-    loop {
-        let files = prompt_files(&dir)?;
-        let mut rows = files.clone();
-        rows.push("New prompt".into());
-        rows.push("Saved prompt sequences…".into()); // v7 ticket 116
-        rows.push(format!("Done ({})…", done_files(&dir)?.len())); // v7.9 ticket 15
-        let categories = mappings::load_config(path).map_err(stage("file I/O"))?;
-        rows.push(format!(
-            "Categories ({})…",
-            categories.prompt_categories.len()
-        )); // v9 ticket 26
-        let Some(index) = choose(ui, &format!("Prompts in {}", dir.display()), &rows)? else {
-            return Ok(());
-        };
-        if index == files.len() + 3 {
-            categories_menu(ui, path)?;
-            continue;
-        }
-        prompt_choice(ui, path, index)?;
-    }
-}
-/// One row of the Prompts list (v7.7 ticket 152: also a row of 4 Prompts): prompt `index`,
-/// then New prompt, Saved prompt sequences, Done (v7.9 ticket 15).
-fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
-    let dir = crate::actions::prompts_dir_for(path)?;
-    let files = prompt_files(&dir)?;
-    if index == files.len() + 2 {
-        return done_menu(ui, &dir);
-    }
-
-    if index == files.len() + 1 {
-        saved_sequences_menu(ui, path)?;
-        return Ok(());
-    }
-    let result = if index == files.len() {
-        let mut name = String::new();
-        while let Some(entered) = text_entry(ui, "New prompt name", &name)? {
-            name = entered;
-            if files.contains(&name) {
-                not_saved(ui, &format!("validation: prompt {name} already exists"))?;
-            } else if !prompt_name(&name) {
-                not_saved(ui, &format!("validation: {PROMPT_NAME_RULE}"))?;
-            } else {
-                match write_new_prompt(ui, path, &dir, &name) {
-                    Ok(_) => break,
-                    Err(error) => not_saved(ui, &error)?,
-                }
-            }
-        }
-        Ok(())
-    } else if let Some(name) = files.get(index) {
-        loop {
-            // v7.9 ticket 15: a single-use prompt says so.
-            let config = mappings::load_config(path).map_err(stage("file I/O"))?;
-            let single = config.single_use.contains(name);
-            // v9 ticket 26: and its category.
-            let category = (config.prompt_categories.iter())
-                .find(|(_, prompts)| prompts.contains(name))
-                .map_or("none", |(category, _)| category.as_str());
-            let (title, switch) = match single {
-                true => (
-                    format!("Prompt {name} (single use: moves to Done once sent)"),
-                    "Single use · on",
-                ),
-                false => (format!("Prompt {name}"), "Single use · off"),
-            };
-            let category = format!("Category · {category}");
-            let rows = strings(&["Read", "Edit", "Delete", switch, &category, "Back"]);
-            match choose(ui, &title, &rows)? {
-                Some(0) => {
-                    let text = std::fs::read_to_string(dir.join(name))
-                        .unwrap_or_else(|e| format!("(unreadable: {e})"));
-                    choose(ui, &format!("{name}\n\n{text}"), &strings(&["Back"]))?;
-                }
-                Some(1) => match edit_prompt_from(ui, &dir, name, None, Some(path)) {
-                    Ok(true) => break Ok(()),
-                    Ok(false) => {}
-                    Err(error) => not_saved(ui, &error)?,
-                },
-                Some(2) => match delete_prompt(ui, path, &dir, name) {
-                    Ok(false) => {}
-                    done => break done.map(|_| ()),
-                },
-                // v7.9 ticket 271: switch Single use on the config as it is now (a send or
-                // another instance may have saved since the menu was drawn); a failed save
-                // keeps the flag as it was; a prompt gone meanwhile is never flagged.
-                Some(3) if !dir.join(name).is_file() => {
-                    break Err("file I/O: that prompt is gone; reopen Prompts".into());
-                }
-                Some(3) => {
-                    if let Err(error) = set_single_use(path, name, !single) {
-                        not_saved(ui, &error)?;
-                    }
-                }
-                Some(4) => {
-                    let mut rows = vec!["None · Saved prompts".to_owned()];
-                    rows.extend(config.prompt_categories.iter().map(|(c, _)| c.clone()));
-                    let title = format!("Category for prompt {name}: the pane it shows in");
-                    if let Some(i) = choose(ui, &title, &rows)?
-                        && let Err(error) =
-                            set_prompt_category(path, &dir, name, (i > 0).then(|| rows[i].as_str()))
-                    {
-                        not_saved(ui, &error)?;
-                    }
-                }
-                _ => break Ok(()),
-            }
-        }
-    } else {
-        // The folder changed since the list was shown (an agent or editor removed a file).
-        Err("file I/O: that prompt is gone; reopen Prompts".into())
-    };
-    if let Err(error) = result {
-        not_saved(ui, &error)?;
-    }
-    Ok(())
-}
-
-/// v9 ticket 26: prompt `name` into its category in the config as it is now, or (None)
-/// into none, in one save; a prompt or category gone meanwhile changes nothing.
-fn set_prompt_category(path: &Path, dir: &Path, name: &str, category: Option<&str>) -> Result<()> {
-    if !dir.join(name).is_file() {
-        return Err("file I/O: that prompt is gone; reopen Prompts".into());
-    }
-    edit_categories(path, |list| place_prompt_in_category(list, name, category))
-}
-fn place_prompt_in_category(
-    list: &mut [(String, Vec<String>)],
-    name: &str,
-    category: Option<&str>,
-) -> Result<()> {
-    let index = category
-        .map(|category| {
-            list.iter()
-                .position(|(c, _)| c == category)
-                .ok_or("file I/O: that category is gone; reopen Categories")
-        })
-        .transpose()?;
-    for (_, prompts) in list.iter_mut() {
-        prompts.retain(|p| p != name);
-    }
-    if let Some(index) = index {
-        list[index].1.push(name.to_owned());
-    }
-    Ok(())
-}
-
-fn prompt_category_step<'a>(
-    config: &'a mappings::Config,
-    name: &str,
-) -> (Option<&'a str>, Option<&'a str>) {
-    let list = &config.prompt_categories;
-    let from = list
-        .iter()
-        .position(|(_, prompts)| prompts.iter().any(|p| p == name));
-    let to = list.get(from.map_or(0, |i| i + 1));
-    (
-        from.map(|i| list[i].0.as_str()),
-        to.map(|(name, _)| name.as_str()),
-    )
-}
-
-/// Identify the prompt and its next pane from the frame the user saw.
-struct PromptCategoryMove {
-    name: String,
-    from: Option<String>,
-    to: Option<String>,
-    single_use: bool,
-}
-impl Terminal {
-    fn prompt_category_move(&self, target: Option<Open>) -> Option<PromptCategoryMove> {
-        let Some(Open::Command(id @ PROMPT..SEQUENCE)) = target else {
-            return None;
-        };
-        let name = self
-            .prompt_names
-            .get(..self.prompt_names.len().min(ROWS - 3))?
-            .get(id - PROMPT)?;
-        let config = self.view.as_ref()?;
-        let (from, to) = prompt_category_step(config, name);
-        Some(PromptCategoryMove {
-            name: name.clone(),
-            from: from.map(str::to_owned),
-            to: to.map(str::to_owned),
-            single_use: config.single_use.contains(name),
-        })
-    }
-    fn move_prompt_to_next_category(&mut self, picked: &PromptCategoryMove) -> Result<String> {
-        let name = &picked.name;
-        let dir = crate::actions::prompts_dir_for(&self.path)?;
-        if !dir.join(name).is_file() {
-            return Err(format!("file I/O: prompt {name} is gone").into());
-        }
-        let mut config = mappings::load_config(&self.path)?;
-        if picked.single_use || config.single_use.contains(name) {
-            return Ok(format!("{name} stays in Single use."));
-        }
-        let (from, to) = (picked.from.as_deref(), picked.to.as_deref());
-        if [from, to].into_iter().flatten().any(|name| {
-            !config
-                .prompt_categories
-                .iter()
-                .any(|(category, _)| category == name)
-        }) {
-            return Err("file I/O: the prompt's previous or next category is gone".into());
-        }
-        if prompt_category_step(&config, name) != (from, to) {
-            return Err("file I/O: prompt categories changed; press M again".into());
-        }
-        if from.is_none() && to.is_none() {
-            return Ok("There are no prompt categories to move into.".into());
-        }
-        place_prompt_in_category(&mut config.prompt_categories, name, to)?;
-        mappings::save_config(&self.path, &config)?;
-        self.read_view(Some(config));
-        if let Some(index) = self
-            .prompt_names
-            .iter()
-            .take(ROWS - 3)
-            .position(|item| item == name)
-        {
-            let target = Some(Open::Command(PROMPT + index));
-            if let Some(row) = self
-                .tab_panes(3, 80, usize::MAX)
-                .into_iter()
-                .flat_map(|(_, entries)| entries)
-                .position(|(_, open)| open == target)
-            {
-                self.menu = row;
-            }
-        }
-        Ok(format!(
-            "Moved {name} to {}.",
-            to.unwrap_or("Saved prompts")
-        ))
-    }
-}
-/// v9 ticket 26: one change to the prompt categories, on the config as it is now, saved once.
-fn edit_categories(
-    path: &Path,
-    change: impl FnOnce(&mut Vec<(String, Vec<String>)>) -> Result<()>,
-) -> Result<()> {
-    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
-    change(&mut config.prompt_categories)?;
-    mappings::save_config(path, &config).map_err(stage("config save"))
-}
-/// v9 ticket 26: Prompts › Categories, the user's own, each its own pane on 4 Prompts in this
-/// order. Deleting one puts its prompts back in Saved prompts; no prompt or pad goes.
-fn categories_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
-    loop {
-        let list = (mappings::load_config(path).map_err(stage("file I/O"))?).prompt_categories;
-        let mut rows = (list.iter())
-            .map(|(name, prompts)| format!("{name} ({})", prompts.len()))
-            .collect::<Vec<_>>();
-        rows.push("New category".into());
-        let title = "Prompt categories: each is its own pane on 4 Prompts, in this order";
-        let Some(index) = choose(ui, title, &rows)? else {
-            return Ok(());
-        };
-        let Some((name, prompts)) = list.get(index) else {
-            category_name_entry(ui, path, None)?;
-            continue;
-        };
-        let rows = strings(&["Rename", "Move up", "Move down", "Delete", "Back"]);
-        let title = format!("Category {name} ({} prompts)", prompts.len());
-        let moved = |by: isize| {
-            edit_categories(path, |list| {
-                let at = (list.iter().position(|(n, _)| n == name))
-                    .ok_or("file I/O: that category is gone; reopen Categories")?;
-                if let Some(to) = at.checked_add_signed(by).filter(|to| *to < list.len()) {
-                    list.swap(at, to);
-                }
-                Ok(())
-            })
-        };
-        let result = loop {
-            break match choose(ui, &title, &rows)? {
-                Some(0) => category_name_entry(ui, path, Some(name)),
-                Some(1) => moved(-1),
-                Some(2) => moved(1),
-                Some(3) => {
-                    let count = match prompts.len() {
-                        1 => "its 1 prompt goes".to_owned(),
-                        n => format!("its {n} prompts go"),
-                    };
-                    let title = format!(
-                        "Delete category {name}?\nNo prompt or pad is deleted: {count} back to Saved prompts."
-                    );
-                    match question(ui, &title, &strings(&["Cancel", "Delete"]))? {
-                        Some(1) => edit_categories(path, |list| {
-                            list.retain(|(n, _)| n != name);
-                            Ok(())
-                        }),
-                        _ => continue,
-                    }
-                }
-                _ => Ok(()),
-            };
-        };
-        if let Err(error) = result {
-            not_saved(ui, &error)?;
-        }
-    }
-}
-/// v9 ticket 26: a new category's name, or category `old`'s new one; asked again until it is
-/// saved or Esc. A name taken is refused.
-fn category_name_entry(ui: &mut impl Ui, path: &Path, old: Option<&str>) -> Result<()> {
-    let mut name = old.unwrap_or_default().to_owned();
-    while let Some(entered) = text_entry(ui, "Category name", &name)? {
-        name = entered;
-        let saved = edit_categories(path, |list| {
-            if !mappings::category_name(&name) {
-                return Err(format!("validation: {}", mappings::CATEGORY_NAME_RULE).into());
-            }
-            if list
-                .iter()
-                .any(|(n, _)| *n == name && Some(n.as_str()) != old)
-            {
-                return Err(format!("validation: a category named {name} already exists").into());
-            }
-            match old {
-                None => list.push((name.clone(), Vec::new())),
-                Some(old) => {
-                    let (n, _) = (list.iter_mut().find(|(n, _)| n == old))
-                        .ok_or("file I/O: that category is gone; reopen Categories")?;
-                    *n = name.clone();
-                }
-            }
-            Ok(())
-        });
-        match saved {
-            Ok(()) => return Ok(()),
-            Err(error) => not_saved(ui, &error)?,
-        }
-    }
-    Ok(())
-}
-
-/// v7.9 ticket 15: single-use prompts once sent, in the prompts folder's `done/`, each with
-/// a note in `done/notes/` (agent, time, session id) where the user writes the result.
-const DONE: &str = "done";
-/// The prompts in Done; none (and no folder made) before the first single-use prompt is sent.
-fn done_files(dir: &Path) -> Result<Vec<String>> {
-    match dir.join(DONE).is_dir() {
-        true => prompt_files(&dir.join(DONE)),
-        false => Ok(Vec::new()),
-    }
-}
-/// Prompts › Done: each one can be read, its note opened for the result, or restored as a
-/// normal prompt (refused if that name is taken). VibeConsole never reads the agent's reply.
-fn done_menu(ui: &mut impl Ui, dir: &Path) -> Result<()> {
-    loop {
-        let files = done_files(dir)?;
-        let title = format!("Done: single-use prompts once sent ({})", files.len());
-        let Some(name) = choose(ui, &title, &files)?.and_then(|i| files.get(i)) else {
-            return Ok(());
-        };
-        done_action(ui, dir, name)?;
-    }
-}
-
-fn done_action(ui: &mut impl Ui, dir: &Path, name: &str) -> Result<()> {
-    if !prompt_name(name) {
-        return Err(format!("validation: {PROMPT_NAME_RULE}").into());
-    }
-    let done = dir.join(DONE);
-    let notes = done.join("notes");
-    if done.is_symlink()
-        || notes.is_symlink()
-        || notes.join(name).is_symlink()
-        || done.join(name).is_symlink()
-        || !done.join(name).is_file()
-    {
-        return not_saved(ui, &"file I/O: Done prompt unavailable");
-    }
-    let rows = [
-        "Read",
-        "Open the note (write the result)",
-        "Restore",
-        "Delete",
-        "Back",
-    ];
-    let result = match choose(ui, &format!("Done: {name}"), &strings(&rows))? {
-        Some(0) => {
-            let read = |p: &Path| {
-                std::fs::read_to_string(p).unwrap_or_else(|e| format!("(unreadable: {e})"))
-            };
-            let text = format!(
-                "{}\n\nNote:\n{}",
-                read(&done.join(name)),
-                read(&notes.join(name))
-            );
-            choose(ui, &format!("{name}\n\n{text}"), &strings(&["Back"])).map(|_| ())
-        }
-        Some(1) => edit_prompt(ui, &notes, name),
-        Some(2) if dir.join(name).exists() => Err(format!(
-            "validation: a prompt named {name} already exists; rename or delete it first"
-        )
-        .into()),
-        Some(2) => std::fs::rename(done.join(name), dir.join(name)).map_err(stage("file I/O")),
-        Some(3)
-            if question(
-                ui,
-                &format!("Delete done prompt {name} and its note?"),
-                &strings(&["Cancel", "Delete"]),
-            )? == Some(1) =>
-        {
-            delete_done(ui, &done, name)
-        }
-        _ => Ok(()),
-    };
-    if let Err(error) = result {
-        not_saved(ui, &error)?;
-    }
-    Ok(())
-}
-
-fn delete_done(ui: &mut impl Ui, done: &Path, name: &str) -> Result<()> {
-    let remove = || -> std::io::Result<Option<PathBuf>> {
-        let prompt = done.join(name);
-        let note = done.join("notes").join(name);
-        if !note.try_exists()? {
-            return std::fs::remove_file(prompt).map(|_| None);
-        }
-        // Keep the prompt recoverable until its note is removed.
-        let pending = done.join(format!(".{name}.deleting"));
-        // A cleanup that failed before left its pending copy of an already deleted prompt.
-        // Only a plain file is removed; anything else stays and the link below names it.
-        match std::fs::symlink_metadata(&pending) {
-            Ok(meta) if meta.file_type().is_file() => std::fs::remove_file(&pending)?,
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        std::fs::hard_link(&prompt, &pending)?;
-        if let Err(error) = std::fs::remove_file(&prompt) {
-            std::fs::remove_file(pending)?;
-            return Err(error);
-        }
-        if let Err(error) = std::fs::remove_file(note) {
-            std::fs::hard_link(&pending, prompt)?;
-            std::fs::remove_file(pending)?;
-            return Err(error);
-        }
-        Ok(Some(pending))
-    };
-    if let Some(pending) = remove().map_err(stage("file I/O"))?
-        && let Err(error) = std::fs::remove_file(&pending)
-    {
-        choose(
-            ui,
-            &format!(
-                "Deleted {name} and its note. File cleanup failed for {} ({error})",
-                pending.display()
-            ),
-            &strings(&["Back"]),
-        )?;
-    }
-    Ok(())
-}
-
 /// v7.9 ticket 08 (ticket 54 reuses it): what a delete confirm says about `users`.
 fn uses_warning(users: &[String]) -> String {
     if users.is_empty() {
@@ -21423,30 +20884,6 @@ fn confirm_delete(
     }
     let options = strings(&["Cancel", "Delete"]);
     Ok(question_listing(ui, &title, see, &every, count, &options)? == Some(1))
-}
-
-/// v7.9 ticket 08: Delete lists every use of prompt `name`, asks, then clears those uses in
-/// one config save and removes the file only after it succeeded. Whether it was deleted.
-fn delete_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Result<bool> {
-    let mut config = mappings::load_config(path).map_err(stage("file I/O"))?;
-    let names = |a: &crate::actions::Action| a.prompt_files().contains(&name);
-    let users = mappings::uses_of(&config, ui.program().as_ref(), &names);
-    if !confirm_delete(ui, path, &config, &names, "prompt", name, &users)? {
-        return Ok(false);
-    }
-    let single = config.single_use.iter().any(|n| n == name);
-    let categorized = (config.prompt_categories.iter()).any(|(_, ps)| ps.iter().any(|p| p == name));
-    if !users.is_empty() || single || categorized {
-        mappings::clear_uses(&mut config, &names).map_err(stage("validation"))?;
-        config.single_use.retain(|n| n != name); // v7.9 ticket 15
-        for (_, prompts) in &mut config.prompt_categories {
-            prompts.retain(|p| p != name); // v9 ticket 26
-        }
-        mappings::save_config(path, &config).map_err(stage("config save"))?;
-        ui.applied().map_err(stage("controller I/O"))?;
-    }
-    std::fs::remove_file(dir.join(name)).map_err(stage("file I/O"))?;
-    Ok(true)
 }
 
 fn prompt_action(
@@ -21655,7 +21092,7 @@ fn reset_file_at(path: &Path, stamp: &str) -> Result<PathBuf> {
     Ok(backup("*"))
 }
 
-fn pad_labels(control: Control, current: &[Mapping], context: u8) -> Vec<String> {
+fn pad_labels(control: Control, current: &[Mapping], context: mappings::Context) -> Vec<String> {
     let candidates = std::iter::once(control.label()).chain(
         ['A', 'B']
             .into_iter()
@@ -23464,7 +22901,7 @@ fn action_marks(mapping: &Mapping, agents: Option<&[mappings::Agent]>) -> String
 /// so nothing is marked); a label never reads a file itself.
 fn mapping_label(
     mapping: &Mapping,
-    program: Option<&(u8, crate::feedback::Payload)>,
+    program: Option<&(crate::mappings::Context, crate::feedback::Payload)>,
     agents: Option<&[mappings::Agent]>,
 ) -> String {
     // v7.9 ticket 193: the marks lead, so a narrow pane cuts the label, never the mark.
@@ -23493,7 +22930,7 @@ fn commit(
     path: &Path,
     current: &mut Vec<Mapping>,
     pad: Control,
-    context: u8,
+    context: mappings::Context,
     replacement: Option<Mapping>,
     profile: Option<&str>,
 ) -> Result<()> {
@@ -23504,7 +22941,7 @@ fn commit(
 fn commit_all(
     path: &Path,
     current: &mut Vec<Mapping>,
-    changes: Vec<(Control, u8, Option<Mapping>)>,
+    changes: Vec<(Control, mappings::Context, Option<Mapping>)>,
     profile: Option<&str>,
 ) -> Result<()> {
     // v7.9 ticket 81: from the saved file, not `current`, so a save made meanwhile (pads held
@@ -23919,7 +23356,7 @@ fn mind_map() -> String {
         let mapping = mappings::Mapping::new_action(pad, mappings::Input::Pad, run);
         let held = mapping.as_ref().is_ok_and(|m| m.risky);
         config.mappings = mapping.into_iter().collect();
-        !held && mappings::serialize_config(&config).is_ok()
+        !held && config.validate().is_ok()
     };
     let gaps = [
         (
@@ -24045,7 +23482,7 @@ fn saved_sequences_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
 /// Build Delete's exact list of affected controls and steps along with its proposed config.
 fn preview_prompt_sequence_delete(
     config: &mappings::Config,
-    program: Option<&(u8, crate::feedback::Payload)>,
+    program: Option<&(crate::mappings::Context, crate::feedback::Payload)>,
     name: &str,
 ) -> Result<(mappings::Config, Vec<String>)> {
     use crate::actions::{Action, Step};
@@ -24760,15 +24197,15 @@ fn lock_on(profile: Option<&str>) -> mappings::Lock {
 /// /configure's saved list: the open program's mappings and the Xbox ones (active beside
 /// every program).
 /// v7.7 ticket 267: the Akai's program in use, and the Xbox program in use (both layers).
-fn listed(mapping: &Mapping, context: u8, xbox_program: u8) -> bool {
+fn listed(mapping: &Mapping, context: mappings::Context, xbox_program: u8) -> bool {
     mapping.context == context
-        || mapping.context == mappings::BUTTON_CONTEXT // v7.9 ticket 41: beside every program
-        || mappings::xbox_program(mapping.context).is_some_and(|(p, _)| p == xbox_program)
+        || mapping.context == mappings::Context::Buttons // v7.9 ticket 41: beside every program
+        || mapping.context.xbox_program().is_some_and(|(p, _)| p == xbox_program)
 }
 /// Saved assignments newest first, with favourites marked and legacy rows in a stable order.
 fn saved_list<'a>(
     current: &'a [Mapping],
-    context: u8,
+    context: mappings::Context,
     xbox_program: u8,
     favourites: &[String],
 ) -> Vec<(&'a Mapping, bool)> {
@@ -24824,7 +24261,7 @@ fn learn_on(ui: &mut impl Ui, page: usize) -> Result<Option<Learned>> {
 struct Target {
     page: usize,
     control: Control,
-    context: u8,
+    context: mappings::Context,
     motion: Option<(Control, mappings::Input, String)>,
 }
 
@@ -24869,12 +24306,12 @@ fn learn_target(
         let combo_layer = |ui: &mut _, combo: Control| {
             let rows = (1..=layer_buttons.len() + 1)
                 .map(|n| {
-                    let context = mappings::xbox_context(program, n as u8);
+                    let context = mappings::Context::xbox(program, n as u8);
                     format!("Layer {n}: {}", now(combo, context))
                 })
                 .collect::<Vec<_>>();
             choose(ui, &format!("Which layer is {} on?", combo.label()), &rows)
-                .map(|layer| layer.map(|n| mappings::xbox_context(program, (n + 1) as u8)))
+                .map(|layer| layer.map(|n| mappings::Context::xbox(program, (n + 1) as u8)))
         };
         if crate::gamepad::combo_buttons(control).is_some() {
             return Ok(combo_layer(ui, control)?.map(|context| Target {
@@ -24885,7 +24322,7 @@ fn learn_target(
             }));
         }
         if let Some(layer) = crate::gamepad::layer_of(control, &layer_buttons) {
-            let context = mappings::xbox_context(program, 1);
+            let context = mappings::Context::xbox(program, 1);
             let row = format!("Tap on release: {}", now(control, context));
             let title = format!(
                 "{} holds Layer {layer}. Its tap fires on release if no other control was pressed.",
@@ -24901,13 +24338,13 @@ fn learn_target(
         // v7.9 ticket 11: layer 1 and each layer that has a layer button.
         let mut layers = vec![format!(
             "Layer 1 (normal): {}",
-            now(control, mappings::xbox_context(program, 1))
+            now(control, mappings::Context::xbox(program, 1))
         )];
         layers.extend((2..).zip(layer_buttons.iter().copied()).map(|(n, button)| {
             format!(
                 "Layer {n} (while {} is held): {}",
                 layer_label(button),
-                now(control, mappings::xbox_context(program, n))
+                now(control, mappings::Context::xbox(program, n))
             )
         }));
         // v7.9 ticket 27: then each layer's hold and double-tap, for a button that takes them.
@@ -24917,7 +24354,7 @@ fn learn_target(
         if crate::gamepad::takes_presses(control) && !layer_buttons.contains(&control.id) {
             for n in 1..=count {
                 for (press, name) in [(Press::Hold, "hold"), (Press::Double, "double-tap")] {
-                    let context = mappings::xbox_context(program, u8::try_from(n)?);
+                    let context = mappings::Context::xbox(program, u8::try_from(n)?);
                     layers.push(format!(
                         "Layer {n} {name}: {}",
                         now(with_press(control, press), context)
@@ -24929,7 +24366,7 @@ fn learn_target(
         // v7.9 ticket 36: the answer layer, while Answer the waiting agent runs.
         let answer_row = layers.len();
         let answer = (current.iter())
-            .find(|m| m.context == mappings::ANSWER_CONTEXT && m.control == control)
+            .find(|m| m.context == mappings::Context::Answer && m.control == control)
             .map(Mapping::action_label)
             .or_else(|| {
                 (crate::gamepad::answer_defaults().into_iter())
@@ -24967,12 +24404,12 @@ fn learn_target(
                 };
                 context
             }
-            Some(i) if i == answer_row => mappings::ANSWER_CONTEXT,
-            Some(i) if i < count => mappings::xbox_context(program, u8::try_from(i + 1)?),
+            Some(i) if i == answer_row => mappings::Context::Answer,
+            Some(i) if i < count => mappings::Context::xbox(program, u8::try_from(i + 1)?),
             Some(i) => {
                 let (n, press) = presses[i - count];
                 control = with_press(control, press);
-                mappings::xbox_context(program, u8::try_from(n)?)
+                mappings::Context::xbox(program, u8::try_from(n)?)
             }
             None => return Ok(None),
         }
@@ -25020,12 +24457,12 @@ fn learn_target(
 /// v7 ticket 111: an Xbox button's built-in default (Default mappings, layer 1 only).
 fn builtin_default(
     profile: Option<&str>,
-    context: u8,
+    context: mappings::Context,
     control: Control,
     layers: &[u8],
 ) -> Option<Mapping> {
     (profile.is_none()
-        && mappings::xbox_program(context).is_some_and(|(_, layer)| layer == 1)
+        && context.xbox_program().is_some_and(|(_, layer)| layer == 1)
         && !crate::gamepad::is_layer_key(control, layers))
     .then(|| {
         crate::gamepad::default_layout()
@@ -25037,7 +24474,11 @@ fn builtin_default(
 
 /// Why piano keys can't be mapped in `context` (its octave/tempo/arpeggiator feedback comes
 /// from something), naming what to change; None when they can.
-fn piano_refusal(path: &Path, current: &[Mapping], context: u8) -> Result<Option<String>> {
+fn piano_refusal(
+    path: &Path,
+    current: &[Mapping],
+    context: mappings::Context,
+) -> Result<Option<String>> {
     let config = mappings::load_config(path).map_err(stage("file I/O"))?;
     let mut fed = current
         .iter()
@@ -25055,7 +24496,10 @@ fn piano_refusal(path: &Path, current: &[Mapping], context: u8) -> Result<Option
 }
 
 /// A terminal command's tmux window is named after its control (also inside a sequence).
-fn name_windows(mapping: &mut Mapping, program: Option<&(u8, crate::feedback::Payload)>) {
+fn name_windows(
+    mapping: &mut Mapping,
+    program: Option<&(crate::mappings::Context, crate::feedback::Payload)>,
+) {
     let name = window_name(&mapping.name(program));
     match &mut mapping.action {
         crate::actions::Action::Command { window, .. } => *window = name,
@@ -25071,174 +24515,6 @@ fn name_windows(mapping: &mut Mapping, program: Option<&(u8, crate::feedback::Pa
         }
         _ => {}
     }
-}
-
-/// Edit → Change mapped input. A move or swap saves both controls together, then
-/// releases held keys and reloads the assignments before the next press.
-fn change_input(
-    ui: &mut impl Ui,
-    path: &Path,
-    current: &mut Vec<Mapping>,
-    profile: Option<&str>,
-    from: Control,
-    from_context: u8,
-) -> Result<()> {
-    use mappings::Input;
-    let layer_buttons = ui.layer_buttons();
-    let saved = |control, context| {
-        current
-            .iter()
-            .find(|m| m.context == context && m.control == control)
-    };
-    let Some(original) = saved(from, from_context)
-        .cloned()
-        .or_else(|| builtin_default(profile, from_context, from, &layer_buttons))
-    else {
-        return Err("validation: that assignment is gone; reopen Edit saved assignment".into());
-    };
-    let page = match original.input {
-        Input::Piano => 1,
-        Input::Knob { .. } | Input::RelativeKnob { .. } | Input::Pedal => 2,
-        Input::Joystick { .. } => 3,
-        Input::Pad if from.message == crate::Message::Button => 4,
-        Input::Pad => 0,
-    };
-    let Some(target) = learn_target(ui, page, current, profile)? else {
-        return Ok(());
-    };
-    let (to, to_context) = (target.control, target.context);
-    let program = ui.program();
-    let name = |control, context| {
-        saved(control, context)
-            .map(|m| m.name(program.as_ref()))
-            .unwrap_or_else(|| mappings::control_name(control, None, context, program.as_ref()))
-    };
-    let (from_name, to_name) = (name(from, from_context), name(to, to_context));
-    if (to, to_context) == (from, from_context) {
-        return Err(format!("validation: the assignment is on {to_name} already").into());
-    }
-
-    let move_to = |mut mapping: Mapping,
-                   (control, context, input): (Control, u8, Input),
-                   name: &str,
-                   label: String|
-     -> Result<Mapping> {
-        let input = match (mapping.input, input) {
-            // A knob assignment keeps its step on another knob of the same kind.
-            (previous @ Input::Knob { .. }, Input::Knob { .. })
-            | (previous @ Input::RelativeKnob { .. }, Input::RelativeKnob { .. }) => previous,
-            (_, input) => input,
-        };
-        let what = mapping.action_label();
-        if !families(input).contains(&action_family(&mapping)) {
-            return Err(format!(
-                "validation: {what} can't go on {name}: that kind of control takes other actions"
-            )
-            .into());
-        }
-        if mapping.risky && !input.press() {
-            return Err(format!("validation: {what} fires after a one-second hold; only a pad, key or button can be held, not {name}").into());
-        }
-        if input == Input::Piano
-            && let Some(refused) = piano_refusal(path, current, context)?
-        {
-            return Err(format!("{refused} Cannot move {what} to {name}.").into());
-        }
-        mapping.control = control;
-        mapping.context = context;
-        mapping.input = input;
-        mapping.label = label;
-        // Pad lights only where a shortcut pad can show them (as a new assignment).
-        if mapping.action != crate::actions::Action::Shortcut
-            || input != Input::Pad
-            || context > 7
-            || profile.is_some()
-        {
-            mapping.feedback = crate::feedback::Feedback::default();
-        }
-        name_windows(&mut mapping, program.as_ref());
-        mapping
-            .validate()
-            .map_err(|error| format!("validation: {what} can't go on {name}: {error}"))?;
-        Ok(mapping)
-    };
-
-    let occupied = saved(to, to_context)
-        .cloned()
-        .map(|m| (m, false))
-        .or_else(|| builtin_default(profile, to_context, to, &layer_buttons).map(|m| (m, true)));
-    let input = match &target.motion {
-        Some((_, input, _)) => *input,
-        None if target.page == 1 => Input::Piano,
-        None => Input::Pad,
-    };
-    let to_label = match (&target.motion, &occupied) {
-        (Some((_, _, label)), _) => label.clone(),
-        (None, Some((old, _))) => old.label.clone(),
-        (None, None) if input == Input::Piano => {
-            format!("Piano channel {} note {}", to.channel, to.id)
-        }
-        (None, None) => match ui.label(to, current)? {
-            Some(label) => label,
-            None => return Ok(()),
-        },
-    };
-    let (from_input, from_label) = (original.input, original.label.clone());
-    let what = original.action_label();
-    let moved = move_to(original, (to, to_context, input), &to_name, to_label)?;
-    let summary = format!("{from_name} → {to_name}: {what}");
-    // v7.8 ticket 56: the reverse move is checked before asking; when it can't be made the
-    // question says why and offers no Swap.
-    let reverse = occupied.as_ref().map(|(other, _)| {
-        move_to(
-            other.clone(),
-            (from, from_context, from_input),
-            &from_name,
-            from_label,
-        )
-    });
-    let choice = match (&occupied, &reverse) {
-        (Some((other, default)), Some(reverse)) => {
-            let now = other.action_label();
-            let suffix = if *default { " (default)" } else { "" };
-            let (swap, options) = match reverse {
-                Ok(_) => (
-                    format!("Swap moves it to {from_name}."),
-                    strings(&["Cancel", "Replace", "Swap"]),
-                ),
-                Err(error) => (
-                    format!("Swap isn't available: {error}"),
-                    strings(&["Cancel", "Replace"]),
-                ),
-            };
-            question(
-                ui,
-                &format!("{summary}\n{to_name} does {now}{suffix} now. {swap}"),
-                &options,
-            )?
-        }
-        _ => question(ui, &summary, &strings(&["Cancel", "Move"]))?,
-    };
-    let left = match (choice, reverse) {
-        (Some(2), Some(reverse)) => Some(reverse?),
-        (Some(1), _) if builtin_default(profile, from_context, from, &layer_buttons).is_some() => {
-            // A move off a built-in default must leave silence in its old slot.
-            let mut silent = Mapping::new_action(from, Input::Pad, crate::actions::Action::Nothing)
-                .map_err(stage("validation"))?;
-            silent.context = from_context;
-            Some(silent)
-        }
-        (Some(1), _) => None,
-        _ => return Ok(()),
-    };
-    commit_all(
-        path,
-        current,
-        vec![(from, from_context, left), (to, to_context, Some(moved))],
-        profile,
-    )
-    .map_err(stage("file I/O"))?;
-    ui.applied().map_err(stage("controller I/O"))
 }
 
 fn settle(
@@ -25316,7 +24592,7 @@ fn learn_key_target<U: Ui>(
     };
     let now = |control| {
         (current.iter())
-            .find(|m| m.context == mappings::BUTTON_CONTEXT && m.control == control)
+            .find(|m| m.context == mappings::Context::Buttons && m.control == control)
             .map_or_else(|| "free".to_string(), Mapping::action_label)
     };
     let rows = [
@@ -25739,7 +25015,7 @@ fn review_assignment(
     let copied = family == 14;
     if mapping.action != crate::actions::Action::Shortcut
         || mapping.input != mappings::Input::Pad
-        || mapping.context > 7
+        || mapping.context.slot().is_none()
         || profile.is_some()
     {
         mapping.feedback = Default::default();
@@ -25927,7 +25203,7 @@ fn configure_steps(
             let Some(control) = learn_key_target(ui, current, page == 8)? else {
                 continue;
             };
-            Some((control, mappings::BUTTON_CONTEXT))
+            Some((control, mappings::Context::Buttons))
         } else {
             None
         };
@@ -25947,7 +25223,7 @@ fn configure_steps(
             // plugging it in.
             let is_xbox = |m: &Mapping| m.control.message == crate::Message::Button;
             let defaults = if profile.is_none() {
-                let context = mappings::xbox_context(ui.xbox_program(), 1);
+                let context = mappings::Context::xbox(ui.xbox_program(), 1);
                 crate::gamepad::default_layout()
                     .into_iter()
                     .filter(|d| {
@@ -26063,7 +25339,9 @@ fn configure_steps(
             match choose(ui, &format!("Edit {existing}"), &rows)? {
                 Some(0) => {}
                 Some(1) => {
-                    change_input(ui, path, current, profile, pad, pad_context)?;
+                    if change_input(ui, path, current, profile, pad, pad_context)? {
+                        return Ok(());
+                    }
                     continue;
                 }
                 Some(_) => {
@@ -26412,7 +25690,11 @@ pub fn daemon(path: &Path, current: Vec<Mapping>) -> Result<()> {
     ui.xbox_program = config.xbox_startup_program;
     ui.idle = config.idle;
     ui.dictation.set_start_enabled(config.start_flow);
-    ui.run_mappings = current.iter().filter(|m| m.context == 0).cloned().collect();
+    ui.run_mappings = current
+        .iter()
+        .filter(|m| m.context == mappings::Context::FIRST)
+        .cloned()
+        .collect();
     ui.context_verified = false;
     ui.follow_programs = true;
     ui.use_device(&config, &current)?;
@@ -26444,8 +25726,8 @@ pub fn daemon(path: &Path, current: Vec<Mapping>) -> Result<()> {
             return Err(error);
         }
         let status = format!(
-            "Program {} {} | {} | {} | {}",
-            ui.context + 1,
+            "{} {} | {} | {} | {}",
+            mappings::program_label(ui.context),
             if ui.context_verified {
                 "verified"
             } else {

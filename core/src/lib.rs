@@ -5,9 +5,12 @@ pub mod app_server;
 pub mod button_devices;
 pub mod codex_probe;
 pub mod config;
+pub mod context;
+pub mod exchange;
 pub mod feedback;
 pub mod flow;
 pub mod gamepad;
+pub mod key;
 pub mod keyboard;
 pub mod listen_probe;
 pub mod mappings;
@@ -190,6 +193,19 @@ impl Message {
             Self::Button => "button",
             Self::Key(_) => "key",
         }
+    }
+    /// The message a saved field names (see [`Message::field`]).
+    pub(crate) fn parse(field: &str) -> Result<Self> {
+        Ok(match field {
+            "note" => Self::Note,
+            "cc" => Self::Cc,
+            "bend" => Self::Bend,
+            "button" => Self::Button,
+            _ => match field.strip_prefix("key:").map(str::parse) {
+                Some(Ok(code)) => Self::Key(code),
+                _ => return Err("unsupported MIDI message type".into()),
+            },
+        })
     }
     /// The saved message field: a key keeps its code ("key:71").
     pub fn field(self) -> String {

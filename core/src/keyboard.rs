@@ -1,6 +1,7 @@
+use crate::key::Key;
 use crate::mappings::{Behavior, Mapping};
 use crate::{Control, Event, Result};
-use evdev::{AttributeSet, EventType, InputEvent, KeyCode, uinput::VirtualDevice};
+use evdev::{AttributeSet, EventType, InputEvent, uinput::VirtualDevice};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 /// How long a risky control must be held before it fires.
 pub const ARM: Duration = Duration::from_secs(1);
 
-pub fn key_code(name: &str) -> Result<KeyCode> {
+pub fn key_code(name: &str) -> Result<Key> {
     let linux_name = match name {
         "Ctrl" => "LEFTCTRL",
         "Shift" => "LEFTSHIFT",
@@ -21,44 +22,43 @@ pub fn key_code(name: &str) -> Result<KeyCode> {
         "RightBracket" => "RIGHTBRACE",
         "Apostrophe" => "APOSTROPHE",
         // v7.8 ticket 11: Mouse Actions; the scroll keys are only ever sent to the pointer.
-        "MouseLeft" => return Ok(KeyCode::BTN_LEFT),
-        "MouseRight" => return Ok(KeyCode::BTN_RIGHT),
-        "MouseMiddle" => return Ok(KeyCode::BTN_MIDDLE),
-        "ScrollUp" => return Ok(KeyCode::KEY_SCROLLUP),
-        "ScrollDown" => return Ok(KeyCode::KEY_SCROLLDOWN),
+        "MouseLeft" => return Ok(Key::BTN_LEFT),
+        "MouseRight" => return Ok(Key::BTN_RIGHT),
+        "MouseMiddle" => return Ok(Key::BTN_MIDDLE),
+        "ScrollUp" => return Ok(Key::KEY_SCROLLUP),
+        "ScrollDown" => return Ok(Key::KEY_SCROLLDOWN),
         other => &other.to_ascii_uppercase(),
     };
-    format!("KEY_{linux_name}")
-        .parse()
-        .map_err(|_| format!("key {name:?} is unsupported by the Linux input backend").into())
+    Key::named(&format!("KEY_{linux_name}"))
+        .ok_or_else(|| format!("key {name:?} is unsupported by the Linux input backend").into())
 }
 
-pub fn paste_keys(shift: bool) -> Vec<KeyCode> {
-    let mut keys = vec![KeyCode::KEY_LEFTCTRL];
+pub fn paste_keys(shift: bool) -> Vec<Key> {
+    let mut keys = vec![Key::KEY_LEFTCTRL];
     if shift {
-        keys.push(KeyCode::KEY_LEFTSHIFT);
+        keys.push(Key::KEY_LEFTSHIFT);
     }
-    keys.push(KeyCode::KEY_V);
+    keys.push(Key::KEY_V);
     keys
 }
 
-pub(crate) fn modifier(key: KeyCode) -> bool {
+pub(crate) fn modifier(key: Key) -> bool {
     matches!(
         key,
-        KeyCode::KEY_LEFTCTRL
-            | KeyCode::KEY_RIGHTCTRL
-            | KeyCode::KEY_LEFTSHIFT
-            | KeyCode::KEY_RIGHTSHIFT
-            | KeyCode::KEY_LEFTALT
-            | KeyCode::KEY_RIGHTALT
-            | KeyCode::KEY_LEFTMETA
-            | KeyCode::KEY_RIGHTMETA
+        Key::KEY_LEFTCTRL
+            | Key::KEY_RIGHTCTRL
+            | Key::KEY_LEFTSHIFT
+            | Key::KEY_RIGHTSHIFT
+            | Key::KEY_LEFTALT
+            | Key::KEY_RIGHTALT
+            | Key::KEY_LEFTMETA
+            | Key::KEY_RIGHTMETA
     )
 }
 
 struct Assignment {
     control: Control,
-    keys: Vec<KeyCode>,
+    keys: Vec<Key>,
     behavior: Behavior,
     active: bool,
     risky: bool,
@@ -69,7 +69,7 @@ pub struct Keyboard {
     down: HashSet<Control>,
     blocked: HashSet<Control>,
     // Includes attempted key-downs: emit can fail after the kernel received the key.
-    held: HashSet<KeyCode>,
+    held: HashSet<Key>,
     running: bool,
     /// Risky controls held but not yet fired, with their press time.
     armed: HashMap<Control, Instant>,
@@ -113,7 +113,7 @@ impl Keyboard {
     pub fn observe(
         &mut self,
         event: Event,
-        emit: &mut impl FnMut(KeyCode, bool) -> io::Result<()>,
+        emit: &mut impl FnMut(Key, bool) -> io::Result<()>,
     ) -> io::Result<Option<(Control, bool)>> {
         self.observe_at(event, Instant::now(), emit)
     }
@@ -122,7 +122,7 @@ impl Keyboard {
         &mut self,
         event: Event,
         now: Instant,
-        emit: &mut impl FnMut(KeyCode, bool) -> io::Result<()>,
+        emit: &mut impl FnMut(Key, bool) -> io::Result<()>,
     ) -> io::Result<Option<(Control, bool)>> {
         if let Event::Pulse(control) = event {
             // A pulse acquires/releases only keys not owned by another active mapping.
@@ -181,7 +181,7 @@ impl Keyboard {
     pub fn fire_due(
         &mut self,
         now: Instant,
-        emit: &mut impl FnMut(KeyCode, bool) -> io::Result<()>,
+        emit: &mut impl FnMut(Key, bool) -> io::Result<()>,
     ) -> io::Result<Vec<(Control, bool)>> {
         let due: Vec<_> = self
             .armed
@@ -204,7 +204,7 @@ impl Keyboard {
         &mut self,
         index: usize,
         pressed: bool,
-        emit: &mut impl FnMut(KeyCode, bool) -> io::Result<()>,
+        emit: &mut impl FnMut(Key, bool) -> io::Result<()>,
     ) -> io::Result<Option<(Control, bool)>> {
         let assignment = &self.assignments[index];
         let pad = assignment.control;
@@ -271,18 +271,12 @@ impl Keyboard {
         Ok(Some((pad, active)))
     }
 
-    pub fn pause(
-        &mut self,
-        emit: &mut impl FnMut(KeyCode, bool) -> io::Result<()>,
-    ) -> io::Result<()> {
+    pub fn pause(&mut self, emit: &mut impl FnMut(Key, bool) -> io::Result<()>) -> io::Result<()> {
         self.running = false;
         self.clear(emit)
     }
 
-    pub fn clear(
-        &mut self,
-        emit: &mut impl FnMut(KeyCode, bool) -> io::Result<()>,
-    ) -> io::Result<()> {
+    pub fn clear(&mut self, emit: &mut impl FnMut(Key, bool) -> io::Result<()>) -> io::Result<()> {
         let down = self
             .down
             .iter()
@@ -316,8 +310,8 @@ impl Keyboard {
     /// Press then release `keys` once. Keys already held by an active mapping stay held.
     pub fn tap(
         &mut self,
-        keys: &[KeyCode],
-        emit: &mut impl FnMut(KeyCode, bool) -> io::Result<()>,
+        keys: &[Key],
+        emit: &mut impl FnMut(Key, bool) -> io::Result<()>,
     ) -> io::Result<()> {
         if !self.running {
             return Err(io::Error::other("output paused; keys not sent"));
@@ -361,7 +355,7 @@ impl Keyboard {
     }
 
     /// Whether `key` is down now.
-    pub fn holds(&self, key: KeyCode) -> bool {
+    pub fn holds(&self, key: Key) -> bool {
         self.held.contains(&key)
     }
 
@@ -440,10 +434,7 @@ impl Keyboard {
         )
     }
 
-    fn cleanup(
-        &mut self,
-        emit: &mut impl FnMut(KeyCode, bool) -> io::Result<()>,
-    ) -> io::Result<()> {
+    fn cleanup(&mut self, emit: &mut impl FnMut(Key, bool) -> io::Result<()>) -> io::Result<()> {
         let mut keys: Vec<_> = self.held.iter().copied().collect();
         keys.sort_by_key(|key| (modifier(*key), key.0));
         let mut failure = None;
@@ -467,18 +458,26 @@ impl Keyboard {
     }
 }
 
+// The Linux output (the later `cfg(target_os = "linux")` gate): the only place a `Key` becomes
+// an evdev key on its way to the desktop.
+
+/// A key as evdev names it.
+fn linux(key: Key) -> evdev::KeyCode {
+    evdev::KeyCode(key.0)
+}
+
 /// What the desktop sees VibeConsole's own keyboard as.
 pub(crate) const OUTPUT_NAME: &str = "VibeConsole virtual keyboard";
 
 fn create_output() -> Result<VirtualDevice> {
     // Advertise a standard keyboard range so modifier-only mappings are classified as keyboards.
-    let mut supported = AttributeSet::<KeyCode>::new();
-    for code in 1..=KeyCode::KEY_RIGHTMETA.0 {
-        supported.insert(KeyCode(code));
+    let mut supported = AttributeSet::<evdev::KeyCode>::new();
+    for code in 1..=Key::KEY_RIGHTMETA.0 {
+        supported.insert(linux(Key(code)));
     }
     // v7.8 ticket 10: the media keys Music & Sound taps.
     for media in crate::actions::Media::ALL {
-        supported.insert(media.key());
+        supported.insert(linux(media.key()));
     }
     let output = VirtualDevice::builder()
         .and_then(|builder| builder.name(OUTPUT_NAME).with_keys(&supported)?.build())
@@ -496,7 +495,7 @@ fn create_output() -> Result<VirtualDevice> {
 }
 
 /// Gives these keys back to the window in front, or says why it can't.
-pub type GiveBack = Box<dyn FnMut(&[KeyCode]) -> Result<()>>;
+pub type GiveBack = Box<dyn FnMut(&[Key]) -> Result<()>>;
 
 pub struct Output {
     pub keyboard: Keyboard,
@@ -512,30 +511,26 @@ pub struct Output {
     /// keyboard is given back by the desktop first and reaches the window.
     pub give_back: Option<GiveBack>,
     /// Keys a recording output was asked to press (true) and release (false), in order.
-    pub recorded: Vec<(KeyCode, bool)>,
+    pub recorded: Vec<(Key, bool)>,
     /// Inject a failed key-down in a scripted terminal test.
     #[cfg(any(test, feature = "fakes"))]
     pub fail_next_press: bool,
 }
 
 /// v7.8 ticket 11: a key the pointer sends (mouse buttons, and the wheel's scroll keys).
-fn pointer_key(key: KeyCode) -> bool {
+fn pointer_key(key: Key) -> bool {
     matches!(
         key,
-        KeyCode::BTN_LEFT
-            | KeyCode::BTN_RIGHT
-            | KeyCode::BTN_MIDDLE
-            | KeyCode::KEY_SCROLLUP
-            | KeyCode::KEY_SCROLLDOWN
+        Key::BTN_LEFT | Key::BTN_RIGHT | Key::BTN_MIDDLE | Key::KEY_SCROLLUP | Key::KEY_SCROLLDOWN
     )
 }
 /// The pointer's events for a mouse key: a button follows the key; a scroll key's press is one
 /// wheel step (in hi-res units too), its release nothing.
-fn pointer_events(key: KeyCode, down: bool) -> Vec<InputEvent> {
+fn pointer_events(key: Key, down: bool) -> Vec<InputEvent> {
     use evdev::RelativeAxisCode as Rel;
     let step = match key {
-        KeyCode::KEY_SCROLLUP => 1,
-        KeyCode::KEY_SCROLLDOWN => -1,
+        Key::KEY_SCROLLUP => 1,
+        Key::KEY_SCROLLDOWN => -1,
         _ => return vec![InputEvent::new(EventType::KEY.0, key.0, i32::from(down))],
     };
     match down {
@@ -549,7 +544,7 @@ fn pointer_events(key: KeyCode, down: bool) -> Vec<InputEvent> {
 fn create_pointer() -> io::Result<VirtualDevice> {
     use evdev::RelativeAxisCode as Rel;
     let buttons =
-        AttributeSet::from_iter([KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE]);
+        AttributeSet::from_iter([Key::BTN_LEFT, Key::BTN_RIGHT, Key::BTN_MIDDLE].map(linux));
     let axes = AttributeSet::from_iter([
         Rel::REL_X,
         Rel::REL_Y,
@@ -567,8 +562,8 @@ fn send(
     device: &mut Option<VirtualDevice>,
     pointer: &mut Option<VirtualDevice>,
     give_back: &mut Option<GiveBack>,
-    recorded: &mut Vec<(KeyCode, bool)>,
-    key: KeyCode,
+    recorded: &mut Vec<(Key, bool)>,
+    key: Key,
     down: bool,
 ) -> io::Result<()> {
     if down && let Some(give_back) = give_back {
@@ -756,7 +751,7 @@ impl LockLights {
             };
             let typing = device
                 .supported_keys()
-                .is_some_and(|k| k.contains(KeyCode::KEY_A));
+                .is_some_and(|k| k.contains(linux(Key::KEY_A)));
             let writable = std::fs::OpenOptions::new().write(true).open(&path).is_ok();
             if wanted.is_empty() || !typing || !writable {
                 continue;
@@ -1477,7 +1472,7 @@ impl Output {
     }
     /// Hold a temporary chord after the session has cleared its normal assignments.
     /// Every attempted key is tracked so clear/pause also releases it on failure.
-    pub fn hold_chord(&mut self, keys: &[KeyCode]) -> Result<()> {
+    pub fn hold_chord(&mut self, keys: &[Key]) -> Result<()> {
         if !self.keyboard.running || !self.keyboard.held.is_empty() {
             return Err("keyboard output: cannot start a temporary chord".into());
         }
@@ -1496,7 +1491,7 @@ impl Output {
         Ok(())
     }
 
-    pub fn tap(&mut self, keys: &[KeyCode]) -> Result<()> {
+    pub fn tap(&mut self, keys: &[Key]) -> Result<()> {
         let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
         let give_back = &mut self.give_back;
         (self.keyboard.tap(keys, &mut |key, down| {
@@ -1508,7 +1503,7 @@ impl Output {
     /// what the desktop is asked never says which ones the password holds. An error: type
     /// nothing, or part of it would be missing.
     pub fn clear_way(&mut self) -> Result<()> {
-        let all: Vec<_> = (1..=247).map(KeyCode).collect(); // what the desktop can catch
+        let all: Vec<_> = (1..=247).map(Key).collect(); // what the desktop can catch
         match &mut self.give_back {
             Some(give_back) => give_back(&all).map_err(crate::staged("keyboard output")),
             None => Ok(()),
@@ -1516,10 +1511,10 @@ impl Output {
     }
     /// v9 ticket 01: types a saved password, one (Shift, key) at a time. An emulated run's
     /// `output.log` gets only that it was typed, never its keys or how many.
-    pub fn type_secret(&mut self, strokes: &[(bool, KeyCode)]) -> Result<()> {
+    pub fn type_secret(&mut self, strokes: &[(bool, Key)]) -> Result<()> {
         let (device, recorded) = (&mut self.device, &mut self.recorded);
         for &(shift, key) in strokes {
-            let chord = [KeyCode::KEY_LEFTSHIFT, key];
+            let chord = [Key::KEY_LEFTSHIFT, key];
             (self
                 .keyboard
                 .tap(&chord[usize::from(!shift)..], &mut |key, down| {
@@ -1595,10 +1590,10 @@ mod tests {
         assert_eq!(
             output.recorded,
             [
-                (KeyCode::KEY_LEFTSHIFT, true),
-                (KeyCode::KEY_T, true),
-                (KeyCode::KEY_T, false),
-                (KeyCode::KEY_LEFTSHIFT, false)
+                (Key::KEY_LEFTSHIFT, true),
+                (Key::KEY_T, true),
+                (Key::KEY_T, false),
+                (Key::KEY_LEFTSHIFT, false)
             ]
         );
     }
@@ -1618,18 +1613,18 @@ mod tests {
         output.observe(Event::Press(click)).unwrap();
         assert_eq!(
             output.recorded,
-            [(KeyCode::BTN_LEFT, true)],
+            [(Key::BTN_LEFT, true)],
             "held: no release yet"
         );
         output
             .observe(Event::Release(click, ReleaseType::NoteOff))
             .unwrap();
-        assert_eq!(output.recorded[1], (KeyCode::BTN_LEFT, false));
+        assert_eq!(output.recorded[1], (Key::BTN_LEFT, false));
         output.observe(Event::Press(click)).unwrap();
         output.pause().unwrap();
         assert_eq!(
             output.recorded[2..],
-            [(KeyCode::BTN_LEFT, true), (KeyCode::BTN_LEFT, false)]
+            [(Key::BTN_LEFT, true), (Key::BTN_LEFT, false)]
         );
         // The scroll key's press is one wheel step down; its release sends nothing.
         use evdev::RelativeAxisCode as Rel;
@@ -1640,12 +1635,12 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            wheel(KeyCode::KEY_SCROLLDOWN, true),
+            wheel(Key::KEY_SCROLLDOWN, true),
             [(Rel::REL_WHEEL.0, -1), (Rel::REL_WHEEL_HI_RES.0, -120)]
         );
-        assert_eq!(wheel(KeyCode::KEY_SCROLLUP, true)[0], (Rel::REL_WHEEL.0, 1));
-        assert!(wheel(KeyCode::KEY_SCROLLDOWN, false).is_empty());
-        assert_eq!(wheel(KeyCode::BTN_RIGHT, true), [(KeyCode::BTN_RIGHT.0, 1)]);
+        assert_eq!(wheel(Key::KEY_SCROLLUP, true)[0], (Rel::REL_WHEEL.0, 1));
+        assert!(wheel(Key::KEY_SCROLLDOWN, false).is_empty());
+        assert_eq!(wheel(Key::BTN_RIGHT, true), [(Key::BTN_RIGHT.0, 1)]);
         assert!(crate::mappings::mouse_action(&["ScrollDown".into()]));
         assert!(!crate::mappings::mouse_action(&[
             "Ctrl".into(),
@@ -1789,10 +1784,7 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(30)).is_err()); // queued mute cancelled
         assert_eq!(
             emitted,
-            [
-                (KeyCode::KEY_LEFTSHIFT, true),
-                (KeyCode::KEY_LEFTSHIFT, false)
-            ]
+            [(Key::KEY_LEFTSHIFT, true), (Key::KEY_LEFTSHIFT, false)]
         );
     }
 
@@ -1874,12 +1866,12 @@ mod tests {
         assert_eq!(
             recorded,
             [
-                (KeyCode::KEY_LEFTCTRL, true),
-                (KeyCode::KEY_LEFTCTRL, false),
-                (KeyCode::KEY_LEFTSHIFT, true),
-                (KeyCode::KEY_LEFTSHIFT, false),
-                (KeyCode::KEY_LEFTALT, true),
-                (KeyCode::KEY_LEFTALT, false),
+                (Key::KEY_LEFTCTRL, true),
+                (Key::KEY_LEFTCTRL, false),
+                (Key::KEY_LEFTSHIFT, true),
+                (Key::KEY_LEFTSHIFT, false),
+                (Key::KEY_LEFTALT, true),
+                (Key::KEY_LEFTALT, false),
             ]
         );
         assert!(keyboard.held.is_empty() && detector.down.is_empty());
@@ -1919,10 +1911,10 @@ mod tests {
         assert_eq!(
             recorded,
             [
-                (KeyCode::KEY_LEFTSHIFT, true),
-                (KeyCode::KEY_K, true),
-                (KeyCode::KEY_K, false),
-                (KeyCode::KEY_LEFTSHIFT, false)
+                (Key::KEY_LEFTSHIFT, true),
+                (Key::KEY_K, true),
+                (Key::KEY_K, false),
+                (Key::KEY_LEFTSHIFT, false)
             ]
         );
         assert!(keyboard.held.is_empty());
@@ -1953,12 +1945,12 @@ mod tests {
         assert_eq!(
             recorded,
             [
-                (KeyCode::KEY_LEFTSHIFT, true),
-                (KeyCode::KEY_LEFTSHIFT, false),
-                (KeyCode::KEY_LEFTCTRL, true),
-                (KeyCode::KEY_LEFTCTRL, false),
-                (KeyCode::KEY_LEFTCTRL, true),
-                (KeyCode::KEY_LEFTCTRL, false)
+                (Key::KEY_LEFTSHIFT, true),
+                (Key::KEY_LEFTSHIFT, false),
+                (Key::KEY_LEFTCTRL, true),
+                (Key::KEY_LEFTCTRL, false),
+                (Key::KEY_LEFTCTRL, true),
+                (Key::KEY_LEFTCTRL, false)
             ]
         );
     }
@@ -2016,14 +2008,14 @@ mod tests {
         assert_eq!(
             recorded,
             [
-                (KeyCode::KEY_LEFTSHIFT, true),
-                (KeyCode::KEY_LEFTSHIFT, false),
-                (KeyCode::KEY_LEFTSHIFT, true),
-                (KeyCode::KEY_LEFTSHIFT, false),
-                (KeyCode::KEY_LEFTCTRL, true),
-                (KeyCode::KEY_LEFTCTRL, false),
-                (KeyCode::KEY_LEFTCTRL, true),
-                (KeyCode::KEY_LEFTCTRL, false)
+                (Key::KEY_LEFTSHIFT, true),
+                (Key::KEY_LEFTSHIFT, false),
+                (Key::KEY_LEFTSHIFT, true),
+                (Key::KEY_LEFTSHIFT, false),
+                (Key::KEY_LEFTCTRL, true),
+                (Key::KEY_LEFTCTRL, false),
+                (Key::KEY_LEFTCTRL, true),
+                (Key::KEY_LEFTCTRL, false)
             ]
         );
         assert!(!keyboard.assignments.iter().any(|a| a.active));
@@ -2075,16 +2067,16 @@ mod tests {
         assert_eq!(
             recorded,
             [
-                (KeyCode::KEY_LEFTSHIFT, true),
-                (KeyCode::KEY_LEFTSHIFT, false),
-                (KeyCode::KEY_LEFTCTRL, true),
-                (KeyCode::KEY_K, true),
-                (KeyCode::KEY_LEFTSHIFT, true),
-                (KeyCode::KEY_K, false),
-                (KeyCode::KEY_LEFTCTRL, false),
-                (KeyCode::KEY_LEFTSHIFT, false),
-                (KeyCode::KEY_LEFTSHIFT, true),
-                (KeyCode::KEY_LEFTSHIFT, false),
+                (Key::KEY_LEFTSHIFT, true),
+                (Key::KEY_LEFTSHIFT, false),
+                (Key::KEY_LEFTCTRL, true),
+                (Key::KEY_K, true),
+                (Key::KEY_LEFTSHIFT, true),
+                (Key::KEY_K, false),
+                (Key::KEY_LEFTCTRL, false),
+                (Key::KEY_LEFTSHIFT, false),
+                (Key::KEY_LEFTSHIFT, true),
+                (Key::KEY_LEFTSHIFT, false),
             ]
         );
         let previous = keyboard.assignments.len();
@@ -2124,10 +2116,10 @@ mod tests {
         // Close only after checking: EOF must not be what delivers the release.
         drop(writer);
         worker.join().unwrap();
-        assert_eq!(press.unwrap(), (KeyCode::KEY_LEFTSHIFT, true));
+        assert_eq!(press.unwrap(), (Key::KEY_LEFTSHIFT, true));
         assert_eq!(
             release.expect("release must arrive without a later message or EOF"),
-            (KeyCode::KEY_LEFTSHIFT, false)
+            (Key::KEY_LEFTSHIFT, false)
         );
     }
 
@@ -2178,12 +2170,12 @@ mod tests {
         assert_eq!(
             recorded,
             [
-                (KeyCode::KEY_LEFTCTRL, true),
-                (KeyCode::KEY_C, true),
-                (KeyCode::KEY_LEFTSHIFT, true),
-                (KeyCode::KEY_C, false),
-                (KeyCode::KEY_LEFTCTRL, false),
-                (KeyCode::KEY_LEFTSHIFT, false)
+                (Key::KEY_LEFTCTRL, true),
+                (Key::KEY_C, true),
+                (Key::KEY_LEFTSHIFT, true),
+                (Key::KEY_C, false),
+                (Key::KEY_LEFTCTRL, false),
+                (Key::KEY_LEFTSHIFT, false)
             ]
         );
 
@@ -2206,15 +2198,15 @@ mod tests {
         assert_eq!(
             recorded[..6],
             [
-                (KeyCode::KEY_LEFTSHIFT, true),
-                (KeyCode::KEY_LEFTCTRL, true),
-                (KeyCode::KEY_K, true),
-                (KeyCode::KEY_K, false),
-                (KeyCode::KEY_LEFTCTRL, false),
-                (KeyCode::KEY_LEFTSHIFT, false)
+                (Key::KEY_LEFTSHIFT, true),
+                (Key::KEY_LEFTCTRL, true),
+                (Key::KEY_K, true),
+                (Key::KEY_K, false),
+                (Key::KEY_LEFTCTRL, false),
+                (Key::KEY_LEFTSHIFT, false)
             ]
         );
-        assert_eq!(recorded[9].0, KeyCode::KEY_K);
+        assert_eq!(recorded[9].0, Key::KEY_K);
 
         // Failed key-down remains a cleanup candidate, with no successful activation reported.
         let mut fail = |_, _| Err(io::Error::other("output failed"));
@@ -2227,7 +2219,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(released, [(KeyCode::KEY_LEFTSHIFT, false)]);
+        assert_eq!(released, [(Key::KEY_LEFTSHIFT, false)]);
 
         // Two holds share Ctrl until its last owner lifts.
         let mut keyboard = Keyboard::new(&[
@@ -2251,10 +2243,10 @@ mod tests {
         assert_eq!(
             recorded,
             [
-                (KeyCode::KEY_LEFTCTRL, true),
-                (KeyCode::KEY_C, true),
-                (KeyCode::KEY_C, false),
-                (KeyCode::KEY_LEFTCTRL, false)
+                (Key::KEY_LEFTCTRL, true),
+                (Key::KEY_C, true),
+                (Key::KEY_C, false),
+                (Key::KEY_LEFTCTRL, false)
             ]
         );
 
@@ -2267,7 +2259,7 @@ mod tests {
             keyboard
                 .cleanup(&mut |key, _| {
                     attempts.push(key);
-                    if key == KeyCode::KEY_C {
+                    if key == Key::KEY_C {
                         Err(io::Error::other("release failed"))
                     } else {
                         Ok(())
@@ -2275,8 +2267,8 @@ mod tests {
                 })
                 .is_err()
         );
-        assert_eq!(attempts, [KeyCode::KEY_C, KeyCode::KEY_LEFTCTRL]);
-        assert_eq!(keyboard.held, HashSet::from([KeyCode::KEY_C]));
+        assert_eq!(attempts, [Key::KEY_C, Key::KEY_LEFTCTRL]);
+        assert_eq!(keyboard.held, HashSet::from([Key::KEY_C]));
         keyboard.cleanup(&mut |_, _| Ok(())).unwrap();
     }
 
@@ -2290,8 +2282,8 @@ mod tests {
             Ok(())
         };
         keyboard.tap(&paste_keys(false), &mut emit).unwrap();
-        keyboard.tap(&[KeyCode::KEY_ENTER], &mut emit).unwrap();
-        use KeyCode as K;
+        keyboard.tap(&[Key::KEY_ENTER], &mut emit).unwrap();
+        use Key as K;
         assert_eq!(
             sent,
             [
@@ -2311,7 +2303,7 @@ mod tests {
         keyboard.observe(Event::Press(hold), &mut emit).unwrap();
         keyboard.tap(&paste_keys(true), &mut emit).unwrap();
         keyboard.pause(&mut emit).unwrap();
-        assert!(keyboard.tap(&[KeyCode::KEY_ENTER], &mut emit).is_err());
+        assert!(keyboard.tap(&[Key::KEY_ENTER], &mut emit).is_err());
         assert_eq!(
             sent,
             [
@@ -2409,10 +2401,7 @@ mod tests {
         assert!(keyboard.armed.is_empty());
         assert_eq!(
             sent,
-            [
-                (KeyCode::KEY_LEFTSHIFT, true),
-                (KeyCode::KEY_LEFTSHIFT, false)
-            ]
+            [(Key::KEY_LEFTSHIFT, true), (Key::KEY_LEFTSHIFT, false)]
         );
     }
 
@@ -2484,7 +2473,7 @@ mod tests {
             Some((hold, true))
         );
         keyboard.pause(&mut emit).unwrap();
-        use KeyCode as K;
+        use Key as K;
         assert_eq!(
             sent,
             [
@@ -2500,7 +2489,7 @@ mod tests {
     /// held; a key a held assignment shares stays held; a transition leaves nothing held.
     #[test]
     fn one_tap_sends_once_per_press_and_never_holds_a_key() {
-        use evdev::KeyCode as K;
+        use crate::key::Key as K;
         let tap = Control::from_note(10, 36).unwrap();
         let ctrl = Control::from_note(10, 37).unwrap();
         let maps = [
@@ -2565,7 +2554,7 @@ mod tests {
     /// A one-tap whose second key-down fails leaves Ctrl for `pause` to release.
     #[test]
     fn failed_one_tap_releases_pressed_keys_on_pause() {
-        use evdev::KeyCode as K;
+        use crate::key::Key as K;
         let tap = Control::from_note(10, 36).unwrap();
         let maps = [Mapping::new(tap, "Ctrl+T", "tap").unwrap()];
         let sent = std::cell::RefCell::new(Vec::new());
@@ -2611,7 +2600,7 @@ mod tests {
                 keyboard
                     .observe(event, &mut |key, pressed| {
                         if pressed {
-                            assert_eq!(key, evdev::KeyCode::KEY_F6);
+                            assert_eq!(key, Key::KEY_F6);
                             downs += 1;
                         }
                         Ok(())

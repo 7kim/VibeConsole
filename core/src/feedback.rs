@@ -52,10 +52,14 @@ impl fmt::Display for State {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
+    #[serde(deserialize_with = "crate::config::files::nullable")]
     pub octave: Option<i8>,
+    #[serde(deserialize_with = "crate::config::files::nullable")]
     pub tempo: Option<u16>,
+    #[serde(deserialize_with = "crate::config::files::nullable")]
     pub arp: Option<bool>,
 }
 impl Settings {
@@ -76,6 +80,24 @@ impl Settings {
 pub enum Octave {
     Offset(i8),
     Absolute(i8),
+}
+impl fmt::Display for Octave {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Offset(n) => write!(f, "offset:{n}"),
+            Self::Absolute(n) => write!(f, "absolute:{n}"),
+        }
+    }
+}
+impl std::str::FromStr for Octave {
+    type Err = Box<dyn std::error::Error>;
+    fn from_str(text: &str) -> Result<Self> {
+        match text.split_once(':').ok_or("invalid octave setting")? {
+            ("offset", n) => Ok(Self::Offset(n.parse()?)),
+            ("absolute", n) => Ok(Self::Absolute(n.parse()?)),
+            _ => Err("invalid octave mode".into()),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Feedback {
@@ -1729,8 +1751,8 @@ mod tests {
         assert_eq!(
             events,
             [
-                (evdev::KeyCode::KEY_LEFTSHIFT, true),
-                (evdev::KeyCode::KEY_LEFTSHIFT, false)
+                (crate::key::Key::KEY_LEFTSHIFT, true),
+                (crate::key::Key::KEY_LEFTSHIFT, false)
             ]
         );
         permit.send(()).unwrap();

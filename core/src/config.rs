@@ -1,13 +1,15 @@
 //! v7.7 tickets 194–198: the config as one JSON file per topic, beside where `mappings.tsv`
 //! was. `Config` stays the one in-memory type: each file holds its part, read onto a base
 //! and checked as it is applied, so an error names the file and the field.
-use crate::Result;
 use crate::mappings::{self, Config};
+use crate::{Result, exchange};
 use serde_json::{Map, Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+
+pub(crate) mod files;
 
 /// Every file's format version.
 pub const VERSION: u64 = 1;
@@ -106,7 +108,7 @@ fn folder(path: &Path) -> Result<&Path> {
 pub fn load(path: &Path) -> Result<Config> {
     let dir = folder(path)?;
     if !FILES.iter().any(|f| dir.join(f).exists()) && path.exists() {
-        let config = mappings::load_tsv(path)?;
+        let config = exchange::load_tsv(path)?;
         move_from_tsv(dir, &config)?;
         // The move is this process's own write: what it wrote is what it knows.
         if let (Ok(mut known), Ok(disk)) = (KNOWN.lock(), on_disk(dir)) {
@@ -144,7 +146,7 @@ pub fn peek(path: &Path) -> Result<Config> {
     let dir = folder(path)?;
     match FILES.iter().any(|f| dir.join(f).exists()) {
         true => read_files(dir, Config::default()),
-        false => mappings::load_tsv(path),
+        false => exchange::load_tsv(path),
     }
 }
 
@@ -168,8 +170,8 @@ fn read_file(dir: &Path, file: &str, config: &mut Config) -> Result<bool> {
     let validation = |e: Box<dyn std::error::Error>| {
         format!("validation: {}: {}", path.display(), crate::unstaged(&e))
     };
-    apply(file, &value, config).map_err(validation)?;
-    mappings::serialize_config(config).map_err(validation)?;
+    files::apply(file, &value, config).map_err(validation)?;
+    config.validate().map_err(validation)?;
     Ok(true)
 }
 
@@ -190,7 +192,7 @@ pub fn report(path: &Path) -> Vec<String> {
                     path.display(),
                     FILES.join(", ")
                 ),
-                match mappings::load_tsv(path) {
+                match exchange::load_tsv(path) {
                     Ok(config) => count(&config),
                     Err(e) => format!("Configuration: {e}"),
                 },
@@ -275,15 +277,11 @@ fn save_with(
     // The whole config is checked with every rule before any file is written.
     mappings::refuse_pasted_words(config).map_err(|e| format!("validation: {e}"))?;
     mappings::refuse_app_server_paste(config, Some(path)).map_err(crate::staged("validation"))?;
-    mappings::serialize_config(config).map_err(|e| format!("validation: {e}"))?;
+    config.validate().map_err(|e| format!("validation: {e}"))?;
     let mut files = Vec::new();
     for file in FILES {
         files.push((dir.join(file), text(file, config)?));
     }
-    // v9 ticket 26 review: the prompt categories by the rules they load by, so a saved file
-    // always loads.
-    let categories = json!({"prompt_categories": categories_json(config)});
-    prompt_categories(&Obj::new(&categories, "")?).map_err(|e| format!("validation: {e}"))?;
     // v7.9 ticket 173: another process's change is never saved over, nor taken in by a save
     // that loaded it first.
     // A folder with no config file left has nothing to lose.
@@ -467,22 +465,85 @@ fn keep_history(dir: &Path, replaced: &[(&PathBuf, Option<Vec<u8>>)]) -> Result<
 pub fn before(entry: &Path, after: &Config) -> Result<Config> {
     let raw = fs::read_to_string(entry).map_err(|e| format!("history: {e}"))?;
     if entry.extension().is_some_and(|e| e == "tsv") {
-        return mappings::parse_config(&raw).map_err(|e| format!("history: {e}").into());
+        return exchange::parse_config(&raw).map_err(|e| format!("history: {e}").into());
     }
     let mut config = after.clone();
     let snapshot: Value = serde_json::from_str(&raw).map_err(|e| format!("history: {e}"))?;
-    let top = Obj::top(&snapshot).map_err(|e| format!("history: {e}"))?;
-    top.only(&["version", "files"])?;
-    let files = top.obj("files")?;
-    files.only(&FILES)?;
+    let mut old = Bundle::<String>::read(&snapshot).map_err(|e| format!("history: {e}"))?;
     // In load order, so each file's references are in place.
-    for file in FILES.iter().filter(|f| files.map.contains_key(**f)) {
-        let value =
-            serde_json::from_str(files.str(file)?).map_err(|e| format!("history: {file}: {e}"))?;
-        apply(file, &value, &mut config).map_err(|e| format!("history: {file}: {e}"))?;
+    for file in FILES {
+        let Some(text) = old.files.remove(file) else {
+            continue;
+        };
+        let value = serde_json::from_str(&text).map_err(|e| format!("history: {file}: {e}"))?;
+        files::apply(file, &value, &mut config).map_err(|e| format!("history: {file}: {e}"))?;
     }
-    mappings::serialize_config(&config).map_err(|e| format!("history: {e}"))?;
+    config.validate().map_err(|e| format!("history: {e}"))?;
     Ok(config)
+}
+
+/// v9 ticket 10: saved prompt `from` is called `to`: its file, and every place the config
+/// names it, in one save. A name in use is refused and a failed save changes nothing: the prompt
+/// has both names until the config is saved, so no pad ever names a missing file. Only removing
+/// the old name can fail after that: the error says so, and the rename stands.
+pub fn rename_prompt(path: &Path, from: &str, to: &str) -> Result<()> {
+    simple_names(from, to)?;
+    let dir = crate::actions::prompts_dir_for(path)?;
+    let mut config = mappings::load_config(path)?;
+    config.rename_prompt(from, to);
+    rename_files(&[(dir.join(from), dir.join(to))], || {
+        save(path, &config).map_err(crate::staged("config save"))
+    })
+}
+/// v9 ticket 10: a prompt in Done (`done`, the prompts folder's) gets a new name, and its note
+/// with it. No config names a prompt in Done.
+pub fn rename_done_prompt(done: &Path, from: &str, to: &str) -> Result<()> {
+    simple_names(from, to)?;
+    let notes = done.join("notes");
+    let mut files = vec![(done.join(from), done.join(to))];
+    if notes.join(from).exists() {
+        files.push((notes.join(from), notes.join(to)));
+    } else if notes.join(to).exists() {
+        // A leftover note of the new name would become this prompt's.
+        return Err(format!("validation: a note named {to} already exists").into());
+    }
+    rename_files(&files, || Ok(()))
+}
+/// Prompt names stay in their folder.
+fn simple_names(from: &str, to: &str) -> Result<()> {
+    match [from, to].iter().find(|name| !mappings::simple_name(name)) {
+        Some(name) => Err(format!("validation: {name:?} isn't a prompt name").into()),
+        None => Ok(()),
+    }
+}
+/// Each file gets its new name beside the old one, `between` runs, then the old names go. A
+/// new name in use, or any failure up to there, takes the new names back.
+fn rename_files(files: &[(PathBuf, PathBuf)], between: impl FnOnce() -> Result<()>) -> Result<()> {
+    let undo = |made: &[(PathBuf, PathBuf)]| {
+        for (_, to) in made {
+            let _ = fs::remove_file(to);
+        }
+    };
+    for (i, (from, to)) in files.iter().enumerate() {
+        if let Err(e) = fs::hard_link(from, to) {
+            undo(&files[..i]);
+            let name = to.file_name().unwrap_or_default().display();
+            return Err(match e.kind() {
+                std::io::ErrorKind::AlreadyExists => {
+                    format!("validation: a prompt or note named {name} already exists").into()
+                }
+                _ => format!("file I/O: cannot rename to {name}: {e}").into(),
+            });
+        }
+    }
+    between().inspect_err(|_| undo(files))?;
+    for (from, _) in files {
+        fs::remove_file(from).map_err(|e| {
+            let from = from.display();
+            format!("file I/O: renamed, but the old copy {from} could not be removed: {e}")
+        })?;
+    }
+    Ok(())
 }
 
 /// Create a new file (owner-only) with these bytes, synced; an existing file is an error.
@@ -500,170 +561,34 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// A file's text: its part of the config, pretty JSON.
 pub fn text(file: &str, config: &Config) -> Result<String> {
-    let value = match file {
-        "settings.json" => settings(config),
-        "lights.json" => lights(config),
-        "devices.json" => devices(config),
-        "mappings.json" => mappings_json(config)?,
-        "agents.json" => agents(config),
+    let json = match file {
+        "settings.json" => serde_json::to_string_pretty(&files::Settings::of(config)),
+        "lights.json" => serde_json::to_string_pretty(&files::LightsFile::of(config)),
+        "devices.json" => serde_json::to_string_pretty(&files::Devices::of(config)),
+        "mappings.json" => serde_json::to_string_pretty(&files::Mappings::of(config)?),
+        "agents.json" => serde_json::to_string_pretty(&files::Agents::of(config)),
         _ => return Err(format!("unknown config file {file}").into()),
-    };
-    Ok(serde_json::to_string_pretty(&value)? + "\n")
+    }?;
+    Ok(json + "\n")
 }
 
-fn apply(file: &str, value: &Value, config: &mut Config) -> Result<()> {
-    let at = match file {
-        "lights.json" => Obj::top_of(value, LIGHTS_VERSION)?,
-        "mappings.json" => Obj::top_of(value, MAPPINGS_VERSION)?,
-        "devices.json" => Obj::top_of(value, DEVICES_VERSION)?,
-        "agents.json" => Obj::top_of(value, AGENTS_VERSION)?,
-        "settings.json" => Obj::top_of(value, SETTINGS_VERSION)?,
-        _ => Obj::top(value)?,
-    };
-    match file {
-        "settings.json" => apply_settings(&at, config),
-        "devices.json" => apply_devices(&at, config),
-        "mappings.json" => apply_mappings(&at, config),
-        "agents.json" => apply_agents(&at, config),
-        "lights.json" => {
-            let lights = Lights::read(&at)?;
-            config.status_lights = lights.status_lights;
-            config.light_patterns = lights.patterns;
-            config.light_folders = lights.folders;
-            config.light_other = lights.other;
-            config.light_other_on = lights.other_on;
-            config.device_lights = lights.devices;
-            Ok(())
-        }
-        _ => Err(format!("unknown config file {file}").into()),
-    }
+/// A history entry or a preset: config files by name, each as `T`.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Bundle<T> {
+    #[serde(rename = "version")]
+    _version: u64,
+    files: std::collections::BTreeMap<String, T>,
 }
-
-/// A JSON object being read, with the path of its fields for error messages.
-struct Obj<'a> {
-    map: &'a Map<String, Value>,
-    at: String,
-}
-impl<'a> Obj<'a> {
-    fn top(value: &'a Value) -> Result<Self> {
-        Self::top_of(value, VERSION)
-    }
-    /// A file whose versions 1 to `newest` all load (older ones with safe defaults).
-    fn top_of(value: &'a Value, newest: u64) -> Result<Self> {
-        let obj = Self::new(value, "")?;
-        match obj.map.get("version").and_then(Value::as_u64) {
-            Some(n) if (1..=newest).contains(&n) => Ok(obj),
-            Some(n) if n > newest => Err(format!(
-                "field `version`: {n} is from a newer VibeConsole (this one reads {newest})"
-            )
-            .into()),
-            _ if newest == 1 => Err("field `version`: must be 1".into()),
-            _ => Err(format!("field `version`: must be 1 to {newest}").into()),
+impl<T: serde::de::DeserializeOwned + serde::Serialize> Bundle<T> {
+    fn read(value: &Value) -> Result<Self> {
+        files::versioned(value, VERSION)?;
+        let bundle: Self = files::read(value, "")?;
+        match (bundle.files.keys()).find(|k| !FILES.contains(&k.as_str())) {
+            Some(k) => Err(format!("field `files.{k}`: unknown field").into()),
+            None => Ok(bundle),
         }
     }
-    fn new(value: &'a Value, at: &str) -> Result<Self> {
-        let map = value
-            .as_object()
-            .ok_or_else(|| format!("field `{}`: must be an object", at.trim_end_matches('.')))?;
-        Ok(Self {
-            map,
-            at: at.to_owned(),
-        })
-    }
-    fn name(&self, key: &str) -> String {
-        format!("{}{key}", self.at)
-    }
-    fn err(&self, key: &str, what: &str) -> Box<dyn std::error::Error> {
-        format!("field `{}`: {what}", self.name(key)).into()
-    }
-    /// The keys this object may have; any other is a typo and refused.
-    fn only(&self, keys: &[&str]) -> Result<()> {
-        match self.map.keys().find(|k| !keys.contains(&k.as_str())) {
-            Some(k) => Err(self.err(k, "unknown field")),
-            None => Ok(()),
-        }
-    }
-    fn get(&self, key: &str) -> Result<&'a Value> {
-        self.map.get(key).ok_or_else(|| self.err(key, "missing"))
-    }
-    fn bool(&self, key: &str) -> Result<bool> {
-        self.get(key)?
-            .as_bool()
-            .ok_or_else(|| self.err(key, "must be true or false"))
-    }
-    fn str(&self, key: &str) -> Result<&'a str> {
-        self.get(key)?
-            .as_str()
-            .ok_or_else(|| self.err(key, "must be a string"))
-    }
-    fn list(&self, key: &str) -> Result<&'a Vec<Value>> {
-        self.get(key)?
-            .as_array()
-            .ok_or_else(|| self.err(key, "must be a list"))
-    }
-    /// Each item of a list of objects, with its path (`env[2].`).
-    fn objects(&self, key: &str) -> Result<Vec<Obj<'a>>> {
-        self.list(key)?
-            .iter()
-            .enumerate()
-            .map(|(i, v)| Obj::new(v, &format!("{}[{i}].", self.name(key))))
-            .collect()
-    }
-    /// An object field, with its path.
-    fn obj(&self, key: &str) -> Result<Obj<'a>> {
-        Obj::new(self.get(key)?, &format!("{}.", self.name(key)))
-    }
-    /// A whole number in the range of `T`.
-    fn int<T: TryFrom<i64>>(&self, key: &str) -> Result<T> {
-        self.get(key)?
-            .as_i64()
-            .and_then(|n| T::try_from(n).ok())
-            .ok_or_else(|| self.err(key, "must be a whole number in range"))
-    }
-    /// One of a list's words, as its value.
-    fn pick<T: Copy>(&self, key: &str, list: &[(&'static str, T)]) -> Result<T> {
-        let word = self.str(key)?;
-        list.iter()
-            .find(|(w, _)| *w == word)
-            .map(|(_, v)| *v)
-            .ok_or_else(|| {
-                let words = list.iter().map(|(w, _)| *w).collect::<Vec<_>>();
-                self.err(
-                    key,
-                    &format!("must be one of {}, not {word:?}", words.join(", ")),
-                )
-            })
-    }
-    /// An object with exactly the four busy states as keys, in `status::BUSY` order.
-    fn states(&self, key: &str) -> Result<Obj<'a>> {
-        let states = self.obj(key)?;
-        let words = crate::status::BUSY.map(crate::status::AgentState::as_str);
-        states.only(&words)?;
-        for word in words {
-            states.get(word)?;
-        }
-        Ok(states)
-    }
-    /// Run a check whose error is about this field.
-    fn check<T>(&self, key: &str, result: Result<T>) -> Result<T> {
-        result.map_err(|e| self.err(key, &e.to_string()))
-    }
-}
-
-/// A list of `(name, value)` pairs as `[{"name": …, "value": …}]`.
-fn pairs_json(list: &[(String, String)]) -> Value {
-    list.iter()
-        .map(|(name, value)| json!({"name": name, "value": value}))
-        .collect()
-}
-fn pairs(at: &Obj, key: &str) -> Result<Vec<(String, String)>> {
-    at.objects(key)?
-        .iter()
-        .map(|item| {
-            item.only(&["name", "value"])?;
-            Ok((item.str("name")?.to_owned(), item.str("value")?.to_owned()))
-        })
-        .collect()
 }
 
 /// v7.7 ticket 198: a preset file: every config file's JSON in one file. Presets hold the
@@ -671,11 +596,11 @@ fn pairs(at: &Obj, key: &str) -> Result<Vec<(String, String)>> {
 pub fn preset_text(config: &Config) -> Result<String> {
     mappings::refuse_pasted_words(config).map_err(|e| format!("validation: {e}"))?;
     mappings::refuse_app_server_paste(config, None).map_err(crate::staged("validation"))?;
-    mappings::serialize_config(config).map_err(|e| format!("validation: {e}"))?;
+    config.validate().map_err(|e| format!("validation: {e}"))?;
     // Button devices and their keys belong to this machine (v7.9 tickets 40, 41).
     let mut config = config.clone();
     config.button_devices.clear();
-    (config.mappings).retain(|m| m.context != mappings::BUTTON_CONTEXT);
+    (config.mappings).retain(|m| m.context != mappings::Context::Buttons);
     let mut files = Map::new();
     for file in FILES {
         let value: Value = serde_json::from_str(&text(file, &config)?)?;
@@ -687,16 +612,13 @@ pub fn preset_text(config: &Config) -> Result<String> {
 /// A preset file read back: its files over the shipped defaults, checked like a load.
 pub fn from_preset(text: &str) -> Result<Config> {
     let value: Value = serde_json::from_str(text)?;
-    let top = Obj::top(&value)?;
-    top.only(&["version", "files"])?;
-    let files = top.obj("files")?;
-    files.only(&FILES)?;
+    let preset = Bundle::<Value>::read(&value)?;
     let mut config = Config::default();
     for file in FILES {
-        if let Some(part) = files.map.get(file) {
+        if let Some(part) = preset.files.get(file) {
             let named = |e: Box<dyn std::error::Error>| format!("{file}: {e}");
-            apply(file, part, &mut config).map_err(named)?;
-            mappings::serialize_config(&config).map_err(named)?;
+            files::apply(file, part, &mut config).map_err(named)?;
+            config.validate().map_err(named)?;
         }
     }
     Ok(config)
@@ -706,1080 +628,7 @@ pub fn save_preset(path: &Path, config: &Config) -> Result<()> {
     write_all(&[(path.to_path_buf(), preset_text(config)?)], None)
 }
 
-// ---- settings.json (ticket 194): theme, Agents view, seen-7.7, AI usage sharing, Flow at
-// start, environment.
-
-fn settings(config: &Config) -> Value {
-    let look = &config.look;
-    json!({
-        "version": SETTINGS_VERSION,
-        "theme": look.theme,
-        "agents_view": if look.agent_cards { "gallery" } else { "table" },
-        "share_usage": look.share_usage,
-        "seen_7_7": look.seen_moved,
-        "seen_xbox_lock": look.seen_xbox_lock,
-        "start_flow": config.start_flow,
-        "env": pairs_json(&config.env),
-        "spoken": look.spoken.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-        "flow_shortcut": config.flow_shortcut,
-        "tmux_app": config.tmux_app,
-        "dictation": config.dictation.word(),
-        "passwords": (config.passwords.iter())
-            .map(|p| json!({"name": p.name, "apps": p.apps}))
-            .collect::<Vec<_>>(),
-    })
-}
-fn apply_settings(at: &Obj, config: &mut Config) -> Result<()> {
-    at.only(&[
-        "version",
-        "theme",
-        "agents_view",
-        "share_usage",
-        "seen_7_7",
-        "seen_xbox_lock",
-        "start_flow",
-        "env",
-        "spoken",
-        "flow_shortcut",
-        "tmux_app",
-        "dictation",
-        "passwords",
-    ])?;
-    let env = pairs(at, "env")?;
-    // v7.9 ticket 44: v1 files have no spoken feedback (all off).
-    let spoken = if at.int::<u64>("version")? >= 2 {
-        (at.list("spoken")?.iter())
-            .map(|word| {
-                (word
-                    .as_str()
-                    .and_then(|w| w.parse::<crate::status::Spoken>().ok()))
-                .ok_or_else(|| at.err("spoken", "unknown spoken feedback"))
-            })
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
-    at.check("env", mappings::validate_variables(&env, "startup"))?;
-    let look = &mut config.look;
-    // Lenient as in ticket 149: a theme or view this build doesn't know loads as its default
-    // and says so, so a file from a newer build still opens.
-    let mut unknown = Vec::new();
-    let theme = at.str("theme")?;
-    if mappings::THEMES.contains(&theme) {
-        look.theme = theme.into();
-    } else {
-        look.theme = mappings::THEMES[0].into();
-        unknown.push(format!("theme {theme:?} (using {})", mappings::THEMES[0]));
-    }
-    match at.str("agents_view")? {
-        "table" => look.agent_cards = false,
-        "gallery" => look.agent_cards = true,
-        other => {
-            look.agent_cards = false;
-            unknown.push(format!("agents_view {other:?} (using table)"));
-        }
-    }
-    look.share_usage = at.bool("share_usage")?;
-    look.seen_moved = at.bool("seen_7_7")?;
-    // v7.9 ticket 315: older files start once more after the update, to show its notice.
-    look.seen_xbox_lock = at.int::<u64>("version")? >= 8 && at.bool("seen_xbox_lock")?;
-    if !unknown.is_empty() {
-        look.notice = Some(format!("settings.json: unknown {}", unknown.join(", ")));
-    }
-    look.spoken = spoken;
-    config.start_flow = at.bool("start_flow")?;
-    // v7.9 ticket 33: older files have no Flow shortcut recorded.
-    config.flow_shortcut = match at.int::<u64>("version")? >= 3 {
-        true => (at.list("flow_shortcut")?.iter())
-            .map(|key| {
-                (key.as_str().map(str::to_owned))
-                    .ok_or_else(|| at.err("flow_shortcut", "a key name is text"))
-            })
-            .collect::<Result<Vec<_>>>()?,
-        false => Vec::new(),
-    };
-    at.check(
-        "flow_shortcut",
-        mappings::flow_shortcut_valid(&config.flow_shortcut),
-    )?;
-    // v7.9 ticket 252: one Flow can't use loads as none recorded, with a notice; Hold to talk
-    // then says to record it again.
-    if let Err(e) = mappings::flow_rules(&config.flow_shortcut) {
-        config.flow_shortcut.clear();
-        let dropped = format!("settings.json: {e}; none recorded (record it again)");
-        look.notice = Some(match look.notice.take() {
-            Some(notice) => format!("{notice}; {dropped}"),
-            None => dropped,
-        });
-    }
-    // v7.9 ticket 36: older files name no app for tmux agents (A then always needs the hold).
-    config.tmux_app = match at.int::<u64>("version")? >= 4 {
-        true => match at.get("tmux_app")? {
-            Value::Null => None,
-            _ => Some(at.str("tmux_app")?.to_owned()),
-        },
-        false => None,
-    };
-    if let Some(id) = &config.tmux_app {
-        at.check(
-            "tmux_app",
-            mappings::valid_app_id(id)
-                .then_some(())
-                .ok_or_else(|| "must be an app's desktop ID".into()),
-        )?;
-    }
-    // v7.9 ticket 106: older files drive Wispr Flow, as before.
-    let version = at.int::<u64>("version")?;
-    let dictations = mappings::Dictation::ALL.map(|d| (d.word(), d));
-    config.dictation = match version {
-        7.. => at.pick("dictation", &dictations)?,
-        6 => at.pick("dictation", &dictations[..3])?,
-        5 => at.pick("dictation", &dictations[..2])?,
-        _ => mappings::Dictation::Flow,
-    };
-    config.passwords = match version {
-        9.. => (at.objects("passwords")?.iter())
-            .map(|p| {
-                p.only(&["name", "apps"])?;
-                let apps = (p.list("apps")?.iter())
-                    .map(|a| a.as_str().map(str::to_owned))
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(|| p.err("apps", "must be strings"))?;
-                let name = p.str("name")?.to_owned();
-                Ok(crate::passwords::SavedPassword { name, apps })
-            })
-            .collect::<Result<Vec<_>>>()?,
-        _ => Vec::new(),
-    };
-    at.check("passwords", crate::passwords::validate(&config.passwords))?;
-    config.env = env;
-    Ok(())
-}
-
-// ---- devices.json (ticket 196): MIDI devices and the active one, idle settings and each
-// program's, the Xbox programs' names, stick tuning and the headset.
-
-fn idle_json(idle: crate::feedback::Settings) -> Value {
-    json!({"octave": idle.octave, "tempo": idle.tempo, "arp": idle.arp})
-}
-fn idle(at: &Obj, key: &str) -> Result<crate::feedback::Settings> {
-    let idle = at.obj(key)?;
-    idle.only(&["octave", "tempo", "arp"])?;
-    let optional = |field: &str| -> Result<Option<&Value>> {
-        let value = idle.get(field)?;
-        Ok((!value.is_null()).then_some(value))
-    };
-    let settings = crate::feedback::Settings {
-        octave: optional("octave")?
-            .map(|_| idle.int("octave"))
-            .transpose()?,
-        tempo: optional("tempo")?.map(|_| idle.int("tempo")).transpose()?,
-        arp: optional("arp")?.map(|_| idle.bool("arp")).transpose()?,
-    };
-    at.check(key, settings.validate())
-}
-const MOUSE: [(&str, mappings::MouseStick); 3] = [
-    ("off", mappings::MouseStick::Off),
-    ("left", mappings::MouseStick::Left),
-    ("right", mappings::MouseStick::Right),
-];
-
-fn devices(config: &Config) -> Value {
-    let t = &config.tuning;
-    let programs = (1..8u8)
-        .map(|c| (c.to_string(), idle_json(config.idle_for(c))))
-        .collect::<Map<_, _>>();
-    json!({
-        "version": DEVICES_VERSION,
-        "midi_devices": config.midi_devices,
-        "button_devices": config.button_devices.iter().map(|d| json!({
-            "name": d.name,
-            "bus": d.bus,
-            "vendor": d.vendor,
-            "product": d.product,
-            "serial": d.serial,
-        })).collect::<Vec<_>>(),
-        "midi_active": config.midi_active,
-        "hard_press": config.hard_levels.iter().map(|(d, l)| (d.clone(), json!(l))).collect::<Map<_, _>>(),
-        "idle": idle_json(config.idle),
-        "program_idle": programs,
-        "xbox_startup_program": config.xbox_startup_program,
-        "xbox_programs": config.xbox_names,
-        "xbox_mouse": config.xbox_mouse.map(mappings::MouseStick::text),
-        "sound_combos": config.sound_combos.iter().map(|c| json!({
-            "name": c.name,
-            "speaker": named_json(&c.speaker),
-            "mic": named_json(&c.mic),
-            "mode": c.mode.as_ref().map(|m| json!({
-                "card": named_json(&m.card),
-                "mode": named_json(&m.mode),
-            })),
-        })).collect::<Vec<_>>(),
-        "tuning": {
-            "dead_zone": t.dead_zone,
-            "trigger": t.trigger,
-            "hard_point": t.hard_point,
-            "mouse_speed": t.mouse_speed,
-            "rumble": t.rumble,
-            "sticks": [t.sticks[0].text(), t.sticks[1].text()],
-            "headset": t.headset,
-            "layer_buttons": t.layers.iter().map(|b| crate::gamepad::BUTTONS
-                .get(usize::from(*b))
-                .map_or("LB", |(_, name)| *name)).collect::<Vec<_>>(),
-            "rumble_strength": t.rumble_strength.word(),
-            "rumble_ms": t.rumble_ms,
-            "rumble_triggers": t.rumble_triggers,
-            "hold_ms": t.hold_ms,
-            "double_ms": t.double_ms,
-            "combo_ms": t.combo_ms,
-        },
-    })
-}
-fn apply_devices(at: &Obj, config: &mut Config) -> Result<()> {
-    at.only(&[
-        "version",
-        "midi_devices",
-        "button_devices",
-        "midi_active",
-        "hard_press",
-        "idle",
-        "program_idle",
-        "xbox_programs",
-        "xbox_startup_program",
-        "xbox_mouse",
-        "sound_combos",
-        "tuning",
-    ])?;
-    let version = at.int::<u64>("version")?;
-    if version < 12 && at.map.contains_key("button_devices") {
-        return Err(at.err("button_devices", "requires devices version 12"));
-    }
-    let buttons = if version < 12 {
-        Vec::new()
-    } else {
-        at.objects("button_devices")?
-            .into_iter()
-            .map(|d| {
-                d.only(&["name", "bus", "vendor", "product", "serial"])?;
-                Ok(crate::button_devices::Identity {
-                    name: d.str("name")?.into(),
-                    bus: d.int("bus")?,
-                    vendor: d.int("vendor")?,
-                    product: d.int("product")?,
-                    serial: match d.get("serial")? {
-                        Value::Null => None,
-                        _ => Some(d.str("serial")?.into()),
-                    },
-                })
-            })
-            .collect::<Result<Vec<_>>>()?
-    };
-    at.check("button_devices", crate::button_devices::validate(&buttons))?;
-    let strings = |key: &str| -> Result<Vec<String>> {
-        at.list(key)?
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| at.err(&format!("{key}[{i}]"), "must be a string"))
-            })
-            .collect()
-    };
-    let midi_devices = strings("midi_devices")?;
-    let midi_active = match at.get("midi_active")? {
-        Value::Null => None,
-        _ => Some(at.str("midi_active")?.to_owned()),
-    };
-    at.check(
-        "midi_devices",
-        mappings::validate_devices(&midi_devices, midi_active.as_ref()),
-    )?;
-    let idle_settings = idle(at, "idle")?;
-    let programs = at.obj("program_idle")?;
-    let keys = (1..8).map(|c: u8| c.to_string()).collect::<Vec<_>>();
-    programs.only(&keys.iter().map(String::as_str).collect::<Vec<_>>())?;
-    let mut program_idle = std::collections::BTreeMap::new();
-    for (context, key) in (1..8u8).zip(&keys) {
-        // As in the TSV: a program whose idle changes nothing follows the original idle.
-        let settings = idle(&programs, key)?;
-        if settings.enabled() {
-            program_idle.insert(context, settings);
-        }
-    }
-    let names = strings("xbox_programs")?;
-    let xbox_names: [String; mappings::XBOX_PROGRAMS as usize] = names
-        .try_into()
-        .map_err(|_| at.err("xbox_programs", "needs 8 names (\"\" for Program N)"))?;
-    at.check("xbox_programs", mappings::validate_xbox_names(&xbox_names))?;
-    let t = at.obj("tuning")?;
-    let mut keys = vec![
-        "dead_zone",
-        "trigger",
-        "hard_point",
-        "mouse_speed",
-        "rumble",
-        "sticks",
-        "headset",
-        "rumble_strength",
-        "rumble_ms",
-    ];
-    if version >= 8 {
-        keys.extend(["hold_ms", "double_ms"]);
-    }
-    if version >= 11 {
-        keys.push("combo_ms");
-    }
-    if version >= 14 {
-        keys.push("rumble_triggers");
-    }
-    if version < 6 {
-        keys.push("mouse");
-    }
-    keys.push(if version < 7 {
-        "layer_button"
-    } else {
-        "layer_buttons"
-    });
-    t.only(&keys)?;
-    // v7.9 ticket 10: v1–v5 files hold one mouse stick, for every Xbox program.
-    let xbox_mouse = if version < 6 {
-        [t.pick("mouse", &MOUSE)?; mappings::XBOX_PROGRAMS as usize]
-    } else {
-        let list = at.list("xbox_mouse")?;
-        if list.len() != usize::from(mappings::XBOX_PROGRAMS) {
-            return Err(at.err("xbox_mouse", "needs 8 sticks: off, left or right"));
-        }
-        let mut sticks = [mappings::MouseStick::Off; mappings::XBOX_PROGRAMS as usize];
-        for (i, (slot, value)) in sticks.iter_mut().zip(list).enumerate() {
-            *slot = (MOUSE.iter())
-                .find(|(word, _)| value.as_str() == Some(word))
-                .map(|(_, stick)| *stick)
-                .ok_or_else(|| at.err(&format!("xbox_mouse[{i}]"), "must be off, left or right"))?;
-        }
-        sticks
-    };
-    let sticks = t.list("sticks")?;
-    let stick = |i: usize| -> Result<mappings::StickMode> {
-        let text = sticks
-            .get(i)
-            .and_then(Value::as_str)
-            .ok_or_else(|| t.err("sticks", "must be two strings, left then right"))?;
-        t.check(&format!("sticks[{i}]"), mappings::StickMode::parse(text))
-    };
-    if sticks.len() != 2 {
-        return Err(t.err("sticks", "must be two strings, left then right"));
-    }
-    let trigger = t.int("trigger")?;
-    let hard_point = if at.int::<u64>("version")? < 4 {
-        mappings::Tuning::default_hard_point(trigger)
-    } else if t.get("hard_point")?.is_null() {
-        None
-    } else {
-        Some(t.int("hard_point")?)
-    };
-    let tuning = mappings::Tuning {
-        dead_zone: t.int("dead_zone")?,
-        trigger,
-        hard_point,
-        mouse_speed: t.int("mouse_speed")?,
-        rumble: t.bool("rumble")?,
-        mouse: mappings::MouseStick::Off, // the session's copy holds the program's
-        sticks: [stick(0)?, stick(1)?],
-        headset: t.bool("headset")?,
-        // v7.8 ticket 24: v1 and v2 files have none: medium, 300 ms, as before.
-        rumble_strength: match at.int::<u64>("version")? {
-            ..=2 => mappings::RumbleStrength::Medium,
-            _ => t.pick("rumble_strength", &mappings::RUMBLE_STRENGTHS)?,
-        },
-        rumble_ms: match at.int::<u64>("version")? {
-            ..=2 => 300,
-            _ => t.int("rumble_ms")?,
-        },
-        rumble_triggers: version >= 14 && t.bool("rumble_triggers")?,
-        // v7.9 ticket 27: v1–v7 files have none: 400 and 300 ms.
-        hold_ms: if version < 8 { 400 } else { t.int("hold_ms")? },
-        double_ms: if version < 8 {
-            300
-        } else {
-            t.int("double_ms")?
-        },
-        combo_ms: if version < 11 {
-            mappings::DEFAULT_COMBO_MS
-        } else {
-            t.int("combo_ms")?
-        },
-        // v7.8 ticket 23: v1 files have none: LB, as before. v7.9 ticket 11: v2–v6 files
-        // have one, for layer 2.
-        layers: match version {
-            1 => vec![crate::gamepad::LAYER_DEFAULT],
-            2..=6 => vec![layer_button(&t, "layer_button", t.get("layer_button")?)?],
-            _ => {
-                let list = t.list("layer_buttons")?;
-                if version < 10 && list.is_empty() {
-                    return Err(t.err("layer_buttons", "needs 1 to 7 layer buttons"));
-                }
-                (list.iter().enumerate())
-                    .map(|(i, v)| layer_button(&t, &format!("layer_buttons[{i}]"), v))
-                    .collect::<Result<_>>()?
-            }
-        },
-    };
-    config.tuning = at.check("tuning", tuning.validate())?;
-    for (program, mouse) in (1..).zip(xbox_mouse) {
-        let mut each = config.tuning.clone();
-        each.mouse = mouse;
-        at.check(&format!("xbox_mouse[{}]", program - 1), each.validate())?;
-    }
-    config.xbox_mouse = xbox_mouse;
-    config.sound_combos = match at.int::<u64>("version")? {
-        ..=4 => Vec::new(),
-        _ => sound_combos(at)?,
-    };
-    config.hard_levels = match at.int::<u64>("version")? {
-        ..=8 => Vec::new(),
-        _ => {
-            let levels = at.obj("hard_press")?;
-            (levels.map.iter())
-                .map(|(device, level)| {
-                    let level = level.as_u64().and_then(|l| u8::try_from(l).ok());
-                    level
-                        .map(|l| (device.clone(), l))
-                        .ok_or_else(|| levels.err(device, "must be a number 1–127"))
-                })
-                .collect::<Result<_>>()?
-        }
-    };
-    config.midi_devices = midi_devices;
-    config.button_devices = buttons;
-    config.midi_active = midi_active;
-    config.idle = idle_settings;
-    config.program_idle = program_idle;
-    config.xbox_names = xbox_names;
-    config.xbox_startup_program = if version >= 13 {
-        let program: u64 = at.int("xbox_startup_program")?;
-        if (1..=u64::from(mappings::XBOX_PROGRAMS)).contains(&program) {
-            program as u8
-        } else {
-            1
-        }
-    } else {
-        1
-    };
-    Ok(())
-}
-
-/// A layer button by its name (`LB`), as a `gamepad::BUTTONS` index.
-fn layer_button(t: &Obj, key: &str, value: &Value) -> Result<u8> {
-    (value.as_str())
-        .and_then(|name| crate::gamepad::BUTTONS.iter().position(|(_, n)| *n == name))
-        .and_then(|i| u8::try_from(i).ok())
-        .ok_or_else(|| t.err(key, "must name an Xbox button, e.g. LB"))
-}
-fn named_json(named: &crate::sound::Named) -> Value {
-    json!({"name": named.name, "label": named.label})
-}
-/// v7.8 ticket 25: devices.json's `sound_combos`, each checked (a name used twice is refused
-/// by `serialize_config`, with the rest of the config).
-fn sound_combos(at: &Obj) -> Result<Vec<crate::sound::Combo>> {
-    use crate::sound::{CardMode, Combo, Named};
-    let mut combos = Vec::new();
-    for (i, value) in at.list("sound_combos")?.iter().enumerate() {
-        let key = format!("sound_combos[{i}]");
-        let err = |what: &str| at.err(&key, what);
-        let fields = |value: &Value, allowed: &[&str], what: &str| -> Result<()> {
-            let object = value
-                .as_object()
-                .ok_or_else(|| err(&format!("{what} must be an object")))?;
-            match object.keys().find(|k| !allowed.contains(&k.as_str())) {
-                Some(k) => Err(err(&format!("{what}: unknown field `{k}`"))),
-                None => Ok(()),
-            }
-        };
-        let text = |value: &Value, name: &str| -> Result<String> {
-            value[name]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| err(&format!("needs `{name}` as a string")))
-        };
-        let named = |value: &Value, what: &str| -> Result<Named> {
-            fields(value, &["name", "label"], what)?;
-            Ok(Named {
-                name: text(value, "name")?,
-                label: text(value, "label")?,
-            })
-        };
-        fields(value, &["name", "speaker", "mic", "mode"], "a combo")?;
-        let mode = match &value["mode"] {
-            Value::Null => None,
-            mode => {
-                fields(mode, &["card", "mode"], "mode")?;
-                Some(CardMode {
-                    card: named(&mode["card"], "mode.card")?,
-                    mode: named(&mode["mode"], "mode.mode")?,
-                })
-            }
-        };
-        let combo = Combo {
-            name: text(value, "name")?,
-            speaker: named(&value["speaker"], "speaker")?,
-            mic: named(&value["mic"], "mic")?,
-            mode,
-        };
-        combos.push(at.check(&key, combo.validate().map(|()| combo))?);
-    }
-    Ok(combos)
-}
-
-// ---- mappings.json (ticket 196): what each control does: mappings, profiles and the lock,
-// favourites, saved sequences and user variables.
-
-/// A mapping's fields, in its TSV record's column order; `device` follows from `context`
-/// and isn't saved.
-const COLUMNS: [&str; 16] = [
-    "context",
-    "label",
-    "input",
-    "device",
-    "message",
-    "channel",
-    "id",
-    "direction",
-    "behavior",
-    "keys",
-    "octave",
-    "tempo",
-    "arp",
-    "action",
-    "risky",
-    "status",
-];
-const NUMBERS: [&str; 5] = ["context", "channel", "id", "direction", "tempo"];
-/// Columns whose `-` (nothing) is saved as null.
-const OPTIONAL: [&str; 4] = ["keys", "octave", "tempo", "arp"];
-
-fn mapping_json(mapping: &mappings::Mapping) -> Result<Value> {
-    let line = mappings::mapping_line(mapping)?;
-    let mut out = Map::new();
-    for (column, field) in COLUMNS.iter().zip(line.trim_end_matches('\n').split('\t')) {
-        let value = match *column {
-            "device" => continue,
-            "risky" | "status" => Value::Bool(field != "-"),
-            c if OPTIONAL.contains(&c) && field == "-" => Value::Null,
-            c if NUMBERS.contains(&c) => json!(field.parse::<i64>()?),
-            _ => Value::String(field.into()),
-        };
-        out.insert(column.to_string(), value);
-    }
-    if let Some(saved_at) = mapping.saved_at_ms {
-        out.insert("saved_at_ms".into(), json!(saved_at));
-    }
-    Ok(out.into())
-}
-/// A mapping object read back through the TSV record's own parser, so every rule stays.
-fn mapping(
-    at: &Obj,
-    midi_devices: &[String],
-    allow_hard: bool,
-    hold_old: bool,
-    allow_saved_at: bool,
-) -> Result<mappings::Mapping> {
-    let mut keys = COLUMNS
-        .iter()
-        .copied()
-        .filter(|c| *c != "device")
-        .collect::<Vec<_>>();
-    if allow_hard {
-        keys.push("hard");
-    }
-    if allow_saved_at {
-        keys.push("saved_at_ms");
-    }
-    at.only(&keys)?;
-    let context: u8 = at.int("context")?;
-    let mut fields = Vec::new();
-    for column in COLUMNS {
-        let field = match column {
-            "device" => mappings::device_field(context).to_owned(),
-            "risky" => (if at.bool(column)? { "risky" } else { "-" }).to_owned(),
-            "status" => (if at.bool(column)? { "status" } else { "-" }).to_owned(),
-            c if OPTIONAL.contains(&c) && at.get(c)?.is_null() => "-".to_owned(),
-            c if NUMBERS.contains(&c) => at.int::<i64>(c)?.to_string(),
-            c => {
-                let text = at.str(c)?;
-                if text.contains(['\t', '\n', '\r']) {
-                    return Err(at.err(c, "must be one line without tabs"));
-                }
-                text.to_owned()
-            }
-        };
-        fields.push(field);
-    }
-    let line = fields.join("\t");
-    let mut mapping =
-        mappings::parse_mapping_line(&line, mappings::CONFIG_VERSION, midi_devices, hold_old)
-            .map_err(|e| format!("field `{}`: {e}", at.at.trim_end_matches('.')))?;
-    if at.map.contains_key("saved_at_ms") {
-        mapping.saved_at_ms = Some(at.int("saved_at_ms")?);
-    }
-    Ok(mapping)
-}
-
-fn mappings_json(config: &Config) -> Result<Value> {
-    let list = |mappings: &[mappings::Mapping]| -> Result<Vec<Value>> {
-        let mut rows = Vec::new();
-        for m in mappings {
-            let other = |direction| {
-                mappings.iter().find(|n| {
-                    n.context == m.context
-                        && n.control
-                            == crate::Control {
-                                direction,
-                                ..m.control
-                            }
-                })
-            };
-            if crate::gamepad::is_hard_trigger(m.control) {
-                if other(0).is_none() {
-                    rows.push(json!({"hard": mapping_json(m)?}));
-                }
-                continue;
-            }
-            let mut row = mapping_json(m)?;
-            if crate::gamepad::trigger_side(m.control).is_some()
-                && let Some(hard) = other(1)
-            {
-                row["hard"] = mapping_json(hard)?;
-            }
-            rows.push(row);
-        }
-        Ok(rows)
-    };
-    let profiles = config
-        .profiles
-        .iter()
-        .map(|p| Ok(json!({"name": p.name, "apps": p.apps, "mappings": list(&p.mappings)?})))
-        .collect::<Result<Vec<_>>>()?;
-    let sequences = config
-        .sequences
-        .iter()
-        .map(|(name, steps)| {
-            let encoded = crate::actions::Action::PromptSequence(steps.clone()).encode();
-            json!({"name": name, "sequence": encoded})
-        })
-        .collect::<Vec<_>>();
-    let step_sequences = (config.step_sequences.iter())
-        .map(|(name, steps)| {
-            let encoded = crate::actions::Action::Sequence(steps.clone()).encode();
-            json!({"name": name, "steps": encoded})
-        })
-        .collect::<Vec<_>>();
-    Ok(json!({
-        "version": MAPPINGS_VERSION,
-        "vars": pairs_json(&config.vars),
-        "mappings": list(&config.mappings)?,
-        "profiles": profiles,
-        "lock": match &config.lock {
-            None => Value::Null,
-            Some(mappings::Lock::Default) => "Default".into(),
-            Some(mappings::Lock::Profile(name)) => name.as_str().into(),
-        },
-        "favourites": config.favourites,
-        "single_use": config.single_use,
-        "prompt_categories": categories_json(config),
-        "sequences": sequences,
-        "step_sequences": step_sequences,
-    }))
-}
-fn apply_mappings(at: &Obj, config: &mut Config) -> Result<()> {
-    at.only(&[
-        "version",
-        "vars",
-        "mappings",
-        "profiles",
-        "lock",
-        "favourites",
-        "single_use",
-        "prompt_categories",
-        "sequences",
-        "step_sequences",
-    ])?;
-    let vars = pairs(at, "vars")?;
-    at.check("vars", mappings::validate_variables(&vars, "user"))?;
-    let allow_hard = at.int::<u64>("version")? >= 3;
-    // v7.9 ticket 27: holds and double-taps come with v7; an older file has every mapping a press.
-    let allow_presses = at.int::<u64>("version")? >= 7;
-    let allow_hard_notes = at.int::<u64>("version")? >= 10;
-    let allow_note_presses = at.int::<u64>("version")? >= 15;
-    let allow_combos = at.int::<u64>("version")? >= 16;
-    let allow_assistant = at.int::<u64>("version")? >= 17;
-    let allow_pedal_presses = at.int::<u64>("version")? >= 18;
-    let allow_tell_agent = at.int::<u64>("version")? >= 19;
-    let allow_keys = at.int::<u64>("version")? >= 20;
-    let allow_keyboard = at.int::<u64>("version")? >= 22;
-    // v7.9 ticket 79: a file from before v9 loads newly held actions held.
-    let hold_old = at.int::<u64>("version")? < 9;
-    let allow_saved_at = at.int::<u64>("version")? >= 21;
-    let read = |at: &Obj, key: &str| -> Result<Vec<mappings::Mapping>> {
-        let mut list = Vec::new();
-        for row in at.objects(key)? {
-            let mut soft = None;
-            if !allow_hard || row.map.len() != 1 || !row.map.contains_key("hard") {
-                let m = mapping(
-                    &row,
-                    &config.midi_devices,
-                    allow_hard,
-                    hold_old,
-                    allow_saved_at,
-                )?;
-                if !allow_tell_agent && matches!(m.action, crate::actions::Action::TellAgent { .. })
-                {
-                    return Err(row.err("action", "Tell an agent needs version 19"));
-                }
-                if !allow_keys && matches!(m.control.message, crate::Message::Key(_)) {
-                    return Err(row.err("message", "a button-device key needs version 20"));
-                }
-                if !allow_keyboard
-                    && m.context == mappings::BUTTON_CONTEXT
-                    && m.control.channel > crate::button_devices::KEYBOARD
-                {
-                    return Err(row.err("channel", "a key on your keyboard needs version 22"));
-                }
-                if !allow_assistant && m.action == crate::actions::Action::OpenWhisprAssistant {
-                    return Err(
-                        row.err("action", "the OpenWhispr Voice Assistant needs version 17")
-                    );
-                }
-                if crate::gamepad::is_hard_trigger(m.control) {
-                    return Err(row.err("direction", "hard presses belong in the hard field"));
-                }
-                if !allow_combos && crate::gamepad::combo_buttons(m.control).is_some() {
-                    return Err(row.err("direction", "a two-button combo needs version 16"));
-                }
-                if !allow_presses && crate::gamepad::press_of(m.control).is_some() {
-                    return Err(row.err("direction", "a hold or double-tap needs version 7"));
-                }
-                if !allow_pedal_presses
-                    && m.control.message == crate::Message::Cc
-                    && crate::gamepad::press_of(m.control).is_some()
-                {
-                    return Err(
-                        row.err("direction", "a pedal's hold or double-tap needs version 18")
-                    );
-                }
-                if !allow_note_presses
-                    && m.control.message == crate::Message::Note
-                    && crate::gamepad::press_of(m.control).is_some()
-                {
-                    return Err(row.err(
-                        "direction",
-                        "a pad or key's hold or double-tap needs version 15",
-                    ));
-                }
-                if !allow_hard_notes
-                    && m.control == crate::hard_press(m.control)
-                    && m.control.message == crate::Message::Note
-                {
-                    return Err(row.err("direction", "a pad or key's hard press needs version 10"));
-                }
-                soft = Some((m.context, m.control));
-                list.push(m);
-            }
-            if allow_hard && row.map.contains_key("hard") {
-                let hard_row = row.obj("hard")?;
-                let hard = mapping(
-                    &hard_row,
-                    &config.midi_devices,
-                    false,
-                    hold_old,
-                    allow_saved_at,
-                )?;
-                if !allow_tell_agent
-                    && matches!(hard.action, crate::actions::Action::TellAgent { .. })
-                {
-                    return Err(hard_row.err("action", "Tell an agent needs version 19"));
-                }
-                if !allow_assistant && hard.action == crate::actions::Action::OpenWhisprAssistant {
-                    return Err(
-                        hard_row.err("action", "the OpenWhispr Voice Assistant needs version 17")
-                    );
-                }
-                if !crate::gamepad::is_hard_trigger(hard.control)
-                    || soft.is_some_and(|(context, control)| {
-                        context != hard.context
-                            || control
-                                != crate::Control {
-                                    direction: 0,
-                                    ..hard.control
-                                }
-                    })
-                {
-                    return Err(row.err(
-                        "hard",
-                        "needs a hard press on the same Xbox trigger and layer",
-                    ));
-                }
-                list.push(hard);
-            }
-        }
-        Ok(list)
-    };
-    let mut list = read(at, "mappings")?;
-    list.sort_by_key(|m| (m.context, m.control));
-    let mut profiles = Vec::new();
-    for p in at.objects("profiles")? {
-        p.only(&["name", "apps", "mappings"])?;
-        let apps = p
-            .list("apps")?
-            .iter()
-            .map(|a| {
-                a.as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| p.err("apps", "must be strings"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        profiles.push(mappings::Profile {
-            name: p.str("name")?.to_owned(),
-            apps,
-            mappings: read(&p, "mappings")?,
-        });
-    }
-    at.check("profiles", mappings::validate_profiles(&profiles))?;
-    let lock = match at.get("lock")? {
-        Value::Null => None,
-        _ => match at.str("lock")? {
-            "Default" => Some(mappings::Lock::Default),
-            name if profiles.iter().any(|p| p.name == name) => {
-                Some(mappings::Lock::Profile(name.into()))
-            }
-            _ => return Err(at.err("lock", "the locked profile doesn't exist")),
-        },
-    };
-    let favourites = at
-        .list("favourites")?
-        .iter()
-        .map(|f| {
-            f.as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| at.err("favourites", "must be strings"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    at.check("favourites", mappings::validate_favourites(&favourites))?;
-    let mut sequences = Vec::new();
-    for item in at.objects("sequences")? {
-        item.only(&["name", "sequence"])?;
-        let action = item.check(
-            "sequence",
-            crate::actions::Action::parse(item.str("sequence")?),
-        )?;
-        let crate::actions::Action::PromptSequence(steps) = action else {
-            return Err(item.err("sequence", "a saved sequence holds prompt steps"));
-        };
-        sequences.push((item.str("name")?.to_owned(), steps));
-    }
-    at.check("sequences", mappings::validate_sequences(&sequences))?;
-    // v7.9 ticket 13: v1–v7 files have no saved step sequences (and no steps that use one).
-    let mut step_sequences = Vec::new();
-    if at.int::<u64>("version")? >= 8 {
-        for item in at.objects("step_sequences")? {
-            item.only(&["name", "steps"])?;
-            let action = item.check("steps", crate::actions::Action::parse(item.str("steps")?))?;
-            let crate::actions::Action::Sequence(steps) = action else {
-                return Err(item.err("steps", "a saved step sequence holds steps"));
-            };
-            step_sequences.push((item.str("name")?.to_owned(), steps));
-        }
-    } else {
-        use crate::actions::{Action, Step};
-        let uses = (list.iter().chain(profiles.iter().flat_map(|p| &p.mappings))).any(|m| match &m
-            .action
-        {
-            Action::Sequence(steps) | Action::PressSequence(steps) => steps
-                .iter()
-                .any(|s| matches!(s, Step::Run(_) | Step::NextPrompt(_))),
-            _ => false,
-        });
-        if uses {
-            return Err(at.err("version", "run: and next-prompt: steps need version 8"));
-        }
-    }
-    config.vars = vars;
-    config.mappings = list;
-    config.profiles = profiles;
-    config.lock = lock;
-    config.favourites = favourites;
-    // v7.9 ticket 15: prompt names, each a simple name in the prompts folder, once each.
-    config.single_use = match at.int::<u64>("version")? >= 14 {
-        true => at
-            .list("single_use")?
-            .iter()
-            .map(|n| match n.as_str() {
-                Some(n) if mappings::simple_name(n) => Ok(n.to_owned()),
-                _ => Err(at.err("single_use", "must be prompt names")),
-            })
-            .collect::<Result<Vec<_>>>()?,
-        false => Vec::new(),
-    };
-    let mut seen = std::collections::HashSet::new();
-    if !config.single_use.iter().all(|n| seen.insert(n)) {
-        return Err(at.err("single_use", "names a prompt twice"));
-    }
-    config.prompt_categories = match at.int::<u64>("version")? >= 24 {
-        true => prompt_categories(at)?,
-        false => Vec::new(),
-    };
-    config.sequences = sequences;
-    config.step_sequences = step_sequences;
-    Ok(())
-}
-
-fn categories_json(config: &Config) -> Value {
-    (config.prompt_categories.iter())
-        .map(|(name, prompts)| json!({"name": name, "prompts": prompts}))
-        .collect()
-}
-/// v9 ticket 26: each category a name (one line, at most 40 characters, once) and its
-/// prompts, each a prompt name in at most one category.
-fn prompt_categories(at: &Obj) -> Result<Vec<(String, Vec<String>)>> {
-    let mut seen = std::collections::HashSet::new();
-    let mut list: Vec<(String, Vec<String>)> = Vec::new();
-    for row in at.objects("prompt_categories")? {
-        row.only(&["name", "prompts"])?;
-        let name = row.str("name")?;
-        if !mappings::category_name(name) {
-            return Err(row.err("name", mappings::CATEGORY_NAME_RULE));
-        }
-        if list.iter().any(|(n, _)| n == name) {
-            return Err(row.err("name", "names a category twice"));
-        }
-        let mut prompts = Vec::new();
-        for p in row.list("prompts")? {
-            match p.as_str() {
-                Some(p) if mappings::simple_name(p) && seen.insert(p.to_owned()) => {
-                    prompts.push(p.to_owned())
-                }
-                Some(p) if mappings::simple_name(p) => {
-                    return Err(row.err("prompts", "a prompt is in one category at most"));
-                }
-                _ => return Err(row.err("prompts", "must be prompt names")),
-            }
-        }
-        list.push((name.to_owned(), prompts));
-    }
-    Ok(list)
-}
-
-// ---- agents.json (ticket 197): the agents, their default folder and the default agent.
-
-fn agents(config: &Config) -> Value {
-    let agents = config
-        .agents
-        .iter()
-        .map(|a| {
-            json!({
-                "name": a.name,
-                "launch": a.launch,
-                "window": a.window,
-                "dir": a.dir,
-                "octave": a.octave,
-                "host": a.host.text(),
-                "session": a.session,
-            })
-        })
-        .collect::<Vec<_>>();
-    json!({
-        "version": AGENTS_VERSION,
-        "default_agent": config.look.default_agent.name(),
-        "agent_model": config.look.agent_model,
-        "agent_installer": config.look.agent_installer.word(),
-        "agent_dir": config.agent_dir,
-        "agents": agents,
-    })
-}
-fn apply_agents(at: &Obj, config: &mut Config) -> Result<()> {
-    at.only(&[
-        "version",
-        "default_agent",
-        "agent_model",
-        "agent_installer",
-        "agent_dir",
-        "agents",
-    ])?;
-    // v7.8 ticket 47: a v1 file has no installer: Auto.
-    let installer = if at.int::<u64>("version")? >= 2 {
-        let word = at.str("agent_installer")?;
-        at.check(
-            "agent_installer",
-            mappings::Installer::parse(word)
-                .ok_or_else(|| "must be auto, curl, bunx, npm or pnpm".into()),
-        )?
-    } else {
-        mappings::Installer::Auto
-    };
-    config.look.agent_installer = installer;
-    let optional = |at: &Obj, key: &str| -> Result<Option<String>> {
-        match at.get(key)? {
-            Value::Null => Ok(None),
-            _ => Ok(Some(at.str(key)?.to_owned())),
-        }
-    };
-    let agent_dir = optional(at, "agent_dir")?;
-    if let Some(dir) = &agent_dir {
-        at.check("agent_dir", mappings::directory_syntax(dir))?;
-    }
-    let mut agents = Vec::new();
-    for a in at.objects("agents")? {
-        a.only(&[
-            "name", "launch", "window", "dir", "octave", "host", "session",
-        ])?;
-        let mut agent = a.check(
-            "name",
-            mappings::Agent::new(a.str("name")?, a.str("launch")?, a.str("window")?),
-        )?;
-        agent.dir = optional(&a, "dir")?;
-        if let Some(dir) = &agent.dir {
-            a.check("dir", mappings::directory_syntax(dir))?;
-        }
-        agent.octave = a.int("octave")?;
-        agent.host = a.check("host", mappings::Host::parse(a.str("host")?))?;
-        if at.int::<u64>("version")? >= 4 {
-            agent.session = optional(&a, "session")?;
-        }
-        agents.push(agent);
-    }
-    at.check("agents", mappings::validate_agents(&agents))?;
-    // Lenient as in ticket 149: an agent this build doesn't know loads as the default and
-    // says so; a model belongs to Ollama only.
-    let (agent, model) = (at.str("default_agent")?, at.str("agent_model")?);
-    let known = mappings::AgentKind::parse(agent);
-    if known.is_some_and(|k| k != mappings::AgentKind::Ollama) && !model.is_empty() {
-        return Err(at.err("agent_model", "only Ollama has a model; leave it \"\""));
-    }
-    let look = &mut config.look;
-    if let Some(kind) =
-        known.filter(|k| *k != mappings::AgentKind::Ollama || mappings::valid_model(model))
-    {
-        look.default_agent = kind;
-        look.agent_model = model.into();
-    } else {
-        look.default_agent = mappings::AgentKind::default();
-        look.agent_model = String::new();
-        let unknown = format!(
-            "agents.json: unknown default_agent {agent:?} with model {model:?} (using {})",
-            mappings::AgentKind::default()
-        );
-        look.notice = Some(match look.notice.take() {
-            Some(notice) => format!("{notice}; {unknown}"),
-            None => unknown,
-        });
-    }
-    config.agent_dir = agent_dir;
-    config.agents = agents;
-    Ok(())
-}
-
-// ---- lights.json (ticket 195): status lights switch, the MPK's tempos and patterns, light
-// folders and other, the Xbox, DualSense and keyboard LED patterns, and the RGB devices.
+// ---- the shipped defaults
 
 /// The light parts of the config; the shipped defaults are one of these.
 pub struct Lights {
@@ -1797,9 +646,7 @@ pub fn shipped_lights() -> &'static Lights {
     SHIPPED.get_or_init(|| {
         let value = serde_json::from_str(include_str!("../defaults/lights.json"))
             .expect("shipped lights.json is JSON (checked by a test)");
-        Obj::top_of(&value, LIGHTS_VERSION)
-            .and_then(|at| Lights::read(&at))
-            .expect("shipped lights.json is valid (checked by a test)")
+        files::lights(&value).expect("shipped lights.json is valid (checked by a test)")
     })
 }
 
@@ -1818,284 +665,11 @@ pub fn shipped() -> &'static Config {
         let mut config = Config::blank();
         for (file, text) in SHIPPED {
             let value = serde_json::from_str(text).expect("shipped files are JSON (a test checks)");
-            apply(file, &value, &mut config).expect("shipped files are valid (a test checks)");
+            files::apply(file, &value, &mut config)
+                .expect("shipped files are valid (a test checks)");
         }
         config
     })
-}
-
-fn lights(config: &Config) -> Value {
-    use crate::status::{BUSY, KEY_LEDS, LIGHTS, RUMBLES, octave_word, rgb_word, tempo_word, word};
-    let d = &config.device_lights;
-    let p = &config.light_patterns;
-    let by_state = |values: Vec<Value>| -> Value {
-        BUSY.iter()
-            .map(|s| s.to_string())
-            .zip(values)
-            .collect::<Map<_, _>>()
-            .into()
-    };
-    let set = |set: &crate::status::RgbSet| {
-        json!({
-            "rest": rgb_word(set.rest),
-            "states": by_state(set.states.iter().map(|e| rgb_word(*e).into()).collect()),
-        })
-    };
-    let leds = KEY_LEDS
-        .iter()
-        .zip(d.keyboard_leds)
-        .filter(|(_, on)| *on)
-        .map(|(name, _)| *name)
-        .collect::<Vec<_>>();
-    // v7.7 ticket 199: one shared set; each device's switch and its own set or null.
-    let device = |i: usize| {
-        let own = d.rgb_devices[i].own.as_ref().map(set);
-        let mut out = json!({"on": d.rgb_devices[i].on, "own": own});
-        if i == 0 {
-            out["brightness"] = by_state(d.rgb_brightness.map(|b| json!(b)).to_vec());
-        }
-        out
-    };
-    json!({
-        "version": LIGHTS_VERSION,
-        "status_lights": config.status_lights,
-        "folders": config.light_folders.iter()
-            .map(|(folder, octave)| json!({"folder": folder, "octave": octave}))
-            .collect::<Vec<_>>(),
-        "other": {"on": config.light_other_on, "octave": config.light_other},
-        "mpk": {
-            "on": d.on[0],
-            "tempos": {"slow": p.slow, "fast": p.fast},
-            "states": by_state(p.states.iter().map(|(t, o)| {
-                json!({"tempo": tempo_word(*t), "octave": octave_word(*o)})
-            }).collect()),
-        },
-        "xbox": {
-            "on": d.on[1],
-            "states": by_state(d.xbox.iter().zip(d.xbox_brightness).map(|((l, r), b)| {
-                json!({"light": word(&LIGHTS, *l), "rumble": word(&RUMBLES, *r), "brightness": b})
-            }).collect()),
-        },
-        "ps5": {
-            "on": d.on[2],
-            "states": by_state(d.ps5.iter().map(|(c, l, r)| {
-                json!({"colour": c, "light": word(&LIGHTS, *l), "rumble": word(&RUMBLES, *r)})
-            }).collect()),
-        },
-        "keyboard_leds": {
-            "on": d.keyboard_on,
-            "leds": leds,
-            "states": by_state(d.keyboard.iter().map(|l| word(&LIGHTS, *l).into()).collect()),
-        },
-        "rgb_shared": set(&d.rgb_shared),
-        "rgb_in_step": d.rgb_in_step,
-        "rgb_step_period": d.rgb_step_period,
-        "keyboard_rgb": device(0),
-        "speakers_rgb": device(1),
-        "mousepad_rgb": device(2),
-        "mouse_rgb": device(3),
-        "follows": crate::status::FOLLOWERS
-            .iter()
-            .zip(&d.follows)
-            .map(|((key, _), follows)| (key.to_string(), json!(follows.as_deref().unwrap_or("all"))))
-            .collect::<Map<_, _>>(),
-    })
-}
-
-impl Lights {
-    fn read(at: &Obj) -> Result<Self> {
-        use crate::status::{BUSY, COLOURS, KEY_LEDS, LIGHTS, OCTAVES, RUMBLES, TEMPOS};
-        at.only(&[
-            "version",
-            "status_lights",
-            "folders",
-            "other",
-            "mpk",
-            "xbox",
-            "ps5",
-            "keyboard_leds",
-            "rgb_shared",
-            "rgb_in_step",
-            "rgb_step_period",
-            "keyboard_rgb",
-            "speakers_rgb",
-            "mousepad_rgb",
-            "mouse_rgb",
-            "follows",
-        ])?;
-        let rgb = |at: &Obj, key: &str| at.check(key, crate::status::parse_rgb(at.str(key)?));
-        // v7.7 ticket 199: a set: the resting effect and one effect per state.
-        let set = |at: &Obj| -> Result<crate::status::RgbSet> {
-            at.only(&["rest", "states"])?;
-            let states = at.states("states")?;
-            let mut out = [crate::status::Rgb::Off; 4];
-            for (slot, state) in out.iter_mut().zip(BUSY) {
-                *slot = rgb(&states, state.as_str())?;
-            }
-            Ok(crate::status::RgbSet {
-                rest: rgb(at, "rest")?,
-                states: out,
-            })
-        };
-        let folders = at
-            .objects("folders")?
-            .iter()
-            .map(|f| {
-                f.only(&["folder", "octave"])?;
-                Ok((f.str("folder")?.to_owned(), f.int("octave")?))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        at.check("folders", mappings::validate_light_folders(&folders))?;
-        let other = at.obj("other")?;
-        other.only(&["on", "octave"])?;
-        let other_octave = other.int("octave")?;
-        other.check("octave", crate::status::valid_octave(other_octave))?;
-
-        let mpk = at.obj("mpk")?;
-        mpk.only(&["on", "tempos", "states"])?;
-        let tempos = mpk.obj("tempos")?;
-        tempos.only(&["slow", "fast"])?;
-        let mpk_states = mpk.states("states")?;
-        let mut states = [(crate::status::Tempo::Off, crate::status::Octave::Off); 4];
-        for (slot, state) in states.iter_mut().zip(BUSY) {
-            let s = mpk_states.obj(state.as_str())?;
-            s.only(&["tempo", "octave"])?;
-            *slot = (s.pick("tempo", &TEMPOS)?, s.pick("octave", &OCTAVES)?);
-        }
-        let patterns = crate::status::Patterns {
-            slow: tempos.int("slow")?,
-            fast: tempos.int("fast")?,
-            states,
-        };
-        let patterns = mpk.check("tempos", patterns.validate())?;
-
-        let xbox = at.obj("xbox")?;
-        xbox.only(&["on", "states"])?;
-        let xbox_states = xbox.states("states")?;
-        let ps5 = at.obj("ps5")?;
-        ps5.only(&["on", "states"])?;
-        let ps5_states = ps5.states("states")?;
-        let keys = at.obj("keyboard_leds")?;
-        keys.only(&["on", "leds", "states"])?;
-        let key_states = keys.states("states")?;
-        let rgb_shared = set(&at.obj("rgb_shared")?)?;
-        let mut rgb_devices = [crate::status::RgbDevice {
-            on: false,
-            own: None,
-        }; 4];
-        let mut rgb_brightness = [0; 4];
-        for (i, (slot, (key, ..))) in rgb_devices
-            .iter_mut()
-            .zip(crate::status::RGB_DEVICES)
-            .enumerate()
-        {
-            let d = at.obj(key)?;
-            d.only(if i == 0 {
-                &["on", "own", "brightness"]
-            } else {
-                &["on", "own"]
-            })?;
-            if i == 0 {
-                // v7.7 ticket 209: one per state; version 1 held one for all four.
-                rgb_brightness = if at.int::<u64>("version")? == 1 {
-                    [d.int("brightness")?; 4]
-                } else {
-                    let levels = d.states("brightness")?;
-                    let mut out = [0; 4];
-                    for (slot, state) in out.iter_mut().zip(BUSY) {
-                        *slot = levels.int(state.as_str())?;
-                    }
-                    out
-                };
-            }
-            let own = match d.get("own")? {
-                Value::Null => None,
-                _ => Some(set(&d.obj("own")?)?),
-            };
-            *slot = crate::status::RgbDevice {
-                on: d.bool("on")?,
-                own,
-            };
-        }
-
-        let mut xbox_patterns = [(crate::status::Light::Off, crate::status::Rumble::Off); 4];
-        let mut brightness = [0u8; 4];
-        let mut ps5_patterns = [("", crate::status::Light::Off, crate::status::Rumble::Off); 4];
-        let mut keyboard = [crate::status::Light::Off; 4];
-        for (i, state) in BUSY.iter().enumerate() {
-            let x = xbox_states.obj(state.as_str())?;
-            x.only(&["light", "rumble", "brightness"])?;
-            xbox_patterns[i] = (x.pick("light", &LIGHTS)?, x.pick("rumble", &RUMBLES)?);
-            brightness[i] = x.int("brightness")?;
-            let p = ps5_states.obj(state.as_str())?;
-            p.only(&["colour", "light", "rumble"])?;
-            let colours = COLOURS.map(|c| (c, c));
-            ps5_patterns[i] = (
-                p.pick("colour", &colours)?,
-                p.pick("light", &LIGHTS)?,
-                p.pick("rumble", &RUMBLES)?,
-            );
-            keyboard[i] = key_states.pick(state.as_str(), &crate::status::KEYBOARD_LIGHTS)?;
-        }
-        let mut keyboard_leds = [false; 4];
-        for (i, led) in keys.list("leds")?.iter().enumerate() {
-            let name = led.as_str().unwrap_or_default();
-            let index = KEY_LEDS.iter().position(|k| *k == name).ok_or_else(|| {
-                keys.err(
-                    &format!("leds[{i}]"),
-                    &format!("must be one of {}", KEY_LEDS.join(", ")),
-                )
-            })?;
-            keyboard_leds[index] = true;
-        }
-        let devices = crate::status::DevicePatterns {
-            on: [mpk.bool("on")?, xbox.bool("on")?, ps5.bool("on")?],
-            xbox: xbox_patterns,
-            ps5: ps5_patterns,
-            keyboard_on: keys.bool("on")?,
-            keyboard,
-            keyboard_leds,
-            xbox_brightness: brightness,
-            rgb_shared,
-            rgb_devices,
-            rgb_brightness,
-            // v7.7 ticket 212: versions 1 and 2 had none: on, as shipped.
-            rgb_in_step: at.int::<u64>("version")? < 3 || at.bool("rgb_in_step")?,
-            // v7.7 ticket 237: 1000–20000 ms; versions 1–3 had none: the shipped 4000.
-            rgb_step_period: if at.int::<u64>("version")? < 4 {
-                crate::status::STEP_PERIOD_MS
-            } else {
-                let period: u16 = at.int("rgb_step_period")?;
-                if !(1000..=20000).contains(&period) {
-                    return Err(at.err("rgb_step_period", "must be 1000 to 20000 (ms)"));
-                }
-                period
-            },
-            // v7.8 ticket 28: versions 1–4 had none: every agent.
-            follows: if at.int::<u64>("version")? < 5 {
-                Default::default()
-            } else {
-                let follows = at.obj("follows")?;
-                let keys = crate::status::FOLLOWERS.map(|(key, _)| key);
-                follows.only(&keys)?;
-                let mut out: [Option<String>; 7] = Default::default();
-                for (slot, key) in out.iter_mut().zip(keys) {
-                    let name = follows.str(key)?;
-                    *slot = (name != "all").then(|| name.to_owned());
-                }
-                out
-            },
-        };
-        at.check("xbox", devices.validate())?;
-        Ok(Self {
-            status_lights: at.bool("status_lights")?,
-            patterns,
-            folders,
-            other: other_octave,
-            other_on: other.bool("on")?,
-            devices,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -2547,7 +1121,7 @@ mod tests {
         config.tuning.layers = vec![5];
         let on = |control| {
             let mut m = mappings::Mapping::new(control, "F3", "hold").unwrap();
-            m.context = mappings::GAMEPAD_CONTEXT;
+            m.context = mappings::Context::xbox(1, 1);
             m
         };
         config.mappings.push(on(lb));
@@ -3028,7 +1602,7 @@ mod tests {
         let mut config = Config::default();
         config.tuning.layers = vec![LAYER_DEFAULT, 5]; // LB layer 2, RB layer 3
         let mut a = mappings::Mapping::new(Control::button(0), "F3", "tap").unwrap();
-        a.context = mappings::xbox_context(1, 3);
+        a.context = mappings::Context::xbox(1, 3);
         config.mappings.push(a);
         mappings::save_config(&path, &config).unwrap();
         assert_eq!(mappings::load_config(&path).unwrap(), config);
@@ -3078,7 +1652,7 @@ mod tests {
         let mut config = Config::default();
         config.tuning.layers = Vec::new();
         let mut lb = mappings::Mapping::new(Control::button(4), "F3", "tap").unwrap();
-        lb.context = mappings::GAMEPAD_CONTEXT;
+        lb.context = mappings::Context::xbox(1, 1);
         config.mappings.push(lb);
         mappings::save_config(&path, &config).unwrap();
         let file = dir.join("devices.json");
@@ -3125,7 +1699,7 @@ mod tests {
         let mut config = Config::default();
         let combo = button_combo(x, y).unwrap();
         let mut mapping = mappings::Mapping::new(combo, "F6", "tap").unwrap();
-        mapping.context = mappings::GAMEPAD_CONTEXT;
+        mapping.context = mappings::Context::xbox(1, 1);
         config.mappings.push(mapping.clone());
         mappings::save_config(&path, &config).unwrap();
         assert_eq!(mappings::load_config(&path).unwrap(), config);
@@ -3211,7 +1785,7 @@ mod tests {
         // refuses, never moves the backup in, and nothing changes (review of ticket 205).
         fs::write(
             &path,
-            mappings::serialize_config(&Config::default()).unwrap(),
+            exchange::serialize_config(&Config::default()).unwrap(),
         )
         .unwrap();
         for file in FILES {
@@ -3753,13 +2327,13 @@ mod tests {
     /// what the TSV held, and the TSV stays byte for byte.
     #[test]
     fn settings_move_from_v34_and_older_tsv() {
-        let v34 = mappings::serialize_config(&changed()).unwrap();
+        let v34 = exchange::serialize_config(&changed()).unwrap();
         let v15 = OLDER;
         for (name, tsv) in [("v34", v34.as_str()), ("v15", v15)] {
             let dir = folder(&format!("move-{name}"));
             let path = dir.join("mappings.tsv");
             fs::write(&path, tsv).unwrap();
-            let from_tsv = mappings::load_tsv(&path).unwrap();
+            let from_tsv = exchange::load_tsv(&path).unwrap();
             let loaded = mappings::load_config(&path).unwrap();
             assert_eq!(loaded, from_tsv, "{name}");
             assert!(dir.join("settings.json").exists(), "{name}");
@@ -4143,7 +2717,7 @@ mod tests {
         // A move that can't write leaves no file behind and names the stage.
         let dir = folder("failed-move");
         let path = dir.join("mappings.tsv");
-        fs::write(&path, mappings::serialize_config(&changed()).unwrap()).unwrap();
+        fs::write(&path, exchange::serialize_config(&changed()).unwrap()).unwrap();
         let before = fs::read_dir(&dir).unwrap().count();
         let mut perms = fs::metadata(&dir).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o500);
@@ -4336,13 +2910,13 @@ mod tests {
         fs::write(&file, &good).unwrap();
         super::forget(&file);
 
-        let v34 = mappings::serialize_config(&lit()).unwrap();
+        let v34 = exchange::serialize_config(&lit()).unwrap();
         for (name, tsv) in [("v34", v34.as_str()), ("v15", OLDER)] {
             let dir = folder(&format!("lights-move-{name}"));
             let path = dir.join("mappings.tsv");
             fs::write(&path, tsv).unwrap();
             super::forget(&path);
-            let from_tsv = mappings::load_tsv(&path).unwrap();
+            let from_tsv = exchange::load_tsv(&path).unwrap();
             assert_eq!(mappings::load_config(&path).unwrap(), from_tsv, "{name}");
             assert!(dir.join("lights.json").exists());
             assert_eq!(mappings::load_config(&path).unwrap(), from_tsv, "{name}");
@@ -4359,18 +2933,18 @@ mod tests {
     #[test]
     fn shipped_defaults_parse_and_validate() {
         let config = Config::default();
-        mappings::serialize_config(&config).unwrap();
+        exchange::serialize_config(&config).unwrap();
         for (file, shipped) in SHIPPED {
             let mut blank = Config::blank();
-            apply(file, &serde_json::from_str(shipped).unwrap(), &mut blank).unwrap();
+            files::apply(file, &serde_json::from_str(shipped).unwrap(), &mut blank).unwrap();
             assert_eq!(text(file, &config).unwrap(), shipped, "{file}");
         }
         let value: Value = serde_json::from_str(include_str!("../defaults/lights.json")).unwrap();
-        let lights = Lights::read(&Obj::top_of(&value, LIGHTS_VERSION).unwrap()).unwrap();
+        let lights = files::lights(&value).unwrap();
         let config = Config::default();
         assert_eq!(config.device_lights, lights.devices);
         assert_eq!(config.light_patterns, lights.patterns);
-        mappings::serialize_config(&config).unwrap();
+        exchange::serialize_config(&config).unwrap();
         assert_eq!(
             text("lights.json", &config).unwrap(),
             include_str!("../defaults/lights.json"),
@@ -4393,7 +2967,7 @@ mod tests {
         config.idle.tempo = Some(90);
         config
             .set_idle(
-                3,
+                mappings::Context::akai(3),
                 crate::feedback::Settings {
                     octave: Some(-2),
                     ..Default::default()
@@ -4411,7 +2985,7 @@ mod tests {
         let pad = |note| crate::Control::from_note(10, note).unwrap();
         let mut akai = Mapping::new(pad(36), "Ctrl+T", "tap").unwrap();
         akai.label = "Bank A Pad 1".into();
-        akai.context = 1;
+        akai.context = mappings::Context::akai(1);
         akai.feedback.tempo = Some(120);
         let step = |file: &str| Action::Prompt {
             file: file.into(),
@@ -4428,9 +3002,9 @@ mod tests {
         )
         .unwrap();
         let mut xbox = Mapping::new(crate::Control::button(0), "Enter", "tap").unwrap();
-        xbox.context = mappings::xbox_context(2, 1);
+        xbox.context = mappings::Context::xbox(2, 1);
         let mut other = Mapping::new(crate::Control::note(1, 60).unwrap(), "F5", "hold").unwrap();
-        other.context = mappings::DEVICE_CONTEXT;
+        other.context = mappings::Context::midi(0);
         other.label = "Launchkey note 60".into();
         config.mappings = vec![akai, seq, command, xbox, other];
         config.mappings.sort_by_key(|m| (m.context, m.control));
@@ -4443,7 +3017,7 @@ mod tests {
         }];
         config.lock = Some(Lock::Profile("Firefox".into()));
         config.favourites = vec![mappings::profile_favourite_key("Firefox")];
-        mappings::serialize_config(&config).unwrap();
+        exchange::serialize_config(&config).unwrap();
         config
     }
 
@@ -4494,14 +3068,14 @@ mod tests {
     #[test]
     fn dual_trigger_mappings_round_trip_and_are_checked() {
         use crate::Control;
-        use mappings::{GAMEPAD_LAYER_2, Mapping, Profile};
+        use mappings::{Context, Mapping, Profile};
         let dir = folder("dual-trigger-mappings");
         let path = dir.join("mappings.tsv");
         let rt = Control::button(7);
         let soft = Mapping::new(rt, "A", "hold").unwrap();
         let hard = Mapping::new(Control { direction: 1, ..rt }, "B", "tap").unwrap();
         let mut layer2 = hard.clone();
-        layer2.context = GAMEPAD_LAYER_2;
+        layer2.context = Context::xbox(1, 2);
         let profile = Profile {
             name: "Browser".into(),
             apps: vec![],
@@ -4517,12 +3091,12 @@ mod tests {
         assert_eq!(mappings::load_config(&path).unwrap(), config);
         let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
         let json: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(json["mappings"][0]["hard"]["context"], GAMEPAD_LAYER_2);
+        assert_eq!(json["mappings"][0]["hard"]["context"], 238);
         assert_eq!(json["mappings"][1]["keys"], "A");
         assert_eq!(json["mappings"][1]["hard"]["keys"], "B");
-        let exported = mappings::export_profile(&profile).unwrap();
+        let exported = exchange::export_profile(&profile).unwrap();
         assert_eq!(
-            mappings::import_profile(&exported, &Config::default()).unwrap(),
+            exchange::import_profile(&exported, &Config::default()).unwrap(),
             profile
         );
 
@@ -4594,7 +3168,7 @@ mod tests {
     fn legacy_devices_keep_their_trigger_fire_point() {
         let dir = folder("legacy-trigger-point");
         let path = dir.join("mappings.tsv");
-        let mut legacy = devices(&Config::default());
+        let mut legacy = serde_json::to_value(files::Devices::of(&Config::default())).unwrap();
         legacy["version"] = json!(3);
         before_v6(&mut legacy);
         legacy["tuning"]
@@ -4702,12 +3276,12 @@ mod tests {
         fs::write(&saved, &good_m).unwrap();
         assert_eq!(mappings::load_config(&path).unwrap(), controls());
 
-        let v34 = mappings::serialize_config(&controls()).unwrap();
+        let v34 = exchange::serialize_config(&controls()).unwrap();
         for (name, tsv) in [("v34", v34.as_str()), ("v15", OLDER)] {
             let dir = folder(&format!("controls-move-{name}"));
             let path = dir.join("mappings.tsv");
             fs::write(&path, tsv).unwrap();
-            let from_tsv = mappings::load_tsv(&path).unwrap();
+            let from_tsv = exchange::load_tsv(&path).unwrap();
             assert_eq!(mappings::load_config(&path).unwrap(), from_tsv, "{name}");
             assert!(dir.join("mappings.json").exists() && dir.join("devices.json").exists());
             assert_eq!(mappings::load_config(&path).unwrap(), from_tsv, "{name}");
@@ -4735,7 +3309,7 @@ mod tests {
         config.agent_dir = Some("/home/me".into());
         config.look.default_agent = mappings::AgentKind::Ollama;
         config.look.agent_model = "qwen2.5-coder:7b".into();
-        mappings::serialize_config(&config).unwrap();
+        exchange::serialize_config(&config).unwrap();
         config
     }
 
@@ -4805,7 +3379,7 @@ mod tests {
         all.look.agent_cards = true;
         all.start_flow = false;
         all.env = settings.env;
-        let tsv = mappings::serialize_config(&all).unwrap();
+        let tsv = exchange::serialize_config(&all).unwrap();
         let dir = folder("full-move");
         let path = dir.join("mappings.tsv");
         fs::write(&path, &tsv).unwrap();
@@ -4918,7 +3492,8 @@ mod tests {
                 .map(|m| m.context)
                 .collect::<std::collections::BTreeSet<_>>();
             if set.iter().any(|(_, f)| f == "mappings-v10-full.json") {
-                assert_eq!(contexts, [0, 1, 7, 223, 237, 239, 240].into());
+                let numbers = contexts.iter().map(|c| c.number());
+                assert!(numbers.eq([0, 1, 7, 223, 237, 239, 240]));
                 assert_eq!((loaded.mappings.len(), loaded.profiles.len()), (15, 2));
                 assert_eq!(loaded.midi_devices, ["Launchkey"]);
             }
@@ -4946,16 +3521,16 @@ mod tests {
                 assert!(
                     contexts
                         .iter()
-                        .filter_map(|&c| mappings::xbox_program(c))
+                        .filter_map(|&c| c.xbox_program())
                         .any(|(program, layer)| program > 1 && layer >= 3),
                     "a layer 3–8 mapping in program 2"
                 );
                 assert!(
-                    contexts.contains(&mappings::ANSWER_CONTEXT),
+                    contexts.contains(&mappings::Context::Answer),
                     "the answer layer"
                 );
                 assert!(
-                    contexts.contains(&mappings::DEVICE_CONTEXT),
+                    contexts.contains(&mappings::Context::midi(0)),
                     "another MIDI device"
                 );
                 assert!(controls().any(|c| c.message == crate::Message::Note && c.direction == 1));
@@ -4982,5 +3557,221 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Every value in `value` by its path, objects and lists included, the root left out.
+    fn paths(value: &Value, at: &[String], out: &mut Vec<Vec<String>>) {
+        let children: Vec<(String, &Value)> = match value {
+            Value::Object(map) => map.iter().map(|(k, v)| (k.clone(), v)).collect(),
+            Value::Array(list) => (list.iter().enumerate())
+                .map(|(i, v)| (i.to_string(), v))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (key, child) in children {
+            let path = [at, &[key]].concat();
+            out.push(path.clone());
+            paths(child, &path, out);
+        }
+    }
+    fn at<'a>(mut value: &'a mut Value, path: &[String]) -> &'a mut Value {
+        for key in path {
+            value = match value {
+                Value::Array(list) => &mut list[key.parse::<usize>().unwrap()],
+                value => &mut value[key.as_str()],
+            };
+        }
+        value
+    }
+
+    /// v9 ticket 10: what a deleted prompt left under the new name goes, so the renamed prompt
+    /// isn't listed twice and doesn't become single use.
+    #[test]
+    fn a_renamed_prompt_doesnt_take_over_what_a_deleted_one_left() {
+        let dir = folder("rename-leftover");
+        let path = dir.join("mappings.tsv");
+        fs::create_dir_all(dir.join("prompts")).unwrap();
+        for (single, expected) in [
+            (vec!["plan"], vec![]),
+            (vec!["review", "plan"], vec!["plan"]),
+        ] {
+            fs::write(dir.join("prompts/review"), "Review it").unwrap();
+            let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let config = Config {
+                single_use: names(&single),
+                prompt_categories: vec![
+                    ("Old".into(), names(&["plan"])),
+                    ("Now".into(), names(&["review"])),
+                ],
+                ..Config::default()
+            };
+            mappings::save_config(&path, &config).unwrap();
+            super::rename_prompt(&path, "review", "plan").unwrap();
+            let saved = mappings::load_config(&path).unwrap();
+            assert_eq!(saved.single_use, names(&expected));
+            assert_eq!(saved.prompt_categories[0].1, names(&[]));
+            assert_eq!(saved.prompt_categories[1].1, names(&["plan"]));
+            fs::remove_file(dir.join("prompts/plan")).unwrap();
+        }
+        for bad in ["../plan", ".plan", ""] {
+            let error = super::rename_prompt(&path, "review", bad).unwrap_err();
+            assert!(error.to_string().starts_with("validation: "), "{error}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 10: the JSON files keep the limits the text format has.
+    #[test]
+    fn too_many_overrides_or_saved_sequences_are_refused_at_save() {
+        let step = crate::actions::Action::Prompt {
+            file: "review".into(),
+            target: crate::actions::Target::Focused { shift: false },
+            enter: false,
+        };
+        let mut config = Config {
+            sequences: (0..257)
+                .map(|n| (format!("s{n}"), vec![step.clone()]))
+                .collect(),
+            ..Config::default()
+        };
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("256 at most"), "{error}");
+        config.sequences.truncate(256);
+        config.validate().unwrap();
+        config.profiles = vec![mappings::Profile {
+            name: "Many".into(),
+            apps: Vec::new(),
+            mappings: (0..513_u16)
+                .map(|n| {
+                    let pad = crate::Control::note(1 + (n / 128) as u8, (n % 128) as u8).unwrap();
+                    mappings::Mapping::new(pad, "F2", "tap").unwrap()
+                })
+                .collect(),
+        }];
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("too many overrides"), "{error}");
+    }
+
+    /// v9 ticket 10 (enhancement 8): in every fixture and a full config's own files, each field
+    /// in turn is given a wrong value, left out, or joined by one nobody knows. Each is refused
+    /// naming the field, and the files on disk stay as they were.
+    #[test]
+    fn a_broken_field_is_refused_by_file_and_field_and_nothing_is_saved() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/config");
+        let read = |name: &str| -> Value {
+            serde_json::from_str(&fs::read_to_string(fixtures.join(name)).unwrap()).unwrap()
+        };
+        let mut sets: Vec<(&str, String, Value, Config)> = Vec::new();
+        for entry in fs::read_dir(&fixtures).unwrap().flatten() {
+            let name = entry.file_name().into_string().unwrap();
+            let mut base = Config::default();
+            // A full mappings file uses its devices file's MIDI devices and tuning.
+            let devices = match name.as_str() {
+                "mappings-v10-full.json" => Some("devices-v9-full.json"),
+                "mappings-v17-full.json" => Some("devices-v11-full.json"),
+                _ => None,
+            };
+            if let Some(devices) = devices {
+                files::apply("devices.json", &read(devices), &mut base).unwrap();
+            }
+            let file = match name.starts_with("devices") {
+                true => "devices.json",
+                false => "mappings.json",
+            };
+            sets.push((file, name.clone(), read(&name), base));
+        }
+        for config in [lit(), changed(), controls(), agents_changed()] {
+            for file in FILES {
+                let value = serde_json::from_str(&text(file, &config).unwrap()).unwrap();
+                sets.push((file, format!("today's {file}"), value, config.clone()));
+            }
+        }
+        let mut broken = 0;
+        for (file, name, good, base) in &sets {
+            let load = |value: &Value| {
+                let mut config = base.clone();
+                files::apply(file, value, &mut config)?;
+                config.validate().map(|()| config)
+            };
+            load(good).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut refused = |value: &Value, path: &[String], how: &str| {
+                let place = path.join(".");
+                let error = match load(value) {
+                    Err(e) => e.to_string(),
+                    Ok(_) => panic!("{name}: {place} {how}: loaded"),
+                };
+                // The field's own name, or the one that holds a list's item.
+                let field = path.iter().rfind(|k| k.parse::<u8>().is_err()).unwrap();
+                assert!(
+                    error.contains(field.as_str()),
+                    "{name}: {place} {how}: {error}"
+                );
+                broken += 1;
+            };
+            let mut all = vec![Vec::new()];
+            paths(good, &[], &mut all);
+            for path in &all {
+                let mut value = good.clone();
+                if let Value::Object(map) = at(&mut value, path) {
+                    map.insert("nobody_knows".into(), json!(true));
+                    refused(
+                        &value,
+                        &[path, &["nobody_knows".into()][..]].concat(),
+                        "added",
+                    );
+                }
+                let Some((key, holder)) = path.split_last() else {
+                    continue;
+                };
+                let mut value = good.clone();
+                let good_is_object = at(&mut value, path).is_object();
+                let field = at(&mut value, path);
+                if let Value::Object(map) = field {
+                    // Its values without their names: a list is never read as an object.
+                    *field = map.values().cloned().collect();
+                    refused(&value, path, "a list");
+                }
+                let field = at(&mut value, path);
+                *field = match field {
+                    Value::Array(_) if good_is_object => json!("wrong"),
+                    _ => json!({"wrong": 1}),
+                };
+                refused(&value, path, "wrong");
+                let mut value = good.clone();
+                let holder_is_levels = holder.last().is_some_and(|k| k == "hard_press");
+                // The only fields a row may do without.
+                let optional = ["saved_at_ms", "hard", "mode"].contains(&key.as_str());
+                if let Value::Object(map) = at(&mut value, holder)
+                    && !holder_is_levels
+                    && !optional
+                {
+                    map.shift_remove(key);
+                    refused(&value, path, "left out");
+                }
+            }
+        }
+        assert!(broken > 5000, "only {broken} broken fields tried");
+
+        // The same through the disk: the error names the file, and no file changes.
+        let dir = folder("broken-field");
+        let path = dir.join("mappings.tsv");
+        mappings::save_config(&path, &controls()).unwrap();
+        for file in FILES {
+            let good = fs::read_to_string(dir.join(file)).unwrap();
+            let mut value: Value = serde_json::from_str(&good).unwrap();
+            value["nobody_knows"] = json!(1);
+            fs::write(dir.join(file), value.to_string()).unwrap();
+            let before = on_disk(&dir).unwrap();
+            let error = mappings::load_config(&path).unwrap_err().to_string();
+            assert!(error.starts_with("validation: "), "{error}");
+            assert!(
+                error.contains(file) && error.contains("field `nobody_knows`"),
+                "{error}"
+            );
+            assert_eq!(on_disk(&dir).unwrap(), before, "{file}: nothing is saved");
+            fs::write(dir.join(file), good).unwrap();
+        }
+        mappings::load_config(&path).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 }

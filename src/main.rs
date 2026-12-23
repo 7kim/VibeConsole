@@ -599,14 +599,13 @@ fn main() -> Result<()> {
         "run" => terminal::start(&path, mappings, "run"),
         "get" => {
             let pad = learn_pad()?;
-            match mappings
-                .iter()
-                .find(|mapping| mapping.context == 0 && mapping.control == pad)
-            {
+            match mappings.iter().find(|mapping| {
+                mapping.context == mappings::Context::FIRST && mapping.control == pad
+            }) {
                 Some(mapping) => println!("Current assignment: {mapping}"),
                 None => println!(
                     "{} has no assignment.",
-                    mappings::control_name(pad, None, 0, None)
+                    mappings::control_name(pad, None, mappings::Context::FIRST, None)
                 ),
             }
             Ok(())
@@ -627,7 +626,10 @@ fn learn_pad() -> Result<Control> {
                     println!(
                         "Learned: {}",
                         describe_event(&Event::Press(pad), |c| mappings::control_name(
-                            c, None, 0, None
+                            c,
+                            None,
+                            mappings::Context::FIRST,
+                            None
                         ))
                     );
                     return Ok(pad);
@@ -787,15 +789,15 @@ mod tests {
             text[start..=end].to_string()
         };
         let config = mappings::Config::default();
-        let devices = mappings::profile_devices(&config, 0, None);
+        let devices = mappings::profile_devices(&config, mappings::Context::akai(0), None);
         for name in ["mappings", "preset", "setup"] {
             mappings::mappings_from_reply(&reply(name), &config, &devices)
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
         }
         for name in ["profile", "about", "family"] {
-            let text = mappings::profile_text_from_reply(&reply(name)).unwrap();
-            let mut profile =
-                mappings::import_profile(&text, &config).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let text = vibeconsole_core::exchange::profile_text_from_reply(&reply(name)).unwrap();
+            let mut profile = vibeconsole_core::exchange::import_profile(&text, &config)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
             mappings::refuse_risky(&profile.mappings).unwrap();
             if name != "family" {
                 mappings::check_profile_controls(&mut profile, &devices).unwrap();
@@ -849,17 +851,21 @@ mod tests {
         );
         let controls_md = format!(
             "# Controls per device\n\nGenerated from the code (`UPDATE_SKILLS=1 cargo test vibeconsole_skills`). Profiles may set only these. The Akai's pad names come from the program in use.\n\n{}",
-            mappings::profile_devices(&mappings::Config::default(), 0, None)
-                .iter()
-                .map(|d| format!(
-                    "## {}\n\n{}\n\n",
-                    d.name,
-                    d.controls
-                        .iter()
-                        .map(|(_, name)| format!("- {name}\n"))
-                        .collect::<String>()
-                ))
-                .collect::<String>()
+            mappings::profile_devices(
+                &mappings::Config::default(),
+                mappings::Context::akai(0),
+                None
+            )
+            .iter()
+            .map(|d| format!(
+                "## {}\n\n{}\n\n",
+                d.name,
+                d.controls
+                    .iter()
+                    .map(|(_, name)| format!("- {name}\n"))
+                    .collect::<String>()
+            ))
+            .collect::<String>()
         );
         for (file, text) in [("actions.md", &actions_md), ("controls.md", &controls_md)] {
             if std::env::var_os("UPDATE_SKILLS").is_some() {
@@ -975,14 +981,16 @@ mod tests {
         }
         // Every example profile imports and uses only controls a device has.
         let config = mappings::Config::default();
-        let devices = mappings::profile_devices(&config, 0, None);
+        let devices = mappings::profile_devices(&config, mappings::Context::akai(0), None);
         for file in files
             .iter()
             .filter(|f| f.extension().is_some_and(|e| e == "profile"))
         {
-            let mut profile =
-                mappings::import_profile(&std::fs::read_to_string(file).unwrap(), &config)
-                    .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+            let mut profile = vibeconsole_core::exchange::import_profile(
+                &std::fs::read_to_string(file).unwrap(),
+                &config,
+            )
+            .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
             mappings::check_profile_controls(&mut profile, &devices)
                 .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
         }

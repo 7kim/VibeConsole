@@ -1,5 +1,6 @@
-use crate::feedback::{Feedback, Octave, Settings};
-use crate::{Control, DEVICE, Result};
+pub use crate::context::Context;
+use crate::feedback::{Feedback, Settings};
+use crate::{Control, DEVICE, Result, exchange};
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
@@ -63,6 +64,23 @@ impl fmt::Display for Behavior {
             Self::Trigger => "trigger",
             Self::Tap => "tap",
         })
+    }
+}
+
+const BEHAVIORS: &str = "behavior must be hold, toggle, tap, or knob pulse";
+impl std::str::FromStr for Behavior {
+    type Err = Box<dyn std::error::Error>;
+    fn from_str(word: &str) -> Result<Self> {
+        [
+            Self::Hold,
+            Self::Toggle,
+            Self::Pulse,
+            Self::Trigger,
+            Self::Tap,
+        ]
+        .into_iter()
+        .find(|b| b.to_string() == word)
+        .ok_or_else(|| BEHAVIORS.into())
     }
 }
 
@@ -158,7 +176,7 @@ impl std::str::FromStr for Input {
 pub struct Mapping {
     pub control: Control,
     pub input: Input,
-    pub context: u8,
+    pub context: Context,
     pub label: String,
     pub action: crate::actions::Action,
     pub keys: Vec<String>,
@@ -172,51 +190,10 @@ pub struct Mapping {
     pub saved_at_ms: Option<u64>,
 }
 
-/// Other MIDI devices (v7) use contexts from here up, one per listed device, so their
-/// mappings never mix with the Akai's Programs 1–8 or legacy contexts.
-pub const DEVICE_CONTEXT: u8 = 240;
-/// Xbox controller mappings (v7 ticket 07): one set, active beside whichever MIDI context.
-pub const GAMEPAD_CONTEXT: u8 = 239;
-/// Xbox layer 2 (v7 ticket 09): what each button does while LB is held.
-pub const GAMEPAD_LAYER_2: u8 = 238;
-/// v7 ticket 115: the Xbox controller has 8 programs, each with layer 1 and layer 2. Program 1
-/// keeps the contexts it always had (239, 238); program N takes the next two below.
+/// v7 ticket 115: the Xbox controller has 8 programs.
 pub const XBOX_PROGRAMS: u8 = 8;
 /// v7.9 ticket 11: up to 8 layers per Xbox program, one at a time.
 pub const XBOX_LAYERS: u8 = 8;
-/// Layers 1 and 2 of every program (224–239, as before ticket 11).
-const XBOX_TWO_LAYERS: u8 = GAMEPAD_CONTEXT + 1 - 2 * XBOX_PROGRAMS;
-/// v7.9 ticket 11 (mappings.json v5): layers 3–8 take the six contexts per program below
-/// those (176–223), which no older file can hold, so no saved number changes meaning.
-const XBOX_LOWEST: u8 = XBOX_TWO_LAYERS - (XBOX_LAYERS - 2) * XBOX_PROGRAMS;
-/// v7.9 ticket 36 (mappings.json v13): the answer layer, the Xbox buttons while Answer the
-/// waiting agent runs: one set for every program, just below the lowest Xbox layer.
-pub const ANSWER_CONTEXT: u8 = XBOX_LOWEST - 1;
-/// v7.9 ticket 41 (mappings.json v20): every button device's keys, one set beside whichever
-/// MIDI context; the control's channel says which saved device.
-pub const BUTTON_CONTEXT: u8 = ANSWER_CONTEXT - 1;
-/// The context of Xbox `program` (1–8), `layer` (1–8).
-pub fn xbox_context(program: u8, layer: u8) -> u8 {
-    let (program, layer) = (
-        program.clamp(1, XBOX_PROGRAMS) - 1,
-        layer.clamp(1, XBOX_LAYERS),
-    );
-    match layer {
-        1 | 2 => GAMEPAD_CONTEXT - 2 * program - (layer - 1),
-        _ => XBOX_TWO_LAYERS - 1 - (XBOX_LAYERS - 2) * program - (layer - 3),
-    }
-}
-/// The Xbox program (1–8) and layer (1–8) a context is, if it is one.
-pub fn xbox_program(context: u8) -> Option<(u8, u8)> {
-    if (XBOX_TWO_LAYERS..=GAMEPAD_CONTEXT).contains(&context) {
-        let n = GAMEPAD_CONTEXT - context;
-        return Some((n / 2 + 1, n % 2 + 1));
-    }
-    (XBOX_LOWEST..XBOX_TWO_LAYERS).contains(&context).then(|| {
-        let n = XBOX_TWO_LAYERS - 1 - context;
-        (n / (XBOX_LAYERS - 2) + 1, n % (XBOX_LAYERS - 2) + 3)
-    })
-}
 /// v7.9 ticket 315: some program, layer or profile maps the Xbox button's tap or double-tap
 /// but not its hold there, so holding it locks the profile (since ticket 31). A profile takes
 /// the program's hold where it maps none (`overlay`).
@@ -230,7 +207,7 @@ pub fn xbox_tap_keeps_lock(config: &Config) -> bool {
     (std::iter::once(&config.mappings).chain(config.profiles.iter().map(|p| &p.mappings))).any(
         |list| {
             list.iter().any(|m| {
-                gamepad_context(m.context)
+                m.context.xbox_program().is_some()
                     && is_guide_press(m.control)
                     && m.control.direction != 2
                     && !hold_in(list, m)
@@ -239,31 +216,25 @@ pub fn xbox_tap_keeps_lock(config: &Config) -> bool {
         },
     )
 }
-pub fn gamepad_context(context: u8) -> bool {
-    xbox_program(context).is_some()
-}
-pub fn program_label(context: u8) -> String {
-    if let Some((program, layer)) = xbox_program(context) {
-        let base = if program == 1 {
-            "Xbox controller".to_string()
-        } else {
-            format!("Xbox Program {program}")
-        };
-        if layer > 1 {
-            format!("{base}, layer {layer}")
-        } else {
-            base
+pub fn program_label(context: Context) -> String {
+    match context {
+        Context::Akai(slot) => format!("Program {}", slot.get() + 1),
+        Context::Legacy(n) => {
+            format!("Legacy context {} (not one of Programs 1–8)", n.get())
         }
-    } else if context == ANSWER_CONTEXT {
-        "Answer layer".into()
-    } else if context == BUTTON_CONTEXT {
-        "Button devices".into()
-    } else if context >= DEVICE_CONTEXT {
-        format!("Other MIDI device {}", context - DEVICE_CONTEXT + 1)
-    } else if context < 8 {
-        format!("Program {}", context + 1)
-    } else {
-        format!("Legacy context {context} (not one of Programs 1–8)")
+        Context::Buttons => "Button devices".into(),
+        Context::Answer => "Answer layer".into(),
+        Context::Xbox(slot, layer) => {
+            let base = match slot.get() {
+                0 => "Xbox controller".to_owned(),
+                program => format!("Xbox Program {}", program + 1),
+            };
+            match layer.get() {
+                1 => base,
+                layer => format!("{base}, layer {layer}"),
+            }
+        }
+        Context::Midi(device) => format!("Other MIDI device {}", device.get() + 1),
     }
 }
 
@@ -279,8 +250,8 @@ pub fn pad_controls(payload: &crate::feedback::Payload) -> Vec<Option<Control>> 
 pub fn physical_name(
     control: Control,
     input: Option<Input>,
-    context: u8,
-    program: Option<&(u8, crate::feedback::Payload)>,
+    context: Context,
+    program: Option<&(Context, crate::feedback::Payload)>,
 ) -> std::result::Result<String, String> {
     let side = match control.direction {
         1 => " increase",
@@ -336,8 +307,8 @@ pub fn physical_name(
 pub fn control_name(
     control: Control,
     input: Option<Input>,
-    context: u8,
-    program: Option<&(u8, crate::feedback::Payload)>,
+    context: Context,
+    program: Option<&(Context, crate::feedback::Payload)>,
 ) -> String {
     physical_name(control, input, context, program).unwrap_or_else(|raw| raw)
 }
@@ -357,9 +328,9 @@ fn note_gesture(control: Control) -> &'static str {
 /// A saved physical label is usable even when that program is not currently verified.
 pub fn pad_display_name(
     control: Control,
-    context: u8,
+    context: Context,
     saved_label: Option<&str>,
-    program: Option<&(u8, crate::feedback::Payload)>,
+    program: Option<&(Context, crate::feedback::Payload)>,
 ) -> Option<String> {
     if control.message != crate::Message::Note {
         return None;
@@ -384,7 +355,7 @@ pub fn pad_display_name(
 
 impl Mapping {
     /// Joysticks keep their observed axis/side label; other controls are named by position.
-    pub fn name(&self, program: Option<&(u8, crate::feedback::Payload)>) -> String {
+    pub fn name(&self, program: Option<&(Context, crate::feedback::Payload)>) -> String {
         if matches!(self.input, Input::Joystick { .. } | Input::Pedal) {
             return self.label.clone();
         }
@@ -393,7 +364,7 @@ impl Mapping {
 
     /// The name in a uses list (tickets 306, 309): a pad keeps its hold, double-tap or hard
     /// press; named from the verified program only (no saved label), never guessed.
-    pub fn uses_name(&self, program: Option<&(u8, crate::feedback::Payload)>) -> String {
+    pub fn uses_name(&self, program: Option<&(Context, crate::feedback::Payload)>) -> String {
         (self.input == Input::Pad)
             .then(|| pad_display_name(self.control, self.context, None, program))
             .flatten()
@@ -401,7 +372,10 @@ impl Mapping {
     }
 
     /// The learned pad or pedal name, when known.
-    pub fn learned_name(&self, program: Option<&(u8, crate::feedback::Payload)>) -> Option<String> {
+    pub fn learned_name(
+        &self,
+        program: Option<&(Context, crate::feedback::Payload)>,
+    ) -> Option<String> {
         match self.input {
             Input::Pad => pad_display_name(self.control, self.context, Some(&self.label), program),
             Input::Pedal => Some(self.label.clone()),
@@ -411,12 +385,9 @@ impl Mapping {
 
     pub fn new(pad: Control, shortcut: &str, behavior: &str) -> Result<Self> {
         pad.validate()?;
-        let behavior = match behavior.trim().to_ascii_lowercase().as_str() {
-            "hold" => Behavior::Hold,
-            "toggle" => Behavior::Toggle,
-            "pulse" => Behavior::Pulse,
-            "tap" => Behavior::Tap,
-            _ => return Err("behavior must be hold, toggle, tap, or knob pulse".into()),
+        let behavior = match behavior.trim().to_ascii_lowercase().parse()? {
+            Behavior::Trigger => return Err(BEHAVIORS.into()),
+            behavior => behavior,
         };
         Ok(Self {
             control: pad,
@@ -424,9 +395,9 @@ impl Mapping {
             // v7 ticket 42: an Xbox button starts in the Xbox context (layer 1) so it validates
             // like one; the caller may move it to layer 2. MIDI controls start in context 0.
             context: match pad.message {
-                crate::Message::Button => GAMEPAD_CONTEXT,
-                crate::Message::Key(_) => BUTTON_CONTEXT,
-                _ => 0,
+                crate::Message::Button => Context::xbox(1, 1),
+                crate::Message::Key(_) => Context::Buttons,
+                _ => Context::FIRST,
             },
             label: pad.label(),
             action: crate::actions::Action::Shortcut,
@@ -489,11 +460,10 @@ impl Mapping {
             )
             .into());
         }
-        let xbox = gamepad_context(self.context) || self.context == ANSWER_CONTEXT;
+        let xbox = self.context.xbox_program().is_some() || self.context == Context::Answer;
         let key = matches!(self.control.message, crate::Message::Key(_));
-        if (self.context > 16 && self.context < BUTTON_CONTEXT)
-            || xbox != (self.control.message == crate::Message::Button)
-            || key != (self.context == BUTTON_CONTEXT)
+        if xbox != (self.control.message == crate::Message::Button)
+            || key != (self.context == Context::Buttons)
             // v7.8 ticket 23: the layer button is tuning's, checked with the whole config.
             // v7.9 ticket 19: the Xbox button is mappable.
             || self.label.is_empty()
@@ -585,7 +555,10 @@ impl Mapping {
         if self.risky && !self.input.press() {
             return Err("only pad and piano presses can be risky".into());
         }
-        if !valid || ((self.input != Input::Pad || self.context > 7) && self.feedback.enabled()) {
+        if !valid
+            || ((self.input != Input::Pad || self.context.slot().is_none())
+                && self.feedback.enabled())
+        {
             return Err("unsupported control/profile/behavior/feedback combination".into());
         }
         self.feedback.validate()
@@ -706,7 +679,8 @@ pub fn controls_saved_as(mapped: &[Mapping], keys: &[&str], mouse: MouseStick) -
                 .iter()
                 .any(|k| k.eq_ignore_ascii_case(&m.keys.join("+")));
         if sends
-            && !(gamepad_context(m.context) && crate::gamepad::moves_mouse(m.control, mouse))
+            && !(m.context.xbox_program().is_some()
+                && crate::gamepad::moves_mouse(m.control, mouse))
             && !found.contains(&m.control)
         {
             found.push(m.control);
@@ -928,7 +902,7 @@ pub struct Config {
     pub tuning: Tuning,
     /// v7 ticket 86 (config v20): each device's status-light switch and patterns.
     pub device_lights: crate::status::DevicePatterns,
-    /// v7: other MIDI devices by device name; the n-th uses context `DEVICE_CONTEXT + n`.
+    /// v7: other MIDI devices by device name; the n-th uses `Context::midi(n)`.
     pub midi_devices: Vec<String>,
     pub button_devices: Vec<crate::button_devices::Identity>,
     /// v7.9 ticket 32: each MIDI device's hard-press level (velocity 1–127), by "Akai" or a
@@ -1015,94 +989,13 @@ impl Default for Look {
     }
 }
 impl Look {
-    /// The five v33 lines, in the order the spec names them.
-    const KEYS: [&str; 5] = [
-        "theme",
-        "ai-share-usage",
-        "seen-7.7",
-        "agents-view",
-        "default-agent",
-    ];
-    fn text(&self) -> Result<String> {
-        if !THEMES.contains(&self.theme.as_str()) {
-            return Err(format!("unknown theme {:?}", self.theme).into());
-        }
-        if (self.default_agent == AgentKind::Ollama) != valid_model(&self.agent_model) {
-            return Err("Ollama needs one model name, and only Ollama has one".into());
-        }
-        let agent = self.agent_label();
-        let on = |b: bool| if b { "on" } else { "off" };
-        let values = [
-            self.theme.as_str(),
-            on(self.share_usage),
-            on(self.seen_moved),
-            if self.agent_cards { "gallery" } else { "table" },
-            agent.as_str(),
-        ];
-        Ok(Self::KEYS
-            .iter()
-            .zip(values)
-            .map(|(key, value)| format!("{key}\t{value}\n"))
-            .collect())
+    /// Add a reason a saved value was replaced to those already shown.
+    pub(crate) fn add_notice(&mut self, notice: String) {
+        self.notice = Some(match self.notice.take() {
+            Some(before) => format!("{before}; {notice}"),
+            None => notice,
+        });
     }
-    /// Lenient on purpose (ticket 149): a value this build doesn't know loads as its default
-    /// and says so, so a config from a newer build still opens. A missing or misnamed line
-    /// is still an error.
-    fn parse<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Result<Self> {
-        let mut values = Vec::new();
-        for key in Self::KEYS {
-            let line = lines.next().ok_or_else(|| format!("missing {key}"))?;
-            let value = line
-                .strip_prefix(key)
-                .and_then(|rest| rest.strip_prefix('\t'))
-                .filter(|value| !value.contains('\t'))
-                .ok_or_else(|| format!("expected {key} <value>"))?;
-            values.push(value);
-        }
-        let [theme, share, seen, view, agent] = values[..] else {
-            unreachable!("five keys")
-        };
-        let mut look = Self::default();
-        let mut unknown = Vec::new();
-        if THEMES.contains(&theme) {
-            look.theme = theme.into();
-        } else {
-            unknown.push(format!("theme {theme:?} (using {})", THEMES[0]));
-        }
-        let mut on_off = |key: &str, value: &str, default: bool| match value {
-            "on" => true,
-            "off" => false,
-            other => {
-                let using = if default { "on" } else { "off" };
-                unknown.push(format!("{key} {other:?} (using {using})"));
-                default
-            }
-        };
-        look.share_usage = on_off("ai-share-usage", share, false);
-        look.seen_moved = on_off("seen-7.7", seen, true);
-        match view {
-            "table" => {}
-            "gallery" => look.agent_cards = true,
-            other => unknown.push(format!("agents-view {other:?} (using table)")),
-        }
-        if let Some(kind) = AgentKind::parse(agent).filter(|k| *k != AgentKind::Ollama) {
-            look.default_agent = kind;
-        } else if let Some(model) = agent.strip_prefix("Ollama ").filter(|m| valid_model(m)) {
-            look.default_agent = AgentKind::Ollama;
-            look.agent_model = model.into();
-        } else {
-            unknown.push(format!(
-                "default-agent {agent:?} (using {})",
-                AgentKind::default()
-            ));
-        }
-        if !unknown.is_empty() {
-            look.notice = Some(format!("config: unknown {}", unknown.join(", ")));
-        }
-        Ok(look)
-    }
-}
-impl Look {
     /// The default agent as the screen names it: "Claude Code", or "Ollama llama3.2".
     pub fn agent_label(&self) -> String {
         if self.agent_model.is_empty() {
@@ -1394,7 +1287,7 @@ pub fn favourite_key(mapping: &Mapping) -> String {
     let c = mapping.control;
     format!(
         "{}:{}:{}:{}:{}",
-        mapping.context,
+        mapping.context.number(),
         c.message.field(),
         c.channel,
         c.id,
@@ -1424,6 +1317,9 @@ pub struct Profile {
 pub(crate) fn validate_sequences(
     sequences: &[(String, Vec<crate::actions::Action>)],
 ) -> Result<()> {
+    if sequences.len() > 256 {
+        return Err("too many saved sequences (256 at most)".into());
+    }
     let mut seen = HashSet::new();
     for (name, steps) in sequences {
         if !simple_name(name) || !seen.insert(name.as_str()) {
@@ -1586,7 +1482,7 @@ fn emptied_by(config: &Config, names: &dyn Fn(&crate::actions::Action) -> bool) 
 /// named by their own name; `None` keeps the honest "unverified" label.
 pub fn uses_of(
     config: &Config,
-    program: Option<&(u8, crate::feedback::Payload)>,
+    program: Option<&(Context, crate::feedback::Payload)>,
     names: &dyn Fn(&crate::actions::Action) -> bool,
 ) -> Vec<String> {
     let emptied = emptied_by(config, names);
@@ -1662,7 +1558,9 @@ fn clear_controls(
 ) -> Result<()> {
     let defaults = crate::gamepad::default_layout();
     for m in config.mappings.iter_mut().filter(|m| gone(&m.action)) {
-        if xbox_program(m.context).is_some_and(|(_, layer)| layer == 1)
+        if m.context
+            .xbox_program()
+            .is_some_and(|(_, layer)| layer == 1)
             && defaults.iter().any(|d| d.control == m.control)
         {
             let context = m.context;
@@ -1708,7 +1606,7 @@ fn step_lists(
 pub fn step_sequence_users(
     config: &Config,
     name: &str,
-    program: Option<&(u8, crate::feedback::Payload)>,
+    program: Option<&(Context, crate::feedback::Payload)>,
 ) -> Vec<String> {
     let runs = |s: &crate::actions::Step| matches!(s, crate::actions::Step::Run(n) if n == name);
     let name_control = |m: &Mapping| m.learned_name(program).unwrap_or_else(|| m.name(None));
@@ -1791,6 +1689,42 @@ pub fn rename_next_prompt_steps(config: &mut Config, old: &str, new: &str) {
         }
     }
 }
+impl Config {
+    /// v9 ticket 10: saved prompt `from` is called `to` wherever the config names it: every
+    /// control (Default and profiles), saved prompt and step sequences, the prompts used once,
+    /// its category and its star. The file is [`crate::config::rename_prompt`]'s. A mark left
+    /// by a prompt that was once called `to` goes, so this one doesn't take it over.
+    pub fn rename_prompt(&mut self, from: &str, to: &str) {
+        use crate::actions::Step;
+        self.single_use.retain(|name| name != to);
+        for (_, prompts) in &mut self.prompt_categories {
+            prompts.retain(|name| name != to);
+        }
+        let profiled = self.profiles.iter_mut().flat_map(|p| &mut p.mappings);
+        let mapped = (self.mappings.iter_mut().chain(profiled)).map(|m| &mut m.action);
+        let saved = self.sequences.iter_mut().flat_map(|(_, steps)| steps);
+        let stepped = (self.step_sequences.iter_mut())
+            .flat_map(|(_, steps)| steps)
+            .filter_map(|step| match step {
+                Step::Do(action) => Some(action),
+                _ => None,
+            });
+        let named = (mapped.chain(saved).chain(stepped)).flat_map(|a| a.prompt_files_mut());
+        let listed = (self.prompt_categories.iter_mut()).flat_map(|(_, prompts)| prompts);
+        for name in named.chain(&mut self.single_use).chain(listed) {
+            if name == from {
+                *name = to.to_owned();
+            }
+        }
+        let star = |name: &str| format!("action:prompt:{name}");
+        self.favourites.retain(|key| *key != star(to));
+        for key in &mut self.favourites {
+            if *key == star(from) {
+                *key = star(to);
+            }
+        }
+    }
+}
 /// Every step that does `from` does `to`, wherever steps are kept. True when there was one.
 pub fn replace_step_actions(
     config: &mut Config,
@@ -1867,6 +1801,9 @@ pub(crate) fn validate_profiles(profiles: &[Profile]) -> Result<()> {
         if profiles[..i].iter().any(|p| p.name == profile.name) {
             return Err(format!("profile {} exists twice", profile.name).into());
         }
+        if profile.mappings.len() > 512 {
+            return Err(format!("profile {}: too many overrides", profile.name).into());
+        }
         for app in &profile.apps {
             if !valid_app_id(app) {
                 return Err(format!("invalid app ID {app:?} in profile {}", profile.name).into());
@@ -1892,128 +1829,19 @@ pub(crate) fn validate_profiles(profiles: &[Profile]) -> Result<()> {
     }
     Ok(())
 }
-/// A profile file (v7 ticket 14): this header, the profile line, then its overrides.
-pub const PROFILE_HEADER: &str = "vibeconsole-profile-v1";
-const HARD_PROFILE_HEADER: &str = "vibeconsole-profile-v2";
-const COMBO_PROFILE_HEADER: &str = "vibeconsole-profile-v3";
-pub fn export_profile(profile: &Profile) -> Result<String> {
-    validate_profiles(std::slice::from_ref(profile))?;
-    let header = if profile
-        .mappings
-        .iter()
-        .any(|m| crate::gamepad::combo_buttons(m.control).is_some())
-    {
-        COMBO_PROFILE_HEADER
-    } else if profile
-        .mappings
-        .iter()
-        .any(|m| crate::gamepad::is_hard_trigger(m.control))
-    {
-        HARD_PROFILE_HEADER
-    } else {
-        PROFILE_HEADER
-    };
-    let mut text = format!(
-        "{header}\nprofile\t{}\t{}\t{}\n",
-        profile.name,
-        if profile.apps.is_empty() {
-            "-".to_owned()
-        } else {
-            profile.apps.join(",")
-        },
-        profile.mappings.len()
-    );
-    for mapping in &profile.mappings {
-        text.push_str(&mapping_line(mapping)?);
-    }
-    Ok(text)
-}
-/// Read a profile file, checked in full against `config` (names, app IDs, every override,
-/// its devices, and conflicts with existing profiles) before anything can be saved.
-pub fn import_profile(text: &str, config: &Config) -> Result<Profile> {
-    let mut lines = text.lines();
-    let version = match lines.next() {
-        Some(PROFILE_HEADER) => 1,
-        Some(HARD_PROFILE_HEADER) => 2,
-        Some(COMBO_PROFILE_HEADER) => 3,
-        _ => return Err("not a VibeConsole profile file".into()),
-    };
-    let line = lines.next().ok_or("missing profile line")?;
-    let ["profile", name, apps, count] = line.split('\t').collect::<Vec<_>>()[..] else {
-        return Err("invalid profile line".into());
-    };
-    let count: usize = count.parse()?;
-    if count > 512 {
-        return Err("too many overrides".into());
-    }
-    let mut profile = Profile {
-        name: name.to_owned(),
-        apps: if apps == "-" {
-            Vec::new()
-        } else {
-            apps.split(',').map(str::to_owned).collect()
-        },
-        mappings: Vec::new(),
-    };
-    for n in 0..count {
-        let line = lines
-            .next()
-            .ok_or("fewer overrides than the profile line says")?;
-        let mapping = parse_mapping_line(line, CONFIG_VERSION, &config.midi_devices, true)
-            .map_err(|e| format!("override {}: {e}", n + 1))?;
-        if version < 2 && crate::gamepad::is_hard_trigger(mapping.control) {
-            return Err(format!("override {}: a hard trigger needs a v2 profile", n + 1).into());
-        }
-        if version < 3 && crate::gamepad::combo_buttons(mapping.control).is_some() {
-            return Err(format!("override {}: a combo needs a v3 profile", n + 1).into());
-        }
-        profile.mappings.push(mapping);
-    }
-    combos_fit(&profile.mappings, &config.tuning.layers)?;
-    if lines.next().is_some() {
-        return Err("more lines than the profile line says".into());
-    }
-    if config.profile(&profile.name).is_some() {
-        return Err(format!("a profile named {} exists; delete it first", profile.name).into());
-    }
-    let mut all = config.profiles.clone();
-    all.push(profile.clone());
-    validate_profiles(&all)?;
-    Ok(profile)
-}
-/// v7 ticket 26: the profile file inside Claude's reply (prose and code fences around it
-/// are dropped), or None when there is none. Whatever comes back still goes through
-/// `import_profile`, so nothing unchecked is ever saved.
-pub fn profile_text_from_reply(reply: &str) -> Option<String> {
-    let lines = reply.lines().collect::<Vec<_>>();
-    let start = lines.iter().position(|l| {
-        matches!(
-            l.trim(),
-            PROFILE_HEADER | HARD_PROFILE_HEADER | COMBO_PROFILE_HEADER
-        )
-    })?;
-    let mut text = String::new();
-    for line in &lines[start..] {
-        if line.trim_start().starts_with("```") {
-            break;
-        }
-        text.push_str(line.trim_end_matches('\r'));
-        text.push('\n');
-    }
-    Some(text.trim_end().to_owned() + "\n")
-}
 /// v7 ticket 141: a device a profile can be made for, with every control it has by the
 /// name the user sees, and the program (context) its overrides belong to.
 pub struct ProfileDevice {
     pub name: &'static str,
-    pub context: u8,
+    pub context: Context,
     pub controls: Vec<(Control, String)>,
 }
 impl ProfileDevice {
     /// v7.7 ticket 266: whether an override in `context` is on this device: the Akai's
     /// program, or any Xbox program and layer for the Xbox controller.
-    pub fn holds(&self, context: u8) -> bool {
-        self.context == context || (gamepad_context(self.context) && gamepad_context(context))
+    pub fn holds(&self, context: Context) -> bool {
+        self.context == context
+            || (self.context.xbox_program().is_some() && context.xbox_program().is_some())
     }
 }
 pub const AKAI_NAME: &str = "Akai MPK mini 3";
@@ -2023,8 +1851,8 @@ pub const XBOX_NAME: &str = "Xbox controller";
 /// the Xbox buttons that aren't VibeConsole's own.
 pub fn profile_devices(
     config: &Config,
-    context: u8,
-    program: Option<&(u8, crate::feedback::Payload)>,
+    context: Context,
+    program: Option<&(Context, crate::feedback::Payload)>,
 ) -> Vec<ProfileDevice> {
     let akai = match program.filter(|(slot, _)| *slot == context) {
         Some((_, payload)) => pad_controls(payload)
@@ -2071,7 +1899,7 @@ pub fn profile_devices(
         },
         ProfileDevice {
             name: XBOX_NAME,
-            context: GAMEPAD_CONTEXT,
+            context: Context::xbox(1, 1),
             controls: xbox,
         },
     ]
@@ -2080,7 +1908,7 @@ fn override_line(device: &ProfileDevice, control: Control, name: &str) -> Result
     let mut mapping = Mapping::new(control, "Ctrl+T", "hold")?;
     mapping.context = device.context;
     mapping.label = name.to_owned();
-    mapping_line(&mapping)
+    exchange::mapping_line(&mapping)
 }
 /// The request sent to Claude for a profile: the format by example, then for each chosen
 /// device every control by its name with a ready override line (v7 ticket 141), so
@@ -2135,7 +1963,7 @@ fn request_parts(
         .map(|d| d.name)
         .collect::<Vec<_>>()
         .join(" and ");
-    let mut lines = format!("{PROFILE_HEADER}\nprofile\tExample\t{app}\t1\n");
+    let mut lines = format!("{}\nprofile\tExample\t{app}\t1\n", exchange::PROFILE_HEADER);
     lines += &override_line(first.0, first.1, first.2)?;
     let mut controls = String::new();
     for device in devices {
@@ -2161,14 +1989,14 @@ pub fn builtin_defaults(config: &Config) -> Vec<Mapping> {
 }
 /// v7.7 ticket 268: what a Default control does now: its saved mapping, else its built-in
 /// Xbox default.
-pub fn doing_now(config: &Config, context: u8, control: Control) -> Option<Mapping> {
+pub fn doing_now(config: &Config, context: Context, control: Control) -> Option<Mapping> {
     default_on(config, context, control).cloned().or_else(|| {
         builtin_defaults(config)
             .into_iter()
             .find(|d| d.context == context && d.control == control)
     })
 }
-pub fn default_on(config: &Config, context: u8, control: Control) -> Option<&Mapping> {
+pub fn default_on(config: &Config, context: Context, control: Control) -> Option<&Mapping> {
     config
         .mappings
         .iter()
@@ -2256,11 +2084,11 @@ pub fn mappings_from_reply(
         .filter(|l| !l.starts_with("agent-octave\t"))
         .collect::<Vec<_>>()
         .join("\n");
-    let text = profile_text_from_reply(&reply)
+    let text = exchange::profile_text_from_reply(&reply)
         .ok_or("the reply has no mappings in VibeConsole's format")?;
     let mut bare = config.clone();
     bare.profiles.clear();
-    let mut profile = import_profile(&text, &bare)?;
+    let mut profile = exchange::import_profile(&text, &bare)?;
     check_profile_controls(&mut profile, devices)?;
     refuse_risky(&profile.mappings)?;
     Ok(profile.mappings)
@@ -2274,7 +2102,7 @@ pub fn check_agent_mappings(
 ) -> Result<Vec<(String, i8)>> {
     for m in mappings {
         let known = match &m.action {
-            crate::actions::Action::OrcaKeys(steps) => is_orca_needs_me(steps),
+            crate::actions::Action::OrcaKeys(steps) => *steps == orca_needs_me_steps(),
             crate::actions::Action::OrcaJump { agent, folder, .. } => {
                 config.agents.iter().any(|a| {
                     a.host == Host::Orca
@@ -2446,7 +2274,7 @@ pub fn recommendations_from_reply(reply: &str) -> Vec<Recommendation> {
         let Some((what, why)) = head.split_once('\t') else {
             continue;
         };
-        let Some(text) = profile_text_from_reply(body) else {
+        let Some(text) = exchange::profile_text_from_reply(body) else {
             continue;
         };
         let one = text
@@ -2486,7 +2314,7 @@ pub fn mappings_summary(config: &Config) -> String {
                 m.label.clone()
             };
             // v7.7 ticket 267: an Xbox program with the user's name for it.
-            let program = match xbox_program(m.context) {
+            let program = match m.context.xbox_program() {
                 Some((p, _)) if xbox_program_name(config, p) != format!("Program {p}") => {
                     format!(
                         "{} · {}",
@@ -2511,14 +2339,14 @@ pub fn mappings_summary(config: &Config) -> String {
 pub fn programs_summary(
     config: &Config,
     akai_names: &[String],
-    akai_context: u8,
+    akai_context: Context,
     xbox_program: u8,
 ) -> String {
-    let akai_name = |context: u8| {
-        akai_names
-            .get(usize::from(context))
-            .cloned()
-            .unwrap_or_else(|| format!("Program {}", context + 1))
+    let akai_name = |context: Context| {
+        let name = context
+            .slot()
+            .and_then(|slot| akai_names.get(usize::from(slot)));
+        name.cloned().unwrap_or_else(|| program_label(context))
     };
     let xbox_name = |program: u8| match xbox_program_name(config, program) {
         name if name == format!("Program {program}") => name,
@@ -2529,7 +2357,10 @@ pub fn programs_summary(
         akai_name(akai_context)
     );
     for context in 0..akai_names.len().min(8) as u8 {
-        text += &format!("- context {context}: {}\n", akai_name(context));
+        text += &format!(
+            "- context {context}: {}\n",
+            akai_name(Context::akai(context))
+        );
     }
     text += &format!("{XBOX_NAME} (in use: {}):\n", xbox_name(xbox_program));
     for program in 1..=XBOX_PROGRAMS {
@@ -2542,13 +2373,13 @@ pub fn programs_summary(
                     .map_or("?", |(_, n)| *n);
                 format!(
                     "layer {layer} with {button} held: {}",
-                    xbox_context(program, layer)
+                    Context::xbox(program, layer).number()
                 )
             })
             .collect::<Vec<_>>();
         text += &format!(
             "- context {}: {} ({})\n",
-            xbox_context(program, 1),
+            Context::xbox(program, 1).number(),
             xbox_name(program),
             layers.join(", ")
         );
@@ -2697,7 +2528,7 @@ pub fn agent_setup_from_reply(
     if words.is_empty() {
         return Err("the reply proposes no agents or folders".into());
     }
-    serialize_config(&new)?;
+    new.validate()?;
     Ok((new, words))
 }
 /// v7 ticket 141: every override is a control of a chosen device, named as the user sees
@@ -2760,7 +2591,7 @@ pub fn describe_text(config: &Config, akai: Option<&str>, xbox: &[String]) -> St
     let mut out = String::from(
         "VibeConsole: what each device has (read-only; nothing is sent to any device)\n",
     );
-    for device in profile_devices(config, 0, None) {
+    for device in profile_devices(config, Context::FIRST, None) {
         let connected = if device.name == AKAI_NAME {
             akai.map_or("not connected".to_owned(), |p| format!("connected ({p})"))
         } else if xbox.is_empty() {
@@ -2805,7 +2636,7 @@ pub fn program_preset_file_name(name: &str) -> String {
 }
 /// v7 ticket 47: a program preset is the mappings of one program (`context`), both banks;
 /// nothing else of the setup.
-pub fn program_preset(config: &Config, context: u8) -> Config {
+pub fn program_preset(config: &Config, context: Context) -> Config {
     Config {
         mappings: config
             .mappings
@@ -2819,11 +2650,11 @@ pub fn program_preset(config: &Config, context: u8) -> Config {
 /// v7 ticket 47: load a program preset into the program `context`: that program's mappings
 /// are replaced and nothing else changes. A file holding more than one program, Xbox
 /// mappings or profiles isn't a program preset and is refused whole.
-pub fn apply_program_preset(config: &Config, preset: &Config, context: u8) -> Result<Config> {
+pub fn apply_program_preset(config: &Config, preset: &Config, context: Context) -> Result<Config> {
     let mut contexts = preset.mappings.iter().map(|m| m.context);
     let first = contexts.next();
     if contexts.any(|c| Some(c) != first)
-        || first.is_some_and(gamepad_context)
+        || first.is_some_and(|c| c.xbox_program().is_some())
         || !preset.profiles.is_empty()
     {
         return Err("not a program preset: it holds more than one program's mappings".into());
@@ -3048,7 +2879,7 @@ pub fn starter_pack(
             });
             continue;
         }
-        mapping.context = xbox_context(program, 1);
+        mapping.context = Context::xbox(program, 1);
         mapping.validate()?;
         out.push(mapping);
     }
@@ -3104,7 +2935,7 @@ pub fn install_pack(
     let (mut added, mut replaced) = (Vec::new(), Vec::new());
     let mut next = config.clone();
     for m in pack {
-        let program = xbox_program(m.context).map_or(1, |(p, _)| p);
+        let program = m.context.xbox_program().map_or(1, |(p, _)| p);
         let before = crate::gamepad::layout_in(&config.mappings, program)
             .into_iter()
             .find(|d| d.context == m.context && d.control == m.control);
@@ -3127,7 +2958,7 @@ pub fn install_pack(
         next.mappings.push(m.clone());
     }
     next.mappings.sort_by_key(|m| (m.context, m.control));
-    serialize_config(&next)?;
+    next.validate()?;
     Ok((next, added, replaced))
 }
 fn safe_file_name(name: &str, extension: &str) -> String {
@@ -3153,7 +2984,7 @@ pub fn apply_preset(config: &Config, preset: &Config) -> Config {
     let mut next = config.clone();
     // v7.9 ticket 41: a preset never carries button devices, so this setup's keys stay.
     next.mappings = (preset.mappings.iter())
-        .chain((config.mappings.iter()).filter(|m| m.context == BUTTON_CONTEXT))
+        .chain((config.mappings.iter()).filter(|m| m.context == Context::Buttons))
         .cloned()
         .collect();
     next.profiles = preset.profiles.clone();
@@ -3201,7 +3032,7 @@ pub fn picked_keys_of(controls: impl Iterator<Item = Control>) -> Vec<u16> {
 pub fn remove_button_device(config: &mut Config, i: usize) -> crate::button_devices::Identity {
     let mut moved = Vec::new();
     config.mappings.retain_mut(|m| {
-        if m.context != BUTTON_CONTEXT
+        if m.context != Context::Buttons
             || usize::from(m.control.channel) <= i
             || m.control.channel > crate::button_devices::KEYBOARD
         {
@@ -3227,7 +3058,7 @@ pub fn remove_button_device(config: &mut Config, i: usize) -> crate::button_devi
 }
 
 /// One context's mappings with a profile's overrides on top (v7 ticket 12).
-pub fn overlay(all: &[Mapping], profile: Option<&Profile>, context: u8) -> Vec<Mapping> {
+pub fn overlay(all: &[Mapping], profile: Option<&Profile>, context: Context) -> Vec<Mapping> {
     let overrides = profile
         .map(|p| {
             p.mappings
@@ -3247,17 +3078,20 @@ pub fn overlay(all: &[Mapping], profile: Option<&Profile>, context: u8) -> Vec<M
 }
 /// Gamepad tuning (v7 config v16): stick dead zone and trigger fire point in percent of
 /// travel, mouse speed 1–50, rumble on/off. Defaults are safe: rumble off.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Tuning {
     pub dead_zone: u8,
     pub trigger: u8,
     /// None preserves a legacy fire point of 100%, which leaves no room for a hard point.
+    #[serde(deserialize_with = "crate::config::files::nullable")]
     pub hard_point: Option<u8>,
     pub mouse_speed: u8,
     pub rumble: bool,
     /// v7 ticket 22: the stick that moves the pointer, if any. v7.9 ticket 10: only the
     /// session's copy (`Config::tuning_in`) holds the program in use's; it is saved per
     /// program in `Config::xbox_mouse`, and a loaded config's own is always Off.
+    #[serde(skip)]
     pub mouse: MouseStick,
     /// v7 ticket 75 (config v18): left then right stick, each Linear or Angle.
     pub sticks: [StickMode; 2],
@@ -3267,6 +3101,7 @@ pub struct Tuning {
     /// v7.8 ticket 23 (devices.json v2): the layer 2 button, a `gamepad::BUTTONS` index
     /// (LB by default); never the Xbox button, View or Menu. v7.9 ticket 11 (devices.json
     /// v7): one button per layer, index 0 for layer 2 up to index 6 for layer 8, each once.
+    #[serde(rename = "layer_buttons", with = "crate::config::files::layer_buttons")]
     pub layers: Vec<u8>,
     /// v7.8 ticket 24 (devices.json v3): how hard and how long the controller rumbles for
     /// agents (a long pattern is three times `rumble_ms`). Medium, 300 ms by default.
@@ -3613,15 +3448,6 @@ impl Default for Config {
         crate::config::shipped().clone()
     }
 }
-/// The device column of a mapping line: the Akai's USB id, `midi` or `xbox`.
-pub(crate) fn device_field(context: u8) -> &'static str {
-    match context {
-        c if gamepad_context(c) => "xbox",
-        BUTTON_CONTEXT => "button",
-        c if c >= DEVICE_CONTEXT => "midi",
-        _ => DEVICE,
-    }
-}
 impl Config {
     pub fn profile_for(&self, app: &str) -> Option<&Profile> {
         self.profiles
@@ -3653,9 +3479,9 @@ impl Config {
     pub fn profile(&self, name: &str) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.name == name)
     }
-    pub fn device_context(&self, name: &str) -> Option<u8> {
+    pub fn device_context(&self, name: &str) -> Option<Context> {
         let index = self.midi_devices.iter().position(|d| d == name)?;
-        Some(DEVICE_CONTEXT + u8::try_from(index).ok()?)
+        Some(Context::midi(index))
     }
 }
 /// A MIDI device name: one printable line, at most 64 characters, never `-`.
@@ -3666,7 +3492,7 @@ pub fn valid_device_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 pub(crate) fn validate_devices(devices: &[String], active: Option<&String>) -> Result<()> {
-    if devices.len() > usize::from(u8::MAX - DEVICE_CONTEXT) + 1 {
+    if devices.len() > crate::context::DeviceNo::ALL.count() {
         return Err("too many MIDI devices (16 at most)".into());
     }
     for (i, name) in devices.iter().enumerate() {
@@ -3682,12 +3508,14 @@ pub(crate) fn validate_devices(devices: &[String], active: Option<&String>) -> R
     }
     Ok(())
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Agent {
     pub name: String,
     pub launch: String,
     pub window: String,
     /// Working directory overriding the Settings default; `${NAME}` allowed.
+    #[serde(deserialize_with = "crate::config::files::nullable")]
     pub dir: Option<String>,
     /// Status lights: this agent's octave light (±1..±4), which says which agent it is.
     pub octave: i8,
@@ -3696,6 +3524,7 @@ pub struct Agent {
     pub host: Host,
     /// v9 ticket 102: the one Orca session (`orcaSessionId`) this agent is, when several share
     /// its folder; None is the session of its kind in its folder.
+    #[serde(deserialize_with = "crate::config::files::nullable")]
     pub session: Option<String>,
 }
 /// Where an agent lives (v7 ticket 49). T3 Code has no supported way to send a prompt, so
@@ -3931,6 +3760,196 @@ pub(crate) fn validate_agents(agents: &[Agent]) -> Result<()> {
     Ok(())
 }
 impl Config {
+    /// Every rule a config keeps, whichever file or screen it came from (v9 ticket 10). A load
+    /// and a save both check it; nothing it refuses is ever saved.
+    pub fn validate(&self) -> Result<()> {
+        self.validate_devices()?;
+        self.validate_mappings()?;
+        flow_shortcut_valid(&self.flow_shortcut)?;
+        flow_rules(&self.flow_shortcut)?;
+        validate_agents(&self.agents)?;
+        // v7.9 ticket 141: the app-server runs its thread in the agent's folder.
+        for agent in self.agents.iter().filter(|a| a.host == Host::AppServer) {
+            if self.agent_directory(agent)?.is_none() {
+                return Err(format!(
+                    "app-server agent {} needs a folder; set one in Settings or Agents",
+                    agent.name
+                )
+                .into());
+            }
+        }
+        validate_variables(&self.env, "startup")?;
+        validate_variables(&self.vars, "user")?;
+        self.validate_references()?;
+        if self.tmux_app.as_ref().is_some_and(|id| !valid_app_id(id)) {
+            return Err("the tmux app must be an app's desktop ID".into());
+        }
+        self.light_patterns.validate()?;
+        crate::status::valid_octave(self.light_other)?;
+        validate_light_folders(&self.light_folders)?;
+        self.device_lights.validate()?;
+        validate_favourites(&self.favourites)?;
+        validate_sequences(&self.sequences)?;
+        validate_single_use(&self.single_use)?;
+        validate_categories(&self.prompt_categories)?;
+        if !THEMES.contains(&self.look.theme.as_str()) {
+            return Err(format!("unknown theme {:?}", self.look.theme).into());
+        }
+        if (self.look.default_agent == AgentKind::Ollama) != valid_model(&self.look.agent_model) {
+            return Err("Ollama needs one model name, and only Ollama has one".into());
+        }
+        Ok(())
+    }
+    /// The devices, their idle settings, sound combos and tuning.
+    fn validate_devices(&self) -> Result<()> {
+        crate::button_devices::validate(&self.button_devices)?;
+        validate_devices(&self.midi_devices, self.midi_active.as_ref())?;
+        validate_xbox_names(&self.xbox_names)?;
+        self.idle.validate()?;
+        if self.program_idle.keys().any(|id| !(1..=7).contains(id)) {
+            return Err(
+                "program idle context must be 1–7; original idle belongs to context 0".into(),
+            );
+        }
+        for idle in self.program_idle.values() {
+            idle.validate()?;
+        }
+        // v7.9 ticket 32: one level per known device, each 1–127.
+        let mut named = HashSet::new();
+        for (device, level) in &self.hard_levels {
+            if !(device == "Akai" || self.midi_devices.contains(device)) || !named.insert(device) {
+                return Err(format!(
+                    "hard-press level for {device:?}: not a MIDI device here (or named twice)"
+                )
+                .into());
+            }
+            if !(1..=127).contains(level) {
+                return Err(format!("hard-press level for {device}: {level} is not 1–127").into());
+            }
+        }
+        // v7.8 ticket 25: each sound combo is valid and named once.
+        for (i, combo) in self.sound_combos.iter().enumerate() {
+            combo.validate()?;
+            if self.sound_combos[..i].iter().any(|c| c.name == combo.name) {
+                return Err(format!("a second sound combo named {}", combo.name).into());
+            }
+        }
+        for program in 1..=XBOX_PROGRAMS {
+            (self.tuning_in(program).validate())
+                .map_err(|e| format!("{}: {e}", xbox_program_name(self, program)))?;
+        }
+        Ok(())
+    }
+    /// The Default mappings, the profiles, and what they use.
+    fn validate_mappings(&self) -> Result<()> {
+        // v7.9 ticket 41: keys belong to an added button device, and to Default only.
+        if let Some(m) = (self.mappings.iter()).find(|m| {
+            m.context == Context::Buttons
+                && m.control.channel <= crate::button_devices::KEYBOARD
+                && usize::from(m.control.channel) > self.button_devices.len()
+        }) {
+            return Err(format!("{}: its button device isn't added", m.label).into());
+        }
+        for code in picked_keys(self) {
+            let name = Control::key(crate::button_devices::KEYBOARD, code).label();
+            if let Some(why) = crate::button_devices::unpickable(code) {
+                return Err(format!("{name} can't be picked: {why}").into());
+            }
+        }
+        // v9 ticket 117: any other control may send a picked key, but while that key itself is
+        // down the desktop ignores a second press of it.
+        for m in &self.mappings {
+            for code in picked_keys_of(std::iter::once(m.control)) {
+                if sends(&m.action, &m.keys, code, &self.step_sequences, 0) {
+                    let key = crate::button_devices::key_name(code);
+                    return Err(format!(
+                        "{} sends {key} while you hold {key}, so it would never arrive",
+                        m.label
+                    )
+                    .into());
+                }
+            }
+        }
+        if let Some(p) = (self.profiles.iter())
+            .find(|p| p.mappings.iter().any(|m| m.context == Context::Buttons))
+        {
+            return Err(format!(
+                "profile {}: button-device keys are set in Default only",
+                p.name
+            )
+            .into());
+        }
+        layer_button_free(self)?;
+        presses_fit(self)?;
+        combos_fit(&self.mappings, &self.tuning.layers)?;
+        for profile in &self.profiles {
+            combos_fit(&profile.mappings, &self.tuning.layers)
+                .map_err(|e| format!("profile {}: {e}", profile.name))?;
+        }
+        step_sequences_fit(self)?;
+        validate_profiles(&self.profiles)?;
+        if let Some(Lock::Profile(name)) = &self.lock
+            && !self.profiles.iter().any(|p| p.name == *name)
+        {
+            return Err("the locked profile doesn't exist".into());
+        }
+        let (mut controls, mut labels) = (HashSet::new(), HashSet::new());
+        for (i, m) in self.mappings.iter().enumerate() {
+            m.validate()?;
+            if !controls.insert((m.context, m.control)) {
+                return Err("duplicate control assignment in context".into());
+            }
+            if !labels.insert((m.context, m.label.as_str())) {
+                return Err("duplicate physical label in context".into());
+            }
+            let source = |m: &Mapping| {
+                (
+                    m.context,
+                    m.control.message,
+                    m.control.channel,
+                    m.control.id,
+                )
+            };
+            if (self.mappings[..i].iter()).any(|o| source(o) == source(m) && o.input != m.input) {
+                return Err(
+                    "ambiguous source: one emitted control has conflicting input profiles".into(),
+                );
+            }
+            if m.input == Input::Piano
+                && (self.idle_for(m.context).enabled()
+                    || (self.mappings.iter())
+                        .any(|o| o.context == m.context && o.feedback.enabled()))
+            {
+                return Err("piano context must leave musical feedback unchanged".into());
+            }
+        }
+        for m in (self.mappings.iter()).chain(self.profiles.iter().flat_map(|p| &p.mappings)) {
+            if (m.context.device()).is_some_and(|d| d >= self.midi_devices.len()) {
+                return Err("mapping for an unlisted MIDI device".into());
+            }
+            if self.tuning.hard_point.is_none() && crate::gamepad::is_hard_trigger(m.control) {
+                return Err(
+                    "tuning: lower the trigger fire point before assigning a hard press".into(),
+                );
+            }
+            // v7 ticket 116: every pad's saved sequence exists in the library.
+            if let crate::actions::Action::SavedSequence(name) = &m.action
+                && !self.sequences.iter().any(|(n, _)| n == name)
+            {
+                return Err(format!(
+                    "{} uses saved sequence {name}, which doesn't exist",
+                    m.control.label()
+                )
+                .into());
+            }
+            // What is saved is the action's own words, so they must read back as the action.
+            let words = m.action.encode();
+            if crate::actions::Action::parse(&words)? != m.action {
+                return Err(format!("{}: {words} doesn't read back the same", m.label).into());
+            }
+        }
+        Ok(())
+    }
     /// The agent's working directory: its override, else the Settings default, expanded and
     /// absolute. None keeps the earlier behavior (tmux's own default).
     pub fn agent_directory(&self, agent: &Agent) -> Result<Option<String>> {
@@ -3982,59 +4001,28 @@ impl Config {
             .find(|(name, _)| name == device)
             .map_or(crate::HARD_LEVEL, |(_, level)| *level)
     }
-    pub fn idle_for(&self, context: u8) -> Settings {
-        if context == 0 {
-            self.idle
-        } else {
-            self.program_idle.get(&context).copied().unwrap_or_default()
+    pub fn idle_for(&self, context: Context) -> Settings {
+        match context.slot() {
+            Some(0) => self.idle,
+            slot => (slot.and_then(|slot| self.program_idle.get(&slot)))
+                .copied()
+                .unwrap_or_default(),
         }
     }
-    pub fn set_idle(&mut self, context: u8, settings: Settings) -> Result<()> {
-        if context > 7 {
-            return Err("idle feedback requires Program 1–8".into());
-        }
+    pub fn set_idle(&mut self, context: Context, settings: Settings) -> Result<()> {
+        let slot = context.slot().ok_or("idle feedback requires Program 1–8")?;
         settings.validate()?;
-        if context == 0 {
+        if slot == 0 {
             self.idle = settings;
         } else if settings.enabled() {
-            self.program_idle.insert(context, settings);
+            self.program_idle.insert(slot, settings);
         } else {
-            self.program_idle.remove(&context);
+            self.program_idle.remove(&slot);
         }
         Ok(())
     }
 }
 
-fn optional<T: std::str::FromStr>(value: &str) -> Result<Option<T>>
-where
-    T::Err: std::error::Error + 'static,
-{
-    if value == "-" {
-        Ok(None)
-    } else {
-        Ok(Some(value.parse()?))
-    }
-}
-fn arp(value: &str) -> Result<Option<bool>> {
-    match value {
-        "-" => Ok(None),
-        "on" => Ok(Some(true)),
-        "off" => Ok(Some(false)),
-        _ => Err("arpeggiator must be on, off, or -".into()),
-    }
-}
-fn arp_text(value: Option<bool>) -> &'static str {
-    match value {
-        None => "-",
-        Some(true) => "on",
-        Some(false) => "off",
-    }
-}
-fn opt_text(value: Option<impl fmt::Display>) -> String {
-    value.map(|n| n.to_string()).unwrap_or_else(|| "-".into())
-}
-
-/// One mapping line of a `version` config (also a profile file's override lines).
 /// Orca's "needs me" as the Orca family builds it: the jump palette, a short wait, its first
 /// row (v7 tickets 15 and 98).
 pub fn orca_needs_me_steps() -> Vec<crate::actions::Step> {
@@ -4044,1065 +4032,6 @@ pub fn orca_needs_me_steps() -> Vec<crate::actions::Step> {
         Step::Wait(150),
         Step::Keys(vec!["Ctrl".into(), "1".into()]),
     ]
-}
-fn is_orca_needs_me(steps: &[crate::actions::Step]) -> bool {
-    steps == orca_needs_me_steps().as_slice()
-}
-/// `hold_old`: the line comes from a file older than v7.9 ticket 79 (mappings.json v8, or
-/// any TSV file): an action that must be held loads held (a safe default) instead of refused.
-pub(crate) fn parse_mapping_line(
-    line: &str,
-    version: u32,
-    midi_devices: &[String],
-    hold_old: bool,
-) -> Result<Mapping> {
-    let fields: Vec<_> = line.split('\t').collect();
-    if fields.len()
-        != match version {
-            1 => 6,
-            2 => 9,
-            3 => 13,
-            4..=8 => 14,
-            9 | 10 => 15,
-            _ => 16,
-        }
-    {
-        return Err("wrong mapping field count".into());
-    }
-    let (context, label, fields) = if version >= 3 {
-        (fields[0].parse::<u8>()?, Some(fields[1]), &fields[3..])
-    } else {
-        (0, None, fields.as_slice())
-    };
-    let offset = usize::from(version >= 3);
-    let (behavior, shortcut) = (fields[4 + offset], fields[5 + offset]);
-    let [device, message, channel, note] = &fields[..4] else {
-        unreachable!()
-    };
-    let other = context >= DEVICE_CONTEXT;
-    if other && usize::from(context - DEVICE_CONTEXT) >= midi_devices.len() {
-        return Err("mapping for an unlisted MIDI device".into());
-    }
-    if *device != device_field(context) || (version < 3 && *message != "note") {
-        return Err("unsupported device or MIDI message type".into());
-    }
-    let pad = if version >= 3 {
-        let message = match *message {
-            "note" => crate::Message::Note,
-            "cc" => crate::Message::Cc,
-            "bend" => crate::Message::Bend,
-            "button" if version >= 16 => crate::Message::Button,
-            other => match other.strip_prefix("key:").map(str::parse) {
-                Some(Ok(code)) => crate::Message::Key(code),
-                _ => return Err("unsupported MIDI message type".into()),
-            },
-        };
-        let control = Control {
-            channel: channel.parse()?,
-            id: note.parse()?,
-            message,
-            direction: fields[4].parse()?,
-        };
-        control.validate()?;
-        if version < 35 && crate::gamepad::combo_buttons(control).is_some() {
-            return Err("a two-button combo needs a v35 configuration".into());
-        }
-        control
-    } else {
-        Control::from_note(channel.parse()?, note.parse()?)
-            .ok_or("unsupported pad channel or note")?
-    };
-    let action = if version >= 4 {
-        if version < 22 && fields[10].starts_with("orca-keys:") {
-            return Err("Orca keys need a v22 configuration".into());
-        }
-        if version < 23 && fields[10] == "nothing" {
-            return Err("a silenced default needs a v23 configuration".into());
-        }
-        if version < 25 && fields[10].starts_with("saved-sequence:") {
-            return Err("a saved sequence needs a v25 configuration".into());
-        }
-        if version < 36 && fields[10] == "openwhispr-assistant" {
-            return Err("the OpenWhispr Voice Assistant needs a v36 configuration".into());
-        }
-        if version < 37 && fields[10].starts_with("tell-agent:") {
-            return Err("Tell an agent needs a v37 configuration".into());
-        }
-        crate::actions::Action::parse(fields[10])?
-    } else {
-        crate::actions::Action::Shortcut
-    };
-    // v22 (v7 ticket 98): Orca's "needs me" saved by an older build becomes Orca keys, so
-    // it never fires outside Orca.
-    let action = match action {
-        crate::actions::Action::Sequence(steps) if version < 22 && is_orca_needs_me(&steps) => {
-            crate::actions::Action::OrcaKeys(steps)
-        }
-        action => action,
-    };
-    let mut mapping = if action == crate::actions::Action::Shortcut {
-        if behavior == "tap" && version < 21 {
-            return Err("the tap behavior needs a v21 configuration".into());
-        }
-        Mapping::new(pad, shortcut, behavior)?
-    } else {
-        // v7.9 ticket 33: Hold to talk is held while its control is.
-        if behavior != action.behavior().to_string() || shortcut != "-" {
-            return Err("invalid action shortcut/behavior fields".into());
-        }
-        Mapping::new_action(pad, line.split('\t').nth(2).unwrap().parse()?, action)?
-    };
-    mapping.context = context;
-    if version < 24 && xbox_program(context).is_some_and(|(program, _)| program > 1) {
-        return Err("Xbox programs 2–8 need a v24 configuration".into());
-    }
-    mapping.risky = match fields.get(11).filter(|_| version >= 9) {
-        None | Some(&"-") => false,
-        Some(&"risky") => true,
-        Some(_) => return Err("expected risky or -".into()),
-    };
-    mapping.risky |= hold_old && mapping.action.must_hold();
-    mapping.status = match fields.get(12).filter(|_| version >= 11) {
-        None | Some(&"-") => false,
-        Some(&"status") => true,
-        Some(_) => return Err("expected status or -".into()),
-    };
-    if version >= 3 {
-        mapping.input = line.split('\t').nth(2).unwrap().parse()?;
-    }
-    if let Some(label) = label {
-        mapping.label = label.to_owned();
-    }
-    if version >= 2 {
-        let octave = match fields[6 + offset] {
-            "-" => None,
-            value => {
-                let (kind, n) = value.split_once(':').ok_or("invalid octave setting")?;
-                Some(match kind {
-                    "offset" => Octave::Offset(n.parse()?),
-                    "absolute" => Octave::Absolute(n.parse()?),
-                    _ => return Err("invalid octave mode".into()),
-                })
-            }
-        };
-        mapping.feedback = Feedback {
-            octave,
-            tempo: optional(fields[7 + offset])?,
-            arp: arp(fields[8 + offset])?,
-        };
-        mapping.validate()?;
-    }
-    mapping.validate()?;
-    Ok(mapping)
-}
-
-/// v7 ticket 86: `device-lights` (MPK, Xbox, DualSense switches), then an `xbox-pattern`
-/// and a `ps5-pattern` per busy state, in `status::BUSY` order.
-fn device_lights_text(p: &crate::status::DevicePatterns) -> String {
-    use crate::status::{BUSY, LIGHTS, RUMBLES, word};
-    let light = |l| word(&LIGHTS, l);
-    let rumble = |r| word(&RUMBLES, r);
-    let on = |b: bool| if b { "on" } else { "off" };
-    let mut text = format!(
-        "device-lights\t{}\t{}\t{}\n",
-        on(p.on[0]),
-        on(p.on[1]),
-        on(p.on[2])
-    );
-    for (state, (l, r)) in BUSY.iter().zip(p.xbox) {
-        text.push_str(&format!(
-            "xbox-pattern\t{state}\t{}\t{}\n",
-            light(l),
-            rumble(r)
-        ));
-    }
-    for (state, (c, l, r)) in BUSY.iter().zip(p.ps5) {
-        text.push_str(&format!(
-            "ps5-pattern\t{state}\t{c}\t{}\t{}\n",
-            light(l),
-            rumble(r)
-        ));
-    }
-    // v26 (v7 ticket 113): the keyboard's switch and its LED pattern per state.
-    text.push_str(&format!("keyboard-lights\t{}\n", on(p.keyboard_on)));
-    for (state, l) in BUSY.iter().zip(p.keyboard) {
-        text.push_str(&format!("keyboard-pattern\t{state}\t{}\n", light(l)));
-    }
-    // v28 (v7 ticket 128): the keyboard lights that show the pattern, or `auto`.
-    let leds = crate::status::KEY_LEDS
-        .iter()
-        .zip(p.keyboard_leds)
-        .filter(|(_, on)| *on)
-        .map(|(name, _)| *name)
-        .collect::<Vec<_>>();
-    let leds = if leds.is_empty() {
-        "auto".to_owned()
-    } else {
-        leds.join(",")
-    };
-    text.push_str(&format!("keyboard-leds\t{leds}\n"));
-    // v29 (v7 ticket 132): the Xbox button light's brightness per state.
-    let levels = p.xbox_brightness.map(|b| b.to_string());
-    text.push_str(&format!("xbox-brightness\t{}\n", levels.join("\t")));
-    // v32 (v7 ticket 128): the keyboard RGB switch, resting effect, brightness, then the
-    // effect per state. v7.7 ticket 199: each device's lines hold the set it shows (its own,
-    // else the shared one); reading them back makes the keyboard's the shared set.
-    let words = |set: crate::status::RgbSet| set.states.map(crate::status::rgb_word).join("\t");
-    let keyboard = p.rgb_set(0);
-    text.push_str(&format!(
-        "keyboard-rgb\t{}\t{}\t{}\t{}\n",
-        on(p.rgb_devices[0].on),
-        crate::status::rgb_word(keyboard.rest),
-        p.rgb_brightness[0], // the TSV holds one level (v7.7 ticket 209 keeps four in lights.json)
-        words(keyboard)
-    ));
-    // v34 (v7.7 ticket 189): each Razer accessory's switch, resting effect, then the effect
-    // per state.
-    for (i, (record, _, _)) in crate::status::ACCESSORIES.iter().enumerate() {
-        let set = p.rgb_set(1 + i);
-        text.push_str(&format!(
-            "{record}\t{}\t{}\t{}\n",
-            on(p.rgb_devices[1 + i].on),
-            crate::status::rgb_word(set.rest),
-            words(set)
-        ));
-    }
-    // v34 (v7.7 ticket 190): the G502 logo's switch and effect per state.
-    text.push_str(&format!(
-        "mouse-rgb\t{}\t{}\n",
-        on(p.rgb_devices[3].on),
-        words(p.rgb_set(3))
-    ));
-    text
-}
-fn parse_device_lights(
-    lines: &mut std::iter::Peekable<std::str::Lines>,
-    version: u32,
-) -> Result<crate::status::DevicePatterns> {
-    use crate::status::{BUSY, COLOURS, LIGHTS, RUMBLES};
-    let mut next = |record: &str| -> Result<Vec<String>> {
-        let line = lines.next().ok_or(format!("missing {record}"))?;
-        let fields = line.split('\t').map(str::to_owned).collect::<Vec<_>>();
-        if fields[0] != record {
-            return Err(format!("expected {record}, found {}", fields[0]).into());
-        }
-        Ok(fields[1..].to_vec())
-    };
-    let word = |w: &str| match w {
-        "on" => Ok(true),
-        "off" => Ok(false),
-        _ => Err(format!("device-lights must be on or off, not {w}")),
-    };
-    let light = |w: &str| {
-        LIGHTS
-            .iter()
-            .find(|(x, _)| *x == w)
-            .map(|(_, l)| *l)
-            .ok_or_else(|| {
-                let words = LIGHTS.map(|(x, _)| x).join(", ");
-                format!("light must be one of {words}, not {w}")
-            })
-    };
-    // v7 ticket 133: a lock LED shows only on/off patterns.
-    let keyboard_light = |w: &str| {
-        crate::status::KEYBOARD_LIGHTS
-            .iter()
-            .find(|(x, _)| *x == w)
-            .map(|(_, l)| *l)
-            .ok_or_else(|| crate::status::keyboard_light_error(w))
-    };
-    let rumble = |w: &str| {
-        RUMBLES
-            .iter()
-            .find(|(x, _)| *x == w)
-            .map(|(_, r)| *r)
-            .ok_or_else(|| format!("rumble must be off, short or long, not {w}"))
-    };
-    let mut p = crate::status::DevicePatterns::default();
-    let [mpk, xbox, ps5] = &next("device-lights")?[..] else {
-        return Err("expected device-lights MPK/Xbox/DualSense switches".into());
-    };
-    p.on = [word(mpk)?, word(xbox)?, word(ps5)?];
-    for (i, state) in BUSY.iter().enumerate() {
-        let [name, l, r] = &next("xbox-pattern")?[..] else {
-            return Err("expected xbox-pattern state/light/rumble".into());
-        };
-        if name != state.as_str() {
-            return Err(format!("xbox-pattern {state} expected, found {name}").into());
-        }
-        p.xbox[i] = (light(l)?, rumble(r)?);
-    }
-    for (i, state) in BUSY.iter().enumerate() {
-        let [name, c, l, r] = &next("ps5-pattern")?[..] else {
-            return Err("expected ps5-pattern state/colour/light/rumble".into());
-        };
-        if name != state.as_str() {
-            return Err(format!("ps5-pattern {state} expected, found {name}").into());
-        }
-        let colour = COLOURS.iter().find(|x| **x == c).ok_or(format!(
-            "light-bar colour must be one of {}, not {c}",
-            COLOURS.join(", ")
-        ))?;
-        p.ps5[i] = (colour, light(l)?, rumble(r)?);
-    }
-    if version >= 26 {
-        let [keyboard] = &next("keyboard-lights")?[..] else {
-            return Err("expected keyboard-lights on/off".into());
-        };
-        p.keyboard_on = word(keyboard)?;
-        for (i, state) in BUSY.iter().enumerate() {
-            let [name, l] = &next("keyboard-pattern")?[..] else {
-                return Err("expected keyboard-pattern state/light".into());
-            };
-            if *name != state.as_str() {
-                return Err(format!("keyboard-pattern {state} expected, found {name}").into());
-            }
-            p.keyboard[i] = keyboard_light(l)?;
-        }
-    }
-    if version >= 28 {
-        let [leds] = &next("keyboard-leds")?[..] else {
-            return Err("expected keyboard-leds auto or a list".into());
-        };
-        if leds != "auto" {
-            for name in leds.split(',') {
-                let i = crate::status::KEY_LEDS
-                    .iter()
-                    .position(|n| *n == name)
-                    .ok_or_else(|| format!("keyboard-leds: unknown light {name}"))?;
-                p.keyboard_leds[i] = true;
-            }
-        }
-    }
-    if version >= 29 {
-        let levels = next("xbox-brightness")?;
-        if levels.len() != BUSY.len() {
-            return Err("expected xbox-brightness for each of the 4 states".into());
-        }
-        for (i, level) in levels.iter().enumerate() {
-            p.xbox_brightness[i] = level
-                .parse()
-                .ok()
-                .filter(|b| *b <= crate::status::XBOX_MAX_BRIGHTNESS)
-                .ok_or_else(|| {
-                    let max = crate::status::XBOX_MAX_BRIGHTNESS;
-                    format!("xbox-brightness must be 0–{max}, not {level}")
-                })?;
-        }
-    }
-    if version >= 32 {
-        let fields = next("keyboard-rgb")?;
-        let [switch, rest, level, effects @ ..] = &fields[..] else {
-            return Err(
-                "expected keyboard-rgb on|off, resting effect, brightness and 4 effects".into(),
-            );
-        };
-        if effects.len() != BUSY.len() {
-            return Err("expected keyboard-rgb effects for each of the 4 states".into());
-        }
-        let switch = match switch.as_str() {
-            "on" => true,
-            "off" => false,
-            other => return Err(format!("keyboard-rgb must be on or off, not {other}").into()),
-        };
-        // v7.7 ticket 199: the keyboard's effects become the shared set.
-        p.rgb_shared.rest = crate::status::parse_rgb(rest)?;
-        // v7.7 ticket 209: one level in the TSV, for every state.
-        p.rgb_brightness = [level
-            .parse()
-            .map_err(|_| format!("keyboard-rgb brightness must be 0–255, not {level}"))?;
-            4];
-        for (slot, word) in p.rgb_shared.states.iter_mut().zip(effects) {
-            *slot = crate::status::parse_rgb(word)?;
-        }
-        p.rgb_devices[0] = crate::status::RgbDevice {
-            on: switch,
-            own: None,
-        };
-    }
-    if version >= 34 {
-        // v7.7 ticket 199: a device whose effects differ from the keyboard's keeps them as
-        // its own set.
-        let shared = p.rgb_shared;
-        for (i, (record, _, _)) in crate::status::ACCESSORIES.iter().enumerate() {
-            let fields = next(record)?;
-            let [switch, rest, effects @ ..] = &fields[..] else {
-                return Err(
-                    format!("expected {record} on|off, resting effect and 4 effects").into(),
-                );
-            };
-            if effects.len() != BUSY.len() {
-                return Err(format!("expected {record} effects for each of the 4 states").into());
-            }
-            let on = match switch.as_str() {
-                "on" => true,
-                "off" => false,
-                other => return Err(format!("{record} must be on or off, not {other}").into()),
-            };
-            let parse = |w: &str| crate::status::parse_rgb(w).map_err(|e| format!("{record}: {e}"));
-            let mut set = crate::status::RgbSet {
-                rest: parse(rest)?,
-                states: shared.states,
-            };
-            for (slot, word) in set.states.iter_mut().zip(effects) {
-                *slot = parse(word)?;
-            }
-            p.rgb_devices[1 + i] = crate::status::RgbDevice {
-                on,
-                own: (set != shared).then_some(set),
-            };
-        }
-        let fields = next("mouse-rgb")?;
-        let [switch, effects @ ..] = &fields[..] else {
-            return Err("expected mouse-rgb on|off and 4 effects".into());
-        };
-        if effects.len() != BUSY.len() {
-            return Err("expected mouse-rgb effects for each of the 4 states".into());
-        }
-        let on = match switch.as_str() {
-            "on" => true,
-            "off" => false,
-            other => return Err(format!("mouse-rgb must be on or off, not {other}").into()),
-        };
-        // The logo rests on its own stored lighting; its set keeps the shared resting one.
-        let mut set = shared;
-        for (slot, word) in set.states.iter_mut().zip(effects) {
-            *slot = crate::status::parse_rgb(word).map_err(|e| format!("mouse-rgb: {e}"))?;
-        }
-        p.rgb_devices[3] = crate::status::RgbDevice {
-            on,
-            own: (set != shared).then_some(set),
-        };
-    }
-    Ok(p)
-}
-
-pub(crate) fn parse_config(contents: &str) -> Result<Config> {
-    let mut lines = contents.lines().peekable();
-    // Files saved before the KeyAI → VibeConsole rename keep their old header.
-    let version = lines.next().and_then(|header| {
-        header
-            .strip_prefix("vibeconsole-mappings-v")
-            .or_else(|| header.strip_prefix("keyai-mappings-v"))
-    });
-    let version: u32 = match version {
-        Some("1") => 1,
-        Some("2") => 2,
-        Some("3") => 3,
-        Some("4") => 4,
-        Some("5") => 5,
-        Some("6") => 6,
-        Some("7") => 7,
-        Some("8") => 8,
-        Some("9") => 9,
-        Some("10") => 10,
-        Some("11") => 11,
-        Some("12") => 12,
-        Some("13") => 13,
-        Some("14") => 14,
-        Some("15") => 15,
-        Some("16") => 16,
-        Some("17") => 17,
-        Some("18") => 18,
-        // v19 (v7 ticket 81): a prompt-sequence step may carry its own text (`prompt-own:`).
-        Some("19") => 19,
-        // v20 (v7 ticket 86): status-light switches and patterns per device.
-        Some("20") => 20,
-        // v21 (v7 ticket 96): the one-tap behavior (`tap`) for pads, keys and buttons.
-        Some("21") => 21,
-        // v22 (v7 ticket 98): Orca's keys sent only while Orca is focused (`orca-keys:`).
-        Some("22") => 22,
-        // v23 (v7 ticket 111): `nothing`, a silenced built-in Xbox default.
-        Some("23") => 23,
-        // v24 (v7 ticket 115): Xbox programs 2–8 and their names (`xbox-programs`).
-        Some("24") => 24,
-        // v25 (v7 ticket 116): saved prompt sequences (`sequences`, `saved-sequence:`).
-        Some("25") => 25,
-        // v26 (v7 ticket 113): the keyboard's agent light (`keyboard-lights`, `keyboard-pattern`).
-        Some("26") => 26,
-        // v27 (v7 ticket 108): `xbox-headset on|off`, use the controller headset.
-        Some("27") => 27,
-        // v28 (v7 ticket 128): `keyboard-leds`, which keyboard lights show the pattern.
-        Some("28") => 28,
-        // v29 (v7 ticket 132): `xbox-brightness`, the Xbox light's brightness per state.
-        Some("29") => 29,
-        // v30 (v7 ticket 133): the light words `slow-blink` and `fast-pulse`.
-        Some("30") => 30,
-        // v31 (v7 ticket 134): the Xbox light words `tempo-slow` and `tempo-fast`.
-        Some("31") => 31,
-        // v32 (v7 ticket 128): `keyboard-rgb`, the Razer keyboard's RGB per state.
-        Some("32") => 32,
-        // v33 (v7.7 ticket 149): `theme`, `ai-share-usage`, `seen-7.7`, `agents-view` and
-        // `default-agent`.
-        Some("33") => 33,
-        // v34 (v7.7 tickets 189 and 190): `speakers-rgb` and `mousepad-rgb`, the Razer
-        // accessories, and `mouse-rgb`, the Logitech G502's logo.
-        Some("34") => 34,
-        Some("35") => 35,
-        Some("36") => 36,
-        Some("37") => 37,
-        _ => {
-            return Err(
-                "invalid configuration header; expected vibeconsole-mappings-v1..v37".into(),
-            );
-        }
-    };
-    let idle = if version >= 2 {
-        let fields = lines
-            .next()
-            .ok_or("missing idle configuration")?
-            .split('\t')
-            .collect::<Vec<_>>();
-        let ["idle", octave, tempo, arpeggiator] = fields.as_slice() else {
-            return Err("expected idle octave/tempo/arpeggiator fields".into());
-        };
-        Settings {
-            octave: optional(octave)?,
-            tempo: optional(tempo)?,
-            arp: arp(arpeggiator)?,
-        }
-        .validate()?
-    } else {
-        Settings::default()
-    };
-    let mut program_idle = std::collections::BTreeMap::new();
-    if version >= 5 {
-        for context in 1..8u8 {
-            let fields = lines
-                .next()
-                .ok_or("missing program idle configuration")?
-                .split('\t')
-                .collect::<Vec<_>>();
-            let ["program-idle", id, octave, tempo, arpeggiator] = fields.as_slice() else {
-                return Err("expected program-idle context/octave/tempo/arpeggiator".into());
-            };
-            if id.parse::<u8>()? != context {
-                return Err("program idle contexts must appear exactly once in order 1–7".into());
-            }
-            let settings = Settings {
-                octave: optional(octave)?,
-                tempo: optional(tempo)?,
-                arp: arp(arpeggiator)?,
-            }
-            .validate()?;
-            if settings.enabled() {
-                program_idle.insert(context, settings);
-            }
-        }
-    }
-    let start_flow = if version >= 6 {
-        match lines.next().ok_or("missing Flow startup setting")? {
-            "start-flow\ton" => true,
-            "start-flow\toff" => false,
-            _ => return Err("expected start-flow on/off setting".into()),
-        }
-    } else {
-        true
-    };
-    let mut agent_dir = None;
-    let mut env = Vec::new();
-    let mut vars = Vec::new();
-    if version >= 12 {
-        agent_dir = match lines
-            .next()
-            .ok_or("missing agent-dir setting")?
-            .split_once('\t')
-        {
-            Some(("agent-dir", "-")) => None,
-            Some(("agent-dir", dir)) => Some(dir.to_owned()),
-            _ => return Err("expected agent-dir setting".into()),
-        };
-        for (list, header, record) in [
-            (&mut env, "env", "env-var"),
-            (&mut vars, "vars", "user-var"),
-        ] {
-            let count: usize = lines
-                .next()
-                .and_then(|l| l.strip_prefix(&format!("{header}\t")))
-                .ok_or(format!("expected {header} count"))?
-                .parse()?;
-            for _ in 0..count.min(65) {
-                let fields: Vec<_> = lines
-                    .next()
-                    .ok_or("missing variable")?
-                    .split('\t')
-                    .collect();
-                let [kind, name, value] = fields.as_slice() else {
-                    return Err("invalid variable record".into());
-                };
-                if *kind != record {
-                    return Err(format!("expected {record} record").into());
-                }
-                list.push((name.to_string(), value.to_string()));
-            }
-        }
-        validate_variables(&env, "startup")?;
-        validate_variables(&vars, "user")?;
-        agent_dir.as_deref().map(directory_syntax).transpose()?;
-    }
-    let status_lights = if version >= 13 {
-        match lines.next().ok_or("missing status-lights setting")? {
-            "status-lights\ton" => true,
-            "status-lights\toff" => false,
-            _ => return Err("expected status-lights on/off setting".into()),
-        }
-    } else {
-        true
-    };
-    let defaults = Config::default();
-    let (mut light_other, mut light_other_on, mut light_folders) =
-        (defaults.light_other, false, Vec::new());
-    let mut light_patterns = defaults.light_patterns;
-    if version >= 15 {
-        let fields: Vec<_> = lines
-            .next()
-            .ok_or("missing light-tempos")?
-            .split('\t')
-            .collect();
-        let ["light-tempos", slow, fast] = fields.as_slice() else {
-            return Err("expected light-tempos slow/fast".into());
-        };
-        (light_patterns.slow, light_patterns.fast) = (slow.parse()?, fast.parse()?);
-        for (index, state) in crate::status::BUSY.iter().enumerate() {
-            let fields: Vec<_> = lines
-                .next()
-                .ok_or("missing light-pattern")?
-                .split('\t')
-                .collect();
-            let ["light-pattern", name, tempo, octave] = fields.as_slice() else {
-                return Err("expected light-pattern state/tempo/octave".into());
-            };
-            if *name != state.as_str() {
-                return Err(format!("light-pattern {state} expected, found {name}").into());
-            }
-            let tempo = crate::status::TEMPOS
-                .iter()
-                .find(|(t, _)| t == tempo)
-                .ok_or("light-pattern tempo must be off, slow or fast")?
-                .1;
-            let octave = crate::status::OCTAVES
-                .iter()
-                .find(|(o, _)| o == octave)
-                .ok_or("light-pattern octave must be off, steady, blink or alternate")?
-                .1;
-            light_patterns.states[index] = (tempo, octave);
-        }
-        light_patterns.validate()?;
-    }
-    if version >= 14 {
-        // v14 stored tempos per source; v15 keeps only the octave (tempo = state).
-        let fields: Vec<_> = lines
-            .next()
-            .ok_or("missing light-other setting")?
-            .split('\t')
-            .collect();
-        let (on, octave) = match fields.as_slice() {
-            ["light-other", on, octave, _, _] if version == 14 => (on, octave),
-            ["light-other", on, octave] if version >= 15 => (on, octave),
-            _ => return Err("expected light-other on/off/octave".into()),
-        };
-        light_other_on = match *on {
-            "on" => true,
-            "off" => false,
-            _ => return Err("light-other must be on or off".into()),
-        };
-        light_other = crate::status::valid_octave(octave.parse()?)?;
-        let count: usize = lines
-            .next()
-            .and_then(|l| l.strip_prefix("light-folders\t"))
-            .ok_or("expected light-folders count")?
-            .parse()?;
-        for _ in 0..count.min(64) {
-            let fields: Vec<_> = lines
-                .next()
-                .ok_or("missing light folder")?
-                .split('\t')
-                .collect();
-            let (folder, octave) = match fields.as_slice() {
-                ["light-folder", folder, octave, _, _] if version == 14 => (folder, octave),
-                ["light-folder", folder, octave] if version >= 15 => (folder, octave),
-                _ => return Err("invalid light-folder record".into()),
-            };
-            light_folders.push((folder.to_string(), octave.parse()?));
-        }
-        validate_light_folders(&light_folders)?;
-    }
-    let agents = if version >= 8 {
-        let count: usize = lines
-            .next()
-            .ok_or("missing agent count")?
-            .strip_prefix("agents\t")
-            .ok_or("expected agents count")?
-            .parse()?;
-        if count > 64 {
-            return Err("too many agents".into());
-        }
-        let mut agents = Vec::new();
-        for _ in 0..count {
-            let fields: Vec<_> = lines.next().ok_or("missing agent")?.split('\t').collect();
-            let mut host = Host::Tmux;
-            let (name, launch, window, dir, lights) = match fields.as_slice() {
-                ["agent", name, launch, window] if version < 12 => {
-                    (name, launch, window, None, None)
-                }
-                ["agent", name, launch, window, dir] if version == 12 => {
-                    (name, launch, window, Some(dir), None)
-                }
-                ["agent", name, launch, window, dir, octave, hosted] if version >= 17 => {
-                    host = Host::parse(hosted)?;
-                    (name, launch, window, Some(dir), Some(octave))
-                }
-                ["agent", name, launch, window, dir, octave, thinking, input]
-                    if (13..15).contains(&version) =>
-                {
-                    // Per-agent tempos became the shared slow/fast tempos (first agent's).
-                    if agents.is_empty() {
-                        (light_patterns.slow, light_patterns.fast) =
-                            (thinking.parse()?, input.parse()?);
-                    }
-                    (name, launch, window, Some(dir), Some(octave))
-                }
-                ["agent", name, launch, window, dir, octave] if (15..17).contains(&version) => {
-                    (name, launch, window, Some(dir), Some(octave))
-                }
-                _ => return Err("invalid agent record".into()),
-            };
-            let mut agent = Agent::new(name, launch, window)?;
-            agent.host = host;
-            agent.dir = dir.filter(|dir| **dir != "-").map(|dir| dir.to_string());
-            if let Some(octave) = lights {
-                agent.octave = octave.parse()?;
-            }
-            agents.push(agent);
-        }
-        agents
-    } else {
-        Config::default().agents
-    };
-    validate_agents(&agents)?;
-    let mut tuning = if version >= 16 {
-        let line = lines.next().ok_or("missing tuning")?;
-        let ["tuning", dead_zone, trigger, speed, rumble, mouse] =
-            line.split('\t').collect::<Vec<_>>()[..]
-        else {
-            return Err("expected tuning dead-zone/trigger/mouse-speed/rumble/mouse fields".into());
-        };
-        let trigger = trigger.parse()?;
-        Tuning {
-            layers: vec![crate::gamepad::LAYER_DEFAULT], // devices.json v2 only
-            rumble_strength: RumbleStrength::Medium,     // devices.json v3 only
-            rumble_ms: 300,
-            rumble_triggers: false,
-            hold_ms: 400,
-            double_ms: 300,
-            combo_ms: crate::mappings::DEFAULT_COMBO_MS,
-            dead_zone: dead_zone.parse()?,
-            trigger,
-            hard_point: Tuning::default_hard_point(trigger),
-            mouse_speed: speed.parse()?,
-            rumble: match rumble {
-                "on" => true,
-                "off" => false,
-                _ => return Err("tuning rumble must be on or off".into()),
-            },
-            mouse: match mouse {
-                "off" => MouseStick::Off,
-                "left" => MouseStick::Left,
-                "right" => MouseStick::Right,
-                _ => return Err("tuning mouse must be off, left or right".into()),
-            },
-            sticks: if version >= 18 {
-                let line = lines.next().ok_or("missing sticks")?;
-                let ["sticks", left, right] = line.split('\t').collect::<Vec<_>>()[..] else {
-                    return Err("expected sticks left/right fields".into());
-                };
-                [StickMode::parse(left)?, StickMode::parse(right)?]
-            } else {
-                Default::default()
-            },
-            headset: if version >= 27 {
-                match lines
-                    .next()
-                    .ok_or("missing xbox-headset")?
-                    .split('\t')
-                    .collect::<Vec<_>>()[..]
-                {
-                    ["xbox-headset", "on"] => true,
-                    ["xbox-headset", "off"] => false,
-                    _ => return Err("expected xbox-headset on or off".into()),
-                }
-            } else {
-                false
-            },
-        }
-        .validate()?
-    } else {
-        Tuning::default()
-    };
-    if version >= 35 {
-        tuning.combo_ms = lines
-            .next()
-            .and_then(|line| line.strip_prefix("combo-time\t"))
-            .ok_or("expected combo time")?
-            .parse()?;
-        tuning.clone().validate()?;
-    }
-    let device_lights = if version >= 20 {
-        parse_device_lights(&mut lines, version)?
-    } else {
-        Default::default()
-    };
-    // v16 grew record by record during v7 (devices, profiles, lock, favourites): a v16 file
-    // written before one existed loads it with its safe default instead of failing.
-    let has = |lines: &mut std::iter::Peekable<std::str::Lines>, record: &str| {
-        version >= 16 && lines.peek().is_some_and(|l| l.starts_with(record))
-    };
-    let (mut midi_devices, mut midi_active) = (Vec::new(), None);
-    if has(&mut lines, "midi-devices\t") {
-        let count: usize = lines
-            .next()
-            .and_then(|l| l.strip_prefix("midi-devices\t"))
-            .ok_or("expected midi-devices count")?
-            .parse()?;
-        if count > 16 {
-            return Err("too many MIDI devices (16 at most)".into());
-        }
-        for _ in 0..count {
-            let name = lines
-                .next()
-                .and_then(|l| l.strip_prefix("midi-device\t"))
-                .ok_or("expected midi-device record")?;
-            midi_devices.push(name.to_owned());
-        }
-        let active = lines
-            .next()
-            .and_then(|l| l.strip_prefix("midi-active\t"))
-            .ok_or("expected midi-active")?;
-        midi_active = (active != "-").then(|| active.to_owned());
-        validate_devices(&midi_devices, midi_active.as_ref())?;
-    }
-    // v24 (v7 ticket 115): the Xbox programs' names, `-` for "Program N".
-    let mut xbox_names: [String; XBOX_PROGRAMS as usize] = Default::default();
-    if has(&mut lines, "xbox-programs\t") {
-        let line = lines.next().ok_or("expected xbox-programs")?;
-        let names = line.split('\t').skip(1).collect::<Vec<_>>();
-        if names.len() != usize::from(XBOX_PROGRAMS) {
-            return Err("xbox-programs needs 8 names".into());
-        }
-        for (slot, name) in xbox_names.iter_mut().zip(names) {
-            *slot = if name == "-" {
-                String::new()
-            } else {
-                name.to_owned()
-            };
-        }
-        validate_xbox_names(&xbox_names)?;
-    }
-    let parse_mapping = |line: &str| parse_mapping_line(line, version, &midi_devices, true);
-    let mut profiles = Vec::new();
-    if has(&mut lines, "profiles\t") {
-        let count: usize = lines
-            .next()
-            .and_then(|l| l.strip_prefix("profiles\t"))
-            .ok_or("expected profiles count")?
-            .parse()?;
-        if count > 32 {
-            return Err("too many app profiles (32 at most)".into());
-        }
-        for _ in 0..count {
-            let line = lines.next().ok_or("missing profile")?;
-            let ["profile", name, apps, overrides] = line.split('\t').collect::<Vec<_>>()[..]
-            else {
-                return Err("invalid profile record".into());
-            };
-            let overrides: usize = overrides.parse()?;
-            if overrides > 512 {
-                return Err(format!("profile {name}: too many overrides").into());
-            }
-            let mut profile = Profile {
-                name: name.to_owned(),
-                apps: if apps == "-" {
-                    Vec::new()
-                } else {
-                    apps.split(',').map(str::to_owned).collect()
-                },
-                mappings: Vec::new(),
-            };
-            for _ in 0..overrides {
-                let line = lines.next().ok_or("missing profile override")?;
-                profile
-                    .mappings
-                    .push(parse_mapping(line).map_err(|e| format!("profile {name}: {e}"))?);
-            }
-            profiles.push(profile);
-        }
-        validate_profiles(&profiles)?;
-    }
-    let lock = if has(&mut lines, "profile-lock\t") {
-        match lines
-            .next()
-            .and_then(|l| l.strip_prefix("profile-lock\t"))
-            .ok_or("expected profile-lock")?
-        {
-            "-" => None,
-            "Default" => Some(Lock::Default),
-            name if profiles.iter().any(|p| p.name == name) => Some(Lock::Profile(name.into())),
-            _ => return Err("the locked profile doesn't exist".into()),
-        }
-    } else {
-        None
-    };
-    let mut favourites = Vec::new();
-    if has(&mut lines, "favourites\t") {
-        let count: usize = lines
-            .next()
-            .and_then(|l| l.strip_prefix("favourites\t"))
-            .ok_or("expected favourites count")?
-            .parse()?;
-        if count > 1024 {
-            return Err("too many favourites".into());
-        }
-        for _ in 0..count {
-            let key = lines
-                .next()
-                .and_then(|l| l.strip_prefix("favourite\t"))
-                .ok_or("expected favourite record")?;
-            favourites.push(key.to_owned());
-        }
-        validate_favourites(&favourites)?;
-    }
-    // v25 (v7 ticket 116): the saved prompt sequences.
-    let mut sequences = Vec::new();
-    if has(&mut lines, "sequences\t") {
-        let count: usize = lines
-            .next()
-            .and_then(|l| l.strip_prefix("sequences\t"))
-            .ok_or("expected sequences count")?
-            .parse()?;
-        if count > 256 {
-            return Err("too many saved sequences (256 at most)".into());
-        }
-        for _ in 0..count {
-            let line = lines.next().ok_or("missing saved sequence")?;
-            let ["saved-sequence", name, steps] = line.split('\t').collect::<Vec<_>>()[..] else {
-                return Err("invalid saved-sequence record".into());
-            };
-            let crate::actions::Action::PromptSequence(steps) =
-                crate::actions::Action::parse(steps)?
-            else {
-                return Err("a saved sequence holds prompt steps".into());
-            };
-            sequences.push((name.to_owned(), steps));
-        }
-        validate_sequences(&sequences)?;
-    }
-    // Older files never showed "What moved in 7.7", so it shows once (ticket 155).
-    let look = if version >= 33 {
-        Look::parse(&mut lines)?
-    } else {
-        Look {
-            seen_moved: false,
-            ..Look::default()
-        }
-    };
-    let mut mappings = Vec::new();
-    let mut seen = HashSet::new();
-    let mut labels = HashSet::new();
-    for (index, line) in lines.enumerate() {
-        let result = parse_mapping(line).and_then(|mapping| {
-            if !seen.insert((mapping.context, mapping.control)) {
-                return Err("duplicate control assignment in context".into());
-            }
-            if !labels.insert((mapping.context, mapping.label.clone())) {
-                return Err("duplicate physical label in context".into());
-            }
-            Ok(mapping)
-        });
-        mappings
-            .push(result.map_err(|error| format!("configuration line {}: {error}", index + 2))?);
-    }
-    for (i, mapping) in mappings.iter().enumerate() {
-        for other in &mappings[..i] {
-            if mapping.context == other.context
-                && mapping.control.message == other.control.message
-                && mapping.control.channel == other.control.channel
-                && mapping.control.id == other.control.id
-                && mapping.input != other.input
-            {
-                return Err(
-                    "ambiguous source: one emitted control has conflicting input profiles".into(),
-                );
-            }
-        }
-        if mapping.input == Input::Piano
-            && ((if mapping.context == 0 {
-                idle.enabled()
-            } else {
-                program_idle
-                    .get(&mapping.context)
-                    .is_some_and(|s| s.enabled())
-            }) || mappings
-                .iter()
-                .any(|m| m.context == mapping.context && m.feedback.enabled()))
-        {
-            return Err("piano context must leave musical feedback unchanged".into());
-        }
-    }
-    mappings.sort_by_key(|mapping| (mapping.context, mapping.control));
-    // v7 ticket 116: every pad's saved sequence exists in the library.
-    for mapping in mappings
-        .iter()
-        .chain(profiles.iter().flat_map(|p| p.mappings.iter()))
-    {
-        if let crate::actions::Action::SavedSequence(name) = &mapping.action
-            && !sequences.iter().any(|(n, _)| n == name)
-        {
-            return Err(format!(
-                "{} uses saved sequence {name}, which doesn't exist",
-                mapping.control.label()
-            )
-            .into());
-        }
-    }
-    // v7.9 ticket 10: the old global mouse stick, in every program.
-    let xbox_mouse = [std::mem::take(&mut tuning.mouse); XBOX_PROGRAMS as usize];
-    Ok(Config {
-        mappings,
-        agents,
-        idle,
-        program_idle,
-        start_flow,
-        flow_shortcut: Vec::new(),
-        tmux_app: None,
-        dictation: Dictation::Flow,
-        agent_dir,
-        env,
-        vars,
-        status_lights,
-        light_folders,
-        light_other,
-        light_other_on,
-        light_patterns: light_patterns.validate()?,
-        tuning,
-        device_lights,
-        midi_devices,
-        button_devices: Vec::new(),
-        midi_active,
-        xbox_startup_program: 1, // The legacy TSV never saved the Xbox selection.
-        xbox_names,
-        xbox_mouse,
-        profiles,
-        lock,
-        favourites,
-        single_use: Vec::new(),
-        prompt_categories: Vec::new(),
-        sequences,
-        step_sequences: Vec::new(), // the TSV never held them
-        look,
-        sound_combos: Vec::new(), // the TSV never held them
-        hard_levels: Vec::new(),  // nor hard-press levels (v7.9 ticket 32)
-        passwords: Vec::new(),    // nor saved passwords (v9 ticket 01)
-    })
 }
 
 /// Folder sources: absolute, one line, each once, at most 64.
@@ -5143,7 +4072,7 @@ fn load_file(path: &Path) -> Result<Config> {
         Ok(text) if text.trim_start().starts_with('{') => {
             crate::config::from_preset(&text).map_err(|e| format!("{}: {e}", path.display()).into())
         }
-        _ => load_tsv(path),
+        _ => exchange::load_tsv(path),
     }
 }
 /// v7.7 ticket 197: the main config without moving `mappings.tsv`: hooks, read-only
@@ -5153,16 +4082,6 @@ pub fn read_config(path: &Path) -> Result<Config> {
     match is_main(path) {
         true => crate::config::peek(path),
         false => load_file(path),
-    }
-}
-/// One TSV config file (any v1–v34); a missing file is the defaults.
-pub fn load_tsv(path: &Path) -> Result<Config> {
-    match fs::read_to_string(path) {
-        Ok(contents) => {
-            parse_config(&contents).map_err(|error| format!("{}: {error}", path.display()).into())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-        Err(error) => Err(error.into()),
     }
 }
 
@@ -5180,7 +4099,7 @@ pub fn save(path: &Path, mappings: &[Mapping]) -> Result<()> {
 /// on layer `clash` of the same program, in the same list (Default or one profile).
 pub fn layer_uses(config: &Config, layer: u8, clash: Option<u8>) -> Vec<String> {
     let at =
-        |m: &Mapping, l: u8| (xbox_program(m.context)).and_then(|(p, ml)| (ml == l).then_some(p));
+        |m: &Mapping, l: u8| (m.context.xbox_program()).and_then(|(p, ml)| (ml == l).then_some(p));
     let lists = std::iter::once((String::new(), &config.mappings))
         .chain((config.profiles.iter()).map(|p| (format!("profile {}: ", p.name), &p.mappings)));
     let mut uses = Vec::new();
@@ -5223,21 +4142,22 @@ pub fn remove_layer(config: &mut Config, layer: u8, to: Option<u8>) -> Result<()
         if let Some(to) = to {
             let moving = (list.iter())
                 .filter_map(|m| {
-                    let (p, l) = xbox_program(m.context)?;
+                    let (p, l) = m.context.xbox_program()?;
                     (l == layer).then_some((p, m.control))
                 })
                 .collect::<Vec<_>>();
             list.retain(|m| {
-                !xbox_program(m.context)
+                !m.context
+                    .xbox_program()
                     .is_some_and(|(p, l)| l == to && moving.contains(&(p, m.control)))
             });
         }
-        list.retain_mut(|m| match xbox_program(m.context) {
+        list.retain_mut(|m| match m.context.xbox_program() {
             Some((p, l)) if l == layer => {
-                to.map(|t| m.context = xbox_context(p, down(t))).is_some()
+                to.map(|t| m.context = Context::xbox(p, down(t))).is_some()
             }
             Some((p, l)) => {
-                m.context = xbox_context(p, down(l));
+                m.context = Context::xbox(p, down(l));
                 true
             }
             None => true,
@@ -5261,7 +4181,10 @@ pub fn check_layer_tap(mapping: &Mapping, layers: &[u8]) -> Result<()> {
     {
         return Ok(());
     }
-    if xbox_program(mapping.context).is_some_and(|(_, layer)| layer == 1)
+    if mapping
+        .context
+        .xbox_program()
+        .is_some_and(|(_, layer)| layer == 1)
         && mapping.control.direction == 0
         && matches!(mapping.behavior, Behavior::Tap | Behavior::Trigger)
         && !mapping.risky
@@ -5286,7 +4209,9 @@ fn layer_button_free(config: &Config) -> Result<()> {
             .flat_map(|p| p.mappings.iter().map(move |m| (m, Some(&p.name)))),
     );
     for (mapping, profile) in all {
-        if xbox_program(mapping.context)
+        if mapping
+            .context
+            .xbox_program()
             .is_some_and(|(_, layer)| usize::from(layer) > layers.len() + 1)
         {
             return Err(format!(
@@ -5454,12 +4379,12 @@ fn presses_fit(config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn combos_fit(mappings: &[Mapping], layers: &[u8]) -> Result<()> {
+pub(crate) fn combos_fit(mappings: &[Mapping], layers: &[u8]) -> Result<()> {
     for m in mappings {
         let Some(buttons) = crate::gamepad::combo_buttons(m.control) else {
             continue;
         };
-        if !gamepad_context(m.context) && m.context != BUTTON_CONTEXT {
+        if !m.context.xbox_program().is_some() && m.context != Context::Buttons {
             return Err(format!("{} needs an Xbox program layer", m.control.label()).into());
         }
         if let Some(button) = (buttons.into_iter())
@@ -5492,39 +4417,42 @@ pub(crate) fn validate_favourites(favourites: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// One mapping as a config line (Default mappings and profile overrides alike).
-pub(crate) fn mapping_line(mapping: &Mapping) -> Result<String> {
-    mapping.validate()?;
-    let feedback = mapping.feedback;
-    let device = device_field(mapping.context);
-    let octave = match feedback.octave {
-        None => "-".into(),
-        Some(Octave::Offset(n)) => format!("offset:{n}"),
-        Some(Octave::Absolute(n)) => format!("absolute:{n}"),
-    };
-    Ok(format!(
-        "{}\t{}\t{}\t{device}\t{}\t{}\t{}\t{}\t{}\t{}\t{octave}\t{}\t{}\t{}\t{}\t{}\n",
-        mapping.context,
-        mapping.label,
-        mapping.input,
-        mapping.control.message.field(),
-        mapping.control.channel,
-        mapping.control.id,
-        mapping.control.direction,
-        mapping.behavior,
-        if mapping.keys.is_empty() {
-            "-".into()
-        } else {
-            mapping.keys.join("+")
-        },
-        opt_text(feedback.tempo),
-        arp_text(feedback.arp),
-        mapping.action.encode(),
-        if mapping.risky { "risky" } else { "-" },
-        if mapping.status { "status" } else { "-" }
-    ))
+/// v7.9 ticket 15: the prompts used once, each a prompt name in the prompts folder, once.
+pub(crate) fn validate_single_use(prompts: &[String]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for name in prompts {
+        if !simple_name(name) {
+            return Err(format!("{name:?} isn't a prompt name").into());
+        }
+        if !seen.insert(name) {
+            return Err(format!("names prompt {name} twice").into());
+        }
+    }
+    Ok(())
 }
-pub(crate) const CONFIG_VERSION: u32 = 37;
+/// v9 ticket 26: each category a name (one line, at most 40 characters, once) and its
+/// prompts, each a prompt name in at most one category.
+pub(crate) fn validate_categories(categories: &[(String, Vec<String>)]) -> Result<()> {
+    let (mut names, mut seen) = (HashSet::new(), HashSet::new());
+    for (name, prompts) in categories {
+        if !category_name(name) {
+            return Err(format!("name: {CATEGORY_NAME_RULE}").into());
+        }
+        if !names.insert(name) {
+            return Err(format!("name: names category {name} twice").into());
+        }
+        for prompt in prompts {
+            if !simple_name(prompt) {
+                return Err(format!("prompts: {prompt:?} isn't a prompt name").into());
+            }
+            if !seen.insert(prompt) {
+                return Err("prompts: a prompt is in one category at most".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn app_server_pastes(config: &Config) -> Vec<(&str, &str)> {
     use crate::actions::{Action, Step, Target};
     fn collect<'a>(action: &'a Action, agents: &[Agent], found: &mut Vec<(&'a str, &'a str)>) {
@@ -5641,285 +4569,6 @@ fn sends(
         }
         _ => false,
     }
-}
-
-pub fn serialize_config(config: &Config) -> Result<String> {
-    crate::button_devices::validate(&config.button_devices)?;
-    // v7.9 ticket 41: keys belong to an added button device, and to Default only.
-    if let Some(m) = (config.mappings.iter()).find(|m| {
-        m.context == BUTTON_CONTEXT
-            && m.control.channel <= crate::button_devices::KEYBOARD
-            && usize::from(m.control.channel) > config.button_devices.len()
-    }) {
-        return Err(format!("{}: its button device isn't added", m.label).into());
-    }
-    for code in picked_keys(config) {
-        let name = Control::key(crate::button_devices::KEYBOARD, code).label();
-        if let Some(why) = crate::button_devices::unpickable(code) {
-            return Err(format!("{name} can't be picked: {why}").into());
-        }
-    }
-    // v9 ticket 117: any other control may send a picked key, but while that key itself is down
-    // the desktop ignores a second press of it.
-    for m in &config.mappings {
-        for code in picked_keys_of(std::iter::once(m.control)) {
-            if sends(&m.action, &m.keys, code, &config.step_sequences, 0) {
-                let key = crate::button_devices::key_name(code);
-                return Err(format!(
-                    "{} sends {key} while you hold {key}, so it would never arrive",
-                    m.label
-                )
-                .into());
-            }
-        }
-    }
-    if let Some(p) =
-        (config.profiles.iter()).find(|p| p.mappings.iter().any(|m| m.context == BUTTON_CONTEXT))
-    {
-        return Err(format!(
-            "profile {}: button-device keys are set in Default only",
-            p.name
-        )
-        .into());
-    }
-    config.idle.validate()?;
-    flow_shortcut_valid(&config.flow_shortcut)?;
-    flow_rules(&config.flow_shortcut)?;
-    layer_button_free(config)?;
-    presses_fit(config)?;
-    combos_fit(&config.mappings, &config.tuning.layers)?;
-    for profile in &config.profiles {
-        combos_fit(&profile.mappings, &config.tuning.layers)
-            .map_err(|e| format!("profile {}: {e}", profile.name))?;
-    }
-    step_sequences_fit(config)?;
-    // v7.9 ticket 32: one level per known device, each 1–127.
-    let mut named = HashSet::new();
-    for (device, level) in &config.hard_levels {
-        if !(device == "Akai" || config.midi_devices.contains(device)) || !named.insert(device) {
-            return Err(format!(
-                "hard-press level for {device:?}: not a MIDI device here (or named twice)"
-            )
-            .into());
-        }
-        if !(1..=127).contains(level) {
-            return Err(format!("hard-press level for {device}: {level} is not 1–127").into());
-        }
-    }
-    if config.tuning.hard_point.is_none()
-        && config
-            .mappings
-            .iter()
-            .chain(config.profiles.iter().flat_map(|p| &p.mappings))
-            .any(|m| crate::gamepad::is_hard_trigger(m.control))
-    {
-        return Err("tuning: lower the trigger fire point before assigning a hard press".into());
-    }
-    validate_agents(&config.agents)?;
-    // v7.9 ticket 141: the app-server runs its thread in the agent's folder.
-    for agent in config.agents.iter().filter(|a| a.host == Host::AppServer) {
-        if config.agent_directory(agent)?.is_none() {
-            return Err(format!(
-                "app-server agent {} needs a folder; set one in Settings or Agents",
-                agent.name
-            )
-            .into());
-        }
-    }
-    validate_variables(&config.env, "startup")?;
-    validate_variables(&config.vars, "user")?;
-    config.validate_references()?;
-    // v7.8 ticket 25: each sound combo is valid and named once.
-    for (i, combo) in config.sound_combos.iter().enumerate() {
-        combo.validate()?;
-        if config.sound_combos[..i]
-            .iter()
-            .any(|c| c.name == combo.name)
-        {
-            return Err(format!("a second sound combo named {}", combo.name).into());
-        }
-    }
-    let all_mappings = || {
-        config
-            .mappings
-            .iter()
-            .chain(config.profiles.iter().flat_map(|p| &p.mappings))
-    };
-    let version =
-        if all_mappings().any(|m| matches!(m.action, crate::actions::Action::TellAgent { .. })) {
-            CONFIG_VERSION
-        } else if all_mappings().any(|m| m.action == crate::actions::Action::OpenWhisprAssistant) {
-            36
-        } else if config.tuning.combo_ms != DEFAULT_COMBO_MS
-            || all_mappings().any(|m| crate::gamepad::combo_buttons(m.control).is_some())
-        {
-            35
-        } else {
-            34
-        };
-    let mut contents = format!(
-        "vibeconsole-mappings-v{version}\nidle\t{}\t{}\t{}\n",
-        opt_text(config.idle.octave),
-        opt_text(config.idle.tempo),
-        arp_text(config.idle.arp)
-    );
-    if config.program_idle.keys().any(|id| !(1..=7).contains(id)) {
-        return Err("program idle context must be 1–7; original idle belongs to context 0".into());
-    }
-    for context in 1..8 {
-        let idle = config.idle_for(context).validate()?;
-        contents.push_str(&format!(
-            "program-idle\t{context}\t{}\t{}\t{}\n",
-            opt_text(idle.octave),
-            opt_text(idle.tempo),
-            arp_text(idle.arp)
-        ));
-    }
-    contents.push_str(if config.start_flow {
-        "start-flow\ton\n"
-    } else {
-        "start-flow\toff\n"
-    });
-    contents.push_str(&format!(
-        "agent-dir\t{}\n",
-        config.agent_dir.as_deref().unwrap_or("-")
-    ));
-    for (list, header, record) in [
-        (&config.env, "env", "env-var"),
-        (&config.vars, "vars", "user-var"),
-    ] {
-        contents.push_str(&format!("{header}\t{}\n", list.len()));
-        for (name, value) in list {
-            contents.push_str(&format!("{record}\t{name}\t{value}\n"));
-        }
-    }
-    contents.push_str(if config.status_lights {
-        "status-lights\ton\n"
-    } else {
-        "status-lights\toff\n"
-    });
-    let patterns = config.light_patterns.validate()?;
-    contents.push_str(&format!(
-        "light-tempos\t{}\t{}\n",
-        patterns.slow, patterns.fast
-    ));
-    for (state, (tempo, octave)) in crate::status::BUSY.iter().zip(patterns.states) {
-        contents.push_str(&format!(
-            "light-pattern\t{state}\t{}\t{}\n",
-            crate::status::tempo_word(tempo),
-            crate::status::octave_word(octave)
-        ));
-    }
-    crate::status::valid_octave(config.light_other)?;
-    validate_light_folders(&config.light_folders)?;
-    contents.push_str(&format!(
-        "light-other\t{}\t{}\nlight-folders\t{}\n",
-        if config.light_other_on { "on" } else { "off" },
-        config.light_other,
-        config.light_folders.len()
-    ));
-    for (folder, octave) in &config.light_folders {
-        contents.push_str(&format!("light-folder\t{folder}\t{octave}\n"));
-    }
-    contents.push_str(&format!("agents\t{}\n", config.agents.len()));
-    for agent in &config.agents {
-        contents.push_str(&format!(
-            "agent\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            agent.name,
-            agent.launch,
-            agent.window,
-            agent.dir.as_deref().unwrap_or("-"),
-            agent.octave,
-            agent.host.text()
-        ));
-    }
-    for program in 1..=XBOX_PROGRAMS {
-        config
-            .tuning_in(program)
-            .validate()
-            .map_err(|e| format!("{}: {e}", xbox_program_name(config, program)))?;
-    }
-    // ponytail: the TSV (validation and legacy only) keeps one mouse stick: Program 1's.
-    let tuning = config.tuning_in(1).validate()?;
-    contents.push_str(&format!(
-        "tuning\t{}\t{}\t{}\t{}\t{}\nsticks\t{}\t{}\nxbox-headset\t{}\n",
-        tuning.dead_zone,
-        tuning.trigger,
-        tuning.mouse_speed,
-        if tuning.rumble { "on" } else { "off" },
-        tuning.mouse.text(),
-        tuning.sticks[0].text(),
-        tuning.sticks[1].text(),
-        if tuning.headset { "on" } else { "off" }
-    ));
-    if version >= 35 {
-        contents.push_str(&format!("combo-time\t{}\n", tuning.combo_ms));
-    }
-    config.device_lights.validate()?;
-    contents.push_str(&device_lights_text(&config.device_lights));
-    contents.push_str(&format!("midi-devices\t{}\n", config.midi_devices.len()));
-    for name in &config.midi_devices {
-        contents.push_str(&format!("midi-device\t{name}\n"));
-    }
-    contents.push_str(&format!(
-        "midi-active\t{}\n",
-        config.midi_active.as_deref().unwrap_or("-")
-    ));
-    validate_devices(&config.midi_devices, config.midi_active.as_ref())?;
-    validate_xbox_names(&config.xbox_names)?;
-    contents.push_str(&format!(
-        "xbox-programs\t{}\n",
-        config
-            .xbox_names
-            .iter()
-            .map(|n| if n.is_empty() { "-" } else { n.as_str() })
-            .collect::<Vec<_>>()
-            .join("\t")
-    ));
-    validate_profiles(&config.profiles)?;
-    contents.push_str(&format!("profiles\t{}\n", config.profiles.len()));
-    for profile in &config.profiles {
-        contents.push_str(&format!(
-            "profile\t{}\t{}\t{}\n",
-            profile.name,
-            if profile.apps.is_empty() {
-                "-".to_owned()
-            } else {
-                profile.apps.join(",")
-            },
-            profile.mappings.len()
-        ));
-        for mapping in &profile.mappings {
-            contents.push_str(&mapping_line(mapping)?);
-        }
-    }
-    contents.push_str(&format!(
-        "profile-lock\t{}\n",
-        match &config.lock {
-            None => "-",
-            Some(Lock::Default) => "Default",
-            Some(Lock::Profile(name)) => name,
-        }
-    ));
-    validate_favourites(&config.favourites)?;
-    contents.push_str(&format!("favourites\t{}\n", config.favourites.len()));
-    for key in &config.favourites {
-        contents.push_str(&format!("favourite\t{key}\n"));
-    }
-    validate_sequences(&config.sequences)?;
-    contents.push_str(&format!("sequences\t{}\n", config.sequences.len()));
-    for (name, steps) in &config.sequences {
-        contents.push_str(&format!(
-            "saved-sequence\t{name}\t{}\n",
-            crate::actions::Action::PromptSequence(steps.clone()).encode()
-        ));
-    }
-    contents.push_str(&config.look.text()?);
-    for mapping in &config.mappings {
-        contents.push_str(&mapping_line(mapping)?);
-    }
-    parse_config(&contents)?;
-    Ok(contents)
 }
 
 /// v7.7 ticket 163: `history/` beside the config: the files saves replaced, at most ten.
@@ -6079,7 +4728,7 @@ mod tests {
     /// The saved config as TSV records, rebuilt from the JSON files (v7.7 ticket 197:
     /// `mappings.tsv` is no longer written), for tests that look for a record.
     fn saved_text(path: &Path) -> String {
-        super::serialize_config(&super::load_config(path).unwrap()).unwrap()
+        crate::exchange::serialize_config(&super::load_config(path).unwrap()).unwrap()
     }
     /// Every config file's bytes: equal before and after means nothing was saved.
     fn config_bytes(path: &Path) -> Vec<u8> {
@@ -6162,7 +4811,7 @@ mod tests {
             error.contains("Bank A Pad 1 would run a terminal command"),
             "{error}"
         );
-        let devices = profile_devices(&Config::default(), 0, None);
+        let devices = profile_devices(&Config::default(), Context::akai(0), None);
         let request = profile_request("firefox", "", &devices).unwrap();
         assert!(
             request.contains("Terminal commands (`command:`) and risky actions are not available")
@@ -6232,6 +4881,7 @@ mod tests {
     #[test]
     fn agents_and_prompt_mapping_round_trip_while_old_config_migrates() {
         use super::*;
+        use crate::exchange::*;
         let mut config = parse_config("vibeconsole-mappings-v7\nidle\t-\t-\t-\nprogram-idle\t1\t-\t-\t-\nprogram-idle\t2\t-\t-\t-\nprogram-idle\t3\t-\t-\t-\nprogram-idle\t4\t-\t-\t-\nprogram-idle\t5\t-\t-\t-\nprogram-idle\t6\t-\t-\t-\nprogram-idle\t7\t-\t-\t-\nstart-flow\ton\n").unwrap();
         assert_eq!(
             config
@@ -6300,6 +4950,8 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     use super::*;
+    use crate::exchange::*;
+    use crate::feedback::Octave;
 
     #[test]
     fn flow_startup_defaults_on_and_round_trips_off() {
@@ -6331,11 +4983,11 @@ mod tests {
             "/../testdata/mpk-mini3-programs.hex"
         ));
         // Line 0 is RAM; lines 1–8 are stored Programs 1–8 (contexts 0–7).
-        let program = |context: u8| {
+        let program = |context: Context| {
             let line = capture.lines().filter(|l| !l.starts_with('#'));
             let payload: crate::feedback::Payload = line
                 .clone()
-                .nth(context as usize + 1)
+                .nth(usize::from(context.number()) + 1)
                 .unwrap()
                 .split_whitespace()
                 .map(|b| u8::from_str_radix(b, 16).unwrap())
@@ -6345,7 +4997,8 @@ mod tests {
             (context, payload)
         };
         let note = |channel, id| Control::note(channel, id).unwrap();
-        let name = |control, context, p: &(u8, _)| control_name(control, None, context, Some(p));
+        let name =
+            |control, context, p: &(Context, _)| control_name(control, None, context, Some(p));
         let cc = |id, direction| Control {
             channel: 1,
             id,
@@ -6353,38 +5006,42 @@ mod tests {
             direction,
         };
         // Live cross-checks recorded in archive/tickets/01-physical-control-names.md.
-        let (p1, p2, p4) = (program(0), program(1), program(3));
-        assert_eq!(name(note(1, 21), 1, &p2), "Bank A Pad 1");
-        assert_eq!(name(note(1, 29), 1, &p2), "Bank B Pad 1");
-        assert_eq!(name(note(2, 5), 0, &p1), "Bank A Pad 1");
-        assert_eq!(name(note(10, 37), 3, &p4), "Bank A Pad 1");
-        assert_eq!(name(cc(70, 1), 3, &p4), "Knob 1 increase");
-        assert_eq!(name(cc(72, -1), 3, &p4), "Knob 3 decrease");
+        let (p1, p2, p4) = (
+            program(Context::akai(0)),
+            program(Context::akai(1)),
+            program(Context::akai(3)),
+        );
+        assert_eq!(name(note(1, 21), Context::akai(1), &p2), "Bank A Pad 1");
+        assert_eq!(name(note(1, 29), Context::akai(1), &p2), "Bank B Pad 1");
+        assert_eq!(name(note(2, 5), Context::akai(0), &p1), "Bank A Pad 1");
+        assert_eq!(name(note(10, 37), Context::akai(3), &p4), "Bank A Pad 1");
+        assert_eq!(name(cc(70, 1), Context::akai(3), &p4), "Knob 1 increase");
+        assert_eq!(name(cc(72, -1), Context::akai(3), &p4), "Knob 3 decrease");
         // Fallbacks never guess.
         assert_eq!(
-            name(note(10, 29), 1, &p2),
+            name(note(10, 29), Context::akai(1), &p2),
             "Note ch10 #29 (not on a pad in Program 2)"
         );
         assert_eq!(
-            name(note(1, 21), 0, &p2),
+            name(note(1, 21), Context::akai(0), &p2),
             "Note ch1 #21 (Program 1 unverified)"
         );
         assert_eq!(
-            control_name(note(1, 21), None, 1, None),
+            control_name(note(1, 21), None, Context::akai(1), None),
             "Note ch1 #21 (Program 2 unverified)"
         );
         assert_eq!(
-            name(cc(99, 1), 3, &p4),
+            name(cc(99, 1), Context::akai(3), &p4),
             "CC ch1 #99 increase (not on a knob in Program 4)"
         );
         let mut twice = p4;
         twice.1[0x24 + 3] = 37;
         assert_eq!(
-            name(note(10, 37), 3, &twice),
+            name(note(10, 37), Context::akai(3), &twice),
             "Note ch10 #37 (on several pads in Program 4)"
         );
         // Piano keys and joysticks need no table; joysticks keep their observed side label.
-        let piano = control_name(note(1, 60), Some(Input::Piano), 3, None);
+        let piano = control_name(note(1, 60), Some(Input::Piano), Context::akai(3), None);
         assert_eq!(piano, "Piano C4 (note 60)");
         let mut joystick = Mapping::new(note(10, 36), "Shift", "hold").unwrap();
         joystick.input = Input::Joystick {
@@ -6404,6 +5061,8 @@ mod tests {
     #[test]
     fn piano_with_musical_feedback_is_refused_at_save_and_load() {
         use super::*;
+        use crate::exchange::*;
+        use crate::feedback::Octave;
         use serde_json::Value;
         let root =
             std::env::temp_dir().join(format!("vibeconsole-piano-fb-{}", std::process::id()));
@@ -6440,7 +5099,7 @@ mod tests {
                 .clone();
             file["mappings"].as_array_mut().unwrap().push(piano);
         };
-        for context in [0, 2] {
+        for context in [0, 2].map(Context::akai) {
             let mut piano = Mapping::new(Control::note(1, 60).unwrap(), "Shift", "hold").unwrap();
             (piano.input, piano.context) = (Input::Piano, context);
             let mut pad =
@@ -6459,8 +5118,13 @@ mod tests {
             bad.set_idle(context, tempo).unwrap();
             let mut valid = bad.clone();
             valid.mappings.remove(0);
-            let (saved, loaded) =
-                refused(&format!("idle-{context}"), &good, &bad, &valid, &add_piano);
+            let (saved, loaded) = refused(
+                &format!("idle-{}", context.number()),
+                &good,
+                &bad,
+                &valid,
+                &add_piano,
+            );
             for error in [saved, loaded] {
                 assert!(
                     error.contains("piano context must leave musical feedback unchanged"),
@@ -6473,7 +5137,7 @@ mod tests {
             let mut valid = bad.clone();
             valid.mappings.remove(0);
             let (saved, loaded) = refused(
-                &format!("mapping-{context}"),
+                &format!("mapping-{}", context.number()),
                 &good,
                 &bad,
                 &valid,
@@ -6503,7 +5167,7 @@ mod tests {
         };
         config
             .set_idle(
-                0,
+                Context::akai(0),
                 Settings {
                     tempo: Some(90),
                     ..Settings::default()
@@ -6560,13 +5224,13 @@ mod tests {
     fn per_program_idle_migrates_preserves_mappings_and_rejects_piano_feedback() {
         let old = "vibeconsole-mappings-v4\nidle\t0\t1\ton\n";
         let mut config = parse_config(old).unwrap();
-        assert_eq!(config.idle_for(0).tempo, Some(1));
-        for context in 1..8 {
+        assert_eq!(config.idle_for(Context::akai(0)).tempo, Some(1));
+        for context in (1..8).map(Context::akai) {
             assert!(!config.idle_for(context).enabled());
         }
         config
             .set_idle(
-                1,
+                Context::akai(1),
                 Settings {
                     octave: Some(-1),
                     tempo: Some(120),
@@ -6575,7 +5239,7 @@ mod tests {
             )
             .unwrap();
         let mut pad = Mapping::new(Control::note(1, 21).unwrap(), "Shift", "hold").unwrap();
-        pad.context = 1;
+        pad.context = Context::akai(1);
         pad.feedback.octave = Some(Octave::Offset(1));
         config.mappings.push(pad);
         let dir =
@@ -6753,7 +5417,7 @@ mod tests {
         assert!(save_config(&path, &musical).is_err());
         assert_eq!(config_bytes(&path), before);
         let mut isolated = valid;
-        isolated.mappings[0].context = 1;
+        isolated.mappings[0].context = Context::akai(1);
         isolated.idle.tempo = Some(120);
         isolated.idle.arp = Some(true);
         save_config(&path, &isolated).unwrap();
@@ -6763,7 +5427,7 @@ mod tests {
             saved
                 .mappings
                 .iter()
-                .any(|m| m.context == 1 && m.input == Input::Piano)
+                .any(|m| m.context == Context::akai(1) && m.input == Input::Piano)
         );
         fs::remove_dir_all(dir).unwrap();
     }
@@ -6783,7 +5447,7 @@ mod tests {
         let path = dir.join("mappings.tsv");
         let mut config = original.clone();
         let mut custom = Mapping::new(Control::note(3, 60).unwrap(), "Ctrl", "toggle").unwrap();
-        custom.context = 1;
+        custom.context = Context::akai(1);
         custom.label = "Bank B Pad 3".into();
         config.mappings.push(custom.clone());
         save_config(&path, &config).unwrap();
@@ -7551,7 +6215,7 @@ mod tests {
     fn xbox_programs_and_names_round_trip_in_v24() {
         let mut config = Config::default();
         let mut second = Mapping::new(Control::button(0), "F9", "hold").unwrap();
-        second.context = xbox_context(2, 2);
+        second.context = Context::xbox(2, 2);
         // In saved order (by context): program 2's layer 2 before program 1.
         config.mappings = vec![
             second,
@@ -7570,7 +6234,7 @@ mod tests {
             .replace(DEFAULT_LOOK, "")
             .replace("vibeconsole-mappings-v34", "vibeconsole-mappings-v23");
         assert!(parse_config(&v23).unwrap_err().to_string().contains("v24"));
-        config.mappings.retain(|m| m.context == GAMEPAD_CONTEXT);
+        config.mappings.retain(|m| m.context == Context::xbox(1, 1));
         config.xbox_names = Default::default();
         let old = before_v26(&serialize_config(&config).unwrap())
             .replace(DEFAULT_LOOK, "")
@@ -7578,7 +6242,7 @@ mod tests {
             .replace("xbox-programs\t-\t-\t-\t-\t-\t-\t-\t-\n", "");
         let loaded = seen(parse_config(&old).unwrap());
         assert_eq!(loaded, config, "a v23 file loads as is");
-        assert_eq!(xbox_program(loaded.mappings[0].context), Some((1, 1)));
+        assert_eq!(loaded.mappings[0].context.xbox_program(), Some((1, 1)));
         let mut bad = config.clone();
         bad.xbox_names[0] = "a\tb".into();
         assert!(serialize_config(&bad).is_err());
@@ -7596,7 +6260,7 @@ mod tests {
         let path = dir.join("mappings.tsv");
         let on = |button, key: &str, program, layer| {
             let mut m = Mapping::new(Control::button(button), key, "tap").unwrap();
-            m.context = xbox_context(program, layer);
+            m.context = Context::xbox(program, layer);
             m
         };
         let mut config = Config::default();
@@ -7614,7 +6278,7 @@ mod tests {
         assert_eq!(loaded.tuning.layers, [4, 6], "LT is the layer 3 button");
         let placed = |ms: &[Mapping]| {
             let mut v = (ms.iter())
-                .map(|m| (xbox_program(m.context).unwrap(), m.keys.join("+")))
+                .map(|m| (m.context.xbox_program().unwrap(), m.keys.join("+")))
                 .collect::<Vec<_>>();
             v.sort();
             v
@@ -7634,7 +6298,7 @@ mod tests {
         assert!(
             (loaded.mappings.iter())
                 .chain(&loaded.profiles[0].mappings)
-                .all(|m| usize::from(xbox_program(m.context).unwrap().1)
+                .all(|m| usize::from(m.context.xbox_program().unwrap().1)
                     <= 1 + loaded.tuning.layers.len())
         );
         std::fs::remove_dir_all(dir).unwrap();
@@ -7977,7 +6641,7 @@ mod tests {
         config.midi_devices = vec!["Launchkey".into(), "nanoPAD2".into()];
         config.midi_active = Some("nanoPAD2".into());
         let context = config.device_context("nanoPAD2").unwrap();
-        assert_eq!(context, DEVICE_CONTEXT + 1);
+        assert_eq!(context, Context::midi(1));
         let mut mapping = Mapping::new(Control::note(1, 60).unwrap(), "F5", "hold").unwrap();
         mapping.context = context;
         mapping.label = "nanoPAD2 note 60".into();
@@ -7991,7 +6655,7 @@ mod tests {
         // Refused: a mapping for a device that isn't listed, an active device that isn't
         // listed, a name that could break the file, and feedback on another device.
         let mut bad = config.clone();
-        bad.mappings[0].context = DEVICE_CONTEXT + 2;
+        bad.mappings[0].context = Context::midi(2);
         assert!(save_config(&path, &bad).is_err());
         let mut bad = config.clone();
         bad.midi_active = Some("Missing".into());
@@ -8047,14 +6711,17 @@ mod tests {
         );
         assert!(loaded.profile_for("org.gnome.Ptyxis.desktop").is_none());
         let profile = loaded.profile_for("firefox.desktop");
-        let set = overlay(&loaded.mappings, profile, 0);
+        let set = overlay(&loaded.mappings, profile, Context::akai(0));
         assert_eq!(set.len(), 2);
         assert_eq!(
             set.iter().find(|m| m.control == pad1).unwrap().keys,
             ["Ctrl", "T"]
         );
         assert_eq!(set.iter().find(|m| m.control == pad2).unwrap().keys, ["F2"]);
-        assert_eq!(overlay(&loaded.mappings, None, 0), loaded.mappings);
+        assert_eq!(
+            overlay(&loaded.mappings, None, Context::akai(0)),
+            loaded.mappings
+        );
         // Refused, keeping the file: bad names and app IDs, an app in two profiles, and
         // overrides that aren't plain pads/buttons without feedback.
         let refused = |change: &dyn Fn(&mut Config)| {
@@ -8081,7 +6748,7 @@ mod tests {
     /// its release sends nothing, and the next press uses the profile's action.
     #[test]
     fn focus_change_releases_held_keys_and_the_next_press_uses_the_profile() {
-        use evdev::KeyCode;
+        use crate::key::Key;
         let pad = Control::from_note(10, 36).unwrap();
         let default = vec![Mapping::new(pad, "F1", "hold").unwrap()];
         let profile = Profile {
@@ -8089,7 +6756,8 @@ mod tests {
             apps: vec!["firefox.desktop".into()],
             mappings: vec![Mapping::new(pad, "F2", "hold").unwrap()],
         };
-        let mut keyboard = crate::keyboard::Keyboard::new(&overlay(&default, None, 0)).unwrap();
+        let mut keyboard =
+            crate::keyboard::Keyboard::new(&overlay(&default, None, Context::akai(0))).unwrap();
         keyboard.resume();
         let mut sent = Vec::new();
         let mut emit = |key, down| {
@@ -8103,7 +6771,7 @@ mod tests {
         keyboard.pause(&mut emit).unwrap();
         keyboard
             .prepare_connection(
-                &overlay(&default, Some(&profile), 0),
+                &overlay(&default, Some(&profile), Context::akai(0)),
                 &[pad].into(),
                 &mut false,
             )
@@ -8121,9 +6789,9 @@ mod tests {
         assert_eq!(
             sent,
             [
-                (KeyCode::KEY_F1, true),
-                (KeyCode::KEY_F1, false),
-                (KeyCode::KEY_F2, true),
+                (Key::KEY_F1, true),
+                (Key::KEY_F1, false),
+                (Key::KEY_F2, true),
             ]
         );
     }
@@ -8246,7 +6914,7 @@ mod tests {
     fn map_agents_offers_and_checks_tmux_jumps() {
         let config = Config::default(); // claude and codex, in tmux
         let pad = Control::button(1);
-        let devices = profile_devices(&config, 0, None);
+        let devices = profile_devices(&config, Context::akai(0), None);
         let request = map_agents_request("", &devices, &config).unwrap();
         assert!(
             request.contains("- jump to claude: tmux-jump:claude\n"),
@@ -8359,7 +7027,7 @@ mod tests {
             mappings: vec![Mapping::new(pad, "F1", "hold").unwrap()],
             ..Config::default()
         };
-        let devices = profile_devices(&with_pads, 0, None);
+        let devices = profile_devices(&with_pads, Context::akai(0), None);
         let request = profile_request("firefox.desktop", "Tabs on the pads.", &devices).unwrap();
         assert!(request.contains("vibeconsole-profile-v1") && request.contains("Bank A Pad 1"));
         // v7 ticket 104: whatever the setup holds (knobs, lit pads), the example is a plain
@@ -8373,7 +7041,7 @@ mod tests {
         );
         // v7 ticket 141: both devices list every control by name with a ready line, and a
         // reply naming a control the devices lack is refused.
-        let devices = profile_devices(&Config::default(), 0, None);
+        let devices = profile_devices(&Config::default(), Context::akai(0), None);
         let request = profile_request("firefox.desktop", "Tabs.", &devices).unwrap();
         assert!(request.contains("Akai MPK mini 3:") && request.contains("Xbox controller:"));
         assert!(request.contains("- Bank B Pad 8: ") && request.contains("- Xbox A: "));
@@ -8409,7 +7077,7 @@ mod tests {
         // v7.7 ticket 266: the stick directions are Xbox controls too, in every Xbox program
         // and layer; the layer key and the Xbox button stay out.
         assert!(request.contains("- Xbox Right stick down: "), "{request}");
-        let stick = |id: u8, context: u8| {
+        let stick = |id: u8, context: Context| {
             let mut m = Mapping::new(Control::button(id), "PageDown", "hold").unwrap();
             m.context = context;
             m
@@ -8419,15 +7087,15 @@ mod tests {
             name: "AI".into(),
             apps: Vec::new(),
             mappings: vec![
-                stick(right_down, GAMEPAD_CONTEXT),
-                stick(right_down, xbox_context(2, 1)),
-                stick(right_down, xbox_context(5, 2)),
+                stick(right_down, Context::xbox(1, 1)),
+                stick(right_down, Context::xbox(2, 1)),
+                stick(right_down, Context::xbox(5, 2)),
             ],
         };
         check_profile_controls(&mut sticks, &devices).unwrap();
         assert_eq!(sticks.mappings[1].label, "Xbox Right stick down");
         let mut layer_key = Profile {
-            mappings: vec![stick(4, xbox_context(2, 1))],
+            mappings: vec![stick(4, Context::xbox(2, 1))],
             ..sticks.clone()
         };
         assert!(check_profile_controls(&mut layer_key, &devices).is_err());
@@ -8774,6 +7442,7 @@ mod tests {
 #[cfg(test)]
 mod pack_tests {
     use super::*;
+    use crate::exchange::*;
     /// v7.9 ticket 42: this machine's GNOME shortcuts (testdata/gsettings-gnome-50.tsv).
     pub fn gnome_50(schema: &str, key: &str) -> Option<String> {
         include_str!("../../testdata/gsettings-gnome-50.tsv")
@@ -8797,7 +7466,7 @@ mod pack_tests {
                 let (mappings, _) =
                     starter_pack(pack, 3, &config, browser, "claude", &mut gnome_50).unwrap();
                 assert!(!mappings.is_empty(), "{name}");
-                assert!(mappings.iter().all(|m| m.context == xbox_context(3, 1)));
+                assert!(mappings.iter().all(|m| m.context == Context::xbox(3, 1)));
                 let (next, added, replaced) = install_pack(&config, &mappings).unwrap();
                 assert_eq!(added.len() + replaced.len(), mappings.len());
                 serialize_config(&next).unwrap();
@@ -8943,7 +7612,9 @@ mod symbol_tests {
             mappings: vec![talk(with_press(a, Press::Double))],
             ..super::Config::default()
         };
-        let error = super::serialize_config(&config).unwrap_err().to_string();
+        let error = crate::exchange::serialize_config(&config)
+            .unwrap_err()
+            .to_string();
         assert!(
             error.contains("Hold to talk can't be a double-tap"),
             "{error}"
@@ -8951,7 +7622,9 @@ mod symbol_tests {
         let mut shift = super::Mapping::new(a, "Shift", "tap").unwrap();
         shift.control = with_press(a, Press::Double);
         config.mappings = vec![talk(a), shift];
-        let error = super::serialize_config(&config).unwrap_err().to_string();
+        let error = crate::exchange::serialize_config(&config)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("holds its keys while pressed"), "{error}");
     }
 }

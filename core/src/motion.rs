@@ -489,8 +489,8 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::key::Key;
     use crate::{Detector, keyboard::Keyboard};
-    use evdev::KeyCode;
 
     fn knob(direction: i8, keys: &str) -> Mapping {
         let mut mapping = Mapping::new(
@@ -540,12 +540,12 @@ mod tests {
         assert_eq!(
             recorded,
             [
-                (KeyCode::KEY_LEFTCTRL, true),
-                (KeyCode::KEY_K, true),
-                (KeyCode::KEY_K, false),
-                (KeyCode::KEY_J, true),
-                (KeyCode::KEY_J, false),
-                (KeyCode::KEY_LEFTCTRL, false)
+                (Key::KEY_LEFTCTRL, true),
+                (Key::KEY_K, true),
+                (Key::KEY_K, false),
+                (Key::KEY_J, true),
+                (Key::KEY_J, false),
+                (Key::KEY_LEFTCTRL, false)
             ]
         );
         assert!(Detector::default().observe([0xb0, 70, 0]).is_none()); // no invented Note release
@@ -669,22 +669,22 @@ mod tests {
         assert_eq!(
             recorded,
             [
-                (KeyCode::KEY_LEFTSHIFT, true),
-                (KeyCode::KEY_K, true),
-                (KeyCode::KEY_K, false),
-                (KeyCode::KEY_K, true),
-                (KeyCode::KEY_K, false),
-                (KeyCode::KEY_J, true),
-                (KeyCode::KEY_J, false),
-                (KeyCode::KEY_LEFTCTRL, true),
-                (KeyCode::KEY_K, true),
-                (KeyCode::KEY_K, false),
-                (KeyCode::KEY_LEFTCTRL, false),
-                (KeyCode::KEY_LEFTSHIFT, false),
-                (KeyCode::KEY_LEFTSHIFT, true),
-                (KeyCode::KEY_K, true),
-                (KeyCode::KEY_K, false),
-                (KeyCode::KEY_LEFTSHIFT, false),
+                (Key::KEY_LEFTSHIFT, true),
+                (Key::KEY_K, true),
+                (Key::KEY_K, false),
+                (Key::KEY_K, true),
+                (Key::KEY_K, false),
+                (Key::KEY_J, true),
+                (Key::KEY_J, false),
+                (Key::KEY_LEFTCTRL, true),
+                (Key::KEY_K, true),
+                (Key::KEY_K, false),
+                (Key::KEY_LEFTCTRL, false),
+                (Key::KEY_LEFTSHIFT, false),
+                (Key::KEY_LEFTSHIFT, true),
+                (Key::KEY_K, true),
+                (Key::KEY_K, false),
+                (Key::KEY_LEFTSHIFT, false),
             ]
         );
         let mut limited = mappings[2].clone();
@@ -1007,7 +1007,7 @@ mod tests {
         feed(&mut motion, &mut keyboard, 0); // its press was before the transition
         feed(&mut motion, &mut keyboard, 127); // the first press after it fires
         feed(&mut motion, &mut keyboard, 0);
-        let shift = KeyCode::KEY_LEFTSHIFT;
+        let shift = Key::KEY_LEFTSHIFT;
         assert_eq!(
             recorded,
             [

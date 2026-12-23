@@ -1,7 +1,7 @@
 //! Xbox controllers over USB through gilrs (v7 ticket 07). Buttons become `Control`s with
 //! `Message::Button`, so the keyboard state machine, transitions and /configure treat them
-//! like pads. Their mappings live in `GAMEPAD_CONTEXT`, active alongside any MIDI context.
-use crate::mappings::{GAMEPAD_CONTEXT, Mapping};
+//! like pads. Their mappings live in `Context::Xbox`, active alongside any MIDI context.
+use crate::mappings::{Context, Mapping};
 use crate::{Control, Event, ReleaseType};
 use std::collections::HashSet;
 
@@ -666,7 +666,7 @@ pub fn default_layout() -> Vec<Mapping> {
     .map(|(button, keys)| {
         let control = control(button).expect("listed button");
         let mut mapping = Mapping::new(control, keys, "hold").expect("valid default");
-        mapping.context = GAMEPAD_CONTEXT;
+        mapping.context = Context::xbox(1, 1);
         mapping.label = control.label();
         mapping
     })
@@ -701,14 +701,14 @@ pub fn answer_defaults() -> Vec<Mapping> {
     let mut layer = keys.to_vec();
     layer.push(next);
     for m in &mut layer {
-        m.context = crate::mappings::ANSWER_CONTEXT;
+        m.context = crate::mappings::Context::Answer;
     }
     layer
 }
 /// v7.9 ticket 36: the answer layer in use: each saved answer-layer button replaces its
 /// default.
 pub fn answer_layer(saved: &[Mapping]) -> Vec<Mapping> {
-    let context = crate::mappings::ANSWER_CONTEXT;
+    let context = crate::mappings::Context::Answer;
     let saved = saved.iter().filter(|m| m.context == context);
     let mut layer = answer_defaults();
     layer.retain(|d| !saved.clone().any(|m| m.control == d.control));
@@ -879,7 +879,7 @@ pub fn layer(saved: &[Mapping], layer: u8) -> Vec<Mapping> {
 /// v7 ticket 115: a layer (v7.9 ticket 11: 1–8) of one Xbox program (1–8).
 pub fn layer_in(saved: &[Mapping], program: u8, layer: u8) -> Vec<Mapping> {
     if layer > 1 {
-        let context = crate::mappings::xbox_context(program, layer);
+        let context = crate::mappings::Context::xbox(program, layer);
         saved
             .iter()
             .filter(|m| m.context == context)
@@ -897,7 +897,7 @@ pub fn layout(saved: &[Mapping]) -> Vec<Mapping> {
 /// v7 ticket 115: an Xbox program's layer-1 layout; the built-in defaults apply in every
 /// program until a button is saved there.
 pub fn layout_in(saved: &[Mapping], program: u8) -> Vec<Mapping> {
-    let context = crate::mappings::xbox_context(program, 1);
+    let context = crate::mappings::Context::xbox(program, 1);
     let saved = saved
         .iter()
         .filter(|m| m.context == context)
@@ -3136,7 +3136,7 @@ const STAND_IN_NAME: &str = "Stand-in controller";
 
 /// v7.9 ticket 18, from ticket 17's probe (10 Dec 2026): Share is KEY_RECORD on the
 /// controller's gamepad device on USB (xpad, xone) and KEY_F12 on its own "… Keyboard" device
-/// over Bluetooth (xpadneo), with the key's name as Detect shows it.
+/// over Bluetooth (xpadneo), with the key's name as Detect shows it. Linux only: gate with the port.
 const SHARE_KEYS: [(evdev::KeyCode, &str); 2] = [
     (evdev::KeyCode::KEY_RECORD, "Record"),
     (evdev::KeyCode::KEY_F12, "F12"),
@@ -4384,7 +4384,7 @@ mod tests {
     /// It comes after every older id, so a saved control keeps its meaning.
     #[test]
     fn share_is_a_new_control_that_fires_its_mapping_and_older_ids_keep_their_meaning() {
-        use evdev::KeyCode;
+        use crate::key::Key;
         let share = Control::button(SHARE);
         assert_eq!(share.label(), "Xbox Share");
         assert_eq!(kind(SHARE), "Xbox button");
@@ -4396,7 +4396,7 @@ mod tests {
         assert_eq!(Gesture::of(SHARE), None);
         assert_eq!(stick_of(share), None);
         let mut saved = Mapping::new(share, "F3", "hold").unwrap();
-        saved.context = crate::mappings::xbox_context(1, 1);
+        saved.context = crate::mappings::Context::xbox(1, 1);
         let mut keyboard = crate::keyboard::Keyboard::new(&layout(&[saved])).unwrap();
         keyboard.resume();
         let sent = std::cell::RefCell::new(Vec::new());
@@ -4411,7 +4411,7 @@ mod tests {
         };
         assert_eq!(press, Event::Press(share));
         keyboard.observe(press, &mut emit).unwrap();
-        assert_eq!(*sent.borrow(), [(KeyCode::KEY_F3, true)]);
+        assert_eq!(*sent.borrow(), [(Key::KEY_F3, true)]);
         // A transition while held: the key is released, the queued release is drained and
         // Share's next press fires again.
         keyboard.clear(&mut emit).unwrap();
@@ -4426,10 +4426,10 @@ mod tests {
         assert_eq!(
             *sent.borrow(),
             [
-                (KeyCode::KEY_F3, true),
-                (KeyCode::KEY_F3, false),
-                (KeyCode::KEY_F3, true),
-                (KeyCode::KEY_F3, false),
+                (Key::KEY_F3, true),
+                (Key::KEY_F3, false),
+                (Key::KEY_F3, true),
+                (Key::KEY_F3, false),
             ]
         );
     }
@@ -4549,7 +4549,7 @@ mod tests {
     /// releases it, and the button fires again only on its next fresh press.
     #[test]
     fn xbox_buttons_drive_keys_and_a_transition_releases_them_without_replay() {
-        use evdev::KeyCode;
+        use crate::key::Key;
         use std::cell::RefCell;
         let mut keyboard = crate::keyboard::Keyboard::new(&layout(&[])).unwrap();
         let sent = RefCell::new(Vec::new());
@@ -4573,7 +4573,7 @@ mod tests {
         step(release, &mut down, &mut keyboard);
         assert_eq!(
             *sent.borrow(),
-            [(KeyCode::KEY_ENTER, true), (KeyCode::KEY_ENTER, false)]
+            [(Key::KEY_ENTER, true), (Key::KEY_ENTER, false)]
         );
         sent.borrow_mut().clear();
         step(press, &mut down, &mut keyboard);
@@ -4587,7 +4587,7 @@ mod tests {
         down.clear();
         assert_eq!(
             *sent.borrow(),
-            [(KeyCode::KEY_ENTER, true), (KeyCode::KEY_ENTER, false)]
+            [(Key::KEY_ENTER, true), (Key::KEY_ENTER, false)]
         );
         sent.borrow_mut().clear();
         step(release, &mut down, &mut keyboard);
@@ -4596,7 +4596,7 @@ mod tests {
             "a release from before the transition sends nothing"
         );
         step(press, &mut down, &mut keyboard);
-        assert_eq!(*sent.borrow(), [(KeyCode::KEY_ENTER, true)]);
+        assert_eq!(*sent.borrow(), [(Key::KEY_ENTER, true)]);
     }
 
     #[test]
@@ -4645,8 +4645,8 @@ mod tests {
 
     #[test]
     fn dual_trigger_holds_only_the_chosen_key_and_transition_releases_it() {
+        use crate::key::Key;
         use crate::keyboard::Keyboard;
-        use evdev::KeyCode;
         let rt = Control::button(7);
         let hard = Control { direction: 1, ..rt };
         let mut keyboard = Keyboard::new(&[
@@ -4676,7 +4676,7 @@ mod tests {
         keyboard.clear(&mut emit).unwrap();
         pull.cancel();
         assert!(pull.release(rt).is_empty());
-        assert_eq!(sent, [(KeyCode::KEY_B, true), (KeyCode::KEY_B, false)]);
+        assert_eq!(sent, [(Key::KEY_B, true), (Key::KEY_B, false)]);
     }
 
     /// v7.9 ticket 10: each Xbox program's own mouse stick. In Program 2 (none) the right
@@ -4975,7 +4975,7 @@ mod tests {
 
     #[test]
     fn holding_lb_switches_layers_as_a_transition() {
-        use evdev::KeyCode;
+        use crate::key::Key;
         use std::cell::RefCell;
         let a = control(gilrs::Button::South).unwrap();
         assert!(is_layer_key(
@@ -4991,7 +4991,7 @@ mod tests {
         let (lb, rb) = (Control::button(4), Control::button(5));
         assert!(is_layer_key(rb, &[5]) && !is_layer_key(lb, &[5]) && !is_reserved(lb, &[5]));
         let mut second = Mapping::new(a, "F7", "hold").unwrap();
-        second.context = crate::mappings::GAMEPAD_LAYER_2;
+        second.context = crate::mappings::Context::xbox(1, 2);
         let saved = [second];
         assert_eq!(layer(&saved, 2).len(), 1, "layer 2 has no defaults");
         let sent = RefCell::new(Vec::new());
@@ -5008,7 +5008,7 @@ mod tests {
         keyboard.resume();
         assert_eq!(
             *sent.borrow(),
-            [(KeyCode::KEY_ENTER, true), (KeyCode::KEY_ENTER, false)]
+            [(Key::KEY_ENTER, true), (Key::KEY_ENTER, false)]
         );
         sent.borrow_mut().clear();
         keyboard
@@ -5016,14 +5016,14 @@ mod tests {
             .unwrap();
         assert!(sent.borrow().is_empty());
         keyboard.observe(Event::Press(a), &mut emit).unwrap();
-        assert_eq!(*sent.borrow(), [(KeyCode::KEY_F7, true)]);
+        assert_eq!(*sent.borrow(), [(Key::KEY_F7, true)]);
     }
 
     /// v7.9 ticket 112: with no layer buttons, LB is an ordinary button: it fires its own
     /// layer 1 assignment and never enters a layer.
     #[test]
     fn with_no_layer_buttons_lb_fires_its_own_assignment() {
-        use evdev::KeyCode;
+        use crate::key::Key;
         use std::cell::RefCell;
         let lb = control(gilrs::Button::LeftTrigger).unwrap();
         let none: &[u8] = &[];
@@ -5031,7 +5031,7 @@ mod tests {
         assert!(!is_reserved(lb, none));
         assert_eq!(layer_holder(None, lb, true, none), None, "no layer entered");
         let mut m = Mapping::new(lb, "F3", "hold").unwrap();
-        m.context = crate::mappings::GAMEPAD_CONTEXT;
+        m.context = crate::mappings::Context::xbox(1, 1);
         let saved = [m];
         let sent = RefCell::new(Vec::new());
         let mut emit = |key, down| {
@@ -5044,10 +5044,7 @@ mod tests {
         keyboard
             .observe(Event::Release(lb, ReleaseType::ButtonUp), &mut emit)
             .unwrap();
-        assert_eq!(
-            *sent.borrow(),
-            [(KeyCode::KEY_F3, true), (KeyCode::KEY_F3, false)]
-        );
+        assert_eq!(*sent.borrow(), [(Key::KEY_F3, true), (Key::KEY_F3, false)]);
     }
 
     /// v7.9 ticket 11: layers 2 to 8 each select their own mappings; with two layer buttons
@@ -5055,7 +5052,7 @@ mod tests {
     /// it is pressed again); every layer change releases held keys.
     #[test]
     fn up_to_eight_layers_one_at_a_time() {
-        use evdev::KeyCode;
+        use crate::key::Key;
         use std::cell::RefCell;
         let a = control(gilrs::Button::South).unwrap();
         // LB layer 2, RB layer 3, LT layer 4 … D-pad up layer 8.
@@ -5065,7 +5062,7 @@ mod tests {
             .zip(keys)
             .map(|(n, key)| {
                 let mut m = Mapping::new(a, key, "hold").unwrap();
-                m.context = crate::mappings::xbox_context(3, n);
+                m.context = crate::mappings::Context::xbox(3, n);
                 m
             })
             .collect::<Vec<_>>();
@@ -5116,10 +5113,7 @@ mod tests {
         keyboard.pause(&mut emit).unwrap();
         keyboard.replace(&layer_in(&saved, 3, 8)).unwrap();
         keyboard.resume();
-        assert_eq!(
-            *sent.borrow(),
-            [(KeyCode::KEY_F3, true), (KeyCode::KEY_F3, false)]
-        );
+        assert_eq!(*sent.borrow(), [(Key::KEY_F3, true), (Key::KEY_F3, false)]);
         sent.borrow_mut().clear();
         keyboard
             .observe(Event::Release(a, ReleaseType::ButtonUp), &mut emit)
@@ -5131,7 +5125,7 @@ mod tests {
         keyboard.observe(Event::Press(a), &mut emit).unwrap();
         assert_eq!(
             *sent.borrow(),
-            [(KeyCode::KEY_F8, true)],
+            [(Key::KEY_F8, true)],
             "layer 8 on the next press"
         );
     }
@@ -5140,7 +5134,7 @@ mod tests {
     /// each fire once and release their own key.
     #[test]
     fn midi_pads_and_xbox_buttons_interleave_in_one_keyboard() {
-        use evdev::KeyCode;
+        use crate::key::Key;
         let pad = Control::from_note(10, 36).unwrap();
         let a = control(gilrs::Button::South).unwrap();
         let mut all = vec![Mapping::new(pad, "Shift", "hold").unwrap()];
@@ -5163,10 +5157,10 @@ mod tests {
         assert_eq!(
             sent,
             [
-                (KeyCode::KEY_LEFTSHIFT, true),
-                (KeyCode::KEY_ENTER, true),
-                (KeyCode::KEY_LEFTSHIFT, false),
-                (KeyCode::KEY_ENTER, false),
+                (Key::KEY_LEFTSHIFT, true),
+                (Key::KEY_ENTER, true),
+                (Key::KEY_LEFTSHIFT, false),
+                (Key::KEY_ENTER, false),
             ]
         );
     }
@@ -5449,7 +5443,7 @@ mod tests {
     /// the first press fires once.
     #[test]
     fn a_bluetooth_drop_releases_held_keys_and_the_first_press_after_reconnect_fires() {
-        use evdev::KeyCode;
+        use crate::key::Key;
         let mut keyboard = crate::keyboard::Keyboard::new(&layout(&[])).unwrap();
         let mut sent = Vec::new();
         let mut down = HashSet::new();
@@ -5477,10 +5471,7 @@ mod tests {
         };
         feed(a, &mut down, &mut keyboard, &mut sent);
         feed(Kind::Disconnected, &mut down, &mut keyboard, &mut sent);
-        assert_eq!(
-            sent,
-            [(KeyCode::KEY_ENTER, true), (KeyCode::KEY_ENTER, false)]
-        );
+        assert_eq!(sent, [(Key::KEY_ENTER, true), (Key::KEY_ENTER, false)]);
         assert!(down.is_empty());
         sent.clear();
         feed(up, &mut down, &mut keyboard, &mut sent);
@@ -5488,10 +5479,7 @@ mod tests {
         assert!(sent.is_empty(), "nothing replays: {sent:?}");
         feed(a, &mut down, &mut keyboard, &mut sent);
         feed(up, &mut down, &mut keyboard, &mut sent);
-        assert_eq!(
-            sent,
-            [(KeyCode::KEY_ENTER, true), (KeyCode::KEY_ENTER, false)]
-        );
+        assert_eq!(sent, [(Key::KEY_ENTER, true), (Key::KEY_ENTER, false)]);
     }
 
     /// v7 ticket 108: the controller's speaker and mic are found in `pw-dump` by their card;
@@ -6521,11 +6509,11 @@ mod tests {
         let enter = defaults.iter().find(|m| m.control == a).unwrap();
         assert_eq!(enter.keys, ["Enter"]);
         for m in &defaults {
-            assert_eq!(m.context, GAMEPAD_CONTEXT);
+            assert_eq!(m.context, Context::xbox(1, 1));
             m.validate().unwrap_or_else(|e| panic!("{}: {e}", m.label));
         }
         let mut mine = Mapping::new(a, "F5", "hold").unwrap();
-        mine.context = GAMEPAD_CONTEXT;
+        mine.context = Context::xbox(1, 1);
         let mixed = layout(&[mine.clone()]);
         assert_eq!(mixed.len(), defaults.len());
         assert_eq!(mixed.iter().find(|m| m.control == a).unwrap().keys, ["F5"]);
@@ -6764,7 +6752,7 @@ mod tests {
             .iter()
             .map(|g| {
                 let mut m = Mapping::new(g.control(1), "F1", "hold").unwrap();
-                m.context = GAMEPAD_CONTEXT;
+                m.context = Context::xbox(1, 1);
                 m
             })
             .collect::<Vec<_>>();
@@ -7248,20 +7236,19 @@ mod tests {
             ProgramStep::Swallow
         );
         // Program 1 keeps the contexts it always had; programs 2–8 have their own.
-        use crate::mappings::{GAMEPAD_CONTEXT, GAMEPAD_LAYER_2, xbox_context, xbox_program};
         assert_eq!(
-            (xbox_context(1, 1), xbox_context(1, 2)),
-            (GAMEPAD_CONTEXT, GAMEPAD_LAYER_2)
+            [Context::xbox(1, 1), Context::xbox(1, 2)].map(Context::number),
+            [239, 238]
         );
         for program in 1..=8 {
             for layer in 1..=8 {
                 assert_eq!(
-                    xbox_program(xbox_context(program, layer)),
+                    Context::xbox(program, layer).xbox_program(),
                     Some((program, layer))
                 );
             }
         }
-        assert_eq!(xbox_program(5), None);
+        assert_eq!(Context::akai(5).xbox_program(), None);
     }
 
     /// v7.8 ticket 24: Xbox tuning's strength and length are what a rumble plays (a long
@@ -7558,7 +7545,7 @@ mod tests {
     fn each_xbox_program_has_its_own_layout() {
         let a = control(gilrs::Button::South).unwrap();
         let mut f9 = Mapping::new(a, "F9", "hold").unwrap();
-        f9.context = crate::mappings::xbox_context(3, 1);
+        f9.context = crate::mappings::Context::xbox(3, 1);
         let saved = [f9];
         let keys = |program| {
             layout_in(&saved, program)
@@ -7573,7 +7560,7 @@ mod tests {
         assert!(
             layout_in(&saved, 2)
                 .iter()
-                .all(|m| m.context == crate::mappings::xbox_context(2, 1))
+                .all(|m| m.context == crate::mappings::Context::xbox(2, 1))
         );
     }
 }

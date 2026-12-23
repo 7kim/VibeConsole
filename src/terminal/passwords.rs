@@ -390,10 +390,10 @@ impl Terminal {
         &mut self,
         secret: &Secret,
         enter: bool,
-    ) -> Result<Vec<(bool, evdev::KeyCode)>> {
+    ) -> Result<Vec<(bool, vibeconsole_core::key::Key)>> {
         let mut strokes = layout(self)?.strokes(secret)?;
         if enter {
-            strokes.push((false, evdev::KeyCode::KEY_ENTER));
+            strokes.push((false, vibeconsole_core::key::Key::KEY_ENTER));
         }
         if self.suspended || !self.wanted_run || self.output.is_none() {
             return Err("keyboard output: paused".into());

@@ -3,8 +3,8 @@
 //! windows it may be typed into. Nothing here prints a password, its keys or its length.
 use crate::Result;
 use crate::actions::{Action, Step};
+use crate::key::Key;
 use crate::mappings::{self, Config};
-use evdev::KeyCode;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -41,7 +41,8 @@ impl std::fmt::Debug for Secret {
 
 /// A saved password as the config holds it: its name and the apps (desktop IDs) whose
 /// windows it may be typed into.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SavedPassword {
     pub name: String,
     pub apps: Vec<String>,
@@ -297,7 +298,7 @@ pub fn check_pin(store: &dyn Store, entered: &str, now: u64) -> Result<()> {
 /// if more are needed.
 pub struct Layout {
     name: String,
-    keys: Vec<(char, bool, KeyCode)>,
+    keys: Vec<(char, bool, Key)>,
 }
 impl Layout {
     /// `name` is the desktop's layout (`mappings::xkb_layout`); None: it couldn't be read.
@@ -306,7 +307,7 @@ impl Layout {
         let symbols = mappings::shift_symbols(name).ok_or_else(|| {
             format!("validation: unavailable: VibeConsole can't type passwords on the {name} keyboard layout yet")
         })?;
-        let mut keys = vec![(' ', false, KeyCode::KEY_SPACE)];
+        let mut keys = vec![(' ', false, Key::KEY_SPACE)];
         for c in 'a'..='z' {
             let at = match (name, c) {
                 ("de", 'y') => 'z',
@@ -321,8 +322,8 @@ impl Layout {
             keys.push((digit, false, code));
             keys.extend(symbol.chars().map(|s| (s, true, code)));
         }
-        use KeyCode as K;
-        let pairs: &[(char, char, KeyCode)] = match name {
+        use Key as K;
+        let pairs: &[(char, char, Key)] = match name {
             "us" => &[
                 ('-', '_', K::KEY_MINUS),
                 ('=', '+', K::KEY_EQUAL),
@@ -376,7 +377,7 @@ impl Layout {
         })
     }
     /// The keys that type `secret`, or an error that says only that it can't be typed.
-    pub fn strokes(&self, secret: &Secret) -> Result<Vec<(bool, KeyCode)>> {
+    pub fn strokes(&self, secret: &Secret) -> Result<Vec<(bool, Key)>> {
         (secret.0.chars())
             .map(|c| {
                 (self.keys.iter().find(|(k, _, _)| *k == c)).map(|&(_, shift, code)| (shift, code))
@@ -1032,11 +1033,11 @@ mod tests {
         let secret = Secret::new(TEST.into());
         assert_eq!(format!("{secret:?}"), "Secret(hidden)");
         let strokes = us().strokes(&secret).unwrap();
-        assert_eq!(strokes[0], (true, KeyCode::KEY_T));
-        assert_eq!(*strokes.last().unwrap(), (true, KeyCode::KEY_1));
+        assert_eq!(strokes[0], (true, Key::KEY_T));
+        assert_eq!(*strokes.last().unwrap(), (true, Key::KEY_1));
         let german = Layout::new(Some("de")).unwrap();
         let typed = german.strokes(&Secret::new("zY".into())).unwrap();
-        assert_eq!(typed, [(false, KeyCode::KEY_Y), (true, KeyCode::KEY_Z)]);
+        assert_eq!(typed, [(false, Key::KEY_Y), (true, Key::KEY_Z)]);
         // Every character has one key, and every key one character.
         for name in ["us", "gb", "de", "es", "it"] {
             let keys = Layout::new(Some(name)).unwrap().keys;

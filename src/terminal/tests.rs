@@ -128,7 +128,7 @@ fn unblock_config_saves(path: &Path) {
 /// The saved config as TSV records (v7.7 ticket 197: rebuilt from the JSON files, as
 /// `mappings.tsv` is no longer written), for tests that look for a record.
 fn saved_text(path: &Path) -> String {
-    mappings::serialize_config(&mappings::load_config(path).unwrap()).unwrap()
+    vibeconsole_core::exchange::serialize_config(&mappings::load_config(path).unwrap()).unwrap()
 }
 /// Make the next save fail: every config file's staging path is a folder (a leftover
 /// staging file is cleared, so it no longer blocks).
@@ -186,10 +186,10 @@ fn service_follows_verified_programs_and_leaves_unmatched_or_piano_inactive() {
     };
     assert!(!ui.feedback_allowed);
     ui.observe_program(observation(Some(0))).unwrap();
-    assert_eq!(ui.context, 0);
+    assert_eq!(ui.context, mappings::Context::akai(0));
     assert!(ui.context_verified && ui.feedback_allowed && ui.wanted_run);
     ui.observe_program(observation(Some(2))).unwrap();
-    assert_eq!(ui.context, 2);
+    assert_eq!(ui.context, mappings::Context::akai(2));
     assert!(
         ui.notice
             .contains("Detected Program 3 — Prompts from current hardware")
@@ -203,7 +203,7 @@ fn service_follows_verified_programs_and_leaves_unmatched_or_piano_inactive() {
     );
 
     let mut piano = Mapping::new(Control::note(1, 60).unwrap(), "Shift", "hold").unwrap();
-    piano.context = 1;
+    piano.context = mappings::Context::akai(1);
     piano.input = mappings::Input::Piano;
     mappings::save(&path, &[piano]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
@@ -287,7 +287,7 @@ struct Script {
     journal: Vec<String>,
     /// Connected other MIDI devices and the session's context (v7 ticket 06).
     midi_devices: Vec<String>,
-    context: u8,
+    context: mappings::Context,
     /// Installed apps offered by the app list, when set (v7 ticket 12).
     apps: Vec<(String, String)>,
     /// Orca's agent terminals (v7 ticket 15).
@@ -322,7 +322,7 @@ struct Script {
     paused: bool,
     runs: usize,
     /// The verified program, when a test needs its pad and knob table (v7 ticket 45).
-    program: Option<(u8, crate::feedback::Payload)>,
+    program: Option<(crate::mappings::Context, crate::feedback::Payload)>,
     /// An Xbox controller is connected (v7 ticket 111).
     xbox: bool,
     /// v7.7 ticket 267: the Xbox program in use (0: Program 1).
@@ -456,10 +456,10 @@ impl Devices for Script {
     fn xbox_program(&self) -> u8 {
         self.xbox_program.max(1)
     }
-    fn context(&self) -> u8 {
+    fn context(&self) -> mappings::Context {
         self.context
     }
-    fn program(&self) -> Option<(u8, crate::feedback::Payload)> {
+    fn program(&self) -> Option<(crate::mappings::Context, crate::feedback::Payload)> {
         self.program
     }
     fn light_test(&mut self, state: Option<AgentState>) -> Result<Option<Vec<String>>> {
@@ -716,7 +716,7 @@ fn detected_hardware_context_overrides_old_context_preserves_pause_and_refuses_a
     mappings::save(&path, &[]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     ui.at_menu = true;
-    ui.context = 2; // last used program was 3; hardware now has Program 1
+    ui.context = mappings::Context::akai(2); // last used program was 3; hardware now has Program 1
     ui.context_verified = false;
     ui.wanted_run = true;
     let observation = |context| crate::feedback::ProgramObservation::Detected {
@@ -725,12 +725,12 @@ fn detected_hardware_context_overrides_old_context_preserves_pause_and_refuses_a
         names: (1..=8).map(|i| format!("Program {i}")).collect(),
     };
     ui.observe_program(observation(Some(0))).unwrap();
-    assert_eq!(ui.context, 0);
+    assert_eq!(ui.context, mappings::Context::akai(0));
     assert!(ui.context_verified && ui.wanted_run && !ui.suspended);
     assert!(ui.output.is_none()); // no mappings means no virtual keyboard needed
     ui.pause(PauseCause::PauseCommand).unwrap();
     ui.observe_program(observation(Some(2))).unwrap();
-    assert_eq!(ui.context, 2);
+    assert_eq!(ui.context, mappings::Context::akai(2));
     assert!(ui.context_verified && !ui.wanted_run && ui.suspended);
     ui.observe_program(observation(None)).unwrap();
     assert!(!ui.context_verified && !ui.feedback_allowed);
@@ -802,25 +802,33 @@ fn pad_label_picker_prevents_duplicate_save_and_keeps_programs_separate() {
     let path = dir.join("mappings.tsv");
     let pad = Control::note(1, 22).unwrap();
     let mut saved = Mapping::new(Control::note(1, 21).unwrap(), "Shift", "hold").unwrap();
-    saved.context = 1;
+    saved.context = mappings::Context::akai(1);
     saved.label = "Bank A Pad 1".into();
     let mut other_program = saved.clone();
-    other_program.context = 0;
+    other_program.context = mappings::Context::akai(0);
     other_program.label = "Bank B Pad 1".into();
     let mut current = vec![other_program, saved.clone()];
     mappings::save(&path, &current).unwrap();
     let before = config_folder(&path);
     let mut candidate = Mapping::new(pad, "Shift", "toggle").unwrap();
-    candidate.context = 1;
+    candidate.context = mappings::Context::akai(1);
     candidate.label = saved.label.clone();
-    let error = commit(&path, &mut current, pad, 1, Some(candidate.clone()), None).unwrap_err();
+    let error = commit(
+        &path,
+        &mut current,
+        pad,
+        mappings::Context::akai(1),
+        Some(candidate.clone()),
+        None,
+    )
+    .unwrap_err();
     assert!(
         error
             .to_string()
             .contains("duplicate physical label in context")
     );
     assert_unchanged(&config_folder(&path), &before, "the config folder");
-    let labels = pad_labels(pad, &current, 1);
+    let labels = pad_labels(pad, &current, mappings::Context::akai(1));
     assert!(
         !labels.contains(&saved.label),
         "picker offers a label that fails on save"
@@ -834,12 +842,20 @@ fn pad_label_picker_prevents_duplicate_save_and_keeps_programs_separate() {
         .unwrap()
         .unwrap()]
     .clone();
-    commit(&path, &mut current, pad, 1, Some(candidate), None).unwrap();
+    commit(
+        &path,
+        &mut current,
+        pad,
+        mappings::Context::akai(1),
+        Some(candidate),
+        None,
+    )
+    .unwrap();
     assert_eq!(mappings::load(&path).unwrap(), current);
     assert!(current.contains(&saved));
-    assert!(pad_labels(saved.control, &current, 1).contains(&saved.label));
+    assert!(pad_labels(saved.control, &current, mappings::Context::akai(1)).contains(&saved.label));
     let original = Control::from_note(10, 36).unwrap();
-    let labels = pad_labels(original, &[], 0);
+    let labels = pad_labels(original, &[], mappings::Context::akai(0));
     assert_eq!(
         labels
             .iter()
@@ -980,7 +996,7 @@ fn detect_runs_no_mapped_xbox_action() {
 }
 
 /// Stored Program 2 of the recorded MPK Mini MK3 (testdata), as a verified program.
-fn recorded_program() -> (u8, crate::feedback::Payload) {
+fn recorded_program() -> (crate::mappings::Context, crate::feedback::Payload) {
     let capture = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/testdata/mpk-mini3-programs.hex"
@@ -994,7 +1010,7 @@ fn recorded_program() -> (u8, crate::feedback::Payload) {
         .split_whitespace()
         .map(|b| u8::from_str_radix(b, 16).unwrap())
         .collect::<Vec<_>>();
-    (1, bytes.try_into().unwrap())
+    (mappings::Context::akai(1), bytes.try_into().unwrap())
 }
 
 /// v7.9 ticket 12: Select keys › Letters offers A–Z as Shift+letter after a–z, and
@@ -1335,7 +1351,7 @@ fn the_coding_pack_installs_for_a_chosen_agent_into_a_chosen_program() {
 }
 fn in_pack_of(config: &mappings::Config, label: &str) -> Mapping {
     (config.mappings.iter())
-        .find(|m| m.context == mappings::xbox_context(3, 1) && m.control.label() == label)
+        .find(|m| m.context == mappings::Context::xbox(3, 1) && m.control.label() == label)
         .unwrap_or_else(|| panic!("{label}: {:?}", config.mappings))
         .clone()
 }
@@ -1523,8 +1539,8 @@ fn learning_a_button_offers_its_hold_and_double_tap_and_tuning_sets_the_times() 
     assert_eq!(
         controls,
         [
-            (with_press(a, Press::Hold), mappings::GAMEPAD_CONTEXT),
-            (with_press(a, Press::Double), mappings::GAMEPAD_CONTEXT)
+            (with_press(a, Press::Hold), mappings::Context::xbox(1, 1)),
+            (with_press(a, Press::Double), mappings::Context::xbox(1, 1))
         ]
     );
     assert_eq!(saved[0].label, "Xbox A hold");
@@ -1600,7 +1616,7 @@ fn the_xbox_button_is_learned_and_restoring_its_defaults_clears_it() {
         (config.mappings.iter())
             .map(|m| (m.control, m.context))
             .collect::<Vec<_>>(),
-        [(xbox, mappings::GAMEPAD_CONTEXT)],
+        [(xbox, mappings::Context::xbox(1, 1))],
         "saved for the Xbox button"
     );
     let mut in_profile = config.mappings[0].clone();
@@ -1697,7 +1713,7 @@ fn learn_pages_switch_to_the_kind_you_press() {
     keys.extend(finish);
     let (saved, screens) = run(keys, vec![Control::button(3)], vec![]);
     assert!(screens.contains("Which layer is Xbox Y on?"), "{screens}");
-    assert_eq!(saved[0].context, mappings::GAMEPAD_CONTEXT);
+    assert_eq!(saved[0].context, mappings::Context::xbox(1, 1));
 
     // "Learn an Xbox button", then an Akai pad: saved as that pad in the program.
     let mut keys = shortcut(vec![Down, Down, Down, Down, Enter]);
@@ -1759,7 +1775,7 @@ fn learn_pages_switch_to_the_kind_you_press() {
     let mut keys = shortcut(vec![Down, Down, Down, Down, Enter, Down, Enter]); // …, layer 2
     keys.extend(finish);
     let (saved, _) = run(keys, vec![Control::button(2)], vec![]);
-    assert_eq!(saved[0].context, mappings::GAMEPAD_LAYER_2);
+    assert_eq!(saved[0].context, mappings::Context::xbox(1, 2));
 
     // A CC that is neither a knob of this program nor the joystick is refused by name.
     let stray = Control { id: 64, ..knob };
@@ -1788,7 +1804,7 @@ fn detection_splits_banks_by_verified_program_and_falls_back_to_unidentified() {
     let payload = payload.split_whitespace();
     let payload = payload.map(|b| u8::from_str_radix(b, 16).unwrap());
     ui.program_snapshot = Some(payload.collect::<Vec<_>>().try_into().unwrap());
-    ui.context = 1;
+    ui.context = mappings::Context::akai(1);
     for packet in [[0x90, 29, 100], [0x90, 60, 100]] {
         let event = ui.detector.observe(packet);
         ui.observe_light(event.as_ref(), Instant::now());
@@ -1840,7 +1856,7 @@ fn detection_splits_banks_by_verified_program_and_falls_back_to_unidentified() {
 #[test]
 fn header_shows_default_program_names_without_the_mpk() {
     let mut ui = Terminal::open_mode(Path::new("/unused-vibeconsole-program-names"), true).unwrap();
-    ui.context = 2;
+    ui.context = mappings::Context::akai(2);
     let frame = ui.screen("").render(120, 40, false);
     assert!(frame.contains("Program 3 (") && !frame.contains("unavailable"));
     ui.program_names = (1..=8).map(|n| format!("Program {n} — Stale")).collect();
@@ -1893,7 +1909,7 @@ fn switching_the_xbox_program_loads_its_buttons() {
     let path = dir.join("mappings.tsv");
     let a = Control::button(0);
     let mut third = Mapping::new(a, "F9", "hold").unwrap();
-    third.context = mappings::xbox_context(3, 1);
+    third.context = mappings::Context::xbox(3, 1);
     let mut config = mappings::Config {
         mappings: vec![third],
         ..mappings::Config::default()
@@ -2139,7 +2155,7 @@ fn detect_says_how_to_unlock_the_profile() {
 }
 fn guide_on(layer: u8) -> Mapping {
     let mut m = Mapping::new(Control::button(10), "F6", "tap").unwrap();
-    m.context = mappings::xbox_context(1, layer);
+    m.context = mappings::Context::xbox(1, layer);
     m
 }
 /// v7.9 ticket 31: the Xbox button's hold, the only assignment that turns its lock off.
@@ -2336,7 +2352,7 @@ fn xbox_button_restores_its_default_from_edit_and_remove() {
     let mut current = [1, 2]
         .map(|program| {
             let mut m = Mapping::new(guide, "F5", "tap").unwrap();
-            m.context = mappings::xbox_context(program, 1);
+            m.context = mappings::Context::xbox(program, 1);
             m
         })
         .to_vec();
@@ -2345,7 +2361,7 @@ fn xbox_button_restores_its_default_from_edit_and_remove() {
     let programs = |path: &Path| {
         (mappings::load(path).unwrap().iter())
             .filter(|m| m.control == guide)
-            .map(|m| mappings::xbox_program(m.context).unwrap().0)
+            .map(|m| m.context.xbox_program().unwrap().0)
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>()
@@ -2388,7 +2404,7 @@ fn xbox_button_restores_its_default_from_edit_and_remove() {
     let mut config = mappings::load_config(&path).unwrap();
     let override_in = |control, program| {
         let mut m = Mapping::new(control, "F6", "tap").unwrap();
-        m.context = mappings::xbox_context(program, 1);
+        m.context = mappings::Context::xbox(program, 1);
         m
     };
     config.profiles.push(mappings::Profile {
@@ -2457,7 +2473,7 @@ fn profile_xbox_button_names_the_defaults_assignment_coming_back() {
     let path = dir.0.join("mappings.tsv");
     let guide = |key: &str| {
         let mut m = Mapping::new(Control::button(10), key, "tap").unwrap();
-        m.context = mappings::xbox_context(1, 1);
+        m.context = mappings::Context::xbox(1, 1);
         m
     };
     let mut config = mappings::Config {
@@ -2571,7 +2587,7 @@ fn profile_xbox_button_row_marks_risky_and_invalid() {
     let path = dir.join("mappings.tsv");
     let guide = |key: &str| {
         let mut m = Mapping::new(Control::button(10), key, "tap").unwrap();
-        m.context = mappings::xbox_context(1, 1);
+        m.context = mappings::Context::xbox(1, 1);
         m
     };
     let rows = |default: Mapping| {
@@ -2617,7 +2633,7 @@ fn profile_xbox_button_row_marks_risky_and_invalid() {
     };
     let mut prompt =
         Mapping::new_action(Control::button(10), mappings::Input::Pad, action).unwrap();
-    prompt.context = mappings::xbox_context(1, 1);
+    prompt.context = mappings::Context::xbox(1, 1);
     for screens in rows(prompt) {
         assert!(
             screens.contains("Use the Default's Xbox button [INVALID: agent removed] (Prompt"),
@@ -2641,7 +2657,7 @@ fn xbox_defaults_change_and_reset_in_the_program_in_use() {
     mappings::save(&path, &[]).unwrap();
     let mut current = Vec::new();
     let (a, b) = (Control::button(0), Control::button(1));
-    let program2 = mappings::xbox_context(2, 1);
+    let program2 = mappings::Context::xbox(2, 1);
     let does = |saved: &[Mapping], program, control| {
         crate::gamepad::layout_in(saved, program)
             .into_iter()
@@ -2775,7 +2791,7 @@ fn xbox_defaults_listed_without_a_controller() {
     assert!(pad.is_some() && a.is_some() && pad < a, "{list}");
     // MIDI and an Xbox assignment saved: the defaults count beside it.
     let mut y = Mapping::new(Control::button(3), "Space", "tap").unwrap();
-    y.context = mappings::xbox_context(1, 1);
+    y.context = mappings::Context::xbox(1, 1);
     current = vec![midi, y];
     mappings::save(&path, &current).unwrap();
     ui.screens.clear();
@@ -2920,7 +2936,7 @@ fn sound_combo_renamed_everywhere_and_deleted_in_use() {
             Action::SoundCombo(name.into()),
         )
         .unwrap();
-        button.context = mappings::xbox_context(1, 1);
+        button.context = mappings::Context::xbox(1, 1);
         (pad.unwrap(), button)
     };
     let mut config = mappings::load_config(&path).unwrap();
@@ -3137,7 +3153,7 @@ fn sound_combo_edited_in_place_or_left_as_it_was() {
     let pad = Mapping::new_action(pad, mappings::Input::Pad, headset.clone()).unwrap();
     let mut button =
         Mapping::new_action(Control::button(0), mappings::Input::Pad, headset.clone()).unwrap();
-    button.context = mappings::xbox_context(1, 1);
+    button.context = mappings::Context::xbox(1, 1);
     let config = mappings::Config {
         sound_combos: vec![hyperx.clone(), gone.clone()],
         mappings: vec![pad.clone(), button],
@@ -3381,7 +3397,7 @@ fn layer_buttons_are_picked_in_xbox_tuning() {
     // Y's hold assignment can't become a layer tap: refused, naming where.
     let mut config = mappings::load_config(&path).unwrap();
     let mut y = Mapping::new(Control::button(3), "F9", "hold").unwrap();
-    y.context = mappings::GAMEPAD_CONTEXT;
+    y.context = mappings::Context::xbox(1, 1);
     config.mappings.push(y);
     mappings::save_config(&path, &config).unwrap();
     let before = config_folder(&path);
@@ -3511,7 +3527,7 @@ fn three_layers(name: &str) -> (std::path::PathBuf, std::path::PathBuf, usize) {
 }
 fn on_layer(button: u8, key: &str, layer: u8) -> Mapping {
     let mut m = Mapping::new(Control::button(button), key, "tap").unwrap();
-    m.context = mappings::xbox_context(1, layer);
+    m.context = mappings::Context::xbox(1, layer);
     m
 }
 /// Each saved Xbox assignment as (layer, key), sorted: Default's, then the profile's.
@@ -3520,12 +3536,7 @@ fn placed(path: &Path) -> (Placed, Placed) {
     let config = mappings::load_config(path).unwrap();
     let place = |ms: &[Mapping]| {
         let mut v = (ms.iter())
-            .map(|m| {
-                (
-                    mappings::xbox_program(m.context).unwrap().1,
-                    m.keys.join("+"),
-                )
-            })
+            .map(|m| (m.context.xbox_program().unwrap().1, m.keys.join("+")))
             .collect::<Vec<_>>();
         v.sort();
         v
@@ -3560,7 +3571,7 @@ fn removing_layer_3_of_4_moves_its_assignments_and_layer_4_moves_down() {
         crate::actions::Action::Nothing,
     )
     .unwrap();
-    silent.context = mappings::xbox_context(1, 3);
+    silent.context = mappings::Context::xbox(1, 3);
     let silent_name = silent.name(None);
     config.profiles[0].mappings.push(silent);
     mappings::save_config(&path, &config).unwrap();
@@ -3897,7 +3908,13 @@ fn program_select_lists_both_devices_by_name() {
         keys: [Down, Down, Enter].into(),
         ..Default::default()
     };
-    let picked = program_select(&mut ui, &akai, &xbox, Picked::Akai(0)).unwrap();
+    let picked = program_select(
+        &mut ui,
+        &akai,
+        &xbox,
+        Picked::Akai(mappings::Context::akai(0)),
+    )
+    .unwrap();
     let screen = ui.screens.last().unwrap();
     for row in [
         "TradingView · Akai",
@@ -3922,9 +3939,15 @@ fn program_select_lists_both_devices_by_name() {
         keys: [Down, Enter].into(),
         ..Default::default()
     };
-    let picked = program_select(&mut ui, &akai, &[], Picked::Akai(0)).unwrap();
+    let picked = program_select(
+        &mut ui,
+        &akai,
+        &[],
+        Picked::Akai(mappings::Context::akai(0)),
+    )
+    .unwrap();
     assert!(!ui.screens.last().unwrap().contains("Apps"));
-    assert_eq!(picked, Some(Picked::Akai(1)));
+    assert_eq!(picked, Some(Picked::Akai(mappings::Context::akai(1))));
 }
 
 /// v7.8 ticket 52: names that arrive while the picker is open replace its Akai rows'
@@ -3942,7 +3965,13 @@ fn program_select_shows_late_akai_names_on_the_same_row() {
         late_names: Some(late),
         ..Default::default()
     };
-    let picked = program_select(&mut ui, &defaults, &xbox, Picked::Akai(2)).unwrap();
+    let picked = program_select(
+        &mut ui,
+        &defaults,
+        &xbox,
+        Picked::Akai(mappings::Context::akai(2)),
+    )
+    .unwrap();
     assert!(
         ui.screens[0].contains("> Program 3 · Akai"),
         "{}",
@@ -3954,7 +3983,7 @@ fn program_select_shows_late_akai_names_on_the_same_row() {
         screen.contains("Late 1 · Akai") && screen.contains("Apps · Xbox"),
         "{screen}"
     );
-    assert_eq!(picked, Some(Picked::Akai(3)));
+    assert_eq!(picked, Some(Picked::Akai(mappings::Context::akai(3))));
 }
 /// v7.8 ticket 52: the watcher's first scan finishing while a command's menu is open
 /// gives its names at once; the program itself is adopted only back at Commands.
@@ -4086,14 +4115,14 @@ fn xbox_assignments_are_listed_per_program() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mappings.tsv");
     let pad = Mapping::new(Control::from_note(10, 36).unwrap(), "F1", "hold").unwrap();
-    let in_context = |id: u8, keys: &str, context: u8| {
+    let in_context = |id: u8, keys: &str, context: mappings::Context| {
         let mut m = Mapping::new(Control::button(id), keys, "hold").unwrap();
         m.context = context;
         m
     };
-    let x = in_context(2, "F8", mappings::GAMEPAD_CONTEXT);
-    let b = in_context(1, "F9", mappings::xbox_context(2, 1));
-    let y = in_context(3, "F10", mappings::xbox_context(2, 2));
+    let x = in_context(2, "F8", mappings::Context::xbox(1, 1));
+    let b = in_context(1, "F9", mappings::Context::xbox(2, 1));
+    let y = in_context(3, "F10", mappings::Context::xbox(2, 2));
     let mut config = mappings::Config {
         mappings: vec![pad, x, b, y],
         ..mappings::Config::default()
@@ -4155,7 +4184,7 @@ fn every_ask_names_the_programs_in_use() {
     let mut config = mappings::Config::default();
     config.xbox_names[4] = "Browser".into();
     let mut b = Mapping::new(Control::button(1), "Ctrl+W", "hold").unwrap();
-    b.context = mappings::xbox_context(5, 1);
+    b.context = mappings::Context::xbox(5, 1);
     config.mappings = vec![b];
     mappings::save_config(&path, &config).unwrap();
     let mut keys = typed("Which Xbox program is for browsing?");
@@ -4263,7 +4292,7 @@ fn edit_and_remove_use_saved_recency_without_losing_their_target() {
             &path,
             &mut current,
             control,
-            mappings::GAMEPAD_CONTEXT,
+            mappings::Context::xbox(1, 1),
             Some(replacement),
             None,
         )
@@ -4371,7 +4400,9 @@ fn running_intent_survives_menu_suspension_but_explicit_pause_stays_paused() {
     ui.run_mode(&[], false).unwrap();
     assert!(ui.wanted_run);
     assert_eq!(
-        (0..8).map(mappings::program_label).collect::<Vec<_>>(),
+        (0..8)
+            .map(|slot| mappings::program_label(mappings::Context::akai(slot)))
+            .collect::<Vec<_>>(),
         (1..=8).map(|n| format!("Program {n}")).collect::<Vec<_>>()
     );
     assert!(ui.output.is_none() && ui.input.is_none() && ui.controller.is_none());
@@ -4534,7 +4565,7 @@ fn feedback_menus_couple_active_tempo_allow_stored_idle_and_select_relative_octa
 #[test]
 fn recording_saves_typed_chords_on_idle_or_two_enters() {
     use crate::actions::{Action, Step};
-    use evdev::KeyCode;
+    use vibeconsole_core::key::Key as K;
     let now = Instant::now();
     let keys = |names: &[&str]| Step::Keys(names.iter().map(|name| (*name).into()).collect());
     let expected = vec![keys(&["Shift", "T"]), keys(&["Shift", "H"]), keys(&["E"])];
@@ -4543,15 +4574,15 @@ fn recording_saves_typed_chords_on_idle_or_two_enters() {
         let mut ui = Script::default();
         let mut shown = 0;
         for (key, value) in [
-            (KeyCode::KEY_LEFTSHIFT, 1),
-            (KeyCode::KEY_T, 1),
-            (KeyCode::KEY_H, 1),
-            (KeyCode::KEY_H, 2),
-            (KeyCode::KEY_T, 0),
-            (KeyCode::KEY_H, 0),
-            (KeyCode::KEY_LEFTSHIFT, 0),
-            (KeyCode::KEY_E, 1),
-            (KeyCode::KEY_E, 0),
+            (K::KEY_LEFTSHIFT, 1),
+            (K::KEY_T, 1),
+            (K::KEY_H, 1),
+            (K::KEY_H, 2),
+            (K::KEY_T, 0),
+            (K::KEY_H, 0),
+            (K::KEY_LEFTSHIFT, 0),
+            (K::KEY_E, 1),
+            (K::KEY_E, 0),
         ] {
             assert!(typing.event(0, key, value, now).unwrap().is_none());
             let preview = typing.preview();
@@ -4567,19 +4598,14 @@ fn recording_saves_typed_chords_on_idle_or_two_enters() {
         }
         let steps = if enter_twice {
             for value in [1, 2, 0, 1] {
-                assert!(
-                    typing
-                        .event(0, KeyCode::KEY_ENTER, value, now)
-                        .unwrap()
-                        .is_none()
-                );
+                assert!(typing.event(0, K::KEY_ENTER, value, now).unwrap().is_none());
                 assert_eq!(
                     typing.preview(),
                     expected,
                     "Enter is pending or confirms stop"
                 );
             }
-            typing.event(0, KeyCode::KEY_ENTER, 0, now).unwrap()
+            typing.event(0, K::KEY_ENTER, 0, now).unwrap()
         } else {
             assert!(
                 typing
@@ -4968,7 +4994,7 @@ fn tab_contents_empty_rows_primary_danger_and_xbox_programs() {
     assert!(
         recorded
             .iter()
-            .any(|(key, down)| *key == evdev::KeyCode::KEY_LEFTSHIFT && !down),
+            .any(|(key, down)| *key == vibeconsole_core::key::Key::KEY_LEFTSHIFT && !down),
         "the switch released the held key"
     );
     let play = ui.script.take().unwrap();
@@ -5087,7 +5113,7 @@ fn recommendations_review_save_and_not_now() {
     let file = |name: &str, apps: Vec<String>, m: Mapping| {
         format!(
             "```\n{}```\n",
-            mappings::export_profile(&mappings::Profile {
+            vibeconsole_core::exchange::export_profile(&mappings::Profile {
                 name: name.into(),
                 apps,
                 mappings: vec![m],
@@ -5151,7 +5177,9 @@ fn recommendations_review_save_and_not_now() {
     );
     let config = mappings::load_config(&path).unwrap();
     assert!(config.profile("Firefox").is_some(), "the profile is saved");
-    assert!(mappings::default_on(&config, mappings::GAMEPAD_CONTEXT, Control::button(0)).is_none());
+    assert!(
+        mappings::default_on(&config, mappings::Context::xbox(1, 1), Control::button(0)).is_none()
+    );
     // Kept between visits; the hidden and saved ones stay hidden; R asks again.
     let (screens, asked) = run(vec![Character(b'r'), Escape]);
     assert_eq!(asked.len(), 1);
@@ -5172,7 +5200,8 @@ fn recommendations_review_save_and_not_now() {
     // v7.7 ticket 268: A's built-in default (Enter) asks Replace? first.
     run(vec![Enter, Down, Enter, Down, Enter, Escape]);
     let config = mappings::load_config(&path).unwrap();
-    let a = mappings::default_on(&config, mappings::GAMEPAD_CONTEXT, Control::button(0)).unwrap();
+    let a =
+        mappings::default_on(&config, mappings::Context::xbox(1, 1), Control::button(0)).unwrap();
     assert_eq!(a.keys.join("+"), "Ctrl+T");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -5195,7 +5224,7 @@ fn recommendations_know_the_built_in_xbox_defaults() {
     crate::usage::flush(&usage, crate::usage::today(), &day).unwrap();
     let reply = format!(
         "recommendation\tPut Ctrl+T on Xbox A\tYou press A often\n```\n{}```\n",
-        mappings::export_profile(&mappings::Profile {
+        vibeconsole_core::exchange::export_profile(&mappings::Profile {
             name: "AI".into(),
             apps: vec![],
             mappings: vec![Mapping::new(Control::button(0), "Ctrl+T", "hold").unwrap()],
@@ -5227,7 +5256,8 @@ fn recommendations_know_the_built_in_xbox_defaults() {
     );
     assert!(!screens.contains("Xbox A: Ctrl+T (was empty)"), "{screens}");
     let config = mappings::load_config(&path).unwrap();
-    let a = mappings::default_on(&config, mappings::GAMEPAD_CONTEXT, Control::button(0)).unwrap();
+    let a =
+        mappings::default_on(&config, mappings::Context::xbox(1, 1), Control::button(0)).unwrap();
     assert_eq!(a.keys.join("+"), "Ctrl+T");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -5251,7 +5281,7 @@ fn recommendations_apply_all_in_one_save() {
     let file = |name: &str, apps: Vec<String>, m: Mapping| {
         format!(
             "```\n{}```\n",
-            mappings::export_profile(&mappings::Profile {
+            vibeconsole_core::exchange::export_profile(&mappings::Profile {
                 name: name.into(),
                 apps,
                 mappings: vec![m],
@@ -5261,7 +5291,7 @@ fn recommendations_apply_all_in_one_save() {
     };
     let right_down = Control::button(crate::gamepad::STICK_BASE + 5);
     let mut browser = Mapping::new(Control::button(0), "Ctrl+T", "hold").unwrap();
-    browser.context = mappings::xbox_context(5, 1);
+    browser.context = mappings::Context::xbox(5, 1);
     let command = Mapping::new_action(
         Control::button(2),
         mappings::Input::Pad,
@@ -5323,13 +5353,15 @@ fn recommendations_apply_all_in_one_save() {
     // Save all: one save holds every change; the applied ones leave the list.
     let screens = run(vec![Character(b'a'), Down, Enter, Escape]);
     let config = mappings::load_config(&path).unwrap();
-    let stick = mappings::default_on(&config, mappings::GAMEPAD_CONTEXT, right_down).unwrap();
+    let stick = mappings::default_on(&config, mappings::Context::xbox(1, 1), right_down).unwrap();
     assert_eq!(stick.keys.join("+"), "PageDown");
     let tab =
-        mappings::default_on(&config, mappings::xbox_context(5, 1), Control::button(0)).unwrap();
+        mappings::default_on(&config, mappings::Context::xbox(5, 1), Control::button(0)).unwrap();
     assert_eq!(tab.keys.join("+"), "Ctrl+T");
     assert!(config.profile("Firefox").is_some());
-    assert!(mappings::default_on(&config, mappings::GAMEPAD_CONTEXT, Control::button(2)).is_none());
+    assert!(
+        mappings::default_on(&config, mappings::Context::xbox(1, 1), Control::button(2)).is_none()
+    );
     let last = screens
         .iter()
         .rev()
@@ -5576,7 +5608,7 @@ fn every_ask_carries_its_own_skill_for_every_agent() {
     }
     // The largest: the biggest skill with a mappings request for both devices.
     let config = mappings::Config::default();
-    let devices = mappings::profile_devices(&config, 0, None);
+    let devices = mappings::profile_devices(&config, mappings::Context::akai(0), None);
     let request = mappings::mappings_request("", &devices, &config).unwrap();
     let biggest = kinds
         .iter()
@@ -5587,7 +5619,7 @@ fn every_ask_carries_its_own_skill_for_every_agent() {
     // A review says the skill went with it.
     let reply = format!(
         "```\n{}```\n",
-        mappings::export_profile(&mappings::Profile {
+        vibeconsole_core::exchange::export_profile(&mappings::Profile {
             name: "AI".into(),
             apps: vec![],
             mappings: vec![Mapping::new(Control::button(6), "Ctrl+N", "hold").unwrap()],
@@ -6121,7 +6153,7 @@ fn ask_for_mappings_fills_empty_buttons_and_asks_before_replacing() {
     let reply = |list: Vec<Mapping>| {
         format!(
             "Here you go:\n```\n{}```\n",
-            mappings::export_profile(&mappings::Profile {
+            vibeconsole_core::exchange::export_profile(&mappings::Profile {
                 name: "AI".into(),
                 apps: vec![],
                 mappings: list,
@@ -6162,9 +6194,9 @@ fn ask_for_mappings_fills_empty_buttons_and_asks_before_replacing() {
     let config = mappings::load_config(&path).unwrap();
     let on = |c: Control| {
         let context = if c.message == crate::Message::Button {
-            mappings::GAMEPAD_CONTEXT
+            mappings::Context::xbox(1, 1)
         } else {
-            0
+            mappings::Context::akai(0)
         };
         mappings::default_on(&config, context, c).map(|m| m.keys.join("+"))
     };
@@ -6181,9 +6213,9 @@ fn ask_for_mappings_fills_empty_buttons_and_asks_before_replacing() {
     let config = mappings::load_config(&path).unwrap();
     let on = |c: Control| {
         let context = if c.message == crate::Message::Button {
-            mappings::GAMEPAD_CONTEXT
+            mappings::Context::xbox(1, 1)
         } else {
-            0
+            mappings::Context::akai(0)
         };
         mappings::default_on(&config, context, c).map(|m| m.keys.join("+"))
     };
@@ -6442,7 +6474,7 @@ fn ask_to_map_agents_jumps_only_to_your_agents() {
         .unwrap();
         format!(
             "agent-octave\torca-claude\t3\n```\n{}```\n",
-            mappings::export_profile(&mappings::Profile {
+            vibeconsole_core::exchange::export_profile(&mappings::Profile {
                 name: "AI".into(),
                 apps: vec![],
                 mappings: vec![jump],
@@ -6465,7 +6497,7 @@ fn ask_to_map_agents_jumps_only_to_your_agents() {
     assert!(asked[0].contains("- needs-me"));
     let config = mappings::load_config(&path).unwrap();
     let jump =
-        mappings::default_on(&config, mappings::GAMEPAD_CONTEXT, Control::button(8)).unwrap();
+        mappings::default_on(&config, mappings::Context::xbox(1, 1), Control::button(8)).unwrap();
     assert_eq!(jump.action.family(), "orca-jump");
     assert_eq!(
         config
@@ -6871,7 +6903,7 @@ fn ask_for_a_preset_a_setup_and_a_family_save_only_on_save() {
     let file = |list: Vec<Mapping>, name: &str| {
         format!(
             "```\n{}```\n",
-            mappings::export_profile(&mappings::Profile {
+            vibeconsole_core::exchange::export_profile(&mappings::Profile {
                 name: name.into(),
                 apps: vec![],
                 mappings: list,
@@ -6919,7 +6951,9 @@ fn ask_for_a_preset_a_setup_and_a_family_save_only_on_save() {
     keys.extend([Down, Enter]);
     ask(AskKind::Setup, keys, xbox).0.unwrap();
     let config = mappings::load_config(&path).unwrap();
-    assert!(mappings::default_on(&config, mappings::GAMEPAD_CONTEXT, Control::button(6)).is_some());
+    assert!(
+        mappings::default_on(&config, mappings::Context::xbox(1, 1), Control::button(6)).is_some()
+    );
     // Family: saved under families/, then one of its actions copied in /configure.
     let pad = |n| Control::from_note(10, n).unwrap();
     let mut close = Mapping::new(pad(37), "Ctrl+W", "hold").unwrap();
@@ -7080,7 +7114,7 @@ fn ask_about_my_setup_answers_and_saves_nothing() {
     };
     let reply = format!(
         "Add a profile:\n```\n{}```\n",
-        mappings::export_profile(&profile).unwrap()
+        vibeconsole_core::exchange::export_profile(&profile).unwrap()
     );
     let mut keys = typed("Make Pad 1 open a tab in Firefox");
     keys.extend([Enter, Up, Up, Enter, Enter]); // ask; Review; Cancel
@@ -7282,7 +7316,7 @@ fn a_signal_stop_journals_the_pause_and_the_signal_before_quit() {
     let recorded = &ui.output.as_ref().unwrap().recorded;
     assert!(
         (recorded.iter().rev())
-            .find(|(k, _)| *k == evdev::KeyCode::KEY_LEFTSHIFT)
+            .find(|(k, _)| *k == vibeconsole_core::key::Key::KEY_LEFTSHIFT)
             .is_some_and(|(_, down)| !down),
         "Shift released before the line"
     );
@@ -7930,7 +7964,7 @@ fn controller_map_labels_marks_places_and_profile_chip() {
     }
     for (layer, key) in [(1, "Enter"), (2, "Space")] {
         let mut a = Mapping::new(Control::button(0), key, "tap").unwrap();
-        a.context = mappings::xbox_context(1, layer);
+        a.context = mappings::Context::xbox(1, layer);
         config.mappings.push(a);
     }
     mappings::save_config(&path, &config).unwrap();
@@ -8412,7 +8446,7 @@ fn hints_follow_the_device_used_last_and_badges_follow_their_state() {
     let mut config = mappings::load_config(&path).unwrap();
     for (button, key) in [(0, "Enter"), (12, "Space")] {
         let mut m = Mapping::new(Control::button(button), key, "tap").unwrap();
-        m.context = mappings::xbox_context(1, 1);
+        m.context = mappings::Context::xbox(1, 1);
         config.mappings.push(m);
     }
     mappings::save_config(&path, &config).unwrap();
@@ -8457,7 +8491,7 @@ fn hints_refresh_the_moment_a_save_happens() {
     let mut config = mappings::load_config(&path).unwrap();
     for (button, key) in [(0, "Space"), (3, "Enter")] {
         let mut m = Mapping::new(Control::button(button), key, "tap").unwrap();
-        m.context = mappings::xbox_context(1, 1);
+        m.context = mappings::Context::xbox(1, 1);
         config.mappings.push(m);
     }
     // Refused (two layer buttons the same): nothing saved, the hints stay.
@@ -8536,7 +8570,7 @@ fn prompt_page_takes_its_keys_from_any_device() {
     let mut config = mappings::load_config(&path).unwrap();
     let save = Control::button(3);
     let mut m = Mapping::new(save, "Ctrl+S", "tap").unwrap();
-    m.context = mappings::xbox_context(1, 1);
+    m.context = mappings::Context::xbox(1, 1);
     config.mappings.push(m);
     mappings::save_config(&path, &config).unwrap();
     stand_in(&mut ui); // ticket 57: its presses go through the session's tick
@@ -8673,7 +8707,10 @@ fn menus_follow_the_controller_while_the_screen_has_focus() {
     ui.script.as_mut().unwrap().steps = [Step::Key(Key::Focus(false)), xtap(down), xtap(a)].into();
     assert_eq!(choose(&mut ui, "Pick", &options).unwrap(), Some(2));
     let recorded = &ui.output.as_ref().unwrap().recorded;
-    for key in [evdev::KeyCode::KEY_DOWN, evdev::KeyCode::KEY_ENTER] {
+    for key in [
+        vibeconsole_core::key::Key::KEY_DOWN,
+        vibeconsole_core::key::Key::KEY_ENTER,
+    ] {
         assert!(recorded.contains(&(key, true)), "{recorded:?}");
     }
     assert_ne!(ui.screen("").hints, PAD_MENU_HINTS);
@@ -8720,9 +8757,9 @@ fn xbox_hints_say_menus_are_unavailable_until_a_focus_report() {
 #[test]
 fn an_xbox_double_tap_fires_in_a_running_session_and_after_a_save() {
     use crate::gamepad::{Press, with_press};
-    const KEY_F5: evdev::KeyCode = evdev::KeyCode::KEY_F5;
-    const KEY_F6: evdev::KeyCode = evdev::KeyCode::KEY_F6;
-    const KEY_F7: evdev::KeyCode = evdev::KeyCode::KEY_F7;
+    const KEY_F5: vibeconsole_core::key::Key = vibeconsole_core::key::Key::KEY_F5;
+    const KEY_F6: vibeconsole_core::key::Key = vibeconsole_core::key::Key::KEY_F6;
+    const KEY_F7: vibeconsole_core::key::Key = vibeconsole_core::key::Key::KEY_F7;
     let (dir, mut ui, _ran, _) = configure_session("double-tap");
     let path = dir.join("mappings.tsv");
     let x = Control::button(2);
@@ -8730,7 +8767,7 @@ fn an_xbox_double_tap_fires_in_a_running_session_and_after_a_save() {
         let mut config = mappings::load_config(&path).unwrap();
         for (press, key) in presses {
             let mut m = Mapping::new(with_press(x, *press), key, "tap").unwrap();
-            m.context = mappings::xbox_context(1, 1);
+            m.context = mappings::Context::xbox(1, 1);
             config.mappings.push(m);
         }
         mappings::save_config(&path, &config).unwrap();
@@ -8799,7 +8836,7 @@ fn an_xbox_double_tap_fires_in_a_running_session_and_after_a_save() {
 #[test]
 fn share_and_the_xbox_button_tap_hold_and_double_tap_with_the_global_times() {
     use crate::gamepad::{Press, SHARE, with_press};
-    use evdev::KeyCode as K;
+    use vibeconsole_core::key::Key as K;
     let (dir, mut ui, _ran, _) = configure_session("share-xbox-presses");
     let path = dir.join("mappings.tsv");
     let guide = Control::button(
@@ -8812,10 +8849,10 @@ fn share_and_the_xbox_button_tap_hold_and_double_tap_with_the_global_times() {
         let mut config = mappings::load_config(&path).unwrap();
         config
             .mappings
-            .retain(|m| !mappings::gamepad_context(m.context));
+            .retain(|m| !m.context.xbox_program().is_some());
         for (button, press, key) in presses {
             let mut m = Mapping::new(with_press(*button, *press), key, "tap").unwrap();
-            m.context = mappings::xbox_context(1, 1);
+            m.context = mappings::Context::xbox(1, 1);
             config.mappings.push(m);
         }
         mappings::save_config(&path, &config).unwrap();
@@ -9051,7 +9088,7 @@ fn configure_offers_one_tap_for_a_layer_button() {
     assert!(!screens.contains("Activation behavior"), "{screens}");
     let config = mappings::load_config(&path).unwrap();
     assert!(config.mappings.iter().any(|m| m.control == lb
-        && m.context == mappings::GAMEPAD_CONTEXT
+        && m.context == mappings::Context::xbox(1, 1)
         && m.behavior == mappings::Behavior::Tap
         && m.keys == ["Ctrl"]));
     std::fs::remove_dir_all(dir).unwrap();
@@ -9059,14 +9096,14 @@ fn configure_offers_one_tap_for_a_layer_button() {
 
 #[test]
 fn an_xbox_layer_button_taps_only_if_released_without_another_press() {
-    use evdev::KeyCode as K;
+    use vibeconsole_core::key::Key as K;
     let (dir, mut ui, _ran, _) = configure_session("layer-tap");
     let path = dir.join("mappings.tsv");
     let (lb, x) = (Control::button(4), Control::button(2));
     let mut config = mappings::load_config(&path).unwrap();
     for (control, layer, key) in [(lb, 1, "F5"), (x, 2, "F6")] {
         let mut m = Mapping::new(control, key, "tap").unwrap();
-        m.context = mappings::xbox_context(1, layer);
+        m.context = mappings::Context::xbox(1, layer);
         config.mappings.push(m);
     }
     mappings::save_config(&path, &config).unwrap();
@@ -9158,7 +9195,7 @@ fn xbox_learn_offers_overlapping_buttons_and_keeps_single_taps() {
                 )
             });
         assert_eq!(target.control, expected);
-        assert_eq!(target.context, mappings::GAMEPAD_CONTEXT);
+        assert_eq!(target.context, mappings::Context::xbox(1, 1));
         let shown = ui.script.as_ref().unwrap().screens.join("\n");
         assert_eq!(
             shown.contains("Observed Xbox combo: X + Y"),
@@ -9252,7 +9289,7 @@ fn learning_an_xbox_combo_saves_its_pair_layer_and_window() {
     let config = mappings::load_config(&path).unwrap();
     assert!(
         config.mappings.iter().any(|m| {
-            m.control == combo && m.context == mappings::GAMEPAD_CONTEXT && m.keys == ["Ctrl"]
+            m.control == combo && m.context == mappings::Context::xbox(1, 1) && m.keys == ["Ctrl"]
         }),
         "{:?}",
         config.mappings
@@ -9270,7 +9307,7 @@ fn learning_an_xbox_combo_saves_its_pair_layer_and_window() {
 
 #[test]
 fn xbox_combo_keyboard_output_waits_cancels_and_releases() {
-    use evdev::KeyCode as K;
+    use vibeconsole_core::key::Key as K;
     let (dir, mut ui, _ran, _) = configure_session("button-combo-output");
     let path = dir.join("mappings.tsv");
     let (a, b) = (Control::button(0), Control::button(1));
@@ -9281,7 +9318,7 @@ fn xbox_combo_keyboard_output_waits_cancels_and_releases() {
     config.tuning.combo_ms = 100;
     for (button, key, behavior) in [(a, "F5", "tap"), (b, "F6", "tap"), (combo, "F7", "hold")] {
         let mut mapping = Mapping::new(button, key, behavior).unwrap();
-        mapping.context = mappings::GAMEPAD_CONTEXT;
+        mapping.context = mappings::Context::xbox(1, 1);
         config.mappings.push(mapping);
     }
     mappings::save_config(&path, &config).unwrap();
@@ -9361,7 +9398,7 @@ fn xbox_combo_keyboard_output_waits_cancels_and_releases() {
 #[test]
 fn a_combo_window_preserves_a_solo_double_tap_near_its_deadline() {
     use crate::gamepad::{Press, button_combo, with_press};
-    use evdev::KeyCode as K;
+    use vibeconsole_core::key::Key as K;
     let (dir, mut ui, _ran, _) = configure_session("double-tap-in-combo");
     let path = dir.join("mappings.tsv");
     let (x, y) = (Control::button(2), Control::button(3));
@@ -9373,7 +9410,7 @@ fn a_combo_window_preserves_a_solo_double_tap_near_its_deadline() {
         (combo, "F7"),
     ] {
         let mut m = Mapping::new(control, key, "tap").unwrap();
-        m.context = mappings::GAMEPAD_CONTEXT;
+        m.context = mappings::Context::xbox(1, 1);
         config.mappings.push(m);
     }
     mappings::save_config(&path, &config).unwrap();
@@ -9417,7 +9454,7 @@ fn a_combo_window_preserves_a_solo_double_tap_near_its_deadline() {
 #[test]
 fn an_akai_pads_tap_hold_and_double_tap_fire_in_a_running_session() {
     use crate::gamepad::{Press, with_press};
-    use evdev::KeyCode as K;
+    use vibeconsole_core::key::Key as K;
     let (dir, mut ui, _ran, [_, down, ..]) = configure_session("pad-presses");
     let path = dir.join("mappings.tsv");
     let pad = Control::from_note(10, 40).unwrap();
@@ -9491,7 +9528,7 @@ fn an_akai_pads_tap_hold_and_double_tap_fire_in_a_running_session() {
 /// the session's own read loop.
 #[test]
 fn every_transition_releases_held_keys_and_drains_queued_presses() {
-    use evdev::KeyCode as K;
+    use vibeconsole_core::key::Key as K;
     let (on, off, down) = ([0x99, 39, 60], [0x89, 39, 0], [0x99, 37, 60]);
     for case in ["pause", "reconnect", "configure", "release all"] {
         let (dir, mut ui, _ran, _) = configure_session("transition");
@@ -9563,7 +9600,7 @@ fn every_transition_releases_held_keys_and_drains_queued_presses() {
 #[test]
 fn a_pad_deciding_during_a_transition_fires_nothing() {
     use crate::gamepad::{Press, with_press};
-    use evdev::KeyCode as K;
+    use vibeconsole_core::key::Key as K;
     let (dir, mut ui, _ran, _) = configure_session("pad-transition");
     let path = dir.join("mappings.tsv");
     let pad = Control::from_note(10, 40).unwrap();
@@ -9661,7 +9698,7 @@ fn a_pad_deciding_during_a_transition_fires_nothing() {
 #[test]
 fn a_pads_risky_hold_waits_one_second() {
     use crate::gamepad::{Press, with_press};
-    use evdev::KeyCode as K;
+    use vibeconsole_core::key::Key as K;
     let (dir, mut ui, _ran, _) = configure_session("pad-risky-hold");
     let path = dir.join("mappings.tsv");
     let pad = Control::from_note(10, 40).unwrap();
@@ -9738,7 +9775,7 @@ fn a_pads_risky_hold_waits_one_second() {
 #[test]
 fn a_pedals_tap_hold_and_double_tap_fire_in_a_running_session() {
     use crate::gamepad::{Press, with_press};
-    use evdev::KeyCode as K;
+    use vibeconsole_core::key::Key as K;
     let (dir, mut ui, _ran, _) = configure_session("pedal-presses");
     let path = dir.join("mappings.tsv");
     let pedal = |id| Control {
@@ -9853,7 +9890,10 @@ fn menus_follow_the_extension_until_the_terminal_reports_focus() {
     );
     assert_eq!(picked, Some(1));
     let recorded = &ui.output.as_ref().unwrap().recorded;
-    for key in [evdev::KeyCode::KEY_DOWN, evdev::KeyCode::KEY_ENTER] {
+    for key in [
+        vibeconsole_core::key::Key::KEY_DOWN,
+        vibeconsole_core::key::Key::KEY_ENTER,
+    ] {
         assert!(recorded.contains(&(key, true)), "{recorded:?}");
     }
     // The terminal reports focus out: that wins over the extension from then on.
@@ -9912,7 +9952,10 @@ fn a_session_reads_focus_on_its_first_tick_then_every_half_second() {
         .collect();
     assert_eq!(
         pressed,
-        [evdev::KeyCode::KEY_DOWN, evdev::KeyCode::KEY_ENTER],
+        [
+            vibeconsole_core::key::Key::KEY_DOWN,
+            vibeconsole_core::key::Key::KEY_ENTER
+        ],
         "read at 500 ms"
     );
     std::fs::remove_dir_all(dir).unwrap();
@@ -9926,17 +9969,17 @@ fn a_session_reads_focus_on_its_first_tick_then_every_half_second() {
 /// across a layer change (LB) is let go, and its release fires nothing.
 #[test]
 fn a_stand_in_controller_switches_programs_and_follows_the_press_rules() {
-    use evdev::KeyCode;
+    use vibeconsole_core::key::Key as K;
     let (dir, mut ui, _ran, _) = configure_session("stand-in");
     let path = dir.join("mappings.tsv");
     let right_stick_left = Control::button(crate::gamepad::STICK_BASE + 6);
     let [x, lb, rb, view, menu] = [2, 4, 5, 8, 9].map(Control::button);
     let mut config = mappings::load_config(&path).unwrap();
     for (control, key, context) in [
-        (right_stick_left, "F8", mappings::xbox_context(1, 1)),
-        (right_stick_left, "F8", mappings::xbox_context(3, 1)),
-        (x, "F5", mappings::xbox_context(1, 1)),
-        (x, "F6", mappings::xbox_context(1, 2)),
+        (right_stick_left, "F8", mappings::Context::xbox(1, 1)),
+        (right_stick_left, "F8", mappings::Context::xbox(3, 1)),
+        (x, "F5", mappings::Context::xbox(1, 1)),
+        (x, "F6", mappings::Context::xbox(1, 2)),
     ] {
         let mut m = Mapping::new(control, key, "tap").unwrap();
         m.context = context;
@@ -9971,11 +10014,7 @@ fn a_stand_in_controller_switches_programs_and_follows_the_press_rules() {
     assert_eq!(push(&mut ui), []);
     pick(&mut ui, rb);
     assert_eq!(ui.xbox_program, 3);
-    assert_eq!(
-        push(&mut ui),
-        [KeyCode::KEY_F8],
-        "Program 3: the stick's mapping"
-    );
+    assert_eq!(push(&mut ui), [K::KEY_F8], "Program 3: the stick's mapping");
     pick(&mut ui, lb);
     assert_eq!(ui.xbox_program, 1);
     assert_eq!(push(&mut ui), [], "Program 1: the mouse again");
@@ -9992,11 +10031,7 @@ fn a_stand_in_controller_switches_programs_and_follows_the_press_rules() {
     assert_eq!(sent(&ui)[before..], [], "nothing while paused or after");
     xbox(&mut ui, x, true);
     xbox(&mut ui, x, false);
-    assert_eq!(
-        sent(&ui)[before..],
-        [KeyCode::KEY_F5],
-        "the next press fires"
-    );
+    assert_eq!(sent(&ui)[before..], [K::KEY_F5], "the next press fires");
     // X held across LB (layer 2): its release fires nothing; the next press is layer 2's.
     let before = sent(&ui).len();
     xbox(&mut ui, x, true);
@@ -10005,7 +10040,7 @@ fn a_stand_in_controller_switches_programs_and_follows_the_press_rules() {
     xbox(&mut ui, x, true);
     xbox(&mut ui, x, false);
     xbox(&mut ui, lb, false);
-    assert_eq!(sent(&ui)[before..], [KeyCode::KEY_F5, KeyCode::KEY_F6]);
+    assert_eq!(sent(&ui)[before..], [K::KEY_F5, K::KEY_F6]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -10020,7 +10055,7 @@ fn share_fires_its_mapping_and_detect_shows_it_on_the_xbox() {
     let share = Control::button(crate::gamepad::SHARE);
     let mut config = mappings::load_config(&path).unwrap();
     let mut m = Mapping::new(share, "F3", "hold").unwrap();
-    m.context = mappings::xbox_context(1, 1);
+    m.context = mappings::Context::xbox(1, 1);
     config.mappings.push(m);
     mappings::save_config(&path, &config).unwrap();
     let saved = mappings::load_config(&path).unwrap().mappings;
@@ -10032,8 +10067,8 @@ fn share_fires_its_mapping_and_detect_shows_it_on_the_xbox() {
     assert_eq!(
         recorded[recorded.len() - 2..],
         [
-            (evdev::KeyCode::KEY_F3, true),
-            (evdev::KeyCode::KEY_F3, false)
+            (vibeconsole_core::key::Key::KEY_F3, true),
+            (vibeconsole_core::key::Key::KEY_F3, false)
         ]
     );
     ui.script = Some(Play {
@@ -10143,7 +10178,7 @@ fn view_and_menu_hints_say_they_fire_on_release() {
     let mut config = mappings::load_config(&path).unwrap();
     for (button, key) in [(8, "Enter"), (9, "Ctrl+S")] {
         let mut m = Mapping::new(Control::button(button), key, "tap").unwrap();
-        m.context = mappings::xbox_context(1, 1);
+        m.context = mappings::Context::xbox(1, 1);
         config.mappings.push(m);
     }
     mappings::save_config(&path, &config).unwrap();
@@ -10203,7 +10238,7 @@ fn hints_follow_the_xbox_and_go_back_on_a_typed_key() {
     let mut config = mappings::load_config(&path).unwrap();
     for (button, key) in [(0, "Space"), (3, "Enter")] {
         let mut m = Mapping::new(Control::button(button), key, "tap").unwrap();
-        m.context = mappings::xbox_context(1, 1);
+        m.context = mappings::Context::xbox(1, 1);
         config.mappings.push(m);
     }
     mappings::save_config(&path, &config).unwrap();
@@ -10230,15 +10265,15 @@ fn hints_follow_the_active_programs_mouse_stick() {
     let mut config = mappings::load_config(&path).unwrap();
     for program in [1, 2] {
         let mut m = Mapping::new(right_stick_left, "Escape", "tap").unwrap();
-        m.context = mappings::xbox_context(program, 1);
+        m.context = mappings::Context::xbox(program, 1);
         config.mappings.push(m);
     }
     // Ⓧ is Back on Program 1's layer 2, and in the Firefox profile.
     let mut layer_two = Mapping::new(x, "Escape", "tap").unwrap();
-    layer_two.context = mappings::xbox_context(1, 2);
+    layer_two.context = mappings::Context::xbox(1, 2);
     config.mappings.push(layer_two);
     let mut firefox = Mapping::new(x, "Escape", "tap").unwrap();
-    firefox.context = mappings::xbox_context(1, 1);
+    firefox.context = mappings::Context::xbox(1, 1);
     config.profiles.push(mappings::Profile {
         name: "Firefox".into(),
         apps: vec!["firefox.desktop".into()],
@@ -10294,9 +10329,9 @@ fn hints_come_from_the_saved_assignments_of_each_device() {
         for (control, key) in assign {
             config
                 .mappings
-                .retain(|m| m.control != *control || m.context != mappings::xbox_context(1, 1));
+                .retain(|m| m.control != *control || m.context != mappings::Context::xbox(1, 1));
             let mut m = Mapping::new(*control, key, "tap").unwrap();
-            m.context = mappings::xbox_context(1, 1);
+            m.context = mappings::Context::xbox(1, 1);
             config.mappings.push(m);
         }
         config.xbox_mouse[0] = mouse; // v7.9 ticket 10: Program 1's
@@ -10403,7 +10438,7 @@ fn xbox_hints_survive_a_combination_echo() {
         let mut config = mappings::load_config(&path).unwrap();
         config.mappings.retain(|m| m.control != Control::button(2));
         let mut m = Mapping::new(Control::button(2), keys, "tap").unwrap();
-        m.context = mappings::xbox_context(1, 1);
+        m.context = mappings::Context::xbox(1, 1);
         config.mappings.push(m);
         mappings::save_config(&path, &config).unwrap();
         ui.refresh_hints(&config);
@@ -10640,7 +10675,7 @@ fn tab_keys_and_a_pad_mapped_to_tab_switch_tabs() {
     assert!(
         !recorded
             .iter()
-            .any(|(key, down)| *key == evdev::KeyCode::KEY_LEFTSHIFT && !down),
+            .any(|(key, down)| *key == vibeconsole_core::key::Key::KEY_LEFTSHIFT && !down),
         "switching tabs is not a transition: Shift is still held"
     );
     std::fs::remove_dir_all(dir).unwrap();
@@ -11051,11 +11086,11 @@ fn reset_requires_exact_confirmation_and_preserves_file_on_failed_save() {
     let path = dir.join("mappings.tsv");
     let mut config = mappings::Config::default();
     let mut mapping = Mapping::new(Control::note(10, 36).unwrap(), "Shift", "hold").unwrap();
-    mapping.context = 7;
+    mapping.context = mappings::Context::akai(7);
     config.mappings.push(mapping);
     config
         .set_idle(
-            0,
+            mappings::Context::akai(0),
             crate::feedback::Settings {
                 octave: Some(1),
                 ..Default::default()
@@ -11064,7 +11099,7 @@ fn reset_requires_exact_confirmation_and_preserves_file_on_failed_save() {
         .unwrap();
     config
         .set_idle(
-            7,
+            mappings::Context::akai(7),
             crate::feedback::Settings {
                 tempo: Some(90),
                 ..Default::default()
@@ -11243,7 +11278,7 @@ fn xbox_button_is_mapped_in_configure_and_replaces_its_default() {
     let mut ui = Script {
         keys: keys.into(),
         pads: [a].into(),
-        context: 2, // Program 3 open: the button still goes to the Xbox context
+        context: mappings::Context::akai(2), // Program 3 open: the button still goes to the Xbox context
         ..Default::default()
     };
     let mut current = Vec::new();
@@ -11251,7 +11286,7 @@ fn xbox_button_is_mapped_in_configure_and_replaces_its_default() {
     assert!(ui.keys.is_empty());
     let saved = mappings::load_config(&path).unwrap().mappings;
     assert_eq!(saved.len(), 1);
-    assert_eq!(saved[0].context, mappings::GAMEPAD_CONTEXT);
+    assert_eq!(saved[0].context, mappings::Context::xbox(1, 1));
     assert_eq!(saved[0].keys, ["Ctrl"]);
     let text = saved_text(&path);
     assert!(text.contains("\txbox\tbutton\t1\t0\t0\t"), "{text}");
@@ -11270,9 +11305,24 @@ fn xbox_button_is_mapped_in_configure_and_replaces_its_default() {
 fn xbox_button_saves_a_system_action_on_its_layer() {
     use Key::*;
     for (layer, context, control, hard) in [
-        (Enter, mappings::GAMEPAD_CONTEXT, Control::button(0), false),
-        (Down, mappings::GAMEPAD_LAYER_2, Control::button(0), false),
-        (Down, mappings::GAMEPAD_LAYER_2, Control::button(7), true),
+        (
+            Enter,
+            mappings::Context::xbox(1, 1),
+            Control::button(0),
+            false,
+        ),
+        (
+            Down,
+            mappings::Context::xbox(1, 2),
+            Control::button(0),
+            false,
+        ),
+        (
+            Down,
+            mappings::Context::xbox(1, 2),
+            Control::button(7),
+            true,
+        ),
     ] {
         let dir =
             std::env::temp_dir().join(format!("vibeconsole-xbox-family-{}", std::process::id()));
@@ -11294,7 +11344,7 @@ fn xbox_button_saves_a_system_action_on_its_layer() {
         let mut ui = Script {
             keys: keys.into(),
             pads: [control].into(),
-            context: 2,
+            context: mappings::Context::akai(2),
             ..Default::default()
         };
         let mut current = Vec::new();
@@ -11344,7 +11394,7 @@ fn learning_a_stick_range_can_save_a_gesture_instead() {
         let mut ui = Script {
             keys: keys.into(),
             pads: [range].into(),
-            context: 2,
+            context: mappings::Context::akai(2),
             ..Default::default()
         };
         let mut current = Vec::new();
@@ -11363,7 +11413,7 @@ fn learning_a_stick_range_can_save_a_gesture_instead() {
         let saved = mappings::load_config(&path).unwrap().mappings;
         assert_eq!(saved.len(), 1, "{}", ui.screens.join("\n----\n"));
         assert_eq!(saved[0].control, want);
-        assert_eq!(saved[0].context, mappings::GAMEPAD_CONTEXT);
+        assert_eq!(saved[0].context, mappings::Context::xbox(1, 1));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -11386,7 +11436,7 @@ fn learning_an_xbox_button_asks_its_layer_first_and_replaces_only_that_layer() {
     let mut ui = Script {
         keys: keys.into(),
         pads: [x].into(),
-        context: 2,
+        context: mappings::Context::akai(2),
         ..Default::default()
     };
     let mut current = vec![f8.clone()];
@@ -11407,10 +11457,14 @@ fn learning_an_xbox_button_asks_its_layer_first_and_replaces_only_that_layer() {
     assert!(
         saved
             .iter()
-            .any(|m| m.context == mappings::GAMEPAD_CONTEXT && m.keys == ["F8"])
+            .any(|m| m.context == mappings::Context::xbox(1, 1) && m.keys == ["F8"])
     );
-    assert!(saved.iter().any(|m| m.context == mappings::GAMEPAD_LAYER_2
-        && m.action == crate::actions::Action::OutputMute));
+    assert!(
+        saved
+            .iter()
+            .any(|m| m.context == mappings::Context::xbox(1, 2)
+                && m.action == crate::actions::Action::OutputMute)
+    );
     // Layer 2 is taken now: learning X there asks, naming that layer's action; Cancel keeps it.
     let before = config_folder(&path);
     ui.screens.clear();
@@ -11429,8 +11483,8 @@ fn learning_an_xbox_button_asks_its_layer_first_and_replaces_only_that_layer() {
 
 #[test]
 fn configure_adds_a_numpad_and_learns_seven() {
-    use evdev::KeyCode;
     use vibeconsole_core::button_devices::stand_in::Fixture;
+    use vibeconsole_core::key::Key as K;
     let (dir, mut ui, _ran, _) = configure_session("add-numpad");
     let path = dir.join("mappings.tsv");
     let pad = Fixture::new("USB Numpad", "usb", "pad", false);
@@ -11442,9 +11496,9 @@ fn configure_adds_a_numpad_and_learns_seven() {
         steps: [
             Step::Key(Key::Up),
             Step::Key(Key::Enter),
-            Step::DeviceTap(pad.clone(), KeyCode::KEY_KP7),
-            Step::DeviceTap(keyboard, KeyCode::KEY_ENTER),
-            Step::DeviceTap(pad.clone(), KeyCode::KEY_KP7),
+            Step::DeviceTap(pad.clone(), K::KEY_KP7),
+            Step::DeviceTap(keyboard, K::KEY_ENTER),
+            Step::DeviceTap(pad.clone(), K::KEY_KP7),
             Step::Key(Key::Escape),
             Step::Key(Key::Up), // Learn remains available beside Add.
             Step::Key(Key::Up),
@@ -11514,8 +11568,8 @@ fn every_configure_row_shows_at_every_size() {
 /// and maps it; a key the menus need is refused, and one used for typing asks first.
 #[test]
 fn configure_learns_a_key_on_your_own_keyboard() {
-    use evdev::KeyCode;
     use vibeconsole_core::button_devices::{KEYBOARD, stand_in::Fixture};
+    use vibeconsole_core::key::Key as K;
     let (dir, mut ui, _ran, _) = configure_session("own-keyboard");
     let path = dir.join("mappings.tsv");
     let keyboard = Fixture::new("Keyboard", "usb", "kbd", true);
@@ -11525,19 +11579,19 @@ fn configure_learns_a_key_on_your_own_keyboard() {
     let mut steps = vec![Step::Key(Key::Up), Step::Key(Key::Up)];
     steps.extend([
         Step::Key(Key::Enter),
-        press(KeyCode::KEY_TAB),
+        press(K::KEY_TAB),
         Step::Key(Key::Enter),
     ]);
     steps.extend([Step::Key(Key::Up), Step::Key(Key::Up)]);
     steps.extend([
         Step::Key(Key::Enter),
-        press(KeyCode::KEY_A),
+        press(K::KEY_A),
         Step::Key(Key::Enter),
     ]);
     steps.extend([Step::Key(Key::Up), Step::Key(Key::Up)]);
     steps.extend([
         Step::Key(Key::Enter),
-        press(KeyCode::KEY_KP7),
+        press(K::KEY_KP7),
         Step::Key(Key::Enter),
     ]);
     // Music & Sound, Output mute, fire when, save.
@@ -11590,7 +11644,7 @@ fn learning_a_button_device_key_saves_its_hold() {
     let mut config = mappings::load_config(&path).unwrap();
     config.button_devices.push(pad.identity);
     mappings::save_config(&path, &config).unwrap();
-    let kp7 = Control::key(0, evdev::KeyCode::KEY_KP7.0);
+    let kp7 = Control::key(0, vibeconsole_core::key::Key::KEY_KP7.0);
     let mut keys = vec![Up, Enter, Down, Enter]; // Learn a numpad or button key, its hold
     keys.extend([Down, Down, Enter, Down, Down, Enter]); // Music & Sound, Output mute
     keys.extend([Enter, Enter, Tab, Tab, Enter]); // fire when, save, finish
@@ -11611,7 +11665,7 @@ fn learning_a_button_device_key_saves_its_hold() {
     let saved = mappings::load_config(&path).unwrap().mappings;
     let hold = crate::gamepad::with_press(kp7, crate::gamepad::Press::Hold);
     assert!(
-        saved.iter().any(|m| m.context == mappings::BUTTON_CONTEXT
+        saved.iter().any(|m| m.context == mappings::Context::Buttons
             && m.control == hold
             && m.action == crate::actions::Action::OutputMute),
         "{saved:?}\n{screens}"
@@ -11750,7 +11804,7 @@ fn xbox_button_saves_in_every_action_family() {
         let saved = mappings::load_config(&path).unwrap().mappings;
         assert_eq!(saved.len(), 1, "{name}");
         assert_eq!(saved[0].control, a, "{name}");
-        assert_eq!(saved[0].context, mappings::GAMEPAD_CONTEXT, "{name}");
+        assert_eq!(saved[0].context, mappings::Context::xbox(1, 1), "{name}");
         assert!(check(&saved[0].action), "{name}: {:?}", saved[0].action);
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -11913,7 +11967,7 @@ fn every_kind_saves_through_every_family_it_offers() {
             };
             std::fs::write(
                 dir.join("families/Keys.family"),
-                mappings::export_profile(&keys_family).unwrap(),
+                vibeconsole_core::exchange::export_profile(&keys_family).unwrap(),
             )
             .unwrap();
             let path = dir.join("mappings.tsv");
@@ -12168,7 +12222,7 @@ fn change_mapped_input_moves_and_asks_before_replacing() {
     assert_eq!(saved.len(), 1, "{saved:?}");
     assert_eq!(
         (saved[0].control, saved[0].context, saved[0].keys.clone()),
-        (south, mappings::GAMEPAD_CONTEXT, shift.keys.clone())
+        (south, mappings::Context::xbox(1, 1), shift.keys.clone())
     );
     // And on to a free button: South is saved as "nothing", so Enter doesn't come back.
     let free = (0..64)
@@ -12234,7 +12288,15 @@ fn change_mapped_input_swaps_two_pads_in_one_transition() {
         pads: [b].into(),
         ..Default::default()
     };
-    let error = change_input(&mut ui, &path, &mut current, None, a, 0).unwrap_err();
+    let error = change_input(
+        &mut ui,
+        &path,
+        &mut current,
+        None,
+        a,
+        mappings::Context::akai(0),
+    )
+    .unwrap_err();
     assert!(error.to_string().starts_with("file I/O: "));
     assert_unchanged(&config_folder(&path), &before, "the config folder");
     assert_eq!(current, expected);
@@ -12257,16 +12319,27 @@ fn change_mapped_input_swaps_an_xbox_default_as_an_override() {
         xbox_program: 3,
         ..Default::default()
     };
-    change_input(&mut ui, &path, &mut current, None, pad, 0).unwrap();
+    change_input(
+        &mut ui,
+        &path,
+        &mut current,
+        None,
+        pad,
+        mappings::Context::akai(0),
+    )
+    .unwrap();
     let saved = mappings::load(&path).unwrap();
     assert_eq!(ui.applied, 1);
     assert_eq!(saved.len(), 2);
-    assert_eq!((saved[0].control, saved[0].context), (pad, 0));
+    assert_eq!(
+        (saved[0].control, saved[0].context),
+        (pad, mappings::Context::FIRST)
+    );
     assert_eq!(saved[0].keys, ["Enter"]);
     assert_eq!(saved[0].behavior, mappings::Behavior::Hold);
     assert_eq!(
         (saved[1].control, saved[1].context),
-        (button, mappings::xbox_context(3, 1))
+        (button, mappings::Context::xbox(3, 1))
     );
     assert_eq!(saved[1].keys, ["F2"]);
     assert_eq!(saved[1].behavior, mappings::Behavior::Tap);
@@ -12293,7 +12366,15 @@ fn one_undo_restores_both_sides_of_a_swap() {
         pads: [b].into(),
         ..Default::default()
     };
-    change_input(&mut ui, &path, &mut current, None, a, 0).unwrap();
+    change_input(
+        &mut ui,
+        &path,
+        &mut current,
+        None,
+        a,
+        mappings::Context::akai(0),
+    )
+    .unwrap();
     assert_ne!(mappings::load(&path).unwrap(), original, "swapped");
     let note = undo_last(&mut ui, &path).unwrap().unwrap();
     assert!(note.starts_with("Undone: "), "{note}");
@@ -12311,7 +12392,15 @@ fn one_undo_restores_both_sides_of_a_swap() {
         xbox_program: 3,
         ..Default::default()
     };
-    change_input(&mut ui, &path, &mut current, None, a, 0).unwrap();
+    change_input(
+        &mut ui,
+        &path,
+        &mut current,
+        None,
+        a,
+        mappings::Context::akai(0),
+    )
+    .unwrap();
     assert_eq!(
         mappings::load(&path).unwrap().len(),
         2,
@@ -12399,6 +12488,198 @@ fn change_mapped_input_refuses_a_swap_when_the_reverse_move_is_unsafe() {
         (saved[0].control, saved[0].action.clone()),
         (pad, expected[0].action.clone())
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A calibrated knob or joystick direction, as `Learned::Motion` holds it.
+type Motion = (Control, mappings::Input, String);
+/// One of each kind of control on the recorded program, as Learn hands it over.
+fn one_of_each_kind() -> [(Control, Option<Motion>); 5] {
+    use mappings::Input;
+    let (_, program) = recorded_program();
+    let cc = |id| Control {
+        channel: program[0x10] + 1,
+        id,
+        message: crate::Message::Cc,
+        direction: 1,
+    };
+    let (knob, stick) = (cc(program[0x55]), cc(1));
+    let joystick = Input::Joystick {
+        center: 64,
+        min: 0,
+        max: 127,
+        deadzone: 20,
+        hysteresis: 5,
+    };
+    [
+        (mappings::pad_controls(&program)[1].unwrap(), None),
+        (Control::note(1, 60).unwrap(), None),
+        (knob, Some((knob, Input::Knob { step: 4 }, "Knob 1".into()))),
+        (stick, Some((stick, joystick, "Stick up".into()))),
+        (Control::button(5), None),
+    ]
+}
+
+/// v9 ticket 10: Change mapped input takes a shortcut to every kind of control; it fires the
+/// way that kind fires, and the question says so before anything is saved.
+#[test]
+fn change_mapped_input_takes_a_shortcut_to_every_kind_of_control() {
+    use Key::*;
+    let (dir, _ui, _ran, _) = configure_session("move-any-kind");
+    let path = dir.join("mappings.tsv");
+    let (context, program) = recorded_program();
+    let pad = mappings::pad_controls(&program)[0].unwrap();
+    for ((to, motion), behavior) in one_of_each_kind()
+        .into_iter()
+        .zip(["hold", "hold", "pulse", "hold", "hold"])
+    {
+        let mut held = Mapping::new(pad, "Ctrl+T", "hold").unwrap();
+        held.context = context;
+        let mut current = vec![held.clone()];
+        mappings::save(&path, &current).unwrap();
+        let button = to.message == crate::Message::Button;
+        let mut keys = vec![Down, Enter]; // Move (or Replace the button's default)
+        if button {
+            keys.insert(0, Enter); // Layer 1
+        }
+        let mut ui = Script {
+            keys: keys.into(),
+            // A knob or the joystick is noticed on the pad page, then calibrated on its own.
+            pads: [to].into(),
+            motions: motion.into_iter().collect(),
+            context,
+            program: Some((context, program)),
+            xbox: button,
+            ..Default::default()
+        };
+        change_input(&mut ui, &path, &mut current, None, pad, context)
+            .unwrap_or_else(|error| panic!("{}: {error}", to.label()));
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n----\n"));
+        let saved = mappings::load(&path).unwrap();
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert_eq!(
+            (
+                saved[0].control,
+                &saved[0].keys,
+                saved[0].behavior.to_string()
+            ),
+            (to, &held.keys, behavior.to_string())
+        );
+        let asked = ui.screens.last().unwrap();
+        assert_eq!(
+            asked.contains("one pulse per step"),
+            behavior == "pulse",
+            "{asked}"
+        );
+        assert_eq!(ui.applied, 1);
+
+        // And back to the pad: a pulse becomes one tap per press.
+        let from = (saved[0].control, saved[0].context);
+        let mut ui = Script {
+            keys: [Down, Enter].into(),
+            pads: [pad].into(),
+            context,
+            program: Some((context, program)),
+            ..Default::default()
+        };
+        change_input(&mut ui, &path, &mut current, None, from.0, from.1).unwrap();
+        let back = mappings::load(&path).unwrap();
+        // A button with a built-in default is left silent, not back on its default.
+        assert_eq!(back.len(), 1 + usize::from(button), "{back:?}");
+        assert_eq!(back[0].control, pad);
+        let expected = if behavior == "pulse" { "tap" } else { "hold" };
+        assert_eq!(back[0].behavior.to_string(), expected);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 10: when the new kind can't do the action, it says which actions that kind takes
+/// and offers Change action there; the old control is emptied by the same save.
+#[test]
+fn change_mapped_input_offers_change_action_when_the_kind_cant_do_it() {
+    use Key::*;
+    let (dir, _ui, _ran, _) = configure_session("move-change-action");
+    let path = dir.join("mappings.tsv");
+    let (context, program) = recorded_program();
+    let pad = mappings::pad_controls(&program)[0].unwrap();
+    let (stick, motion) = one_of_each_kind()[3].clone();
+    let mut volume = Mapping::new_action(
+        pad,
+        mappings::Input::Pad,
+        crate::actions::Action::Volume { up: true, step: 5 },
+    )
+    .unwrap();
+    volume.context = context;
+    // Already on the joystick: named in the question, and replaced only by the save.
+    let mut there = Mapping::new(stick, "F9", "hold").unwrap();
+    there.input = motion.as_ref().unwrap().1;
+    there.context = context;
+    let mut current = vec![volume, there];
+    mappings::save(&path, &current).unwrap();
+    let before = config_folder(&path);
+    let expected = current.clone();
+    let run = |keys: &[Key], current: &mut Vec<Mapping>| {
+        let mut ui = Script {
+            keys: keys.iter().copied().collect(),
+            pads: [stick].into(),
+            motions: motion.clone().into_iter().collect(),
+            context,
+            program: Some((context, program)),
+            ..Default::default()
+        };
+        let finish = change_input(&mut ui, &path, current, None, pad, context).unwrap();
+        assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n----\n"));
+        (finish, ui.applied, ui.screens)
+    };
+    // Cancel, then Back out of the action family list: nothing is saved.
+    for keys in [&[Enter][..], &[Down, Enter, Escape]] {
+        let (finish, applied, screens) = run(keys, &mut current);
+        assert_eq!((finish, applied), (false, 0));
+        assert_eq!(current, expected);
+        assert_unchanged(&config_folder(&path), &before, "the config folder");
+        let asked = &screens[0];
+        for part in [
+            "can't go on",
+            "takes: Keyboard shortcut, Mouse Actions",
+            "does F9 now",
+            "Change action",
+        ] {
+            assert!(asked.contains(part), "{part}: {asked}");
+        }
+        assert!(!asked.contains("Terminal command"), "{asked}");
+    }
+    // A layer button takes one tap: a risky command there offers Change action too.
+    let mut risky = Mapping::new(pad, "F8", "tap").unwrap();
+    (risky.context, risky.risky) = (context, true);
+    let risky_path = dir.join("risky").join("mappings.tsv");
+    std::fs::create_dir_all(risky_path.parent().unwrap()).unwrap();
+    let mut only = vec![risky];
+    mappings::save(&risky_path, &only).unwrap();
+    let mut ui = Script {
+        keys: [Enter, Enter].into(), // Tap on release, Cancel
+        pads: [Control::button(4)].into(),
+        context,
+        program: Some((context, program)),
+        xbox: true,
+        ..Default::default()
+    };
+    change_input(&mut ui, &risky_path, &mut only, None, pad, context).unwrap();
+    let asked = ui.screens.last().unwrap();
+    assert!(
+        asked.contains("layer 2 button") && asked.contains("Change action"),
+        "{asked}"
+    );
+    assert_eq!(ui.applied, 0);
+    // Change action › Mouse Actions › the first click › Save and finish.
+    let (finish, applied, screens) = run(
+        &[Down, Enter, Down, Enter, Enter, Down, Enter],
+        &mut current,
+    );
+    assert_eq!((finish, applied), (true, 1), "{}", screens.join("\n----\n"));
+    let saved = mappings::load(&path).unwrap();
+    assert_eq!(saved.len(), 1, "one save moved it: {saved:?}");
+    assert_eq!((saved[0].control, saved[0].context), (stick, context));
+    assert!(mappings::mouse_action(&saved[0].keys), "{saved:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -13673,7 +13954,7 @@ fn a_press_is_read_once_while_driver_authentication_waits_(slow: bool) {
     let control = Control::button(3);
     let mut config = mappings::load_config(&ui.path).unwrap();
     let mut mapping = Mapping::new(control, "Shift", "hold").unwrap();
-    mapping.context = mappings::xbox_context(1, 1);
+    mapping.context = mappings::Context::xbox(1, 1);
     config.mappings.push(mapping);
     mappings::save_config(&ui.path, &config).unwrap();
     stand_in(&mut ui);
@@ -13712,8 +13993,8 @@ fn a_press_is_read_once_while_driver_authentication_waits_(slow: bool) {
     assert_eq!(
         ui.output.as_ref().unwrap().recorded,
         [
-            (evdev::KeyCode::KEY_LEFTSHIFT, true),
-            (evdev::KeyCode::KEY_LEFTSHIFT, false),
+            (vibeconsole_core::key::Key::KEY_LEFTSHIFT, true),
+            (vibeconsole_core::key::Key::KEY_LEFTSHIFT, false),
         ],
         "the press fires once and cancellation releases the held output"
     );
@@ -14013,7 +14294,7 @@ fn xbox_button_is_mapped_on_layer_2() {
             .any(|s| s.contains("Which layer is Xbox A on?"))
     );
     let saved = mappings::load_config(&path).unwrap().mappings;
-    assert_eq!(saved[0].context, mappings::GAMEPAD_LAYER_2);
+    assert_eq!(saved[0].context, mappings::Context::xbox(1, 2));
     assert_eq!(crate::gamepad::layer(&saved, 2).len(), 1);
     // Layer 1 keeps A's default.
     let first = crate::gamepad::layer(&saved, 1);
@@ -14057,7 +14338,7 @@ fn saved_xbox_buttons_are_replaced_and_removable() {
     let mut ui = Script {
         keys: keys.into(),
         pads: [a, a].into(),
-        context: 3,
+        context: mappings::Context::akai(3),
         ..Default::default()
     };
     let mut current = Vec::new();
@@ -14127,7 +14408,7 @@ fn app_profiles_are_created_edited_and_deleted() {
     assert_eq!(profile.name, "Firefox");
     assert_eq!(profile.mappings.len(), 1);
     assert_eq!(profile.mappings[0].keys, ["Ctrl"]);
-    let set = mappings::overlay(&config.mappings, Some(profile), 0);
+    let set = mappings::overlay(&config.mappings, Some(profile), mappings::Context::akai(0));
     assert_eq!(set[0].keys, ["Ctrl"]);
 
     let mut ui = Script {
@@ -15306,7 +15587,7 @@ fn a_non_akai_device_runs_from_the_start() {
     };
     let pad = Control::from_note(10, 40).unwrap();
     let mut mapping = Mapping::new(pad, "F5", "tap").unwrap();
-    mapping.context = mappings::DEVICE_CONTEXT;
+    mapping.context = mappings::Context::midi(0);
     config.mappings = vec![mapping];
     mappings::save_config(&path, &config).unwrap();
     let start = |ui: &mut Terminal| {
@@ -15390,13 +15671,13 @@ fn learning_an_assigned_pad_offers_its_hold_and_double_tap() {
 }
 
 // The user's Program 1 sends notes 5–8, then 1–4, from Bank A on channel 2.
-fn channel_two_program() -> (u8, crate::feedback::Payload) {
+fn channel_two_program() -> (crate::mappings::Context, crate::feedback::Payload) {
     let mut payload = [0; 245];
     payload[0x10] = 1;
     for (i, note) in (5..=8).chain(1..=4).chain(9..=16).enumerate() {
         payload[0x24 + 3 * i] = note;
     }
-    (0, payload)
+    (mappings::Context::akai(0), payload)
 }
 
 /// v7.9 ticket 273: learning a free pad offers its hold and double-tap at the end of the
@@ -15753,10 +16034,10 @@ fn the_session_fires_a_pads_hard_press_at_its_level() {
     assert_eq!(
         recorded.as_slice(),
         [
-            (evdev::KeyCode::KEY_LEFTCTRL, true),
-            (evdev::KeyCode::KEY_LEFTCTRL, false),
-            (evdev::KeyCode::KEY_LEFTSHIFT, true),
-            (evdev::KeyCode::KEY_LEFTSHIFT, false),
+            (vibeconsole_core::key::Key::KEY_LEFTCTRL, true),
+            (vibeconsole_core::key::Key::KEY_LEFTCTRL, false),
+            (vibeconsole_core::key::Key::KEY_LEFTSHIFT, true),
+            (vibeconsole_core::key::Key::KEY_LEFTSHIFT, false),
         ]
     );
     // Detect's line says how hard the last hit was, and (ticket 203) whether it counted
@@ -16045,7 +16326,7 @@ fn saving_a_held_step_offers_to_hold_every_pad_that_runs_it() {
         &path,
         &mut stale,
         c,
-        0,
+        mappings::Context::akai(0),
         Some(Mapping::new(c, "F2", "hold").unwrap()),
         None,
     )
@@ -16999,18 +17280,22 @@ fn program_and_all_programs_presets() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mappings.tsv");
     let pad = Control::from_note(10, 36).unwrap();
-    let on = |context: u8, keys: &str| {
+    let on = |context: mappings::Context, keys: &str| {
         let mut m = Mapping::new(pad, keys, "hold").unwrap();
         m.context = context;
         m
     };
     let y = Mapping::new(Control::button(3), "Left", "hold").unwrap();
     let setup = |p1: &str, p2: &str| {
-        let mut all = vec![on(0, p1), on(1, p2), y.clone()];
+        let mut all = vec![
+            on(mappings::Context::akai(0), p1),
+            on(mappings::Context::akai(1), p2),
+            y.clone(),
+        ];
         all.sort_by_key(|m| (m.context, m.control));
         mappings::save(&path, &all).unwrap();
     };
-    let keys_of = |context: u8| {
+    let keys_of = |context: mappings::Context| {
         mappings::load(&path)
             .unwrap()
             .into_iter()
@@ -17024,7 +17309,7 @@ fn program_and_all_programs_presets() {
         all.extend([Escape, Escape]);
         let mut ui = Script {
             keys: all.into(),
-            context: 1, // Program 2 selected
+            context: mappings::Context::akai(1), // Program 2 selected
             ..Default::default()
         };
         settings_menu(&mut ui, &path).unwrap();
@@ -17056,8 +17341,16 @@ fn program_and_all_programs_presets() {
         screens.contains("Loaded Live preset successfully"),
         "{screens}"
     );
-    assert_eq!(keys_of(1).as_deref(), Some("F2"), "Program 2 comes back");
-    assert_eq!(keys_of(0).as_deref(), Some("F4"), "Program 1 stays");
+    assert_eq!(
+        keys_of(mappings::Context::akai(1)).as_deref(),
+        Some("F2"),
+        "Program 2 comes back"
+    );
+    assert_eq!(
+        keys_of(mappings::Context::akai(0)).as_deref(),
+        Some("F4"),
+        "Program 1 stays"
+    );
     assert!(mappings::load(&path).unwrap().contains(&y), "Xbox stays");
     let mut config = mappings::load_config(&path).unwrap();
     assert!(config.profile("Firefox").is_some(), "profiles stay");
@@ -17073,7 +17366,10 @@ fn program_and_all_programs_presets() {
         "{screens}"
     );
     assert_eq!(
-        (keys_of(0), keys_of(1)),
+        (
+            keys_of(mappings::Context::akai(0)),
+            keys_of(mappings::Context::akai(1))
+        ),
         (Some("F4".into()), Some("F2".into()))
     );
     assert!(
@@ -17136,7 +17432,7 @@ fn claude_profiles_are_reviewed_and_bad_replies_save_nothing() {
     };
     let reply = format!(
         "Sure!\n```\n{}```\n",
-        mappings::export_profile(&profile).unwrap()
+        vibeconsole_core::exchange::export_profile(&profile).unwrap()
     );
     let ask = |claude: String, confirm: Vec<Key>| {
         let mut keys = vec![Enter, Enter]; // the app, no wish
@@ -17181,7 +17477,10 @@ fn claude_profiles_are_reviewed_and_bad_replies_save_nothing() {
         .unwrap(),
     ];
     command.mappings[0].label = "Bank A Pad 1".into();
-    let sudo = format!("```\n{}```\n", mappings::export_profile(&command).unwrap());
+    let sudo = format!(
+        "```\n{}```\n",
+        vibeconsole_core::exchange::export_profile(&command).unwrap()
+    );
     let screens = ask(sudo, vec![Enter]);
     assert!(
         screens.iter().any(
@@ -17216,7 +17515,10 @@ fn claude_profiles_ask_for_devices_and_name_every_control() {
             Mapping::new(Control::button(0), "Ctrl+T", "hold").unwrap(),
         ],
     };
-    let reply = format!("```\n{}```\n", mappings::export_profile(&profile).unwrap());
+    let reply = format!(
+        "```\n{}```\n",
+        vibeconsole_core::exchange::export_profile(&profile).unwrap()
+    );
     let run = |claude: String, devices: Vec<Key>, then: Vec<Key>| {
         let mut keys = vec![Enter, Enter]; // the app, no wish
         keys.extend(devices);
@@ -17308,7 +17610,17 @@ fn menus_save_both_banks_cancel_edit_remove_and_preserve_failed_save() {
     assert_eq!(current[0].keys, ["Shift"]);
     block_saves(&path);
     let previous = current.clone();
-    assert!(commit(&path, &mut current, a, 0, None, None).is_err());
+    assert!(
+        commit(
+            &path,
+            &mut current,
+            a,
+            mappings::Context::akai(0),
+            None,
+            None
+        )
+        .is_err()
+    );
     assert_eq!(current, previous);
     assert_eq!(mappings::load(&path).unwrap(), previous);
     std::fs::remove_dir_all(dir).unwrap();
@@ -18936,15 +19248,19 @@ fn deleting_a_saved_sequence_in_use_lists_asks_and_clears_every_use() {
     };
     let pad = |note| Control::from_note(10, note).unwrap();
     let south = Control::button(0); // built-in default: Enter
-    let xbox2 = mappings::xbox_context(2, 1);
+    let xbox2 = mappings::Context::xbox(2, 1);
     let mut config = mappings::Config {
         sequences: vec![
             ("notes".into(), vec![send("plan")]),
             ("keep".into(), vec![send("review")]),
         ],
         mappings: vec![
-            map(pad(36), 0, run()),
-            map(pad(37), 0, Action::SavedSequence("keep".into())), // untouched
+            map(pad(36), mappings::Context::akai(0), run()),
+            map(
+                pad(37),
+                mappings::Context::akai(0),
+                Action::SavedSequence("keep".into()),
+            ), // untouched
             map(south, xbox2, run()),
         ],
         ..mappings::Config::default()
@@ -18952,7 +19268,7 @@ fn deleting_a_saved_sequence_in_use_lists_asks_and_clears_every_use() {
     config.profiles.push(mappings::Profile {
         name: "browser".into(),
         apps: vec!["firefox.desktop".into()],
-        mappings: vec![map(pad(38), 0, run())],
+        mappings: vec![map(pad(38), mappings::Context::akai(0), run())],
     });
     mappings::save_config(&path, &config).unwrap();
     let before = config_folder(&path);
@@ -19005,9 +19321,13 @@ fn deleting_a_saved_sequence_in_use_lists_asks_and_clears_every_use() {
             .find(|m| m.control == c && m.context == context)
             .map(|m| m.action.clone())
     };
-    assert_eq!(does(pad(36), 0), None, "unassigned");
     assert_eq!(
-        does(pad(37), 0),
+        does(pad(36), mappings::Context::akai(0)),
+        None,
+        "unassigned"
+    );
+    assert_eq!(
+        does(pad(37), mappings::Context::akai(0)),
         Some(Action::SavedSequence("keep".into())),
         "others untouched"
     );
@@ -19514,7 +19834,7 @@ fn a_tapped_risky_pad_says_to_hold_it() {
 #[test]
 fn xbox_shortcuts_keep_a_verified_akai_session_running() {
     use crate::feedback::{Octave, Resolver, Settings, State};
-    use evdev::KeyCode;
+    use vibeconsole_core::key::Key as K;
     let dir = std::env::temp_dir().join(format!("vibeconsole-xbox-akai-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -19556,7 +19876,7 @@ fn xbox_shortcuts_keep_a_verified_akai_session_running() {
     assert!(ui.wanted_run && !ui.suspended, "paused: {}", ui.error);
     assert!(ui.error.is_empty(), "{}", ui.error);
     let recorded = &ui.output.as_ref().unwrap().recorded;
-    for key in [KeyCode::KEY_LEFT, KeyCode::KEY_ENTER, KeyCode::KEY_F1] {
+    for key in [K::KEY_LEFT, K::KEY_ENTER, K::KEY_F1] {
         assert!(
             recorded.contains(&(key, true)),
             "{key:?} typed: {recorded:?}"
@@ -19645,15 +19965,15 @@ fn xbox_status_lines_show_and_follow_the_layer() {
         dir: "/tmp".into(),
         line: line.into(),
     };
-    let status = |control: Control, context: u8, line: &str| {
+    let status = |control: Control, context: mappings::Context, line: &str| {
         let mut m = Mapping::new_action(control, mappings::Input::Pad, command(line)).unwrap();
         m.status = true;
         m.context = context;
         m
     };
     let (x, b) = (Control::button(2), Control::button(1));
-    let layer1 = status(x, mappings::GAMEPAD_CONTEXT, "build");
-    let layer2 = status(b, mappings::GAMEPAD_LAYER_2, "deploy");
+    let layer1 = status(x, mappings::Context::xbox(1, 1), "build");
+    let layer2 = status(b, mappings::Context::xbox(1, 2), "deploy");
     mappings::save(&path, &[layer1, layer2]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     ui.actions = crate::actions::Dispatcher::with(|_, _, _| Ok("started".into()));
@@ -19755,7 +20075,7 @@ fn the_xbox_controller_notice_stays_through_detection_notices() {
 /// next fresh press fires once.
 #[test]
 fn a_disconnect_mid_press_releases_once_and_queued_presses_after_it_fire_nothing() {
-    use evdev::KeyCode;
+    use vibeconsole_core::key::Key as K;
     let dir = std::env::temp_dir().join(format!("vibeconsole-243-drop-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -19787,7 +20107,7 @@ fn a_disconnect_mid_press_releases_once_and_queued_presses_after_it_fire_nothing
     pad(&mut ui).stand_in_button(y, true);
     ui.tick().unwrap();
     let recorded = |ui: &Terminal| ui.output.as_ref().unwrap().recorded.clone();
-    assert_eq!(recorded(&ui), [(KeyCode::KEY_LEFT, true)]);
+    assert_eq!(recorded(&ui), [(K::KEY_LEFT, true)]);
 
     pad(&mut ui).stand_in_link(false);
     pad(&mut ui).stand_in_link(true);
@@ -19802,7 +20122,7 @@ fn a_disconnect_mid_press_releases_once_and_queued_presses_after_it_fire_nothing
     }
     assert_eq!(
         recorded(&ui),
-        [(KeyCode::KEY_LEFT, true), (KeyCode::KEY_LEFT, false)],
+        [(K::KEY_LEFT, true), (K::KEY_LEFT, false)],
         "released once; nothing queued behind the drop fired"
     );
     assert!(
@@ -19816,7 +20136,7 @@ fn a_disconnect_mid_press_releases_once_and_queued_presses_after_it_fire_nothing
     pad(&mut ui).stand_in_button(up, false);
     ui.tick().unwrap();
     let after = recorded(&ui).split_off(2);
-    assert_eq!(after, [(KeyCode::KEY_UP, true), (KeyCode::KEY_UP, false)]);
+    assert_eq!(after, [(K::KEY_UP, true), (K::KEY_UP, false)]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -19825,7 +20145,7 @@ fn a_disconnect_mid_press_releases_once_and_queued_presses_after_it_fire_nothing
 /// suspends first, releasing a held Xbox key, before the full set takes over.
 #[test]
 fn xbox_runs_alone_until_a_midi_program_is_verified() {
-    use evdev::KeyCode;
+    use vibeconsole_core::key::Key as K;
     let dir = std::env::temp_dir().join(format!("vibeconsole-xbox-alone-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -19863,16 +20183,10 @@ fn xbox_runs_alone_until_a_midi_program_is_verified() {
     ui.handle_events(vec![Event::Press(Control::button(0))])
         .unwrap(); // A held
     let recorded = ui.output.as_ref().unwrap().recorded.clone();
+    assert!(recorded.contains(&(K::KEY_LEFT, true)), "{recorded:?}");
+    assert!(recorded.contains(&(K::KEY_ENTER, true)), "{recorded:?}");
     assert!(
-        recorded.contains(&(KeyCode::KEY_LEFT, true)),
-        "{recorded:?}"
-    );
-    assert!(
-        recorded.contains(&(KeyCode::KEY_ENTER, true)),
-        "{recorded:?}"
-    );
-    assert!(
-        !recorded.contains(&(KeyCode::KEY_F1, true)),
+        !recorded.contains(&(K::KEY_F1, true)),
         "the unverified pad typed: {recorded:?}"
     );
     // v7.7 ticket 265: the reason the pads wait (ticket 253's recovery hint) stays on
@@ -19989,7 +20303,7 @@ fn flow_success_restores_running_and_failure_stays_paused_with_its_stage() {
             }
         });
         ui.wanted_run = was_running;
-        ui.context = 2; // headless = service: Program 3 must resume too (run_mode refuses it)
+        ui.context = mappings::Context::akai(2); // headless = service: Program 3 must resume too (run_mode refuses it)
         ui.begin_flow(None).unwrap();
         assert!(!ui.wanted_run && ui.dictation.pending()); // keys released, output paused meanwhile
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -20073,7 +20387,7 @@ fn a_failed_flow_step_leaves_keys_released_and_says_what_to_do_by_hand() {
         });
         ui.handle_events(vec![Event::Press(shift)]).unwrap();
         ui.begin_flow(None).unwrap();
-        let key = (evdev::KeyCode::KEY_LEFTSHIFT, false);
+        let key = (vibeconsole_core::key::Key::KEY_LEFTSHIFT, false);
         let recorded = &ui.output.as_ref().unwrap().recorded;
         assert_eq!(recorded.last(), Some(&key), "{why}");
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -20142,7 +20456,7 @@ fn service_resumes_after_a_cancelled_flow_repair_and_names_the_cause() {
     let held = |ui: &Terminal| {
         let recorded = &ui.output.as_ref().unwrap().recorded;
         (recorded.iter().rev())
-            .find(|(k, _)| *k == evdev::KeyCode::KEY_LEFTSHIFT)
+            .find(|(k, _)| *k == vibeconsole_core::key::Key::KEY_LEFTSHIFT)
             .is_some_and(|(_, down)| *down)
     };
     assert!(held(&ui), "Shift held");
@@ -20177,7 +20491,7 @@ fn service_resumes_after_a_cancelled_flow_repair_and_names_the_cause() {
     assert!(
         !recorded[before..]
             .iter()
-            .any(|(k, d)| *k == evdev::KeyCode::KEY_DOWN && *d),
+            .any(|(k, d)| *k == vibeconsole_core::key::Key::KEY_DOWN && *d),
         "the queued press never fires: {recorded:?}"
     );
     let note = std::fs::read_to_string(dir.join(FLOW_MARKER)).unwrap();
@@ -20210,7 +20524,7 @@ fn a_session_stopped_while_flow_closes_releases_keys_and_reopens_flow_once() {
     });
     ui.handle_events(vec![Event::Press(shift)]).unwrap();
     ui.begin_flow(None).unwrap();
-    let key = (evdev::KeyCode::KEY_LEFTSHIFT, false);
+    let key = (vibeconsole_core::key::Key::KEY_LEFTSHIFT, false);
     assert_eq!(ui.output.as_ref().unwrap().recorded.last(), Some(&key));
     until(|| steps.lock().unwrap().contains(&Step::Stopped));
     assert!(!steps.lock().unwrap().contains(&Step::Launch));
@@ -20350,7 +20664,7 @@ fn presses_while_a_cancelled_repair_reopens_flow_are_refused_and_never_run() {
     ui.agent_states.clear();
     ui.script = None;
     press(&mut ui, down);
-    let key = (evdev::KeyCode::KEY_DOWN, true);
+    let key = (vibeconsole_core::key::Key::KEY_DOWN, true);
     assert!(ui.output.as_ref().unwrap().recorded.contains(&key));
 
     drop(still_reopening);
@@ -21384,7 +21698,7 @@ fn a_flow_retry_on_test_time_ends_once_and_a_stop_puts_keys_and_lights_back() {
         assert!(Instant::now() < deadline, "the octave reaches the Akai");
         std::thread::yield_now();
     }
-    let shift = evdev::KeyCode::KEY_LEFTSHIFT;
+    let shift = vibeconsole_core::key::Key::KEY_LEFTSHIFT;
     let (dispatcher, counts) = flow(usize::MAX, Duration::ZERO);
     ui.actions = dispatcher;
     let stop = Arc::clone(&ui.stop);
@@ -21498,11 +21812,11 @@ fn a_layer_change_shows_checking_then_its_own_actions_state() {
     let mut config = mappings::load_config(&path).unwrap();
     let wait = crate::actions::Action::Sequence(vec![crate::actions::Step::Wait(100)]);
     let mut tap = Mapping::new_action(x, mappings::Input::Pad, wait).unwrap();
-    tap.context = mappings::xbox_context(1, 1);
+    tap.context = mappings::Context::xbox(1, 1);
     tap.status = true;
     let mut flow =
         Mapping::new_action(x, mappings::Input::Pad, crate::actions::Action::Flow).unwrap();
-    flow.context = mappings::xbox_context(1, 2);
+    flow.context = mappings::Context::xbox(1, 2);
     (flow.status, flow.risky) = (true, true);
     config.mappings.extend([tap, flow]);
     mappings::save_config(&path, &config).unwrap();
@@ -21576,7 +21890,7 @@ fn the_flow_button_fires_once_after_a_whole_hold_and_never_on_a_short_press() {
     let mut config = mappings::load_config(&path).unwrap();
     let mut flow =
         Mapping::new_action(x, mappings::Input::Pad, crate::actions::Action::Flow).unwrap();
-    flow.context = mappings::xbox_context(1, 2);
+    flow.context = mappings::Context::xbox(1, 2);
     (flow.status, flow.risky) = (true, true);
     config.mappings.push(flow);
     mappings::save_config(&path, &config).unwrap();
@@ -21821,7 +22135,9 @@ fn dictation_health_replaces_old_lines_while_checking_and_can_leave_early() {
         .unwrap()
         .recorded
         .iter()
-        .filter_map(|(key, down)| (*key == evdev::KeyCode::KEY_LEFTSHIFT).then_some(*down))
+        .filter_map(|(key, down)| {
+            (*key == vibeconsole_core::key::Key::KEY_LEFTSHIFT).then_some(*down)
+        })
         .collect::<Vec<_>>();
     assert_eq!(
         shift_edges,
@@ -23502,7 +23818,7 @@ fn live_opens_off_pause_so_a_stray_enter_never_pauses() {
     let recorded = &ui.output.as_ref().unwrap().recorded;
     assert_eq!(
         recorded.last(),
-        Some(&(evdev::KeyCode::KEY_LEFTSHIFT, false))
+        Some(&(vibeconsole_core::key::Key::KEY_LEFTSHIFT, false))
     );
     assert!(ui.wanted_run, "output keeps running");
     drop(ui);
@@ -23682,7 +23998,7 @@ fn learn_says_it_waits_for_a_lost_akai_and_learns_once_it_is_back() {
     let shift = recorded
         .iter()
         .rev()
-        .find(|(k, _)| *k == evdev::KeyCode::KEY_LEFTSHIFT);
+        .find(|(k, _)| *k == vibeconsole_core::key::Key::KEY_LEFTSHIFT);
     assert_eq!(
         shift.map(|(_, down)| *down),
         Some(false),
@@ -24241,8 +24557,8 @@ fn each_way_to_pause_shows_and_journals_its_cause() {
         ui.pause_by(opened_by).unwrap();
         let recorded = &ui.output.as_ref().unwrap().recorded;
         assert_eq!(
-            (recorded.iter().rev()).find(|(k, _)| *k == evdev::KeyCode::KEY_LEFTSHIFT),
-            Some(&(evdev::KeyCode::KEY_LEFTSHIFT, false)),
+            (recorded.iter().rev()).find(|(k, _)| *k == vibeconsole_core::key::Key::KEY_LEFTSHIFT),
+            Some(&(vibeconsole_core::key::Key::KEY_LEFTSHIFT, false)),
             "held keys released"
         );
         ui.notice.clear();
@@ -24332,8 +24648,8 @@ fn a_rejected_action_and_a_lost_controller_name_their_stage() {
     assert!(!ui.wanted_run);
     let recorded = &ui.output.as_ref().unwrap().recorded;
     assert_eq!(
-        (recorded.iter().rev()).find(|(k, _)| *k == evdev::KeyCode::KEY_LEFTSHIFT),
-        Some(&(evdev::KeyCode::KEY_LEFTSHIFT, false)),
+        (recorded.iter().rev()).find(|(k, _)| *k == vibeconsole_core::key::Key::KEY_LEFTSHIFT),
+        Some(&(vibeconsole_core::key::Key::KEY_LEFTSHIFT, false)),
         "held keys released"
     );
     assert_eq!(
@@ -24358,8 +24674,8 @@ fn a_rejected_action_and_a_lost_controller_name_their_stage() {
     assert!(ui.wanted_run && !ui.context_verified);
     let recorded = &ui.output.as_ref().unwrap().recorded;
     assert_eq!(
-        (recorded.iter().rev()).find(|(k, _)| *k == evdev::KeyCode::KEY_LEFTSHIFT),
-        Some(&(evdev::KeyCode::KEY_LEFTSHIFT, false)),
+        (recorded.iter().rev()).find(|(k, _)| *k == vibeconsole_core::key::Key::KEY_LEFTSHIFT),
+        Some(&(vibeconsole_core::key::Key::KEY_LEFTSHIFT, false)),
         "held keys released"
     );
     let state = ui.run_state();
@@ -24589,14 +24905,14 @@ fn the_listening_notice_is_cleared_by_state_not_by_its_text() {
 /// MIDI program, the keys run on their own.
 #[test]
 fn button_key_releases_on_unplug_and_fires_on_first_fresh_press() {
-    use evdev::KeyCode;
     use vibeconsole_core::button_devices::stand_in::Fixture;
+    use vibeconsole_core::key::Key as K;
 
     let (dir, mut ui, _, _) = configure_session("button-key-replug");
     let pad = Fixture::new("Numpad", "usb1", "event1", false);
     let mut config = mappings::load_config(&ui.path).unwrap();
     config.button_devices.push(pad.identity.clone());
-    let key = Control::key(0, KeyCode::KEY_KP7.0);
+    let key = Control::key(0, K::KEY_KP7.0);
     config
         .mappings
         .push(Mapping::new(key, "Shift", "hold").unwrap());
@@ -24612,10 +24928,10 @@ fn button_key_releases_on_unplug_and_fires_on_first_fresh_press() {
         assert!(!ui.button_devices.is_empty(), "taken over");
     };
     let shift_up = |ui: &Terminal| {
-        ui.output.as_ref().unwrap().recorded.last() == Some(&(KeyCode::KEY_LEFTSHIFT, false))
+        ui.output.as_ref().unwrap().recorded.last() == Some(&(K::KEY_LEFTSHIFT, false))
     };
     connect(&mut ui, &pad);
-    pad.key(KeyCode::KEY_KP7, true);
+    pad.key(K::KEY_KP7, true);
     ui.poll_button_devices().unwrap();
     assert_eq!(shifts(&ui), 1, "the key fires its mapping");
     assert!(!shift_up(&ui), "held while the key is down");
@@ -24628,16 +24944,16 @@ fn button_key_releases_on_unplug_and_fires_on_first_fresh_press() {
 
     let again = Fixture::new("Numpad", "usb2", "event2", false);
     connect(&mut ui, &again);
-    again.key(KeyCode::KEY_KP7, false); // a release whose press wasn't seen
-    again.key(KeyCode::KEY_KP7, true);
-    again.key(KeyCode::KEY_KP7, false);
+    again.key(K::KEY_KP7, false); // a release whose press wasn't seen
+    again.key(K::KEY_KP7, true);
+    again.key(K::KEY_KP7, false);
     ui.release_all().unwrap(); // a transition while those wait
     ui.poll_button_devices().unwrap();
     assert_eq!(shifts(&ui), 1, "nothing queued before a transition replays");
-    again.key(KeyCode::KEY_KP7, true);
+    again.key(K::KEY_KP7, true);
     ui.poll_button_devices().unwrap();
     assert_eq!(shifts(&ui), 2, "the first fresh press fires");
-    again.key(KeyCode::KEY_KP7, false);
+    again.key(K::KEY_KP7, false);
     ui.poll_button_devices().unwrap();
     assert!(shift_up(&ui));
 
@@ -24648,7 +24964,7 @@ fn button_key_releases_on_unplug_and_fires_on_first_fresh_press() {
     ui.gamepad_only(false).unwrap();
     assert!(!ui.suspended, "{}", ui.notice);
     assert!(ui.notice.contains("button devices run on their own"));
-    again.key(KeyCode::KEY_KP7, true);
+    again.key(K::KEY_KP7, true);
     ui.poll_button_devices().unwrap();
     assert_eq!(shifts(&ui), 3, "keys fire without a verified MIDI program");
     std::fs::remove_dir_all(dir).unwrap();
@@ -24698,7 +25014,8 @@ fn picked_keyboard_keys_fire_and_go_back_to_the_desktop_on_pause_and_when_lost()
         matches!(end.read(&mut [0; 8]), Ok(0))
     };
     let shift_up = |ui: &Terminal| {
-        ui.output.as_ref().unwrap().recorded.last() == Some(&(evdev::KeyCode::KEY_LEFTSHIFT, false))
+        ui.output.as_ref().unwrap().recorded.last()
+            == Some(&(vibeconsole_core::key::Key::KEY_LEFTSHIFT, false))
     };
 
     // Another program saved a mapping for F9: until the reload that runs it, F9 types.
@@ -24812,15 +25129,15 @@ fn picked_keyboard_keys_fire_and_go_back_to_the_desktop_on_pause_and_when_lost()
 /// types itself takes that key out of the catch first, and puts it back once it is let go.
 #[test]
 fn keys_vibeconsole_types_get_past_the_keys_picked_on_the_keyboard() {
-    use evdev::KeyCode;
     use std::io::Write;
     use std::os::unix::net::UnixStream;
     use vibeconsole_core::button_devices::KEYBOARD;
+    use vibeconsole_core::key::Key as K;
 
     let (dir, mut ui, _, [.., shift]) = configure_session("typed-past-picked");
     let mut config = mappings::load_config(&ui.path).unwrap();
-    let nine = Control::key(KEYBOARD, KeyCode::KEY_9.0);
-    let zero = Control::key(KEYBOARD, KeyCode::KEY_0.0);
+    let nine = Control::key(KEYBOARD, K::KEY_9.0);
+    let zero = Control::key(KEYBOARD, K::KEY_0.0);
     (config.mappings).retain(|m| m.control != shift);
     (config.mappings).extend([
         Mapping::new(shift, "0", "hold").unwrap(),
@@ -24843,7 +25160,7 @@ fn keys_vibeconsole_types_get_past_the_keys_picked_on_the_keyboard() {
         let (ours, theirs) = UnixStream::pair().unwrap();
         if let Some((caught, before)) = extension.borrow_mut().last_mut() {
             // The user's 9, pressed just before the extension let go of the last catch.
-            if keys == [KeyCode::KEY_9.0] && caught.len() == 2 {
+            if keys == [K::KEY_9.0] && caught.len() == 2 {
                 before.write_all(b"10 -\n").unwrap();
             }
             before.shutdown(std::net::Shutdown::Both).unwrap();
@@ -24873,13 +25190,13 @@ fn keys_vibeconsole_types_get_past_the_keys_picked_on_the_keyboard() {
         [10],
         "0 is given back before it is pressed, 9 isn't"
     );
-    assert_eq!(typed(&ui, KeyCode::KEY_0), [true]);
+    assert_eq!(typed(&ui, K::KEY_0), [true]);
     ui.poll_keyboard_keys().unwrap();
     assert_eq!(shifts(&ui), 1, "the user's 9 just before it isn't lost");
     later(&mut ui);
     ui.poll_keyboard_keys().unwrap();
     assert_eq!(last(), [10], "not caught again while VibeConsole holds it");
-    ui.output.as_mut().unwrap().tap(&[KeyCode::KEY_9]).unwrap();
+    ui.output.as_mut().unwrap().tap(&[K::KEY_9]).unwrap();
     assert_eq!(last(), [0u16; 0]);
     later(&mut ui);
     ui.poll_keyboard_keys().unwrap();
@@ -24890,7 +25207,7 @@ fn keys_vibeconsole_types_get_past_the_keys_picked_on_the_keyboard() {
     );
     ui.handle_events(vec![Event::Release(shift, crate::ReleaseType::NoteOff)])
         .unwrap();
-    assert_eq!(typed(&ui, KeyCode::KEY_0), [true, false]);
+    assert_eq!(typed(&ui, K::KEY_0), [true, false]);
     ui.poll_keyboard_keys().unwrap();
     assert_eq!(last(), [10, 11], "then the keyboard's 0 is caught again");
     assert_eq!(shifts(&ui), 1, "the held 9 stays held, once");
@@ -24908,7 +25225,7 @@ fn keys_vibeconsole_types_get_past_the_keys_picked_on_the_keyboard() {
     // A pause lets go of the held key and gives every picked key back.
     ui.handle_events(vec![Event::Press(shift)]).unwrap();
     ui.pause(PauseCause::PauseCommand).unwrap();
-    assert_eq!(typed(&ui, KeyCode::KEY_0).last(), Some(&false));
+    assert_eq!(typed(&ui, K::KEY_0).last(), Some(&false));
     assert!(ui.picked.borrow().caught.is_none());
 
     // The desktop doesn't answer: a button's key is still sent, and the session runs on.
@@ -24931,14 +25248,14 @@ fn keys_vibeconsole_types_get_past_the_keys_picked_on_the_keyboard() {
     ui.poll_keyboard_keys().unwrap();
     ui.notice.clear();
     answers.set(false);
-    let sent = typed(&ui, KeyCode::KEY_0).len();
+    let sent = typed(&ui, K::KEY_0).len();
     ui.handle_events(vec![Event::Press(shift)]).unwrap();
-    assert_eq!(typed(&ui, KeyCode::KEY_0).len(), sent + 1);
-    let shift_up = (evdev::KeyCode::KEY_LEFTSHIFT, false);
+    assert_eq!(typed(&ui, K::KEY_0).len(), sent + 1);
+    let shift_up = (vibeconsole_core::key::Key::KEY_LEFTSHIFT, false);
     ui.poll_keyboard_keys().unwrap();
     assert!(ui.wanted_run && ui.picked.borrow().caught.is_none());
     assert_eq!(
-        typed(&ui, KeyCode::KEY_0).last(),
+        typed(&ui, K::KEY_0).last(),
         Some(&true),
         "the button is still down, so its key is too"
     );
@@ -24958,8 +25275,8 @@ fn keys_vibeconsole_types_get_past_the_keys_picked_on_the_keyboard() {
 
 #[test]
 fn button_devices_wait_for_release_and_are_given_back_on_pause_unplug_and_removal() {
-    use evdev::KeyCode;
     use vibeconsole_core::button_devices::stand_in::Fixture;
+    use vibeconsole_core::key::Key as K;
 
     let (dir, mut ui, _, [.., shift]) = configure_session("take-over-numpad");
     let path = ui.path.clone();
@@ -24992,17 +25309,17 @@ fn button_devices_wait_for_release_and_are_given_back_on_pause_unplug_and_remova
     };
 
     ui.handle_events(vec![Event::Press(shift)]).unwrap();
-    pad.key(KeyCode::KEY_KP7, true);
+    pad.key(K::KEY_KP7, true);
     poll(&mut ui);
     poll(&mut ui);
     assert!(pad.transitions().is_empty(), "a held key prevents takeover");
-    pad.key(KeyCode::KEY_KP7, false);
+    pad.key(K::KEY_KP7, false);
     poll(&mut ui);
     poll(&mut ui);
     assert_eq!(pad.transitions(), [true]);
     assert_eq!(
         ui.output.as_ref().unwrap().recorded.last(),
-        Some(&(KeyCode::KEY_LEFTSHIFT, false))
+        Some(&(K::KEY_LEFTSHIFT, false))
     );
 
     ui.pause(PauseCause::PauseCommand).unwrap();
@@ -25022,7 +25339,7 @@ fn button_devices_wait_for_release_and_are_given_back_on_pause_unplug_and_remova
     let mut config = mappings::load_config(&path).unwrap();
     config.button_devices.push(other.identity.clone());
     // v7.9 ticket 41: Numpad 7 on each device does something different.
-    let kp7 = KeyCode::KEY_KP7.0;
+    let kp7 = K::KEY_KP7.0;
     config.mappings.extend([
         Mapping::new(Control::key(0, kp7), "Ctrl", "hold").unwrap(),
         Mapping::new(Control::key(1, kp7), "Shift", "hold").unwrap(),
@@ -25054,21 +25371,23 @@ fn button_devices_wait_for_release_and_are_given_back_on_pause_unplug_and_remova
     assert!(ui.button_devices.contains(&other.identity));
     // The other device took the first place: its Numpad 7 still does its own action.
     let saved = mappings::load_config(&path).unwrap().mappings;
-    let moved = saved.iter().find(|m| m.context == mappings::BUTTON_CONTEXT);
+    let moved = saved
+        .iter()
+        .find(|m| m.context == mappings::Context::Buttons);
     assert_eq!(
         moved.map(|m| (m.control, m.keys.clone())),
         Some((Control::key(0, kp7), vec!["Shift".into()]))
     );
     let before = shifts(&ui);
-    other.key(KeyCode::KEY_KP7, true);
+    other.key(K::KEY_KP7, true);
     ui.poll_button_devices().unwrap();
     assert_eq!(shifts(&ui), before + 1, "removal reloads the keys' places");
     assert!(
         !(ui.output.as_ref().unwrap().recorded.iter())
-            .any(|(key, down)| *key == KeyCode::KEY_LEFTCTRL && *down),
+            .any(|(key, down)| *key == K::KEY_LEFTCTRL && *down),
         "the removed device's key never fires"
     );
-    other.key(KeyCode::KEY_KP7, false);
+    other.key(K::KEY_KP7, false);
     ui.poll_button_devices().unwrap();
     drop(ui);
     assert_eq!(other.transitions(), [true, false]);
@@ -25078,8 +25397,8 @@ fn button_devices_wait_for_release_and_are_given_back_on_pause_unplug_and_remova
 #[test]
 fn tell_agent_waits_for_focus_review_and_never_replays_a_release() {
     use crate::actions::Action;
-    use evdev::KeyCode;
     use std::io::{Read, Write};
+    use vibeconsole_core::key::Key as K;
     let (dir, mut ui, ran, [pad, ..]) = configure_session("tell-agent");
     let mut config = mappings::load_config(&ui.path).unwrap();
     config.flow_shortcut = vec!["Shift".into()];
@@ -25115,8 +25434,8 @@ fn tell_agent_waits_for_focus_review_and_never_replays_a_release() {
     ui.agent_states.clear();
 
     for (id, key, reply) in [
-        (0, KeyCode::KEY_ENTER, b"sHello ${SELECTION}".as_slice()),
-        (1, KeyCode::KEY_ESC, b"b"),
+        (0, K::KEY_ENTER, b"sHello ${SELECTION}".as_slice()),
+        (1, K::KEY_ESC, b"b"),
     ] {
         let (window, mut peer) = crate::listening::Listener::fixture(&dir, "Listener", "Editor");
         let play = ui.script.as_mut().unwrap();
@@ -25133,7 +25452,7 @@ fn tell_agent_waits_for_focus_review_and_never_replays_a_release() {
         assert_eq!(byte, [b's']);
         assert_eq!(
             &ui.output.as_ref().unwrap().recorded[before..],
-            &[(KeyCode::KEY_LEFTSHIFT, true)]
+            &[(K::KEY_LEFTSHIFT, true)]
         );
         ui.handle_events(vec![release.clone()]).unwrap();
         peer.read_exact(&mut byte).unwrap();
@@ -25147,7 +25466,7 @@ fn tell_agent_waits_for_focus_review_and_never_replays_a_release() {
             .unwrap();
         assert_eq!(
             &ui.output.as_ref().unwrap().recorded[before + 1..],
-            &[(KeyCode::KEY_LEFTSHIFT, false), (key, true), (key, false)]
+            &[(K::KEY_LEFTSHIFT, false), (key, true), (key, false)]
         );
         peer.write_all(reply).unwrap();
         drop(peer);
@@ -25198,7 +25517,7 @@ fn tell_agent_waits_for_focus_review_and_never_replays_a_release() {
     assert!(ran.try_recv().is_err());
     assert_eq!(
         ui.output.as_ref().unwrap().recorded.last(),
-        Some(&(KeyCode::KEY_LEFTSHIFT, false))
+        Some(&(K::KEY_LEFTSHIFT, false))
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -25210,7 +25529,7 @@ fn tell_agent_waits_for_focus_review_and_never_replays_a_release() {
 #[test]
 fn hold_to_talk_holds_flows_shortcut_until_release_or_pause() {
     use crate::actions::Action;
-    use evdev::KeyCode;
+    use vibeconsole_core::key::Key as K;
     let dir = std::env::temp_dir().join(format!("vibeconsole-talk-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -25258,7 +25577,7 @@ fn hold_to_talk_holds_flows_shortcut_until_release_or_pause() {
     config.flow_shortcut = vec!["Ctrl".into(), "Shift".into()];
     mappings::save_config(&path, &config).unwrap();
     start(&mut ui);
-    let (ctrl, shift) = (KeyCode::KEY_LEFTCTRL, KeyCode::KEY_LEFTSHIFT);
+    let (ctrl, shift) = (K::KEY_LEFTCTRL, K::KEY_LEFTSHIFT);
     ui.handle_events(vec![press.clone()]).unwrap();
     assert_eq!(recorded(&ui), [(ctrl, true), (shift, true)]);
     assert!(ui.notice.contains("Listening"), "{}", ui.notice);
@@ -25375,9 +25694,9 @@ fn orca_answer_mode_targets_the_exact_local_pane_and_holds_when_focus_is_unknown
     let [a, b, x, y, right, down] = [0, 1, 2, 3, 16, 14].map(Control::button);
     let mut config = mappings::load_config(&ui.path).unwrap();
     let mut activate = Mapping::new_action(y, mappings::Input::Pad, Action::Answer).unwrap();
-    activate.context = mappings::GAMEPAD_CONTEXT;
+    activate.context = mappings::Context::xbox(1, 1);
     let mut unsupported = Mapping::new(right, "Super+F1", "tap").unwrap();
-    unsupported.context = mappings::ANSWER_CONTEXT;
+    unsupported.context = mappings::Context::Answer;
     config.mappings.extend([activate, unsupported]);
     mappings::save_config(&ui.path, &config).unwrap();
     stand_in(&mut ui);
@@ -25508,12 +25827,12 @@ fn orca_answer_mode_targets_the_exact_local_pane_and_holds_when_focus_is_unknown
 #[test]
 fn answer_mode_sends_keys_to_the_waiting_tmux_agent() {
     use crate::actions::Action;
-    use evdev::KeyCode;
+    use vibeconsole_core::key::Key as K;
     let (dir, mut ui, dispatched, _) = configure_session("answer-mode");
     let [a, b, x, y, down] = [0, 1, 2, 3, 14].map(Control::button);
     let mut config = mappings::load_config(&ui.path).unwrap();
     let mut answer = Mapping::new_action(y, mappings::Input::Pad, Action::Answer).unwrap();
-    answer.context = mappings::xbox_context(1, 1);
+    answer.context = mappings::Context::xbox(1, 1);
     config.mappings.push(answer);
     let app = "org.gnome.Ptyxis.desktop";
     config.tmux_app = Some(app.into());
@@ -25641,7 +25960,7 @@ fn answer_mode_sends_keys_to_the_waiting_tmux_agent() {
     assert_eq!(ran(&ui).len(), sent);
     assert_eq!(
         typed(&ui).last(),
-        Some(&(KeyCode::KEY_DOWN, false)),
+        Some(&(K::KEY_DOWN, false)),
         "D-pad down is the keyboard's again"
     );
 
@@ -25668,7 +25987,7 @@ fn answer_mode_sends_keys_to_the_waiting_tmux_agent() {
     let sent = ran(&ui).len();
     tap(&mut ui, down);
     assert_eq!(ran(&ui).len(), sent, "a pause left answer mode");
-    assert_eq!(typed(&ui).last(), Some(&(KeyCode::KEY_DOWN, false)));
+    assert_eq!(typed(&ui).last(), Some(&(K::KEY_DOWN, false)));
     assert!(
         dispatched.try_recv().is_err(),
         "the worker never runs Answer"
@@ -25687,7 +26006,7 @@ fn answer_keys_go_to_the_agents_own_pane_in_a_split_window() {
     let mut config = mappings::load_config(&ui.path).unwrap();
     let mut answer =
         Mapping::new_action(y, mappings::Input::Pad, crate::actions::Action::Answer).unwrap();
-    answer.context = mappings::xbox_context(1, 1);
+    answer.context = mappings::Context::xbox(1, 1);
     config.mappings.push(answer);
     mappings::save_config(&ui.path, &config).unwrap();
     stand_in(&mut ui);
@@ -25807,7 +26126,7 @@ fn learning_a_button_can_put_it_on_the_answer_layer() {
             .iter()
             .map(|m| (m.control, m.context))
             .collect::<Vec<_>>(),
-        [(a, mappings::ANSWER_CONTEXT)]
+        [(a, mappings::Context::Answer)]
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -26970,7 +27289,7 @@ fn the_view_and_menu_combo_pauses_resumes_and_panics() {
     ui.at_menu = true;
     let held = |ui: &Terminal| {
         (ui.output.as_ref().unwrap().recorded.iter().rev())
-            .find(|(k, _)| *k == evdev::KeyCode::KEY_LEFTSHIFT)
+            .find(|(k, _)| *k == vibeconsole_core::key::Key::KEY_LEFTSHIFT)
             .is_some_and(|(_, down)| *down)
     };
     ui.handle_events(vec![Event::Press(shift)]).unwrap();
@@ -27033,24 +27352,23 @@ fn the_view_and_menu_combo_pauses_resumes_and_panics() {
 
 #[test]
 fn xbox_program_combos_persist_in_terminal_and_service() {
-    use evdev::KeyCode;
+    use vibeconsole_core::key::Key as K;
     let (dir, mut ui, _ran, _) = configure_session("program-handoff");
     let path = dir.join("mappings.tsv");
     let mut config = mappings::load_config(&path).unwrap();
     let x = Control::button(2);
     for (program, key) in [(7, "F7"), (3, "F3")] {
         let mut mapping = Mapping::new(x, key, "hold").unwrap();
-        mapping.context = mappings::xbox_context(program, 1);
+        mapping.context = mappings::Context::xbox(program, 1);
         config.mappings.push(mapping);
     }
     mappings::save_config(&path, &config).unwrap();
     ui.at_menu = true;
     stand_in(&mut ui);
     let [view, menu, rb] = [8, 9, 5].map(Control::button);
-    for (terminal, modifier, program, key) in [
-        (true, menu, 7, KeyCode::KEY_F7),
-        (false, view, 3, KeyCode::KEY_F3),
-    ] {
+    for (terminal, modifier, program, key) in
+        [(true, menu, 7, K::KEY_F7), (false, view, 3, K::KEY_F3)]
+    {
         ui.terminal_run = terminal;
         xbox(&mut ui, modifier, true);
         xbox(&mut ui, rb, true);
@@ -27072,13 +27390,13 @@ fn xbox_program_combos_persist_in_terminal_and_service() {
 /// wasn't saved.
 #[test]
 fn xbox_program_combo_switches_even_when_the_config_cannot_be_saved() {
-    use evdev::KeyCode;
+    use vibeconsole_core::key::Key as K;
     let (dir, mut ui, _ran, _) = configure_session("program-unsaved");
     let path = dir.join("mappings.tsv");
     let mut config = mappings::load_config(&path).unwrap();
     let x = Control::button(2);
     let mut mapping = Mapping::new(x, "F3", "hold").unwrap();
-    mapping.context = mappings::xbox_context(3, 1);
+    mapping.context = mappings::Context::xbox(3, 1);
     config.mappings.push(mapping);
     mappings::save_config(&path, &config).unwrap();
     ui.at_menu = true;
@@ -27115,7 +27433,7 @@ fn xbox_program_combo_switches_even_when_the_config_cannot_be_saved() {
             .as_ref()
             .unwrap()
             .recorded
-            .contains(&(KeyCode::KEY_F3, true))
+            .contains(&(K::KEY_F3, true))
     );
     xbox(&mut ui, x, false);
     std::fs::remove_dir_all(dir).unwrap();
@@ -27130,7 +27448,7 @@ fn view_and_menu_resume_the_xbox_while_the_akai_program_is_unverified() {
     }
 }
 fn combo_resumes_xbox_only(terminal_run: bool) {
-    use evdev::KeyCode;
+    use vibeconsole_core::key::Key as K;
     let (dir, mut ui, _ran, [_, down, ..]) =
         configure_session(&format!("combo-xbox-only-{terminal_run}"));
     ui.terminal_run = terminal_run; // the login service, then a terminal session
@@ -27138,7 +27456,7 @@ fn combo_resumes_xbox_only(terminal_run: bool) {
     let mut config = mappings::load_config(&path).unwrap();
     let y = Control::button(3);
     let mut left = Mapping::new(y, "Left", "tap").unwrap();
-    left.context = mappings::xbox_context(1, 1);
+    left.context = mappings::Context::xbox(1, 1);
     config.mappings.push(left);
     mappings::save_config(&path, &config).unwrap();
     ui.context_verified = false; // the Akai answers, but no program is verified
@@ -27167,11 +27485,11 @@ fn combo_resumes_xbox_only(terminal_run: bool) {
             .filter(|&&(k, d)| k == key && d)
             .count()
     };
-    let (lefts, pad_downs) = (downs(&ui, KeyCode::KEY_LEFT), downs(&ui, KeyCode::KEY_DOWN));
+    let (lefts, pad_downs) = (downs(&ui, K::KEY_LEFT), downs(&ui, K::KEY_DOWN));
     xbox(&mut ui, y, true);
     xbox(&mut ui, y, false);
     assert_eq!(
-        downs(&ui, KeyCode::KEY_LEFT),
+        downs(&ui, K::KEY_LEFT),
         lefts + 1,
         "Y fires after the resume"
     );
@@ -27181,7 +27499,7 @@ fn combo_resumes_xbox_only(terminal_run: bool) {
     ])
     .unwrap();
     assert_eq!(
-        downs(&ui, KeyCode::KEY_DOWN),
+        downs(&ui, K::KEY_DOWN),
         pad_downs,
         "a pad fires nothing on an unverified program"
     );
@@ -27275,7 +27593,7 @@ fn own_terminal_focus_holds_back_shift_alone_and_releases_it() {
     let downs = |ui: &Terminal| {
         let recorded = &ui.output.as_ref().unwrap().recorded;
         (recorded.iter())
-            .filter(|(k, d)| *k == evdev::KeyCode::KEY_DOWN && *d)
+            .filter(|(k, d)| *k == vibeconsole_core::key::Key::KEY_DOWN && *d)
             .count()
     };
     // Ticket 180: each script moves the test clock 500 ms first, so its title is read.
@@ -27303,7 +27621,7 @@ fn own_terminal_focus_holds_back_shift_alone_and_releases_it() {
     let recorded = &ui.output.as_ref().unwrap().recorded;
     assert_eq!(
         recorded.last(),
-        Some(&(evdev::KeyCode::KEY_LEFTSHIFT, false)),
+        Some(&(vibeconsole_core::key::Key::KEY_LEFTSHIFT, false)),
         "focusing VibeConsole released the held Shift"
     );
     // Focused on VibeConsole: Shift alone sends nothing; Down still types.
@@ -29492,7 +29810,7 @@ fn a_layer_2_single_use_prompt_survives_letting_go_of_its_layer() {
     let (lb, rs, x) = (Control::button(4), Control::button(12), Control::button(2));
     let mut config = mappings::load_config(&path).unwrap();
     let mut mute = Mapping::new_action(x, mappings::Input::Pad, Action::OutputMute).unwrap();
-    mute.context = mappings::xbox_context(1, 2);
+    mute.context = mappings::Context::xbox(1, 2);
     config.mappings.push(mute);
     let mut once = Mapping::new_action(
         rs,
@@ -29504,7 +29822,7 @@ fn a_layer_2_single_use_prompt_survives_letting_go_of_its_layer() {
         },
     )
     .unwrap();
-    once.context = mappings::xbox_context(1, 2);
+    once.context = mappings::Context::xbox(1, 2);
     config.mappings.push(once);
     config.single_use = vec!["jjj".into()];
     mappings::save_config(&path, &config).unwrap();
@@ -30345,10 +30663,10 @@ fn deleting_a_prompt_in_use_lists_asks_and_clears_every_use() {
     };
     let pad = |note| Control::from_note(10, note).unwrap();
     let south = Control::button(0); // built-in default: Enter
-    let xbox2 = mappings::xbox_context(2, 1);
+    let xbox2 = mappings::Context::xbox(2, 1);
     let mut config = mappings::Config {
         mappings: vec![
-            map(pad(36), 0, send("review")),
+            map(pad(36), mappings::Context::akai(0), send("review")),
             Mapping::new(pad(37), "Ctrl+T", "tap").unwrap(), // untouched
             map(south, xbox2, send("review")),
         ],
@@ -30357,7 +30675,7 @@ fn deleting_a_prompt_in_use_lists_asks_and_clears_every_use() {
     config.profiles.push(mappings::Profile {
         name: "browser".into(),
         apps: vec!["firefox.desktop".into()],
-        mappings: vec![map(pad(38), 0, send("review"))],
+        mappings: vec![map(pad(38), mappings::Context::akai(0), send("review"))],
     });
     config.sequences = vec![("notes".into(), vec![send("review"), send("plan")])];
     mappings::save_config(&path, &config).unwrap();
@@ -30413,8 +30731,16 @@ fn deleting_a_prompt_in_use_lists_asks_and_clears_every_use() {
             .find(|m| m.control == c && m.context == context)
             .map(|m| m.action.clone())
     };
-    assert_eq!(does(pad(36), 0), None, "unassigned");
-    assert_eq!(does(pad(37), 0), Some(Action::Shortcut), "others untouched");
+    assert_eq!(
+        does(pad(36), mappings::Context::akai(0)),
+        None,
+        "unassigned"
+    );
+    assert_eq!(
+        does(pad(37), mappings::Context::akai(0)),
+        Some(Action::Shortcut),
+        "others untouched"
+    );
     assert_eq!(
         does(south, xbox2),
         Some(Action::Nothing),
@@ -31371,7 +31697,7 @@ fn deleting_a_sound_combo_with_2_uses_lists_them_in_the_title() {
     let pad = Control::from_note(10, 36).unwrap();
     let mut button =
         Mapping::new_action(Control::button(0), mappings::Input::Pad, headset.clone()).unwrap();
-    button.context = mappings::xbox_context(1, 1);
+    button.context = mappings::Context::xbox(1, 1);
     config.mappings = vec![
         Mapping::new_action(pad, mappings::Input::Pad, headset.clone()).unwrap(),
         button,
@@ -31760,7 +32086,7 @@ pub(super) enum Step {
     XboxTap(Control),
     DeviceTap(
         vibeconsole_core::button_devices::stand_in::Fixture,
-        evdev::KeyCode,
+        vibeconsole_core::key::Key,
     ),
     XboxEdges(Vec<(Control, bool)>, Duration),
     /// v7.9 ticket 211: reading the MIDI input fails ("device disconnected"), as `tick`
@@ -31838,15 +32164,15 @@ pub(super) struct Play {
 }
 impl Terminal {
     pub(super) fn scripted_key(&mut self) -> Result<Option<Key>> {
-        use evdev::KeyCode;
+        use vibeconsole_core::key::Key as K;
         let mut play = self.script.take().unwrap();
         play.screens.push(self.rendered.clone());
         if let Some(output) = &self.output {
             for (key, down) in output.recorded.iter().skip(play.seen) {
                 match (*key, *down) {
-                    (KeyCode::KEY_DOWN, true) => play.typed.push_back(Key::Down),
-                    (KeyCode::KEY_ENTER, true) => play.typed.push_back(Key::Enter),
-                    (KeyCode::KEY_TAB, true) => play.typed.push_back(Key::Tab),
+                    (K::KEY_DOWN, true) => play.typed.push_back(Key::Down),
+                    (K::KEY_ENTER, true) => play.typed.push_back(Key::Enter),
+                    (K::KEY_TAB, true) => play.typed.push_back(Key::Tab),
                     _ => {}
                 }
             }
@@ -32039,7 +32365,7 @@ fn shifts(ui: &Terminal) -> usize {
     let recorded = &ui.output.as_ref().unwrap().recorded;
     recorded
         .iter()
-        .filter(|(key, down)| *key == evdev::KeyCode::KEY_LEFTSHIFT && *down)
+        .filter(|(key, down)| *key == vibeconsole_core::key::Key::KEY_LEFTSHIFT && *down)
         .count()
 }
 
@@ -32068,7 +32394,7 @@ fn control_socket_handles_requests_without_real_desktop_output() {
     );
     ui.xbox_program = 2;
     ui.layer = 2;
-    let context = mappings::xbox_context(2, 2);
+    let context = mappings::Context::xbox(2, 2);
     let mut a = Mapping::new(Control::button(0), "F6", "hold").unwrap();
     a.context = context;
     let mut b = Mapping::new(Control::button(1), "F7", "hold").unwrap();
@@ -32160,10 +32486,10 @@ fn control_socket_handles_requests_without_real_desktop_output() {
     assert_eq!(
         ui.output.as_ref().unwrap().recorded,
         [
-            (evdev::KeyCode::KEY_F6, true),
-            (evdev::KeyCode::KEY_F6, false),
-            (evdev::KeyCode::KEY_F6, true),
-            (evdev::KeyCode::KEY_F6, false)
+            (vibeconsole_core::key::Key::KEY_F6, true),
+            (vibeconsole_core::key::Key::KEY_F6, false),
+            (vibeconsole_core::key::Key::KEY_F6, true),
+            (vibeconsole_core::key::Key::KEY_F6, false)
         ]
     );
     assert!(ran.try_recv().is_err());
@@ -32284,7 +32610,7 @@ fn a_moved_assignment_fires_from_its_new_pad_and_held_keys_are_released() {
     assert!(
         recorded
             .iter()
-            .any(|(key, down)| *key == evdev::KeyCode::KEY_LEFTSHIFT && !*down),
+            .any(|(key, down)| *key == vibeconsole_core::key::Key::KEY_LEFTSHIFT && !*down),
         "the held Shift was released"
     );
     let saved = mappings::load_config(&path).unwrap().mappings;
@@ -32782,7 +33108,9 @@ fn menu_command_errors_name_their_stage() {
     // The virtual keyboard and the controller name their own stages, and a wrapper with
     // another stage (applied()'s "controller I/O") keeps it.
     let mut output = crate::keyboard::Output::recording(&[]).unwrap();
-    let error = output.tap(&[evdev::KeyCode::KEY_A]).unwrap_err(); // paused: keys not sent
+    let error = output
+        .tap(&[vibeconsole_core::key::Key::KEY_A])
+        .unwrap_err(); // paused: keys not sent
     let error = stage("controller I/O")(error);
     assert_eq!(
         error.to_string(),
@@ -32884,7 +33212,7 @@ fn runs_refusals_pause_with_their_stage() {
     config.mappings.clear();
     config.idle.tempo = Some(90);
     mappings::save_config(&path, &config).unwrap();
-    ui.idle = config.idle_for(0);
+    ui.idle = config.idle_for(mappings::Context::akai(0));
     refused(&mut ui, "Select /prog-select to verify");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -32973,7 +33301,7 @@ fn reload_takes_in_a_change_made_outside_the_session() {
     let recorded = &ui.output.as_ref().unwrap().recorded;
     assert_eq!(
         recorded.last(),
-        Some(&(evdev::KeyCode::KEY_LEFTSHIFT, false)),
+        Some(&(vibeconsole_core::key::Key::KEY_LEFTSHIFT, false)),
         "the transition released Shift"
     );
     assert_eq!(current, theirs.mappings, "the file's list");
@@ -33619,7 +33947,7 @@ fn menus_fire_in_settings_and_agents_and_only_the_xbox_in_the_akai_screens() {
     assert!(
         recorded
             .iter()
-            .any(|(key, down)| *key == evdev::KeyCode::KEY_LEFTSHIFT && !down),
+            .any(|(key, down)| *key == vibeconsole_core::key::Key::KEY_LEFTSHIFT && !down),
         "shift released"
     );
     std::fs::remove_dir_all(dir).unwrap();
@@ -34018,7 +34346,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 27522;
+    const TERMINAL_LINES: usize = 26804;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`.
     const HOST_USES: usize = 78;
@@ -34308,7 +34636,7 @@ fn login() -> vibeconsole_core::passwords::SavedPassword {
 }
 /// What the recording keyboard typed from `from` on, as US text (Enter: a new line).
 fn typed_text(ui: &Terminal, from: usize) -> String {
-    use evdev::KeyCode as K;
+    use vibeconsole_core::key::Key as K;
     let (mut text, mut shift) = (String::new(), false);
     for (key, down) in &ui.output.as_ref().unwrap().recorded[from..] {
         match *key {
@@ -34336,12 +34664,12 @@ fn password_session(name: &str) -> (PathBuf, Terminal, crate::gamepad::Clock) {
         enter: true,
     };
     let mut rb = Mapping::new_action(Control::button(5), mappings::Input::Pad, password).unwrap();
-    rb.context = mappings::xbox_context(1, 2);
+    rb.context = mappings::Context::xbox(1, 2);
     config.mappings.push(rb);
     for (button, key) in [(0, "F6"), (1, "F7"), (2, "F8"), (3, "F9")] {
         for layer in [1, 2] {
             let mut m = Mapping::new(Control::button(button), key, "tap").unwrap();
-            m.context = mappings::xbox_context(1, layer);
+            m.context = mappings::Context::xbox(1, layer);
             config.mappings.push(m);
         }
     }
@@ -34407,7 +34735,10 @@ fn a_saved_password_holding_a_picked_key_is_typed_whole_or_not_at_all() {
     let (dir, mut ui, _clock) = password_session("password-picked");
     let mut config = mappings::load_config(&ui.path).unwrap();
     // 7 is in the password; 9 isn't, and what the desktop is asked mustn't say so.
-    for code in [evdev::KeyCode::KEY_7.0, evdev::KeyCode::KEY_9.0] {
+    for code in [
+        vibeconsole_core::key::Key::KEY_7.0,
+        vibeconsole_core::key::Key::KEY_9.0,
+    ] {
         let key = Control::key(vibeconsole_core::button_devices::KEYBOARD, code);
         (config.mappings).push(Mapping::new(key, "F6", "tap").unwrap());
     }
@@ -34493,7 +34824,7 @@ fn a_press_asks_for_the_pin_types_the_password_and_then_needs_one_press() {
     until_notice(&mut ui, "Saved password login: typed");
     assert_eq!(
         ui.output.as_ref().unwrap().recorded[before],
-        (evdev::KeyCode::KEY_LEFTSHIFT, false)
+        (vibeconsole_core::key::Key::KEY_LEFTSHIFT, false)
     );
     assert_eq!(typed_text(&ui, before), format!("{TEST_PASSWORD}\n"));
     ui.handle_events(vec![Event::Release(shift, crate::ReleaseType::NoteOff)])
@@ -34755,7 +35086,7 @@ fn every_refusal_types_nothing_and_says_why() {
         .iter_mut()
         .filter(|m| m.control == Control::button(5))
     {
-        m.context = mappings::xbox_context(1, 1);
+        m.context = mappings::Context::xbox(1, 1);
     }
     assert_unchanged(
         &config_folder(&ui.path),
@@ -35481,7 +35812,7 @@ fn a_locked_screen_pauses_both_run_modes_and_unlocking_resumes_only_its_own_paus
         let mut config = mappings::load_config(&ui.path).unwrap();
         for (button, key, how) in [(down, "Down", "tap"), (shift, "Shift", "hold")] {
             let mut m = Mapping::new(button, key, how).unwrap();
-            m.context = mappings::xbox_context(1, 1);
+            m.context = mappings::Context::xbox(1, 1);
             config.mappings.push(m);
         }
         mappings::save_config(&ui.path, &config).unwrap();
@@ -35502,7 +35833,7 @@ fn a_locked_screen_pauses_both_run_modes_and_unlocking_resumes_only_its_own_paus
             ui.tick().unwrap();
         };
         let recorded = |ui: &Terminal| ui.output.as_ref().unwrap().recorded.clone();
-        let held = |ui: &Terminal, key: evdev::KeyCode| {
+        let held = |ui: &Terminal, key: vibeconsole_core::key::Key| {
             (recorded(ui).iter().rev())
                 .find(|(k, _)| *k == key)
                 .is_some_and(|(_, down)| *down)
@@ -35515,13 +35846,13 @@ fn a_locked_screen_pauses_both_run_modes_and_unlocking_resumes_only_its_own_paus
         assert!(ui.wanted_run, "{terminal}: {} {}", ui.notice, ui.error);
         xbox(&mut ui, shift, true);
         assert!(
-            held(&ui, evdev::KeyCode::KEY_LEFTSHIFT),
+            held(&ui, vibeconsole_core::key::Key::KEY_LEFTSHIFT),
             "{terminal}: Shift is held"
         );
 
         lock(&mut ui, true);
         assert!(
-            !ui.wanted_run && !held(&ui, evdev::KeyCode::KEY_LEFTSHIFT),
+            !ui.wanted_run && !held(&ui, vibeconsole_core::key::Key::KEY_LEFTSHIFT),
             "{terminal}: paused, Shift let go"
         );
         assert!(
@@ -35558,7 +35889,7 @@ fn a_locked_screen_pauses_both_run_modes_and_unlocking_resumes_only_its_own_paus
         );
         tap(&mut ui, down);
         assert!(
-            recorded(&ui)[before..].contains(&(evdev::KeyCode::KEY_DOWN, true)),
+            recorded(&ui)[before..].contains(&(vibeconsole_core::key::Key::KEY_DOWN, true)),
             "{terminal}: the first press after the unlock fires: {} {}",
             ui.notice,
             ui.error
@@ -36219,5 +36550,255 @@ fn a_failed_resume_after_the_unlock_names_its_own_cause() {
         "{}",
         ui.run_state()
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 10: Prompts › a prompt › Rename. The file and every use follow in one save: pads,
+/// a profile, a saved prompt sequence, a step sequence, Single use, its category and star.
+#[test]
+fn renaming_a_prompt_follows_every_use_in_one_save() {
+    use crate::actions::{Action, Step, Target};
+    use Key::*;
+    let dir =
+        std::env::temp_dir().join(format!("vibeconsole-rename-prompt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    let prompts = dir.join("prompts");
+    std::fs::create_dir_all(&prompts).unwrap();
+    std::fs::write(prompts.join("review"), "Review it.\n").unwrap();
+    std::fs::write(prompts.join("plan"), "Plan it.\n").unwrap();
+    // Every place that can name a prompt, for a prompt called `name`.
+    let config = |name: &str| {
+        let send = |file: &str| Action::Prompt {
+            file: file.into(),
+            target: Target::Agent("claude".into()),
+            enter: false,
+        };
+        let own = Action::PromptOwn {
+            file: name.into(),
+            target: Target::Focused { shift: false },
+            enter: true,
+            text: "review, my way".into(),
+        };
+        let pad = |note, action| {
+            let pad = Control::from_note(10, note).unwrap();
+            Mapping::new_action(pad, mappings::Input::Pad, action).unwrap()
+        };
+        let steps = vec![Step::Do(send(name)), Step::Do(send("plan"))];
+        mappings::Config {
+            mappings: vec![
+                pad(36, send(name)),
+                pad(37, send("plan")),
+                pad(38, Action::PromptSequence(vec![send("plan"), own])),
+                pad(39, Action::Sequence(steps.clone())),
+                pad(40, Action::PressSequence(steps.clone())),
+            ],
+            profiles: vec![mappings::Profile {
+                name: "browser".into(),
+                apps: vec!["firefox.desktop".into()],
+                mappings: vec![pad(36, send(name))],
+            }],
+            sequences: vec![("notes".into(), vec![send(name), send("plan")])],
+            step_sequences: vec![("morning".into(), steps)],
+            single_use: vec![name.into(), "plan".into()],
+            prompt_categories: vec![("Work".into(), vec!["plan".into(), name.into()])],
+            favourites: vec![format!("action:prompt:{name}"), "family:prompt".into()],
+            ..mappings::Config::default()
+        }
+    };
+    mappings::save_config(&path, &config("review")).unwrap();
+    let typed = |text: &str| text.bytes().map(Character).collect::<Vec<_>>();
+    // The list holds plan, review: review is second, Rename its sixth row.
+    let open = [vec![Down, Enter], vec![Down; 5], vec![Enter]].concat();
+    let clear = vec![Backspace; "review".len()];
+    let run = |keys: Vec<Key>| {
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        prompts_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        ui
+    };
+    let shown = |ui: &Script, text: &str| ui.screens.iter().any(|s| s.contains(text));
+    let before = config_folder(&path);
+    let unchanged = |why: &str| {
+        assert_unchanged(&config_folder(&path), &before, why);
+        assert!(prompts.join("review").is_file(), "{why}");
+        assert!(!prompts.join("check").exists(), "{why}");
+        assert_eq!(
+            std::fs::read_to_string(prompts.join("plan")).unwrap(),
+            "Plan it.\n"
+        );
+    };
+
+    // A name in use, a name a prompt can't have, and a save that fails change nothing.
+    let taken = [
+        open.clone(),
+        clear.clone(),
+        typed("plan"),
+        vec![Enter, Enter, Escape],
+    ]
+    .concat();
+    let ui = run(taken);
+    assert!(shown(
+        &ui,
+        "Not saved: validation: a prompt named plan already exists"
+    ));
+    unchanged("a name in use");
+    let wrong = [
+        open.clone(),
+        clear.clone(),
+        typed("done"),
+        vec![Enter, Enter],
+    ]
+    .concat();
+    let ui = run([wrong, vec![Escape; 3]].concat());
+    assert!(shown(&ui, "Not saved: validation: prompt names are"));
+    unchanged("a name no prompt may have");
+    block_config_saves(&path);
+    let rename = [open, clear, typed("check"), vec![Enter]].concat();
+    let ui = run([rename.clone(), vec![Enter, Escape]].concat());
+    unblock_config_saves(&path);
+    assert!(shown(&ui, "Not saved: file I/O: cannot save"));
+    unchanged("a save that failed");
+
+    let ui = run([rename, vec![Escape]].concat());
+    assert_eq!(ui.applied, 1, "the session uses the new name at once");
+    assert_eq!(mappings::load_config(&path).unwrap(), config("check"));
+    assert!(!prompts.join("review").exists());
+    assert_eq!(
+        std::fs::read_to_string(prompts.join("check")).unwrap(),
+        "Review it.\n"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 10: presets keep a prompt's old name, so Rename lists the ones that name it and
+/// asks; Cancel is first.
+#[test]
+fn renaming_a_prompt_lists_the_presets_that_name_it() {
+    use crate::actions::{Action, Target};
+    use Key::*;
+    let dir = std::env::temp_dir().join(format!(
+        "vibeconsole-rename-prompt-preset-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    let (prompts, presets) = (dir.join("prompts"), dir.join("presets"));
+    for folder in [&prompts, &presets] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    std::fs::write(prompts.join("review"), "Review it.\n").unwrap();
+    let pad = Control::from_note(10, 36).unwrap();
+    let send = Action::Prompt {
+        file: "review".into(),
+        target: Target::Focused { shift: false },
+        enter: false,
+    };
+    let preset = mappings::Config {
+        mappings: vec![Mapping::new_action(pad, mappings::Input::Pad, send).unwrap()],
+        ..mappings::Config::default()
+    };
+    mappings::save_config(&presets.join("Stream.preset"), &preset).unwrap();
+    let kept = Folder::of(&presets);
+    for rename in [false, true] {
+        let mut keys = vec![Enter];
+        keys.extend(vec![Down; 5]);
+        keys.extend([Enter, Character(b'2'), Enter]);
+        keys.extend(match rename {
+            false => vec![Enter, Escape, Escape],
+            true => vec![Down, Enter, Escape],
+        });
+        let mut ui = Script {
+            keys: keys.into(),
+            ..Default::default()
+        };
+        prompts_menu(&mut ui, &path).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        let asked = ui
+            .screens
+            .iter()
+            .find(|s| s.contains("Rename prompt review to review2?"));
+        assert!(asked.unwrap().contains("preset Stream: "), "{asked:?}");
+        assert_eq!(prompts.join("review2").exists(), rename);
+        assert_eq!(prompts.join("review").exists(), !rename);
+        assert_unchanged(&Folder::of(&presets), &kept, "presets are never changed");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 10: a prompt in Done is renamed with its note; the active prompt of the same name
+/// stays, and a name with a leftover note is refused.
+#[test]
+fn renaming_a_done_prompt_takes_its_note_along() {
+    use Key::*;
+    let dir = std::env::temp_dir().join(format!("vibeconsole-rename-done-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let prompts = dir.join("prompts");
+    let done = prompts.join("done");
+    std::fs::create_dir_all(done.join("notes")).unwrap();
+    for file in ["plan", "done/plan", "done/notes/plan", "done/notes/plan2"] {
+        std::fs::write(prompts.join(file), file).unwrap();
+    }
+    let rename = |digit: u8, after: Vec<Key>| {
+        let keys = [
+            vec![Enter, Down, Down, Down, Down, Enter],
+            vec![Character(digit), Enter],
+            after,
+        ];
+        let mut ui = Script {
+            keys: keys.concat().into(),
+            ..Default::default()
+        };
+        done_menu(&mut ui, &prompts).unwrap();
+        assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+        ui.screens
+    };
+    let screens = rename(b'2', vec![Enter, Escape]);
+    assert!(
+        screens
+            .iter()
+            .any(|s| s.contains("note named plan2 already exists"))
+    );
+    assert!(done.join("plan").is_file() && !done.join("plan2").exists());
+    rename(b'3', vec![Escape]);
+    let read = |file: &str| std::fs::read_to_string(prompts.join(file)).unwrap();
+    assert_eq!(read("done/plan3"), "done/plan");
+    assert_eq!(read("done/notes/plan3"), "done/notes/plan");
+    assert!(!done.join("plan").exists() && !done.join("notes/plan").exists());
+    assert_eq!(read("plan"), "plan");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 10: a sequence halfway through goes on from its place after a prompt in it is
+/// renamed: nothing is sent twice.
+#[test]
+fn a_renamed_prompt_keeps_each_sequences_place() {
+    use crate::actions::{Action, Target};
+    let dir = std::env::temp_dir().join(format!("vibeconsole-rename-place-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    let send = |file: &str| Action::Prompt {
+        file: file.into(),
+        target: Target::Focused { shift: false },
+        enter: false,
+    };
+    let pad = Control::from_note(10, 36).unwrap();
+    let old = mappings::Config {
+        sequences: vec![("day".into(), vec![send("plan"), send("review")])],
+        ..mappings::Config::default()
+    };
+    let mut new = old.clone();
+    new.rename_prompt("plan", "think");
+    let mut ui = Terminal::open_mode(&path, true).unwrap();
+    ui.positions.sent(pad, &old.sequences[0].1);
+    ui.renamed_prompt(&old, &new);
+    assert_eq!(ui.positions.current(pad, &new.sequences[0].1), Some(1));
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -1427,15 +1427,19 @@ pub fn in_step_mouse(effect: Rgb, default: u16) -> Rgb {
 }
 /// v7.7 ticket 199: an effect per busy state (`BUSY` order) and the resting effect shown
 /// when idle, paused and after quit. The G502 logo rests on its own stored lighting instead.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RgbSet {
     pub rest: Rgb,
+    #[serde(with = "crate::config::files::by_state")]
     pub states: [Rgb; 4],
 }
 /// v7.7 ticket 199: an RGB device's switch and its own set, which overrides the shared one.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RgbDevice {
     pub on: bool,
+    #[serde(deserialize_with = "crate::config::files::nullable")]
     pub own: Option<RgbSet>,
 }
 impl DevicePatterns {

@@ -5,6 +5,7 @@
 //! error) and the speaker decides whether that is news worth saying. Starting `spd-say`
 //! stays on `Terminal`, which knows how programs are run (and faked in tests).
 
+use crate::mappings::Context;
 use crate::status::{Speech, Spoken};
 use std::process::Child;
 use std::time::Instant;
@@ -25,7 +26,7 @@ pub(super) struct Speaker {
 struct Said {
     run: Option<bool>,
     /// (Akai program, Xbox program).
-    programs: Option<(u8, u8)>,
+    programs: Option<(Context, u8)>,
     layer: Option<u8>,
     error: String,
     agents: bool,
@@ -59,7 +60,7 @@ impl Speaker {
 
     /// Records the (Akai, Xbox) programs and returns the ones heard before, if any. The
     /// phrase needs the config, so `Terminal` works it out and passes it to `say`.
-    pub fn programs(&mut self, programs: (u8, u8)) -> Option<(u8, u8)> {
+    pub fn programs(&mut self, programs: (Context, u8)) -> Option<(Context, u8)> {
         self.last.programs.replace(programs)
     }
 

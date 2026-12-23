@@ -1953,12 +1953,12 @@ impl KeyboardFree<'_> {
 /// MIDI one when its device is the one the session uses and is connected.
 fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> String {
     use crate::actions::Action;
-    use crate::mappings::{ANSWER_CONTEXT, BUTTON_CONTEXT, DEVICE_CONTEXT, gamepad_context};
+    use crate::mappings::Context;
     let pressable = |m: &crate::mappings::Mapping| {
         let context = m.context;
-        if gamepad_context(context) || context == ANSWER_CONTEXT {
+        if context.xbox_program().is_some() || context == Context::Answer {
             here.gamepad
-        } else if context == BUTTON_CONTEXT {
+        } else if context == Context::Buttons {
             // `Control::key(slot, _)` stores channel = slot + 1, and the slot is the device's
             // place in `config.button_devices`; slot KEYBOARD is the user's own keyboard, which
             // never counts. The key counts only while its own device is plugged in. Slot
@@ -1968,19 +1968,16 @@ fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> S
                 && (m.control.channel.checked_sub(1))
                     .and_then(|slot| here.button_devices.get(usize::from(slot)))
                     .is_some_and(|plugged| *plugged)
-        } else if context >= DEVICE_CONTEXT {
-            (config
-                .midi_devices
-                .get(usize::from(context - DEVICE_CONTEXT)))
-            .is_some_and(|name| {
+        } else if let Some(device) = context.device() {
+            (config.midi_devices.get(device)).is_some_and(|name| {
                 config.midi_active.as_ref() == Some(name) && here.midi.contains(name)
             })
-        } else if context < 8 {
+        } else if context.slot().is_some() {
             // The Akai's Programs 1–8, while the session uses the Akai and it is here.
             config.midi_active.is_none() && here.akai
         } else {
             // Legacy contexts 8–16 still load (mapping validation rejects only 17 up to
-            // BUTTON_CONTEXT), but a session never runs one, so they never count.
+            // Context::Buttons), but a session never runs one, so they never count.
             false
         }
     };
@@ -1991,7 +1988,7 @@ fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> S
     let click = |program: u8| {
         config.mappings.iter().any(|m| {
             m.action == Action::Shortcut
-                && crate::mappings::xbox_program(m.context).is_some_and(|(p, _)| p == program)
+                && m.context.xbox_program().is_some_and(|(p, _)| p == program)
                 && m.keys.iter().any(|k| k == "MouseLeft")
         })
     };
@@ -2570,7 +2567,7 @@ mod tests {
         config.mappings.push(map(Action::HoldToTalk));
         config.mappings.push(map(Action::Answer));
         let mut click = Mapping::new(Control::button(1), "MouseLeft", "tap").unwrap();
-        click.context = crate::mappings::xbox_context(1, 1);
+        click.context = crate::mappings::Context::xbox(1, 1);
         config.mappings.push(click.clone());
         config.xbox_mouse[0] = MouseStick::Left;
         config.look.spoken = vec![crate::status::Spoken::Input];
@@ -2613,7 +2610,7 @@ mod tests {
         midi.midi_active = Some("Launchkey".into());
         for m in &mut midi.mappings {
             if matches!(m.action, Action::HoldToTalk | Action::Answer) {
-                m.context = crate::mappings::DEVICE_CONTEXT;
+                m.context = crate::mappings::Context::midi(0);
             }
         }
         let missing = "missing: Hold to talk · answer agents · ready:";
@@ -2635,7 +2632,7 @@ mod tests {
         );
         for m in &mut other.mappings {
             if matches!(m.action, Action::HoldToTalk | Action::Answer) {
-                m.context = 0;
+                m.context = Context::akai(0);
             }
         }
         assert!(keyboard_free_line(&other, all).contains(missing), "no Akai");
@@ -2646,7 +2643,7 @@ mod tests {
         let mut buttons = config.clone();
         for m in &mut buttons.mappings {
             if matches!(m.action, Action::HoldToTalk | Action::Answer) {
-                m.context = crate::mappings::BUTTON_CONTEXT;
+                m.context = crate::mappings::Context::Buttons;
                 m.control = vibeconsole_core::Control::key(3, 30); // the fourth device
             }
         }
@@ -2660,7 +2657,7 @@ mod tests {
         };
         assert!(keyboard_free_line(&buttons, numpad).starts_with("Keyboard-free: ready:"));
         for m in &mut buttons.mappings {
-            if m.context == crate::mappings::BUTTON_CONTEXT {
+            if m.context == crate::mappings::Context::Buttons {
                 m.control =
                     vibeconsole_core::Control::key(vibeconsole_core::button_devices::KEYBOARD, 30);
             }
@@ -2692,7 +2689,7 @@ mod tests {
         assert!(keyboard_free_line(&split, all).contains("missing: pointer and click"));
         for m in &mut split.mappings {
             if m == &click {
-                m.context = crate::mappings::xbox_context(2, 3);
+                m.context = crate::mappings::Context::xbox(2, 3);
             }
         }
         assert!(keyboard_free_line(&split, all).starts_with("Keyboard-free: ready:"));
@@ -2712,11 +2709,9 @@ mod tests {
 
         // Hold to talk and Answer in every kind of context: each counts only when it can be
         // pressed now. Contexts from core/src/mappings.rs: the Akai's Programs 1–8 (0–7), legacy
-        // 8–16 (17 up to BUTTON_CONTEXT don't load), BUTTON_CONTEXT, ANSWER_CONTEXT, the Xbox
-        // programs and layers, and one per other MIDI device from DEVICE_CONTEXT up.
-        use crate::mappings::{
-            ANSWER_CONTEXT, BUTTON_CONTEXT, DEVICE_CONTEXT, GAMEPAD_CONTEXT, xbox_context,
-        };
+        // 8–16, Context::Buttons, Context::Answer, the Xbox programs and layers, and one per other
+        // MIDI device.
+        use crate::mappings::Context;
         use vibeconsole_core::button_devices::KEYBOARD;
         let synths: Vec<String> = (1..=16).map(|n| format!("Synth {n}")).collect();
         let (first, last) = (&synths[..1], &synths[15..]);
@@ -2732,13 +2727,41 @@ mod tests {
         let pad = Control::button(0);
         let note = Control::note(1, 36).unwrap();
         let rows = [
-            ("Akai Program 1, Akai here", 0, note, None, akai, true),
-            ("Akai Program 1, no Akai", 0, note, None, all, false),
-            ("Akai Program 8, Akai here", 7, note, None, akai, true),
-            ("Akai Program 8, no Akai", 7, note, None, all, false),
+            (
+                "Akai Program 1, Akai here",
+                Context::akai(0),
+                note,
+                None,
+                akai,
+                true,
+            ),
+            (
+                "Akai Program 1, no Akai",
+                Context::akai(0),
+                note,
+                None,
+                all,
+                false,
+            ),
+            (
+                "Akai Program 8, Akai here",
+                Context::akai(7),
+                note,
+                None,
+                akai,
+                true,
+            ),
+            (
+                "Akai Program 8, no Akai",
+                Context::akai(7),
+                note,
+                None,
+                all,
+                false,
+            ),
             (
                 "Akai Program 1, another MIDI device in use",
-                0,
+                Context::akai(0),
                 note,
                 Some("Synth 1"),
                 KeyboardFree {
@@ -2749,7 +2772,7 @@ mod tests {
             ),
             (
                 "Akai Program 8, another MIDI device in use",
-                7,
+                Context::akai(7),
                 note,
                 Some("Synth 1"),
                 KeyboardFree {
@@ -2758,11 +2781,25 @@ mod tests {
                 },
                 false,
             ),
-            ("legacy context 8, Akai here", 8, note, None, akai, false),
-            ("legacy context 16, Akai here", 16, note, None, akai, false),
+            (
+                "legacy context 8, Akai here",
+                Context::try_from(8).unwrap(),
+                note,
+                None,
+                akai,
+                false,
+            ),
+            (
+                "legacy context 16, Akai here",
+                Context::try_from(16).unwrap(),
+                note,
+                None,
+                akai,
+                false,
+            ),
             (
                 "first MIDI device, in use and connected",
-                DEVICE_CONTEXT,
+                Context::midi(0),
                 note,
                 Some("Synth 1"),
                 KeyboardFree { midi: first, ..all },
@@ -2770,7 +2807,7 @@ mod tests {
             ),
             (
                 "first MIDI device, in use, not connected",
-                DEVICE_CONTEXT,
+                Context::midi(0),
                 note,
                 Some("Synth 1"),
                 all,
@@ -2778,7 +2815,7 @@ mod tests {
             ),
             (
                 "first MIDI device, connected, the Akai in use",
-                DEVICE_CONTEXT,
+                Context::midi(0),
                 note,
                 None,
                 KeyboardFree {
@@ -2789,7 +2826,7 @@ mod tests {
             ),
             (
                 "last MIDI device, in use and connected",
-                255,
+                Context::midi(15),
                 note,
                 Some("Synth 16"),
                 KeyboardFree { midi: last, ..all },
@@ -2797,7 +2834,7 @@ mod tests {
             ),
             (
                 "last MIDI device, in use, not connected",
-                255,
+                Context::midi(15),
                 note,
                 Some("Synth 16"),
                 all,
@@ -2805,7 +2842,7 @@ mod tests {
             ),
             (
                 "last MIDI device, connected, another in use",
-                255,
+                Context::midi(15),
                 note,
                 Some("Synth 1"),
                 KeyboardFree { midi: last, ..all },
@@ -2813,7 +2850,7 @@ mod tests {
             ),
             (
                 "Xbox Program 1 layer 1, gamepad here",
-                GAMEPAD_CONTEXT,
+                Context::xbox(1, 1),
                 pad,
                 None,
                 all,
@@ -2821,7 +2858,7 @@ mod tests {
             ),
             (
                 "Xbox Program 1 layer 1, no gamepad",
-                GAMEPAD_CONTEXT,
+                Context::xbox(1, 1),
                 pad,
                 None,
                 no_pad,
@@ -2829,7 +2866,7 @@ mod tests {
             ),
             (
                 "Xbox Program 8 layer 8, gamepad here",
-                xbox_context(8, 8),
+                Context::xbox(8, 8),
                 pad,
                 None,
                 all,
@@ -2837,7 +2874,7 @@ mod tests {
             ),
             (
                 "Xbox Program 8 layer 8, no gamepad",
-                xbox_context(8, 8),
+                Context::xbox(8, 8),
                 pad,
                 None,
                 no_pad,
@@ -2845,7 +2882,7 @@ mod tests {
             ),
             (
                 "answer layer, gamepad here",
-                ANSWER_CONTEXT,
+                Context::Answer,
                 pad,
                 None,
                 all,
@@ -2853,7 +2890,7 @@ mod tests {
             ),
             (
                 "answer layer, no gamepad",
-                ANSWER_CONTEXT,
+                Context::Answer,
                 pad,
                 None,
                 no_pad,
@@ -2861,7 +2898,7 @@ mod tests {
             ),
             (
                 "button device 1, plugged in",
-                BUTTON_CONTEXT,
+                Context::Buttons,
                 Control::key(0, 30),
                 None,
                 plugged([true, false, false, false]),
@@ -2869,7 +2906,7 @@ mod tests {
             ),
             (
                 "button device 1, unplugged",
-                BUTTON_CONTEXT,
+                Context::Buttons,
                 Control::key(0, 30),
                 None,
                 all,
@@ -2877,7 +2914,7 @@ mod tests {
             ),
             (
                 "button device 1, only device 2 plugged in",
-                BUTTON_CONTEXT,
+                Context::Buttons,
                 Control::key(0, 30),
                 None,
                 plugged([false, true, false, false]),
@@ -2885,7 +2922,7 @@ mod tests {
             ),
             (
                 "button device 4, plugged in",
-                BUTTON_CONTEXT,
+                Context::Buttons,
                 Control::key(3, 30),
                 None,
                 plugged([false, false, false, true]),
@@ -2893,7 +2930,7 @@ mod tests {
             ),
             (
                 "button device 4, unplugged",
-                BUTTON_CONTEXT,
+                Context::Buttons,
                 Control::key(3, 30),
                 None,
                 all,
@@ -2901,7 +2938,7 @@ mod tests {
             ),
             (
                 "button device 4, only device 1 plugged in",
-                BUTTON_CONTEXT,
+                Context::Buttons,
                 Control::key(3, 30),
                 None,
                 plugged([true, false, false, false]),
@@ -2909,7 +2946,7 @@ mod tests {
             ),
             (
                 "button device 2, only device 1 plugged in",
-                BUTTON_CONTEXT,
+                Context::Buttons,
                 Control::key(1, 30),
                 None,
                 plugged([true, false, false, false]),
@@ -2917,7 +2954,7 @@ mod tests {
             ),
             (
                 "button device 2, only devices 1, 3 and 4 plugged in",
-                BUTTON_CONTEXT,
+                Context::Buttons,
                 Control::key(1, 30),
                 None,
                 plugged([true, false, true, true]),
@@ -2925,7 +2962,7 @@ mod tests {
             ),
             (
                 "button device 2, plugged in",
-                BUTTON_CONTEXT,
+                Context::Buttons,
                 Control::key(1, 30),
                 None,
                 plugged([false, true, false, false]),
@@ -2933,7 +2970,7 @@ mod tests {
             ),
             (
                 "button device 3, plugged in",
-                BUTTON_CONTEXT,
+                Context::Buttons,
                 Control::key(2, 30),
                 None,
                 plugged([false, false, true, false]),
@@ -2941,7 +2978,7 @@ mod tests {
             ),
             (
                 "button device 3, only device 4 plugged in",
-                BUTTON_CONTEXT,
+                Context::Buttons,
                 Control::key(2, 30),
                 None,
                 plugged([false, false, false, true]),
@@ -2949,7 +2986,7 @@ mod tests {
             ),
             (
                 "own keyboard, every device plugged in",
-                BUTTON_CONTEXT,
+                Context::Buttons,
                 Control::key(KEYBOARD, 30),
                 None,
                 plugged([true; 4]),
@@ -2957,7 +2994,7 @@ mod tests {
             ),
             (
                 "own keyboard, nothing plugged in",
-                BUTTON_CONTEXT,
+                Context::Buttons,
                 Control::key(KEYBOARD, 30),
                 None,
                 all,
@@ -2965,7 +3002,7 @@ mod tests {
             ),
             (
                 "Xbox Program 2 layer 3, gamepad here",
-                xbox_context(2, 3),
+                Context::xbox(2, 3),
                 pad,
                 None,
                 all,

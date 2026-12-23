@@ -10,19 +10,22 @@ use crate::Result;
 const MAX_NAME: usize = 200;
 
 /// A PipeWire name and the label shown for it.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Named {
     pub name: String,
     pub label: String,
 }
 /// A card (`device.name`) and one of its modes (profile name, e.g.
 /// `output:analog-stereo+input:mono-fallback`).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CardMode {
     pub card: Named,
     pub mode: Named,
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Combo {
     pub name: String,
     /// `node.name` of the speaker (a sink) and the microphone (a source).
