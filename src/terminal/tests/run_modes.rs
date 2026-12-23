@@ -438,15 +438,23 @@ fn with_akai(ui: &mut Terminal, change: bool) -> (Ram, Arc<AtomicBool>, midi::Fa
 /// The Akai shows its own octave again, the held key is up and the journal says where.
 #[test]
 fn a_crash_releases_held_keys_and_restores_the_akais_lights() {
-    for worker in [false, true] {
+    // That `ask_crash` crashes the lights' worker is shown in core and by check-crash.py.
+    for (bug, worker, lights) in [
+        ("a bug", false, false),
+        ("a worker's bug", true, false),
+        ("the lights' bug", true, true),
+    ] {
         let (dir, mut ui, _ran, _) = configure_session("crash");
         let (ram, _, midi) = with_akai(&mut ui, true);
         midi.send(SHIFT_PAD);
         let error = crash::guarded(&mut ui, |ui| {
             ui.tick()?;
             assert_eq!(keys(ui), HELD);
+            if lights {
+                ui.controller.as_mut().unwrap().ask_crash();
+            }
             if worker {
-                crash::note(&ui.crash, "a worker's bug".into());
+                crash::note(&ui.crash, bug.into()); // as the panic hook does
                 ui.tick()?;
                 unreachable!("the tick meets it");
             }
@@ -454,9 +462,9 @@ fn a_crash_releases_held_keys_and_restores_the_akais_lights() {
         })
         .unwrap_err()
         .to_string();
-        let bug = ["a bug", "a worker's bug"][usize::from(worker)];
+        let says = "held keys released, the Akai's lights restored and read back";
         assert!(
-            error.starts_with(&format!("crash: {bug}; held keys released")),
+            error.starts_with(&format!("crash: {bug}; {says};")),
             "{error}"
         );
         assert_eq!(keys(&ui), LET_GO, "{bug}");
@@ -477,7 +485,9 @@ fn a_crash_releases_held_keys_and_restores_the_akais_lights() {
 #[test]
 fn a_crash_says_what_is_known_of_the_akais_lights() {
     const NONE: &str = "none of the Akai's lights were held";
+    const CRASHED: &str = "the Akai's lights aren't confirmed: their worker crashed";
     for (change, end, says) in [
+        (true, "their worker crashed and is closed", CRASHED),
         (true, "answers", "the Akai's lights restored and read back"),
         (
             true,
@@ -494,16 +504,24 @@ fn a_crash_says_what_is_known_of_the_akais_lights() {
             ui.controller = None;
         }
         midi.send(SHIFT_PAD);
+        let closed = says == CRASHED;
+        let bug = match closed {
+            true => "a bug (thread akai-lights)",
+            false => "a bug",
+        };
         let error = crash::guarded(&mut ui, |ui| {
             ui.tick()?;
-            lost.store(end == "unplugged", Ordering::Relaxed);
-            panic!("a bug");
+            lost.store(end == "unplugged" || closed, Ordering::Relaxed);
+            if closed {
+                ui.controller = None;
+            }
+            panic!("{bug}");
         })
         .unwrap_err()
         .to_string();
         let says = format!("held keys released, {says}");
         assert!(
-            error.starts_with(&format!("crash: a bug; {says};")),
+            error.starts_with(&format!("crash: {bug}; {says};")),
             "{error}"
         );
         assert_eq!(keys(&ui), LET_GO, "{says}");
@@ -511,7 +529,7 @@ fn a_crash_says_what_is_known_of_the_akais_lights() {
         assert!(lines.last().unwrap().ends_with(&says), "{lines:?}");
         drop(ui);
         let restored = *ram.lock().unwrap() == ORIGINAL;
-        assert_eq!(restored, end != "unplugged", "{says}");
+        assert_eq!(restored, end != "unplugged" && !closed, "{says}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -521,7 +539,7 @@ fn a_crash_says_what_is_known_of_the_akais_lights() {
 #[test]
 fn only_an_emulated_run_can_be_asked_to_crash() {
     let (dir, mut ui, _ran, _) = configure_session("crash-asked");
-    for word in ["session", "worker"] {
+    for word in ["session", "worker", "lights"] {
         std::fs::write(dir.join("crash"), word).unwrap();
         assert_eq!(crash::take_asked(None), None);
         ui.tick().unwrap(); // tests run without `--emulated`

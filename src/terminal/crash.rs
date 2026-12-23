@@ -9,7 +9,7 @@ use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
-use vibeconsole_core::{Stage, staged};
+use vibeconsole_core::{Stage, feedback, staged};
 
 /// The first panic of any thread, with where it was.
 pub(super) type Crash = Arc<Mutex<Option<String>>>;
@@ -79,6 +79,11 @@ impl Terminal {
         match take_asked(vibeconsole_core::emulated()).as_deref() {
             Some("session") => panic!("the emulated run was asked to"),
             Some("worker") => drop(std::thread::spawn(|| panic!("a worker was asked to"))),
+            Some("lights") => {
+                if let Some(akai) = &mut self.controller {
+                    akai.ask_crash();
+                }
+            }
             _ => {}
         }
         let Some(what) = self.crashed() else {
@@ -108,7 +113,11 @@ impl Terminal {
                 };
                 let lights = catch_unwind(AssertUnwindSafe(|| match &mut self.controller {
                     Some(controller) => controller.finish_after_crash(),
-                    None => vibeconsole_core::feedback::NO_LIGHTS.into(),
+                    // Its worker crashed and was closed before the crash was met here.
+                    None if what.contains(feedback::WORKER) => {
+                        "the Akai's lights aren't confirmed: their worker crashed".into()
+                    }
+                    None => feedback::NO_LIGHTS.into(),
                 }));
                 let lights = lights.unwrap_or("the Akai's lights aren't confirmed".into());
                 format!("{keys}, {lights}")

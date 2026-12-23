@@ -2,7 +2,8 @@ use crate::config::place::{at, clash};
 use crate::{Result, midi};
 use std::fmt;
 use std::io;
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -315,6 +316,16 @@ impl Owned {
             uncertain: false,
             changed: false,
         }
+    }
+    /// v9 ticket 132: after a crash, whether the Akai holds what was last written, or what was
+    /// there before a write that may not have landed. Stricter than `prepare`: a crash can
+    /// leave half a write.
+    fn holds_our_write(&self, transport: &mut impl Transport) -> Result<()> {
+        let fresh = transport.read()?;
+        if fresh == self.last || self.uncertain && fresh == self.previous {
+            return Ok(());
+        }
+        Err("controller I/O: the Akai doesn't hold what VibeConsole wrote; nothing was written after the crash".into())
     }
     fn prepare(&self, fresh: Payload, settings: Settings) -> Result<Payload> {
         settings.validate()?;
@@ -699,6 +710,13 @@ struct Work {
     abandon: bool,
     /// Once the worker ends: whether it tried to change the device.
     changed: bool,
+    /// An emulated run asked the worker to crash (v9 ticket 132).
+    crash: bool,
+}
+/// The work, also after a thread crashed holding it (v9 ticket 132): each field is set at once,
+/// so none is half written.
+fn locked(work: &Mutex<Work>) -> MutexGuard<'_, Work> {
+    work.lock().unwrap_or_else(PoisonError::into_inner)
 }
 enum Notice {
     Program(ProgramObservation),
@@ -718,6 +736,8 @@ pub struct Controller {
     /// Status lights (ticket 14) own the fields while Some; `feedback` waits meanwhile.
     lights: Option<Settings>,
 }
+/// The worker's thread, as a crash names it.
+pub const WORKER: &str = "akai-lights";
 impl Controller {
     pub fn start(input: &mut midi::Input) -> Result<Self> {
         Self::start_verified(input, None)
@@ -831,11 +851,11 @@ impl Controller {
         let work = Arc::new((Mutex::new(Work::default()), Condvar::new()));
         let shared = Arc::clone(&work);
         let (sender, notices) = mpsc::channel();
-        let worker = thread::spawn(move || {
+        let worker = thread::Builder::new().name(WORKER.into()).spawn(move || {
             let mut programs = Vec::new();
             if follow {
                 for slot in 1..=8 {
-                    if shared.0.lock().unwrap().stop {
+                    if locked(&shared.0).stop {
                         return Ok("Detection cancelled; no writes".into());
                     }
                     match transport.stored_program(slot) {
@@ -896,80 +916,94 @@ impl Controller {
             let mut report = |text| {
                 let _ = sender.send(Notice::Status(text));
             };
-            loop {
-                let (lock, wake) = &*shared;
-                let mut request = lock.lock().unwrap();
-                while request.pending.is_none() && !request.stop {
-                    if follow {
-                        let (next, timeout) = wake
-                            .wait_timeout(request, Duration::from_millis(250))
-                            .unwrap();
-                        request = next;
-                        if timeout.timed_out() {
-                            break;
+            // v9 ticket 132: `owned` and the transport outlive a crash of the loop, which the
+            // panic hook has noted. Not `catching`: it still ends the session.
+            let looped = catch_unwind(AssertUnwindSafe(|| {
+                loop {
+                    let (lock, wake) = &*shared;
+                    let mut request = locked(lock);
+                    while request.pending.is_none() && !request.stop && !request.crash {
+                        if follow {
+                            let (next, timeout) = wake
+                                .wait_timeout(request, Duration::from_millis(250))
+                                .unwrap_or_else(PoisonError::into_inner);
+                            request = next;
+                            if timeout.timed_out() {
+                                break;
+                            }
+                        } else {
+                            request = (wake.wait(request)).unwrap_or_else(PoisonError::into_inner);
                         }
-                    } else {
-                        request = wake.wait(request).unwrap();
                     }
-                }
-                if request.stop {
-                    break;
-                }
-                let settings = request.pending.take();
-                let revision = request.revision;
-                drop(request);
-                if follow {
-                    match transport.read() {
-                        Ok(fresh) if fresh == owned.last => {}
-                        Ok(_) => {
-                            let mut work = lock.lock().unwrap();
-                            work.abandon = true;
-                            work.stop = true;
-                            work.pending = None;
-                            let _ = sender.send(Notice::Program(ProgramObservation::Changed));
-                            break;
-                        }
-                        Err(error) => {
-                            lock.lock().unwrap().abandon = true;
-                            let _ = sender.send(Notice::Failed(format!(
+                    if request.crash {
+                        panic!("the worker of the Akai's lights was asked to"); // the lock held
+                    }
+                    if request.stop {
+                        break;
+                    }
+                    let settings = request.pending.take();
+                    let revision = request.revision;
+                    drop(request);
+                    if follow {
+                        match transport.read() {
+                            Ok(fresh) if fresh == owned.last => {}
+                            Ok(_) => {
+                                let mut work = locked(lock);
+                                work.abandon = true;
+                                work.stop = true;
+                                work.pending = None;
+                                let _ = sender.send(Notice::Program(ProgramObservation::Changed));
+                                break;
+                            }
+                            Err(error) => {
+                                locked(lock).abandon = true;
+                                let _ = sender.send(Notice::Failed(format!(
                                 "Program monitoring failed: {error}; output must remain inactive"
                             )));
-                            break;
+                                break;
+                            }
                         }
+                    }
+                    let Some(settings) = settings else {
+                        continue;
+                    };
+                    let current = || {
+                        let work = locked(lock);
+                        !work.stop && work.revision == revision
+                    };
+                    if let Err(error) =
+                        apply(&mut transport, &mut owned, settings, current, &mut report)
+                    {
+                        if follow
+                            && !owned.uncertain
+                            && (error.to_string().contains("changed externally")
+                                || error.to_string().contains("state conflict"))
+                        {
+                            // A physical switch can race the pre-write query. Discard the old baseline and re-detect.
+                            locked(lock).abandon = true;
+                            let _ = sender.send(Notice::Program(ProgramObservation::Changed));
+                        } else {
+                            if follow {
+                                locked(lock).abandon = true;
+                            }
+                            let (stage, error) =
+                                crate::split_stage(&error, crate::Stage::ControllerIo);
+                            let _ = sender
+                                .send(Notice::Failed(format!("{stage}: Feedback failed: {error}")));
+                        }
+                        break;
                     }
                 }
-                let Some(settings) = settings else {
-                    continue;
-                };
-                let current = || {
-                    let work = lock.lock().unwrap();
-                    !work.stop && work.revision == revision
-                };
-                if let Err(error) =
-                    apply(&mut transport, &mut owned, settings, current, &mut report)
-                {
-                    if follow
-                        && !owned.uncertain
-                        && (error.to_string().contains("changed externally")
-                            || error.to_string().contains("state conflict"))
-                    {
-                        // A physical switch can race the pre-write query. Discard the old baseline and re-detect.
-                        lock.lock().unwrap().abandon = true;
-                        let _ = sender.send(Notice::Program(ProgramObservation::Changed));
-                    } else {
-                        if follow {
-                            lock.lock().unwrap().abandon = true;
-                        }
-                        let (stage, error) = crate::split_stage(&error, crate::Stage::ControllerIo);
-                        let _ = sender
-                            .send(Notice::Failed(format!("{stage}: Feedback failed: {error}")));
-                    }
-                    break;
+            }));
+            // Caller releases synthetic keys before stopping this worker.
+            if looped.is_err() {
+                let mut work = locked(&shared.0);
+                while !work.stop {
+                    work = (shared.1.wait(work)).unwrap_or_else(PoisonError::into_inner);
                 }
             }
-            // Caller releases synthetic keys before stopping this worker.
             let abandoned = {
-                let mut work = shared.0.lock().unwrap();
+                let mut work = locked(&shared.0);
                 work.changed = owned.changed;
                 work.abandon
             };
@@ -979,13 +1013,19 @@ impl Controller {
             if !owned.mask.iter().any(|owned| *owned) {
                 return Ok("Restoration complete: no modified fields remain".into());
             }
-            match apply(
-                &mut transport,
-                &mut owned,
-                Settings::default(),
-                || true,
-                &mut report,
-            ) {
+            let sure = match looped {
+                Ok(()) => Ok(()),
+                Err(_) => owned.holds_our_write(&mut transport),
+            };
+            match sure.and_then(|()| {
+                apply(
+                    &mut transport,
+                    &mut owned,
+                    Settings::default(),
+                    || true,
+                    &mut report,
+                )
+            }) {
                 Ok(()) => Ok("Owned hardware fields restored and read-back verified".into()),
                 Err(error) => Err(format!(
                     "Hardware restoration unavailable/unconfirmed: {error}"
@@ -994,7 +1034,7 @@ impl Controller {
         });
         Self {
             work,
-            worker: Some(worker),
+            worker: Some(worker.expect("a thread for the Akai's lights")),
             notices,
             baseline: None,
             program: None,
@@ -1023,11 +1063,17 @@ impl Controller {
     }
     fn send(&mut self, settings: Settings) -> Result<()> {
         let (lock, wake) = &*self.work;
-        let mut work = lock.lock().unwrap();
+        let mut work = locked(lock);
         work.revision += 1;
         work.pending = Some(settings);
         wake.notify_one();
         Ok(())
+    }
+    /// v9 ticket 132: makes the worker crash, for a check of an emulated run.
+    pub fn ask_crash(&mut self) {
+        let (lock, wake) = &*self.work;
+        locked(lock).crash = true;
+        wake.notify_one();
     }
     pub fn poll(&mut self) -> Result<()> {
         while let Ok(notice) = self.notices.try_recv() {
@@ -1049,13 +1095,13 @@ impl Controller {
 }
 impl Controller {
     pub fn abandon(&mut self) -> Result<String> {
-        self.work.0.lock().unwrap().abandon = true;
+        locked(&self.work.0).abandon = true;
         self.finish()
     }
     pub fn finish(&mut self) -> Result<String> {
         let (lock, wake) = &*self.work;
         {
-            let mut work = lock.lock().unwrap();
+            let mut work = locked(lock);
             work.stop = true;
             work.pending = None;
             work.revision += 1;
@@ -1075,7 +1121,7 @@ impl Controller {
     /// Waits for the worker: an Akai that doesn't answer gives up after 2 s a question.
     pub fn finish_after_crash(&mut self) -> String {
         let finished = self.finish();
-        let work = self.work.0.lock().unwrap();
+        let work = locked(&self.work.0);
         match finished {
             Err(error) => format!("the Akai's lights aren't confirmed: {error}"),
             Ok(_) if !work.changed => NO_LIGHTS.into(),
@@ -1498,6 +1544,105 @@ mod tests {
             1,
             "no old-context restoration or queued write"
         );
+    }
+
+    /// v9 ticket 132: the worker crashed. What it wrote goes back once, when the Akai still
+    /// holds exactly that (or what was there before a write that never landed); anything else
+    /// is left alone and called unconfirmed.
+    #[test]
+    fn a_crashed_worker_restores_only_what_it_is_sure_of() {
+        type Lands = fn(&mut Payload, &Payload);
+        struct Device {
+            ram: Arc<Mutex<Payload>>,
+            writes: Arc<Mutex<usize>>,
+            /// These writes land like this and crash; any later one is a good one.
+            crashes: Vec<Lands>,
+        }
+        impl Transport for Device {
+            fn read(&mut self) -> Result<Payload> {
+                Ok(*self.ram.lock().unwrap())
+            }
+            fn write(&mut self, payload: &Payload) -> Result<()> {
+                let crash = (!self.crashes.is_empty()).then(|| self.crashes.remove(0));
+                crash.unwrap_or(|ram, next| *ram = *next)(&mut self.ram.lock().unwrap(), payload);
+                *self.writes.lock().unwrap() += 1;
+                assert!(crash.is_none(), "a bug in the middle of a write");
+                Ok(())
+            }
+        }
+        const RESTORED: &str = "the Akai's lights restored and read back";
+        const UNSURE: &str = "the Akai's lights aren't confirmed: controller I/O: ";
+        let whole: Lands = |ram, next| *ram = *next;
+        let never: Lands = |_, _| ();
+        let torn: Lands = |ram, next| ram[0x13] = next[0x13];
+        let other = |ram: &mut Payload| ram[80] ^= 1; // another program picked on the Akai
+        let octave = |ram: &mut Payload| ram[0x13] = 7; // a field VibeConsole owns
+        let arp = |ram: &mut Payload| ram[0x14] ^= 1; // one it doesn't
+        type Change = fn(&mut Payload);
+        type Case = (
+            &'static str,
+            Vec<Lands>,
+            Option<Change>,
+            &'static str,
+            usize,
+        );
+        let cases: [Case; 8] = [
+            ("between writes", vec![], None, RESTORED, 2),
+            ("the write landed", vec![whole], None, RESTORED, 2),
+            ("the write never landed", vec![never], None, RESTORED, 1),
+            ("half of it landed", vec![torn], None, UNSURE, 1),
+            ("another program", vec![], Some(other), UNSURE, 1),
+            ("its octave changed", vec![], Some(octave), UNSURE, 1),
+            ("its arpeggiator changed", vec![], Some(arp), UNSURE, 1),
+            (
+                "the restore crashes too",
+                vec![whole, never],
+                None,
+                UNSURE,
+                2,
+            ),
+        ];
+        for (name, crashes, change, says, wrote) in cases {
+            let (ram, writes) = (Arc::new(Mutex::new(payload())), Arc::default());
+            let between = crashes.is_empty();
+            let mut controller = Controller::spawn(Device {
+                ram: Arc::clone(&ram),
+                writes: Arc::clone(&writes),
+                crashes,
+            });
+            controller
+                .set(Settings {
+                    octave: Some(2),
+                    tempo: Some(90),
+                    arp: None,
+                })
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while *writes.lock().unwrap() == 0 {
+                assert!(Instant::now() < deadline, "{name}");
+                thread::sleep(Duration::from_millis(1));
+            }
+            if between {
+                while !controller.status.starts_with("Read-back verified") {
+                    controller.poll().unwrap();
+                    assert!(Instant::now() < deadline, "{name}");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                controller.ask_crash();
+            }
+            // It waits for its caller, who lets the held keys go first.
+            thread::sleep(Duration::from_millis(20));
+            assert_eq!(*writes.lock().unwrap(), 1, "{name}: too early");
+            if let Some(change) = change {
+                change(&mut ram.lock().unwrap());
+            }
+            let found = *ram.lock().unwrap();
+            let said = controller.finish_after_crash();
+            assert!(said.starts_with(says), "{name}: {said}");
+            assert_eq!(*writes.lock().unwrap(), wrote, "{name}");
+            let left = if says == RESTORED { payload() } else { found };
+            assert_eq!(*ram.lock().unwrap(), left, "{name}");
+        }
     }
 
     /// v7.7 ticket 270: RAM that differs from exactly one stored program only in the fields

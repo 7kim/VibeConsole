@@ -5,8 +5,9 @@
 """v9 ticket 123: the real binary, made to crash, lets go of a held Shift and gives the Akai its
 octave and tempo back. Run: uv run scripts/emulate/check-crash.py
 
-A `crash` file in the emulated run's folder, holding `session` or `worker`, makes the session
-panic, or a new thread beside it; only `--emulated` reads it. In drive.py's sandbox: no login service, no real config, no
+A `crash` file in the emulated run's folder, holding `session`, `worker` or `lights`, makes the
+session panic, a new thread beside it, or (ticket 132) the worker that writes the Akai's octave and
+tempo; only `--emulated` reads it. In drive.py's sandbox: no login service, no real config, no
 journal, so the run's journal lines are read from journal.log beside output.log.
 Ticket 131: an Akai that stops answering is waited for only after the key is up, not for long,
 and the crash line then doesn't say its lights are restored.
@@ -56,11 +57,13 @@ def crash(thread, silent=False):
         [line] = [l for l in d.recorded("journal.log") if l.startswith("Crash: ")]
         for part in (" | mode: running | ", "last event: ", "Pad 1", "held keys released, " + lights):
             assert part in line, (part, line)
-        assert ("(thread main)" in line) == (thread == "session"), line
+        name = {"session": "main", "worker": "unnamed", "lights": "akai-lights"}[thread]
+        assert f"(thread {name})" in line, line
     print(f"ok: a {thread} crash let go of Shift; {'a silent' if silent else 'the'} Akai: {line}")
 
 
 if __name__ == "__main__":
     crash("session")
     crash("worker")
+    crash("lights")
     crash("session", silent=True)
