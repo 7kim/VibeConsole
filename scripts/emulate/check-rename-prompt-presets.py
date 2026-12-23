@@ -7,7 +7,8 @@ Run: uv run scripts/emulate/check-rename-prompt-presets.py
 
 Checks: the question lists the presets that use the prompt and the one that can't be read; Cancel
 changes nothing; Rename updates the config, a whole-setup preset and a one-program preset, and
-leaves the others' bytes; a renamed preset loads. Emulated and isolated (drive.py).
+leaves the others' bytes; Undo takes all of it back and Undo again makes it once more (ticket
+130); a renamed preset loads. Emulated and isolated (drive.py).
 """
 import json
 from pathlib import Path
@@ -77,6 +78,26 @@ def main():
         assert after["Broken.preset"] == before["Broken.preset"]
         assert (prompts / "review2").exists() and not (prompts / "review").exists()
         print("ok: the config and both presets name review2, nothing else changed")
+
+        def undo():
+            d.type("2")
+            since = d.mark()
+            d.pick("Undo last change")
+            d.wait("they are: Broken", since=since)  # it wraps
+            d.pick("Back")
+            time.sleep(0.5)
+            names = [p for p in ("review", "review2") if (prompts / p).exists()]
+            return read(), names
+
+        undone, names = undo()
+        assert names == ["review"], names
+        for name in ("Live.program-preset", "Stream.preset", "Broken.preset"):
+            assert undone[name] == before[name], name
+        actions = lambda c: [m["action"] for m in json.loads(c["config"])["mappings"]]
+        assert actions(undone) == actions(before), undone["config"]
+        redone, names = undo()
+        assert (redone, names) == (after, ["review2"]), names
+        print("ok: Undo takes the whole rename back; Undo again makes it once more")
         d.type("2")
         d.pick("Presets")
         d.pick("Stream.preset")

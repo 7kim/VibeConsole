@@ -4739,18 +4739,25 @@ pub(crate) fn history_in(dir: &Path) -> Vec<(PathBuf, u64)> {
 /// is undone first, the result validated in full like a load, then saved atomically (so
 /// the restore lands in history and can itself be undone).
 pub fn restore(path: &Path, from: &Path) -> Result<()> {
-    let config = load_config(path)?;
-    save_config(path, &config_before_history(path, from, &config)?)
+    let earlier = config_before_history(path, from, &load_config(path)?)?;
+    crate::config::save_renaming(path, &earlier.config, &earlier.renames).map(|_| ())
 }
 
 /// Resolve a history restore so callers can check the resulting setup before saving it.
-pub fn config_before_history(path: &Path, from: &Path, current: &Config) -> Result<Config> {
-    let mut config = current.clone();
+/// The renames are every step's on the way, newest first (v9 ticket 130).
+pub fn config_before_history(
+    path: &Path,
+    from: &Path,
+    current: &Config,
+) -> Result<crate::config::Earlier> {
+    let (mut config, mut renames) = (current.clone(), Vec::new());
     for (entry, _) in history(path) {
-        config =
+        let step =
             crate::config::before(&entry, &config).map_err(|e| format!("{e}; nothing restored"))?;
+        config = step.config;
+        renames.extend(step.renames);
         if entry == from {
-            return Ok(config);
+            return Ok(crate::config::Earlier { config, renames });
         }
     }
     Err("history: that save is no longer in history; nothing restored".into())
@@ -4974,7 +4981,7 @@ mod tests {
         save_config(&path, &config).unwrap();
         let after = config_bytes(&path);
         let (newest, _) = history(&path).remove(0);
-        let older = crate::config::before(&newest, &config).unwrap();
+        let older = crate::config::before(&newest, &config).unwrap().config;
         assert_eq!(
             older,
             Config::default(),

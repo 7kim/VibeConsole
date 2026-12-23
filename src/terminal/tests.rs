@@ -37079,11 +37079,188 @@ fn renaming_a_prompt_updates_the_presets_that_name_it() {
         let was = &before.0[&Path::new("presets").join(kept)];
         assert_eq!(&now.0[Path::new(kept)], was, "{kept}");
     }
-    // The step in History holds the config only, so it can still be undone.
-    let undone = undo_last(&mut Script::default(), &path).unwrap().unwrap();
-    assert!(undone.starts_with("Undone:"), "{undone}");
-    assert_eq!(mappings::load_config(&path).unwrap(), setup("review"));
-    assert_unchanged(&Folder::of(&presets), &now, "Undo leaves presets alone");
+    // v9 ticket 130: Undo takes the whole rename back, and Undo again makes it once more.
+    let undo = || {
+        let mut ui = Script {
+            keys: [Enter].into(),
+            ..Default::default()
+        };
+        let note = undo_last(&mut ui, &path).unwrap().unwrap();
+        assert!(note.starts_with("Undone:"), "{note}");
+        let named = "can't be read stay as they are: Broken";
+        assert!(ui.screens.join("\n").contains(named), "{:?}", ui.screens);
+        Folder::of(&dir).without("history")
+    };
+    let as_was = |folder: Folder| folder.without("presets/Old.preset"); // now a JSON file
+    let renamed = Folder::of(&dir).without("history");
+    let was = as_was(Folder::of(&dir).without("history"));
+    assert!(was != as_was(before.clone()));
+    assert_unchanged(&as_was(undo()), &as_was(before), "Undo");
+    assert_eq!(load("Old.preset"), setup("review"));
+    assert_unchanged(&undo(), &renamed, "Undo again");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 130: a folder with a control that sends the prompt `review`, a prompt no control
+/// uses, and a preset; and what renames a prompt in it as the prompt's menu does.
+fn rename_folder(name: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("vibeconsole-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for folder in ["prompts", "presets"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    for file in ["review", "unused"] {
+        std::fs::write(dir.join("prompts").join(file), file).unwrap();
+    }
+    let path = dir.join("mappings.tsv");
+    let mut pad = Mapping::new_action(
+        Control::from_note(10, 36).unwrap(),
+        mappings::Input::Pad,
+        crate::actions::Action::parse("prompt:review:claude:paste").unwrap(),
+    )
+    .unwrap();
+    pad.context = mappings::Context::akai(1);
+    let config = mappings::Config {
+        mappings: vec![pad],
+        ..mappings::Config::default()
+    };
+    mappings::save_config(&path, &config).unwrap();
+    mappings::save_config(&dir.join("presets/Live.preset"), &config).unwrap();
+    (dir, path)
+}
+
+/// v9 ticket 130: going back past two renames and another change gives the old names
+/// everywhere, a prompt nothing uses included, and one Undo makes all of it again.
+#[test]
+fn history_takes_back_every_rename_on_its_way() {
+    use Key::*;
+    let (dir, path) = rename_folder("history-renames");
+    let rename = |from: &str, to: &str| {
+        vibeconsole_core::config::rename_prompt(&path, from, to).unwrap();
+    };
+    let now = || Folder::of(&dir).without("history");
+    let before = now();
+    rename("review", "check");
+    rename("unused", "review"); // the first one's old name, free by now
+    let mut config = mappings::load_config(&path).unwrap();
+    config.tuning.dead_zone = 7;
+    mappings::save_config(&path, &config).unwrap();
+    rename("check", "look");
+    let after = now();
+    assert_eq!(mappings::history(&path).len(), 4, "one step each");
+    let mut ui = Script {
+        keys: [Down, Down, Down, Enter].into(),
+        ..Default::default()
+    };
+    let note = history_menu(&mut ui, &path).unwrap().unwrap();
+    let list = ui.screens.join("\n");
+    assert!(list.contains("unused renamed to review"), "{list}");
+    assert!(note.starts_with("Put back: before"), "{note}");
+    assert_unchanged(&now(), &before, "before the first rename");
+    // Forward again reuses the name `review`: a failure at any point puts every file back.
+    let refused = |why: &str| {
+        let folder = Folder::of(&dir);
+        let error = undo_last(&mut Script::default(), &path).unwrap_err();
+        assert!(error.to_string().contains(why), "{error}");
+        assert_unchanged(&Folder::of(&dir), &folder, why);
+    };
+    let blocked = dir.join("presets/Live.preset.tmp");
+    std::fs::create_dir_all(blocked.join("in-the-way")).unwrap();
+    refused("file I/O: cannot save ");
+    std::fs::remove_dir_all(blocked).unwrap();
+    std::fs::write(dir.join("prompts/look"), "another").unwrap();
+    refused("named look already exists");
+    std::fs::remove_file(dir.join("prompts/look")).unwrap();
+    undo_last(&mut Script::default(), &path).unwrap().unwrap();
+    assert_unchanged(&now(), &after, "one Undo goes forward again");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 130: a sequence halfway through keeps its place past two renames, the second one
+/// giving another sequence's prompt the name the first one had.
+#[test]
+fn history_keeps_each_sequences_place_past_two_renames() {
+    let (dir, path) = rename_folder("history-places");
+    let sequence = |first: &str| {
+        [first, "plan"]
+            .map(|file| {
+                crate::actions::Action::parse(&format!("prompt:{file}:claude:paste")).unwrap()
+            })
+            .to_vec()
+    };
+    let mut config = mappings::load_config(&path).unwrap();
+    config.sequences = vec![
+        ("day".into(), sequence("review")),
+        ("night".into(), sequence("unused")),
+    ];
+    mappings::save_config(&path, &config).unwrap();
+    for (from, to) in [("review", "check"), ("unused", "review")] {
+        vibeconsole_core::config::rename_prompt(&path, from, to).unwrap();
+    }
+    let mut ui = Terminal::open_mode(&path, true).unwrap();
+    let pad = Control::from_note(10, 36).unwrap();
+    ui.positions.sent(pad, &sequence("check"));
+    ui.script = Some(Play {
+        steps: [Key::Down, Key::Enter].map(Step::Key).into(),
+        ..Play::default()
+    });
+    history_menu(&mut ui, &path).unwrap().unwrap();
+    assert_eq!(mappings::load_config(&path).unwrap(), config);
+    assert_eq!(ui.positions.current(pad, &sequence("review")), Some(1));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 130: a rename that can't be taken back changes nothing and says why; a step from
+/// before the ticket (no names in it) puts back the config alone, as it did.
+#[test]
+fn a_rename_undo_that_cant_be_done_changes_nothing() {
+    let (dir, path) = rename_folder("rename-undo-refused");
+    let prompts = dir.join("prompts");
+    vibeconsole_core::config::rename_prompt(&path, "review", "check").unwrap();
+    let refused = |why: &str| {
+        let before = Folder::of(&dir);
+        let error = undo_last(&mut Script::default(), &path).unwrap_err();
+        assert!(error.to_string().contains(why), "{error}");
+        assert_unchanged(&Folder::of(&dir), &before, why);
+    };
+    std::fs::write(prompts.join("review"), "another").unwrap();
+    refused("validation: a prompt or note named review already exists");
+    std::fs::remove_file(prompts.join("review")).unwrap();
+
+    std::fs::rename(prompts.join("check"), dir.join("aside")).unwrap();
+    refused("validation: there is no prompt or note named check any more");
+    std::fs::rename(dir.join("aside"), prompts.join("check")).unwrap();
+
+    let blocked = dir.join("presets/Live.preset.tmp");
+    std::fs::create_dir_all(blocked.join("in-the-way")).unwrap();
+    refused("file I/O: cannot save ");
+    std::fs::remove_dir_all(blocked).unwrap();
+
+    let (step, _) = mappings::history(&path).remove(0);
+    let text = std::fs::read_to_string(&step).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(saved["version"], 2, "an older VibeConsole refuses it");
+    for name in ["../review", "done", ""] {
+        let mut bad = saved.clone();
+        bad["renamed"][0][0] = name.into();
+        std::fs::write(&step, bad.to_string()).unwrap();
+        refused("isn't a prompt name");
+    }
+    let mut old = saved.clone();
+    old["version"] = 1.into();
+    std::fs::write(&step, old.to_string()).unwrap();
+    refused("field `renamed`: unknown field");
+    old.as_object_mut().unwrap().remove("renamed");
+    std::fs::write(&step, old.to_string()).unwrap();
+    undo_last(&mut Script::default(), &path).unwrap().unwrap();
+    let action = mappings::load_config(&path).unwrap().mappings[0]
+        .action
+        .clone();
+    assert_eq!(action.prompt_files(), ["review"]);
+    assert!(prompts.join("check").exists() && !prompts.join("review").exists());
+    let (undone, _) = mappings::history(&path).remove(0);
+    let undone = std::fs::read_to_string(undone).unwrap();
+    assert!(undone.contains("\"version\": 1") && !undone.contains("renamed"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

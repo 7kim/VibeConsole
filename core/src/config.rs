@@ -6,7 +6,7 @@ use crate::{Result, exchange};
 use serde_json::{Map, Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub(crate) mod files;
@@ -14,6 +14,9 @@ pub(crate) mod place;
 
 /// Every file's format version.
 pub const VERSION: u64 = 1;
+/// A history step's version when it holds prompt renames (v9 ticket 130); any other step, and
+/// every preset, is [`VERSION`].
+const RENAMING_VERSION: u64 = 2;
 /// settings.json's own version: v2 (v7.9 ticket 44) adds `spoken`, the spoken feedback
 /// switched on; a version 1 file has none (all off). v3 (v7.9 ticket 33) adds
 /// `flow_shortcut`, Wispr Flow's push-to-talk shortcut; older files have none recorded. v4
@@ -261,7 +264,7 @@ fn move_from_tsv(dir: &Path, config: &Config) -> Result<()> {
 /// Save the config: every file whose text changed, each atomically, all or none. The files
 /// it replaced go to history as one step (ticket 197).
 pub fn save(path: &Path, config: &Config) -> Result<()> {
-    save_with(path, config, &[], true)
+    save_with(path, config, &[], Some(&[]))
 }
 /// v9 ticket 01: save the config and `copies` (other files' new text) together, all or none,
 /// keeping no history step: what they replace held a password.
@@ -270,13 +273,14 @@ pub(crate) fn save_everywhere(
     config: &Config,
     copies: &[(PathBuf, String)],
 ) -> Result<()> {
-    save_with(path, config, copies, false)
+    save_with(path, config, copies, None)
 }
+/// `history`: the prompt renames this save's step holds; None: no step.
 fn save_with(
     path: &Path,
     config: &Config,
     copies: &[(PathBuf, String)],
-    history: bool,
+    history: Option<&[Rename]>,
 ) -> Result<()> {
     let dir = folder(path)?;
     // The whole config is checked with every rule before any file is written.
@@ -303,8 +307,8 @@ fn save_with(
     }
     let own = files.len();
     files.extend_from_slice(copies);
-    let history = history.then(|| mappings::history_dir(path));
-    write_all(&files, history.as_deref())?;
+    let step = mappings::history_dir(path);
+    write_all(&files, history.map(|renamed| (&*step, renamed)))?;
     files.truncate(own);
     known.insert(
         dir.to_path_buf(),
@@ -371,7 +375,7 @@ pub fn saved_here(path: &Path) -> bool {
 
 /// Write each changed file through a staging file, then rename them all; if a rename fails
 /// the files already renamed get their old text back, so nothing is saved partially.
-fn write_all(files: &[(PathBuf, String)], history: Option<&Path>) -> Result<()> {
+fn write_all(files: &[(PathBuf, String)], history: Option<(&Path, &[Rename])>) -> Result<()> {
     let changed = files
         .iter()
         .filter(|(path, text)| fs::read(path).ok().as_deref() != Some(text.as_bytes()))
@@ -432,15 +436,20 @@ fn write_all(files: &[(PathBuf, String)], history: Option<&Path>) -> Result<()> 
         done.push((path, old));
     }
     // v7.7 ticket 163: what this save replaced goes to history; best effort, never blocks.
-    if let Some(dir) = history.filter(|_| !done.is_empty()) {
-        let _ = keep_history(dir, &done);
+    if let Some((dir, renamed)) = history {
+        let _ = keep_history(dir, &done, renamed);
     }
     Ok(())
 }
 
 /// One history step: the text each changed file had before. A file that didn't exist yet
-/// has nothing to put back, so a first save leaves no step. Presets have no history.
-fn keep_history(dir: &Path, replaced: &[(&PathBuf, Option<Vec<u8>>)]) -> Result<()> {
+/// has nothing to put back, so a first save leaves no step. Presets have no history. v9 ticket
+/// 130: a step also holds the prompts its save `renamed`, even when no config file named them.
+fn keep_history(
+    dir: &Path,
+    replaced: &[(&PathBuf, Option<Vec<u8>>)],
+    renamed: &[Rename],
+) -> Result<()> {
     let files = replaced
         .iter()
         .filter_map(|(path, old)| {
@@ -449,10 +458,14 @@ fn keep_history(dir: &Path, replaced: &[(&PathBuf, Option<Vec<u8>>)]) -> Result<
             Some((name, json!(String::from_utf8_lossy(old.as_ref()?))))
         })
         .collect::<Map<_, _>>();
-    if files.is_empty() {
+    if files.is_empty() && renamed.is_empty() {
         return Ok(());
     }
-    let snapshot = json!({"version": VERSION, "files": files});
+    let mut snapshot = json!({"version": VERSION, "files": files});
+    if !renamed.is_empty() {
+        snapshot["version"] = json!(RENAMING_VERSION);
+        snapshot["renamed"] = json!(renamed);
+    }
     fs::create_dir_all(dir)?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -467,16 +480,34 @@ fn keep_history(dir: &Path, replaced: &[(&PathBuf, Option<Vec<u8>>)]) -> Result<
     Ok(())
 }
 
-/// The config before the save that wrote this history entry, from the config after it: a
+/// A prompt's old name and its new one.
+pub type Rename = (String, String);
+/// The setup before one or more saves: its config, and the prompt renames that lead back to it,
+/// in the order they are made ([`save_renaming`] does both).
+#[derive(Clone, Debug)]
+pub struct Earlier {
+    pub config: Config,
+    pub renames: Vec<Rename>,
+}
+
+/// The setup before the save that wrote this history entry, from the config after it: a
 /// JSON entry holds the files that save replaced; an old `.tsv` entry the whole config.
-pub fn before(entry: &Path, after: &Config) -> Result<Config> {
+pub fn before(entry: &Path, after: &Config) -> Result<Earlier> {
     let raw = fs::read_to_string(entry).map_err(|e| format!("history: {e}"))?;
     if entry.extension().is_some_and(|e| e == "tsv") {
-        return exchange::parse_config(&raw).map_err(|e| format!("history: {e}").into());
+        let config = exchange::parse_config(&raw).map_err(|e| format!("history: {e}"))?;
+        let renames = Vec::new();
+        return Ok(Earlier { config, renames });
     }
     let mut config = after.clone();
     let snapshot: Value = serde_json::from_str(&raw).map_err(|e| format!("history: {e}"))?;
-    let mut old = Bundle::<String>::read(&snapshot).map_err(|e| format!("history: {e}"))?;
+    let mut old =
+        Bundle::<String>::read(&snapshot, RENAMING_VERSION).map_err(|e| format!("history: {e}"))?;
+    let mut renames = Vec::new();
+    for (from, to) in old.renamed.into_iter().rev() {
+        simple_names(&from, &to).map_err(|e| format!("history: {e}"))?;
+        renames.push((to, from));
+    }
     // In load order, so each file's references are in place.
     for file in FILES {
         let Some(text) = old.files.remove(file) else {
@@ -486,7 +517,7 @@ pub fn before(entry: &Path, after: &Config) -> Result<Config> {
         files::apply(file, &value, &mut config).map_err(|e| format!("history: {file}: {e}"))?;
     }
     config.validate().map_err(|e| format!("history: {e}"))?;
-    Ok(config)
+    Ok(Earlier { config, renames })
 }
 
 /// v9 ticket 10: saved prompt `from` is called `to`: its file, and every place the config and
@@ -496,13 +527,29 @@ pub fn before(entry: &Path, after: &Config) -> Result<Config> {
 /// rename stands.
 pub fn rename_prompt(path: &Path, from: &str, to: &str) -> Result<()> {
     simple_names(from, to)?;
-    let dir = crate::actions::prompts_dir_for(path)?;
     let mut config = mappings::load_config(path)?;
     config.rename_prompt(from, to);
-    let presets = renamed_presets(&folder(path)?.join("presets"), from, to)?;
-    rename_files(&[(dir.join(from), dir.join(to))], || {
-        save_with(path, &config, &presets, true).map_err(crate::staged(crate::Stage::ConfigSave))
-    })
+    save_renaming(path, &config, &[(from.into(), to.into())]).map(|_| ())
+}
+/// Save `config`, which has the prompts' new names, with each rename's file and the presets
+/// that name it, all or none, as one history step (v9 ticket 130: so Undo takes back all of
+/// it). Returns the presets that can't be read and so stay as they are.
+pub fn save_renaming(path: &Path, config: &Config, renames: &[Rename]) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    let dir = crate::actions::prompts_dir_for(path)?;
+    for (from, to) in renames {
+        simple_names(from, to)?;
+        files.push((dir.join(from), dir.join(to)));
+    }
+    let (presets, unreadable) = match renames {
+        [] => Default::default(),
+        _ => renamed_presets(&folder(path)?.join("presets"), renames)?,
+    };
+    rename_files(&files, || {
+        save_with(path, config, &presets, Some(renames))
+            .map_err(crate::staged(crate::Stage::ConfigSave))
+    })?;
+    Ok(unreadable)
 }
 /// v9 ticket 10: a prompt in Done (`done`, the prompts folder's) gets a new name, and its note
 /// with it. No config names a prompt in Done.
@@ -518,35 +565,54 @@ pub fn rename_done_prompt(done: &Path, from: &str, to: &str) -> Result<()> {
     }
     rename_files(&files, || Ok(()))
 }
+/// The folder in the prompts folder that holds the used ones, so no prompt's name.
+pub const DONE: &str = "done";
 /// Prompt names stay in their folder.
 fn simple_names(from: &str, to: &str) -> Result<()> {
-    match [from, to].iter().find(|name| !mappings::simple_name(name)) {
+    let bad = |name: &&&str| !mappings::simple_name(name) || **name == DONE;
+    match [from, to].iter().find(bad) {
         Some(name) => Err(format!("validation: {name:?} isn't a prompt name").into()),
         None => Ok(()),
     }
 }
-/// Each file gets its new name beside the old one, `between` runs, then the old names go. A
-/// new name in use, or any failure up to there, takes the new names back.
+/// Each file, in order, gets its new name beside the old one, `between` runs, then the old names
+/// go. A new name in use, or any failure up to there, takes the new names back. An old name that
+/// a later file takes goes at once; that happens only when going back past renames that used a
+/// name twice, and a kill before the save then leaves the old config with the new names.
 fn rename_files(files: &[(PathBuf, PathBuf)], between: impl FnOnce() -> Result<()>) -> Result<()> {
     let undo = |made: &[(PathBuf, PathBuf)]| {
-        for (_, to) in made {
-            let _ = fs::remove_file(to);
+        for (from, to) in made.iter().rev() {
+            // Never the only name left, also when another program made a new `from`.
+            let file = |path| fs::symlink_metadata(path).map(|m| (m.dev(), m.ino())).ok();
+            if fs::hard_link(to, from).is_ok() || file(from) == file(to) {
+                let _ = fs::remove_file(to);
+            }
         }
     };
+    let needed_later = |i: usize| files[i + 1..].iter().any(|(_, to)| *to == files[i].0);
     for (i, (from, to)) in files.iter().enumerate() {
-        if let Err(e) = fs::hard_link(from, to) {
-            undo(&files[..i]);
+        let linked = fs::hard_link(from, to);
+        let made = i + usize::from(linked.is_ok());
+        if let Err(e) = linked.and_then(|()| match needed_later(i) {
+            true => fs::remove_file(from),
+            false => Ok(()),
+        }) {
+            undo(&files[..made]);
+            let old = from.file_name().unwrap_or_default().display();
             let name = to.file_name().unwrap_or_default().display();
             return Err(match e.kind() {
                 std::io::ErrorKind::AlreadyExists => {
                     format!("validation: a prompt or note named {name} already exists").into()
                 }
-                _ => format!("file I/O: cannot rename to {name}: {e}").into(),
+                std::io::ErrorKind::NotFound => {
+                    format!("validation: there is no prompt or note named {old} any more").into()
+                }
+                _ => format!("file I/O: cannot rename {old} to {name}: {e}").into(),
             });
         }
     }
     between().inspect_err(|_| undo(files))?;
-    for (from, _) in files {
+    for (_, (from, _)) in (files.iter().enumerate()).filter(|(i, _)| !needed_later(*i)) {
         fs::remove_file(from).map_err(|e| {
             let from = from.display();
             format!("file I/O: renamed, but the old copy {from} could not be removed: {e}")
@@ -588,11 +654,17 @@ struct Bundle<T> {
     #[serde(rename = "version")]
     _version: u64,
     files: std::collections::BTreeMap<String, T>,
+    /// Only in a history step: the prompts its save renamed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    renamed: Vec<Rename>,
 }
 impl<T: serde::de::DeserializeOwned + serde::Serialize> Bundle<T> {
-    fn read(value: &Value) -> Result<Self> {
-        files::versioned(value, VERSION)?;
+    fn read(value: &Value, newest: u64) -> Result<Self> {
+        let (_, version) = files::versioned(value, newest)?;
         let bundle: Self = files::read(value, "")?;
+        if version < RENAMING_VERSION && value.get("renamed").is_some() {
+            return Err("field `renamed`: unknown field".into());
+        }
         match (bundle.files.keys()).find(|k| !FILES.contains(&k.as_str())) {
             Some(k) => Err(format!("field `files.{k}`: unknown field").into()),
             None => Ok(bundle),
@@ -627,7 +699,7 @@ fn loadable_preset_text(config: &Config) -> Result<String> {
 /// A preset file read back: its files over the shipped defaults, checked like a load.
 pub fn from_preset(text: &str) -> Result<Config> {
     let value: Value = serde_json::from_str(text)?;
-    let preset = Bundle::<Value>::read(&value)?;
+    let preset = Bundle::<Value>::read(&value, VERSION)?;
     let mut config = Config::default();
     for file in FILES {
         if let Some(part) = preset.files.get(file) {
@@ -643,6 +715,10 @@ pub fn save_preset(path: &Path, config: &Config) -> Result<()> {
 }
 /// A one-program preset's ending.
 pub const PROGRAM: &str = ".program-preset";
+/// A preset's name: its file's, without the ending.
+pub fn preset_name(file: &str) -> &str {
+    file.trim_end_matches(PROGRAM).trim_end_matches(".preset")
+}
 /// The preset files in `dir` (`.preset`, v7 ticket 47: `.program-preset`), sorted; files
 /// only, so a preset never reaches outside its folder.
 pub fn preset_files(dir: &Path) -> Vec<String> {
@@ -659,24 +735,29 @@ pub fn preset_files(dir: &Path) -> Vec<String> {
     files.sort();
     files
 }
-/// v9 ticket 121: the presets in `dir` whose controls name prompt `from`, with their text once
-/// it is called `to`. One that can't be read is left out, so it stays as it is.
-fn renamed_presets(dir: &Path, from: &str, to: &str) -> Result<Vec<(PathBuf, String)>> {
-    let mut changed = Vec::new();
+/// Files with their new text.
+type Texts = Vec<(PathBuf, String)>;
+/// v9 ticket 121: the presets in `dir` whose controls name a prompt in `renames`, with their text
+/// once it has its new name; and the ones that can't be read, which stay as they are.
+fn renamed_presets(dir: &Path, renames: &[Rename]) -> Result<(Texts, Vec<String>)> {
+    let (mut changed, mut unreadable) = (Vec::new(), Vec::new());
     for file in preset_files(dir) {
         let path = dir.join(&file);
         let Ok(old) = mappings::load_config(&path) else {
+            unreadable.push(preset_name(&file).into());
             continue;
         };
         let mut new = old.clone();
-        new.rename_prompt(from, to);
+        for (from, to) in renames {
+            new.rename_prompt(from, to);
+        }
         // Only what loading a preset brings in counts as using the prompt (`apply_preset`).
         if new.mappings != old.mappings || new.profiles != old.profiles {
             let text = loadable_preset_text(&new).map_err(|e| format!("{e} (preset {file})"))?;
             changed.push((path, text));
         }
     }
-    Ok(changed)
+    Ok((changed, unreadable))
 }
 
 // ---- the shipped defaults
@@ -2630,7 +2711,9 @@ mod tests {
         fs::remove_file(dir.join("agents.json")).unwrap();
         fs::create_dir_all(dir.join("agents.json/kept")).unwrap();
         let history = dir.join("history");
-        let error = write_all(&files, Some(&history)).unwrap_err().to_string();
+        let error = write_all(&files, Some((&history, &[])))
+            .unwrap_err()
+            .to_string();
         assert!(
             error.starts_with("file I/O: cannot save")
                 && error.contains("agents.json")

@@ -1,6 +1,7 @@
 mod change_input;
 mod crash;
 mod dictation;
+mod history;
 mod lights;
 mod passwords;
 mod pause;
@@ -23,6 +24,7 @@ use crate::{
 };
 use change_input::change_input;
 use dictation::{Cancelled, Dictation};
+use history::*;
 use lights::Lights;
 use passwords::{Passwords, password_action, passwords_menu};
 use pause::{Opener, PauseCause};
@@ -40,7 +42,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
-use vibeconsole_core::config::{PROGRAM, preset_files};
+use vibeconsole_core::config::{PROGRAM, preset_files, preset_name};
 use vibeconsole_core::numbers::{self, Numbers};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -13816,75 +13818,6 @@ fn sent_at() -> String {
         clock(now.map_or(0, |t| t.as_secs()))
     )
 }
-/// v7.7 ticket 163: the newest history entry against `current`: `14:02 · <what changed>`.
-fn last_change(
-    path: &Path,
-    current: &mappings::Config,
-) -> Result<Option<(mappings::Config, String)>> {
-    let Some((file, secs)) = mappings::history(path).into_iter().next() else {
-        return Ok(None);
-    };
-    let older = vibeconsole_core::config::before(&file, current).map_err(stage(Stage::FileIo))?;
-    let change = format!(
-        "{} · {}",
-        clock(secs),
-        mappings::change_summary(&older, current)
-    );
-    Ok(Some((older, change)))
-}
-/// v7.7 ticket 163: Undo: put back the file the last save replaced (atomically; the undo
-/// itself lands in history, so Undo again redoes it).
-fn undo_last(ui: &mut impl Ui, path: &Path) -> Result<Option<String>> {
-    let current = mappings::load_config(path)?;
-    let (next, change) =
-        last_change(path, &current)?.ok_or("validation: history: nothing to undo yet")?;
-    let saved = save_changed_agent_folders(ui, path, &current, next)?;
-    Ok(saved.then(|| format!("Undone: {change}. Undo again to redo it.")))
-}
-/// v7.7 ticket 163: History: the last ten saves, each `HH:MM · what that save changed`;
-/// Enter puts one back (which can be undone too).
-fn history_menu(ui: &mut impl Ui, path: &Path) -> Result<Option<String>> {
-    let entries = mappings::history(path);
-    if entries.is_empty() {
-        choose(ui, "History: no saves yet.", &strings(&["Back"]))?;
-        return Ok(None);
-    }
-    let current = mappings::load_config(path)?;
-    let mut newer = current.clone();
-    let mut rows = Vec::new();
-    for (file, secs) in &entries {
-        // An unreadable entry ends the list: every older row would be compared against it.
-        let older = match vibeconsole_core::config::before(file, &newer) {
-            Ok(older) => older,
-            Err(e) => {
-                rows.push(format!("{} · (unreadable: {e})", clock(*secs)));
-                break;
-            }
-        };
-        rows.push(format!(
-            "{} · {}",
-            clock(*secs),
-            mappings::change_summary(&older, &newer)
-        ));
-        newer = older;
-    }
-    let Some(index) = choose(
-        ui,
-        "History · your last 10 saves, newest first · Enter puts the setup back to before that save",
-        &rows,
-    )?
-    else {
-        return Ok(None);
-    };
-    let next = mappings::config_before_history(path, &entries[index].0, &current)?;
-    let saved = save_changed_agent_folders(ui, path, &current, next)?;
-    Ok(saved.then(|| {
-        format!(
-            "Put back: before {}. Undo to go forward again.",
-            rows[index]
-        )
-    }))
-}
 /// The home folder, when HOME is an absolute path. In tests a temporary folder: no test may
 /// write into the real home (v7.7 ticket 158).
 fn home_dir() -> Option<PathBuf> {
@@ -14838,7 +14771,17 @@ fn save_changed_agent_folders(
     ui: &mut impl Ui,
     path: &Path,
     current: &mappings::Config,
+    next: mappings::Config,
+) -> Result<bool> {
+    let save = &mut |next: &_| mappings::save_config(path, next);
+    save_with_agent_folders(ui, current, next, save)
+}
+/// The same, saved by `save`.
+fn save_with_agent_folders(
+    ui: &mut impl Ui,
+    current: &mappings::Config,
     mut next: mappings::Config,
+    save: &mut dyn FnMut(&mappings::Config) -> Result<()>,
 ) -> Result<bool> {
     let mut picked = BTreeSet::new();
     'retry: loop {
@@ -14891,7 +14834,7 @@ fn save_changed_agent_folders(
         for index in moved {
             next.agents[index].session = None;
         }
-        mappings::save_config(path, &next)?;
+        save(&next)?;
         if !unchecked.is_empty() {
             choose(ui, &unchecked.join("\n"), &strings(&["Back"]))?;
         }
@@ -15878,7 +15821,7 @@ fn preset_uses(
     let own = mappings::uses_of(&main, program, names);
     let mut found = Vec::new();
     for file in preset_files(&dir) {
-        let name = file.trim_end_matches(PROGRAM).trim_end_matches(".preset");
+        let name = preset_name(&file);
         match mappings::load_config(&dir.join(&file)) {
             Ok(mut preset) => {
                 preset.sequences = config.sequences.clone();
@@ -15958,10 +15901,7 @@ fn presets_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         } else {
             let file = dir.join(&files[choice]);
             let one = files[choice].ends_with(PROGRAM);
-            let name = files[choice]
-                .trim_end_matches(PROGRAM)
-                .trim_end_matches(".preset")
-                .to_owned();
+            let name = preset_name(&files[choice]).to_owned();
             let load = if one {
                 format!("Load it into {program} (replaces this program's mappings only)")
             } else {

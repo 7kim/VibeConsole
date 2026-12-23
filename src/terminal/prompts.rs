@@ -447,7 +447,7 @@ pub(super) fn category_name_entry(ui: &mut impl Ui, path: &Path, old: Option<&st
 
 /// v7.9 ticket 15: single-use prompts once sent, in the prompts folder's `done/`, each with
 /// a note in `done/notes/` (agent, time, session id) where the user writes the result.
-pub(super) const DONE: &str = "done";
+pub(super) use vibeconsole_core::config::DONE;
 /// The prompts in Done; none (and no folder made) before the first single-use prompt is sent.
 pub(super) fn done_files(dir: &Path) -> Result<Vec<String>> {
     match dir.join(DONE).is_dir() {
