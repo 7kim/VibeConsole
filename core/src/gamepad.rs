@@ -3278,13 +3278,19 @@ pub struct Pad {
     hard_triggers: [bool; 2],
     pulls: [TriggerPull; 2],
     trigger_transition: std::time::SystemTime,
+    /// v9 ticket 118: when a poll last found no report waiting; a later report is no older.
+    /// Its kernel stamp can be: gilrs writes the rumble state every 50 ms, and the kernel may
+    /// give the next report such a write's time (`input_event_dispose` keeps it until a SYN).
+    /// Trigger pulls and recordings use it; button combos correct their stamps themselves
+    /// (`gamepad_read_through`).
+    nothing_waited: std::time::SystemTime,
     buffered_event: Option<gilrs::Event>,
     pending: std::vec::IntoIter<Change>,
-    /// v7 ticket 76: stick gestures, timed from `clock`.
+    /// v7 ticket 76: stick gestures, timed from `opened`.
     gestures: Gestures,
-    clock: std::time::Instant,
-    /// The time the stand-in stamps its reports with; the session's own [`Clock`].
-    #[cfg(any(test, feature = "fakes"))]
+    opened: std::time::Instant,
+    /// v9 ticket 118: trigger pulls and stick gestures take their time from here, and the
+    /// stand-in stamps its reports with it: the session's own [`Clock`].
     pub time: Clock,
     /// The kernel report time for the last edge of each button. Detect takes press times,
     /// and combo decisions also use release times when replaying a solo gesture.
@@ -3329,11 +3335,11 @@ impl Pad {
             hard_triggers: [false; 2],
             pulls: Default::default(),
             trigger_transition: std::time::SystemTime::now(),
+            nothing_waited: std::time::UNIX_EPOCH,
             buffered_event: None,
             pending: Vec::new().into_iter(),
             gestures: Gestures::default(),
-            clock: std::time::Instant::now(),
-            #[cfg(any(test, feature = "fakes"))]
+            opened: std::time::Instant::now(),
             time: Clock::default(),
             button_reported_at: std::collections::HashMap::new(),
             reports: None,
@@ -3435,9 +3441,13 @@ impl Pad {
                 .any(|m| m.control.id == id && is_hard_trigger(m.control))
         });
     }
-    pub fn cancel_trigger_pulls(&mut self) {
-        self.trigger_transition = std::time::SystemTime::now();
+    /// A transition: a trigger pull or stick gesture in progress fires nothing, now or later.
+    pub fn cancel_pulls_and_gestures(&mut self) {
+        self.trigger_transition = self.time.wall();
+        // The computer's time can step back: a report from before this never counts as newer.
+        self.nothing_waited = self.nothing_waited.min(self.trigger_transition);
         self.pulls.iter_mut().for_each(TriggerPull::cancel);
+        self.gestures.cancel();
         self.pending = Vec::new().into_iter();
     }
     /// gilrs's `next_event` with its default filters (dpad axes to buttons, jitter, dead
@@ -3574,13 +3584,27 @@ impl Pad {
         }
     }
 
+    /// How long ago the controller was opened.
+    fn open_for(&self) -> std::time::Duration {
+        self.time.now().saturating_duration_since(self.opened)
+    }
+
     fn poll_changes(&mut self, selecting_program: bool) -> Vec<Change> {
         let mut changes = Vec::new();
-        while changes.is_empty()
-            && let Some(event) = self.next_input()
-        {
+        let began = self.time.wall();
+        while changes.is_empty() {
+            let Some(event) = self.next_input() else {
+                self.nothing_waited = began;
+                break;
+            };
+            let reported = event.time.max(self.nothing_waited);
             if let Some((control, value)) = event.raw.recorded() {
-                crate::replay::xbox(control, value);
+                // Timed as `poll` times it: gestures when read, the rest when reported.
+                let age = match event.raw {
+                    Raw::Motion(Motion::Axis(..)) => std::time::Duration::ZERO,
+                    _ => (self.time.wall().duration_since(reported)).unwrap_or_default(),
+                };
+                crate::replay::xbox(control, value, age);
             }
             let kind = match event.raw {
                 Raw::Kind(kind) => kind,
@@ -3597,13 +3621,16 @@ impl Pad {
                         let side = trigger_side(control).expect("known trigger");
                         if self.is_layer_key(control) {
                             changes.extend(physical);
-                        } else if event.time > self.trigger_transition {
+                        } else if let Some(Change::Event(Event::Release(..))) = physical.first() {
+                            // Always lets go, whatever its time: after a transition the pull is
+                            // idle and this sends nothing.
+                            changes.extend(self.pulls[side].release(control));
+                        } else if reported > self.trigger_transition {
                             // Use report time so a full pull buffered in one poll keeps its timing.
-                            let received = std::time::Instant::now();
-                            let age = std::time::SystemTime::now()
-                                .duration_since(event.time)
+                            let age = (self.time.wall())
+                                .duration_since(reported)
                                 .unwrap_or_default();
-                            let now = received - age.min(self.clock.elapsed());
+                            let now = self.time.now() - age.min(self.open_for());
                             let hard = self.hard_triggers[side] && !selecting_program;
                             let pull = &mut self.pulls[side];
                             changes.extend(match physical.first() {
@@ -3613,7 +3640,6 @@ impl Pad {
                                     now,
                                     self.tuning.hard_point.filter(|_| hard),
                                 ),
-                                Some(Change::Event(Event::Release(..))) => pull.release(control),
                                 _ => pull.update(control, value, now),
                             });
                         }
@@ -3634,7 +3660,7 @@ impl Pad {
                         continue;
                     }
                     let stick = [self.analog.left, self.analog.right][side];
-                    let now = self.clock.elapsed().as_millis() as u64;
+                    let now = self.open_for().as_millis() as u64;
                     changes.extend(self.gestures.motion(
                         side,
                         stick,
@@ -3652,7 +3678,7 @@ impl Pad {
                 self.analog.lt = 0.0;
                 self.analog.rt = 0.0;
                 self.analog.trigger_peak = [0.0; 2];
-                self.cancel_trigger_pulls();
+                self.cancel_pulls_and_gestures();
             }
             for made in &changes[before..] {
                 if matches!(made, Change::Event(Event::Press(_))) {
@@ -3664,11 +3690,11 @@ impl Pad {
             }
         }
         if changes.is_empty() {
-            let now = std::time::Instant::now();
+            let now = self.time.now();
             for (side, pull) in self.pulls.iter_mut().enumerate() {
                 changes.extend(pull.tick(Control::button(6 + side as u8), now));
             }
-            let ms = self.clock.elapsed().as_millis() as u64;
+            let ms = self.open_for().as_millis() as u64;
             changes.extend(self.gestures.tick(&self.tuning, &mut self.down, ms));
         }
         changes
@@ -3683,7 +3709,7 @@ impl Pad {
     /// A transition: queued events are dropped and held buttons forgotten, so the next
     /// fresh press fires and nothing replays.
     pub fn drain(&mut self) {
-        self.cancel_trigger_pulls();
+        self.cancel_pulls_and_gestures();
         while let Some(input) = self.next_input() {
             if let Raw::Motion(motion @ Motion::Trigger(..)) = input.raw {
                 analog(&mut self.down, &mut self.analog, motion, &self.tuning);
@@ -3691,7 +3717,6 @@ impl Pad {
         }
         self.button_reported_at.clear();
         keep_held_analog(&mut self.down);
-        self.gestures.cancel();
     }
     /// One short rumble on every controller that supports it, when Tuning has it on.
     /// Rumble is hardware feedback: it plays only while VibeConsole owns the controller.
@@ -4599,6 +4624,72 @@ mod tests {
         assert_eq!(*sent.borrow(), [(Key::KEY_ENTER, true)]);
     }
 
+    /// v9 ticket 118: the computer's time stepping back (a stopped clock that starts over) while
+    /// a trigger is held still lets go of its key, and a report queued before a transition
+    /// still fires nothing after it.
+    #[test]
+    fn a_clock_that_steps_back_neither_sticks_a_trigger_nor_replays_one() {
+        let seconds = std::time::Duration::from_secs;
+        let early = Clock::stopped();
+        let mut pad = Pad::stand_in();
+        let rt = Control::button(7);
+        let push = |pad: &mut Pad, value| {
+            let button = gilrs::Button::RightTrigger2;
+            pad.stand_in_push(Raw::Motion(Motion::Trigger(button, value)));
+        };
+        let late = || {
+            let clock = Clock::stopped();
+            clock.advance(seconds(60));
+            clock
+        };
+        pad.time = late();
+        pad.cancel_pulls_and_gestures();
+        pad.time.advance(seconds(1));
+        push(&mut pad, 0.6);
+        assert_eq!(pad.poll(false), Some(Change::Event(Event::Press(rt))));
+        pad.time = early.clone();
+        push(&mut pad, 0.0);
+        let up = Change::Event(Event::Release(rt, ReleaseType::ButtonUp));
+        assert_eq!(pad.poll(false), Some(up));
+
+        pad.time = late();
+        assert_eq!(pad.poll(false), None);
+        pad.time = early;
+        push(&mut pad, 0.6);
+        pad.time.advance(seconds(1));
+        pad.cancel_pulls_and_gestures();
+        assert_eq!(pad.poll(false), None, "queued before the transition");
+    }
+    /// v9 ticket 118: a first report with an old stamp (`Pad::nothing_waited`).
+    #[test]
+    fn a_hard_pull_whose_first_report_has_an_old_stamp_stays_hard() {
+        let mut pad = Pad::stand_in();
+        pad.time = Clock::stopped();
+        pad.time.advance(std::time::Duration::from_secs(5));
+        pad.tuning.hard_point = Some(90);
+        pad.hard_triggers = [true; 2];
+        assert_eq!(pad.poll(false), None);
+        let pull = |pad: &mut Pad, value, late| {
+            pad.stand_in_push(Raw::Motion(Motion::Trigger(
+                gilrs::Button::RightTrigger2,
+                value,
+            )));
+            pad.queued.as_mut().unwrap().back_mut().unwrap().time -=
+                std::time::Duration::from_millis(late);
+            pad.poll(false)
+        };
+        pad.time.advance(std::time::Duration::from_millis(5));
+        assert_eq!(pull(&mut pad, 0.5, 664), None, "still deciding");
+        pad.time.advance(std::time::Duration::from_millis(20));
+        let hard = Control {
+            direction: 1,
+            ..Control::button(7)
+        };
+        assert_eq!(
+            pull(&mut pad, 1.0, 0),
+            Some(Change::TriggerAction(Event::Press(hard)))
+        );
+    }
     #[test]
     fn dual_trigger_decides_once_and_cancels_pending_pulls() {
         let rt = Control::button(7);

@@ -9592,6 +9592,52 @@ fn every_transition_releases_held_keys_and_drains_queued_presses() {
     }
 }
 
+/// v9 ticket 118: a stick gesture in progress when the session pauses or lets everything go
+/// fires nothing, now or after Resume; the next one from the centre fires.
+#[test]
+fn a_stick_gesture_in_progress_during_a_transition_fires_nothing() {
+    use vibeconsole_core::key::Key as K;
+    for case in ["pause", "release all"] {
+        let (dir, mut ui, _ran, _) = configure_session("gesture-transition");
+        let path = dir.join("mappings.tsv");
+        let mut config = mappings::load_config(&path).unwrap();
+        config.tuning.sticks[0] = mappings::StickMode::sectors();
+        let mut hold = Mapping::new(crate::gamepad::Gesture::Hold(2).control(0), "F9", "tap");
+        hold.as_mut().unwrap().context = mappings::Context::xbox(1, 1);
+        config.mappings.push(hold.unwrap());
+        mappings::save_config(&path, &config).unwrap();
+        let clock = stop_clock(&mut ui);
+        ui.use_gamepad(crate::gamepad::Pad::stand_in());
+        ui.reload_keyboard().unwrap();
+        let stick = |ui: &mut Terminal, x| {
+            ui.gamepad.as_mut().unwrap().stand_in_stick(0, x, 0.0);
+            ui.tick().unwrap();
+        };
+        let later = |ui: &mut Terminal, ms| {
+            clock.advance(Duration::from_millis(ms));
+            ui.tick().unwrap();
+        };
+        let fired = |ui: &Terminal| ui.output.as_ref().unwrap().recorded.clone();
+        stick(&mut ui, 1.0);
+        later(&mut ui, 300);
+        if case == "pause" {
+            ui.pause(PauseCause::PauseCommand).unwrap();
+            resume(&mut ui);
+        } else {
+            ui.release_all().unwrap();
+        }
+        later(&mut ui, 600);
+        assert_eq!(fired(&ui), [], "{case}: the hold began before it");
+        stick(&mut ui, 0.0);
+        assert_eq!(fired(&ui), [], "{case}: nor when let go");
+        stick(&mut ui, 1.0);
+        later(&mut ui, 750);
+        let f9 = [(K::KEY_F9, true), (K::KEY_F9, false)];
+        assert_eq!(fired(&ui), f9, "{case}: the next hold fires");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// v7.9 ticket 274: an Akai pad still deciding (held, or let go and waiting for its
 /// double-tap) when the session pauses or sees a MIDI Program Change fires nothing, also
 /// after its note-off or once the hold or double-tap time has passed; nothing replays,
@@ -34532,18 +34578,6 @@ fn replay(recording: &Path) -> String {
         Ok("done".into())
     });
     let saved = mappings::load_config(&path).unwrap().mappings;
-    // ponytail: hard trigger pulls and stick gestures time on the real clock (TriggerPull,
-    // `Pad::clock`), so their replay would follow the machine's speed: refused until they use
-    // the session's clock.
-    let real_time = saved.iter().map(|m| m.control).find(|c| {
-        crate::gamepad::is_hard_trigger(*c)
-            || (c.message == crate::Message::Button && crate::gamepad::Gesture::of(c.id).is_some())
-    });
-    assert!(
-        real_time.is_none(),
-        "{}: {real_time:?} (a hard trigger or stick gesture) can't be replayed yet",
-        recording.display()
-    );
     ui.context_verified = true;
     ui.run_mappings = ui.context_mappings(&saved);
     ui.output = Some(crate::keyboard::Output::recording(&ui.run_mappings).unwrap());

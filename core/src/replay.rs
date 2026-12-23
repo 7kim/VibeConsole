@@ -6,7 +6,7 @@ use crate::Result;
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// v9 ticket 01: while a PIN is entered nothing is recorded.
 pub static MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -22,7 +22,7 @@ pub fn start(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn record(device: &str, control: String, value: serde_json::Value) {
+fn record(device: &str, control: String, value: serde_json::Value, age: Duration) {
     let Some(recording) = RECORDING.get() else {
         return;
     };
@@ -30,7 +30,7 @@ fn record(device: &str, control: String, value: serde_json::Value) {
         return;
     }
     let mut recording = recording.lock().unwrap_or_else(|e| e.into_inner());
-    let ms = recording.1.elapsed().as_millis() as u64;
+    let ms = recording.1.elapsed().saturating_sub(age).as_millis() as u64;
     let line = serde_json::json!({"ms": ms, "device": device, "control": control, "value": value});
     // A developer aid: a full disk loses lines, never the session.
     let _ = writeln!(recording.0, "{line}");
@@ -39,13 +39,14 @@ fn record(device: &str, control: String, value: serde_json::Value) {
 /// One MIDI message as the session reads it: control is the status and first data byte in hex.
 pub fn midi(message: [u8; 3]) {
     let control = format!("{:02X} {:02X}", message[0], message[1]);
-    record("akai", control, message[2].into());
+    record("akai", control, message[2].into(), Duration::ZERO);
 }
 
 /// One Xbox input: a button or Share (1 down, 0 up), a trigger or stick axis (its position),
-/// or `connected` (1 or 0).
-pub fn xbox(control: String, value: f32) {
-    record("xbox", control, f64::from(value).into());
+/// or `connected` (1 or 0). `age` is how long ago it was reported, so reports read together
+/// keep their timing.
+pub fn xbox(control: String, value: f32, age: Duration) {
+    record("xbox", control, f64::from(value).into(), age);
 }
 
 #[derive(Debug, PartialEq)]

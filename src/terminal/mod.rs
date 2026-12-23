@@ -7745,7 +7745,7 @@ impl Terminal {
         self.refuse_control_socket("session is transitioning");
         self.refresh_xbox_status();
         if let Some(pad) = &mut self.gamepad {
-            pad.cancel_trigger_pulls();
+            pad.cancel_pulls_and_gestures();
         }
         let all = self.with_gamepad(&self.run_mappings)?;
         // Unverified, `all` holds the Xbox layout only (ticket 40), so it may run.
@@ -8382,7 +8382,7 @@ impl Terminal {
         }
         if let Some(pad) = &mut self.gamepad {
             pad.set_hard_triggers(&layout);
-            pad.cancel_trigger_pulls();
+            pad.cancel_pulls_and_gestures();
         }
         if let Some(output) = &mut self.output {
             output.keyboard.resume();
@@ -11370,7 +11370,7 @@ Changing musical settings while running is unsupported.",
         let xbox = self.xbox_layout_in(&config);
         if let Some(pad) = &mut self.gamepad {
             pad.set_hard_triggers(&xbox);
-            pad.cancel_trigger_pulls();
+            pad.cancel_pulls_and_gestures();
         }
         let feedback = self.feedback_enabled();
         if feedback {

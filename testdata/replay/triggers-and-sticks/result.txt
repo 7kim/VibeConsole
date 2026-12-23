@@ -1,0 +1,19 @@
+key KEY_ENTER down
+key KEY_ENTER up
+key KEY_F5 down
+key KEY_F5 up
+key KEY_F6 down
+key KEY_F6 up
+key KEY_F7 down
+key KEY_F7 up
+key KEY_F6 down
+key KEY_F6 up
+key KEY_F7 down
+key KEY_F7 up
+key KEY_F8 down
+key KEY_F8 up
+key KEY_F9 down
+key KEY_F9 up
+key KEY_F10 down
+key KEY_F10 up
+light on

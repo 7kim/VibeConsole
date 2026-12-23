@@ -96,6 +96,7 @@ def main():
     bluetooth()
     layer_button()
     high_fire_point()
+    hard_pull()
     test_rumble()
     agent_rumble()
     tmux_agent_rumble()
@@ -325,6 +326,28 @@ def high_fire_point():
             time.sleep(0.3)
             assert f2() == ["key KEY_F2 down", "key KEY_F2 up"], f2()
     print("ok: with RT firing at 90%, 80% sends nothing; full sends one down, rest one up")
+
+
+def hard_pull():
+    """v9 ticket 118: after a quiet second the kernel stamps the first report with an older
+    rumble write's time; a quick full pull is still a hard one. The replay's own mappings: RT
+    F6, RT hard F7."""
+    mappings = json.loads((REPO / "testdata/replay/triggers-and-sticks/mappings.json").read_text())
+    with tempfile.TemporaryDirectory() as directory, Xbox() as xbox:
+        with Run(directory, [], hide(xbox.node), files={"mappings.json": mappings}) as run:
+            run.xbox_ready(xbox)
+
+            def pull():
+                time.sleep(1)
+                xbox.trigger("RT", 0.5)
+                time.sleep(0.02)
+                xbox.trigger("RT", 1.0)
+                time.sleep(0.2)
+                xbox.trigger("RT", 0.0)
+            for _ in range(3):
+                keys = run.keys_during(pull)
+                assert keys == ["key KEY_F7 down", "key KEY_F7 up"], keys
+    print("ok: a quick full RT pull after a quiet second fires the hard press, three times")
 
 
 def layer_button():
