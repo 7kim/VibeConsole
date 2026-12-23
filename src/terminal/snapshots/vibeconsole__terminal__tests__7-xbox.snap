@@ -1,0 +1,35 @@
+---
+source: src/terminal/tests.rs
+expression: text
+---
+  1 Live │ 2 Mappings  3 Agents  4 Prompts │ 5 Devices !  6 Apps & profiles [7 Xbox]│ 8 System ›
+VibeConsole | MIDI 💡 OFF closed/disconnected | Input 💡 OFF
+Akai MPK mini · Program 1 (hardware/RAM verified) | Default | RUNNING
+13 saved (/list shows keys/modes) | 0 await release
+┌─▸ Xbox · sticks, feedback, headset and driver ──────────────────────────────────────────────────┐
+│ ── Sticks and triggers                                                                          │
+│ > Stick dead zone: 15%                                                                          │
+│   Triggers fire at: 30% of travel                                                               │
+│   Mouse: Off (every Xbox program)                                                               │
+│   Mouse speed: 10                                                                               │
+│   Left stick: Linear (up, down, left, right)                                                    │
+│   Right stick: Linear (up, down, left, right)                                                   │
+│   Hard point: 90%                                                                               │
+│   Layer buttons (hold for a layer): LB (layer 2)                                                │
+│   Restore Xbox button defaults: built in (D-pad cycles profiles, hold locks)                    │
+│   Hold time: 400 ms (a button or pad's hold fires after it)                                     │
+│   Double-tap time: 300 ms (a second press within it is the double-tap)                          │
+│   Combo time: 50 ms (how close together two buttons must be pressed)                            │
+│ ── Feedback                                                                                     │
+│   Rumble when an agent finishes or needs you: Off                                               │
+│   Rumble strength: medium                                                                       │
+│   Rumble length: 300 ms (long patterns 900 ms)                                                  │
+│   Rumbles use the trigger motors (needs VibeConsole's own Xbox driver): Off                     │
+│   Test rumble (one rumble with these settings)                                                  │
+│ ── Headset and driver                                                                           │
+│   Use the controller headset as speaker and mic: Off                                            │
+│   Test speaker (plays a test sound in the controller headset; xone only)                        │
+│   Test mic (records 5 s, then plays it back; xone only)                                         │
+└─────────────────────────────────────────────────────────────────────────────────────────────────┘
+Xbox controller ready: Stand-in controller
+Keys: tabs 1–0 · Tab · ←→ | find / | move ↑↓ | open Enter | select Space | back Esc | quit Ctrl+C

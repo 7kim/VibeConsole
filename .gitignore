@@ -35,3 +35,6 @@ docs/claude-scripts-recommendation/
 
 # Orca agent inbox: per-session plans, never published
 .inbox/
+
+# A snapshot that differs, written by insta for review (v9 ticket 09)
+*.snap.new

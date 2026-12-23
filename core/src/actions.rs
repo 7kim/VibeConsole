@@ -4077,11 +4077,22 @@ pub const QUEUE_FULL: &str = "action queue full; request skipped";
 /// v9 ticket 116: `Dispatcher::submit` error while a cancelled Flow repair still runs.
 pub const FLOW_REOPENING: &str = "Flow is still being reopened; press again in a moment";
 
+/// What a worker reports once a job ends.
+struct ActionNotice {
+    /// The job's epoch: one from before a cancel is not shown.
+    epoch: u64,
+    action: Action,
+    ok: bool,
+    text: String,
+    /// The job's id when it was `submit_own`'s.
+    own: Option<u64>,
+}
+
 pub struct Dispatcher {
     requests: mpsc::SyncSender<Job>,
     /// Unbounded: with several workers, a burst of results must not drop one (a dropped one
     /// leaves its pad, knob line or single-use prompt unsettled).
-    notices: mpsc::Receiver<(u64, Action, bool, String, Option<u64>)>,
+    notices: mpsc::Receiver<ActionNotice>,
     /// v7.9 ticket 327: own jobs a cancel overtook: their id and whether they succeeded.
     late: std::sync::Mutex<Vec<(u64, bool)>>,
     /// v7.9 ticket 320: the last own job's id.
@@ -4115,7 +4126,7 @@ type Runner =
 #[derive(Clone)]
 struct Worker {
     run: Runner,
-    notices: mpsc::Sender<(u64, Action, bool, String, Option<u64>)>,
+    notices: mpsc::Sender<ActionNotice>,
     /// Jobs queued or running, by place: whether each runs on an agent's lane.
     order: Arc<(
         std::sync::Mutex<std::collections::BTreeMap<u64, bool>>,
@@ -4205,20 +4216,24 @@ impl Worker {
                 }
                 // Ticket 327: an own job a cancel overtook still says whether it succeeded.
                 let overtaken = cancelled(); // read once: a cancel between two reads lost both
-                if let (Some(_), true) = (job.own, overtaken) {
-                    let ok = matches!(result, Some(Ok(_)));
-                    let _ = w
-                        .notices
-                        .send((job.epoch, job.action, ok, String::new(), job.own));
-                } else if let (Some(result), false) = (result, overtaken) {
-                    let ok = result.is_ok();
-                    let _ = w.notices.send((
-                        job.epoch,
-                        job.action,
+                let ended = match result {
+                    result if overtaken && job.own.is_some() => {
+                        Some((matches!(result, Some(Ok(_))), String::new()))
+                    }
+                    Some(Ok(text)) if !overtaken => Some((true, text)),
+                    Some(Err(error)) if !overtaken => {
+                        Some((false, format!("Action failed: {error}")))
+                    }
+                    _ => None,
+                };
+                if let Some((ok, text)) = ended {
+                    let _ = w.notices.send(ActionNotice {
+                        epoch: job.epoch,
+                        action: job.action,
                         ok,
-                        result.unwrap_or_else(|e| format!("Action failed: {e}")),
-                        job.own,
-                    ));
+                        text,
+                        own: job.own,
+                    });
                 }
                 w.finished(job.place); // after its result: one waiting on it reports after it
             }
@@ -4434,12 +4449,12 @@ impl Dispatcher {
     }
     /// A finished action: it, whether it succeeded, its text, and its id if it was `own`.
     pub fn notice(&self) -> Option<(Action, bool, String, Option<u64>)> {
-        while let Ok((epoch, action, ok, notice, own)) = self.notices.try_recv() {
-            if epoch == self.epoch.load(Ordering::Acquire) {
-                return Some((action, ok, notice, own));
+        while let Ok(done) = self.notices.try_recv() {
+            if done.epoch == self.epoch.load(Ordering::Acquire) {
+                return Some((done.action, done.ok, done.text, done.own));
             }
-            if let Some(id) = own {
-                self.late.lock().unwrap().push((id, ok));
+            if let Some(id) = done.own {
+                self.late.lock().unwrap().push((id, done.ok));
             }
         }
         None

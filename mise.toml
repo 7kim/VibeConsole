@@ -47,12 +47,26 @@ cargo test --locked
 '''
 
 [tasks.check]
-description = "The gate (mise run gate), the built spec check, then the PTY checks"
-run = ["mise run gate", "mise run built-spec", "mise run pty"]
+description = "The gate (mise run gate), the built spec check, Ruff's undefined names, then the PTY checks"
+run = ["mise run gate", "mise run built-spec", "mise run python-names", "mise run pty"]
 
 [tasks.built-spec]
 description = "v9 ticket 42: the built spec names every tab, tab row and action family, and each finished ticket once (skipped where the local docs aren't)"
 run = "python3 -I scripts/check-built-spec.py"
+
+[tasks.python-names]
+description = "Ruff's undefined-name check on the emulator scripts (this repo only; not part of cargo-gate)"
+# v9 ticket 09. --isolated: no other rule or config applies.
+run = "uvx --from ruff==0.17.6 ruff check --isolated --no-cache --select F821 scripts/emulate"
+
+[tasks.real-config]
+description = "By hand: this machine's own config, only read, loads and saves again as the same files (in a temporary folder)"
+run = "cargo test --locked --bin vibeconsole -- --ignored --nocapture the_real_config_saves_as_it_was_read"
+
+[tasks.press-times]
+description = "Release build, then how long an emulated press takes to become a key: median, p99, max (args: [runs] [presses])"
+# v9 ticket 09. The baseline and its tolerance are in the ticket; compare after refactor steps 7 and 10.
+run = ["scripts/needs-bwrap.sh", "cargo build --release --locked", "uv run scripts/emulate/press-times.py"]
 
 [tasks.idle]
 description = "Release build, then its idle CPU and terminal bytes over 10 s (name two binaries to compare)"

@@ -1,0 +1,20 @@
+---
+source: src/terminal/tests.rs
+expression: text
+---
+  1 Live │ 2 Mappings  3 Agents  4 Prompts │ 5 Devices ! [6 Apps & profiles] 7 Xbox │ 8 System ›
+VibeConsole | MIDI 💡 OFF closed/disconnected | Input 💡 OFF
+Akai MPK mini · Program 1 (hardware/RAM verified) | Default | RUNNING
+13 saved (/list shows keys/modes) | 0 await release
+┌─▸ Profiles set (0) ─────────────────────────────────────────────────────────────────────────────┐
+│ > No profiles yet · Enter: New profile                                                          │
+│ ── Every other app                                                                              │
+│   Default · the base mappings (/configure)                                                      │
+└─────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Add a profile ─────────────────────────────────────────────────────────────────────────────────┐
+│   New profile · pick the app, then its pads                                                     │
+│   Import a profile file                                                                         │
+│   Ask Claude for a profile…                                                                     │
+└─────────────────────────────────────────────────────────────────────────────────────────────────┘
+Xbox controller ready: Stand-in controller
+Keys: tabs 1–0 · Tab · ←→ | find / | move ↑↓ | open Enter | select Space | back Esc | quit Ctrl+C

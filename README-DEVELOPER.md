@@ -475,7 +475,7 @@ Suspend/resume, forced-kill recovery, real output-backend failure recovery, and 
 
 ## ✅ Verification and acceptance
 
-`mise run check` runs formatting, check, the Rust tests, the PTY terminal check and the installation check, the last two under bwrap, safe to run with the login service running. `mise run pty` refuses to start without bwrap (`scripts/needs-bwrap.sh`). Reproduce with `mise run check` (`mise run gate`: cargo-gate, or the same stages with plain cargo where it isn't installed; then `mise run pty`), or step by step:
+`mise run check` runs formatting, check, the Rust tests, Ruff's undefined-name check, the PTY terminal check and the installation check, the last two under bwrap, safe to run with the login service running. `mise run pty` refuses to start without bwrap (`scripts/needs-bwrap.sh`). Reproduce with `mise run check` (`mise run gate`: cargo-gate, or the same stages with plain cargo where it isn't installed; then `mise run pty`), or step by step:
 
 ```bash
 mise run gate
@@ -490,7 +490,9 @@ uv run scripts/emulate/check-xbox.py
 
 An emulator pass is an agent-test pass only; anything seen on real hardware stays a developer test.
 
-The mise tasks: `install` (build, stop, install, restart the login service), `check`, and `pty` (debug build, then the PTY and installation checks through uv). A git-ignored `mise.local.toml` can add personal tasks.
+**The refactor's safety net (v9 ticket 09).** `cargo test` compares today's behaviour with what is stored: the recordings in `testdata/replay/` (keys, actions, the status light, changed config lines; `REPLAY_UPDATE=1 cargo test recorded_sessions` rewrites them), the ten tabs in `src/terminal/snapshots/` (`INSTA_UPDATE=always cargo test main_menus_look`), and the design guard's numbers (`the_design_only_gets_simpler`), which only go down. By hand: `mise run press-times` (how long an emulated press takes to become a key) and `mise run real-config` (your own config, only read, saves back unchanged). The refactor's decisions are in `docs/adr/`.
+
+The mise tasks: `install` (build, stop, install, restart the login service), `check` (it also runs `python-names`, Ruff's undefined-name check on the emulator scripts), and `pty` (debug build, then the PTY and installation checks through uv). A git-ignored `mise.local.toml` can add personal tasks.
 
 Rust checks use recorded/simulated MIDI, keyboard, feedback, application/audio, and Flow operations. PTY checks isolate configuration/runtime paths and block access to real MIDI. Installation checks use isolated paths/fake service requests. These checks do not establish physical indicator changes, actual desktop effects, or working dictation. The release-timing check needs local Unix socket support.
 

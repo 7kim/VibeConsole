@@ -23,3 +23,6 @@ signal-hook = { version = "0.4.4", default-features = false }
 
 [dev-dependencies]
 vibeconsole-core = { path = "core", features = ["fakes"] }
+# v9 ticket 09: snapshots of the main menus (tests only). Plain `cargo test` compares them;
+# `INSTA_UPDATE=always cargo test main_menus_look` rewrites them.
+insta = { version = "=1.49.0", default-features = false }

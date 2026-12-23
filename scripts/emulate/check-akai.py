@@ -83,6 +83,12 @@ def main():
             described = describe(hide()).lower()
             assert "emulator" not in described and "multiple" not in described, described
             print("ok: a normal run ignores the emulator's port")
+            held = run.keys_during(lambda: akai.pad_down(1))
+            assert held == ["key KEY_F1 down"], held
+        # v9 ticket 09: the run has quit with the pad still down.
+        assert run.recorded()[-2:] == ["key KEY_F1 down", "key KEY_F1 up"], run.recorded()
+        akai.pad_up(1)
+        print("ok: quitting with a pad held releases its key")
         print(f"tools recorded instead of run: {len(run.recorded('tools.log'))}")
     after = service()
     assert after == before, (before, after)

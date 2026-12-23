@@ -1,0 +1,37 @@
+---
+source: src/terminal/tests.rs
+expression: text
+---
+ [1 Live]│ 2 Mappings  3 Agents  4 Prompts │ 5 Devices !  6 Apps & profiles  7 Xbox │ 8 System ›
+VibeConsole | MIDI 💡 OFF closed/disconnected | Input 💡 OFF
+Akai MPK mini · Program 1 (hardware/RAM verified) · hard press from 100 | Default | RUNNING
+13 saved (/list shows keys/modes) | 0 await release
+┌─▸ Live ─────────────────────────────────────────────────────────────────────────────────────────┐
+│   ❚❚ Pause                                                                                      │
+│ > Release all                                                                                   │
+│   Quit                                                                                          │
+│   Quit until next login                                                                         │
+└─────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Agents · most urgent first · Enter: go to the agent · Lights: resting (every agent and sessio…─┐
+│   View: [Table]  Gallery                                                                        │
+│   No agents yet · Enter: Add agent                                                              │
+│   Agents in other terminals appear once Status light sources lists their folder.                │
+│   Limits —                                                                                      │
+└─────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Controller map · ◆ pressed or held ▶ running ● on · nothing mapped · own terminal focus: unav…─┐
+│   View: [Bank A]  Bank B                                                                        │
+│   View: [Layer 1]  Layer 2 (LB) · in use: Layer 1                                               │
+│ ── Akai MPK mini 3 · Bank A                                                                     │
+│ ·Pad 5                 ·Pad 6                 ·Pad 7                 ·Pad 8                     │
+│  Pad 1 Toggle default…  Pad 2 Down             Pad 3 Enter            Pad 4 Shift               │
+│ ·K1        ·K2        ·K3        ·K4        ·K5        ·K6        ·K7        ·K8                │
+│ ── Xbox · Layer 1                                                                               │
+│ Sticks    ·L3                                       ·R3                                         │
+│ Face       A Enter              B Escape             X Backspace          Y Tab                 │
+│ Triggers  ·LT                                       ·RT                                         │
+│ Bumpers    LB layer 2                                RB ⌃Tab                                    │
+│ System    ·Xbox                ·Share               ·View                ·Menu                  │
+│ D-pad      ↑ Up                 ↓ Down               ← Left               → Right               │
+└─────────────────────────────────────────────────────────────────────────────────────────────────┘
+Xbox controller ready: Stand-in controller
+Keys: tabs 1–0 · Tab · ←→ | find / | move ↑↓ | open Enter | select Space | back Esc | quit Ctrl+C

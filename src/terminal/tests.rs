@@ -9485,6 +9485,75 @@ fn an_akai_pads_tap_hold_and_double_tap_fire_in_a_running_session() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v9 ticket 09 (v7.10 enhancement 1): the refactor's safety net. Every transition releases a
+/// held key once, drops the presses that arrive during it, ignores the release of a
+/// press it never saw, and the first press after it fires. The Akai's messages come through
+/// the session's own read loop.
+#[test]
+fn every_transition_releases_held_keys_and_drains_queued_presses() {
+    use evdev::KeyCode as K;
+    let (on, off, down) = ([0x99, 39, 60], [0x89, 39, 0], [0x99, 37, 60]);
+    for case in ["pause", "reconnect", "configure", "release all"] {
+        let (dir, mut ui, _ran, _) = configure_session("transition");
+        let path = dir.join("mappings.tsv");
+        let mut current = mappings::load_config(&path).unwrap().mappings;
+        ui.context_verified = true;
+        let (input, mut midi) = midi::Input::fake();
+        ui.input = Some(input);
+        let keys = |ui: &Terminal| ui.output.as_ref().unwrap().recorded.clone();
+        let held = [(K::KEY_LEFTSHIFT, true)];
+        let released = [(K::KEY_LEFTSHIFT, true), (K::KEY_LEFTSHIFT, false)];
+        midi.send(on);
+        ui.tick().unwrap();
+        assert_eq!(keys(&ui), held, "{case}: held");
+        match case {
+            "pause" => {
+                ui.pause(PauseCause::PauseCommand).unwrap();
+                assert_eq!(keys(&ui), released, "{case}: released at once");
+                midi.send(down);
+                ui.tick().unwrap(); // read while paused
+                assert_eq!(keys(&ui), released, "{case}: nothing while paused");
+                resume(&mut ui);
+            }
+            "reconnect" => {
+                midi.send(down); // unread when the device goes away
+                ui.input_lost("MIDI input: device disconnected".into());
+                assert_eq!(keys(&ui), released, "{case}: released at once");
+                let (input, fresh) = midi::Input::fake();
+                (ui.input, midi) = (Some(input), fresh);
+                ui.context_verified = true;
+                ui.suspended = false; // as Resume does, before its reconnect
+                ui.prepare_connection().unwrap();
+            }
+            "configure" => {
+                midi.send(down); // queued as Configure opens
+                ui.script = Some(Play {
+                    steps: [Step::Key(Key::Escape)].into(),
+                    ..Play::default()
+                });
+                ui.configure(&path, &mut current).unwrap();
+                ui.script = None;
+                assert!(ui.suspended, "{case}: still a transition as it closes");
+                resume(&mut ui);
+            }
+            _ => ui.release_all().unwrap(),
+        }
+        assert_eq!(
+            keys(&ui),
+            released,
+            "{case}: released once, nothing replayed"
+        );
+        midi.send(off); // the pad let go only now
+        midi.send([0x89, 37, 0]); // a release whose press was dropped
+        ui.tick().unwrap();
+        assert_eq!(keys(&ui), released, "{case}: a stale release does nothing");
+        midi.send(on);
+        ui.tick().unwrap();
+        assert_eq!(keys(&ui)[2..], held, "{case}: the next press fires");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// v7.9 ticket 274: an Akai pad still deciding (held, or let go and waiting for its
 /// double-tap) when the session pauses or sees a MIDI Program Change fires nothing, also
 /// after its note-off or once the hold or double-tap time has passed; nothing replays,
@@ -33909,11 +33978,171 @@ fn a_failed_or_cancelled_knob_line_is_sent_again_on_the_next_touch() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+/// v9 ticket 09 (v7.10 enhancement 2): by hand, `mise run real-config`: this machine's own
+/// config, only read, loads and saves again as the same files in a temporary folder. It names
+/// a file that differs, never what is in it.
+#[test]
+#[ignore = "reads this machine's own config; mise run real-config"]
+fn the_real_config_saves_as_it_was_read() {
+    let real = std::env::var_os("XDG_CONFIG_HOME")
+        .map_or_else(
+            || PathBuf::from(std::env::var_os("HOME").unwrap()).join(".config"),
+            PathBuf::from,
+        )
+        .join("vibeconsole");
+    let files = (vibeconsole_core::config::FILES.iter())
+        .filter_map(|file| Some((*file, std::fs::read(real.join(file)).ok()?)))
+        .collect::<Vec<_>>();
+    assert!(!files.is_empty(), "no config in {}", real.display());
+    let (dir, _ui, _ran, _) = configure_session("real-config");
+    let copy = dir.join("copy");
+    std::fs::create_dir(&copy).unwrap();
+    for (file, text) in &files {
+        std::fs::write(copy.join(file), text).unwrap();
+    }
+    let path = copy.join("mappings.tsv");
+    let saved =
+        mappings::load_config(&path).and_then(|config| mappings::save_config(&path, &config));
+    let changed = (files.iter())
+        .filter(|(file, text)| std::fs::read(copy.join(file)).ok().as_ref() != Some(text))
+        .map(|(file, _)| file)
+        .collect::<Vec<_>>();
+    std::fs::remove_dir_all(dir).unwrap(); // before any check: it holds the user's own config
+    saved.unwrap();
+    assert!(changed.is_empty(), "{changed:?} changed");
+    println!("{} config files load and save unchanged", files.len());
+}
+/// v9 ticket 09 (v7.10 enhancement 22): the design's guard. The refactor takes parts out of
+/// `src/terminal/mod.rs` and the choice of agent host out of the callers, so neither number may
+/// grow; lower them here as steps land. `vibeconsole-core` never needs a terminal.
+#[test]
+fn the_design_only_gets_simpler() {
+    /// Lines of `src/terminal/mod.rs`.
+    const TERMINAL_LINES: usize = 27522;
+    /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
+    /// (step 9) brings them all into `Host::backend`.
+    const HOST_USES: usize = 78;
+    fn sources(folder: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("tests.rs") {
+                found.push(path);
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    for folder in ["src", "core/src", "xbox/src"] {
+        sources(&root.join(folder), &mut files);
+    }
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+    let hosts = ["Tmux", "Orca", "Herdr", "AppServer"].map(|host| format!("Host::{host}"));
+    let host_uses = (files.iter())
+        .map(|path| {
+            let text = read(path);
+            let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+            (hosts.iter().map(|host| code.matches(host).count())).sum::<usize>()
+        })
+        .sum::<usize>();
+    let lines = read(&root.join("src/terminal/mod.rs")).lines().count();
+    for (what, now, most) in [
+        (
+            "TERMINAL_LINES (src/terminal/mod.rs)",
+            lines,
+            TERMINAL_LINES,
+        ),
+        ("HOST_USES (Host::Tmux and its kin)", host_uses, HOST_USES),
+    ] {
+        assert!(
+            now <= most,
+            "{what} grew from {most} to {now}: put the new code in its own module"
+        );
+        // A drop of one percent may wait; a larger one is kept.
+        assert!(
+            now >= most - most / 100,
+            "{what} fell to {now}: lower {most} to it"
+        );
+    }
+    let manifest = read(&root.join("core/Cargo.toml"));
+    for terminal in ["crossterm", "ratatui", "termion", "termwiz", "ncurses"] {
+        assert!(
+            !manifest.lines().any(|line| line.starts_with(terminal)),
+            "core depends on {terminal}: the session must not need a terminal"
+        );
+    }
+}
+/// v9 ticket 09 (v7.10 enhancement 7): each tab as it looks today, on a running session with
+/// four pads and an Xbox, stored in `snapshots/`. Tests in one process share a home and see
+/// what this machine has installed, so it runs itself again alone, with an empty home and no
+/// programs. A step that changes a tab on purpose says so and runs
+/// `INSTA_UPDATE=always cargo test main_menus_look`.
+#[test]
+fn main_menus_look_as_stored() {
+    const ALONE: &str = "VIBECONSOLE_TEST_ALONE";
+    let (dir, mut ui, _ran, _) = configure_session("snapshots");
+    if std::env::var_os(ALONE).is_none() {
+        let mut alone = std::process::Command::new(std::env::current_exe().unwrap());
+        alone.args(["--exact", "terminal::tests::main_menus_look_as_stored"]);
+        alone.env_clear().envs(
+            ["CARGO", "CARGO_MANIFEST_DIR", "CI", "INSTA_UPDATE"]
+                .into_iter()
+                .filter_map(|name| Some((name, std::env::var_os(name)?))),
+        );
+        alone.envs([(ALONE, "1".as_ref()), ("PATH", dir.as_os_str())]);
+        let run = alone.env("HOME", &dir).output().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let said = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        return;
+    }
+    ui.context_verified = true;
+    ui.at_menu = true;
+    stand_in(&mut ui);
+    ui.status_at = Instant::now() + Duration::from_secs(3600); // no real agents are read
+    let tabs = "1234567890".bytes().map(Key::Character);
+    ui.script = Some(Play {
+        size: Some((100, 60)),
+        steps: (tabs.chain([Key::Escape])).map(Step::Key).collect(),
+        login: Some(false),
+        ..Play::default()
+    });
+    command_menu(&mut ui).unwrap();
+    let screens = std::mem::take(&mut ui.script.as_mut().unwrap().screens);
+    assert_eq!(screens.len(), TABS.len() + 1);
+    for (tab, screen) in TABS.iter().zip(&screens[1..]) {
+        // Left out: the doctor's problems, the light rule and the driver are this machine's; the
+        // activity pane shows today's date.
+        let mut skipped = false;
+        let mut text = String::new();
+        for row in plain_rows(screen) {
+            let row = row.trim_end();
+            skipped |= row.contains("Problems (from doctor)") || row.contains("─ Activity · ");
+            let machine = ["Xbox button light rule:", "Xbox driver:"].map(|own| row.contains(own));
+            if !skipped && !row.is_empty() && machine == [false; 2] {
+                text += row;
+                text.push('\n');
+            }
+            skipped &= !row.starts_with('└');
+        }
+        for count in 0..10 {
+            text = text.replace(&format!("8 System !{count}"), "8 System");
+        }
+        insta::assert_snapshot!(tab.0.to_lowercase().replace([' ', '&'], "-"), text);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
 /// v7.10 enhancement 18 (story 60): each recording in `testdata/replay/<name>/` replays
-/// through the session's fakes to its stored `result.txt`: the keys sent and the actions run.
+/// through the session's fakes to its stored `result.txt`: the keys sent, the actions run, the
+/// status light shown (one agent needs input throughout) and the lines changed in config files.
 /// The folder holds `events.jsonl` (from `vibeconsole --record FILE`, on the Live page) and the
 /// config files it ran with. A step that changes a result on purpose says so and runs
-/// `REPLAY_UPDATE=1 cargo test recorded_sessions`. Not replayed: lights, menus, program changes,
+/// `REPLAY_UPDATE=1 cargo test recorded_sessions`. Not replayed: menus, Akai program changes,
 /// and a trigger held through a pause, resume or reconnect (the drain reads it unrecorded).
 #[test]
 fn recorded_sessions_replay_to_their_stored_result() {
@@ -33981,15 +34210,48 @@ fn replay(recording: &Path) -> String {
     ui.context_verified = true;
     ui.run_mappings = ui.context_mappings(&saved);
     ui.output = Some(crate::keyboard::Output::recording(&ui.run_mappings).unwrap());
+    ui.at_menu = true; // on the Live page, as recorded
     resume(&mut ui);
     stand_in(&mut ui);
     let clock = stop_clock(&mut ui);
+    let light = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let shown = light.clone();
+    let write = Box::new(move |on| {
+        shown.lock().unwrap().push(on);
+        Ok(())
+    });
+    let led = crate::keyboard::Led::new("test keyboard", false, write);
+    ui.lock_lights = Some(crate::keyboard::LockLights::with(vec![led]));
+    let mut patterns = crate::status::DevicePatterns {
+        keyboard_on: true,
+        ..crate::status::DevicePatterns::default()
+    };
+    patterns.keyboard = [crate::status::Light::Steady; 4];
+    ui.device_lights = Some(patterns);
+    ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
+    ui.status_at = Instant::now() + Duration::from_secs(3600); // no real agents are read
+    let files = |dir: &Path| {
+        (std::fs::read_dir(dir).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .map(|path| {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read_to_string(path).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = files(&dir);
     let events = std::fs::read_to_string(recording.join("events.jsonl")).unwrap();
     let mut at = 0;
     for line in events.lines() {
         let event = vibeconsole_core::replay::parse(line).unwrap();
-        clock.advance(Duration::from_millis(event.ms.saturating_sub(at)));
-        at = at.max(event.ms);
+        // In small steps, as a session ticks: a risky hold fires while its pad is still down.
+        while at < event.ms {
+            let step = (event.ms - at).min(20);
+            clock.advance(Duration::from_millis(step));
+            at += step;
+            ui.tick().unwrap();
+        }
         match event.input {
             vibeconsole_core::replay::Input::Midi(message) => {
                 ui.midi_in(message).unwrap();
@@ -34016,6 +34278,18 @@ fn replay(recording: &Path) -> String {
     }
     for action in ran.try_iter() {
         result += &format!("action {action}\n");
+    }
+    for on in light.lock().unwrap().iter() {
+        result += &format!("light {}\n", if *on { "on" } else { "off" });
+    }
+    for (name, now) in files(&dir) {
+        let Some(was) = before.get(&name) else {
+            result += &format!("file {name}: new\n"); // the defaults
+            continue;
+        };
+        for line in now.lines().filter(|line| !was.lines().any(|w| w == *line)) {
+            result += &format!("file {name}: {}\n", line.trim());
+        }
     }
     std::fs::remove_dir_all(dir).unwrap();
     result

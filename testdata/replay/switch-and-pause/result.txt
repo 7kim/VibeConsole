@@ -1,0 +1,20 @@
+key KEY_ENTER down
+key KEY_ENTER up
+key KEY_F1 down
+key KEY_F1 up
+key KEY_F9 down
+key KEY_F9 up
+key KEY_F4 down
+key KEY_F2 down
+key KEY_F2 up
+key KEY_F4 up
+key KEY_ESC down
+key KEY_ESC up
+key KEY_BACKSPACE down
+key KEY_BACKSPACE up
+light on
+light off
+file agents.json: new
+file devices.json: "xbox_startup_program": 3,
+file lights.json: new
+file settings.json: new

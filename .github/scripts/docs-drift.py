@@ -21,7 +21,6 @@ def git(*args):
 
 # Paths that don't exist on purpose, with why.
 KNOWN = {
-    "docs/adr/": "the ADR folder v7.10 enhancement 4 creates",
     "../.claude/skills": "the .agents/skills symlink's target, relative to .agents/",
 }
 

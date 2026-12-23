@@ -1,0 +1,40 @@
+---
+source: src/terminal/tests.rs
+expression: text
+---
+  1 Live │ 2 Mappings [3 Agents] 4 Prompts │ 5 Devices !  6 Apps & profiles  7 Xbox │ 8 System ›
+VibeConsole | MIDI 💡 OFF closed/disconnected | Input 💡 OFF
+Akai MPK mini · Program 1 (hardware/RAM verified) | Default | RUNNING
+13 saved (/list shows keys/modes) | 0 await release
+┌─▸ Agents · who runs where, what the lights show, how agents report ─────────────────────────────┐
+│ ── Agents · tmux attach -t vibe                                                                 │
+│ > claude · tmux claude · — · IDLE                                                               │
+│   codex · tmux codex · — · IDLE                                                                 │
+│   Add agent                                                                                     │
+│ ── Lights                                                                                       │
+│   Status lights · On                                                                            │
+│   Status light sources · 0 folders · every other session Off                                    │
+│   Status light patterns · slow 50 · fast 240 BPM                                                │
+│ ── Reporting                                                                                    │
+│   Claude Code · CLI not found · hooks not set up · no report received yet · Enter: install or … │
+│   Codex · CLI not found · hooks not set up · no report received yet · Enter: install or repair… │
+│   Oh My Pi · CLI not found · hooks not set up · no report received yet · Enter: install or rep… │
+│   Install /skills · 24 VibeConsole skills → ~/.claude/skills and ~/.agents/skills · not instal… │
+│   Default agent directory · not set (tmux default)                                              │
+│   My tmux agents are shown in · not set (answering, A needs a 1 s hold)                         │
+│   Default AI agent · Claude Code · answers 0 AI's asks · Enter: next installed agent            │
+│ ── Install agents · found on PATH or not                                                        │
+│   Agent installer · Auto (curl, then bunx, then npm) · found: none · Enter: choose or provision │
+│   Spoken feedback · off · Enter: choose what is said                                            │
+│   + Claude Code · can't install: no installer can be used: curl needs curl, which isn't on PAT… │
+│   + Codex · can't install: no installer can be used: curl needs curl, which isn't on PATH; Cod… │
+│   + OpenCode · can't install: no installer can be used: curl needs curl, which isn't on PATH; … │
+│   + Oh My Pi · can't install: no installer can be used: curl needs curl, which isn't on PATH; … │
+│   + Ollama · can't install: no installer can be used: curl needs curl, which isn't on PATH; Ol… │
+│   + Gemini CLI · can't install: no installer can be used: Gemini CLI has no reviewed curl inst… │
+│   + Qwen Code · can't install: no installer can be used: curl needs curl, which isn't on PATH;… │
+│   + GitHub Copilot CLI · can't install: no installer can be used: curl needs curl, which isn't… │
+│   Others… · added as plugins later (v7.9 note)                                                  │
+└─────────────────────────────────────────────────────────────────────────────────────────────────┘
+Xbox controller ready: Stand-in controller
+Keys: tabs 1–0 · Tab · ←→ | find / | move ↑↓ | open Enter | select Space | back Esc | quit Ctrl+C

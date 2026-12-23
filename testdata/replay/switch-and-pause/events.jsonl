@@ -1,0 +1,26 @@
+{"ms":94,"device":"xbox","control":"A","value":1.0}
+{"ms":145,"device":"xbox","control":"A","value":0.0}
+{"ms":695,"device":"akai","control":"91 05","value":100}
+{"ms":995,"device":"akai","control":"81 05","value":0}
+{"ms":1295,"device":"akai","control":"91 06","value":100}
+{"ms":1595,"device":"akai","control":"81 06","value":0}
+{"ms":1895,"device":"akai","control":"91 06","value":100}
+{"ms":3195,"device":"akai","control":"81 06","value":0}
+{"ms":3496,"device":"xbox","control":"Y","value":1.0}
+{"ms":3596,"device":"xbox","control":"Y","value":0.0}
+{"ms":3896,"device":"xbox","control":"X","value":1.0}
+{"ms":4096,"device":"xbox","control":"View","value":1.0}
+{"ms":4196,"device":"xbox","control":"RB","value":1.0}
+{"ms":4296,"device":"xbox","control":"RB","value":0.0}
+{"ms":4396,"device":"xbox","control":"View","value":0.0}
+{"ms":4797,"device":"xbox","control":"X","value":0.0}
+{"ms":4997,"device":"xbox","control":"B","value":1.0}
+{"ms":5100,"device":"xbox","control":"B","value":0.0}
+{"ms":5497,"device":"xbox","control":"X","value":1.0}
+{"ms":5697,"device":"xbox","control":"View","value":1.0}
+{"ms":5747,"device":"xbox","control":"Menu","value":1.0}
+{"ms":5847,"device":"xbox","control":"View","value":0.0}
+{"ms":5847,"device":"xbox","control":"Menu","value":0.0}
+{"ms":6348,"device":"xbox","control":"X","value":0.0}
+{"ms":6548,"device":"xbox","control":"B","value":1.0}
+{"ms":6648,"device":"xbox","control":"B","value":0.0}

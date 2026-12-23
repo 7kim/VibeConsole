@@ -12,3 +12,4 @@ key KEY_F3 down
 key KEY_F3 up
 key KEY_F2 down
 key KEY_F2 up
+light on
