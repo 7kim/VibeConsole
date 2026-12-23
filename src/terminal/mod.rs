@@ -26,7 +26,7 @@ use lights::Lights;
 use passwords::{Passwords, password_action, passwords_menu};
 use pause::{Opener, PauseCause};
 use prompts::*;
-use run_mode::{Modes, RunMode};
+use run_mode::{ModeCause, Modes, Page, RunMode};
 use speaker::Speaker;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1917,7 +1917,7 @@ impl Terminal {
     }
 
     fn detect(&mut self) -> Result<()> {
-        self.suspend()?;
+        self.suspend(ModeCause::Opened(Page::Detect))?;
         if self.input.is_none() && !self.scripted() {
             match self.open_input() {
                 Ok(input) => {
@@ -1938,6 +1938,7 @@ impl Terminal {
         let result = self.detect_loop();
         self.detect_xbox = None;
         self.speed = None;
+        self.because(ModeCause::Closed(Page::Detect));
         if let Some(pad) = &mut self.gamepad {
             pad.reports = None;
         }
@@ -2564,7 +2565,7 @@ impl Terminal {
             run_mappings: Vec::new(),
             wanted_run: false,
             suspended: false,
-            modes: Modes::default(),
+            modes: Modes::started(),
             practice: None,
             crash: crash::Crash::default(),
             crashed_in: None,
@@ -5950,18 +5951,6 @@ impl Terminal {
         // Cancelled work never answers: let the derived state show instead of a stale "sent".
         self.phases.retain(|_, phase| *phase != Phase::Sent);
     }
-    /// v7.7 ticket 265: the Akai's program watch failed. Held keys are released (a
-    /// transition), but the run the user wanted stays: the Xbox runs on its own (v7 ticket
-    /// 40) and the pads wait until their program is detected again. A chosen pause stays.
-    fn program_lost(&mut self) -> Result<()> {
-        self.suspend()?;
-        if self.wanted_run {
-            self.notice =
-                "Akai program lost: pads wait until it is detected again; the Xbox keeps running."
-                    .into();
-        }
-        Ok(())
-    }
     /// v7.9 ticket 25: the VibeConsole combo (View + Menu) tapped: pause, or resume, also
     /// while paused (on the main screen; elsewhere once you're back there). A second tap
     /// before that cancels the resume. Detect and Learn capture every press: nothing here.
@@ -5999,7 +5988,11 @@ impl Terminal {
     /// Resume from `tick` without Run's questions (Flow's resume, v7.9 ticket 25's combo).
     /// Piano mappings need Run's confirmation: refused. A failed service resume pauses with
     /// `cause`.
-    fn resume_from_tick(&mut self, cause: PauseCause) -> Result<std::result::Result<(), Resume>> {
+    fn resume_from_tick(
+        &mut self,
+        why: ModeCause,
+        cause: PauseCause,
+    ) -> Result<std::result::Result<(), Resume>> {
         // v9 ticket 39: never behind the lock; the unlock resumes.
         if self.held_by_lock()? {
             return Ok(Err(Resume::Refused(
@@ -6020,9 +6013,10 @@ impl Terminal {
         // Xbox runs alone (`gamepad_only`, later in this tick); pads wait for their program.
         self.drain_midi(); // nothing queued before the resume fires
         if !self.context_verified {
-            self.wanted_run = true;
+            self.wants_run(why);
             return Ok(Ok(()));
         }
+        self.because(why);
         if !self.service() {
             return Ok(self
                 .run_mode(&self.run_mappings.clone(), false)
@@ -6030,7 +6024,7 @@ impl Terminal {
         }
         // Service: resume as program detection does; run_mode's interactive-only guards
         // would keep every program but Program 1 paused.
-        self.wanted_run = true;
+        self.wants_run(why);
         self.suspended = false;
         self.connecting = true;
         if let Err(error) = self.prepare_connection() {
@@ -6727,7 +6721,7 @@ impl Terminal {
         if previous.is_empty() {
             return Err("the window extension could not identify the current window".into());
         }
-        if let Err(error) = self.release_all() {
+        if let Err(error) = self.release_all(ModeCause::TellAgent) {
             self.output = None;
             self.pause(PauseCause::BeforeListening)?;
             self.error = format!("Tell an agent: release before listening: {error}");
@@ -6869,7 +6863,7 @@ impl Terminal {
                 let selection = voice.selection.take();
                 let released = matches!(voice.phase, VoicePhase::Released);
                 let recording = matches!(voice.phase, VoicePhase::Recording);
-                let release = self.release_all();
+                let release = self.release_all(ModeCause::TellAgent);
                 self.finish_voice(voice, restore && !recording);
                 release?;
                 self.notice = match result {
@@ -6940,7 +6934,7 @@ impl Terminal {
             Event::Release(control, _) | Event::UnmatchedRelease(control) if same(control) => {
                 match voice.phase {
                     VoicePhase::Opening(_) => {
-                        self.release_all()?;
+                        self.release_all(ModeCause::TellAgent)?;
                         self.notice = "Tell an agent: released before the window was ready".into();
                     }
                     VoicePhase::Recording => {
@@ -6949,7 +6943,7 @@ impl Terminal {
                             .ok_or("keyboard output: unavailable")?
                             .clear()?;
                         if let Err(error) = voice.window.command(b'r') {
-                            self.release_all()?;
+                            self.release_all(ModeCause::TellAgent)?;
                             self.notice =
                                 format!("Tell an agent: release listening window: {error}");
                         } else {
@@ -7593,7 +7587,7 @@ impl Terminal {
         if self.menu_pad_on() == before {
             return Ok(());
         }
-        self.release_all()?;
+        self.release_all(ModeCause::MenuButtons)?;
         if self.layer != 1 {
             self.layer_key = None;
             self.set_layer(1)?;
@@ -7786,7 +7780,7 @@ impl Terminal {
         if own.unwrap_or(self.modes.configuring()) == before {
             return Ok(());
         }
-        self.release_all()?;
+        self.release_all(ModeCause::MenuButtons)?;
         self.reload_keyboard()
     }
     /// The focused window's title; None when it can't be told (no extension method, the
@@ -8056,7 +8050,7 @@ impl Terminal {
         if self.profile == profile {
             return Ok(());
         }
-        self.release_all()?;
+        self.release_unjournaled()?;
         self.profile = profile;
         self.take_saved_mappings()?;
         self.error.clear(); // v7 ticket 103: a switch replaces an old error
@@ -8387,6 +8381,7 @@ impl Terminal {
         if let Some(output) = &mut self.output {
             output.keyboard.resume();
         }
+        self.else_because(ModeCause::WithoutProgram);
         self.suspended = false;
         // v7.7 ticket 265: keep why the pads wait (e.g. ticket 253's recovery hint), once.
         const ALONE: &str = "No verified MIDI program: the Xbox controller runs on its own; pads wait for their program.";
@@ -8429,7 +8424,7 @@ impl Terminal {
     fn give_keys_back(&mut self) -> Result<()> {
         let caught = self.picked.borrow_mut().let_go();
         if caught {
-            self.release_all()?;
+            self.release_all(ModeCause::ButtonDevices)?;
         }
         Ok(())
     }
@@ -8541,7 +8536,7 @@ impl Terminal {
     fn poll_button_devices(&mut self) -> Result<()> {
         if !self.keys_run() || self.approved_buttons.is_empty() {
             if !self.button_devices.is_empty() {
-                let released = self.release_all();
+                let released = self.release_all(ModeCause::ButtonDevices);
                 self.button_devices.clear();
                 released?;
             }
@@ -8554,7 +8549,7 @@ impl Terminal {
         let result = (|| -> Result<Vec<(u8, u16, bool)>> {
             let keys = owned.drain(&saved, || {
                 moved = true;
-                self.release_all()
+                self.release_all(ModeCause::ButtonDevices)
             })?;
             if self
                 .button_scan_at
@@ -8565,7 +8560,7 @@ impl Terminal {
                 // A topology change releases other mapped output before changing the grab.
                 owned.sync(&saved, devices, || {
                     moved = true;
-                    self.release_all()
+                    self.release_all(ModeCause::ButtonDevices)
                 })?;
             }
             Ok(keys)
@@ -8620,7 +8615,9 @@ impl Terminal {
         let saved = self.approved_buttons.clone();
         let mut owned = vibeconsole_core::button_devices::Owned::default();
         let devices = (self.button_source)()?;
-        owned.sync(&saved, devices, || self.release_all())?;
+        owned.sync(&saved, devices, || {
+            self.release_all(ModeCause::ButtonDevices)
+        })?;
         if owned.is_empty() {
             choose(
                 self,
@@ -8685,7 +8682,7 @@ impl Terminal {
                 &format!("at most {LIMIT} button devices; remove one first"),
             );
         }
-        let selected = self.detecting(|ui| {
+        let selected = self.detecting(Page::ButtonDevice, |ui| {
             let mut setup = Enrollment::new((ui.button_source)()?)?;
             let mut title = format!(
                 "Press a key on the USB or Bluetooth button input to add.\nEsc on a keyboard or B on a gamepad cancels.\n\n{}",
@@ -8774,7 +8771,7 @@ impl Terminal {
             let id = mappings::remove_button_device(&mut config, i);
             mappings::save_config(path, &config).map_err(stage(Stage::FileIo))?;
             self.approved_buttons = config.button_devices;
-            let released = self.release_all();
+            let released = self.release_all(ModeCause::ButtonDevices);
             self.button_devices.remove(&id);
             self.button_scan_at = None;
             released?;
@@ -8796,7 +8793,7 @@ impl Terminal {
         self.end_answer("")?; // v7.9 ticket 36: plugging or unplugging leaves answer mode
         self.layer_key = None; // a held layer button waits for a fresh press
         self.set_layer(1)?;
-        self.release_all()?;
+        self.release_all(ModeCause::XboxController)?;
         if let Some(pad) = &mut self.gamepad {
             pad.drain();
         }
@@ -9191,7 +9188,7 @@ impl Terminal {
             if let (Some(pad), Ok(config)) = (self.gamepad.as_mut(), &config) {
                 pad.set_tuning(config.tuning_in(program));
             }
-            self.release_all()?;
+            self.release_all(ModeCause::XboxProgram(program))?;
             self.answer = None; // v7.9 ticket 36
             self.xbox_program = program;
             self.reload_keyboard()?;
@@ -9230,7 +9227,7 @@ impl Terminal {
             .map(|p| mappings::xbox_program_name(&config, p))
             .collect::<Vec<_>>();
         let at = usize::from(self.xbox_program.saturating_sub(1));
-        let picked = self.menu_fires(false, |ui| {
+        let picked = self.menu_fires(Page::XboxProgSelect, false, |ui| {
             choose_at(ui, "/prog-select (Xbox): which Xbox program?", &names, at)
         })?;
         match picked {
@@ -9456,7 +9453,7 @@ impl Terminal {
                     return Ok(false);
                 };
                 let app = mappings::load_config(&self.path)?.tmux_app;
-                self.release_all()?;
+                self.release_all(ModeCause::AnswerMode)?;
                 if let Err(error) = Host::run(self, &["tmux", "select-window", "-t", &id]) {
                     self.notice = format!("tmux: {error}");
                     return Ok(false);
@@ -9502,7 +9499,7 @@ impl Terminal {
                         return Ok(false);
                     }
                 };
-                self.release_all()?;
+                self.release_all(ModeCause::AnswerMode)?;
                 match orca_answer_command(self, &["switch", "--terminal", &handle]) {
                     Ok(reply) => AnswerTarget::Orca {
                         handle,
@@ -9669,7 +9666,7 @@ impl Terminal {
         }
         let in_front = self.answer_in_front();
         if self.answer.as_ref().is_some_and(|a| a.in_front != in_front) {
-            self.release_all()?;
+            self.release_all(ModeCause::AnswerMode)?;
             if let Some(answer) = &mut self.answer {
                 answer.in_front = in_front;
             }
@@ -9682,7 +9679,7 @@ impl Terminal {
         if self.answer.is_none() {
             return Ok(());
         }
-        self.release_all()?;
+        self.release_all(ModeCause::AnswerMode)?;
         self.answer = None;
         self.reload_keyboard()?;
         if !notice.is_empty() {
@@ -9799,8 +9796,8 @@ impl Terminal {
         Ok(())
     }
 
-    fn program_connection(&mut self) -> Result<()> {
-        self.suspend()?;
+    fn program_connection(&mut self, why: ModeCause) -> Result<()> {
+        self.suspend(why)?;
         self.retry = None;
         self.connecting = false;
         self.resolver = None;
@@ -9855,7 +9852,9 @@ impl Terminal {
         } else {
             Picked::Akai(self.context)
         };
-        let picked = self.menu_fires(true, |ui| program_select(ui, &akai, &xbox, at))?;
+        let picked = self.menu_fires(Page::ProgSelect, true, |ui| {
+            program_select(ui, &akai, &xbox, at)
+        })?;
         let xbox_notice = match picked {
             Some(Picked::Xbox(program)) => {
                 let unsaved = self.remember_xbox_program(program)?;
@@ -9867,7 +9866,7 @@ impl Terminal {
             }
             Some(Picked::Akai(context @ mappings::Context::Akai(slot))) => {
                 let slot = slot.get();
-                self.program_connection()?;
+                self.program_connection(ModeCause::Closed(Page::ProgSelect))?;
                 self.context_verified = false;
                 self.feedback_allowed = false;
                 let input = self
@@ -9890,6 +9889,7 @@ impl Terminal {
                 self.program_snapshot = Some(snapshot);
                 self.context = context;
                 self.context_verified = true;
+                self.because(ModeCause::ProgramChosen(context));
                 self.notice.clear();
                 self.feedback_allowed = true;
                 self.idle = mappings::load_config(&self.path)?.idle_for(context);
@@ -9950,12 +9950,12 @@ impl Terminal {
     /// The Akai's program names. v7.7 ticket 152: the Xbox has its own row
     /// (`/program-name (Xbox)`), so no device question.
     fn rename_program(&mut self) -> Result<()> {
-        self.program_connection()?;
+        self.program_connection(ModeCause::Opened(Page::ProgramName))?;
         let names = crate::feedback::names(self.input.as_mut().ok_or("MIDI input: disconnected")?)?;
         self.program_names = names.clone();
         // v7 ticket 144: the Xbox fires while the names are chosen; the write below runs
         // with output suspended.
-        let renamed = self.menu_fires(true, |ui| {
+        let renamed = self.menu_fires(Page::ProgramName, true, |ui| {
             let Some(context) = choose_at(
                 ui,
                 "Rename stored program (current RAM stays unchanged)",
@@ -9991,11 +9991,11 @@ impl Terminal {
     }
 
     fn feedback_trial(&mut self) -> Result<()> {
-        self.menu_fires(true, Self::feedback_trial_screens)
+        self.menu_fires(Page::FeedbackCheck, true, Self::feedback_trial_screens)
     }
     fn feedback_trial_screens(&mut self) -> Result<()> {
         use crate::feedback::Settings;
-        self.suspend()?;
+        self.suspend(ModeCause::Opened(Page::FeedbackCheck))?;
         self.retry = None;
         self.connecting = false;
         self.resolver = None;
@@ -10189,11 +10189,11 @@ impl Terminal {
         result
     }
 
-    fn abandon_program(&mut self) -> Result<()> {
+    fn abandon_program(&mut self, why: ModeCause) -> Result<()> {
         self.resolver = None;
         self.waiting.clear(); // v7.7 ticket 269: a new detection gives its own reason
         self.modes.program_changing();
-        self.suspend()?; // release keys before joining any controller work
+        self.suspend(why)?; // release keys before joining any controller work
         self.context_verified = false;
         self.feedback_allowed = false;
         self.program_snapshot = None;
@@ -10255,7 +10255,7 @@ impl Terminal {
         let here = self.at_menu || self.modes.follows_programs();
         match observation {
             crate::feedback::ProgramObservation::Changed => {
-                self.abandon_program()?;
+                self.abandon_program(ModeCause::ProgramChanged)?;
                 self.notice = "Controller settings changed; detecting current program. Old holds/toggles cleared.".into();
                 if !here {
                     return Err(
@@ -10278,11 +10278,11 @@ impl Terminal {
                     return Ok(()); // worker restarted after an explicit selection/menu
                 }
                 if !here {
-                    self.abandon_program()?;
+                    self.abandon_program(ModeCause::ProgramChanged)?;
                     return Err("controller I/O: Controller changed during operation; configuration interrupted; return to commands for detection".into());
                 }
                 self.resolver = None;
-                self.suspend()?;
+                self.suspend(ModeCause::ProgramDetected(context))?;
                 let Some(context) = context else {
                     self.modes.program_detected();
                     self.context_verified = false;
@@ -10766,11 +10766,11 @@ impl Terminal {
     /// are read again from the device).
     fn program_change(&mut self) -> Result<bool> {
         if self.follow_programs {
-            self.abandon_program()?;
+            self.abandon_program(ModeCause::ProgramChanged)?;
             return Ok(true);
         }
         self.resolver = None; // no idle update under an unverified preset transition
-        self.suspend()?;
+        self.suspend(ModeCause::ProgramChanged)?;
         self.context_verified = false;
         self.feedback_allowed = false;
         self.program_snapshot = None;
@@ -10912,7 +10912,7 @@ impl Terminal {
             self.take_shortcut_clashes();
         }
         if let Err(error) = self.follow_controller() {
-            self.abandon_program()?;
+            self.abandon_program(ModeCause::ProgramWatchFailed)?;
             self.program_lost()?;
             self.follow_retry = Instant::now() + Duration::from_secs(1);
             self.error = error.to_string();
@@ -10949,8 +10949,8 @@ impl Terminal {
                 }
             }
         }
-        if self.midi_open() {
-            self.midi_lost = false;
+        if self.midi_open() && std::mem::take(&mut self.midi_lost) {
+            self.because(ModeCause::DeviceBack);
         }
         if let Err(error) = self.retry_connection() {
             self.pause(PauseCause::MidiReconnectFailed)?;
@@ -11059,7 +11059,7 @@ impl Terminal {
             if let Some(why) = rescue {
                 notice = self.flow_rescued(&why);
             }
-            match self.resume_from_tick(PauseCause::FlowResumeFailed)? {
+            match self.resume_from_tick(ModeCause::FlowReady, PauseCause::FlowResumeFailed)? {
                 Ok(()) => self.notice = notice,
                 Err(Resume::Refused(why)) => self.notice = format!("{notice} {why}."),
                 Err(Resume::Failed(error)) => {
@@ -11070,7 +11070,7 @@ impl Terminal {
         // v7.9 ticket 25: View + Menu's resume, on the main screen as Flow's.
         if self.combo_resume && !self.dictation.pending() && self.at_menu && !self.actions.busy() {
             self.combo_resume = false;
-            match self.resume_from_tick(PauseCause::ComboResumeFailed)? {
+            match self.resume_from_tick(ModeCause::ComboResumed, PauseCause::ComboResumeFailed)? {
                 Ok(()) => self.notice = "Running again (View + Menu)".into(),
                 Err(Resume::Refused(why)) => self.notice = format!("Still paused: {why}."),
                 Err(Resume::Failed(error)) => {
@@ -11227,7 +11227,7 @@ impl Terminal {
     /// Flow setting follow the file (the app profile is read from it); resuming goes through
     /// its usual checks. A config that doesn't load changes nothing.
     fn reload_config(&mut self, path: &Path, current: &mut Vec<Mapping>) -> Result<()> {
-        self.suspend()?;
+        self.suspend(ModeCause::Reloaded)?;
         let config = vibeconsole_core::config::reload(path).map_err(stage(Stage::FileIo))?;
         self.idle = config.idle_for(self.context);
         self.dictation.set_start_enabled(config.start_flow);
@@ -11270,7 +11270,7 @@ impl Terminal {
             );
         }
         self.saved_unchanged(mappings)?;
-        self.suspend()?;
+        self.suspend(self.modes.why_or_resumed())?;
         let feedback = self.idle.enabled() || mappings.iter().any(|m| m.feedback.enabled());
         if self.service()
             && ((self.context != mappings::Context::FIRST && self.device.is_none())
@@ -11313,7 +11313,7 @@ Changing musical settings while running is unsupported.",
         }
         self.run_mappings = mappings.to_vec();
         self.refuse_control_socket("session paused");
-        self.wanted_run = true;
+        self.wants_run(self.modes.why_or_resumed());
         self.suspended = false;
         let all = self.with_gamepad(mappings)?;
         if all.is_empty() && !self.feedback_enabled() {
@@ -11403,7 +11403,7 @@ Changing musical settings while running is unsupported.",
         self.context_verified = false;
         self.feedback_allowed = false;
         self.program_snapshot = None;
-        let cleanup = self.suspend();
+        let cleanup = self.suspend(ModeCause::DeviceLost);
         self.suspended = true;
         // v7.9 ticket 297: the device went away; whether the agent's level changed meanwhile
         // can't be known, so the knobs start fresh.
@@ -11437,11 +11437,6 @@ Changing musical settings while running is unsupported.",
         }
         self.follow_retry = Instant::now() + Duration::from_secs(1);
         self.midi_lost = self.retry.is_some() || self.follow_programs;
-    }
-    /// v7.9 ticket 211: the MIDI input was lost and a reconnect is still pending (the run's
-    /// retry, or the program watch), so Learn can say it waits for the device.
-    fn reconnecting(&self) -> bool {
-        self.midi_lost && !self.midi_open() && (self.retry.is_some() || self.follow_programs)
     }
     /// Whether a MIDI input is open (tests: unless a script step took it away, ticket 211).
     fn midi_open(&self) -> bool {
@@ -11641,7 +11636,7 @@ Changing musical settings while running is unsupported.",
         {
             return Ok(None);
         }
-        self.program_connection()?;
+        self.program_connection(ModeCause::Opened(Page::Learn))?;
         let next = crate::feedback::set_knob_mode(
             self.input.as_mut().ok_or("MIDI input: disconnected")?,
             slot,
@@ -11706,7 +11701,7 @@ Changing musical settings while running is unsupported.",
         self.capture = None;
         if !matches!(learned, Ok(Some(_))) && !old_relative {
             let restored = (|| -> Result<_> {
-                self.program_connection()?;
+                self.program_connection(ModeCause::Closed(Page::Learn))?;
                 crate::feedback::set_knob_mode(
                     self.input.as_mut().ok_or("MIDI input: disconnected")?,
                     slot,
@@ -11827,7 +11822,7 @@ Changing musical settings while running is unsupported.",
                             .any(|button| pad.down.contains(button))
                     });
                 if !held {
-                    self.detected()?; // v7 ticket 112: detection is over; a menu again
+                    self.detected(Page::Learn)?; // v7 ticket 112: detection is over; a menu again
                     self.xbox_learn = None;
                     let name = mappings::control_name(
                         control,
@@ -12166,11 +12161,11 @@ impl Devices for Terminal {
                 self.input = Some(self.open_input()?);
             }
             // Held keys released; presses fire nothing.
-            self.transition(RunMode::Detecting)?;
+            self.transition(RunMode::Detecting, ModeCause::Opened(Page::HardPress))?;
             self.last_press = None;
             return Ok(());
         }
-        self.detected()
+        self.detected(Page::HardPress)
     }
     fn enter_pin(&mut self, title: &str) -> Result<Option<String>> {
         self.pin_page(title)
@@ -12187,13 +12182,12 @@ impl Devices for Terminal {
         self.prompt_page = false;
         self.pad_keys.clear();
         if on {
-            // Held keys released; presses fire nothing.
-            self.transition(RunMode::Detecting)?;
+            self.transition(RunMode::Detecting, ModeCause::Opened(Page::Text))?;
             self.tick()?; // presses queued before the page are read and dropped: no replay
             self.pad_keys.clear();
             self.prompt_page = true;
         } else {
-            self.detected()?; // the next menu key read resumes output
+            self.detected(Page::Text)?; // the next menu key read resumes output
         }
         Ok(())
     }
@@ -12254,11 +12248,11 @@ impl Devices for Terminal {
         Ok(self.approved_buttons.len() > before)
     }
     fn learn_key(&mut self) -> Result<Option<Control>> {
-        self.detecting(Terminal::learn_device_key)
+        self.detecting(Page::Learn, Terminal::learn_device_key)
     }
     fn learn_keyboard_key(&mut self) -> Result<Option<Control>> {
         use vibeconsole_core::button_devices::{KEYBOARD, types_text, unpickable};
-        let picked = self.detecting(Terminal::pick_keyboard_key);
+        let picked = self.detecting(Page::Learn, Terminal::pick_keyboard_key);
         // The same presses were also delivered by the desktop to this tty.
         // SAFETY: stdin is the borrowed tty; discard pending input only.
         if self.original.is_some() {
@@ -12285,7 +12279,7 @@ impl Devices for Terminal {
         Ok(Some(key))
     }
     fn record(&mut self) -> Result<Vec<crate::actions::Step>> {
-        self.detecting(|ui| {
+        self.detecting(Page::Recording, |ui| {
             draw_recording(ui, &[])?;
             let result = (|| {
                 let mut capture = crate::recording::Capture::open()?;
@@ -12342,7 +12336,7 @@ Labels assigned to other controls in this program are omitted.",
     }
     fn applied(&mut self) -> Result<()> {
         if self.modes.configuring() {
-            self.suspend()?; // a transition; the next menu key read resumes on the new set
+            self.suspend(ModeCause::Saved)?; // a transition; the next menu key read resumes on the new set
         }
         Ok(())
     }
@@ -12354,21 +12348,27 @@ Labels assigned to other controls in this program are omitted.",
     // ponytail: knob and joystick learning stay silent from start to end (their menus sit
     // between controller writes), so they still need the keyboard's Enter.
     fn learn_knob(&mut self) -> Result<Option<Learned>> {
-        self.detecting(|ui| ui.learn_motion(true))
+        self.detecting(Page::Learn, |ui| ui.learn_motion(true))
     }
     fn learn_joystick(&mut self) -> Result<Option<Learned>> {
-        self.detecting(|ui| ui.learn_motion(false))
+        self.detecting(Page::Learn, |ui| ui.learn_motion(false))
     }
     fn learn(&mut self) -> Result<Option<Control>> {
-        self.detecting(|ui| ui.learn_note(false, false, "Learn a pad in either bank"))
+        self.detecting(Page::Learn, |ui| {
+            ui.learn_note(false, false, "Learn a pad in either bank")
+        })
     }
     fn learn_button(&mut self) -> Result<Option<Control>> {
-        let result = self.detecting(|ui| ui.learn_note(false, true, "Learn an Xbox button"));
+        let result = self.detecting(Page::Learn, |ui| {
+            ui.learn_note(false, true, "Learn an Xbox button")
+        });
         self.xbox_learn = None;
         result
     }
     fn learn_piano(&mut self) -> Result<Option<Control>> {
-        self.detecting(|ui| ui.learn_note(true, false, "Learn a piano key"))
+        self.detecting(Page::Learn, |ui| {
+            ui.learn_note(true, false, "Learn a piano key")
+        })
     }
 }
 type DriverSwitchReply = std::result::Result<String, String>;
@@ -12402,7 +12402,7 @@ impl Terminal {
 
 impl Host for Terminal {
     fn run_driver_switch(&mut self, args: &[&str]) -> Result<String> {
-        self.release_all()?;
+        self.release_all(ModeCause::XboxDriver)?;
         if let Some(pad) = &mut self.gamepad {
             pad.drain();
         }
@@ -12417,7 +12417,7 @@ impl Host for Terminal {
             };
             Host::run(self, args)?;
             let result = self.wait_for_driver_switch(&receiver, true);
-            self.release_all()?;
+            self.release_all(ModeCause::XboxDriver)?;
             result
         }
         #[cfg(not(test))]
@@ -12444,7 +12444,7 @@ impl Host for Terminal {
                 .map_err(stage(Stage::Pkexec))?;
             let result = self.wait_for_driver_switch(&receive, desktop);
             cancelled.store(true, Ordering::Relaxed);
-            let released = self.release_all();
+            let released = self.release_all(ModeCause::XboxDriver);
             let _ = worker.join();
             released?;
             result
@@ -12709,7 +12709,7 @@ impl Host for Terminal {
         self.journal(line);
     }
     fn edit_file(&mut self, path: &Path) -> Result<()> {
-        self.suspend()?;
+        self.suspend(ModeCause::Editor)?;
         let original = self
             .original
             .ok_or("validation: editor needs an interactive terminal")?;
@@ -25501,7 +25501,7 @@ fn daemon_in(ui: &mut Terminal, path: &Path, current: Vec<Mapping>) -> Result<()
         eprintln!("Wispr Flow not installed; automatic startup skipped.");
     }
     if flow_ready {
-        ui.wanted_run = true;
+        ui.wants_run(ModeCause::Started);
         ui.start_device()?;
     }
     ui.at_menu = true;
@@ -26307,7 +26307,7 @@ fn session_in(
         ui.status_notice(flow);
     }
     if (initial == "run" || initial == "session") && flow_ready {
-        ui.wanted_run = true;
+        ui.wants_run(ModeCause::Started);
         // v7.8 ticket 72: after open_gamepad's notice (gilrs sends no Connected for a
         // controller already there, so it is the only one that says so).
         if ui.device.is_some() {
@@ -26376,7 +26376,7 @@ fn dispatch_menu(
         1 if !ui.context_verified
             && !(ui.approved_buttons.is_empty() && ui.picked_keys.is_empty()) =>
         {
-            ui.wanted_run = true;
+            ui.wants_run(ModeCause::Resumed);
             Ok(())
         }
         1 if !ui.context_verified => choose(
@@ -26407,7 +26407,7 @@ fn dispatch_menu(
             choose(ui, "Saved assignments", &labels).map(|_| ())
         }
         3 => ui.pause(PauseCause::PauseCommand),
-        5 => ui.release_all(),
+        5 => ui.release_all(ModeCause::ReleaseAll),
         6 => (|| {
             while let Some(pad) = ui.learn()? {
                 let text = current
@@ -26423,7 +26423,7 @@ fn dispatch_menu(
         PRACTICE => ui.practice(None),
         8 => ui.feedback_trial(),
         9 => (|| {
-            ui.suspend()?;
+            ui.suspend(ModeCause::Opened(Page::FeedbackIdle))?;
             let initial = crate::feedback::Feedback {
                 octave: ui.idle.octave.map(crate::feedback::Octave::Absolute),
                 tempo: ui.idle.tempo,
@@ -26432,7 +26432,7 @@ fn dispatch_menu(
             // v7 ticket 144: the Xbox fires while the values are chosen; the save and
             // the controller write after it run with output suspended.
             let Some(feedback) =
-                ui.menu_fires(true, |ui| feedback_menu(ui, initial, true, true))?
+                ui.menu_fires(Page::FeedbackIdle, true, |ui| feedback_menu(ui, initial, true, true))?
             else {
                 return Ok(());
             };
@@ -26445,7 +26445,7 @@ fn dispatch_menu(
                 arp: feedback.arp,
             }
             .validate()?;
-            if ui.menu_fires(true, |ui| {
+            if ui.menu_fires(Page::FeedbackIdle, true, |ui| {
                 question(
                     ui,
                     &format!("Save idle feedback: {feedback}?"),
@@ -26483,7 +26483,7 @@ fn dispatch_menu(
         // v7.7 ticket 163: a restore is a mapping change: reapplied at once below, held
         // keys released by that transition.
         23 | 24 => {
-            let note = ui.menu_fires(false, |ui| match command {
+            let note = ui.menu_fires(Page::History, false, |ui| match command {
                 23 => undo_last(ui, path),
                 _ => history_menu(ui, path),
             });
@@ -26494,7 +26494,7 @@ fn dispatch_menu(
             }
             Ok(())
         },
-        20 => ui.menu_fires(false, |ui| rename_xbox_program(ui, path)),
+        20 => ui.menu_fires(Page::XboxProgramName, false, |ui| rename_xbox_program(ui, path)),
         25 => ui.reload_config(path, current),
         15 => (|| {
             if !reset_confirmation(ui)? {
@@ -26520,16 +26520,16 @@ fn dispatch_menu(
             );
             Ok(())
         })(),
-        17 => ui.menu_fires(false, |ui| agents_menu(ui, path)),
+        17 => ui.menu_fires(Page::Agents, false, |ui| agents_menu(ui, path)),
         ADD_BUTTON_DEVICE => ui.add_button_device(path),
         REMOVE_BUTTON_DEVICE => ui.remove_button_device(path),
-        id @ DONE_PROMPT.. => ui.menu_fires(false, |ui| {
+        id @ DONE_PROMPT.. => ui.menu_fires(Page::DonePrompt, false, |ui| {
             let dir = crate::actions::prompts_dir_for(path)?;
             let name = ui.done_names.get(id - DONE_PROMPT).ok_or("validation: Done prompt unavailable")?.clone();
             done_action(ui, &dir, &name)
         }),
         // By the name shown: the folder may have changed since.
-        id @ MY_SKILL..DELETED_SKILLS => ui.menu_fires(false, |ui| {
+        id @ MY_SKILL..DELETED_SKILLS => ui.menu_fires(Page::Skill, false, |ui| {
             let name = ui.my_skills.get(id - MY_SKILL).ok_or("validation: skill unavailable")?;
             let name = name.0.clone();
             my_skill(ui, path, &name)
@@ -26539,7 +26539,7 @@ fn dispatch_menu(
             // ticket 150: each Settings row is a tab row of its own.
             // A preset (or anything else in Settings) may replace the mappings: picked up
             // below, only when this process saved them (v7.9 ticket 173).
-            ui.menu_fires(false, |ui| tab_row(ui, path, command))
+            ui.menu_fires(Page::Settings, false, |ui| tab_row(ui, path, command))
         }
         _ => return Ok(true),
     };

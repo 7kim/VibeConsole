@@ -2298,6 +2298,16 @@ mod tests {
             shown[1],
             "  2026-12-23T04:52:00+04:00  running → paused (0)"
         );
+        // v9 ticket 125: with its cause, and an older line without one.
+        let line = |change: &str| format!("2026 host vibeconsole[9]: {MODE_LINE}{change}\n");
+        let (new, old) = (
+            "starting → running (Program 1 detected) | keys released: 0",
+            "starting → running | keys released: 0",
+        );
+        assert_eq!(
+            mode_changes(|_| Ok(line(new) + &line(old)))[1..],
+            [format!("  2026  {new}"), format!("  2026  {old}")]
+        );
         assert_eq!(
             mode_changes(|_| Ok(String::new())),
             ["Mode changes: none in the journal yet"]

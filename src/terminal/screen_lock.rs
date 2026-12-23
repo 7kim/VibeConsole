@@ -415,7 +415,7 @@ impl Terminal {
                 return Ok(()); // paused again since, or resumed some other way
             }
             // Review: a resume that didn't happen names its own cause, not the lock.
-            match self.resume_from_tick(PauseCause::UnlockResumeFailed)? {
+            match self.resume_from_tick(ModeCause::Unlocked, PauseCause::UnlockResumeFailed)? {
                 Ok(()) => self.notice = "Running again: the screen is unlocked".into(),
                 Err(Resume::Refused(why)) => {
                     self.pause_cause = Some(PauseCause::PianoNeedsRun);

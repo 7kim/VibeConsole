@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::feedback::ProgramObservation::{Changed, Detected};
-use crate::terminal::run_mode::RunMode;
 use vibeconsole_core::key::Key as K;
 
 const HELD: [(K, bool); 1] = [(K::KEY_LEFTSHIFT, true)];
@@ -36,17 +35,22 @@ fn program(slot: u8) -> crate::feedback::ProgramObservation {
 
 #[test]
 fn every_mode_is_entered_through_one_gate_and_journaled() {
-    for (to, shown) in [
+    use {ModeCause::Opened, RunMode::*};
+    let cause = Some(PauseCause::Combo);
+    for (to, why, shown) in [
+        (Paused { cause }, ModeCause::Paused, "paused (View + Menu)"),
         (
-            RunMode::Paused {
-                cause: Some(PauseCause::Combo),
-            },
-            "paused (View + Menu)",
+            Configuring,
+            Opened(Page::Configure),
+            "configuring (/configure opened)",
         ),
-        (RunMode::Configuring, "configuring"),
-        (RunMode::Detecting, "detecting"),
-        (RunMode::Practicing, "practicing"),
-        (RunMode::Quitting, "quitting"),
+        (Detecting, Opened(Page::Learn), "detecting (Learn opened)"),
+        (
+            Practicing,
+            Opened(Page::Practice),
+            "practicing (/practice opened)",
+        ),
+        (Quitting, ModeCause::Quit, "quitting (quit)"),
     ] {
         let (dir, mut ui, _ran, _) = configure_session("one-gate");
         ui.context_verified = true;
@@ -58,7 +62,7 @@ fn every_mode_is_entered_through_one_gate_and_journaled() {
         assert_eq!(keys(&ui), HELD, "{shown}");
         midi.send(DOWN_PAD);
         midi.send([0x89, 37, 0]);
-        ui.transition(to.clone()).unwrap();
+        ui.transition(to.clone(), why).unwrap();
         assert_eq!(ui.mode(), to);
         assert_eq!(keys(&ui), LET_GO, "{shown}: released at once");
         assert!(
@@ -69,6 +73,228 @@ fn every_mode_is_entered_through_one_gate_and_journaled() {
         assert_eq!(ui.script.as_ref().unwrap().modes.last(), Some(&line));
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+/// What the session wrote to the journal since the last look, without the counts.
+fn journaled(ui: &mut Terminal) -> Vec<String> {
+    let lines = std::mem::take(&mut ui.script.as_mut().unwrap().modes);
+    (lines.iter())
+        .map(|line| {
+            let change = line.strip_prefix("Mode: ").unwrap();
+            change.split(" | ").next().unwrap().to_owned()
+        })
+        .collect()
+}
+
+/// v9 ticket 125: a program change is journaled with no key held and the mode unchanged; an
+/// Xbox layer or an app profile isn't, also with a key held.
+#[test]
+fn a_program_change_is_journaled_but_a_layer_or_profile_is_not() {
+    let (dir, mut ui, _ran, _) = configure_session("cause-programs");
+    let path = dir.join("mappings.tsv");
+    let mut config = mappings::load_config(&path).unwrap();
+    config.profiles.push(mappings::Profile {
+        name: "Secret window".into(),
+        apps: vec!["app".into()],
+        mappings: Vec::new(),
+    });
+    mappings::save_config(&path, &config).unwrap();
+    ui.context_verified = true;
+    ui.follow_programs = true;
+    ui.at_menu = true;
+    let (input, midi) = midi::Input::fake();
+    ui.input = Some(input);
+    scripted(&mut ui, []);
+    ui.tick().unwrap();
+    journaled(&mut ui);
+    for profile in [Some("Secret window".to_owned()), None] {
+        midi.send(SHIFT_PAD);
+        ui.tick().unwrap();
+        assert_eq!(ui.output.as_ref().unwrap().keyboard.held(), 1);
+        ui.set_profile(profile).unwrap();
+        ui.tick().unwrap();
+        midi.send([0x89, 39, 0]);
+        ui.tick().unwrap();
+    }
+    midi.send(SHIFT_PAD);
+    ui.tick().unwrap();
+    ui.set_layer(2).unwrap();
+    ui.tick().unwrap();
+    assert_eq!(journaled(&mut ui), [""; 0]);
+    ui.set_xbox_program(3).unwrap();
+    ui.tick().unwrap();
+    assert_eq!(
+        journaled(&mut ui),
+        ["running → running (Xbox program 3 chosen)"]
+    );
+    ui.modes.set_configuring(true);
+    ui.tick().unwrap();
+    journaled(&mut ui);
+    // Seen by the Akai's watch, without a "changed" first.
+    ui.observe_program(program(2)).unwrap();
+    ui.journal_mode();
+    ui.journal_mode();
+    assert_eq!(
+        journaled(&mut ui),
+        ["configuring → configuring (Program 3 detected)"],
+        "once"
+    );
+    // Two program changes in one turn: a line each.
+    ui.observe_program(Changed).unwrap();
+    ui.observe_program(program(4)).unwrap();
+    ui.journal_mode();
+    assert_eq!(
+        journaled(&mut ui),
+        [
+            "configuring → configuring (the Akai's program changed)",
+            "configuring → configuring (Program 5 detected)"
+        ]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 125: a start, Resume, the device lost and back, `/detect` and the main menu's
+/// screens each say why.
+#[test]
+fn every_change_of_a_session_says_why() {
+    let (dir, mut ui, _ran, _) = configure_session("cause-session");
+    let path = dir.join("mappings.tsv");
+    let mut current = mappings::load_config(&path).unwrap().mappings;
+    ui.context_verified = true;
+    ui.follow_programs = true;
+    ui.at_menu = true;
+    ui.wanted_run = false;
+    ui.suspended = true;
+    let (first, _midi) = midi::Input::fake();
+    let (second, _midi_again) = midi::Input::fake();
+    ui.input = Some(first);
+    scripted(&mut ui, []);
+    ui.wants_run(ModeCause::Started);
+    ui.tick().unwrap();
+    assert_eq!(
+        journaled(&mut ui),
+        ["starting → running (VibeConsole started)"]
+    );
+    for (command, page, mode) in [
+        (0, "/configure", "configuring"),
+        (7, "/detect", "detecting"),
+        (PRACTICE, "/practice", "practicing"),
+        (17, "Agents", "configuring"),
+    ] {
+        scripted(&mut ui, (0..3).map(|_| Step::Key(Key::Escape)));
+        dispatch_menu(&mut ui, &path, &mut current, command).unwrap();
+        ui.at_menu = true;
+        ui.tick().unwrap();
+        assert_eq!(
+            journaled(&mut ui),
+            [
+                format!("running → {mode} ({page} opened)"),
+                format!("{mode} → running ({page} closed)")
+            ]
+        );
+    }
+    scripted(&mut ui, []);
+    ui.pause(PauseCause::PauseCommand).unwrap();
+    ui.tick().unwrap();
+    dispatch_menu(&mut ui, &path, &mut current, 1).unwrap();
+    ui.tick().unwrap();
+    assert_eq!(
+        journaled(&mut ui),
+        [
+            "running → paused (pause command)",
+            "paused (pause command) → running (Resume)"
+        ]
+    );
+    ui.at_menu = false; // nothing opens the real port again
+    ui.input_lost("MIDI input: gone".into());
+    ui.journal_mode();
+    ui.input = Some(second);
+    ui.tick().unwrap();
+    assert_eq!(
+        journaled(&mut ui),
+        [
+            "running → reconnecting (the MIDI device was lost)",
+            "reconnecting → starting (the MIDI device is back)"
+        ]
+    );
+    ui.at_menu = true;
+    ui.observe_program(program(0)).unwrap();
+    ui.journal_mode();
+    assert_eq!(
+        journaled(&mut ui),
+        ["starting → running (Program 1 detected)"]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Review of ticket 125: a cause is neither hidden by what follows from it nor made up.
+#[test]
+fn a_cause_is_never_hidden_or_wrong() {
+    let (dir, mut ui, _ran, _) = configure_session("cause-review");
+    // Xbox alone, no verified program: Resume and View + Menu keep their names.
+    ui.follow_programs = false;
+    ui.at_menu = true;
+    stand_in(&mut ui);
+    scripted(&mut ui, []);
+    ui.pause(PauseCause::PauseCommand).unwrap();
+    journaled(&mut ui);
+    for why in [ModeCause::ComboResumed, ModeCause::Unlocked] {
+        ui.resume_from_tick(why, PauseCause::ComboResumeFailed)
+            .unwrap()
+            .ok()
+            .unwrap();
+        ui.gamepad_only(true).unwrap();
+        ui.journal_mode();
+        let resumed = format!("paused (pause command) → running ({why})");
+        assert_eq!(journaled(&mut ui), [resumed]);
+        ui.pause(PauseCause::PauseCommand).unwrap();
+        journaled(&mut ui);
+    }
+    // Practice left while paused isn't a new pause; a program found while paused has its line.
+    scripted(&mut ui, [Step::Key(Key::Escape)]);
+    ui.practise(None).unwrap();
+    assert_eq!(
+        journaled(&mut ui),
+        [
+            "paused (pause command) → practicing (/practice opened)",
+            "practicing → paused (pause command) (/practice closed)"
+        ]
+    );
+    ui.observe_program(program(1)).unwrap();
+    ui.journal_mode();
+    assert_eq!(
+        journaled(&mut ui),
+        ["paused (pause command) → paused (pause command) (Program 2 detected)"]
+    );
+    // The device lost inside Configure, and a program that can't be read.
+    let in_configure = |ui: &mut Terminal| {
+        ui.wanted_run = true;
+        ui.context_verified = true;
+        ui.modes.set_configuring(true);
+        ui.suspended = false;
+        ui.journal_mode();
+        journaled(ui);
+    };
+    in_configure(&mut ui);
+    ui.input_lost("MIDI input: gone".into());
+    ui.journal_mode();
+    assert_eq!(
+        journaled(&mut ui),
+        ["configuring → configuring (the MIDI device was lost)"]
+    );
+    in_configure(&mut ui);
+    ui.modes.set_configuring(false);
+    ui.midi_lost = false;
+    ui.journal_mode();
+    journaled(&mut ui);
+    ui.abandon_program(ModeCause::ProgramWatchFailed).unwrap();
+    ui.program_lost().unwrap();
+    ui.journal_mode();
+    assert_eq!(
+        journaled(&mut ui),
+        ["running → starting (the Akai's program can't be read)"]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A pad let go, or a Program Change sent, while the gate drains is still known afterwards.
@@ -139,7 +365,7 @@ fn a_program_changed_on_the_akai_in_configure_keeps_configure_open() {
     assert!(!ui.modes.program_pending() && ui.context_verified && ui.suspended);
     // A screen that holds the Akai's own port still stops.
     ui.modes.set_configuring(false);
-    let stopped = ui.menu_fires(true, |ui| ui.observe_program(Changed));
+    let stopped = ui.menu_fires(Page::Settings, true, |ui| ui.observe_program(Changed));
     assert!(
         stopped
             .unwrap_err()
@@ -562,8 +788,10 @@ fn an_ai_setup_is_tried_in_practice_before_it_is_saved() {
         steps.extend(last.iter().map(|k| key(*k)));
         scripted(ui, steps);
         ui.script.as_mut().unwrap().agent = Some(format!("```\n{reply}```\n"));
-        ui.menu_fires(false, |ui| ask_for(ui, &path, AskKind::Mappings))
-            .unwrap();
+        ui.menu_fires(Page::Settings, false, |ui| {
+            ask_for(ui, &path, AskKind::Mappings)
+        })
+        .unwrap();
         let play = ui.script.take().unwrap();
         assert!(play.steps.is_empty());
         let (asked, others): (Vec<_>, Vec<_>) =

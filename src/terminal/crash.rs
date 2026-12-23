@@ -3,7 +3,7 @@
 //! the next tick. Both run the one transition, say in the journal where it crashed, in which
 //! mode and on which event, and end the session with an error. Nothing restarts it.
 
-use super::{RunMode, Terminal};
+use super::{ModeCause, RunMode, Terminal};
 use crate::Result;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -68,7 +68,7 @@ pub(super) fn guarded(
     drop(std::panic::take_hook());
     match crashed {
         Some(what) => Err(ui.clean_up_after(&what)),
-        None => result.and(ui.transition(RunMode::Quitting)),
+        None => result.and(ui.transition(RunMode::Quitting, ModeCause::Quit)),
     }
 }
 
@@ -96,7 +96,9 @@ impl Terminal {
         let mode = self.crashed_in.take().unwrap_or_else(|| self.mode());
         let event = self.last_event.clone();
         // What crashed may crash again here: then the output closes, which lets its keys go.
-        let cleaned = catch_unwind(AssertUnwindSafe(|| self.transition(RunMode::Quitting)));
+        let cleaned = catch_unwind(AssertUnwindSafe(|| {
+            self.transition(RunMode::Quitting, ModeCause::Crashed)
+        }));
         let cleaned = match cleaned {
             // The keys are up by now, so the Akai may take its time.
             Ok(ended) => {

@@ -458,7 +458,7 @@ impl Terminal {
                 Err(error) => return Err(error),
             }
         }
-        let pin = self.detecting(|ui| {
+        let pin = self.detecting(Page::Pin, |ui| {
             ui.tick()?; // presses queued before this page are read and dropped
             ui.passwords.ask(ui.clock.now());
             loop {

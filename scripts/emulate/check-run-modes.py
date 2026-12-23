@@ -3,7 +3,8 @@
 # dependencies = ["pyte"]
 # ///
 """v9 ticket 12: on the real binary, the Akai's program changes while Configure is open and it stays
-open; Practice lists presses of both controllers and sends no key.
+open; Practice lists presses of both controllers and sends no key. Ticket 125: the journal lines
+(journal.log beside output.log) say why each mode changed.
 Run: uv run scripts/emulate/check-run-modes.py (VIBECONSOLE_BINARY=… for the installed build)
 
 In drive.py's sandbox (--emulated, bwrap; both emulators; keys go to output.log).
@@ -74,6 +75,22 @@ def main():
         keys = d.keys_during(lambda: d.akai.pad(1))
         assert any("F9" in k for k in keys), keys
         print("ok: after Back, Pad 1 fires again")
+
+        changes = [l.removeprefix("Mode: ").split(" | ")[0] for l in d.recorded("journal.log") if l.startswith("Mode: ")]
+        print("\n".join(changes))
+        for change in changes:
+            assert change.endswith(")"), f"no cause: {change}"
+        for wanted in (
+            "(Program 1 detected)",
+            "running → configuring (/configure opened)",
+            "configuring → configuring (the Akai's program changed)",
+            "configuring → configuring (Program 2 detected)",
+            "configuring → running (/configure closed)",
+            "running → practicing (/practice opened)",
+            "practicing → running (/practice closed)",
+        ):
+            assert any(wanted in change for change in changes), wanted
+        print("ok: each mode change says why")
 
 
 main()

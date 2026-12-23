@@ -2,7 +2,9 @@
 //! in a run and listed; output stays suspended, so no key is sent, nothing starts and usage
 //! counts nothing. Ask's reviews open it with their unsaved setup.
 
-use super::{Key, PauseCause, RunMode, Screen, Terminal, Ui, mappings, question, strings};
+use super::{
+    Key, ModeCause, Page, PauseCause, RunMode, Screen, Terminal, Ui, mappings, question, strings,
+};
 use crate::mappings::{Config, Mapping};
 use crate::{Control, Event, Result};
 use std::collections::VecDeque;
@@ -43,7 +45,7 @@ impl Terminal {
     /// unless a pause came meanwhile.
     pub(super) fn practise(&mut self, candidate: Option<&Config>) -> Result<()> {
         let paused = (!self.wanted_run).then(|| self.pause_cause.clone());
-        let entered = self.transition(RunMode::Practicing);
+        let entered = self.transition(RunMode::Practicing, ModeCause::Opened(Page::Practice));
         // After the gate, which drops a turned knob's waiting send.
         let motion = std::mem::take(&mut self.motion);
         let result = entered.and_then(|()| {
@@ -56,7 +58,7 @@ impl Terminal {
             self.practice_page()
         });
         self.practice = None;
-        let left = self.close_screen(self.modes.practicing());
+        let left = self.close_screen(Page::Practice, self.modes.practicing());
         if !self.midi_lost {
             self.motion = motion; // each knob's sent level, as after a pause
         }
@@ -65,7 +67,7 @@ impl Terminal {
             Some(cause)
                 if self.wanted_run || self.pause_cause == Some(PauseCause::ScreenLocked) =>
             {
-                self.transition(RunMode::Paused { cause })
+                self.transition(RunMode::Paused { cause }, ModeCause::Closed(Page::Practice))
             }
             _ => Ok(()),
         };
@@ -77,7 +79,7 @@ impl Terminal {
         self.practice_ready()?;
         loop {
             if std::mem::take(&mut self.combo_resume) && !self.held_by_lock()? {
-                self.transition(RunMode::Practicing)?;
+                self.transition(RunMode::Practicing, ModeCause::ComboResumed)?;
                 self.practice_ready()?;
                 self.notice = "Practice again (View + Menu)".into();
             }

@@ -982,7 +982,7 @@ fn detect_runs_no_mapped_xbox_action() {
         sent.send(action.clone()).unwrap();
         Ok("done".into())
     });
-    ui.suspend().unwrap(); // what detect does first
+    ui.suspend(ModeCause::Reloaded).unwrap(); // what detect does first
     for control in [x.control, quit.control] {
         ui.handle_events(vec![
             Event::Press(control),
@@ -4421,19 +4421,19 @@ fn running_intent_survives_menu_suspension_but_explicit_pause_stays_paused() {
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     ui.run_mode(&[], false).unwrap();
     assert!(ui.wanted_run && !ui.suspended);
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     assert!(ui.wanted_run && ui.suspended);
     ui.run_mode(&[], false).unwrap();
     assert!(ui.wanted_run && !ui.suspended);
     ui.context_verified = false;
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     assert!(ui.wanted_run && ui.run_mode(&[], false).is_err());
     ui.context_verified = true;
     ui.run_mode(&[], false).unwrap();
     assert!(ui.wanted_run && !ui.suspended);
     ui.pause(PauseCause::PauseCommand).unwrap();
     assert!(!ui.wanted_run);
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     assert!(!ui.wanted_run); // selector/configuration must not undo explicit pause
     ui.run_mode(&[], false).unwrap();
     assert!(ui.wanted_run);
@@ -8842,7 +8842,7 @@ fn an_xbox_double_tap_fires_in_a_running_session_and_after_a_save() {
     // Saved in Configure while the session runs: Configure suspends output, saves,
     // then resumes it with the saved mappings.
     ui.modes.set_configuring(true);
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     save(&[(Press::Double, "F7")]);
     ui.resume_configure().unwrap();
     ui.tick().unwrap(); // the session's next tick runs the keyboard again
@@ -9172,7 +9172,7 @@ fn an_xbox_layer_button_taps_only_if_released_without_another_press() {
     assert_eq!(keys(&ui), [K::KEY_F5, K::KEY_F6]);
 
     xbox(&mut ui, lb, true);
-    ui.release_all().unwrap();
+    ui.release_all(ModeCause::ReleaseAll).unwrap();
     xbox(&mut ui, lb, false);
     assert_eq!(keys(&ui), [K::KEY_F5, K::KEY_F6]);
     xbox(&mut ui, lb, true);
@@ -9180,7 +9180,7 @@ fn an_xbox_layer_button_taps_only_if_released_without_another_press() {
     assert_eq!(keys(&ui), [K::KEY_F5, K::KEY_F6, K::KEY_F5]);
 
     ui.last_press = None;
-    ui.detecting(|ui| {
+    ui.detecting(Page::Learn, |ui| {
         xbox(ui, lb, true);
         xbox(ui, lb, false);
         assert_eq!(
@@ -9429,7 +9429,7 @@ fn xbox_combo_keyboard_output_waits_cancels_and_releases() {
     clock.advance(Duration::from_millis(1050));
     ui.tick().unwrap();
     assert_eq!(keys(&ui)[4..], [(K::KEY_F7, true)]);
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     assert_eq!(keys(&ui)[4..], [(K::KEY_F7, true), (K::KEY_F7, false)]);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -9727,7 +9727,7 @@ fn every_transition_releases_held_keys_and_drains_queued_presses() {
                 assert!(ui.suspended, "{case}: still a transition as it closes");
                 resume(&mut ui);
             }
-            _ => ui.release_all().unwrap(),
+            _ => ui.release_all(ModeCause::ReleaseAll).unwrap(),
         }
         assert_eq!(
             keys(&ui),
@@ -9777,7 +9777,7 @@ fn a_stick_gesture_in_progress_during_a_transition_fires_nothing() {
             ui.pause(PauseCause::PauseCommand).unwrap();
             resume(&mut ui);
         } else {
-            ui.release_all().unwrap();
+            ui.release_all(ModeCause::ReleaseAll).unwrap();
         }
         later(&mut ui, 600);
         assert_eq!(fired(&ui), [], "{case}: the hold began before it");
@@ -18459,7 +18459,7 @@ fn effort_knob_sends_the_level_it_rests_on_once() {
     // transition, and jitter again: nothing.
     turn(&mut ui, &[70; 20], 100);
     turn(&mut ui, &[52, 50, 53, 50, 51, 52, 50, 53].repeat(4), 100);
-    ui.release_all().unwrap();
+    ui.release_all(ModeCause::ReleaseAll).unwrap();
     turn(&mut ui, &[51, 52, 51, 50, 52].repeat(4), 100);
     assert_eq!(typed(&mut ui), Vec::<String>::new(), "held on high");
     // Turned away to medium and held at its border: medium once.
@@ -18479,7 +18479,7 @@ fn effort_knob_sends_the_level_it_rests_on_once() {
     assert_eq!(ui.notice, "", "jitter doesn't retry a refused level");
     ui.agent_states = vec![("claude".into(), "w".into(), AgentState::Finished)];
     turn(&mut ui, &[70, 70, 71, 70, 71, 70, 70], 200);
-    ui.release_all().unwrap();
+    ui.release_all(ModeCause::ReleaseAll).unwrap();
     turn(&mut ui, &[71, 70, 71, 70], 200);
     assert_eq!(
         typed(&mut ui),
@@ -18558,14 +18558,14 @@ fn resume_keeps_the_knobs_last_sent_level() {
     turn(&mut ui, &[127]);
     assert_eq!(typed(&mut ui), ["/effort max"]);
     // Pause, Resume (its reconnect), a touch at max: nothing.
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     ui.suspended = false; // as Resume does, before its reconnect
     ui.prepare_connection().unwrap();
     turn(&mut ui, &[124]);
     assert_eq!(typed(&mut ui), Vec::<String>::new(), "max isn't sent again");
     // Turned to low while paused: nothing then; after Resume, low once it rests there.
-    ui.suspend().unwrap();
-    ui.release_all().unwrap(); // a focus or profile change while paused
+    ui.suspend(ModeCause::Reloaded).unwrap();
+    ui.release_all(ModeCause::ReleaseAll).unwrap(); // a focus or profile change while paused
     turn(&mut ui, &[0]);
     assert_eq!(typed(&mut ui), Vec::<String>::new(), "nothing while paused");
     ui.suspended = false; // as Resume does, before its reconnect
@@ -18822,7 +18822,7 @@ fn finished_sequence_waits_for_a_one_second_hold() {
     nothing(&ran);
     // A pause (it releases everything) cancels a hold in progress.
     ui.act(button, true).unwrap();
-    ui.release_all().unwrap();
+    ui.release_all(ModeCause::ReleaseAll).unwrap();
     std::thread::sleep(Duration::from_millis(1100));
     ui.quit_holds();
     ui.act(button, false).unwrap();
@@ -18881,7 +18881,7 @@ fn the_keyboard_led_follows_agents_and_goes_back_on_pause() {
     ui.suspended = false;
     ui.show_lock_light();
     assert_eq!(*writes.lock().unwrap(), [true], "lit for needs input");
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     assert_eq!(
         *writes.lock().unwrap(),
         [true, false],
@@ -19024,7 +19024,7 @@ fn keyboard_rgb_follows_agents_and_rests_on_idle_pause_and_quit() {
         [0, 0, 255],
         "thinking: breathing blue"
     );
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     assert_eq!(
         read("matrix_effect_spectrum"),
         b"1",
@@ -19096,7 +19096,7 @@ fn keyboard_rgb_brightness_follows_each_state_and_rests_at_your_own() {
     ui.agent_states[0].2 = AgentState::Thinking;
     ui.show_rgb();
     assert_eq!(level(), "60");
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     assert_eq!(level(), "90", "pause: yours");
     ui.suspended = false;
     ui.show_rgb();
@@ -19155,7 +19155,7 @@ fn keyboard_rgb_resting_effect_shows_when_idle_from_the_start_and_when_changed()
         "changed while idle: shows at once"
     );
     clear();
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     assert!(
         read("matrix_effect_static").is_empty(),
         "paused: already resting, nothing more"
@@ -19743,7 +19743,7 @@ fn one_per_press_sequence_steps_once_per_press() {
     assert_eq!(next(&ran), Action::Sequence(vec![steps[0].clone()]));
     // A transition between presses neither advances nor replays: a release whose press
     // wasn't seen sends nothing, and the next press runs step 2.
-    ui.release_all().unwrap();
+    ui.release_all(ModeCause::ReleaseAll).unwrap();
     ui.handle_events(vec![Event::UnmatchedRelease(pad)])
         .unwrap();
     nothing(&ran);
@@ -20391,10 +20391,10 @@ fn xbox_runs_alone_until_a_midi_program_is_verified() {
     );
     // v7.7 ticket 265: the reason the pads wait (ticket 253's recovery hint) stays on
     // screen and in the run state, once, however often the Xbox-only path re-arms.
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     ui.notice = "Current RAM matches no single stored program, so output stays inactive. To fix it: select Program 1 on the Akai (Prog Select), or unplug and replug it.".into();
     ui.tick().unwrap();
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     ui.tick().unwrap();
     assert!(!ui.suspended);
     assert_eq!(
@@ -20414,7 +20414,7 @@ fn xbox_runs_alone_until_a_midi_program_is_verified() {
         ui.notice
     );
     // The program is verified: a transition first (observe_program suspends).
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     ui.context_verified = true;
     ui.tick().unwrap();
     assert!(
@@ -23921,7 +23921,7 @@ fn accessory_rgb_follows_agents_names_what_it_lacks_and_rests() {
         "idle: resting"
     );
     std::fs::write(nommo.join("matrix_effect_static"), "").unwrap();
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     assert!(
         read(&nommo, "matrix_effect_static").is_empty(),
         "paused: already resting"
@@ -23975,7 +23975,7 @@ fn g502_logo_follows_agents_and_puts_the_stored_effect_back() {
     ui.agent_states[0].2 = AgentState::Idle;
     ui.show_rgb();
     until(|| calls.lock().unwrap().len() == 5);
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     drop(ui);
     assert_eq!(
         *calls.lock().unwrap(),
@@ -24014,7 +24014,7 @@ fn live_opens_off_pause_so_a_stray_enter_never_pauses() {
     assert_eq!(shifts(&ui), 1);
     let (id, _) = enter_then(&mut ui, &[]);
     assert_eq!(id, Some(5), "Release all");
-    ui.release_all().unwrap(); // what the session does with it
+    ui.release_all(ModeCause::ReleaseAll).unwrap(); // what the session does with it
     let recorded = &ui.output.as_ref().unwrap().recorded;
     assert_eq!(
         recorded.last(),
@@ -25147,7 +25147,7 @@ fn button_key_releases_on_unplug_and_fires_on_first_fresh_press() {
     again.key(K::KEY_KP7, false); // a release whose press wasn't seen
     again.key(K::KEY_KP7, true);
     again.key(K::KEY_KP7, false);
-    ui.release_all().unwrap(); // a transition while those wait
+    ui.release_all(ModeCause::ReleaseAll).unwrap(); // a transition while those wait
     ui.poll_button_devices().unwrap();
     assert_eq!(shifts(&ui), 1, "nothing queued before a transition replays");
     again.key(K::KEY_KP7, true);
@@ -25159,7 +25159,7 @@ fn button_key_releases_on_unplug_and_fires_on_first_fresh_press() {
 
     ui.context_verified = false;
     ui.at_menu = true;
-    ui.suspend().unwrap(); // gives the device back; at the menu it is taken over again
+    ui.suspend(ModeCause::Reloaded).unwrap(); // gives the device back; at the menu it is taken over again
     connect(&mut ui, &again);
     ui.gamepad_only(false).unwrap();
     assert!(!ui.suspended, "{}", ui.notice);
@@ -25239,7 +25239,7 @@ fn picked_keyboard_keys_fire_and_go_back_to_the_desktop_on_pause_and_when_lost()
     ui.poll_keyboard_keys().unwrap();
     assert_eq!(shifts(&ui), 2);
     says(b"71 -\n"); // waiting when a transition comes
-    ui.release_all().unwrap();
+    ui.release_all(ModeCause::ReleaseAll).unwrap();
     assert!(shift_up(&ui));
     ui.poll_keyboard_keys().unwrap();
     assert_eq!(shifts(&ui), 2, "nothing queued before a transition replays");
@@ -27766,7 +27766,7 @@ fn a_shift_hold_fires_on_every_screen_while_another_app_is_focused() {
         focus: Some("Mozilla Firefox".into()),
         ..Play::default()
     });
-    ui.menu_fires(false, |ui| light_patterns_menu(ui, &path))
+    ui.menu_fires(Page::Settings, false, |ui| light_patterns_menu(ui, &path))
         .unwrap();
     assert_eq!(shifts(&ui), 3, "inside Status light patterns");
     std::fs::remove_dir_all(dir).unwrap();
@@ -27856,7 +27856,7 @@ fn own_terminal_focus_holds_back_shift_alone_and_releases_it() {
         steps: steps.into(),
         ..Play::default()
     });
-    ui.menu_fires(false, |ui| light_patterns_menu(ui, &path))
+    ui.menu_fires(Page::Settings, false, |ui| light_patterns_menu(ui, &path))
         .unwrap();
     assert_eq!(shifts(&ui), 3, "a menu, focus unknown: ticket 112's rule");
     std::fs::remove_dir_all(dir).unwrap();
@@ -28721,7 +28721,7 @@ fn test_the_lights_shows_over_the_agents_and_gives_the_lights_back() {
     );
     assert_eq!(*writes.lock().unwrap(), 0, "nothing written to the Akai");
     // A transition ends the test: its next step is refused, the agents show again.
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     assert_eq!(ui.light_test(Some(AgentState::Thinking)).unwrap(), None);
     ui.light_test(None).unwrap();
     assert!(
@@ -29184,7 +29184,7 @@ fn rgb_in_step_writes_one_frame_to_every_device_and_stops_on_pause() {
     for d in all {
         std::fs::write(d.join("matrix_effect_static"), "").unwrap();
     }
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     for d in all {
         let rest = std::fs::read(d.join("matrix_effect_spectrum")).unwrap();
         assert_eq!(rest, b"1", "paused: the resting effect on {d:?}");
@@ -34080,7 +34080,7 @@ fn nothing_fires_on_a_detecting_screen_and_menus_fire_again_after() {
         steps: VecDeque::from([tap(mute), tap(mute)]),
         ..Play::default()
     });
-    ui.detecting(|ui| ui.key()).unwrap();
+    ui.detecting(Page::Learn, |ui| ui.key()).unwrap();
     assert!(
         ran.recv_timeout(Duration::from_millis(300)).is_err(),
         "detecting: silent"
@@ -34115,7 +34115,7 @@ fn menus_fire_in_settings_and_agents_and_only_the_xbox_in_the_akai_screens() {
         ..Play::default()
     });
     // (The action runs on a worker; leaving cancels what is still pending, so wait inside.)
-    ui.menu_fires(false, |ui| {
+    ui.menu_fires(Page::Settings, false, |ui| {
         ui.key()?;
         assert!(
             ran.recv_timeout(Duration::from_secs(2)).is_ok(),
@@ -34134,7 +34134,7 @@ fn menus_fire_in_settings_and_agents_and_only_the_xbox_in_the_akai_screens() {
     );
     // The Akai-port screens: the pad is silent and the Akai is out of the keyboard.
     ui.script.as_mut().unwrap().steps.push_back(tap(mute));
-    ui.menu_fires(true, |ui| {
+    ui.menu_fires(Page::Settings, true, |ui| {
         ui.key()?;
         assert!(ui.with_gamepad(&ui.run_mappings).unwrap().is_empty());
         Ok(())
@@ -34150,7 +34150,7 @@ fn menus_fire_in_settings_and_agents_and_only_the_xbox_in_the_akai_screens() {
     ui.reload_keyboard().unwrap(); // as `run_mode` does after the command
     ui.handle_events(vec![Event::Press(shift)]).unwrap();
     assert_eq!(shifts(&ui), 1);
-    ui.menu_fires(false, |_| Ok(())).unwrap();
+    ui.menu_fires(Page::Settings, false, |_| Ok(())).unwrap();
     let recorded = &ui.output.as_ref().unwrap().recorded;
     assert!(
         recorded
@@ -34458,7 +34458,7 @@ fn a_failed_or_cancelled_knob_line_is_sent_again_on_the_next_touch() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(lines, ["/effort low"], "running");
-    ui.release_all().unwrap();
+    ui.release_all(ModeCause::ReleaseAll).unwrap();
     assert_eq!(
         typed(&mut ui),
         Vec::<String>::new(),
@@ -34478,7 +34478,7 @@ fn a_failed_or_cancelled_knob_line_is_sent_again_on_the_next_touch() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(lines, ["/effort medium"], "running");
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     ui.suspended = false;
     ui.prepare_connection().unwrap(); // ▶ Resume's reconnect
     assert_eq!(
@@ -34504,7 +34504,7 @@ fn a_failed_or_cancelled_knob_line_is_sent_again_on_the_next_touch() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(lines, ["/effort max"], "running");
-    ui.release_all().unwrap();
+    ui.release_all(ModeCause::ReleaseAll).unwrap();
     assert_eq!(typed(&mut ui), Vec::<String>::new(), "no replay");
     turn(&mut ui, &[124, 124, 124, 124]);
     assert_eq!(
@@ -35042,7 +35042,7 @@ fn a_press_asks_for_the_pin_types_the_password_and_then_needs_one_press() {
     };
     clock.advance(Duration::from_secs(15 * 60));
     pin_asked(&mut ui, "the time is over");
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     resume(&mut ui);
     ui.reload_keyboard().unwrap();
     pin_asked(&mut ui, "after a pause");
@@ -35255,7 +35255,7 @@ fn every_refusal_types_nothing_and_says_why() {
     until_notice(&mut ui, "no PIN was entered in time");
     press_login(&mut ui);
     xbox_taps(&mut ui, &[0]);
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     assert!(
         ui.notice.contains("cancelled; nothing typed"),
         "{}",
@@ -35293,7 +35293,7 @@ fn every_refusal_types_nothing_and_says_why() {
     let files = config_folder(&ui.path);
     let error = ui.press_from_socket("xbox:RB").unwrap_err().to_string();
     assert!(error.contains("requires physical input"), "{error}");
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     resume(&mut ui);
     ui.reload_keyboard().unwrap();
     // No PIN set, no password of that name in the store, no store.
@@ -35304,7 +35304,7 @@ fn every_refusal_types_nothing_and_says_why() {
     saved::forget(&*store, "login").unwrap();
     xbox_taps(&mut ui, &[5, 0, 1, 2, 3, 0, 1]);
     until_notice(&mut ui, "password store: login isn't in the password store");
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     resume(&mut ui);
     ui.reload_keyboard().unwrap();
     ui.passwords.store = std::sync::Arc::new(Missing);
@@ -35387,7 +35387,7 @@ fn a_saved_password_is_left_in_nothing_vibeconsole_writes() {
             .iter()
             .any(|s| s.contains("can read typed keys"))
     );
-    ui.suspend().unwrap();
+    ui.suspend(ModeCause::Reloaded).unwrap();
     resume(&mut ui);
     ui.reload_keyboard().unwrap();
     press_login(&mut ui);
