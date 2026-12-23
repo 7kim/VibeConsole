@@ -37369,3 +37369,4 @@ fn a_renamed_prompt_keeps_each_sequences_place() {
 }
 mod refresh;
 mod run_modes;
+mod skill_names;

@@ -25,7 +25,7 @@ The user does the steps; you say which menu row or command comes next and read b
 
 1. **Plug it in or pair it** (VibeConsole never pairs devices), then `vibeconsole doctor`: it shows on the Xbox controller line. If that line says "gilrs default mapping · LT and RT may not register", the triggers may not work on this pad; say so.
 2. **See its controls.** `vibeconsole describe` lists the Xbox controller's controls by name; 5 Devices › /detect shows each press live.
-3. **Tune and assign.** 7 Xbox › Xbox tuning sets sticks, triggers and rumble. 2 Mappings › /configure assigns buttons; its Edit saved assignment lists the built-in default buttons, which can be changed.
+3. **Tune and assign.** 7 Xbox sets sticks, triggers and rumble. 2 Mappings › /configure assigns buttons; its Edit saved assignment lists the built-in default buttons, which can be changed.
 4. **Try them** in 5 Devices › /practice, as in step 5 of "A MIDI device".
 
 ## Then

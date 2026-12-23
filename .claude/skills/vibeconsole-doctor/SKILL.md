@@ -15,8 +15,8 @@ description: Use when the user pastes or asks about `vibeconsole doctor` output,
 | `MIDI unavailable` · `MIDI support could not be initialized` | ALSA sequencer initialization failed | Check that `/dev/snd/seq` exists and your user can read and write it. |
 | `MIDI unavailable` · `no matching MIDI port` or `multiple MPK mini 3 MIDI ports found` | the Akai is on USB, but VibeConsole cannot select a unique MIDI port | Close other MIDI apps, then replug the Akai. |
 | `Xbox controllers: none connected` | no controller seen | plug it in or pair it; USB or Bluetooth is named per controller |
-| `Xbox headset audio` | headset audio needs a USB driver | the Bluetooth firmware carries none; on USB use the xone driver in Settings |
-| `Xbox button light` unavailable | the light needs the xone driver and its udev rule | Settings, Xbox tuning |
+| `Xbox headset audio` | headset audio needs a USB driver | the Bluetooth firmware carries none; on USB use the xone driver: 7 Xbox › Xbox driver |
+| `Xbox button light` unavailable | the light needs the xone driver and its udev rule | 7 Xbox › Xbox driver, then 7 Xbox › Xbox button light rule |
 | `Keyboard M light` / `RGB keyboard` unavailable | OpenRazer's driver isn't loaded or its files aren't writable | install OpenRazer, join the `plugdev` group, log out and in |
 | `Keyboard G light` unavailable | lighting it turns on game mode, which turns off the Super key | by design |
 | `Login service` | whether it starts at login | `vibeconsole startup-enable` |

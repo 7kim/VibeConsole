@@ -5,7 +5,7 @@ description: Use when designing or explaining status-light patterns: what the Ak
 
 # Status lights
 
-One agent state, up to four devices. Patterns live in Settings, Agents, Status light patterns.
+One agent state, up to four devices. Patterns live in 3 Agents › Status light patterns.
 
 | Device | What lights | Needs |
 |---|---|---|
