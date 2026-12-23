@@ -1051,6 +1051,44 @@ fn select_keys_offers_uppercase_letters_and_the_layouts_symbols() {
     assert!(screens.contains("> [ ] @ (Shift+2)"), "{screens}");
 }
 
+/// v9 ticket 120: Ctrl and Period picked in Select keys for a pad are saved, and load again.
+#[test]
+fn the_period_key_is_picked_and_saved() {
+    use Key::*;
+    let (context, payload) = recorded_program();
+    let dir = std::env::temp_dir().join(format!("vibeconsole-period-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mappings.tsv");
+    mappings::save(&path, &[]).unwrap();
+    // Learn a pad, shortcut, Select keys, Modifiers, Ctrl; Punctuation, its tenth key.
+    let mut keys = vec![Enter, Enter, Enter, Enter, Space, Enter];
+    keys.extend([Down; 6]);
+    keys.push(Enter);
+    keys.extend([Down; 9]);
+    keys.extend([Space, Enter]);
+    keys.extend([Down; 7]); // Done selecting
+    keys.extend([Enter, Enter]); // hold
+    keys.extend([Enter, Enter, Enter, Tab, Tab, Enter]); // fire when, no light, save, finish
+    let mut ui = Script {
+        keys: keys.into(),
+        pads: vec![mappings::pad_controls(&payload)[0].unwrap()].into(),
+        context,
+        program: Some((context, payload)),
+        ..Default::default()
+    };
+    let result = configure(&mut ui, &path, &mut Vec::new());
+    let screens = ui.screens.join("\n----\n");
+    assert!(result.is_ok(), "{result:?}\n{screens}");
+    assert!(screens.contains("> [x] Period"), "{screens}");
+    let mut saved = mappings::load_config(&path).unwrap().mappings;
+    assert_eq!(saved[0].keys, ["Ctrl", "Period"], "{screens}");
+    saved[0].keys = vec!["Period".into()]; // alone
+    mappings::save(&path, &saved).unwrap();
+    assert_eq!(mappings::load_config(&path).unwrap().mappings, saved);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v7.9 ticket 42: this machine's GNOME shortcuts (testdata/gsettings-gnome-50.tsv).
 fn gnome_50(schema: &str, key: &str) -> Option<String> {
     include_str!("../../testdata/gsettings-gnome-50.tsv")

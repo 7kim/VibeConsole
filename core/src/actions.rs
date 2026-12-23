@@ -5335,6 +5335,15 @@ mod tests {
                 Some("Orca isn't focused; nothing sent")
             );
         }
+        // v9 ticket 120: a shortcut on the `.` key, as saved, reaches Orca.
+        let Action::OrcaKeys(period) = Action::parse("orca-keys:keys:Ctrl+Period").unwrap() else {
+            panic!("not Orca keys");
+        };
+        orca_keys(&period, focused("orca-ide.desktop"), &|| false, &tap).unwrap();
+        assert_eq!(
+            sent.take(),
+            [[crate::key::Key::KEY_LEFTCTRL, crate::key::Key::KEY_DOT]]
+        );
         let unknown = orca_keys(&needs_me, Err("no extension".into()), &|| false, &tap);
         assert!(unknown.is_err());
         assert!(
@@ -5551,6 +5560,7 @@ mod tests {
             {"key":"mod+n","command":"chat.new"},
             {"key":"mod+]","command":"thread.next"},
             {"key":"mod++","command":"preview.zoomIn"},
+            {"key":"mod+.","command":"stop"},
             {"key":"f6","command":"workspace.focusNext"}]"#;
         assert_eq!(
             t3_keys(file, "composer.dictation").unwrap(),
@@ -5566,6 +5576,7 @@ mod tests {
             ["Ctrl", "Shift", "Equal"]
         );
         assert_eq!(t3_keys(file, "workspace.focusNext").unwrap(), ["F6"]);
+        assert_eq!(t3_keys(file, "stop").unwrap(), ["Ctrl", "Period"]); // v9 ticket 120
         // A key the user changed is what's pressed.
         let changed = file.replace("mod+n", "mod+alt+n");
         assert_eq!(t3_keys(&changed, "chat.new").unwrap(), ["Ctrl", "Alt", "N"]);

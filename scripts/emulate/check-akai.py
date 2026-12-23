@@ -48,7 +48,9 @@ def main():
                        "system:dark-style-on")
         suspend = mapping(0, "Bank A Pad 4", "note", akai.ram[0x10] + 1, akai.ram[0x2D], None, "trigger",
                           "system:suspend") | {"risky": True}
-        with Run(directory, [pad, media, dark, suspend], hide()) as run:
+        # v9 ticket 120: the `.` key, which Linux calls KEY_DOT.
+        period = mapping(0, "Bank A Pad 5", "note", akai.ram[0x10] + 1, akai.ram[0x30], "Ctrl+Period")
+        with Run(directory, [pad, media, dark, suspend, period], hide()) as run:
             # The run detects the program, then fires on the next press.
             run.read_until("Pads fire on their next press", 15)
             queries = [f for f in akai.received if f[4] == 0x66]
@@ -80,6 +82,10 @@ def main():
                 time.sleep(0.05)
             assert tools()[1:] == ['["systemctl", "suspend"]'], tools()
             print("ok: Dark style runs its gsettings; Suspend only after a one-second hold (recorded)")
+            sent = run.keys_during(lambda: akai.pad(5))
+            assert sent == ["key KEY_LEFTCTRL down", "key KEY_DOT down", "key KEY_DOT up",
+                            "key KEY_LEFTCTRL up"], sent
+            print("ok: a pad mapped to Ctrl+Period sends the . key")
             described = describe(hide()).lower()
             assert "emulator" not in described and "multiple" not in described, described
             print("ok: a normal run ignores the emulator's port")

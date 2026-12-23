@@ -192,6 +192,7 @@ mod tests {
             ("LeftBracket", "KEY_LEFTBRACE"),
             ("RightBracket", "KEY_RIGHTBRACE"),
             ("Apostrophe", "KEY_APOSTROPHE"),
+            ("Period", "KEY_DOT"),
             ("MouseLeft", "BTN_LEFT"),
             ("MouseRight", "BTN_RIGHT"),
             ("MouseMiddle", "BTN_MIDDLE"),
@@ -205,9 +206,7 @@ mod tests {
                 "{name}"
             );
         }
-        // "Period" was never accepted: Linux calls that key KEY_DOT.
         let rest = (crate::mappings::NAMED_KEYS.iter())
-            .filter(|k| **k != "Period")
             .map(|k| k.to_string())
             .chain(('A'..='Z').chain('0'..='9').map(String::from))
             .chain((1..=12).map(|n| format!("F{n}")));

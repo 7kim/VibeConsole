@@ -21,6 +21,7 @@ pub fn key_code(name: &str) -> Result<Key> {
         "LeftBracket" => "LEFTBRACE",
         "RightBracket" => "RIGHTBRACE",
         "Apostrophe" => "APOSTROPHE",
+        "Period" => "DOT",
         // v7.8 ticket 11: Mouse Actions; the scroll keys are only ever sent to the pointer.
         "MouseLeft" => return Ok(Key::BTN_LEFT),
         "MouseRight" => return Ok(Key::BTN_RIGHT),
