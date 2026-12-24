@@ -666,3 +666,67 @@ pub(super) fn walked(config: &mappings::Config) -> Vec<Vec<crate::actions::Actio
         .chain(mapped)
         .collect()
 }
+
+/// Sends the skill and the prompt that uses it, its words filled in as a pad would, to the
+/// default agent, and shows the reply. Nothing is saved.
+pub(super) fn run_skill(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
+    let text = std::fs::read_to_string(crate::skills::file(path, name)?);
+    let text = text.map_err(stage(Stage::FileIo))?;
+    // Its own prompt: under its name, or after a rename the one that starts as VibeConsole
+    // wrote it; never another prompt that only mentions it.
+    let users = crate::skills::users(path, name)?;
+    let mut prompts = users.iter().filter(|u| u.prompt.is_some());
+    let plain = format!("Use the {name} skill");
+    let prompt = (prompts.clone().find(|u| u.prompt.as_deref() == Some(name)))
+        .or_else(|| prompts.find(|u| u.text.starts_with(&plain)))
+        .map_or(format!("{plain}."), |u| u.text.clone());
+    let sent = match (
+        prompt.contains("${SELECTION}"),
+        prompt.contains("${CLIPBOARD}"),
+    ) {
+        (false, false) => "the skill and its prompt",
+        (true, false) => "the skill, its prompt and the highlighted text",
+        (false, true) => "the skill, its prompt and the copied text",
+        (true, true) => "the skill, its prompt, the highlighted and the copied text",
+    };
+    let sent = match prompt.contains(crate::actions::VARLOCK) {
+        true => format!("{sent}, with text from varlock"),
+        false => sent.to_owned(),
+    };
+    let (prompt, _) = {
+        let (varlock, config) = (ui.varlock(), mappings::load_config(path)?);
+        let ui = std::cell::RefCell::new(&mut *ui);
+        crate::actions::fill_pasted(
+            &prompt,
+            |primary| ui.borrow_mut().read_pasted(primary),
+            |item| {
+                let (varlock, config, item) = (varlock.clone(), config.clone(), item.to_owned());
+                passwords::wait_on(*ui.borrow_mut(), Stage::Varlock, false, move || {
+                    varlock.prompt_text(&config, &item, &|| false)
+                })
+            },
+        )?
+    };
+    let look = mappings::load_config(path)?.look;
+    let agent = look.default_agent;
+    let request = format!("The {name} skill, to use for this request:\n\n{text}\n---\n\n{prompt}");
+    let piped = mappings::one_shot_piped(&look);
+    if piped.is_none() && sent != "the skill and its prompt" {
+        let title = format!(
+            "{agent} gets this text on its command line, where other users of this PC could read it while it runs."
+        );
+        if question(ui, &title, &strings(&["Cancel", "Run it"]))? != Some(1) {
+            return Ok(());
+        }
+    }
+    ui.draw(&format!("Asking {agent}… this can take a minute."))?;
+    let reply = match piped {
+        Some(argv) => ui.ask_agent_piped(&argv, &request),
+        None => ui.ask_agent(&mappings::one_shot(&look, &request)?),
+    }
+    .map_err(stage(Stage::Process))?;
+    let lines = reply.trim().lines().map(str::to_owned).collect::<Vec<_>>();
+    let rows = [wrapped_rows(ui, &lines), strings(&["Back"])].concat();
+    let title = format!("{name}: {agent}'s reply · sent: {sent} · nothing was saved");
+    choose(ui, &title, &rows).map(drop)
+}

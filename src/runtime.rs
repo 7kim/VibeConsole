@@ -372,7 +372,7 @@ const MODE_VARS: [(&str, &str); 4] = [
     ),
 ];
 /// v7.7 ticket 187: the programs VibeConsole runs by name, and what each serves.
-const MODE_TOOLS: [(&str, &str); 8] = [
+const MODE_TOOLS: [(&str, &str); 9] = [
     ("tmux", "tmux agents, terminal commands, tmux jumps"),
     ("herdr", "herdr agents and their lights"),
     ("gio", "app launchers"),
@@ -381,6 +381,10 @@ const MODE_TOOLS: [(&str, &str); 8] = [
     ("pw-dump", "the Xbox headset"),
     ("timeout", "Ask <agent> (3 minutes at most)"),
     ("git", "Ask how to improve VibeConsole"),
+    (
+        "varlock",
+        "passwords and prompt words from varlock; its own bin folder works too",
+    ),
 ];
 /// v7.7 ticket 187: the same probe list for the terminal and the service: what differs by
 /// design, then every variable and program VibeConsole relies on, found or not in each

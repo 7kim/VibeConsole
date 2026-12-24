@@ -311,6 +311,8 @@ pub(super) struct Settings {
     dictation: Dictation,
     passwords: Vec<crate::passwords::SavedPassword>,
     stale_after_minutes: u16,
+    #[serde(deserialize_with = "nullable")]
+    varlock_dir: Option<String>,
 }
 fn upgrade_settings(map: &mut Object, version: u64) -> Result<()> {
     for (added, key, before) in [
@@ -322,6 +324,7 @@ fn upgrade_settings(map: &mut Object, version: u64) -> Result<()> {
         (8, "seen_xbox_lock", json!(false)),
         (9, "passwords", json!([])),
         (10, "stale_after_minutes", json!(30)),
+        (11, "varlock_dir", Value::Null),
     ] {
         if version < added {
             map.insert(key.into(), before);
@@ -347,6 +350,7 @@ impl Settings {
             dictation: config.dictation,
             passwords: config.passwords.clone(),
             stale_after_minutes: config.stale_after_minutes,
+            varlock_dir: config.varlock_dir.clone(),
         }
     }
     fn apply(self, config: &mut Config, version: u64) -> Result<()> {
@@ -374,6 +378,10 @@ impl Settings {
             return Err(field("stale_after_minutes", "must be 1 to 1440"));
         }
         config.stale_after_minutes = self.stale_after_minutes;
+        if (self.varlock_dir.as_ref()).is_some_and(|dir| !crate::varlock::valid_folder(dir)) {
+            return Err(field("varlock_dir", "must be an absolute path"));
+        }
+        config.varlock_dir = self.varlock_dir;
         let look = &mut config.look;
         // Lenient as in ticket 149: a theme or view this build doesn't know loads as its default
         // and says so, so a file from a newer build still opens.

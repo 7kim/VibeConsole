@@ -32,8 +32,9 @@ const RENAMING_VERSION: u64 = 2;
 /// v6 (v7.9 ticket 108) adds OpenWhispr to the dictation app choices; v7 (ticket 109) Vocalinux.
 /// v9 (v9 ticket 01) adds `passwords`: saved passwords' names and allowed windows, never the
 /// passwords; older files have none. v10 (v9 ticket 13) adds `stale_after_minutes`, when an
-/// unconfirmed agent's report is too old to count; older files: 30.
-pub const SETTINGS_VERSION: u64 = 10;
+/// unconfirmed agent's report is too old to count; older files: 30. v11 (v9 ticket 27) adds
+/// `varlock_dir` and a saved password's `varlock`; older files have neither.
+pub const SETTINGS_VERSION: u64 = 11;
 /// v7.7 ticket 209: lights.json's own version: 2 holds the keyboard RGB brightness per
 /// state; a version 1 file's single brightness loads into all four. Ticket 212: 3 holds
 /// `rgb_in_step`; older files load it on (the shipped default). Ticket 237: 4 holds
@@ -2713,6 +2714,7 @@ mod tests {
         config.passwords = vec![crate::passwords::SavedPassword {
             name: "login".into(),
             apps: vec!["org.gnome.Ptyxis.desktop".into()],
+            varlock: None,
         }];
         mappings::save_config(&path, &config).unwrap();
         assert_eq!(mappings::load_config(&path).unwrap(), config);
@@ -2730,6 +2732,56 @@ mod tests {
         assert!(error.contains("`passwords`"), "{error}");
         fs::write(&file, v8).unwrap();
         assert!(reload(&path).unwrap().passwords.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 27: the varlock folder and a password's item are saved; a version 10 file loads
+    /// with neither, and a version 11 one without the folder's field is refused by name.
+    #[test]
+    fn varlocks_folder_and_items_are_saved_and_a_v10_settings_file_has_none() {
+        let dir = folder("settings-v10");
+        let path = dir.join("mappings.tsv");
+        let mut config = changed();
+        config.varlock_dir = Some("/home/u/secrets".into());
+        config.passwords = vec![crate::passwords::SavedPassword {
+            name: "login".into(),
+            apps: vec!["org.gnome.Ptyxis.desktop".into()],
+            varlock: Some("LOGIN_PW".into()),
+        }];
+        mappings::save_config(&path, &config).unwrap();
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+        let file = dir.join("settings.json");
+        let saved = fs::read_to_string(&file).unwrap();
+        let edited = |edit: &dyn Fn(&mut Value)| {
+            let mut value: Value = serde_json::from_str(&saved).unwrap();
+            edit(&mut value);
+            fs::write(&file, value.to_string()).unwrap();
+        };
+        for (edit, named) in [
+            (
+                &(|v: &mut Value| v["varlock_dir"] = "secrets".into()) as &dyn Fn(&mut Value),
+                "varlock_dir",
+            ),
+            (&|v| v["passwords"][0]["varlock"] = "*".into(), "varlock"),
+            (
+                &|v| drop(v.as_object_mut().unwrap().remove("varlock_dir")),
+                "`varlock_dir`",
+            ),
+        ] {
+            edited(edit);
+            let error = mappings::load_config(&path).unwrap_err().to_string();
+            assert!(error.contains(named), "{error}");
+        }
+        edited(&|v| {
+            v["version"] = 10.into();
+            v.as_object_mut().unwrap().remove("varlock_dir");
+            v["passwords"][0].as_object_mut().unwrap().remove("varlock");
+        });
+        let old = reload(&path).unwrap();
+        assert_eq!(
+            (&old.varlock_dir, &old.passwords[0].varlock),
+            (&None, &None)
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

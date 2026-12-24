@@ -12,6 +12,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use vibeconsole_core::passwords::{
     self as saved, Layout, PIN_PRESSES, SavedPassword, Secret, Store,
 };
+pub(super) use vibeconsole_core::varlock::Varlock;
 
 /// How long one press is enough after a PIN.
 const OPEN_FOR: Duration = Duration::from_secs(15 * 60);
@@ -33,6 +34,7 @@ struct Pin {
 }
 pub(super) struct Passwords {
     pub store: Arc<dyn Store>,
+    pub varlock: Varlock,
     /// The password being typed: its name and whether Enter follows.
     want: Option<(String, bool)>,
     pin: Option<Pin>,
@@ -51,6 +53,7 @@ impl Passwords {
     pub fn new(store: Arc<dyn Store>) -> Self {
         Self {
             store,
+            varlock: Varlock::system(),
             want: None,
             pin: None,
             pressed_at: Instant::now(),
@@ -282,6 +285,27 @@ impl Terminal {
             None => Err("validation: no app's window is in front".into()),
         }
     }
+    /// Reads `name` where it is kept, beside the session: the password store, or varlock (v9
+    /// ticket 27).
+    fn password_read(
+        &self,
+        name: &str,
+    ) -> impl FnOnce() -> std::result::Result<Secret, String> + Send + 'static {
+        let config = mappings::load_config(&self.path).map_err(|e| format!("file I/O: {e}"));
+        let (store, varlock) = (self.passwords.store.clone(), self.passwords.varlock.clone());
+        let name = name.to_owned();
+        move || {
+            let config = config?;
+            let item = (config.passwords.iter().find(|p| p.name == name))
+                .and_then(|p| p.varlock.as_deref());
+            match item {
+                Some(item) => saved::item_chosen(&*store, &name, item)
+                    .and_then(|()| varlock.password(config.varlock_dir.as_deref(), item)),
+                None => saved::read(&*store, &name),
+            }
+            .map_err(|e| e.to_string())
+        }
+    }
     /// The mapped press.
     pub(super) fn password_press(&mut self, name: String, enter: bool) {
         if self.passwords.want.is_some() {
@@ -297,12 +321,8 @@ impl Terminal {
             .is_some_and(|(until, unix)| now < until && saved::unix_now() < unix)
         {
             self.passwords.pressed_at = now;
-            self.passwords.answer = Some(beside(move || {
-                Answer::Typed(
-                    false,
-                    saved::read(&*store, &name).map_err(|e| e.to_string()),
-                )
-            }));
+            let read = self.password_read(&name);
+            self.passwords.answer = Some(beside(move || Answer::Typed(false, read())));
             return;
         }
         self.passwords.close();
@@ -366,12 +386,10 @@ impl Terminal {
             }
         }
         if let Some(pin) = self.passwords.entered() {
-            let store = self.passwords.store.clone();
+            let (store, read) = (self.passwords.store.clone(), self.password_read(&name));
             self.passwords.answer = Some(beside(move || {
                 match saved::check_pin(&*store, &pin, saved::unix_now()) {
-                    Ok(()) => {
-                        Answer::Typed(true, saved::read(&*store, &name).map_err(|e| e.to_string()))
-                    }
+                    Ok(()) => Answer::Typed(true, read()),
                     Err(error) => Answer::Typed(false, Err(error.to_string())),
                 }
             }));
@@ -486,6 +504,14 @@ fn wait_for<T: Send + 'static>(
     keep: bool,
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    wait_on(ui, Stage::PasswordStore, keep, work)
+}
+pub(super) fn wait_on<T: Send + 'static>(
+    ui: &mut impl Ui,
+    stage: Stage,
+    keep: bool,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
     let answer = beside(move || work().map_err(|e| e.to_string()));
     // Most answers come at once; only a slow one draws.
     let mut first = Some(Duration::from_millis(300));
@@ -493,16 +519,18 @@ fn wait_for<T: Send + 'static>(
         match answer.recv_timeout(first.take().unwrap_or_default()) {
             Ok(result) => return result.map_err(Into::into),
             Err(RecvTimeoutError::Disconnected) => {
-                return Err("password store: its work stopped".into());
+                return Err(format!("{stage}: its work stopped").into());
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
+        let whom = match stage {
+            Stage::Varlock => "varlock",
+            _ => "the password store. Your desktop may be asking to unlock it",
+        };
         let esc = if keep { "" } else { "\nEsc: stop waiting." };
-        ui.draw(&format!(
-            "Waiting for the password store. Your desktop may be asking to unlock it.{esc}"
-        ))?;
+        ui.draw(&format!("Waiting for {whom}.{esc}"))?;
         if ui.key()? == Some(Key::Escape) && !keep {
-            return Err("password store: no answer yet; stopped waiting".into());
+            return Err(format!("{stage}: no answer yet; stopped waiting").into());
         }
     }
 }
@@ -604,6 +632,7 @@ fn new_entry(ui: &mut impl Ui, config: &mappings::Config) -> Result<Option<Saved
     Ok(pick_app(ui)?.map(|app| SavedPassword {
         name,
         apps: vec![app],
+        varlock: None,
     }))
 }
 
@@ -612,17 +641,26 @@ pub(super) fn passwords_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     loop {
         let config = mappings::load_config(path)?;
         let mut rows = (config.passwords.iter())
-            .map(|p| format!("{} · into {}", p.name, p.apps.join(", ")))
+            .map(|p| {
+                let from = (p.varlock.as_ref())
+                    .map_or(String::new(), |item| format!(" · from varlock: {item}"));
+                format!("{} · into {}{from}", p.name, p.apps.join(", "))
+            })
             .collect::<Vec<_>>();
         rows.extend(strings(&[
             "New saved password",
             "Move a password typed by keys",
             "Set or change the PIN",
             "Forgot the PIN (deletes every saved password)",
-            "Back",
+            "New password from varlock (asked for at each press)",
         ]));
+        rows.push(format!(
+            "varlock's folder · {}",
+            config.varlock_dir.as_deref().unwrap_or("not set")
+        ));
+        rows.push("Back".into());
         let title = "Saved passwords: a control types one into its allowed windows, after your PIN.
-    The config holds names only; the passwords are in the desktop's password store.
+    The config holds names only; the passwords are in the desktop's password store or varlock.
     Any program you run can read that store while it is unlocked, and can read typed keys.";
         let Some(pick) = choose(ui, title, &rows)? else {
             return Ok(());
@@ -634,6 +672,8 @@ pub(super) fn passwords_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
             Some(1) => move_password(ui, path, config),
             Some(2) => change_pin(ui),
             Some(3) => forget_all(ui, path, config),
+            Some(4) => add_from_varlock(ui, path, config),
+            Some(5) => varlock_folder(ui, path).map(drop),
             _ => return Ok(()),
         };
         if let Err(error) = result {
@@ -681,10 +721,124 @@ fn add_password(ui: &mut impl Ui, path: &Path, mut config: mappings::Config) -> 
     )?;
     Ok(())
 }
+/// The folder whose `.env` files varlock reads; None: left with Esc. Another folder can give
+/// other passwords, so changing it needs the PIN.
+fn varlock_folder(ui: &mut impl Ui, path: &Path) -> Result<Option<String>> {
+    let mut config = mappings::load_config(path)?;
+    let prompt = "The folder with the .env.schema varlock reads";
+    let before = config.varlock_dir.clone().unwrap_or_default();
+    let Some(folder) = text_entry(ui, prompt, &before)? else {
+        return Ok(None);
+    };
+    let folder = existing_directory(folder.trim(), &config)?;
+    if folder == before {
+        return Ok(Some(folder));
+    }
+    if !before.is_empty() && has_pin(ui)? && !pin_asked(ui, "Your PIN, to change varlock's folder")?
+    {
+        return Ok(None);
+    }
+    config.varlock_dir = Some(folder.clone());
+    mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))?;
+    Ok(Some(folder))
+}
+/// Which item of varlock's a password is. It is read once now and dropped, so a wrong name, a
+/// locked source or a character that can't be typed shows here and not at a press. Once a PIN
+/// was forgotten, the password itself must be typed too: forgetting it is no way to varlock's.
+fn varlock_item(
+    ui: &mut impl Ui,
+    folder: String,
+    layout: Layout,
+    before: &str,
+) -> Result<Option<String>> {
+    let prompt = "The item's name in varlock, such as LOGIN_PASSWORD (never the password)";
+    let Some(item) = text_entry(ui, prompt, before)? else {
+        return Ok(None);
+    };
+    let store = ui.password_store();
+    let proof = match wait_for(ui, false, move || saved::items_need_proof(&*store))? {
+        true => match secret_entry(ui, &layout)? {
+            Some(typed) => Some(typed),
+            None => return Ok(None),
+        },
+        false => None,
+    };
+    let (varlock, asked) = (ui.varlock(), item.clone());
+    wait_on(ui, Stage::Varlock, false, move || {
+        let secret = varlock.password(Some(&folder), &asked)?;
+        if proof.is_some_and(|typed| typed != secret) {
+            return Err("validation: that isn't the password varlock has there".into());
+        }
+        layout.strokes(&secret).map(drop)
+    })?;
+    Ok(Some(item))
+}
+/// v9 ticket 27. The PIN is asked for, as for another window: it is a password someone at the
+/// desk could otherwise send into a window of their own.
+fn add_from_varlock(ui: &mut impl Ui, path: &Path, config: mappings::Config) -> Result<()> {
+    let layout = layout(ui)?;
+    let ready = match has_pin(ui)? {
+        true => pin_asked(ui, "Your PIN, to add a password")?,
+        false => new_pin(ui)?,
+    };
+    if !ready {
+        return Ok(());
+    }
+    let folder = match config.varlock_dir {
+        Some(folder) => folder,
+        None => match varlock_folder(ui, path)? {
+            Some(folder) => folder,
+            None => return Ok(()),
+        },
+    };
+    let mut config = mappings::load_config(path)?;
+    let Some(mut entry) = new_entry(ui, &config)? else {
+        return Ok(());
+    };
+    let Some(item) = varlock_item(ui, folder, layout, "")? else {
+        return Ok(());
+    };
+    let (store, name) = (ui.password_store(), entry.name.clone());
+    let (key, chosen) = (name.clone(), item.clone());
+    entry.varlock = Some(item);
+    config.passwords.push(entry);
+    mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))?;
+    // After the config: until then a press of it is refused.
+    wait_for(ui, true, move || saved::choose_item(&*store, &key, &chosen))?;
+    let title = format!("{name} is saved. Give it a control in /configure › Saved password.");
+    choose(ui, &title, &strings(&["Back"])).map(drop)
+}
+fn change_item(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
+    let layout = layout(ui)?;
+    let mut config = mappings::load_config(path)?;
+    let folder = (config.varlock_dir.clone())
+        .ok_or("validation: varlock's folder isn't set; set it in 8 System › Saved passwords")?;
+    let Some(entry) = config.passwords.iter_mut().find(|p| p.name == name) else {
+        return Err(format!("file I/O: saved password {name} is gone").into());
+    };
+    if !pin_asked(ui, "Your PIN, to change the item")? {
+        return Ok(());
+    }
+    let before = entry.varlock.clone().unwrap_or_default();
+    let Some(item) = varlock_item(ui, folder, layout, &before)? else {
+        return Ok(());
+    };
+    entry.varlock = Some(item.clone());
+    mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))?;
+    let (store, key) = (ui.password_store(), name.to_owned());
+    wait_for(ui, true, move || saved::choose_item(&*store, &key, &item))
+}
 fn password_menu(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
-    let what = strings(&["Allowed windows", "Replace the password", "Delete", "Back"]);
+    let config = mappings::load_config(path)?;
+    let in_varlock = (config.passwords.iter()).any(|p| p.name == name && p.varlock.is_some());
+    let replace = match in_varlock {
+        true => "Change the varlock item (asks for your PIN)",
+        false => "Replace the password",
+    };
+    let what = strings(&["Allowed windows", replace, "Delete", "Back"]);
     match choose(ui, &format!("Saved password {name}"), &what)? {
         Some(0) => windows_menu(ui, path, name),
+        Some(1) if in_varlock => change_item(ui, path, name),
         Some(1) => {
             let layout = layout(ui)?;
             let Some(secret) = secret_entry(ui, &layout)? else {
@@ -761,7 +915,7 @@ fn delete_password(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()> {
 /// desk. They go with it.
 fn forget_all(ui: &mut impl Ui, path: &Path, mut config: mappings::Config) -> Result<()> {
     let title = format!(
-        "Delete the PIN and all {} saved passwords?\nTheir controls stay and type nothing until a password of that name is saved again.",
+        "Delete the PIN and all {} saved passwords?\nTheir controls stay and type nothing until a password of that name is saved again.\nWhat varlock holds stays there; to add it here again you type that password once.",
         config.passwords.len()
     );
     if question(ui, &title, &strings(&["Cancel", "Delete them"]))? != Some(1) {

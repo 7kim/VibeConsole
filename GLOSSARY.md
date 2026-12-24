@@ -47,7 +47,7 @@ The text form of an action, such as `volume-down:1` or `sound-combo:desk`, share
 _Avoid_: Action string, encoding
 
 **Saved password**:
-A password kept in the desktop's password store and named by its action word (`password:login`); the config holds its name and the windows it may be typed into.
+A password kept in the desktop's password store, or given by varlock at each press, and named by its action word (`password:login`); the config holds its name, the windows it may be typed into and, for varlock, the item's name.
 _Avoid_: Password mapping, secret step
 
 **PIN**:

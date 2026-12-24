@@ -376,6 +376,7 @@ struct Script {
     /// v9 ticket 01: the PINs entered on the controller, in order, and the password store.
     pins: VecDeque<&'static str>,
     store: Option<std::sync::Arc<dyn vibeconsole_core::passwords::Store>>,
+    varlock: Option<vibeconsole_core::varlock::Varlock>,
 }
 impl Screen for Script {
     fn height(&self) -> usize {
@@ -515,6 +516,9 @@ impl Devices for Script {
 impl Host for Script {
     fn password_store(&self) -> std::sync::Arc<dyn vibeconsole_core::passwords::Store> {
         (self.store.clone()).unwrap_or_else(vibeconsole_core::passwords::system_store)
+    }
+    fn varlock(&self) -> vibeconsole_core::varlock::Varlock {
+        (self.varlock.clone()).unwrap_or_else(vibeconsole_core::varlock::Varlock::system)
     }
     fn flow_shortcuts(&mut self) -> crate::flow::Shortcuts {
         (self.flow_shortcuts.clone())
@@ -34675,7 +34679,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 26215;
+    const TERMINAL_LINES: usize = 26176;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`.
     const HOST_USES: usize = 40;
@@ -34954,6 +34958,7 @@ fn login() -> vibeconsole_core::passwords::SavedPassword {
     vibeconsole_core::passwords::SavedPassword {
         name: "login".into(),
         apps: vec![ALLOWED.into()],
+        varlock: None,
     }
 }
 /// What the recording keyboard typed from `from` on, as US text (Enter: a new line).
@@ -37383,3 +37388,4 @@ mod refresh;
 mod remove_many;
 mod run_modes;
 mod skill_names;
+mod varlock;

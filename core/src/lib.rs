@@ -28,6 +28,7 @@ pub mod status;
 pub mod uinput;
 pub mod usage;
 pub mod usb;
+pub mod varlock;
 pub mod wake;
 
 // v7.9 ticket 255: tests only: a stand-in desktop for this thread. While set, every

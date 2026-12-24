@@ -969,8 +969,11 @@ pub struct Config {
     /// v7.8 ticket 25 (devices.json v5): named speaker, mic and card-mode combos.
     pub sound_combos: Vec<crate::sound::Combo>,
     /// v9 ticket 01 (settings.json v9): saved passwords, by name with the apps each may be
-    /// typed into. The passwords themselves are in the system's password store.
+    /// typed into. The passwords themselves are in the system's password store, or varlock's.
     pub passwords: Vec<crate::passwords::SavedPassword>,
+    /// v9 ticket 27 (settings.json v11): the folder whose `.env` files varlock reads, for saved
+    /// passwords and for `${VARLOCK:NAME}` in prompts.
+    pub varlock_dir: Option<String>,
 }
 /// The 14 themes (v7.7 spec, Themes); the first is the default.
 pub const THEMES: [&str; 14] = [
@@ -3518,6 +3521,7 @@ impl Config {
             },
             sound_combos: Vec::new(),
             passwords: Vec::new(),
+            varlock_dir: None,
         }
     }
 }
@@ -3822,8 +3826,8 @@ pub fn absolute_directory(dir: &str, config: &Config) -> Result<String> {
     }
     Ok(expanded)
 }
-/// v7.9 ticket 34: `${SELECTION}` and `${CLIPBOARD}` belong to prompt text only, so a save
-/// refuses either word in an agent's launch line or folder, the default folder, or a command
+/// v7.9 ticket 34: `${SELECTION}`, `${CLIPBOARD}` and `${VARLOCK:NAME}` belong to prompt text only, so a save
+/// refuses each word in an agent's launch line or folder, the default folder, or a command
 /// or its folder (on any control, profile or step sequence). Checked at save, not at load: a
 /// file saved before keeps loading. Names allow neither already (`simple_name`).
 pub(crate) fn refuse_pasted_words(config: &Config) -> Result<()> {

@@ -3774,16 +3774,17 @@ const PASTED: [(&str, bool, &str); 2] = [
     ("${SELECTION}", true, "the selection"),
     ("${CLIPBOARD}", false, "the clipboard"),
 ];
-/// v7.9 ticket 34: the refusal for either word outside prompt text.
-pub const PASTED_ONLY_IN_PROMPTS: &str =
-    "${SELECTION} and ${CLIPBOARD} work only in prompt text, not in a command, directory or name";
-/// v7.9 ticket 34: whether `text` holds `${SELECTION}` or `${CLIPBOARD}`, which only prompt
-/// text may.
+/// v9 ticket 27: starts `${VARLOCK:NAME}`, an item varlock gives that it doesn't call a secret.
+pub const VARLOCK: &str = "${VARLOCK:";
+/// v7.9 ticket 34: the refusal for these words outside prompt text.
+pub const PASTED_ONLY_IN_PROMPTS: &str = "${SELECTION}, ${CLIPBOARD} and ${VARLOCK:NAME} work only in prompt text, not in a command, directory or name";
+/// v7.9 ticket 34: whether `text` holds a word that only prompt text may: `${SELECTION}`,
+/// `${CLIPBOARD}` or (v9 ticket 27) `${VARLOCK:NAME}`.
 pub fn has_pasted_word(text: &str) -> bool {
-    PASTED.iter().any(|(word, ..)| text.contains(word))
+    PASTED.iter().any(|(word, ..)| text.contains(word)) || text.contains(VARLOCK)
 }
-/// v7.9 ticket 34: `send`s the prompt at `path`, with `${SELECTION}` and `${CLIPBOARD}`
-/// filled in when it fires; also gives the clipboard text it read, if any.
+/// v7.9 ticket 34: `send`s the prompt at `path`, with its words filled in when it fires; also
+/// gives the clipboard text it read, if any.
 fn with_pasted<T>(
     path: &Path,
     cancelled: &dyn Fn() -> bool,
@@ -3793,11 +3794,15 @@ fn with_pasted<T>(
         crate::status::state_dir,
         path,
         |primary| wl_paste(primary, cancelled),
+        |item| {
+            let config = crate::mappings::load_config(&crate::mappings::config_path()?)?;
+            crate::varlock::Varlock::system().prompt_text(&config, item, cancelled)
+        },
         send,
     )
 }
-/// A prompt with neither word is sent from its own file. Otherwise each word is read once
-/// through `read` (true: the primary selection) and replaced in one pass, so inserted text is
+/// A prompt with none of the words is sent from its own file. Otherwise each word is read once
+/// through `read` (true: the primary selection) or `varlock` and replaced in one pass, so inserted text is
 /// never expanded again; the result is sent from a file of its own in `dir()` (asked only
 /// then), deleted once sent. Empty, over 20,000 characters, not text or a failed read: nothing is sent, and the
 /// notice gives the size, never the text.
@@ -3805,33 +3810,51 @@ fn with_pasted_in<T>(
     dir: impl FnOnce() -> Result<PathBuf>,
     path: &Path,
     read: impl FnMut(bool) -> Result<Vec<u8>>,
+    varlock: impl FnMut(&str) -> Result<String>,
     send: impl FnOnce(&Path) -> Result<T>,
 ) -> Result<(T, Option<String>)> {
     let text = String::from_utf8(read_prompt(path)?)?;
     if !has_pasted_word(&text) {
         return Ok((send(path)?, None));
     }
-    let (out, clipboard) = fill_pasted(&text, read)?;
+    let (out, clipboard) = fill_pasted(&text, read, varlock)?;
     Ok((with_own_text_in(&dir()?, &out, send)?, clipboard))
 }
-/// `text` with both words filled in, each read once, and the clipboard text it read, if any.
+/// `text` with its words filled in, each read once, and the clipboard text it read, if any.
 pub fn fill_pasted(
     text: &str,
     mut read: impl FnMut(bool) -> Result<Vec<u8>>,
+    mut varlock: impl FnMut(&str) -> Result<String>,
 ) -> Result<(String, Option<String>)> {
     let mut values: [Option<String>; 2] = [None, None];
+    let mut items = std::collections::BTreeMap::new();
     let (mut out, mut rest) = (String::new(), text);
-    while let Some((at, i)) = (PASTED.iter().enumerate())
-        .filter_map(|(i, (word, ..))| rest.find(word).map(|at| (at, i)))
+    while let Some((at, i)) = (PASTED.iter().map(|(word, ..)| *word))
+        .chain([VARLOCK])
+        .enumerate()
+        .filter_map(|(i, word)| rest.find(word).map(|at| (at, i)))
         .min()
     {
-        let (word, primary, what) = PASTED[i];
         out.push_str(&rest[..at]);
-        if values[i].is_none() {
-            values[i] = Some(pasted_text(read(primary), what)?);
+        rest = &rest[at..];
+        if let Some(&(word, primary, what)) = PASTED.get(i) {
+            if values[i].is_none() {
+                values[i] = Some(pasted_text(read(primary), what)?);
+            }
+            out.push_str(values[i].as_deref().unwrap_or_default());
+            rest = &rest[word.len()..];
+            continue;
         }
-        out.push_str(values[i].as_deref().unwrap_or_default());
-        rest = &rest[at + word.len()..];
+        let (item, after) = (rest[VARLOCK.len()..].split_once('}'))
+            .filter(|(item, _)| crate::varlock::valid_item(item))
+            .ok_or("validation: write ${VARLOCK:NAME} with a name of letters, digits and _; nothing sent")?;
+        if !items.contains_key(item) {
+            let value = varlock(item).map_err(|e| format!("{e}; nothing sent"))?;
+            let what = format!("varlock's {item}");
+            items.insert(item, pasted_text(Ok(value.into_bytes()), &what)?);
+        }
+        out.push_str(&items[item]);
+        rest = after;
     }
     out.push_str(rest);
     let [_, clipboard] = values;
@@ -4693,10 +4716,12 @@ fn perform(
             enter,
             text,
         } => {
-            let earlier = earlier_clipboard(cancelled);
-            let ((), clipboard) = with_own_text(text, |path| {
+            // Read just before it is replaced, as for a saved prompt below.
+            let (earlier, clipboard) = with_own_text(text, |path| {
                 with_pasted(path, cancelled, |path| {
-                    copy_prompt(path, wl_copy(in_unit()))
+                    let earlier = earlier_clipboard(cancelled);
+                    copy_prompt(path, wl_copy(in_unit()))?;
+                    Ok(earlier)
                 })
             })?;
             let clipboard = clipboard.or(earlier);
@@ -4712,10 +4737,13 @@ fn perform(
             target: Target::Focused { shift },
             enter,
         } => {
-            let earlier = earlier_clipboard(cancelled);
-            let ((), clipboard) = with_pasted(&prompts_dir()?.join(file), cancelled, |path| {
-                copy_prompt(path, wl_copy(in_unit()))
-            })?;
+            // Read just before it is replaced: varlock can take seconds.
+            let (earlier, clipboard) =
+                with_pasted(&prompts_dir()?.join(file), cancelled, |path| {
+                    let earlier = earlier_clipboard(cancelled);
+                    copy_prompt(path, wl_copy(in_unit()))?;
+                    Ok(earlier)
+                })?;
             let clipboard = clipboard.or(earlier);
             // Enter only after the application has read the clipboard and inserted it.
             paste_focused(*shift, *enter, clipboard, cancelled, tap, || {
@@ -6206,6 +6234,7 @@ mod tests {
                 || panic!("no copy of a plain prompt"),
                 &file,
                 |_| panic!("no clipboard read"),
+                |_| panic!("varlock isn't asked"),
                 |path| Ok(path.to_path_buf()),
             )
             .unwrap();
@@ -6521,6 +6550,7 @@ mod tests {
                 || Ok(own.clone()),
                 &prompt,
                 |_| Ok(copied.as_bytes().to_vec()),
+                |_| panic!("varlock isn't asked"),
                 |path| copy_prompt(path, wl_copy()),
             )
             .unwrap();
@@ -6553,6 +6583,47 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// v9 ticket 27: `${VARLOCK:NAME}` is asked for once and never expanded again; when varlock
+    /// refuses (a secret, a locked source) or the name can't be one, nothing is sent.
+    #[test]
+    fn a_prompt_takes_varlocks_public_items_and_nothing_else() {
+        let fill = |text: &str| {
+            let mut asked = Vec::new();
+            let filled = fill_pasted(
+                text,
+                |_| Ok(b"copied ${VARLOCK:TEAM}".to_vec()),
+                |item| {
+                    asked.push(item.to_owned());
+                    match item {
+                        "TEAM" => Ok("Blue ${CLIPBOARD}".into()),
+                        _ => Err("varlock: PW is a secret".into()),
+                    }
+                },
+            );
+            (filled.map(|(out, _)| out).map_err(|e| e.to_string()), asked)
+        };
+        let (out, asked) = fill("${VARLOCK:TEAM}, ${CLIPBOARD}, ${VARLOCK:TEAM}.");
+        let team = "Blue ${CLIPBOARD}";
+        assert_eq!(
+            out.unwrap(),
+            format!("{team}, copied ${{VARLOCK:TEAM}}, {team}.")
+        );
+        assert_eq!(asked, ["TEAM"]);
+        let (out, _) = fill("${VARLOCK:TEAM} ${VARLOCK:PW}");
+        assert_eq!(out.unwrap_err(), "varlock: PW is a secret; nothing sent");
+        for text in ["${VARLOCK:}", "${VARLOCK:TEAM", "${VARLOCK:*}"] {
+            let (out, asked) = fill(text);
+            assert!(
+                out.unwrap_err().contains("nothing sent") && asked.is_empty(),
+                "{text}"
+            );
+        }
+        assert!(
+            has_pasted_word("echo ${VARLOCK:TEAM}"),
+            "a command refuses it"
+        );
+    }
+
     /// v7.9 ticket 34: a prompt's `${SELECTION}` and `${CLIPBOARD}` are read through the
     /// injected `wl-paste` reader when it fires. Text is sent (each read once, never expanded
     /// again, from a file of its own deleted once sent); empty, over 20,000 characters, not
@@ -6577,6 +6648,7 @@ mod tests {
                     reads.borrow_mut().push(is_primary);
                     replies[usize::from(is_primary)].take().unwrap()
                 },
+                |_| panic!("varlock isn't asked"),
                 |path| {
                     sent = Some(fs::read_to_string(path).unwrap());
                     Ok(String::from("Prompt explain sent to claude"))

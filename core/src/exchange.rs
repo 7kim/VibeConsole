@@ -1248,6 +1248,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         sound_combos: Vec::new(), // the TSV never held them
         hard_levels: Vec::new(),  // nor hard-press levels (v7.9 ticket 32)
         passwords: Vec::new(),    // nor saved passwords (v9 ticket 01)
+        varlock_dir: None,        // nor varlock's folder (v9 ticket 27)
     })
 }
 

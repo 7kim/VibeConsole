@@ -1,6 +1,6 @@
 //! v9 ticket 01: saved passwords. The password lives in the system's own store (Secret Service,
-//! Credential Manager or Keychain, through `keyring`); the config holds its name and the
-//! windows it may be typed into. Nothing here prints a password, its keys or its length.
+//! Credential Manager or Keychain, through `keyring`), or varlock gives it (v9 ticket 27); the
+//! config holds its name and the windows it may be typed into. Nothing here prints a password, its keys or its length.
 use crate::Result;
 use crate::actions::{Action, Step};
 use crate::config::place::{at, clash};
@@ -41,15 +41,23 @@ impl std::fmt::Debug for Secret {
 }
 
 /// A saved password as the config holds it: its name and the apps (desktop IDs) whose
-/// windows it may be typed into.
+/// windows it may be typed into. With `varlock` (v9 ticket 27) it isn't in the store: varlock
+/// gives the item of that name at each press.
 #[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedPassword {
     pub name: String,
     pub apps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub varlock: Option<String>,
 }
 pub fn validate(passwords: &[SavedPassword]) -> Result<()> {
-    for (i, SavedPassword { name, apps }) in passwords.iter().enumerate() {
+    for (i, password) in passwords.iter().enumerate() {
+        let SavedPassword {
+            name,
+            apps,
+            varlock,
+        } = password;
         let field = format!("[{i}].name");
         if !mappings::simple_name(name) {
             let what = "a saved password's name is letters, digits, ., - and _";
@@ -66,6 +74,10 @@ pub fn validate(passwords: &[SavedPassword]) -> Result<()> {
         if let Some(bad) = apps.iter().position(|a| !mappings::valid_app_id(a)) {
             let what = format!("saved password {name}: invalid app ID {:?}", apps[bad]);
             return Err(at(format!("[{i}].apps[{bad}]"))(what));
+        }
+        if (varlock.as_ref()).is_some_and(|item| !crate::varlock::valid_item(item)) {
+            let what = format!("saved password {name}: a varlock item is letters, digits and _");
+            return Err(at(format!("[{i}].varlock"))(what));
         }
     }
     Ok(())
@@ -166,6 +178,32 @@ pub fn write(store: &dyn Store, name: &str, secret: &Secret) -> Result<()> {
     }
     store.set(&key(name), &secret.0)
 }
+/// v9 ticket 27: what the store holds for a password varlock gives: the item the PIN's owner
+/// chose. Forgetting the PIN takes it too, so an old entry put back by Undo types nothing. The
+/// new line keeps it from ever being typed itself.
+fn choice(item: &str) -> String {
+    format!("varlock\n{item}")
+}
+/// Whether an item was ever chosen here ("used"), and whether the PIN was forgotten since
+/// ("proof"). Kept for good, so deleting the password first changes nothing.
+const VARLOCK: &str = "varlock";
+pub fn choose_item(store: &dyn Store, name: &str, item: &str) -> Result<()> {
+    if store.get(VARLOCK)?.is_none() {
+        store.set(VARLOCK, "used")?;
+    }
+    write(store, name, &Secret(choice(item)))
+}
+pub fn item_chosen(store: &dyn Store, name: &str, item: &str) -> Result<()> {
+    match store.get(&key(name))? {
+        Some(saved) if saved == choice(item) => Ok(()),
+        _ => Err(format!("{STAGE}: {name}'s varlock item {item} isn't confirmed with your PIN; choose it again in 8 System › Saved passwords").into()),
+    }
+}
+/// Whether a new varlock item must be shown to be the user's own by typing it: a PIN was
+/// forgotten, and varlock, unlike the store, still has every password.
+pub fn items_need_proof(store: &dyn Store) -> Result<bool> {
+    Ok(store.get(VARLOCK)?.is_some_and(|v| v != "used"))
+}
 pub fn forget(store: &dyn Store, name: &str) -> Result<()> {
     store.delete(&key(name))?;
     let mut names = names(store)?;
@@ -177,6 +215,9 @@ pub fn forget(store: &dyn Store, name: &str) -> Result<()> {
 /// Every password ever written, then the PIN: a refusal halfway keeps the PIN in front of
 /// the rest.
 pub fn forget_all(store: &dyn Store) -> Result<()> {
+    if store.get(VARLOCK)?.is_some() {
+        store.set(VARLOCK, "proof")?; // first: a refusal halfway must not lose it
+    }
     for name in names(store)? {
         store.delete(&key(&name))?;
     }
@@ -924,6 +965,7 @@ mod tests {
         SavedPassword {
             name: "login".into(),
             apps: vec!["org.gnome.Ptyxis.desktop".into()],
+            varlock: None,
         }
     }
     /// A config folder with the password spelled in the mappings (through a saved step

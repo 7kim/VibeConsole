@@ -30,6 +30,7 @@ stages! {
     KeyboardOutput "keyboard output",
     Process "process",
     PasswordStore "password store",
+    Varlock "varlock",
     Crash "crash",
     // The keyboard Learn reads.
     Input "input",
