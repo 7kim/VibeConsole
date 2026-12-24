@@ -788,3 +788,39 @@ fn a_finished_agent_stops_asking_before_tmux_answers() {
     assert_eq!(crate::status::read(&names[0]), Idle);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// v9 ticket 13: an old report counts while tmux says the agent's window is there, and is
+/// unknown once tmux says it is gone, or can't say.
+#[test]
+fn an_old_report_counts_only_while_tmux_confirms_the_agent() {
+    let agents = [("a", NeedsInput), ("b", Idle)];
+    let (dir, mut ui, _midi, clock, tmux) = tmux_agents("old-agents", &agents);
+    let names = ["a", "b"].map(|w| format!("old-agents-{w}"));
+    tmux.windows.lock().unwrap().extend(names.clone());
+    for name in &names {
+        let file = (crate::status::state_dir().unwrap()).join(format!("agent-{name}"));
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        (std::fs::File::options().append(true).open(file).unwrap())
+            .set_modified(hour_ago)
+            .unwrap();
+    }
+    let shown = |ui: &Terminal| [0, 1].map(|agent: usize| ui.agent_states[agent].2);
+    tmux.ask(&mut ui);
+    assert_eq!(shown(&ui), [NeedsInput, Idle], "tmux wasn't heard yet");
+    tmux.answer(&mut ui);
+    assert_eq!(shown(&ui), [NeedsInput, Idle], "both windows are there");
+    // The idle one's window goes: nothing clears it, nothing confirms it.
+    tmux.windows.lock().unwrap().truncate(1);
+    clock.advance(Duration::from_secs(10)); // idle ones are asked about less often
+    tmux.answer(&mut ui);
+    tmux.answer(&mut ui);
+    assert_eq!(shown(&ui), [NeedsInput, AgentState::StatusUnknown]);
+    // tmux stops answering: one slow answer changes nothing, ten seconds of silence do.
+    clock.advance(Duration::from_secs(2));
+    ui.refresh_agent_states();
+    assert_eq!(shown(&ui)[0], NeedsInput);
+    clock.advance(Duration::from_secs(10));
+    ui.refresh_agent_states();
+    assert_eq!(shown(&ui), [AgentState::StatusUnknown; 2]);
+    std::fs::remove_dir_all(dir).unwrap();
+}

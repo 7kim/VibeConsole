@@ -310,6 +310,7 @@ pub(super) struct Settings {
     tmux_app: Option<String>,
     dictation: Dictation,
     passwords: Vec<crate::passwords::SavedPassword>,
+    stale_after_minutes: u16,
 }
 fn upgrade_settings(map: &mut Object, version: u64) -> Result<()> {
     for (added, key, before) in [
@@ -320,6 +321,7 @@ fn upgrade_settings(map: &mut Object, version: u64) -> Result<()> {
         // v7.9 ticket 315: older files start once more after the update, to show its notice.
         (8, "seen_xbox_lock", json!(false)),
         (9, "passwords", json!([])),
+        (10, "stale_after_minutes", json!(30)),
     ] {
         if version < added {
             map.insert(key.into(), before);
@@ -344,6 +346,7 @@ impl Settings {
             tmux_app: config.tmux_app.clone(),
             dictation: config.dictation,
             passwords: config.passwords.clone(),
+            stale_after_minutes: config.stale_after_minutes,
         }
     }
     fn apply(self, config: &mut Config, version: u64) -> Result<()> {
@@ -367,6 +370,10 @@ impl Settings {
             return Err(field("dictation", what));
         }
         check("passwords", crate::passwords::validate(&self.passwords))?;
+        if !mappings::STALE_MINUTES.contains(&self.stale_after_minutes) {
+            return Err(field("stale_after_minutes", "must be 1 to 1440"));
+        }
+        config.stale_after_minutes = self.stale_after_minutes;
         let look = &mut config.look;
         // Lenient as in ticket 149: a theme or view this build doesn't know loads as its default
         // and says so, so a file from a newer build still opens.

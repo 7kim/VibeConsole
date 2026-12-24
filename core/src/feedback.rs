@@ -724,6 +724,10 @@ enum Notice {
     Status(String),
     Failed(String),
 }
+/// v9 ticket 13 (ADR 0008): only a controller whose program was read and checked gives one,
+/// so status lights can't be written to a program VibeConsole doesn't know. The worker holds
+/// everything else back until its own check passed.
+pub struct Verified(());
 pub struct Controller {
     work: Arc<(Mutex<Work>, Condvar)>,
     worker: Option<thread::JoinHandle<std::result::Result<String, String>>>,
@@ -1052,14 +1056,25 @@ impl Controller {
         }
         self.send(settings)
     }
-    /// Status lights replace the program's feedback while Some; None writes it back.
-    pub fn light(&mut self, lights: Option<Settings>) -> Result<()> {
-        if lights == self.lights {
+    /// The proof [`Self::light`] asks for, once the program was read and checked.
+    pub fn verified(&self) -> Option<Verified> {
+        self.baseline.map(|_| Verified(()))
+    }
+    /// Status lights replace the program's feedback.
+    pub fn light(&mut self, _: &Verified, lights: Settings) -> Result<()> {
+        if self.lights == Some(lights) {
             return Ok(());
         }
-        let settings = lights.unwrap_or(self.feedback).validate()?;
-        self.lights = lights;
+        let settings = lights.validate()?;
+        self.lights = Some(lights);
         self.send(settings)
+    }
+    /// The program's own feedback back in place of status lights; nothing is written without.
+    pub fn unlight(&mut self) -> Result<()> {
+        if self.lights.take().is_none() {
+            return Ok(());
+        }
+        self.send(self.feedback.validate()?)
     }
     fn send(&mut self, settings: Settings) -> Result<()> {
         let (lock, wake) = &*self.work;
@@ -1429,14 +1444,18 @@ mod tests {
             tempo: Some(240),
             arp: Some(true),
         };
-        controller.light(Some(busy)).unwrap();
+        while controller.verified().is_none() {
+            controller.poll().unwrap();
+        }
+        let verified = controller.verified().unwrap();
+        controller.light(&verified, busy).unwrap();
         wait((1, 240, true));
         controller.set(octave(2)).unwrap(); // a pad press while lit: held back
         thread::sleep(Duration::from_millis(50));
         assert_eq!(fields(), (1, 240, true));
-        controller.light(None).unwrap(); // all agents idle: the pad's feedback comes back
+        controller.unlight().unwrap(); // all agents idle: the pad's feedback comes back
         wait((2, 120, false));
-        controller.light(Some(busy)).unwrap();
+        controller.light(&verified, busy).unwrap();
         wait((1, 240, true));
         controller.finish().unwrap(); // pause/program change/exit
         assert_eq!(*ram.lock().unwrap(), payload());

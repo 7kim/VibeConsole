@@ -502,7 +502,7 @@ impl Terminal {
         }
         // Status lights end with the output: the program's feedback goes back on the controller.
         if let Some(controller) = &mut self.controller {
-            first = first.and(controller.light(None));
+            first = first.and(controller.unlight());
         }
         #[cfg(test)]
         if self

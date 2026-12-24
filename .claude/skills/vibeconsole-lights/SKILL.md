@@ -16,6 +16,8 @@ One agent state, up to four devices. Patterns live in 3 Agents › Status light 
 
 RGB effects (`lights.json`, words like `static #ff8800`): off, static, breath (one colour; Razer also two colours or random; the G502 logo also period, waveform, intensity), reactive (keyboard, speed 1–4), wave (Razer, direction 1–2), spectrum. A colour is a name (blue, orange, red, green, purple, white) or the user's own, typed as Red, Green and Blue (each 0–255) or as a hex code `#rrggbb`; it is saved as `#rrggbb`. The shared list offers only effects every switched-on light shows (with the G502 on: off, static, breath, spectrum); an effect a light lacks is named and never written.
 
+A key a pad or button holds for 0.3 s also shows on every switched-on light except the Akai, until it is let go: its own key on the Razer keyboard, a white (or blue) light elsewhere, full brightness on the Xbox button. An agent that waits for the user keeps the lights that have one colour. Not a fault, and nothing to set.
+
 ## Designing a pattern
 
 - `needs-input` and `needs-decision` should be the loudest (fast blink, rumble for a decision); `thinking` a slow breathe; `idle` off; `finished` a short steady light.

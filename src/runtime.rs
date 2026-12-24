@@ -1716,10 +1716,7 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
             ));
             // v7.8 ticket 71: Orca is asked only when an agent is hosted there.
             if let Ok(config) = crate::mappings::load_config(&crate::mappings::config_path()?)
-                && config
-                    .agents
-                    .iter()
-                    .any(|a| a.host == crate::mappings::Host::Orca)
+                && config.agents.iter().any(|a| a.host.backend().workspaces)
             {
                 out.extend(orca_doctor(
                     &config,
@@ -1892,7 +1889,7 @@ fn orca_doctor(
     config
         .agents
         .iter()
-        .filter(|a| a.host == crate::mappings::Host::Orca)
+        .filter(|a| a.host.backend().workspaces)
         .map(|agent| {
             let kind = &agent.launch;
             let why = match places.get(&agent.name) {

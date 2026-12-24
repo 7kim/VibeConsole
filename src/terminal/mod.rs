@@ -1,3 +1,4 @@
+mod agent_state;
 mod change_input;
 mod crash;
 mod dictation;
@@ -11,6 +12,7 @@ mod refresh;
 mod remove_many;
 mod run_mode;
 mod screen_lock;
+mod show_lights;
 #[cfg(test)]
 pub(crate) use screen_lock::LockSources;
 pub(crate) use screen_lock::{screen_lock_asking, screen_lock_line, screen_lock_now};
@@ -535,6 +537,10 @@ trait Host {
         let answer = orca_workspace_answer(self.run(args));
         Box::new(move || answer)
     }
+    /// v9 ticket 13: `agent`'s state in words; the session answers with what it shows.
+    fn agent_words(&self, agent: &mappings::Agent) -> String {
+        agent_state(agent).label().into()
+    }
     /// v7 ticket 130: whether VibeConsole's Xbox light rule is installed.
     fn light_rule(&self) -> bool {
         false
@@ -918,6 +924,10 @@ struct Terminal {
     screen_lock: screen_lock::ScreenLock,
     /// (agent, tmux window, state), refreshed every `STATUS_EVERY`.
     agent_states: Vec<(String, String, AgentState)>,
+    /// v9 ticket 13: how old the last report of each agent or outside folder is whose state
+    /// is unknown because of it, and the limit (`Config::stale_after_minutes`).
+    report_ages: BTreeMap<String, Duration>,
+    stale_after: Duration,
     /// v7.9 tickets 151, 153: each app-server agent's last turn (duration, thread tokens,
     /// failed) as Live shows it, "cx: last turn 2.1 s · thread 9025 tokens"; refreshed with
     /// the states.
@@ -936,6 +946,8 @@ struct Terminal {
     /// v7.7 ticket 212: the busy state the RGB lights show and when it began: in-step frames
     /// count their cycle from then.
     rgb_step: (Option<usize>, Instant),
+    /// v9 ticket 13: the keys held now, each since when.
+    held_since: BTreeMap<vibeconsole_core::key::Key, Instant>,
     /// v7.7 ticket 225: the pointer stick is off centre, so the wait for a key is short.
     pointer_moving: bool,
     /// v7.7 ticket 204: why output was last paused (a key, a click, an event; never prompt text).
@@ -2465,12 +2477,15 @@ impl Terminal {
             xbox_status: Vec::new(),
             probe: None,
             agent_states: Vec::new(),
+            report_ages: BTreeMap::new(),
+            stale_after: Duration::from_secs(30 * 60),
             turn_notes: Vec::new(),
             knob_lines: Default::default(),
             overtaken_knob_lines: Default::default(),
             reopening_said: false,
             lights: Lights::default(),
             rgb_step: (None, Instant::now()),
+            held_since: BTreeMap::new(),
             pointer_moving: false,
             pause_cause: None,
             run_state_file: None,
@@ -2871,16 +2886,9 @@ impl Terminal {
                     .get(index)
                     .cloned()
                     .unwrap_or((mappings::Host::Tmux, None));
-                let place = self.orca_places.get(name);
-                let orca = place.and_then(OrcaPlace::live).map(|(session, _)| session);
-                let state = match place {
-                    Some(OrcaPlace::NotRunning) => AgentState::NotRunning,
-                    Some(OrcaPlace::OtherFolder(_)) => AgentState::OtherFolder,
-                    Some(OrcaPlace::Ended) => AgentState::SessionEnded,
-                    Some(OrcaPlace::Live(session, _)) => session.state,
-                    _ if host == mappings::Host::Orca => AgentState::StatusUnknown,
-                    _ => *state,
-                };
+                let orca = (self.orca_places.get(name).and_then(OrcaPlace::live))
+                    .map(|(session, _)| session);
+                let state = *state;
                 AgentRow {
                     name: name.clone(),
                     project: orca.map_or_else(|| project(&folder), |s| s.project.clone()),
@@ -2889,7 +2897,7 @@ impl Terminal {
                     workspace: orca.map(|s| s.workspace.clone()),
                     state,
                     host: Some(host),
-                    wait: waiting(name, state),
+                    wait: waiting(name, state).or(self.report_ages.get(name).copied()),
                     hour: hour(name),
                     context: numbers_seen(name),
                     in_state: in_state(name, state),
@@ -2910,7 +2918,7 @@ impl Terminal {
                     workspace: None,
                     state: *state,
                     host: None,
-                    wait: waiting(&key, *state),
+                    wait: waiting(&key, *state).or(self.report_ages.get(source).copied()),
                     hour: hour(&key),
                     context: numbers_seen(source),
                     in_state: in_state(&key, *state),
@@ -3277,7 +3285,7 @@ impl Terminal {
             let since = self.agent_since.entry(name.clone()).or_insert((state, now));
             if since.0 != state {
                 // v7.7 ticket 164: needs you → anything else is an answer, with its wait.
-                if since.0.asks() {
+                if since.0.asks() && state != AgentState::StatusUnknown {
                     let wait = now.saturating_duration_since(since.1).as_secs();
                     self.usage_pending.add("answered", &wait.to_string(), 1);
                 }
@@ -4199,7 +4207,7 @@ impl Terminal {
                     };
                     let state = (self.agent_states.iter())
                         .find(|(name, _, _)| *name == agent.name)
-                        .map_or(AgentState::Idle, |(_, _, state)| *state);
+                        .map_or(AgentState::StatusUnknown, |(_, _, state)| *state);
                     let directory = config.agent_directory(agent).ok().flatten();
                     let mark = self
                         .orca_check
@@ -4227,7 +4235,7 @@ impl Terminal {
                         format!(
                             "{} · {host} · {folder}{mark} · {}",
                             agent.name,
-                            state.label()
+                            self.state_text(&agent.name, state)
                         ),
                         Some(AGENT + index),
                     ));
@@ -5266,6 +5274,7 @@ impl Terminal {
         }
         self.unknown_follows = unknown;
         self.hard_level = config.hard_level(); // v7.9 ticket 32
+        self.stale_after = Duration::from_secs(60 * u64::from(config.stale_after_minutes));
         // Settings -> Xbox tuning applies within a status refresh; a stick mode change is a
         // transition (v7 ticket 75).
         // v7.8 ticket 23: so is a new layer 2 button (layer 1 again, held keys released).
@@ -5312,9 +5321,9 @@ impl Terminal {
         self.lights.set_patterns(config.light_patterns);
         // v7 ticket 59: an Orca-hosted agent's sessions light its own octave light; the
         // rest light by folder.
-        let has_orca = config.agents.iter().any(|a| a.host == mappings::Host::Orca);
+        let has_orca = config.agents.iter().any(|a| a.host.backend().workspaces);
         let mut sessions = if config.status_lights || has_orca {
-            crate::status::sessions()
+            crate::status::sessions(self.stale_after)
         } else {
             Vec::new()
         };
@@ -5336,7 +5345,7 @@ impl Terminal {
             let orca = config
                 .agents
                 .iter()
-                .filter(|a| a.host == mappings::Host::Orca)
+                .filter(|a| a.host.backend().workspaces)
                 .filter_map(|a| {
                     let folder = config.agent_directory(a).ok()??;
                     // v9 ticket 102: one that names its session takes no other's state.
@@ -5399,7 +5408,7 @@ impl Terminal {
             .agents
             .iter()
             .map(|a| {
-                let folder = if a.host == mappings::Host::Orca {
+                let folder = if a.host.backend().workspaces {
                     self.orca_places
                         .get(&a.name)
                         .and_then(OrcaPlace::live)
@@ -5420,7 +5429,7 @@ impl Terminal {
         }
         let state_dir = crate::status::state_dir().ok();
         self.turn_notes = (config.agents.iter())
-            .filter(|a| a.host == mappings::Host::AppServer)
+            .filter(|a| a.host.backend().threads)
             .flat_map(|a| {
                 let notes = (state_dir.as_deref())
                     .map(|d| crate::app_server::turn_notes(d, &a.name))
@@ -5428,7 +5437,7 @@ impl Terminal {
                 notes.into_iter().map(|n| format!("{}: {n}", a.name))
             })
             .collect();
-        let app_server = (config.agents.iter()).filter(|a| a.host == mappings::Host::AppServer);
+        let app_server = (config.agents.iter()).filter(|a| a.host.backend().threads);
         if let Some(note) = app_server
             .clone()
             .next()
@@ -5448,8 +5457,7 @@ impl Terminal {
             })
             .collect();
         self.follow_tmux_agents();
-        // After the tmux checks: a hosted agent has no tmux window to clear it by.
-        self.apply_orca_places(&hosted);
+        self.settle_agents(&hosted); // v9 ticket 13: after the tmux checks
         self.track_agents(Instant::now()); // v7.7 ticket 161
         if self.usage_at.elapsed() >= Duration::from_secs(30) {
             self.flush_usage(); // v7.7 ticket 164
@@ -5546,24 +5554,6 @@ impl Terminal {
                 "Orca: the session chosen for {agent} has ended; choose another in 3 Agents"
             ),
             _ => format!("Orca: no unique live pane for {agent}"),
-        }
-    }
-    /// Orca agents take their light state from their place, else from the hooks.
-    fn apply_orca_places(&mut self, hosted: &[(String, AgentState)]) {
-        for (name, _, state) in &mut self.agent_states {
-            match self.orca_places.get(name) {
-                Some(OrcaPlace::NotRunning | OrcaPlace::OtherFolder(_) | OrcaPlace::Ended) => {
-                    *state = AgentState::Idle
-                }
-                Some(OrcaPlace::Live(live, _)) if live.state != AgentState::StatusUnknown => {
-                    *state = live.state;
-                }
-                _ => {
-                    if let Some((_, hosted)) = hosted.iter().find(|(n, _)| n == name) {
-                        *state = *hosted;
-                    }
-                }
-            }
         }
     }
     /// v7 tickets 11 and 86: rumble as a source newly enters a state whose Xbox pattern
@@ -5738,8 +5728,12 @@ impl Terminal {
         let wanted = self.wanted_lights();
         match &mut self.controller {
             // No writes before the controller's snapshot is validated.
-            Some(controller) if controller.baseline.is_some() => controller.light(wanted),
-            _ => Ok(()),
+            Some(controller) => match (wanted, controller.verified()) {
+                (Some(lights), Some(verified)) => controller.light(&verified, lights),
+                (None, _) => controller.unlight(),
+                (Some(_), None) => Ok(()),
+            },
+            None => Ok(()),
         }
     }
     fn dialed(&mut self, dialed: crate::motion::Dialed) {
@@ -5782,6 +5776,9 @@ impl Terminal {
                     Some(AgentState::Thinking) => Some("is working"),
                     Some(AgentState::NeedsInput | AgentState::NeedsDecision) => {
                         Some("is asking you something")
+                    }
+                    Some(AgentState::NotRunning | AgentState::SessionEnded) => {
+                        Some("isn't running")
                     }
                     _ => Some("has no known state"),
                 };
@@ -6663,7 +6660,7 @@ impl Terminal {
             .iter()
             .find(|a| a.name == agent)
             .ok_or("selected agent is unavailable")?;
-        if target.host == mappings::Host::Herdr {
+        if target.host.backend().named {
             return Err("this action is unavailable on herdr".into());
         }
         if config.flow_shortcut.is_empty() {
@@ -7911,7 +7908,7 @@ impl Terminal {
                     // Review of ticket 268: by the agent's host, so an old tmux session of the
                     // same name never stands in for an Orca agent's.
                     let orca = (config.agents.iter())
-                        .any(|a| a.name == *agent && a.host == mappings::Host::Orca);
+                        .any(|a| a.name == *agent && a.host.backend().workspaces);
                     let session = state.as_deref().and_then(|d| match orca {
                         true => {
                             let (pane, _) = self.orca_places.get(agent)?.live()?;
@@ -8093,248 +8090,6 @@ impl Terminal {
         );
         if self.button_light.is_some() {
             self.button_light_failed = false; // ticket 228: it works again
-        }
-    }
-    /// The Xbox button light (v7 tickets 64 and 86): paused shows paused; running shows the
-    /// most urgent busy agent state's Xbox pattern, or the plain running light when nothing is
-    /// busy or its switches are off. A failed write gives the light up (restoring what it
-    /// can) and says why.
-    fn show_button_light(&mut self) {
-        let ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        self.show_button_light_at(ms);
-    }
-    /// `ms` drives the tempo patterns (v7 ticket 134), which VibeConsole switches itself.
-    fn show_button_light_at(&mut self, ms: u64) {
-        use crate::gamepad::Light;
-        let states = self.device_states(1); // v7.8 ticket 28
-        let pattern = self
-            .device_lights
-            .as_ref()
-            .filter(|p| p.on[1])
-            .and_then(|p| crate::status::xbox_light(&states, p));
-        let light = match pattern {
-            _ if !(self.output.is_some() && !self.suspended) => Light::Paused,
-            Some((pattern, brightness)) => Light::Agent(
-                crate::status::at_tempo(pattern, ms, self.lights.patterns()),
-                brightness,
-            ),
-            None => Light::Running,
-        };
-        if !self.device_lights.as_ref().is_some_and(|p| p.on[1]) {
-            self.button_light_failed = false; // ticket 228: switched off is never a problem
-        }
-        let result = self.button_light.as_mut().map(|l| l.show(light));
-        if let Some(Err(error)) = result {
-            self.button_light = None;
-            self.button_light_failed = true; // ticket 228: for System
-            self.notice = error.to_string();
-        }
-    }
-    /// v7 ticket 113: the keyboard LED shows the most urgent busy agent state's pattern while
-    /// output runs and the keyboard switch is on; otherwise (paused, nothing busy, switched
-    /// off) it shows what it showed before. A failure gives the LED up and says why.
-    fn show_lock_light(&mut self) {
-        let states = self.device_states(2); // v7.8 ticket 28
-        let pattern = self
-            .device_lights
-            .as_ref()
-            .filter(|p| p.keyboard_on)
-            .and_then(|p| crate::status::keyboard_light(&states, p));
-        let running = self.output.is_some() && !self.suspended;
-        let Some(light) = pattern.filter(|_| running) else {
-            if let Some(lights) = &mut self.lock_lights {
-                lights.restore();
-            }
-            return;
-        };
-        // v7 ticket 128: a new choice of lights puts the old ones back and opens the new.
-        let chosen = self
-            .device_lights
-            .as_ref()
-            .map_or([false; 4], |p| p.keyboard_leds);
-        if chosen != self.lock_choice {
-            self.lock_lights = None;
-            self.lock_failed = false;
-            self.macro_missing = false;
-            self.lock_choice = chosen;
-        }
-        if self.lock_lights.is_none() && !self.lock_failed {
-            let razer = std::path::Path::new(crate::keyboard::RAZER);
-            match crate::keyboard::LockLights::open_with(chosen, razer) {
-                Ok(lights) => {
-                    if !lights.missing.is_empty() {
-                        self.notice = lights.missing.join("; ");
-                    }
-                    self.macro_missing = macro_missing(chosen, &lights.missing);
-                    self.lock_lights = Some(lights);
-                }
-                Err(error) => {
-                    self.lock_failed = true;
-                    self.macro_missing = macro_missing(chosen, &[error.to_string()]);
-                    self.notice = error.to_string();
-                }
-            }
-        }
-        let ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        let shown = self
-            .lock_lights
-            .as_mut()
-            .map(|l| l.show(crate::status::light_on(light, ms)));
-        if let Some(Err(error)) = shown {
-            self.lock_lights = None; // dropping it restores what it can
-            self.notice = format!("Keyboard light: {error}; given up");
-        }
-    }
-    /// v7 ticket 128: while running, a Razer keyboard's RGB shows the most urgent agent
-    /// state's effect; idle, paused or switched off, its resting effect goes back. A missing
-    /// driver is named once, and asked again only after RGB is switched off and on.
-    /// v7.7 ticket 189: the Razer speakers and mousepad the same, each with its own effects.
-    fn show_rgb(&mut self) {
-        self.show_rgb_at(Instant::now());
-    }
-    /// v7.7 ticket 212: `now` drives the in-step frames (tests pass a clock). With Keep
-    /// effects in step on, breath and spectrum are written as static frames from one clock to
-    /// every Razer device, counted from when the state began; a device whose frame takes
-    /// longer than a frame's time is named, never assumed in step.
-    fn show_rgb_at(&mut self, now: Instant) {
-        use crate::keyboard::RgbKeyboards;
-        let states = self.alert_states();
-        let states = states.iter().map(|(_, s)| *s).collect::<Vec<_>>();
-        let running = self.output.is_some() && !self.suspended;
-        let lights = self.device_lights.clone();
-        let busy = crate::status::busy_index(&states).filter(|_| running);
-        if busy != self.rgb_step.0 {
-            self.rgb_step = (busy, now);
-        }
-        let in_step = lights.as_ref().is_some_and(|p| p.rgb_in_step);
-        // v7.7 ticket 239: with the G502 in step, the cycle starts when logirgb finished its
-        // set (the mouse's own start); until then the first frame holds, for at most 1 s.
-        let mouse_waits = in_step
-            && busy.is_some()
-            && lights.as_ref().is_some_and(|p| p.rgb_devices[3].on)
-            && !self.mouse.as_ref().is_some_and(|m| m.unavailable());
-        let began = self.rgb_step.1;
-        let origin = match (self.mouse.as_ref()).and_then(|m| m.shown_since()) {
-            Some(at) if mouse_waits && at >= began => Some(at),
-            _ if mouse_waits && now.saturating_duration_since(began) < Duration::from_secs(1) => {
-                None
-            }
-            _ => Some(began),
-        };
-        let ms = origin.map_or(0, |o| now.saturating_duration_since(o).as_millis());
-        let period = lights
-            .as_ref()
-            .map_or(crate::status::STEP_PERIOD_MS, |p| p.rgb_step_period);
-        let step = |effect: Option<crate::status::Rgb>| {
-            effect.map(|e| {
-                (in_step)
-                    .then(|| crate::status::rgb_frame(e, ms, period))
-                    .flatten()
-                    .unwrap_or(e)
-            })
-        };
-        let framed = |effect: Option<crate::status::Rgb>| {
-            in_step && effect.is_some_and(|e| crate::status::rgb_frame(e, 0, period).is_some())
-        };
-        // v7.7 ticket 199: each device shows its own set, else the shared one.
-        let keyboard = lights.as_ref().filter(|p| p.rgb_devices[0].on);
-        // v7.8 ticket 28: each RGB device its own agent's states (FOLLOWERS 3–6).
-        let followed = (3..7).map(|d| self.device_states(d)).collect::<Vec<_>>();
-        let states = &followed[0];
-        let frame = keyboard.is_some_and(|p| framed(crate::status::rgb_for(states, &p.rgb_set(0))));
-        let (open, began) = (self.rgb.is_some(), Instant::now());
-        drive_rgb(
-            (&mut self.rgb, &mut self.rgb_failed, &mut self.notice),
-            keyboard.is_some(),
-            // v7.7 ticket 188: idle while running is wanted too, for the resting effect.
-            keyboard.filter(|_| running).map(|p| {
-                let set = p.rgb_set(0);
-                // v7.7 ticket 209: the most urgent state's own brightness.
-                let level = crate::status::busy_index(states).map_or(0, |i| p.rgb_brightness[i]);
-                (step(crate::status::rgb_for(states, &set)), level, set.rest)
-            }),
-            keyboard.map(|p| p.rgb_set(0).rest),
-            |rest| RgbKeyboards::open(std::path::Path::new(crate::keyboard::RAZER), rest),
-            "RGB keyboard",
-        );
-        slow_frame(
-            &mut self.notice,
-            open && frame && running,
-            began,
-            "RGB keyboard",
-        );
-        let speaker_failed = self.accessories_failed[0];
-        for (i, (_, label, model)) in crate::status::ACCESSORIES.iter().enumerate() {
-            let accessory = lights
-                .as_ref()
-                .filter(|p| p.rgb_devices[1 + i].on)
-                .map(|p| p.rgb_set(1 + i));
-            let states = &followed[1 + i];
-            let frame = accessory.is_some_and(|set| framed(crate::status::rgb_for(states, &set)));
-            let (open, began) = (self.accessories[i].is_some(), Instant::now());
-            drive_rgb(
-                (
-                    &mut self.accessories[i],
-                    &mut self.accessories_failed[i],
-                    &mut self.notice,
-                ),
-                accessory.is_some(),
-                // Brightness is left alone on accessories (RgbKeyboards::open_accessory).
-                accessory
-                    .filter(|_| running && (i != 0 || open))
-                    .map(|set| (step(crate::status::rgb_for(states, &set)), 255, set.rest)),
-                accessory.map(|set| set.rest),
-                |rest| {
-                    let driver = std::path::Path::new(crate::keyboard::RAZER_ACCESSORY);
-                    RgbKeyboards::open_accessory(driver, rest, label, model)
-                },
-                label,
-            );
-            slow_frame(&mut self.notice, open && frame && running, began, label);
-        }
-        let cleared = !self.speakers_on() && self.speakers_unavailable.take().is_some();
-        if speaker_failed != self.accessories_failed[0] || cleared {
-            self.refresh_speaker_problem();
-        }
-        self.show_mouse(&followed[3], running);
-    }
-    /// v7.7 ticket 190: while running, the G502 logo shows the most urgent state's effect as
-    /// a logirgb preview; idle, paused or switched off, the mouse's own stored lighting goes
-    /// back. A missing logirgb is named once, and asked again after the switch goes off and on.
-    /// Ticket 191: logirgb runs on the worker's thread; this only hands over the latest want.
-    fn show_mouse(&mut self, states: &[AgentState], running: bool) {
-        use crate::keyboard::MouseWant;
-        let switched = self.device_lights.as_ref().filter(|p| p.rgb_devices[3].on);
-        let want = match switched {
-            None => MouseWant::Off,
-            Some(p) => (crate::status::rgb_for(states, &p.rgb_set(3)))
-                .filter(|_| running)
-                // v7.7 ticket 212: in step, the period the Razer frames use.
-                .map(|e| match p.rgb_in_step {
-                    true => crate::status::in_step_mouse(e, p.rgb_step_period),
-                    false => e,
-                })
-                .map_or(MouseWant::Rest, MouseWant::Show),
-        };
-        if self.mouse.is_none() && matches!(want, MouseWant::Show(_)) {
-            #[cfg(not(test))]
-            let runner = crate::keyboard::logirgb_runner;
-            // Tests never start the real logirgb; they put a fake one in `mouse`.
-            #[cfg(test)]
-            let runner = || -> crate::gamepad::Runner {
-                Box::new(|_: &[&str]| Err("logirgb: not run in tests".into()))
-            };
-            self.mouse = Some(crate::keyboard::MouseWorker::start(runner));
-        }
-        if let Some(mouse) = &mut self.mouse {
-            mouse.want(want);
-            if let Some(notice) = mouse.notices().pop() {
-                self.notice = notice;
-            }
         }
     }
     /// v7 ticket 40: Run with no verified MIDI program (none connected, or not detected yet)
@@ -9329,7 +9084,7 @@ impl Terminal {
                     .agent_places
                     .get(i)
                     .map_or(mappings::Host::Tmux, |p| p.0);
-                (state.asks() && matches!(host, mappings::Host::Tmux | mappings::Host::Orca))
+                (state.asks() && host.backend().answers)
                     .then(|| (name.clone(), window.clone(), *state, host))
             })
             .collect::<Vec<_>>();
@@ -9345,14 +9100,17 @@ impl Terminal {
     /// v7.9 ticket 263: the agents waiting where answer mode can't reach them, by host, e.g.
     /// "answering is unavailable on herdr (a, b) and app-server (c)"; None when none waits.
     fn waiting_elsewhere(&self) -> Option<String> {
-        let hosts = [mappings::Host::Herdr, mappings::Host::AppServer].map(|host| {
+        let elsewhere = mappings::Host::ALL
+            .into_iter()
+            .filter(|h| !h.backend().answers);
+        let hosts = elsewhere.map(|host| {
             let names = (self.agent_states.iter().zip(&self.agent_places))
                 .filter(|((_, _, state), (h, _))| *h == host && state.asks())
                 .map(|((name, ..), _)| name.as_str())
                 .collect::<Vec<_>>();
             (!names.is_empty()).then(|| format!("{} ({})", host.text(), names.join(", ")))
         });
-        let hosts = hosts.into_iter().flatten().collect::<Vec<_>>();
+        let hosts = hosts.flatten().collect::<Vec<_>>();
         (!hosts.is_empty()).then(|| format!("answering is unavailable on {}", hosts.join(" and ")))
     }
     /// v7.9 ticket 36: Answer the waiting agent: the one that needs the user most, or while
@@ -11056,9 +10814,7 @@ impl Terminal {
         }
         self.quit_holds();
         self.move_pointer();
-        self.show_button_light();
-        self.show_lock_light();
-        self.show_rgb();
+        self.show_lights();
         if let Some(action) = self.guide.tick(self.clock.now())
             && let Err(error) = self.guide_action(action)
         {
@@ -12076,9 +11832,7 @@ impl Devices for Terminal {
                 self.rumble_since(&before);
             }
             // At once, not at the next tick: the step's light, or the agents' again.
-            self.show_button_light();
-            self.show_lock_light();
-            self.show_rgb();
+            self.show_lights();
             if let Err(error) = self.status_lights() {
                 self.pause(PauseCause::LightsFailed)?;
                 self.error = format!("Status lights failed: {error}; paused");
@@ -12344,6 +12098,12 @@ impl Terminal {
 }
 
 impl Host for Terminal {
+    fn agent_words(&self, agent: &mappings::Agent) -> String {
+        match self.agent_states.iter().find(|(n, ..)| *n == agent.name) {
+            Some((name, _, state)) => self.state_text(name, *state),
+            None => agent_state(agent).label().into(), // added just now
+        }
+    }
     fn run_driver_switch(&mut self, args: &[&str]) -> Result<String> {
         self.release_all(ModeCause::XboxDriver)?;
         if let Some(pad) = &mut self.gamepad {
@@ -13431,7 +13191,7 @@ fn step_editor(
                     }
                     13 => {
                         let windows = (mappings::load_config(path)?.agents.into_iter())
-                            .filter(|a| a.host == mappings::Host::Tmux)
+                            .filter(|a| a.host.backend().windows)
                             .map(|a| a.window)
                             .collect::<Vec<_>>();
                         choose(ui, "Go to which tmux agent?", &windows)?
@@ -14017,7 +13777,7 @@ impl AgentRow {
 fn agent_state(agent: &mappings::Agent) -> AgentState {
     // v7.9 ticket 149: an app-server agent runs only while this process holds its server;
     // while a start or prompt is under way, what its turns last reported (no file: not-running).
-    if agent.host == mappings::Host::AppServer {
+    if agent.host.backend().threads {
         match crate::app_server::running(&agent.name) {
             Some(false) => return AgentState::NotRunning,
             None => return crate::status::read(&agent.name),
@@ -14025,7 +13785,7 @@ fn agent_state(agent: &mappings::Agent) -> AgentState {
         }
     }
     match crate::status::read(&agent.name) {
-        AgentState::NotRunning if agent.host != mappings::Host::Tmux => AgentState::Idle,
+        AgentState::NotRunning if !agent.host.backend().windows => AgentState::Idle,
         state => state,
     }
 }
@@ -14076,7 +13836,7 @@ pub(crate) fn orca_places(
     config
         .agents
         .iter()
-        .filter(|a| a.host == mappings::Host::Orca)
+        .filter(|a| a.host.backend().workspaces)
         .map(|agent| (agent.name.clone(), orca_place(config, agent, live, hooks)))
         .collect()
 }
@@ -14239,7 +13999,7 @@ fn agents_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
                 };
                 let mark = check.mark(a.host, config.agent_directory(a).ok().flatten().as_deref());
                 // Keep the warning visible when a narrow pane cuts the folder path.
-                format!("{}{mark} | {host} | {}", a.name, agent_state(a))
+                format!("{}{mark} | {host} | {}", a.name, ui.agent_words(a))
             })
             .collect::<Vec<_>>();
         choices.push("Add agent".into());
@@ -14357,12 +14117,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
         return Ok(());
     };
     // v7 ticket 49: where the agent lives. T3 Code has no supported way to send a prompt.
-    let hosts = [
-        mappings::Host::Tmux,
-        mappings::Host::Orca,
-        mappings::Host::Herdr,
-        mappings::Host::AppServer,
-    ];
+    let hosts = mappings::Host::ALL;
     let Some(host) = choose_saved(
         ui,
         "Where does this agent live?",
@@ -14390,8 +14145,8 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
     let (launch, window, dir) = match host {
         mappings::Host::Herdr => (name.clone(), name.clone(), String::new()),
         _ => {
-            let orca = host == mappings::Host::Orca;
-            let app_server = host == mappings::Host::AppServer;
+            let orca = host.backend().workspaces;
+            let app_server = host.backend().threads;
             let Some(launch) = text_entry(
                 ui,
                 if orca {
@@ -14463,7 +14218,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 existing_directory(&dir, &config)?;
                 agent.dir = Some(dir.clone());
             }
-            if host == mappings::Host::Orca {
+            if host.backend().workspaces {
                 let folder = config.agent_directory(&agent)?;
                 let checked = check_orca_agent_folder(ui, &name, folder.as_deref());
                 refused = folder.is_some() && checked.is_err();
@@ -14512,7 +14267,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
             (Ok(()), Some(notice)) => {
                 choose(ui, &notice, &strings(&["Back"]))?;
             }
-            (Ok(()), None) if host == mappings::Host::Orca => {
+            (Ok(()), None) if host.backend().workspaces => {
                 choose_orca_session(ui, path, index, false)?;
             }
             (Ok(()), None) => {}
@@ -14654,7 +14409,7 @@ fn choose_orca_workspace(
 ) -> Result<Option<String>> {
     let mut users = BTreeMap::<_, Vec<_>>::new();
     for agent in &saved.agents {
-        if agent.host == mappings::Host::Orca
+        if agent.host.backend().workspaces
             && Some(agent.name.as_str()) != editing
             && let Ok(Some(folder)) = saved.agent_directory(agent)
         {
@@ -14728,13 +14483,13 @@ fn save_with_agent_folders(
             .agents
             .iter()
             .enumerate()
-            .filter(|(_, a)| a.host == mappings::Host::Orca)
+            .filter(|(_, a)| a.host.backend().workspaces)
         {
             let folder = next.agent_directory(agent)?;
             let previous = current
                 .agents
                 .iter()
-                .find(|a| a.name == agent.name && a.host == mappings::Host::Orca)
+                .find(|a| a.name == agent.name && a.host.backend().workspaces)
                 .map(|a| current.agent_directory(a))
                 .transpose()?;
             // A picked folder still needs a fresh check if it matches the agent's old folder.
@@ -14792,7 +14547,7 @@ impl OrcaFolderCheck {
         let folders = config
             .agents
             .iter()
-            .filter(|agent| agent.host == mappings::Host::Orca)
+            .filter(|agent| agent.host.backend().workspaces)
             .filter_map(|agent| config.agent_directory(agent).ok().flatten())
             .collect();
         previous
@@ -14808,9 +14563,7 @@ impl OrcaFolderCheck {
     }
 
     fn mark(&self, host: mappings::Host, folder: Option<&str>) -> &'static str {
-        if host == mappings::Host::Orca
-            && folder.is_some_and(|folder| self.refused.contains(folder))
-        {
+        if host.backend().workspaces && folder.is_some_and(|folder| self.refused.contains(folder)) {
             " · ⚠ folder isn't an Orca workspace"
         } else {
             ""
@@ -15919,7 +15672,7 @@ fn starter_packs(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let mut agent = String::new();
     if pack == 4 {
         let agents = (config.agents.iter())
-            .filter(|a| a.host != mappings::Host::Herdr)
+            .filter(|a| a.host.backend().takes_text)
             .map(|a| a.name.clone())
             .collect::<Vec<_>>();
         if agents.is_empty() {
@@ -19472,72 +19225,6 @@ fn macro_missing(chosen: [bool; 4], said: &[String]) -> bool {
 /// v7.7 ticket 214: the note `doctor` reads from the service, in `status::state_dir()`.
 pub const FLOW_MARKER: &str = "flow-deaf";
 const FLOW_DEAF: &str = "Flow can't hear VibeConsole's keyboard";
-/// v7.7 ticket 212: a frame write that took longer than the main loop's 50 ms can't keep
-/// the device in step with the others: say so.
-fn slow_frame(notice: &mut String, framed: bool, began: Instant, label: &str) {
-    let took = began.elapsed();
-    if framed && took > Duration::from_millis(50) {
-        *notice = format!(
-            "{label}: can't stay in step: a frame took {} ms",
-            took.as_millis()
-        );
-    }
-}
-/// v7 ticket 128, v7.7 ticket 189: one Razer RGB device set: opened when first due (a
-/// failure named once, retried after its switch goes off and on), the wanted state's effect
-/// or (idle) its resting effect shown, the resting effect back when not wanted; an effect a
-/// device lacks is named, a failed write gives up and restores what it can.
-fn drive_rgb(
-    (slot, failed, notice): (
-        &mut Option<crate::keyboard::RgbKeyboards>,
-        &mut bool,
-        &mut String,
-    ),
-    switched: bool,
-    wanted: Option<(Option<crate::status::Rgb>, u8, crate::status::Rgb)>,
-    resting: Option<crate::status::Rgb>,
-    open: impl FnOnce(crate::status::Rgb) -> Result<crate::keyboard::RgbKeyboards>,
-    label: &str,
-) {
-    if !switched {
-        *failed = false;
-    }
-    let Some((effect, brightness, rest)) = wanted else {
-        if let Some(rgb) = slot {
-            // v7.7 ticket 271: a resting effect changed meanwhile goes on at once (once).
-            if let Some(rest) = resting {
-                rgb.rest = rest;
-            }
-            rgb.restore();
-        }
-        return;
-    };
-    if slot.is_none() && !*failed {
-        match open(rest) {
-            Ok(rgb) => *slot = Some(rgb),
-            Err(error) => {
-                *failed = true;
-                *notice = error.to_string();
-            }
-        }
-    }
-    if let Some(rgb) = slot {
-        rgb.rest = rest;
-        let sent = match effect {
-            Some(effect) => rgb.show(effect, brightness),
-            None => rgb.show_rest(),
-        };
-        if let Some(missing) = rgb.unavailable.take() {
-            *notice = format!("{label}: {missing}");
-        }
-        if let Err(error) = sent {
-            *slot = None; // dropping it restores what it can
-            *failed = true; // v8 ticket 204: not reopened every tick (a stuck write waits 2 s)
-            *notice = format!("{label}: {error}; given up");
-        }
-    }
-}
-
 /// Ticket 16/17: a source's octave light, which says which agent or folder it is.
 fn edit_octave(ui: &mut impl Ui, title: &str, octave: i8) -> Result<Option<i8>> {
     let Some(octave) = number(
@@ -20078,6 +19765,21 @@ fn follows_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         mappings::save_config(path, &config)?;
     }
 }
+/// v9 ticket 13: how old an unconfirmed agent's last report may be.
+fn stale_after_entry(ui: &mut impl Ui, path: &Path) -> Result<()> {
+    let mut config = mappings::load_config(path)?;
+    let (min, max) = (
+        *mappings::STALE_MINUTES.start(),
+        *mappings::STALE_MINUTES.end(),
+    );
+    let title = format!("Minutes without a report ({min} to {max})");
+    let now = config.stale_after_minutes;
+    let Some(minutes) = number(ui, &title, now.into(), min.into(), max.into())? else {
+        return Ok(());
+    };
+    config.stale_after_minutes = minutes.try_into()?;
+    mappings::save_config(path, &config)
+}
 fn light_patterns_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     const NAMES: [&str; 4] = [
         "Needs a decision (Claude asks a multiple-choice question)",
@@ -20145,6 +19847,11 @@ fn light_patterns_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         );
         // v7.8 ticket 28: last, so every other row keeps its number.
         let following = (devices.follows.iter()).filter(|f| f.is_some()).count();
+        let stale_row = rows.len();
+        rows.push(format!(
+            "Agent status unknown after: {} min without a report, unless its app confirms it",
+            config.stale_after_minutes
+        ));
         let follows_row = rows.len();
         rows.push(format!(
             "Each device follows: {}",
@@ -20182,6 +19889,12 @@ fn light_patterns_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         }
         if index == follows_row {
             if let Err(error) = follows_menu(ui, path) {
+                not_saved(ui, &error)?;
+            }
+            continue;
+        }
+        if index == stale_row {
+            if let Err(error) = stale_after_entry(ui, path) {
                 not_saved(ui, &error)?;
             }
             continue;
@@ -20687,7 +20400,7 @@ fn prompt_target(
                 if config
                     .agents
                     .get(target_index)
-                    .is_some_and(|agent| agent.host == mappings::Host::AppServer) =>
+                    .is_some_and(|agent| agent.host.backend().threads) =>
             {
                 not_saved(
                     ui,
@@ -24335,7 +24048,7 @@ fn tmux_rows(config: &mappings::Config) -> Vec<String> {
     config
         .agents
         .iter()
-        .filter(|agent| agent.host == mappings::Host::Tmux)
+        .filter(|agent| agent.host.backend().windows)
         .map(|agent| agent.window.clone())
         .collect()
 }
@@ -24414,7 +24127,7 @@ fn assignment_action(
                 let agents: Vec<_> = config
                     .agents
                     .into_iter()
-                    .filter(|a| a.host != mappings::Host::Herdr)
+                    .filter(|a| a.host.backend().takes_text)
                     .map(|a| a.name)
                     .collect();
                 if agents.is_empty() {

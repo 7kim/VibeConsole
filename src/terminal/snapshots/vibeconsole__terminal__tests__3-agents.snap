@@ -8,8 +8,8 @@ Akai MPK mini · Program 1 (hardware/RAM verified) | Default | RUNNING
 13 saved (/list shows keys/modes) | 0 await release
 ┌─▸ Agents · who runs where, what the lights show, how agents report ─────────────────────────────┐
 │ ── Agents · tmux attach -t vibe                                                                 │
-│ > claude · tmux claude · — · IDLE                                                               │
-│   codex · tmux codex · — · IDLE                                                                 │
+│ > claude · tmux claude · — · STATUS UNKNOWN                                                     │
+│   codex · tmux codex · — · STATUS UNKNOWN                                                       │
 │   Add agent                                                                                     │
 │ ── Lights                                                                                       │
 │   Status lights · On                                                                            │

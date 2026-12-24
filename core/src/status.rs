@@ -20,7 +20,8 @@ pub enum AgentState {
     OtherFolder,
     /// v9 ticket 102: an Orca agent whose chosen session is no longer live.
     SessionEnded,
-    /// An Orca-hosted agent whose state Orca didn't give in a word VibeConsole knows.
+    /// Nobody can say: Orca gave no word VibeConsole knows, or the last report is old and
+    /// nothing confirms it (v9 ticket 13).
     StatusUnknown,
 }
 
@@ -208,7 +209,11 @@ fn read_in(dir: &Path, agent: &str, boot: Option<std::time::SystemTime>) -> Agen
 }
 
 /// When the machine booted (`btime` in /proc/stat), None when it can't be read.
+/// Tests pass their own, so none depends on how long this machine has been up.
 fn boot_time() -> Option<std::time::SystemTime> {
+    if cfg!(any(test, feature = "fakes")) {
+        return None;
+    }
     let stat = std::fs::read_to_string("/proc/stat").ok()?;
     let secs = stat
         .lines()
@@ -225,6 +230,35 @@ pub fn write(agent: &str, state: AgentState) -> Result<()> {
 
 pub fn read(agent: &str) -> AgentState {
     state_dir().map_or(AgentState::NotRunning, |d| read_in(&d, agent, boot_time()))
+}
+
+/// v9 ticket 13: how long ago `agent` last reported; None: not since boot.
+pub fn report_age(agent: &str) -> Option<std::time::Duration> {
+    let file = state_dir().ok()?.join(format!("agent-{agent}"));
+    let at = std::fs::metadata(file).ok()?.modified().ok()?;
+    (boot_time().is_none_or(|boot| at >= boot)).then(|| at.elapsed().unwrap_or_default())
+}
+/// What hook session `id` last reported, and how long ago.
+pub fn session_said(id: &str) -> Option<(AgentState, std::time::Duration)> {
+    if !valid_session_id(id) {
+        return None;
+    }
+    let file = state_dir().ok()?.join(format!("session-{id}"));
+    let at = std::fs::metadata(&file).ok()?.modified().ok()?;
+    let text = std::fs::read_to_string(file).ok()?;
+    let state = text.split('\t').next()?.parse().ok()?;
+    Some((state, at.elapsed().unwrap_or_default()))
+}
+/// Orca's own status file, the fallback source for folders, and how long ago it was written.
+fn orca_status_file() -> Option<(std::path::PathBuf, std::time::Duration)> {
+    let home = std::env::var_os("HOME")?;
+    let file = Path::new(&home).join(".config/orca/agent-hooks/last-status.json");
+    let meta = std::fs::metadata(&file).ok()?;
+    let at = meta.modified().ok()?;
+    (meta.len() <= 8 << 20).then(|| (file, at.elapsed().unwrap_or_default()))
+}
+pub fn orca_status_age() -> Option<std::time::Duration> {
+    orca_status_file().map(|(_, age)| age)
 }
 
 /// Which report `agent`'s state file holds: a new one, of the same state too, is another file.
@@ -830,20 +864,29 @@ fn orca_state(state: &str) -> Option<AgentState> {
 }
 
 /// Recorded sessions, dropping those whose agent process is gone, plus Orca's agents in
-/// folders our hooks don't cover (v7 ticket 16).
-pub fn sessions() -> Vec<Session> {
+/// folders our hooks don't cover (v7 ticket 16). v9 ticket 13: one whose process isn't known
+/// and whose report is older than `limit` is unknown.
+pub fn sessions(limit: std::time::Duration) -> Vec<Session> {
     let hooks = state_dir()
-        .map(|d| sessions_in(&d, |pid| Path::new(&format!("/proc/{pid}")).exists()))
+        .map(|d| sessions_in(&d, limit, |pid| Path::new(&format!("/proc/{pid}")).exists()))
         .unwrap_or_default();
-    let orca = std::env::var_os("HOME")
-        .map(|home| Path::new(&home).join(".config/orca/agent-hooks/last-status.json"))
-        .filter(|path| std::fs::metadata(path).is_ok_and(|m| m.len() <= 8 << 20))
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .map(|text| orca_sessions(&text))
+    let orca = orca_status_file()
+        .and_then(|(path, age)| Some((std::fs::read_to_string(path).ok()?, age)))
+        .map(|(text, age)| unknown_when_old(orca_sessions(&text), age >= limit))
         .unwrap_or_default();
     let mut fallback = orca;
     fallback.extend(herdr_sessions(&herdr_list()));
     with_fallback(hooks, fallback)
+}
+/// v9 ticket 13: what a crashed Orca left behind says nothing of its agents now.
+fn unknown_when_old(mut sessions: Vec<Session>, old: bool) -> Vec<Session> {
+    for session in sessions
+        .iter_mut()
+        .filter(|s| old && s.state != AgentState::Idle)
+    {
+        session.state = AgentState::StatusUnknown;
+    }
+    sessions
 }
 /// The last `herdr agent list` answer, refreshed on a background thread (2 s at most each),
 /// so a slow herdr never stalls the session loop; empty when herdr isn't installed.
@@ -873,6 +916,13 @@ fn herdr_list() -> String {
         });
     }
     LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+/// v9 ticket 13: herdr's word for agent `name`'s state in its last answer (`unknown` too);
+/// None: it doesn't list it.
+pub fn herdr_state(name: &str) -> Option<AgentState> {
+    (herdr_agents(&herdr_list()).into_iter())
+        .find(|(agent, ..)| agent == name)
+        .map(|(_, state, _)| orca_state(&state).unwrap_or(AgentState::StatusUnknown))
 }
 /// herdr's agents as a light source (v7 ticket 18; herdr.dev/docs/socket-api): each
 /// agent's state and folder (`foreground_cwd`, else `cwd`). `done` lights as finished,
@@ -960,13 +1010,21 @@ pub fn orca_sessions(text: &str) -> Vec<Session> {
 }
 /// Our hooks win: an Orca session counts only for a folder no hook session reports.
 fn with_fallback(hooks: Vec<Session>, orca: Vec<Session>) -> Vec<Session> {
-    let covered = hooks.iter().map(|s| s.cwd.clone()).collect::<Vec<_>>();
+    // v9 ticket 13: one that is unknown by now says nothing of its folder.
+    let covered = (hooks.iter())
+        .filter(|s| s.state != AgentState::StatusUnknown)
+        .map(|s| s.cwd.clone())
+        .collect::<Vec<_>>();
     let mut all = hooks;
     all.extend(orca.into_iter().filter(|s| !covered.contains(&s.cwd)));
     all
 }
 
-fn sessions_in(dir: &Path, alive: impl Fn(u32) -> bool) -> Vec<Session> {
+fn sessions_in(
+    dir: &Path,
+    limit: std::time::Duration,
+    alive: impl Fn(u32) -> bool,
+) -> Vec<Session> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -991,11 +1049,17 @@ fn sessions_in(dir: &Path, alive: impl Fn(u32) -> bool) -> Vec<Session> {
         };
         let state = (state.parse().ok()).filter(|state| STATES.contains(state));
         let pid = pid.parse::<u32>().ok();
-        // ponytail: no process found (pid 0) relies on SessionEnd; a crash then leaves the
-        // state until the next prompt in that session. Add an age limit if that bites.
+        // No process found (pid 0): nothing but its age tells a crashed one.
+        let old = || {
+            let at = entry.metadata().and_then(|m| m.modified());
+            at.is_ok_and(|at| at.elapsed().unwrap_or_default() >= limit)
+        };
         match (state, pid) {
             (Some(state), Some(pid)) if pid == 0 || alive(pid) => found.push(Session {
-                state,
+                state: match pid == 0 && state != AgentState::Idle && old() {
+                    true => AgentState::StatusUnknown,
+                    false => state,
+                },
                 cwd: cwd.to_owned(),
                 kind,
                 pane: fields
@@ -1015,6 +1079,8 @@ fn sessions_in(dir: &Path, alive: impl Fn(u32) -> bool) -> Vec<Session> {
     found
 }
 
+/// A hosted agent's name, the state of its most urgent hook session and that session's ID.
+pub type Hosted = (String, AgentState, String);
 /// v7 ticket 59: sessions that belong to one Orca-hosted agent, matched by host facts only:
 /// the same agent kind, inside the agent's folder (the most specific folder wins). `hosted`
 /// is (agent name, kind, folder). Returns each matched agent's most urgent state, and the
@@ -1023,9 +1089,9 @@ fn sessions_in(dir: &Path, alive: impl Fn(u32) -> bool) -> Vec<Session> {
 pub fn hosted_states(
     sessions: Vec<Session>,
     hosted: &[(String, String, String)],
-) -> (Vec<(String, AgentState)>, Vec<Session>) {
+) -> (Vec<Hosted>, Vec<Session>) {
     let urgency = |state: AgentState| std::cmp::Reverse(state.urgency().unwrap_or(BUSY.len()));
-    let mut states: Vec<(String, AgentState)> = Vec::new();
+    let mut states: Vec<Hosted> = Vec::new();
     let mut rest = Vec::new();
     for session in sessions {
         let candidates = hosted
@@ -1050,10 +1116,12 @@ pub fn hosted_states(
             rest.push(session);
             continue;
         }
-        match states.iter_mut().find(|(n, _)| n == name) {
-            Some(entry) if urgency(session.state) > urgency(entry.1) => entry.1 = session.state,
+        match states.iter_mut().find(|(n, ..)| n == name) {
+            Some(entry) if urgency(session.state) > urgency(entry.1) => {
+                (entry.1, entry.2) = (session.state, session.id);
+            }
             Some(_) => {}
-            None => states.push((name.clone(), session.state)),
+            None => states.push((name.clone(), session.state, session.id)),
         }
     }
     (states, rest)
@@ -1557,6 +1625,14 @@ impl Rgb {
         form: None,
         intensity: None,
     });
+    /// v9 ticket 13: the one colour it shows, if it has one.
+    pub const fn colour(self) -> Option<Colour> {
+        match self {
+            Self::Off => Some([0; 3]),
+            Self::Static(c) | Self::Breath(c, _) | Self::BreathTwo(c, _) => Some(c),
+            Self::BreathRandom | Self::Reactive(..) | Self::Wave(_) | Self::Spectrum(_) => None,
+        }
+    }
 }
 /// v7.7 ticket 199: an effect without its settings, as picked first in the menu.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1937,6 +2013,14 @@ pub fn at_tempo(light: Light, ms: u64, patterns: &Patterns) -> Light {
         Light::Steady
     } else {
         Light::Off
+    }
+}
+/// v9 ticket 13: the colour that stands out on `behind`: white, or blue on a bright one.
+pub fn held_colour(behind: [u8; 3]) -> [u8; 3] {
+    let [r, g, b] = behind.map(u32::from);
+    match 299 * r + 587 * g + 114 * b < 128_000 {
+        true => [255; 3],
+        false => [0, 0, 255],
     }
 }
 /// The Xbox button light for these source states (v7 ticket 86): the pattern of the most
@@ -3118,7 +3202,7 @@ mod tests {
         .unwrap();
         let now = std::time::SystemTime::now();
         assert_eq!(read_in(&dir, "codex", Some(now)), NotRunning);
-        let found = sessions_in(&dir, |_| true);
+        let found = sessions_in(&dir, std::time::Duration::MAX, |_| true);
         let claude = found.iter().find(|s| s.kind == "claude").unwrap();
         assert_eq!(claude.state, Thinking, "Claude shows by its own state");
         // A file from before boot doesn't count; one written since does.
@@ -3469,7 +3553,7 @@ mod tests {
             note_report(&dir, tool.program, event.state)
         };
         let states = || {
-            let mut found = sessions_in(&dir, |_| true)
+            let mut found = sessions_in(&dir, std::time::Duration::MAX, |_| true)
                 .into_iter()
                 .map(|s| (s.kind, s.cwd, s.state))
                 .collect::<Vec<_>>();
@@ -3688,6 +3772,33 @@ mod tests {
         }
     }
 
+    /// v9 ticket 13: a session that is unknown by now neither hides a live one in its folder
+    /// nor, left in Orca's file by a crash, stays working.
+    #[test]
+    fn an_old_report_hides_no_live_session_and_a_dead_orca_is_unknown() {
+        let session = |state, kind| Session {
+            state,
+            cwd: "/work/a".into(),
+            kind,
+            pane: None,
+            id: String::new(),
+        };
+        let states = |hook| {
+            let all = with_fallback(vec![session(hook, "claude")], vec![session(Thinking, "")]);
+            all.iter().map(|s| s.state).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            states(AgentState::StatusUnknown),
+            [AgentState::StatusUnknown, Thinking]
+        );
+        assert_eq!(states(Idle), [Idle], "a hook that is current wins");
+        let left = |old| unknown_when_old(vec![session(Thinking, "")], old)[0].state;
+        assert_eq!(
+            (left(false), left(true)),
+            (Thinking, AgentState::StatusUnknown)
+        );
+    }
+
     /// v7 ticket 59: a session from Claude in an Orca-hosted agent's folder lights that
     /// agent's own state; a session two agents could claim, or of another kind, stays a
     /// folder session; files written before the kind was recorded still read.
@@ -3709,7 +3820,7 @@ mod tests {
         .unwrap();
         session_report(&dir, &hook("d4", "/work/both"), Thinking, 0, "claude").unwrap();
         std::fs::write(dir.join("session-e5"), "thinking\t0\t/work/old\n").unwrap();
-        let mut sessions = sessions_in(&dir, |_| true);
+        let mut sessions = sessions_in(&dir, std::time::Duration::MAX, |_| true);
         assert_eq!(
             sessions
                 .iter()
@@ -3738,7 +3849,8 @@ mod tests {
             ),
         ];
         let (states, rest) = hosted_states(sessions, &hosted);
-        assert_eq!(states, [("orca-claude".to_owned(), NeedsInput)]);
+        let states = (states.iter().map(|s| (s.0.as_str(), s.1))).collect::<Vec<_>>();
+        assert_eq!(states, [("orca-claude", NeedsInput)]);
         let rest = rest
             .iter()
             .map(|s| (s.cwd.as_str(), s.kind, s.state))
@@ -3773,14 +3885,14 @@ mod tests {
         session_report(&dir, "", Thinking, 0, "").unwrap();
         // The process of b2 is gone: dropped (and its file removed).
         let alive = |pid: u32| pid != 4242;
-        let mut found = sessions_in(&dir, alive);
+        let mut found = sessions_in(&dir, std::time::Duration::MAX, alive);
         found.sort_by(|a, b| a.cwd.cmp(&b.cwd));
         let cwds = found.iter().map(|s| s.cwd.as_str()).collect::<Vec<_>>();
         assert_eq!(cwds, ["/home/me", "/work/app/src", "/work/apple"]);
         assert!(!dir.join("session-b2").exists());
         // SessionEnd ("ended" reaches here as idle) removes a session.
         session_report(&dir, &hook("d4", "/home/me"), Idle, 0, "").unwrap();
-        assert_eq!(sessions_in(&dir, alive).len(), 2);
+        assert_eq!(sessions_in(&dir, std::time::Duration::MAX, alive).len(), 2);
         let light = |octave: i8| octave;
         let folders = vec![
             ("/work".to_owned(), light(2)),

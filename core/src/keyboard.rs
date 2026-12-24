@@ -360,6 +360,10 @@ impl Keyboard {
         self.held.contains(&key)
     }
 
+    /// The keys down now.
+    pub fn held_keys(&self) -> impl Iterator<Item = Key> {
+        self.held.iter().copied()
+    }
     /// How many keys are down now.
     pub fn held(&self) -> usize {
         self.held.len()
@@ -868,10 +872,14 @@ pub struct RgbKeyboards {
     /// one shows at once.
     resting: Option<crate::status::Rgb>,
     pub rest: crate::status::Rgb,
+    /// v9 ticket 13: the held keys on show, over what else; None: none.
+    held: Option<HeldFrame>,
     /// v7.7 ticket 189: set when a write skipped a device that lacks the effect, for the
     /// caller to show once.
     pub unavailable: Option<String>,
 }
+/// The state's effect with its brightness (None: resting) and the keys' codes.
+type HeldFrame = (Option<(crate::status::Rgb, u8)>, Vec<u16>);
 struct RgbBoard {
     dir: std::path::PathBuf,
     name: String,
@@ -879,7 +887,26 @@ struct RgbBoard {
     brightness: Option<u8>,
     /// The effect files it has and can write.
     can: Vec<&'static str>,
+    /// v9 ticket 13: it can light one key at a time.
+    keys: bool,
 }
+/// v9 ticket 13: OpenRazer's per-key colours (`razerkbd_driver.c`): the frame file takes, for
+/// each row, its number, first and last column and a colour for each; the effect shows it.
+const KEY_FRAME: &str = "matrix_custom_frame";
+const SHOW_KEY_FRAME: &str = "matrix_effect_custom";
+/// The Linux key code at each place of a Razer keyboard, from OpenRazer's `KEY_MAPPING`; 0:
+/// none.
+/// ponytail: the full-size layout for every keyboard; one laid out differently (a Blade, a
+/// keypad) lights another key. Read the model's own table when someone has one.
+#[rustfmt::skip]
+const KEY_PLACES: [[u16; 22]; 6] = [
+    [0, 1, 0, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88, 99, 70, 119, 0, 0, 0, 0],
+    [0, 41, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 110, 102, 104, 69, 98, 55, 74],
+    [0, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 0, 111, 107, 109, 71, 72, 73, 78],
+    [0, 58, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 43, 28, 0, 0, 0, 75, 76, 77, 0],
+    [0, 42, 86, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 0, 54, 0, 103, 0, 79, 80, 81, 96],
+    [0, 29, 125, 56, 0, 0, 0, 57, 0, 0, 0, 100, 0, 127, 97, 105, 108, 106, 0, 82, 83, 0],
+];
 const EFFECT_FILES: [&str; 6] = [
     "matrix_effect_none",
     "matrix_effect_spectrum",
@@ -1001,7 +1028,12 @@ impl RgbKeyboards {
                     None => can.len() == EFFECT_FILES.len(),
                     Some(_) => can.contains(&"matrix_effect_none"),
                 };
+                let keys = model.is_none()
+                    && [KEY_FRAME, SHOW_KEY_FRAME]
+                        .iter()
+                        .all(|f| writable(&dir, f));
                 enough.then(|| RgbBoard {
+                    keys,
                     dir,
                     name: name.unwrap_or_else(|| "Razer keyboard".into()),
                     brightness,
@@ -1016,6 +1048,7 @@ impl RgbKeyboards {
             boards,
             shown: None,
             resting: None,
+            held: None,
             rest,
             unavailable: None,
         })
@@ -1047,7 +1080,10 @@ impl RgbKeyboards {
         let mut failed = None;
         let mut lacking = Vec::new();
         // v7.7 ticket 212: an in-step frame keeps the brightness already written.
-        let written = self.shown.map(|(_, level)| level);
+        let written = match &self.held {
+            Some((state, _)) => state.map(|(_, level)| level),
+            None => self.shown.map(|(_, level)| level),
+        };
         self.boards.retain(|board| {
             let level = brightness.filter(|l| board.brightness.is_some() && written != Some(*l));
             let sent = level
@@ -1084,10 +1120,11 @@ impl RgbKeyboards {
     }
     /// Show an effect at a brightness; nothing is sent when it already shows them.
     pub fn show(&mut self, effect: crate::status::Rgb, brightness: u8) -> io::Result<()> {
-        if self.shown == Some((effect, brightness)) {
+        if self.shown == Some((effect, brightness)) && self.held.is_none() {
             return Ok(());
         }
         self.send(effect, Some(brightness))?;
+        self.held = None;
         self.shown = Some((effect, brightness));
         self.resting = None;
         Ok(())
@@ -1096,13 +1133,68 @@ impl RgbKeyboards {
     /// brightness: from the start, before any state showed, and at once when it changes.
     /// Sent once; errors as `show`.
     pub fn show_rest(&mut self) -> io::Result<()> {
-        if self.shown.is_none() && self.resting == Some(self.rest) {
+        if self.shown.is_none() && self.held.is_none() && self.resting == Some(self.rest) {
             return Ok(());
         }
         self.send(self.rest, None)?;
+        self.held = None;
         self.shown = None;
         self.resting = Some(self.rest);
         Ok(())
+    }
+    /// v9 ticket 13: the state's effect (None: the resting one) with `keys` lit on it in the
+    /// colour `on`. False, and nothing changed: no key has a place there, or
+    /// no keyboard lights single keys.
+    pub fn show_held(
+        &mut self,
+        state: Option<(crate::status::Rgb, u8)>,
+        keys: &[Key],
+        on: [u8; 3],
+    ) -> io::Result<bool> {
+        let mut keys = (keys.iter().map(|k| k.0))
+            .filter(|code| *code != 0 && KEY_PLACES.as_flattened().contains(code))
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        if keys.is_empty() || !self.boards.iter().any(|b| b.keys) {
+            return Ok(false);
+        }
+        let wanted = Some((state, keys.clone()));
+        if self.held == wanted {
+            return Ok(true);
+        }
+        // Each board's brightness, and the effect on a keyboard that can't light single keys.
+        let base = match state {
+            Some((effect, _)) => effect,
+            None => self.rest,
+        };
+        let colour = base.colour().unwrap_or_default();
+        let mut frame = Vec::new();
+        for (row, codes) in (0..).zip(KEY_PLACES) {
+            frame.extend([row, 0, 21]);
+            for code in codes {
+                frame.extend(if keys.contains(&code) { on } else { colour });
+            }
+        }
+        let written = self.held.as_ref().map(|(state, _)| state.map(|s| s.1));
+        let mut failed = None;
+        self.boards.retain(|board| {
+            let level = state.map(|(_, level)| level).or(board.brightness);
+            let write = |file: &str, bytes: Vec<u8>| razer_write(&board.dir.join(file), bytes);
+            let sent = level
+                .filter(|_| written != Some(state.map(|s| s.1)))
+                .map_or(Ok(()), |l| write("matrix_brightness", l.to_string().into()))
+                .and_then(|()| match board.keys {
+                    true => write(KEY_FRAME, frame.clone())
+                        .and_then(|()| write(SHOW_KEY_FRAME, b"1".to_vec())),
+                    false => board.write(base).map(drop),
+                });
+            sent.map_err(|e| failed = Some(e)).is_ok()
+        });
+        self.held = wanted;
+        match failed {
+            Some(error) if self.boards.is_empty() => Err(error),
+            _ => Ok(true),
+        }
     }
     /// Drop ownership after a probe confirms none of the accessory's effect files are usable.
     pub fn disconnected(mut self) {
@@ -1112,7 +1204,7 @@ impl RgbKeyboards {
     /// (or a resting effect VibeConsole wrote has since changed). Pause, quit and error.
     pub fn restore(&mut self) {
         let stale = self.resting.is_some_and(|r| r != self.rest);
-        if self.shown.is_some() || stale {
+        if self.shown.is_some() || self.held.is_some() || stale {
             let _ = self.show_rest();
         }
     }

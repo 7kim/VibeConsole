@@ -31,8 +31,9 @@ const RENAMING_VERSION: u64 = 2;
 /// v5 (v7.9 ticket 106) adds `dictation`, the app Hold to talk drives; older files: Wispr Flow.
 /// v6 (v7.9 ticket 108) adds OpenWhispr to the dictation app choices; v7 (ticket 109) Vocalinux.
 /// v9 (v9 ticket 01) adds `passwords`: saved passwords' names and allowed windows, never the
-/// passwords; older files have none.
-pub const SETTINGS_VERSION: u64 = 9;
+/// passwords; older files have none. v10 (v9 ticket 13) adds `stale_after_minutes`, when an
+/// unconfirmed agent's report is too old to count; older files: 30.
+pub const SETTINGS_VERSION: u64 = 10;
 /// v7.7 ticket 209: lights.json's own version: 2 holds the keyboard RGB brightness per
 /// state; a version 1 file's single brightness loads into all four. Ticket 212: 3 holds
 /// `rgb_in_step`; older files load it on (the shipped default). Ticket 237: 4 holds
@@ -1130,6 +1131,7 @@ mod tests {
         config.look.seen_moved = false;
         config.look.seen_xbox_lock = false;
         config.start_flow = false;
+        config.stale_after_minutes = 45;
         config.env = vec![("EDITOR".into(), "hx".into()), ("A_1".into(), "x y".into())];
         config
     }

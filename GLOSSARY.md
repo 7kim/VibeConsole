@@ -97,7 +97,7 @@ What an agent is doing, one value per agent read by every page and light: needs 
 _Avoid_: Status (alone), agent mode
 
 **Hook report**:
-The state an agent's hook writes each time the agent changes state; cleared at every boot.
+The state an agent's hook writes each time the agent changes state; cleared at every boot. Older than the limit the user sets (30 minutes as shipped), it counts only while the agent's host confirms the agent is there; else the agent state is unknown.
 _Avoid_: Ping, heartbeat
 
 **Project**:

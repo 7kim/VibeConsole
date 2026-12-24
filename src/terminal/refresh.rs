@@ -1,7 +1,7 @@
 //! v9 ticket 128: what the session asks every [`STATUS_EVERY`] and must not wait for: the
 //! focused window's title and app (one `gdbus` each) and the controller's link, driver,
 //! battery and profile (`/sys` and its event device); while answering a tmux agent, whether a
-//! terminal shows session `vibe` (`tmux`, v9 ticket 135); of the busy and finished tmux agents,
+//! terminal shows session `vibe` (`tmux`, v9 ticket 135); of the busy and finished tmux agents, and those with an old report (v9 ticket 13),
 //! whose window is gone and whose you look at (`agents`, v9 ticket 136); every [`LAYOUT_EVERY`], the keyboard
 //! layout (`gsettings`). Each is asked on a thread, one question of a kind at a time; the tick
 //! after the answer applies it (the next refresh, for `agents`), so a focus change stays a transition of the loop. Reading the agents' state files stays in the loop (0.5 ms, emulated: ticket 119).
@@ -15,6 +15,10 @@ use vibeconsole_core::passwords::Layout;
 const NO_ANSWER: Duration = Duration::from_secs(2);
 /// How often the layout is asked for: it seldom changes.
 const LAYOUT_EVERY: Duration = Duration::from_secs(5);
+/// How long tmux may stay silent before it confirms nobody.
+const SILENT_FOR: Duration = Duration::from_secs(10);
+/// How often tmux is asked about agents that aren't busy but whose report is old.
+const QUIET_EVERY: Duration = Duration::from_secs(10);
 /// Lists the terminals showing session `vibe`.
 const TMUX_CLIENTS: [&str; 6] = [
     "tmux",
@@ -138,21 +142,29 @@ struct TmuxAgent {
 struct Looked {
     asked: Vec<TmuxAgent>,
     clear: Vec<TmuxAgent>,
+    /// v9 ticket 13: the agents whose window is there.
+    there: Vec<String>,
 }
-/// What `tmux` says of `agents` (all busy or finished): those whose window is gone, whose hooks
+/// What `tmux` says of `agents` (busy, finished, or with an old report): those whose window is gone, whose hooks
 /// can never report again, and the finished one you look at. None of them when it can't say.
 fn to_clear(
     agents: Vec<TmuxAgent>,
     mut tmux: impl FnMut(&[&str]) -> vibeconsole_core::Result<(bool, String)>,
 ) -> Looked {
     let states = agents.iter().map(|a| a.agent.clone()).collect::<Vec<_>>();
-    let mut clear =
-        crate::status::vanished(&states, |w| crate::actions::window_alive_by(w, &mut tmux));
+    let alive = (states.iter())
+        .map(|(_, w, _)| (w.as_str(), crate::actions::window_alive_by(w, &mut tmux)))
+        .collect::<BTreeMap<_, _>>();
+    let mut clear = crate::status::vanished(&states, |w| alive[w]);
     if (states.iter()).any(|(_, _, state)| *state == AgentState::Finished) {
         let active = crate::status::tmux_active(&mut tmux);
         clear.extend(crate::status::attended(&states, active));
     }
     Looked {
+        there: (states.iter())
+            .filter(|(_, w, _)| alive[w.as_str()] == Some(true))
+            .map(|(name, ..)| name.clone())
+            .collect(),
         clear: (agents.iter())
             .filter(|a| clear.contains(&a.agent.0.as_str()))
             .cloned()
@@ -170,6 +182,12 @@ pub(super) struct Refresh {
     agents: Ask<Looked>,
     /// The agents tmux last answered about and left as they were; None when it gave no answer.
     looked: Option<Vec<TmuxAgent>>,
+    /// v9 ticket 13: whether tmux confirmed each agent it was last asked about.
+    there: BTreeMap<String, bool>,
+    /// Since when tmux hasn't answered: one slow answer changes nothing.
+    silent_since: Option<Instant>,
+    /// When agents that only have an old report were last asked about.
+    quiet_asked: Option<Instant>,
     /// v9 ticket 129: the keyboard layout, None when it can't be told: what a sent key types
     /// back into this terminal (`keyboard_used`), so it is asked only while a key could.
     asked_layout: Ask<Layout>,
@@ -180,6 +198,10 @@ pub(super) struct Refresh {
     pub(super) desktop: Option<Gdbus>,
 }
 impl Refresh {
+    /// Whether tmux said `agent`'s window is there; None: it wasn't heard about it yet.
+    pub(super) fn tmux_there(&self, agent: &str) -> Option<bool> {
+        self.there.get(agent).copied()
+    }
     /// Tests: no question is under way.
     #[cfg(test)]
     pub(super) fn idle(&self) -> bool {
@@ -262,26 +284,62 @@ impl Terminal {
         shown(&clients.map_err(|e| e.to_string()))
     }
     /// Clears the tmux agents the last answer named, if they are still as they were asked
-    /// about, then asks again while one is busy or finished. Part of `refresh_agent_states`,
+    /// about, then asks again while one is busy or finished, or (every [`QUIET_EVERY`]) has
+    /// an old report only its window can confirm. Part of `refresh_agent_states`,
     /// whose states were read just now.
     pub(super) fn follow_tmux_agents(&mut self) {
+        let now = self.clock.now();
+        let old = |agent: &str| {
+            crate::status::report_age(agent).is_some_and(|age| age >= self.stale_after)
+        };
         let mut agents = (self.agent_states.iter().zip(&self.agent_places))
-            .filter(|((_, _, state), (host, _))| *host == mappings::Host::Tmux && state.is_busy())
+            .filter(|((name, _, state), (host, _))| {
+                host.backend().windows && (state.is_busy() || old(name))
+            })
             .map(|(agent, _)| TmuxAgent {
                 report: crate::status::report_mark(&agent.0),
                 agent: agent.clone(),
             })
             .collect::<Vec<_>>();
-        let now = self.clock.now();
+        self.refresh
+            .there
+            .retain(|name, _| agents.iter().any(|a| a.agent.0 == *name));
         if let Some(answer) = self.refresh.agents.heard(now, "tmux: no answer") {
             let clear = (answer.as_ref()).map_or(&[][..], |looked| &looked.clear);
             self.to_idle(|a| clear.iter().any(|c| c.agent == *a && agents.contains(c)));
+            match &answer {
+                Ok(looked) => {
+                    self.refresh.silent_since = None;
+                    for asked in &looked.asked {
+                        let name = &asked.agent.0;
+                        let there = looked.there.contains(name);
+                        self.refresh.there.insert(name.clone(), there);
+                    }
+                }
+                Err(_) => _ = self.refresh.silent_since.get_or_insert(now),
+            }
             self.refresh.looked = answer.ok().map(|mut looked| {
                 (looked.asked).retain(|a| !(looked.clear.contains(a) && agents.contains(a)));
                 looked.asked
             });
         }
+        if (self.refresh.silent_since)
+            .is_some_and(|at| now.saturating_duration_since(at) >= SILENT_FOR)
+        {
+            // It can't be asked: nothing confirms any of them.
+            let names = agents.iter().map(|a| (a.agent.0.clone(), false));
+            self.refresh.there = names.collect();
+        }
         agents.retain(|a| self.agent_states.contains(&a.agent)); // not those just cleared
+        // Each question starts tmux: an agent that does nothing is asked about less often.
+        let quiet = |at: Instant| now.saturating_duration_since(at) >= QUIET_EVERY;
+        if self.refresh.quiet_asked.is_none_or(quiet) {
+            if self.refresh.agents.under_way.is_none() {
+                self.refresh.quiet_asked = Some(now);
+            }
+        } else {
+            agents.retain(|a| a.agent.2.is_busy());
+        }
         if agents.is_empty() {
             return;
         }

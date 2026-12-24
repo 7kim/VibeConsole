@@ -1217,6 +1217,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         idle,
         program_idle,
         start_flow,
+        stale_after_minutes: Config::default().stale_after_minutes, // the TSV never held it
         flow_shortcut: Vec::new(),
         tmux_app: None,
         dictation: Dictation::Flow,

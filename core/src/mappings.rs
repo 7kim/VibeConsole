@@ -895,6 +895,8 @@ impl Dictation {
     }
 }
 
+/// What [`Config::stale_after_minutes`] may be: up to a day.
+pub const STALE_MINUTES: std::ops::RangeInclusive<u16> = 1..=1440;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config {
     pub mappings: Vec<Mapping>,
@@ -902,6 +904,9 @@ pub struct Config {
     pub idle: Settings,
     pub program_idle: std::collections::BTreeMap<u8, Settings>,
     pub start_flow: bool,
+    /// v9 ticket 13 (settings.json v10): minutes after which an agent's last report counts
+    /// only while its host confirms the agent is there ([`STALE_MINUTES`]).
+    pub stale_after_minutes: u16,
     /// v7.9 ticket 33 (settings.json v3): Wispr Flow's push-to-talk shortcut, recorded by the
     /// user (VibeConsole can't read Flow's). Empty: none recorded; Hold to talk refuses.
     pub flow_shortcut: Vec<String>,
@@ -2177,7 +2182,7 @@ pub fn check_agent_mappings(
             crate::actions::Action::OrcaKeys(steps) => *steps == orca_needs_me_steps(),
             crate::actions::Action::OrcaJump { agent, folder, .. } => {
                 config.agents.iter().any(|a| {
-                    a.host == Host::Orca
+                    a.host.backend().workspaces
                         && (agent.strip_prefix('@') == Some(&a.name)
                             || &a.launch == agent
                                 && config.agent_directory(a).ok().flatten().as_ref()
@@ -2187,11 +2192,11 @@ pub fn check_agent_mappings(
             crate::actions::Action::HerdrFocus(name) => config
                 .agents
                 .iter()
-                .any(|a| a.host == Host::Herdr && &a.name == name),
+                .any(|a| a.host.backend().named && &a.name == name),
             crate::actions::Action::TmuxJump(window) => config
                 .agents
                 .iter()
-                .any(|a| a.host == Host::Tmux && &a.window == window),
+                .any(|a| a.host.backend().windows && &a.window == window),
             _ => false,
         };
         if !known {
@@ -3455,6 +3460,7 @@ impl Config {
             idle: Settings::default(),
             program_idle: std::collections::BTreeMap::new(),
             start_flow: false,
+            stale_after_minutes: 30,
             flow_shortcut: Vec::new(),
             tmux_app: None,
             dictation: Dictation::Flow,
@@ -3617,17 +3623,67 @@ pub enum Host {
     /// v7.9 ticket 141: a Codex session VibeConsole runs through `codex app-server`.
     AppServer,
 }
+/// v9 ticket 13: what a host is and can do; callers ask this instead of comparing hosts.
+pub struct HostFacts {
+    /// Its word in agents.json and in messages.
+    pub text: &'static str,
+    /// Its agents run in tmux windows VibeConsole starts.
+    pub windows: bool,
+    /// Its agents run in its own workspaces, one per folder, with sessions to choose from.
+    pub workspaces: bool,
+    /// It knows its agents by their names.
+    pub named: bool,
+    /// Its agents are threads VibeConsole sends turns to; a prompt is always submitted.
+    pub threads: bool,
+    /// Dictated text and the Coding pack's prompts reach its agents.
+    pub takes_text: bool,
+    /// Answer mode reaches its agents.
+    pub answers: bool,
+}
 impl Host {
-    pub fn text(self) -> &'static str {
+    pub const ALL: [Self; 4] = [Self::Tmux, Self::Orca, Self::Herdr, Self::AppServer];
+    /// The one place that tells hosts apart by name for what they are.
+    pub const fn backend(self) -> &'static HostFacts {
+        const NONE: HostFacts = HostFacts {
+            text: "",
+            windows: false,
+            workspaces: false,
+            named: false,
+            threads: false,
+            takes_text: true,
+            answers: false,
+        };
         match self {
-            Self::Tmux => "tmux",
-            Self::Orca => "orca",
-            Self::Herdr => "herdr",
-            Self::AppServer => "app-server",
+            Self::Tmux => &HostFacts {
+                text: "tmux",
+                windows: true,
+                answers: true,
+                ..NONE
+            },
+            Self::Orca => &HostFacts {
+                text: "orca",
+                workspaces: true,
+                answers: true,
+                ..NONE
+            },
+            Self::Herdr => &HostFacts {
+                text: "herdr",
+                named: true,
+                takes_text: false,
+                ..NONE
+            },
+            Self::AppServer => &HostFacts {
+                text: "app-server",
+                threads: true,
+                ..NONE
+            },
         }
     }
+    pub fn text(self) -> &'static str {
+        self.backend().text
+    }
     pub(crate) fn parse(text: &str) -> Result<Self> {
-        [Self::Tmux, Self::Orca, Self::Herdr, Self::AppServer]
+        Self::ALL
             .into_iter()
             .find(|h| h.text() == text)
             .ok_or_else(|| {
@@ -3804,7 +3860,7 @@ pub(crate) fn validate_agents(agents: &[Agent]) -> Result<()> {
             .map_err(at(format!("[{i}].dir")))?;
         crate::status::valid_octave(agent.octave).map_err(at(format!("[{i}].octave")))?;
         if let Some(id) = &agent.session
-            && (agent.host != Host::Orca || !crate::status::valid_id(id))
+            && (!agent.host.backend().workspaces || !crate::status::valid_id(id))
         {
             return Err(at(format!("[{i}].session"))(format!(
                 "agent {}: its session must be an Orca session ID, on an Orca agent",
@@ -3854,7 +3910,7 @@ impl Config {
         validate_agents(&self.agents).map_err(at("agents"))?;
         // v7.9 ticket 141: the app-server runs its thread in the agent's folder.
         for (i, agent) in self.agents.iter().enumerate() {
-            if agent.host != Host::AppServer {
+            if !agent.host.backend().threads {
                 continue;
             }
             let field = match (&agent.dir, &self.agent_dir) {
@@ -4612,7 +4668,7 @@ fn app_server_pastes(config: &Config) -> Vec<(&str, &str)> {
                 ..
             } if agents
                 .iter()
-                .any(|agent| agent.host == Host::AppServer && agent.name == *name) =>
+                .any(|agent| agent.host.backend().threads && agent.name == *name) =>
             {
                 found.push((file, name));
             }

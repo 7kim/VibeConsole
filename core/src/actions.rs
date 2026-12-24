@@ -1935,6 +1935,8 @@ pub fn bus_call(
 
 /// How long a dispatched request may take.
 const DISPATCH_LIMIT: Duration = Duration::from_secs(5);
+/// v9 ticket 13: how long Orca may watch for a sent prompt to start a turn.
+const TURN_START: Duration = Duration::from_secs(2);
 // Only child dispatch requests are cancellable. Never kill the resulting application.
 fn command(program: &str, args: &[String], cancelled: &impl Fn() -> bool) -> Result<String> {
     dispatch(crate::program(program), args, cancelled)
@@ -2812,7 +2814,7 @@ fn jump_target(
     agent: &str,
     folder: &str,
 ) -> Result<(String, String, Option<String>)> {
-    let mut orca = (config.agents.iter()).filter(|a| a.host == crate::mappings::Host::Orca);
+    let mut orca = (config.agents.iter()).filter(|a| a.host.backend().workspaces);
     if let Some(name) = agent.strip_prefix('@') {
         let named = orca.find(|a| a.name == name).ok_or_else(|| {
             format!("Orca agent {name} was renamed or removed; edit this mapping")
@@ -2863,18 +2865,20 @@ pub fn orca_terminal_handle(
     Ok(handle.clone())
 }
 
-/// Orca writes its JSON refusal to stdout even when it exits unsuccessfully.
-fn orca_reply(reply: Result<String>) -> Result<String> {
-    let stdout = match &reply {
+/// Orca's JSON reply; null when there is none. Orca writes its refusal to stdout even when it
+/// exits unsuccessfully.
+fn orca_value(reply: &Result<String>) -> serde_json::Value {
+    let stdout = match reply {
         Ok(stdout) => stdout.as_bytes(),
-        Err(error) => {
-            let Some(failure) = error.downcast_ref::<DispatchFailure>() else {
-                return reply;
-            };
-            &failure.stdout
-        }
+        Err(error) => match error.downcast_ref::<DispatchFailure>() {
+            Some(failure) => &failure.stdout,
+            None => return serde_json::Value::Null,
+        },
     };
-    let value: serde_json::Value = serde_json::from_slice(stdout).unwrap_or_default();
+    serde_json::from_slice(stdout).unwrap_or_default()
+}
+fn orca_reply(reply: Result<String>) -> Result<String> {
+    let value = orca_value(&reply);
     if value["ok"] == serde_json::Value::Bool(false) {
         let message = value["error"]["message"]
             .as_str()
@@ -2934,20 +2938,63 @@ fn orca_reach(
 /// a recognized agent and submits. v7.9 ticket 254: the text is an argument because `orca
 /// terminal send` (1.4.305, 11 Dec 2026) takes it only as `--text`; its help documents no stdin
 /// or file. (`orchestration send --body-file` exists but is agent mail, not a typed prompt.)
+/// v9 ticket 13: returns what Orca's receipt says became of it, `{}` standing for the agent.
+/// It is sent again only when an old host says it typed nothing (it can't wait for a turn).
 fn orca_send(
     handle: &str,
     text: &str,
     enter: bool,
     mut orca: impl FnMut(&[String]) -> Result<String>,
-) -> Result<()> {
-    let mut args = strings(&["terminal", "send", "--terminal", handle, "--text", text]);
-    if enter {
-        args.push("--enter".into());
+) -> Result<&'static str> {
+    let mut send = |wait: bool| {
+        let mut args = strings(&["terminal", "send", "--terminal", handle, "--text", text]);
+        if enter {
+            args.push("--enter".into());
+        }
+        if wait {
+            args.extend(strings(&[
+                "--wait-submit",
+                &TURN_START.as_secs().to_string(),
+            ]));
+        }
+        args.push("--json".into());
+        orca(&args)
+    };
+    let mut reply = send(enter);
+    // Orca gives this code after typing too: only its words tell that nothing was sent.
+    let error = &orca_value(&reply)["error"];
+    if enter
+        && error["code"] == "incompatible_runtime"
+        && (error["message"].as_str()).is_some_and(|m| m.contains("No input was sent"))
+    {
+        reply = send(false);
     }
-    args.push("--json".into());
-    orca_reply(orca(&args))
-        .map(drop)
-        .map_err(|e| format!("Orca terminal send (paste): {e}").into())
+    let sent = &orca_value(&reply)["result"]["send"];
+    let at = |e: String| format!("Orca terminal send (paste): {e}");
+    if sent["accepted"] == false {
+        let reason = sent["refusedReason"].as_str().unwrap_or("no reason given");
+        return Err(at(format!("Orca refused the input: {reason}")).into());
+    }
+    orca_reply(reply).map_err(|e| at(e.to_string()))?;
+    let prompt = &sent["prompt"];
+    // An error, so a single-use prompt isn't used up by it.
+    if enter && !prompt["submit"]["withheldFor"].is_null() {
+        let held = "typed, not submitted: Orca held Enter back; press Enter in its terminal";
+        return Err(format!("Orca terminal send (Enter): {held}").into());
+    }
+    let started = (prompt["stages"].as_array())
+        .is_some_and(|stages| stages.iter().any(|stage| stage == "turn_started"));
+    Ok(if !enter {
+        "typed into {} in Orca · not submitted"
+    } else if started {
+        "sent to {} in Orca · turn started"
+    } else if prompt["observation"] == "permission" {
+        "sent to {} in Orca · turn not started: it is waiting for your permission"
+    } else if prompt["observation"] == "incarnation_replaced" {
+        "sent to {} in Orca · turn start not confirmed: its terminal restarted"
+    } else {
+        "sent to {} in Orca · turn start not confirmed"
+    })
 }
 /// v7 ticket 49: a prompt file's text for a hosted agent, passed as one argument. Orca writes
 /// text without Enter to the terminal verbatim, so control characters, and line breaks or
@@ -3929,13 +3976,15 @@ fn send_prompt_at(
         return Err("invalid prompt file or agent".into());
     }
     let text = read_prompt(path)?;
-    deliver_prompt(Some(path), &text, file, agent_name, enter, cancelled)
+    deliver_prompt(Some(path), &text, agent_name, enter, cancelled)
+        .map(|went| format!("Prompt {file} {went}"))
 }
 
+/// Returns where it went, no more than the host reported: "sent to claude in Orca · turn
+/// started".
 fn deliver_prompt(
     path: Option<&Path>,
     text: &[u8],
-    file: &str,
     agent_name: &str,
     enter: bool,
     cancelled: &dyn Fn() -> bool,
@@ -3950,10 +3999,13 @@ fn deliver_prompt(
             if cancelled() {
                 return Err("prompt cancelled".into());
             }
-            orca_send(&handle, &text, enter, |args| {
-                command(&orca_program()?, args, &cancelled)
+            let went = orca_send(&handle, &text, enter, |args| {
+                let orca = crate::program(&orca_program()?);
+                let limit = DISPATCH_LIMIT + TURN_START;
+                dispatch_bytes(orca, args, &cancelled, 65536, limit)
+                    .map(|out| String::from_utf8_lossy(&out).trim().to_owned())
             })?;
-            return Ok(format!("Prompt {file} sent to {agent_name} in Orca"));
+            return Ok(went.replace("{}", agent_name));
         }
         Reached::Herdr(name) => {
             if path.is_none() {
@@ -3964,7 +4016,7 @@ fn deliver_prompt(
             }
             let text = hosted_text(std::str::from_utf8(text)?, true)?;
             herdr_prompt(&name, &text, |args| command("herdr", args, &cancelled))?;
-            return Ok(format!("Prompt {file} sent to {agent_name} in herdr"));
+            return Ok(format!("sent to {agent_name} in herdr"));
         }
         // v7.9 ticket 142: the prompt is a turn on the agent's thread.
         Reached::AppServer(..) => {
@@ -3978,9 +4030,7 @@ fn deliver_prompt(
                 return Err("prompt cancelled".into());
             }
             crate::app_server::send_turn(agent_name, &text)?;
-            return Ok(format!(
-                "Prompt {file} sent to {agent_name} as a turn (app-server)"
-            ));
+            return Ok(format!("sent to {agent_name} as a turn (app-server)"));
         }
     };
     if cancelled() {
@@ -4042,9 +4092,10 @@ fn deliver_prompt(
         let _ = tmux_status(&["delete-buffer", "-b", &buffer]);
     }
     sent?;
-    Ok(format!(
-        "Prompt {file} sent to {agent_name}; tmux attach -t vibe"
-    ))
+    Ok(match enter {
+        true => format!("sent to {agent_name}; tmux attach -t vibe"),
+        false => format!("typed into {agent_name}, not submitted; tmux attach -t vibe"),
+    })
 }
 /// v7.9 ticket 201: paste into the agent's window by its id (`2` or `a.b` as a target would
 /// be misread); no id gets nothing. Ticket 221: the id is the one `ensure_agent` found.
@@ -4617,12 +4668,10 @@ fn perform(
             ) {
                 return Err("agent is waiting; use Answer mode".into());
             }
-            deliver_prompt(None, text.as_bytes(), "dictation", agent, true, cancelled)
-                .map(|_| {
-                    format!(
-                        "Dictation sent to {agent} ({} characters)",
-                        text.chars().count()
-                    )
+            deliver_prompt(None, text.as_bytes(), agent, true, cancelled)
+                .map(|went| {
+                    let went = went.trim_end_matches("; tmux attach -t vibe");
+                    format!("Dictation {went} ({} characters)", text.chars().count())
                 })
                 // Host failures can echo submitted text.
                 .map_err(|_| format!("send dictation: delivery to {agent} failed").into())
@@ -4655,7 +4704,7 @@ fn perform(
                 wl_copy(in_unit())
             })?;
             Ok(format!(
-                "Prompt {file} (Edited in this sequence) pasted into the focused window"
+                "Prompt {file} (Edited in this sequence): paste keys sent to the focused window"
             ))
         }
         Action::Prompt {
@@ -4672,7 +4721,9 @@ fn perform(
             paste_focused(*shift, *enter, clipboard, cancelled, tap, || {
                 wl_copy(in_unit())
             })?;
-            Ok(format!("Prompt {file} pasted into the focused window"))
+            Ok(format!(
+                "Prompt {file}: paste keys sent to the focused window"
+            ))
         }
         Action::Command { window, dir, line } => run_command(window, dir, line),
         Action::Application(path) => launch(path, &cancelled),
@@ -6033,6 +6084,8 @@ mod tests {
                 "--text",
                 "Review this; rm -rf /",
                 "--enter",
+                "--wait-submit",
+                "2",
                 "--json"
             ]
         );
@@ -6043,6 +6096,87 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             "Orca terminal send (paste): Orca: Start the Orca app first."
+        );
+    }
+
+    /// v9 ticket 13: a send says no more than Orca's receipt does, and is typed again only
+    /// when Orca says it typed nothing.
+    #[test]
+    fn a_send_notice_claims_only_what_orca_reported() {
+        let sent = |enter: bool, reply: &str| {
+            orca_send("term_9", "x", enter, |_| Ok(reply.into())).map_err(|e| e.to_string())
+        };
+        let receipt = |stages: &str, observation: &str, more: &str| {
+            format!(
+                r#"{{"ok":true,"result":{{"send":{{"handle":"term_9","accepted":true,"prompt":{{"requestId":"r","provider":"claude","stages":[{stages}],"observation":"{observation}"{more}}}}}}}}}"#
+            )
+        };
+        let unconfirmed = "sent to {} in Orca · turn start not confirmed";
+        for (reply, says) in [
+            (
+                receipt(r#""input_accepted","turn_started""#, "supported", ""),
+                "sent to {} in Orca · turn started",
+            ),
+            (receipt(r#""input_accepted""#, "supported", ""), unconfirmed),
+            (
+                receipt(r#""input_accepted""#, "unsupported", ""),
+                unconfirmed,
+            ),
+            (r#"{"ok":true,"result":{}}"#.into(), unconfirmed),
+            ("not JSON".into(), unconfirmed),
+            (
+                receipt(r#""input_accepted""#, "permission", ""),
+                "sent to {} in Orca · turn not started: it is waiting for your permission",
+            ),
+            (
+                receipt(r#""input_accepted""#, "incarnation_replaced", ""),
+                "sent to {} in Orca · turn start not confirmed: its terminal restarted",
+            ),
+        ] {
+            assert_eq!(sent(true, &reply).as_deref(), Ok(says), "{reply}");
+        }
+        // Without Enter nothing is submitted, whatever the reply.
+        assert_eq!(
+            sent(false, r#"{"ok":true}"#).as_deref(),
+            Ok("typed into {} in Orca · not submitted")
+        );
+        let held = receipt(
+            r#""input_accepted""#,
+            "supported",
+            r#","submit":{"withheldFor":"terminal-input"}"#,
+        );
+        assert_eq!(
+            sent(true, &held).unwrap_err(),
+            "Orca terminal send (Enter): typed, not submitted: Orca held Enter back; press Enter in its terminal"
+        );
+        let refused = r#"{"ok":true,"result":{"send":{"accepted":false,"refusedReason":"busy"}}}"#;
+        assert_eq!(
+            sent(true, refused).unwrap_err(),
+            "Orca terminal send (paste): Orca refused the input: busy"
+        );
+
+        // An old host refuses the wait before typing: sent once more, without it.
+        let tries = |message: &str| {
+            let mut calls = Vec::new();
+            let result = orca_send("term_9", "x", true, |args| {
+                calls.push(args.contains(&"--wait-submit".to_owned()));
+                Ok(match calls.len() {
+                    1 => format!(
+                        r#"{{"ok":false,"error":{{"code":"incompatible_runtime","message":"{message}"}}}}"#
+                    ),
+                    _ => r#"{"ok":true}"#.into(),
+                })
+            });
+            (calls, result.is_ok())
+        };
+        assert_eq!(
+            tries("This Orca host does not support --wait-submit. No input was sent; update"),
+            (vec![true, false], true)
+        );
+        // The same code after the input was accepted: never typed twice.
+        assert_eq!(
+            tries("The Orca host changed and accepted input without a receipt."),
+            (vec![true], false)
         );
     }
 
@@ -7419,7 +7553,10 @@ mod tests {
                     Ok(())
                 })
                 .unwrap_or_else(|e| panic!("{action:?} {earlier:?}: {e}"));
-                assert!(done.contains("pasted into the focused window"), "{done}");
+                assert!(
+                    done.contains(": paste keys sent to the focused window"),
+                    "{done}"
+                );
                 assert_eq!(*taps.borrow(), 1, "the paste");
                 let got: Vec<String> = (0..fs::read_dir(root.join("copies")).unwrap().count())
                     .map(|n| fs::read_to_string(root.join(format!("copies/{n}"))).unwrap())

@@ -11035,7 +11035,8 @@ fn live_orca_uses_hook_folder_and_labels_workspace_fallback() {
             .any(|(lines, _)| lines[0].contains(" (workspace)"))
     );
 
-    let omp_status = |ui: &Terminal| {
+    let omp_status = |ui: &mut Terminal| {
+        ui.settle_agents(&[]);
         (ui.agent_rows().into_iter())
             .find(|r| r.name == "orca-omp")
             .unwrap()
@@ -11044,7 +11045,7 @@ fn live_orca_uses_hook_folder_and_labels_workspace_fallback() {
     };
     ui.agent_states[1].2 = AgentState::Idle;
     ui.orca_places = orca_places(&config, Some(&live[..1]), &hooks);
-    assert_eq!(omp_status(&ui), "NOT RUNNING");
+    assert_eq!(omp_status(&mut ui), "NOT RUNNING");
     assert!(
         orca_live_sessions(
             r#"{"result":{"hostScope":{"hostIds":["local"]},"truncated":true,"worktrees":[]}}"#
@@ -11052,14 +11053,14 @@ fn live_orca_uses_hook_folder_and_labels_workspace_fallback() {
         .is_none()
     );
     ui.orca_places = orca_places(&config, orca_live_sessions("invalid").as_deref(), &hooks);
-    assert_eq!(omp_status(&ui), "STATUS UNKNOWN");
+    assert_eq!(omp_status(&mut ui), "STATUS UNKNOWN");
 
     let mut other = live[1].clone();
     other.workspace = "/work/Other".into();
     other.pane = "another:omp".into();
     live.push(other);
     ui.orca_places = orca_places(&config, Some(&live), &hooks);
-    assert_eq!(omp_status(&ui), "STATUS UNKNOWN");
+    assert_eq!(omp_status(&mut ui), "STATUS UNKNOWN");
     config.agents[1].dir = Some("/work/VibeConsole".into());
     assert_eq!(
         orca_places(&config, Some(&live), &hooks)["orca-omp"]
@@ -11105,6 +11106,7 @@ fn orca_agent_folder_matches_workspaces_inside_it() {
     };
     let word = |ui: &mut Terminal, paths: &[&str]| {
         ui.orca_places = orca_places(&config, Some(&reply(paths)), &[]);
+        ui.settle_agents(&[]);
         ui.agent_rows()[0].state.label()
     };
     assert_eq!(word(&mut ui, &["/x/Documents/VibeConsole"]), "WORKING");
@@ -11112,8 +11114,8 @@ fn orca_agent_folder_matches_workspaces_inside_it() {
     // v7.8 ticket 70: live, but only outside the folder.
     assert_eq!(word(&mut ui, &["/x/Documents-old"]), "OTHER FOLDER");
     ui.agent_states[0].2 = AgentState::Thinking;
-    ui.apply_orca_places(&[]);
-    assert_eq!(ui.agent_states[0].2, AgentState::Idle, "its light is idle");
+    ui.settle_agents(&[]);
+    assert!(!ui.agent_states[0].2.is_busy(), "its light rests");
     assert_eq!(word(&mut ui, &[]), "NOT RUNNING");
     assert_eq!(
         word(
@@ -18999,11 +19001,12 @@ fn a_stuck_razer_write_is_given_up_once_and_the_keyboard_not_reopened() {
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
     let (mut failed, mut notice, mut opened) = (false, String::new(), 0);
     let started = Instant::now();
-    drive_rgb(
+    show_lights::drive_rgb(
         (&mut slot, &mut failed, &mut notice),
         true,
         Some((Some(Rgb::Static([255, 128, 0])), 120, Rgb::SPECTRUM)),
         None,
+        (&[], [0; 3]),
         |_| unreachable!("open while the keyboard is open"),
         "RGB keyboard",
     );
@@ -19019,11 +19022,12 @@ fn a_stuck_razer_write_is_given_up_once_and_the_keyboard_not_reopened() {
         "{notice}"
     );
     let again = Instant::now();
-    drive_rgb(
+    show_lights::drive_rgb(
         (&mut slot, &mut failed, &mut notice),
         true,
         Some((Some(Rgb::BreathRandom), 120, Rgb::SPECTRUM)),
         None,
+        (&[], [0; 3]),
         |rest| {
             opened += 1;
             RgbKeyboards::open(&dir, rest)
@@ -22632,7 +22636,7 @@ fn an_app_server_agent_with_no_server_shows_not_running() {
     let screens = ui.screens.join("\n----\n");
     assert!(
         screens.contains(&format!(
-            "cx-149 | app-server codex in {work} | not-running"
+            "cx-149 | app-server codex in {work} | NOT RUNNING"
         )),
         "{screens}"
     );
@@ -22794,7 +22798,7 @@ fn an_orca_agent_is_the_session_you_choose_until_that_one_ends() {
         ui.orca_places = orca_places(&config, Some(&live), &[]);
         ui.agent_states[0].2 = AgentState::Thinking;
         // Another session's hook in the folder is not this agent's state.
-        ui.apply_orca_places(&[("orca-claude".into(), AgentState::NeedsInput)]);
+        ui.settle_agents(&[("orca-claude".into(), AgentState::NeedsInput, String::new())]);
         let row = ui.agent_rows().remove(0);
         let light = ui.agent_states[0].2;
         // Only an ended one is pressed: a live one's jump would run the real `orca`.
@@ -22805,7 +22809,7 @@ fn an_orca_agent_is_the_session_you_choose_until_that_one_ends() {
     assert_eq!(row(&both).0, "FINISHED");
     assert_eq!(row(&both).1, AgentState::Finished);
     let (word, light, went) = row(&both[..1]);
-    assert_eq!((word, light), ("SESSION ENDED", AgentState::Idle));
+    assert_eq!((word, light), ("SESSION ENDED", AgentState::SessionEnded));
     assert_eq!(
         went.unwrap(),
         "Orca: the session chosen for orca-claude has ended; choose another in 3 Agents"
@@ -22815,6 +22819,7 @@ fn an_orca_agent_is_the_session_you_choose_until_that_one_ends() {
     let unnamed = orca_claudes(&folder, &both[..1]).replace(r#""orcaSessionId":"id-1","#, "");
     for live in [crate::status::orca_live_sessions(&unnamed), None] {
         ui.orca_places = orca_places(&config, live.as_deref(), &[]);
+        ui.settle_agents(&[]);
         assert_eq!(ui.agent_rows()[0].state.label(), "STATUS UNKNOWN");
     }
 
@@ -29373,6 +29378,7 @@ fn the_in_step_period_setting_reaches_frames_and_the_mouse() {
         keys: [
             Key::Up,
             Key::Up, // v7.8 ticket 28: Each device follows is the last row now
+            Key::Up, // v9 ticket 13: Agent status unknown after
             Key::Enter,
             Key::Up,
             Key::Up,
@@ -34669,10 +34675,10 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 26613;
+    const TERMINAL_LINES: usize = 26215;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`.
-    const HOST_USES: usize = 78;
+    const HOST_USES: usize = 40;
     fn sources(folder: &Path, found: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
@@ -37371,6 +37377,8 @@ fn a_renamed_prompt_keeps_each_sequences_place() {
     assert_eq!(ui.positions.current(pad, &new.sequences[0].1), Some(1));
     std::fs::remove_dir_all(dir).unwrap();
 }
+mod agent_state;
+mod held_keys;
 mod refresh;
 mod remove_many;
 mod run_modes;
