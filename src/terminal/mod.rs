@@ -38,7 +38,6 @@ use speaker::Speaker;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -47,6 +46,9 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use vibeconsole_core::config::{PROGRAM, preset_files, preset_name};
 use vibeconsole_core::numbers::{self, Numbers};
+use vibeconsole_core::system::clock::local;
+use vibeconsole_core::system::desktop::{AS_ADMIN, SETTINGS, SPEAK, on_bus};
+use vibeconsole_core::system::terminal as tty;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Key {
@@ -697,7 +699,7 @@ trait Ui: Screen + Devices + Host {}
 /// A blanket impl: any type with all three is a `Ui`, with nothing more to write.
 impl<T: Screen + Devices + Host> Ui for T {}
 
-type ConfigFileStamp = std::result::Result<(u64, u64, i64, i64), io::ErrorKind>;
+type ConfigFileStamp = std::result::Result<((u64, u64), std::time::SystemTime), io::ErrorKind>;
 
 struct DetectXbox {
     files: [ConfigFileStamp; vibeconsole_core::config::FILES.len()],
@@ -895,7 +897,7 @@ struct Terminal {
     port_missing_since: Option<Instant>,
     program_names: Vec<String>,
     program_snapshot: Option<crate::feedback::Payload>,
-    original: Option<libc::termios>,
+    original: Option<tty::Settings>,
     stop: Arc<AtomicBool>,
     signals: Vec<signal_hook::SigId>,
     /// v7.7 ticket 226: which signal set `stop` (0: none, or a stop from inside).
@@ -1891,7 +1893,10 @@ impl Terminal {
         // The in-process save count cannot see config edits and replacements by another process.
         let stamp = |path: &Path| {
             path.metadata()
-                .map(|file| (file.dev(), file.ino(), file.ctime(), file.ctime_nsec()))
+                .map(|file| {
+                    use vibeconsole_core::system::files;
+                    (files::identity(&file), files::changed(&file))
+                })
                 .map_err(|error| error.kind())
         };
         let dir = self.path.parent().unwrap_or(Path::new(""));
@@ -2046,7 +2051,7 @@ impl Terminal {
     /// v7.8 ticket 26: the devices Detect measures: how each is connected (read-only), and
     /// the results kept for it.
     fn speed_devices(&self) -> Speed {
-        let sys = Path::new("/sys");
+        let sys = Path::new(vibeconsole_core::system::SYS);
         let emulated = vibeconsole_core::emulated().is_some();
         let xbox = self.gamepad.as_ref().and_then(|pad| {
             let name = pad.connected().into_iter().next()?;
@@ -2351,37 +2356,19 @@ impl Terminal {
         if let Some(size) = self.script.as_ref().and_then(|play| play.size) {
             return size;
         }
-        // SAFETY: ioctl writes the borrowed winsize structure.
-        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-        unsafe { libc::ioctl(0, libc::TIOCGWINSZ, &mut size) };
-        (
-            if size.ws_col > 0 {
-                size.ws_col as usize
-            } else {
-                80
-            },
-            if size.ws_row > 0 {
-                size.ws_row as usize
-            } else {
-                24
-            },
-        )
+        let or = |size: usize, usual| if size > 0 { size } else { usual };
+        let (columns, rows) = tty::size();
+        (or(columns, 80), or(rows, 24))
     }
     fn open(path: &Path) -> Result<Self> {
         Self::open_mode(path, false)
     }
     fn open_mode(path: &Path, headless: bool) -> Result<Self> {
-        // SAFETY: tcgetattr initializes termios on success; descriptors are borrowed.
-        let original = if headless {
-            None
-        } else {
-            Some(unsafe {
-                let mut termios = std::mem::zeroed();
-                if libc::tcgetattr(0, &mut termios) != 0 {
-                    return Err("interactive mode needs a terminal on stdin".into());
-                }
-                termios
-            })
+        let original = match headless {
+            true => None,
+            false => Some(
+                tty::Settings::now().map_err(|_| "interactive mode needs a terminal on stdin")?,
+            ),
         };
         let mut terminal = Self {
             context: mappings::Context::FIRST,
@@ -2650,16 +2637,7 @@ impl Terminal {
         let Some(original) = original else {
             return Ok(terminal);
         };
-        let mut raw = original;
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
-        raw.c_iflag &= !(libc::IXON | libc::ICRNL);
-        raw.c_oflag &= !libc::OPOST;
-        raw.c_cc[libc::VMIN] = 1;
-        raw.c_cc[libc::VTIME] = 0;
-        // SAFETY: valid termios and stdin descriptor; Drop restores the original.
-        if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
+        original.session().apply()?; // Drop restores the original
         // v7.7 ticket 208: the terminal's title names this run, so the window extension can
         // tell its window from every other; the old title is pushed and comes back on quit.
         write!(
@@ -3558,7 +3536,7 @@ impl Terminal {
         }
         // v7.7 ticket 230: GNOME Shell still runs an older window extension than installed.
         let running = crate::actions::running_extension_version(|args| {
-            let mut argv = vec!["gdbus"];
+            let mut argv = vec![vibeconsole_core::system::desktop::BUS];
             argv.extend(args.iter().map(String::as_str));
             Host::run(self, &argv)
         });
@@ -4086,11 +4064,7 @@ impl Terminal {
                 // is still newer than the last report.
                 let written = (file.ok())
                     .and_then(|path| std::fs::metadata(path).ok())
-                    .map(|m| {
-                        use std::os::unix::fs::MetadataExt;
-                        let since = Duration::new(m.ctime().max(0) as u64, m.ctime_nsec() as u32);
-                        std::time::UNIX_EPOCH + since
-                    });
+                    .map(|m| vibeconsole_core::system::files::changed(&m));
                 let reported = (self.reports_dir().ok())
                     .and_then(|dir| crate::status::last_report(&dir, tool.program));
                 match (written, reported) {
@@ -5312,7 +5286,7 @@ impl Terminal {
         }
         // v7 ticket 108: the controller headset follows its option and the plugged-in card.
         if config.tuning.headset || self.headset_audio.as_ref().is_some_and(|h| h.holding()) {
-            let cards = std::fs::read_to_string("/proc/asound/cards").unwrap_or_default();
+            let cards = crate::gamepad::sound_cards();
             let audio = self.headset_audio.get_or_insert_with(|| {
                 crate::gamepad::HeadsetAudio::new(crate::gamepad::run_program())
             });
@@ -5539,7 +5513,7 @@ impl Terminal {
             Ok(None)
         }
         #[cfg(not(test))]
-        vibeconsole_core::program("spd-say")
+        vibeconsole_core::program(SPEAK)
             .args(["--wait", "--", phrase])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -6613,21 +6587,11 @@ impl Terminal {
     }
 
     fn voice_focus(&mut self) -> Result<String> {
-        crate::actions::focused_title(|argv| {
-            let args: Vec<_> = std::iter::once("gdbus")
-                .chain(argv.iter().map(String::as_str))
-                .collect();
-            Host::run(self, &args)
-        })
+        crate::actions::focused_title(on_bus(|args| Host::run(self, args)))
     }
 
     fn voice_activate(&mut self, title: &str) -> Result<bool> {
-        vibeconsole_core::listen_probe::activate_title(title, |argv| {
-            let args: Vec<_> = std::iter::once("gdbus")
-                .chain(argv.iter().map(String::as_str))
-                .collect();
-            Host::run(self, &args)
-        })
+        vibeconsole_core::listen_probe::activate_title(title, on_bus(|args| Host::run(self, args)))
     }
 
     fn voice_waiting(&mut self, agent: &str) -> bool {
@@ -8464,9 +8428,8 @@ impl Terminal {
             Err("button device selection timed out".into())
         });
         // The same physical presses were also delivered by the desktop to this tty.
-        // SAFETY: stdin is the borrowed tty; discard pending input only.
         if self.original.is_some() {
-            unsafe { libc::tcflush(0, libc::TCIFLUSH) };
+            tty::drop_typed();
         }
         if let Some(id) = selected? {
             let name = id.name.clone();
@@ -11596,47 +11559,25 @@ Changing musical settings while running is unsupported.",
             return Err(STOPPED.into());
         }
         let woken = wake.then(crate::wake::fd).flatten();
-        let mut fds = [
-            libc::pollfd {
-                fd: 0,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: woken.unwrap_or(-1), // a negative fd is ignored by poll
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        // SAFETY: two valid pollfds; no ownership transfer.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
-        if fds[1].revents & libc::POLLIN != 0 {
+        // Nothing woken: a negative input is never ready.
+        let inputs = [tty::STDIN, woken.unwrap_or(-1)];
+        let interrupted = |e: &io::Error| e.kind() == io::ErrorKind::Interrupted;
+        let [key, event] = match tty::readable(inputs, timeout) {
+            Err(e) if interrupted(&e) => return Ok(None),
+            ready => ready.map_err(stage(Stage::FileIo))?,
+        };
+        if event.bytes {
             crate::wake::drain();
         }
-        if ready > 0 && fds[0].revents == 0 {
-            return Ok(None); // woken by an event, no key
-        }
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                return Ok(None);
-            }
-            return Err(stage(Stage::FileIo)(error));
-        }
-        if ready == 0 {
-            return Ok(None);
+        if !key.any {
+            return Ok(None); // the time is over, or an event woke it
         }
         let mut byte = [0];
-        // SAFETY: read one byte into valid storage. Stdin's buffered reader would
-        // hide escape-sequence bytes from poll, so use the same fd for both.
-        let count = unsafe { libc::read(0, byte.as_mut_ptr().cast(), 1) };
-        if count < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                return Ok(None);
-            }
-            return Err(stage(Stage::FileIo)(error));
-        }
+        // Stdin's buffered reader would hide escape-sequence bytes from the wait.
+        let count = match tty::read(&mut byte) {
+            Err(e) if interrupted(&e) => return Ok(None),
+            count => count.map_err(stage(Stage::FileIo))?,
+        };
         if count == 0 {
             return Err("file I/O: terminal input ended".into());
         }
@@ -11677,11 +11618,8 @@ impl Drop for Terminal {
         self.actions.cancel();
         self.controller = None;
         self.input = None;
-        // SAFETY: the terminal snapshot came from tcgetattr.
-        unsafe {
-            if let Some(original) = &self.original {
-                libc::tcsetattr(0, libc::TCSANOW, original);
-            }
+        if let Some(original) = &self.original {
+            let _ = original.apply();
         }
         for signal in self.signals.drain(..) {
             signal_hook::low_level::unregister(signal);
@@ -11851,7 +11789,7 @@ impl Devices for Terminal {
         self.program_names.clone()
     }
     fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
-        crate::gamepad::xbox_link(std::path::Path::new("/sys"))
+        crate::gamepad::xbox_link(std::path::Path::new(vibeconsole_core::system::SYS))
     }
     fn meter_mode(&mut self, on: bool, device: Option<&str>) -> Result<()> {
         if on {
@@ -11920,7 +11858,7 @@ impl Devices for Terminal {
     }
     fn xbox_audio(&self) -> (Option<&'static str>, String) {
         let bound = crate::gamepad::bound_drivers();
-        let cards = std::fs::read_to_string("/proc/asound/cards").unwrap_or_default();
+        let cards = crate::gamepad::sound_cards();
         (crate::gamepad::driver_in_use(&bound), cards)
     }
     fn test_rumble(&mut self, tuning: &mappings::Tuning) -> Result<String> {
@@ -11955,9 +11893,8 @@ impl Devices for Terminal {
         use vibeconsole_core::button_devices::{KEYBOARD, types_text, unpickable};
         let picked = self.detecting(Page::Learn, Terminal::pick_keyboard_key);
         // The same presses were also delivered by the desktop to this tty.
-        // SAFETY: stdin is the borrowed tty; discard pending input only.
         if self.original.is_some() {
-            unsafe { libc::tcflush(0, libc::TCIFLUSH) };
+            tty::drop_typed();
         }
         let Some(code) = picked? else {
             return Ok(None);
@@ -11999,10 +11936,7 @@ impl Devices for Terminal {
                 }
             })();
             // Discard pass-through bytes on success, cancellation, and capture failures.
-            // SAFETY: borrowed terminal descriptor, flush input only.
-            unsafe {
-                libc::tcflush(0, libc::TCIFLUSH);
-            }
+            tty::drop_typed();
             result
         })
     }
@@ -12380,9 +12314,7 @@ impl Host for Terminal {
         if self.script.is_some() {
             return Err("Bluetooth: not asked in tests".into());
         }
-        let out = vibeconsole_core::program("bluetoothctl")
-            .args(["devices", "Paired"])
-            .output()
+        let out = (vibeconsole_core::system::desktop::paired_bluetooth())
             .map_err(|e| format!("Bluetooth devices unavailable: bluetoothctl: {e}"))?;
         Ok(paired_devices(&String::from_utf8_lossy(&out.stdout)))
     }
@@ -12423,10 +12355,7 @@ impl Host for Terminal {
         let original = self
             .original
             .ok_or("validation: editor needs an interactive terminal")?;
-        // SAFETY: restore the saved terminal state only while the editor owns it.
-        if unsafe { libc::tcsetattr(0, libc::TCSANOW, &original) } != 0 {
-            return Err(stage(Stage::FileIo)(io::Error::last_os_error()));
-        }
+        original.apply().map_err(stage(Stage::FileIo))?;
         write!(io::stdout(), "{REPORTS_OFF}\x1b[0m\x1b[?25h\x1b[?1049l")
             .map_err(stage(Stage::FileIo))?;
         io::stdout().flush().map_err(stage(Stage::FileIo))?;
@@ -12441,15 +12370,7 @@ impl Host for Terminal {
             .args(parts)
             .arg(path)
             .status();
-        let mut raw = original;
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
-        raw.c_iflag &= !(libc::IXON | libc::ICRNL);
-        raw.c_oflag &= !libc::OPOST;
-        raw.c_cc[libc::VMIN] = 1;
-        raw.c_cc[libc::VTIME] = 0;
-        if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) } != 0 {
-            return Err(stage(Stage::FileIo)(io::Error::last_os_error()));
-        }
+        (original.session().apply()).map_err(stage(Stage::FileIo))?;
         write!(
             io::stdout(),
             "\x1b[?1049h\x1b[?25l\x1b[2J{REPORTS_ON}\x1b]2;{}\x07",
@@ -13507,11 +13428,9 @@ enum Phase {
 
 /// `HH:MM` local time for seconds since 1970 (v7.7 ticket 163).
 fn clock(secs: u64) -> String {
-    // SAFETY: localtime_r fills the zeroed struct from a valid time_t.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let time = secs as libc::time_t;
-    unsafe { libc::localtime_r(&time, &mut tm) };
-    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    local(secs).map_or("unknown".into(), |at| {
+        format!("{:02}:{:02}", at.hour, at.minute)
+    })
 }
 /// v7.9 ticket 15: `YYYY-MM-DD HH:MM` local time now, for a single-use prompt's note.
 fn sent_at() -> String {
@@ -13654,11 +13573,9 @@ fn reset_text(resets: u64, now: u64) -> String {
     if resets <= now + 24 * 3600 {
         return clock(resets);
     }
-    // SAFETY: localtime_r fills the zeroed struct from a valid time_t.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let time = resets as libc::time_t;
-    unsafe { libc::localtime_r(&time, &mut tm) };
-    let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][tm.tm_wday.clamp(0, 6) as usize];
+    let day = local(resets).map_or("", |at| {
+        ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][at.weekday]
+    });
     format!("{day} {}", clock(resets))
 }
 /// v9 ticket 03: each account's limits once, from its newest report: `Claude · 5h 58% left,
@@ -14798,7 +14715,7 @@ fn spoken_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
             spoken.remove(i);
         } else {
             let (path_var, _, _) = ui.lookup_env();
-            if !mappings::executable_on_path(&path_var, "spd-say") {
+            if !mappings::executable_on_path(&path_var, SPEAK) {
                 return Err(format!("validation: unavailable: {SPD_SAY_MISSING}").into());
             }
             // In `Spoken::ALL` order, so the file reads the same way each time.
@@ -15712,7 +15629,7 @@ fn starter_packs(ui: &mut impl Ui, path: &Path) -> Result<()> {
     };
     let program = u8::try_from(at + 1)?;
     // The Desktop pack reads GNOME's own shortcuts (identifiers, through the injected runner).
-    let mut read = |schema: &str, key: &str| ui.run(&["gsettings", "get", schema, key]).ok();
+    let mut read = |schema: &str, key: &str| ui.run(&[SETTINGS, "get", schema, key]).ok();
     let (pack_mappings, left_out) =
         mappings::starter_pack(pack, program, &config, browser, &agent, &mut read)
             .map_err(|e| format!("validation: {name} pack: {e}; nothing saved"))?;
@@ -17951,9 +17868,9 @@ fn run_and_read_back(ui: &mut impl Ui, driver: &str) -> Result<String> {
     // v7.9 ticket 244: once set up, pkexec runs the root-owned helper with no password.
     let result = if helper {
         let helper = crate::gamepad::driver_helper_path();
-        ui.run_driver_switch(&["pkexec", &helper.to_string_lossy(), driver])
+        ui.run_driver_switch(&[AS_ADMIN, &helper.to_string_lossy(), driver])
     } else {
-        ui.run_driver_switch(&["pkexec", &exe, "xbox-driver", driver])
+        ui.run_driver_switch(&[AS_ADMIN, &exe, "xbox-driver", driver])
     };
     let message = match result {
         Err(error) => format!(
@@ -18093,7 +18010,7 @@ impl Devices for Cli {
         Err("unavailable here".into())
     }
     fn xbox_link(&self) -> (Option<crate::gamepad::Link>, Option<String>) {
-        crate::gamepad::xbox_link(Path::new("/sys"))
+        crate::gamepad::xbox_link(Path::new(vibeconsole_core::system::SYS))
     }
 }
 impl Host for Cli {
@@ -18171,7 +18088,7 @@ fn light_rule_menu(ui: &mut impl Ui) -> Result<()> {
         .to_str()
         .ok_or("this program's path isn't text")?
         .to_owned();
-    let message = match ui.run(&["pkexec", &exe, "xbox-light-rule", action]) {
+    let message = match ui.run(&[AS_ADMIN, &exe, "xbox-light-rule", action]) {
         Ok(_) if action == "install" => {
             format!(
                 "Light rule installed.\n{}",
@@ -18254,7 +18171,7 @@ fn driver_helper_menu(ui: &mut impl Ui) -> Result<()> {
         .to_str()
         .ok_or("this program's path isn't text")?
         .to_owned();
-    let message = match ui.run(&["pkexec", &exe, "xbox-driver-helper", action]) {
+    let message = match ui.run(&[AS_ADMIN, &exe, "xbox-driver-helper", action]) {
         Ok(_) if action == "install" && stale.is_some() => {
             "Refreshed: password-free Xbox driver switches now run this VibeConsole.".to_owned()
         }
@@ -18288,29 +18205,18 @@ fn audio_test(ui: &mut impl Ui, mic: bool) -> Result<()> {
                 let file = file.to_str().ok_or("runtime folder isn't text")?.to_owned();
                 ui.draw("Test mic: recording 5 seconds, speak now…")?;
                 let result = ui
-                    .run(&[
-                        "arecord", "-D", &device, "-f", "S16_LE", "-r", "48000", "-c", "1", "-d",
-                        "5", &file,
-                    ])
+                    .run(&vibeconsole_core::system::desktop::record_mic(
+                        &device, &file,
+                    ))
                     .and_then(|_| {
                         ui.draw("Test mic: playing it back…")?;
-                        ui.run(&["aplay", &file])
+                        ui.run(&vibeconsole_core::system::desktop::play_file(&file))
                     });
                 let _ = std::fs::remove_file(&file);
                 result
             } else {
                 ui.draw("Test speaker: playing a test sound in the headset…")?;
-                ui.run(&[
-                    "speaker-test",
-                    "-D",
-                    &device,
-                    "-c",
-                    "2",
-                    "-t",
-                    "wav",
-                    "-l",
-                    "1",
-                ])
+                ui.run(&vibeconsole_core::system::desktop::test_speaker(&device))
             };
             match result {
                 Ok(_) if mic => "Test mic: done. Did you hear your voice?".to_owned(),
@@ -20382,29 +20288,12 @@ fn reset_file(path: &Path) -> Result<PathBuf> {
 }
 /// Local time as `YYYYmmdd-HHMMSS` for reset backups.
 fn stamp() -> Result<String> {
-    let mut now = 0;
-    // SAFETY: localtime_r writes to the provided tm; strftime writes within the fixed buffer.
-    let stamp = unsafe {
-        libc::time(&mut now);
-        let mut date = std::mem::zeroed::<libc::tm>();
-        if libc::localtime_r(&now, &mut date).is_null() {
-            return Err("config save: Cannot create reset backup timestamp".into());
-        }
-        let mut buffer = [0u8; 16];
-        if libc::strftime(
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            c"%Y%m%d-%H%M%S".as_ptr(),
-            &date,
-        ) == 0
-        {
-            return Err("config save: Cannot format reset backup timestamp".into());
-        }
-        std::ffi::CStr::from_ptr(buffer.as_ptr().cast())
-            .to_str()?
-            .to_owned()
-    };
-    Ok(stamp)
+    let now = std::time::UNIX_EPOCH.elapsed()?.as_secs();
+    let at = local(now).ok_or("config save: Cannot create reset backup timestamp")?;
+    Ok(format!(
+        "{}{:02}{:02}-{:02}{:02}{:02}",
+        at.year, at.month, at.day, at.hour, at.minute, at.second
+    ))
 }
 /// Back up every config file there is as `<name>.bak-<stamp>` (never overwriting one; all
 /// or none: v7.7 ticket 194 split the config into files) and reset the config. Returns the
@@ -20416,11 +20305,11 @@ fn reset_file_at(path: &Path, stamp: &str) -> Result<PathBuf> {
     for file in files.filter(|f| path.with_file_name(f).exists()) {
         let copy = || -> Result<()> {
             let mut source = std::fs::File::open(path.with_file_name(file))?;
-            let mut target = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(backup(file))?;
+            let mut target =
+                vibeconsole_core::system::files::owner_only(&mut std::fs::OpenOptions::new())
+                    .write(true)
+                    .create_new(true)
+                    .open(backup(file))?;
             io::copy(&mut source, &mut target)?;
             target.sync_all()?;
             Ok(())

@@ -16,13 +16,12 @@ warning_budget = 16
 
 [dependencies]
 vibeconsole-core = { path = "core" }
-evdev = "0.13.2"
-libc = { version = "0.2", default-features = false }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 signal-hook = { version = "0.4.4", default-features = false }
 
 [dev-dependencies]
 vibeconsole-core = { path = "core", features = ["fakes"] }
+libc = { version = "0.2", default-features = false }
 # v9 ticket 09: snapshots of the main menus (tests only). Plain `cargo test` compares them;
 # `INSTA_UPDATE=always cargo test main_menus_look` rewrites them.
 insta = { version = "=1.49.0", default-features = false }

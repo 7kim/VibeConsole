@@ -21,7 +21,7 @@
 #   gh attestation verify FILE -R 7kim/VibeConsole
 #
 # Linux only: evdev, uinput, udev (gilrs), ALSA (midir), gdbus and tmux are Linux pieces, so
-# there is no Windows or macOS build to make yet.
+# there is no Windows or macOS build to make yet (windows-check.yml counts what is missing).
 #
 # CI gate: on a tag, the CI workflow (format, clippy, build, tests) runs on the tagged commit
 # alongside the packaging, and the draft release is made only when it passes. A dry run

@@ -2,10 +2,11 @@ use crate::Result;
 use crate::gamepad::ControllerConnection;
 use std::{
     fs::{self, File, OpenOptions},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
+pub use vibeconsole_core::system::desktop::EXTENSION_PROBE;
+use vibeconsole_core::system::{desktop, files, service};
 use vibeconsole_core::{Stage, staged as stage, uinput::Access};
 
 pub use vibeconsole_core::owner::Owner;
@@ -92,7 +93,7 @@ fn unit() -> Result<PathBuf> {
     if !base.is_absolute() {
         return Err("XDG_CONFIG_HOME must be absolute".into());
     }
-    Ok(base.join("systemd/user/vibeconsole.service"))
+    Ok(base.join(service::UNIT_FILE))
 }
 const EXTENSION_UUID: &str = "vibeconsole@vibeconsole.local";
 const EXTENSION_FILES: [(&str, &str); 2] = [
@@ -147,7 +148,7 @@ fn extension_dir() -> Result<PathBuf> {
     if !base.is_absolute() {
         return Err("XDG_DATA_HOME must be absolute".into());
     }
-    Ok(base.join("gnome-shell/extensions").join(EXTENSION_UUID))
+    Ok(base.join(desktop::EXTENSIONS).join(EXTENSION_UUID))
 }
 /// v7.9 ticket 240: how long past quit's app-server stop at its longest the login service gets
 /// before systemd kills it (37 s + 16 s = `TimeoutStopSec=53`). v9 ticket 92: up to 8 s of it
@@ -157,10 +158,7 @@ fn service() -> String {
     service_for(crate::app_server::STOP_WORST_CASE)
 }
 fn service_for(stop_worst_case: std::time::Duration) -> String {
-    format!(
-        "# Managed by VibeConsole\n[Unit]\nDescription=VibeConsole controller shortcuts\nAfter=graphical-session.target pipewire.service wireplumber.service\nPartOf=graphical-session.target\n\n[Service]\nType=simple\nExecStart=\"%h/.local/bin/vibeconsole\" daemon\nRestart=no\n# SIGTERM goes to the main process only, so its handled shutdown restores controller feedback\nKillMode=mixed\nTimeoutStopSec={}\n\n[Install]\nWantedBy=graphical-session.target\n",
-        (stop_worst_case + UNIT_STOP_MARGIN).as_secs()
-    )
+    service::unit(stop_worst_case + UNIT_STOP_MARGIN)
 }
 fn managed(path: &Path) -> Result<()> {
     if path.exists() && !fs::read_to_string(path)?.starts_with("# Managed by VibeConsole\n") {
@@ -170,9 +168,6 @@ fn managed(path: &Path) -> Result<()> {
 }
 /// How the journal line of a mode change starts (v9 ticket 12).
 pub const MODE_LINE: &str = "Mode: ";
-/// v7.7 ticket 203: journald's native socket. A terminal run's status lines go there, under
-/// the login service's name, so `journalctl --user -t vibeconsole` shows both.
-pub const JOURNAL: &str = "/run/systemd/journal/socket";
 /// One line to the journal; with no journal it is dropped and the run goes on. An emulated run
 /// also keeps it in its folder's `journal.log` (v9 ticket 123). Tests never call it (they keep
 /// the lines in their script).
@@ -180,17 +175,11 @@ pub const JOURNAL: &str = "/run/systemd/journal/socket";
 pub fn journal(line: &str) {
     let line = line.replace('\n', " | ");
     vibeconsole_core::emulated_log("journal.log", &line);
-    let message = format!("SYSLOG_IDENTIFIER=vibeconsole\nPRIORITY=6\nMESSAGE={line}\n");
-    if let Ok(socket) = std::os::unix::net::UnixDatagram::unbound() {
-        let _ = socket.send_to(message.as_bytes(), JOURNAL);
-    }
+    service::journal(&line);
 }
 /// Output is captured: Settings calls this inside the full-screen session.
 fn systemctl(args: &[&str]) -> Result<()> {
-    let output = vibeconsole_core::program("systemctl")
-        .arg("--user")
-        .args(args)
-        .output()?;
+    let output = service::services(args).output()?;
     if !output.status.success() {
         return Err(format!(
             "systemctl --user {} failed ({}): {}",
@@ -264,7 +253,7 @@ fn install_driver_helper(
     let binary = binary
         .to_str()
         .ok_or("validation: installed VibeConsole path is not UTF-8")?;
-    run(&["pkexec", binary, "xbox-driver-helper", "install"])
+    run(&[desktop::AS_ADMIN, binary, "xbox-driver-helper", "install"])
         .map(Some)
         .map_err(stage(Stage::InstallXboxDriver))
 }
@@ -375,10 +364,10 @@ const MODE_VARS: [(&str, &str); 4] = [
 const MODE_TOOLS: [(&str, &str); 9] = [
     ("tmux", "tmux agents, terminal commands, tmux jumps"),
     ("herdr", "herdr agents and their lights"),
-    ("gio", "app launchers"),
-    ("gdbus", "the window extension (focus, minimize)"),
-    ("wpctl", "volume and mute"),
-    ("pw-dump", "the Xbox headset"),
+    desktop::PROGRAMS[0],
+    desktop::PROGRAMS[1],
+    desktop::PROGRAMS[2],
+    desktop::PROGRAMS[3],
     ("timeout", "Ask <agent> (3 minutes at most)"),
     ("git", "Ask how to improve VibeConsole"),
     (
@@ -792,14 +781,6 @@ pub enum Fix {
     /// released, output paused while it runs), after asking.
     Flow,
 }
-/// What a missing prerequisite's Fedora package is called.
-const PACKAGES: [(&str, &str); 5] = [
-    ("gio", "glib2"),
-    ("wpctl", "wireplumber"),
-    ("systemctl", "systemd"),
-    ("tmux", "tmux"),
-    ("wl-copy", "wl-clipboard"),
-];
 /// v7.7 ticket 157: doctor's problems that have a fix, from what was probed: `/dev/uinput`
 /// (`None` when it opens), the prerequisites on PATH and the window extension answering.
 /// `exe`: this program, which the uinput repair runs as root.
@@ -817,7 +798,7 @@ pub fn problems(
             fix: uinput_fix(&access, exe),
         });
     }
-    for (program, package) in PACKAGES {
+    for (program, package) in desktop::PACKAGES {
         if !on_path(program) {
             found.push(Problem {
                 stage: "prerequisite",
@@ -831,9 +812,7 @@ pub fn problems(
             stage: "window extension",
             message: "Window extension off: launcher pads can't minimize or close windows".into(),
             fix: Fix::Run {
-                args: ["gnome-extensions", "enable", EXTENSION_UUID]
-                    .map(String::from)
-                    .to_vec(),
+                args: desktop::enable_extension(EXTENSION_UUID),
                 ask: format!(
                     "Turn on the window extension? (gnome-extensions enable {EXTENSION_UUID}; after vibeconsole install it needs one logout and login first)"
                 ),
@@ -862,7 +841,7 @@ fn uinput_fix(access: &Access, exe: Option<&str>) -> Fix {
         false => format!("It writes {}", files.join(" and ")),
     };
     Fix::Run {
-        args: ["pkexec", exe, "uinput-access", "install"]
+        args: [desktop::AS_ADMIN, exe, "uinput-access", "install"]
             .map(String::from)
             .to_vec(),
         ask: format!(
@@ -919,7 +898,7 @@ pub fn xbox_light_found(connected: bool, sys: &Path) -> std::result::Result<Stri
     if !connected {
         return Ok("Xbox button light: no Xbox controller connected".into());
     }
-    crate::gamepad::ButtonLight::open(&sys.join("class/leds"))
+    crate::gamepad::ButtonLight::open(&sys.join(crate::gamepad::LIGHTS))
         .map(|light| light.describe())
         .map_err(|error| {
             // v7.9 ticket 69: on Bluetooth the reason is the link, not xpad.
@@ -950,20 +929,6 @@ pub fn on_path(program: &str) -> bool {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .any(|p| p.join(program).is_file())
 }
-/// The gdbus call that asks whether the window extension answers (run through a runner).
-pub const EXTENSION_PROBE: [&str; 10] = [
-    "gdbus",
-    "call",
-    "--session",
-    "--dest",
-    "org.freedesktop.DBus",
-    "--object-path",
-    "/org/freedesktop/DBus",
-    "--method",
-    "org.freedesktop.DBus.NameHasOwner",
-    "org.vibeconsole.Windows",
-];
-
 /// `doctor`'s login-service line (v7 ticket 01). Nothing in VibeConsole disables the unit
 /// on its own; `startup-disable` (e.g. a test guide's cleanup) does, so doctor says so.
 fn login_doctor(installed: bool, mut systemctl: impl FnMut(&[&str]) -> Result<()>) -> String {
@@ -1021,17 +986,6 @@ fn mode_changes(mut journalctl: impl FnMut(&[&str]) -> Result<String>) -> Vec<St
     }
     let title = format!("Last {} mode changes, newest first:", lines.len());
     std::iter::once(title).chain(lines).collect()
-}
-/// What `journalctl` prints; its exit 1 with nothing said means no line matched.
-fn journalctl(args: &[&str]) -> Result<String> {
-    let output = vibeconsole_core::program("journalctl")
-        .args(args)
-        .output()?;
-    let said = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() && !said.trim().is_empty() {
-        return Err(format!("journalctl: {}", said.trim()).into());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 /// v7.7 ticket 215: `startup-status`'s run-state line from systemctl's answer (0 running,
 /// 3 not running; other codes already failed in `status_outcome`).
@@ -1436,15 +1390,14 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
             let source = std::env::current_exe()?;
             if source != binary {
                 let temp = binary.with_extension("new");
-                let mut output = OpenOptions::new()
+                let mut output = files::program(&mut OpenOptions::new())
                     .write(true)
                     .create_new(true)
-                    .mode(0o755)
                     .open(&temp)?;
                 let result = (|| -> Result<()> {
                     std::io::copy(&mut File::open(source)?, &mut output)?;
                     output.sync_all()?;
-                    fs::set_permissions(&temp, fs::Permissions::from_mode(0o755))?;
+                    files::make_program(&temp)?;
                     fs::rename(&temp, &binary)?;
                     Ok(())
                 })();
@@ -1492,8 +1445,7 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
         "startup-start" => systemctl(&["start", "vibeconsole.service"])?,
         "startup-stop" => systemctl(&["stop", "vibeconsole.service"])?,
         "startup-status" => {
-            let status = vibeconsole_core::program("systemctl")
-                .args(["--user", "status", UNIT, "--no-pager"])
+            let status = service::services(&["status", UNIT, "--no-pager"])
                 .status()
                 .map_err(|e| format!("startup-status: systemctl unavailable: {e}"))?;
             status_outcome(status.code())?;
@@ -1552,7 +1504,9 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 controllers.as_ref().map(|_| ()).map_err(Clone::clone),
             ));
             out.push(crate::gamepad::headset().to_string());
-            out.push(crate::gamepad::rumble_status(Path::new("/sys"))); // v9 ticket 54
+            out.push(crate::gamepad::rumble_status(Path::new(
+                vibeconsole_core::system::SYS,
+            ))); // v9 ticket 54
             // v7.9 tickets 278, 290: whether the password-free switch runs the installed
             // VibeConsole, whichever build asks.
             out.push(crate::gamepad::driver_helper_line(
@@ -1584,7 +1538,7 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
             let mut found: Vec<std::result::Result<String, String>> = Vec::new();
             found.push(xbox_light_found(
                 !matches!(controllers.as_deref(), Ok([])),
-                Path::new("/sys"),
+                Path::new(vibeconsole_core::system::SYS),
             ));
             // v7 ticket 113: the keyboard's lock-key LED (opened only, nothing sent) and RGB.
             // v9 ticket 67: the keyboards named here also get USB lines.
@@ -1676,7 +1630,7 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     "Recording unavailable: {e}; Select keys remains available"
                 )),
             }
-            for program in ["gio", "wpctl", "systemctl", "tmux", "wl-copy"] {
+            for (program, _) in desktop::PACKAGES {
                 let present = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
                     .any(|p| p.join(program).is_file());
                 out.push(format!(
@@ -1701,7 +1655,7 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
             let file = crate::status::state_dir().map(|d| d.join(crate::terminal::RUN_STATE));
             out.push(run_doctor(systemctl, file.as_deref().map_err(|e| e.to_string())).to_string());
             // v7.7 ticket 203: where status lines go (checked, nothing written).
-            out.push((if Path::new(JOURNAL).exists() {
+            out.push((if service::has_journal() {
                     "Status log: the login service and a terminal run write their status changes to the journal: journalctl --user -t vibeconsole"
                 } else {
                     "Status log: unavailable: no journal (no /run/systemd/journal/socket); a terminal run shows its status on screen only"
@@ -1731,18 +1685,8 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
             for tool in crate::status::TOOLS {
                 out.push(with_cli(tool.hooks_status(), tool.program, &path));
             }
-            let answering = vibeconsole_core::program("gdbus")
-                .args([
-                    "call",
-                    "--session",
-                    "--dest",
-                    "org.freedesktop.DBus",
-                    "--object-path",
-                    "/org/freedesktop/DBus",
-                    "--method",
-                    "org.freedesktop.DBus.NameHasOwner",
-                    "org.vibeconsole.Windows",
-                ])
+            let answering = vibeconsole_core::program(EXTENSION_PROBE[0])
+                .args(&EXTENSION_PROBE[1..])
                 .output()
                 .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("true"));
             // v7.7 ticket 230: an older copy still running after an install.
@@ -1800,7 +1744,7 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                         dictation: out
                             .iter()
                             .any(|l| l.starts_with("Dictation app") && l.ends_with("(running)")),
-                        speech: crate::mappings::executable_on_path(&path, "spd-say"),
+                        speech: crate::mappings::executable_on_path(&path, desktop::SPEAK),
                     };
                     out.push(keyboard_free_line(&config, here));
                 }
@@ -1815,7 +1759,10 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                     _ => {}
                 }
             }
-            let usb = vibeconsole_core::usb::report(Path::new("/sys/bus/usb/devices"), &usb);
+            let usb = vibeconsole_core::usb::report(
+                &Path::new(vibeconsole_core::system::SYS).join(vibeconsole_core::usb::DEVICES),
+                &usb,
+            );
             // v7.8 ticket 08: a checklist by default; every line with --all.
             if flags.is_empty() {
                 out = checklist(
@@ -1825,11 +1772,11 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 );
                 let more = out.pop(); // the "More:" line stays last
                 out.extend(usb);
-                out.extend(mode_changes(journalctl));
+                out.extend(mode_changes(service::journalctl));
                 out.extend(more);
             } else {
                 out.extend(usb);
-                out.extend(mode_changes(journalctl));
+                out.extend(mode_changes(service::journalctl));
             }
             println!("{}", out.join("\n"));
         }

@@ -2,6 +2,7 @@
 use crate::Result;
 use crate::config::place::at;
 use crate::feedback::Settings;
+use crate::system::process;
 use std::path::{Path, PathBuf};
 
 /// An agent's state. Files, hook JSON and the command line carry it as its word (`as_str`,
@@ -144,12 +145,11 @@ pub fn state_dir() -> Result<PathBuf> {
         static DIR: std::sync::OnceLock<std::result::Result<PathBuf, String>> =
             std::sync::OnceLock::new();
         let dir = DIR.get_or_init(|| {
-            use std::os::unix::fs::DirBuilderExt;
             let process = format!("vibeconsole-state-{}", std::process::id());
             let dir = std::env::temp_dir().join(process);
             // Removes a symlink itself, never what it points to.
             let _ = std::fs::remove_dir_all(&dir);
-            (std::fs::DirBuilder::new().mode(0o700).create(&dir))
+            (crate::system::files::owner_only_dir(&mut std::fs::DirBuilder::new()).create(&dir))
                 .map(|()| dir)
                 .map_err(|e| format!("test state folder: {e}"))
         });
@@ -208,20 +208,13 @@ fn read_in(dir: &Path, agent: &str, boot: Option<std::time::SystemTime>) -> Agen
         .unwrap_or(AgentState::Idle)
 }
 
-/// When the machine booted (`btime` in /proc/stat), None when it can't be read.
+/// When the machine booted, None when it can't be read.
 /// Tests pass their own, so none depends on how long this machine has been up.
 fn boot_time() -> Option<std::time::SystemTime> {
     if cfg!(any(test, feature = "fakes")) {
         return None;
     }
-    let stat = std::fs::read_to_string("/proc/stat").ok()?;
-    let secs = stat
-        .lines()
-        .find_map(|l| l.strip_prefix("btime "))?
-        .trim()
-        .parse()
-        .ok()?;
-    Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+    process::booted()
 }
 
 pub fn write(agent: &str, state: AgentState) -> Result<()> {
@@ -264,10 +257,12 @@ pub fn orca_status_age() -> Option<std::time::Duration> {
 /// Which report `agent`'s state file holds: a new one, of the same state too, is another file.
 /// None without a file.
 pub fn report_mark(agent: &str) -> Option<(u64, std::time::SystemTime)> {
-    use std::os::unix::fs::MetadataExt;
     let file = state_dir().ok()?.join(format!("agent-{agent}"));
     let file = std::fs::metadata(file).ok()?;
-    Some((file.ino(), file.modified().ok()?))
+    Some((
+        crate::system::files::identity(&file).1,
+        file.modified().ok()?,
+    ))
 }
 
 /// `agent-status <agent|-> <state> [ignored]`. `-` means "the agent in $VIBECONSOLE_AGENT", and
@@ -387,7 +382,7 @@ pub fn orca_last_session_in(dir: &Path, pane: &str, kind: &str) -> Option<String
             // Review of ticket 268: a session whose process is gone (a crash left its file)
             // is never named; no process found (pid 0) is kept, as `sessions_in` keeps it.
             let pid = fields[1].parse::<u32>().ok()?;
-            (pid == 0 || Path::new(&format!("/proc/{pid}")).exists()).then_some(())?;
+            (pid == 0 || process::exists(pid)).then_some(())?;
             Some((entry.metadata().ok()?.modified().ok()?, id.to_owned()))
         })
         .max()
@@ -592,8 +587,7 @@ pub fn event_command(args: &[String]) -> Result<()> {
         _ => None,
     }
     .ok_or("usage: vibeconsole agent-event <claude|codex|omp>, run by an agent's hook with its JSON on stdin")?;
-    // SAFETY: isatty only inspects descriptor 0.
-    if unsafe { libc::isatty(0) } == 1 {
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         return Err("agent-event: reading the hook input: stdin is a terminal, not a hook".into());
     }
     let event = read_event(std::io::stdin(), tool.events)?;
@@ -634,8 +628,7 @@ pub fn event_command(args: &[String]) -> Result<()> {
 /// `cwd` from the hook's stdin JSON. Which folder source it lights is decided when read, so
 /// Settings changes apply at once. Without hook input (a terminal) nothing is recorded.
 fn session_hook(state: AgentState) -> Result<()> {
-    // SAFETY: isatty only inspects descriptor 0.
-    if unsafe { libc::isatty(0) } == 1 {
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         return Ok(());
     }
     let mut input = String::new();
@@ -709,23 +702,15 @@ fn write_session(
 /// The agent process (`claude`, `codex`, `omp`) this hook runs under (Claude Code and Codex run hooks through a shell) and
 /// its program name, or (0, "") when none is found; a session whose process is gone is dropped.
 fn agent_process() -> (u32, &'static str) {
-    // SAFETY: getppid has no preconditions.
-    let mut pid = unsafe { libc::getppid() } as u32;
+    let mut pid = process::parent();
     for _ in 0..8 {
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        let Some((name, parent)) = process::named(pid) else {
             return (0, "");
         };
-        let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
-            return (0, "");
-        };
-        if let Some(kind) = programs().find(|k| *k == &stat[open + 1..close]) {
+        if let Some(kind) = programs().find(|k| *k == name) {
             return (pid, kind);
         }
-        match stat[close + 1..]
-            .split_whitespace()
-            .nth(1)
-            .and_then(|p| p.parse().ok())
-        {
+        match parent {
             Some(parent) if parent > 1 => pid = parent,
             _ => return (0, ""),
         }
@@ -868,7 +853,7 @@ fn orca_state(state: &str) -> Option<AgentState> {
 /// and whose report is older than `limit` is unknown.
 pub fn sessions(limit: std::time::Duration) -> Vec<Session> {
     let hooks = state_dir()
-        .map(|d| sessions_in(&d, limit, |pid| Path::new(&format!("/proc/{pid}")).exists()))
+        .map(|d| sessions_in(&d, limit, process::exists))
         .unwrap_or_default();
     let orca = orca_status_file()
         .and_then(|(path, age)| Some((std::fs::read_to_string(path).ok()?, age)))

@@ -12,9 +12,9 @@ const DEVICE: &str = "dev/uinput";
 /// The module's device, there once it is loaded (or built in).
 const CLASS: &str = "sys/class/misc/uinput";
 const BOOT_FILE: &str = "etc/modules-load.d/vibeconsole-uinput.conf";
-const BOOT: &str = include_str!("../../packaging/debian/vibeconsole-uinput.conf");
+const BOOT: &str = include_str!("../../../../packaging/debian/vibeconsole-uinput.conf");
 const RULE_FILE: &str = "etc/udev/rules.d/70-vibeconsole-uinput.rules";
-const RULE: &str = include_str!("../../packaging/debian/70-vibeconsole-uinput.rules");
+const RULE: &str = include_str!("../../../../packaging/debian/70-vibeconsole-uinput.rules");
 
 /// What was found when `/dev/uinput` doesn't open for this account.
 #[derive(Clone, Debug, PartialEq)]

@@ -9,12 +9,11 @@
 use crate::Result;
 use crate::codex_probe::{self, LIMIT, Tokens};
 use crate::status::AgentState;
+use crate::system::sockets::{UnixDatagram, UnixStream};
+use crate::system::{files, process, terminal};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -127,16 +126,9 @@ impl HookRoute {
     }
 }
 
-/// The process start time (field 22 of proc stat) distinguishes a reused PID after a crash.
+/// The process start time distinguishes a reused PID after a crash.
 fn hook_route(dir: &Path, pid: u32) -> Option<HookRoute> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let started = stat
-        .rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse::<u64>()
-        .ok()?;
+    let started = process::started(pid)?;
     Some(HookRoute {
         registration: dir.join(format!("hook-server-{pid}-{started}")),
         socket: dir.join(format!("h{pid:x}-{started:x}")),
@@ -672,7 +664,7 @@ fn start(
         );
     }
     std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)))
+        .and_then(|()| files::make_dir_owner_only(dir))
         .map_err(|e| stage(&format!("state folder {}: {e}", dir.display())))?;
     let socket = socket_path(dir, agent);
     let url = format!(
@@ -740,8 +732,7 @@ fn start(
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
             }
         };
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| stage(&e))?;
+        files::make_owner_only(&socket).map_err(|e| stage(&e))?;
         let thread = start_thread(agent, folder, dir, &from, &mut to, LIMIT, cancelled)?;
         // Serialize registration with disconnect so there is no hook route to a closed reader.
         let _turn = shared.turn.lock().unwrap_or_else(PoisonError::into_inner);
@@ -925,8 +916,7 @@ fn stop(sessions: BTreeMap<String, Session>, kill_after: Duration) -> Vec<(Strin
     }
     for (_, s) in &mut sessions {
         if matches!(s.child.try_wait(), Ok(None)) {
-            // SAFETY: the pid is our own child's, not yet waited for, so not reused.
-            unsafe { libc::kill(s.child.id() as libc::pid_t, libc::SIGTERM) };
+            process::ask_to_end(&s.child);
         }
     }
     let deadline = Instant::now() + kill_after;
@@ -1090,28 +1080,20 @@ fn take_hooks(
     stream: &UnixStream,
     notify: &mut impl FnMut(Value),
 ) -> io::Result<()> {
-    let mut fds = [hook.as_raw_fd(), stream.as_raw_fd()].map(|fd| libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    });
+    let inputs = [terminal::input(hook), terminal::input(stream)];
     loop {
-        // SAFETY: fds holds two valid descriptors for the duration of poll.
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e);
-        }
-        if fds[0].revents & libc::POLLIN != 0 {
+        let [hooks, messages] = match terminal::readable(inputs, -1) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            ready => ready?,
+        };
+        if hooks.bytes {
             let mut body = [0; 32];
             let len = hook.recv(&mut body)?;
             if let Ok(word) = std::str::from_utf8(&body[..len]) {
                 notify(json!({"method": HOOK, "state": word}));
             }
         }
-        if fds[1].revents != 0 {
+        if messages.any {
             return Ok(());
         }
     }

@@ -6,7 +6,6 @@ use crate::{Result, exchange};
 use serde_json::{Map, Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 mod check;
@@ -544,7 +543,11 @@ fn rename_files(files: &[(PathBuf, PathBuf)], between: impl FnOnce() -> Result<(
     let undo = |made: &[(PathBuf, PathBuf)]| {
         for (from, to) in made.iter().rev() {
             // Never the only name left, also when another program made a new `from`.
-            let file = |path| fs::symlink_metadata(path).map(|m| (m.dev(), m.ino())).ok();
+            let file = |path| {
+                fs::symlink_metadata(path)
+                    .map(|m| crate::system::files::identity(&m))
+                    .ok()
+            };
             if fs::hard_link(to, from).is_ok() || file(from) == file(to) {
                 let _ = fs::remove_file(to);
             }
@@ -584,10 +587,9 @@ fn rename_files(files: &[(PathBuf, PathBuf)], between: impl FnOnce() -> Result<(
 
 /// Create a new file (owner-only) with these bytes, synced; an existing file is an error.
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new()
+    let mut file = crate::system::files::owner_only(&mut OpenOptions::new())
         .write(true)
         .create_new(true)
-        .mode(0o600)
         .open(path)
         .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
     file.write_all(bytes)?;

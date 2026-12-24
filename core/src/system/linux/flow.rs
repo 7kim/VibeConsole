@@ -1,6 +1,6 @@
 //! Wispr Flow on Linux: its launchers, its processes (read from `/proc`, never guessed from
 //! names), and whether its helper has VibeConsole's keyboard.
-use super::{
+use crate::flow::{
     Approved, CANCELLED, DEFERRED, QUIT_LIMIT, Shortcuts, Step, WAIT_LIMIT, guard_quit, normalized,
     repair, shortcut_line,
 };

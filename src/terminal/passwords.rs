@@ -172,20 +172,8 @@ fn beside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Recei
     });
     answer
 }
-/// Whether the screen is locked, as the desktop says (v9 ticket 39 asks it too).
-pub(super) const SCREEN_LOCK: [&str; 11] = [
-    "gdbus",
-    "call",
-    "--session",
-    "--timeout",
-    "2",
-    "--dest",
-    "org.gnome.ScreenSaver",
-    "--object-path",
-    "/org/gnome/ScreenSaver",
-    "--method",
-    "org.gnome.ScreenSaver.GetActive",
-];
+pub(super) use vibeconsole_core::system::desktop::LAYOUT;
+pub(super) use vibeconsole_core::system::lock::SCREEN_LOCK;
 pub(super) fn screen_lock_answer(reply: Result<String>) -> Result<bool> {
     match reply?.trim() {
         "(false,)" => Ok(false),
@@ -193,13 +181,6 @@ pub(super) fn screen_lock_answer(reply: Result<String>) -> Result<bool> {
         _ => Err("unknown answer".into()),
     }
 }
-/// What GNOME is asked for the layout, as Configure's shortcut list asks it.
-pub(super) const LAYOUT: [&str; 4] = [
-    "gsettings",
-    "get",
-    "org.gnome.desktop.input-sources",
-    "sources",
-];
 fn layout(ui: &mut impl Host) -> Result<Layout> {
     Layout::reported(ui.run(&LAYOUT).ok().as_deref())
 }
@@ -209,28 +190,8 @@ impl Terminal {
     /// that isn't kept. Never holds a password, a PIN or a control pressed for one.
     fn password_says(&mut self, text: &str) {
         self.notice = text.to_owned();
-        let body = format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
-        let notify = [
-            "gdbus",
-            "call",
-            "--session",
-            "--timeout",
-            "2",
-            "--dest",
-            "org.freedesktop.Notifications",
-            "--object-path",
-            "/org/freedesktop/Notifications",
-            "--method",
-            "org.freedesktop.Notifications.Notify",
-            "VibeConsole",
-            "0",
-            "",
-            "VibeConsole",
-            &body,
-            "[]",
-            "{'transient': <true>}",
-            "5000",
-        ];
+        let notify = vibeconsole_core::system::desktop::notification(text);
+        let notify = notify.iter().map(String::as_str).collect::<Vec<_>>();
         let _ = Host::run(self, &notify); // the screen has it already
     }
     fn password_refused(&mut self, name: &str, why: &dyn std::fmt::Display) {
@@ -249,7 +210,10 @@ impl Terminal {
         if matches!(gnome, Ok(true)) {
             return gnome;
         }
-        match super::screen_lock::logind_locked(&mut |args| Host::run(self, args), &mut None) {
+        match vibeconsole_core::system::lock::logind_locked(
+            &mut |args| Host::run(self, args),
+            &mut None,
+        ) {
             Ok(true) => Ok(true),
             _ => gnome,
         }
@@ -272,13 +236,8 @@ impl Terminal {
         let entry = (config.passwords.iter().find(|p| p.name == name)).ok_or(
             "validation: it isn't saved in this setup; add it in 8 System › Saved passwords",
         )?;
-        let focused = crate::actions::focused_app(|argv| {
-            let args: Vec<_> = (std::iter::once("gdbus"))
-                .chain(argv.iter().map(String::as_str))
-                .collect();
-            Host::run(self, &args)
-        })
-        .map_err(stage(Stage::Process))?;
+        let focused = crate::actions::focused_app(on_bus(|args| Host::run(self, args)))
+            .map_err(stage(Stage::Process))?;
         match focused {
             Some(app) if entry.apps.contains(&app) => Ok(()),
             Some(app) => Err(format!("validation: {app} isn't one of its allowed windows").into()),

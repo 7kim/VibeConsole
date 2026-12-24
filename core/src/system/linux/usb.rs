@@ -395,6 +395,69 @@ pub fn report(devices: &Path, known: &Known) -> Vec<String> {
     out
 }
 
+/// The USB link of the device `vendor:product` (lowercase hex, as sysfs writes it), read from
+/// `<sys>/bus/usb/devices`: its speed and each input endpoint's kind and interval. None when
+/// it isn't on USB here.
+pub fn usb_link(sys: &Path, vendor: &str, product: &str) -> Option<String> {
+    let read = |p: &Path| std::fs::read_to_string(p).ok().map(|s| s.trim().to_owned());
+    let devices = sys.join(DEVICES);
+    let mut entries = std::fs::read_dir(&devices)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .collect::<Vec<_>>();
+    entries.sort();
+    let device = entries.iter().find(|d| {
+        read(&d.join("idVendor")).as_deref() == Some(vendor)
+            && read(&d.join("idProduct")).as_deref() == Some(product)
+    })?;
+    let name = device.file_name()?.to_str()?.to_owned();
+    let speed = read(&device.join("speed")).unwrap_or_else(|| "?".into());
+    let mut ins = Vec::new();
+    for interface in entries.iter().filter(|e| {
+        e.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(&format!("{name}:")))
+    }) {
+        let mut endpoints = std::fs::read_dir(interface)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("ep_"))
+            })
+            .collect::<Vec<_>>();
+        endpoints.sort();
+        for ep in endpoints {
+            if read(&ep.join("direction")).as_deref() != Some("in") {
+                continue;
+            }
+            let text = match read(&ep.join("type")).as_deref() {
+                Some("Interrupt") => format!(
+                    "polled every {}",
+                    read(&ep.join("interval")).unwrap_or_else(|| "?".into())
+                ),
+                Some("Bulk") => "bulk, read on demand".into(),
+                _ => continue,
+            };
+            if !ins.contains(&text) {
+                ins.push(text);
+            }
+        }
+    }
+    let mut link = format!("USB {speed} Mb/s");
+    for text in ins {
+        link.push_str(&format!(" · {text}"));
+    }
+    Some(link)
+}
+
+/// Where the kernel lists the USB devices, under `/sys`.
+pub const DEVICES: &str = "bus/usb/devices";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,7 +469,7 @@ mod tests {
             let root =
                 std::env::temp_dir().join(format!("vibeconsole-usb-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&root);
-            let text = include_str!("../../testdata/usb/sysfs.txt");
+            let text = include_str!("../../../../testdata/usb/sysfs.txt");
             for line in text.lines().filter(|l| !l.starts_with('#')) {
                 if let Some((path, driver)) = line.split_once(" -> ") {
                     fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();

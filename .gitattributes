@@ -1,0 +1,2 @@
+# A Windows checkout keeps the shell scripts runnable.
+*.sh text eol=lf

@@ -1,19 +1,18 @@
 //! Wispr Flow: starting it, or repairing it with one graceful quit and reopen.
 //!
 //! This file is the order, waits, cancellation and messages, the same on any platform. How
-//! Flow is found, identified, asked to quit and checked is [`linux`]'s alone.
+//! Flow is found, identified, asked to quit and checked is `system::flow`'s alone.
 use crate::Result;
 use std::time::{Duration, Instant};
 
-mod linux;
-pub(crate) use linux::start_or_repair;
-pub use linux::{
+pub(crate) use crate::system::flow::start_or_repair;
+pub use crate::system::flow::{
     READY_AS_IS, blocks, check_quit, check_quit_unasked, health, hears, installed, opens_at_login,
     ready_as_is, running, shortcut_clash_lines, shortcuts,
 };
 
 /// How long Flow may take to stop, and then to be ready.
-const WAIT_LIMIT: Duration = Duration::from_secs(8);
+pub(crate) const WAIT_LIMIT: Duration = Duration::from_secs(8);
 /// Flow's quit request boots a second Electron; given up on too soon, Flow may close unreopened.
 pub(crate) const QUIT_LIMIT: Duration = Duration::from_secs(20);
 
@@ -272,7 +271,7 @@ impl Approved {
 }
 /// The modifiers, sorted, and the other keys. The desktop doesn't tell a left modifier from a
 /// right one.
-fn normalized(keys: &[String]) -> (Vec<&str>, Vec<&str>) {
+pub(crate) fn normalized(keys: &[String]) -> (Vec<&str>, Vec<&str>) {
     let (mut modifiers, rest): (Vec<_>, Vec<_>) = (keys.iter())
         .map(|k| (k.strip_prefix("Right").filter(|m| is_modifier(m))).unwrap_or(k))
         .partition(|k| is_modifier(k));
@@ -287,11 +286,11 @@ pub fn only_modifiers(keys: &[String]) -> bool {
     !keys.is_empty() && keys.iter().all(|k| is_modifier(k))
 }
 
-const CANCELLED: &str = "Flow operation cancelled; output remains paused";
+pub(crate) const CANCELLED: &str = "Flow operation cancelled; output remains paused";
 pub const DEFERRED: &str = "Flow repair deferred";
 /// Whether a running Flow may be quit. `recording` proves activity; its absence can't rule
 /// out pending transcription, so the user must have `confirmed` too.
-fn guard_quit(recording: bool, confirmed: bool) -> Result<()> {
+pub(crate) fn guard_quit(recording: bool, confirmed: bool) -> Result<()> {
     if recording {
         return Err(format!("{DEFERRED}: Flow is recording; finish dictating first").into());
     }

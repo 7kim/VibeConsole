@@ -5,6 +5,7 @@
 use crate::{Result, mappings, runtime};
 use std::fs;
 use std::path::{Path, PathBuf};
+use vibeconsole_core::system::files;
 use vibeconsole_core::{Stage, staged as stage};
 
 /// What a skill that reads highlighted or copied text always says, whatever the agent wrote.
@@ -199,7 +200,7 @@ impl Skill {
                 "copied",
                 "copies",
                 "copy",
-                "wl-paste",
+                vibeconsole_core::system::desktop::READ_CLIPBOARD,
                 "xclip",
                 "xsel",
             ]
@@ -332,7 +333,7 @@ impl Skill {
                 if link.exists() && fs::canonicalize(link).ok() == fs::canonicalize(&own).ok() {
                     continue;
                 }
-                std::os::unix::fs::symlink(&own, link).map_err(at(link))?;
+                files::link(&own, link).map_err(at(link))?;
                 made.push(link);
             }
             Ok(())
@@ -612,7 +613,7 @@ impl Undo {
         let at = link.to_owned();
         self.step(
             link,
-            || Ok(std::os::unix::fs::symlink(own, link)?),
+            || Ok(files::link(own, link)?),
             move || Ok(fs::remove_file(&at)?),
         )
     }
@@ -626,7 +627,7 @@ impl Undo {
         self.step(
             link,
             || Ok(fs::remove_file(link)?),
-            move || Ok(std::os::unix::fs::symlink(&to, &at)?),
+            move || Ok(files::link(&to, &at)?),
         )
     }
     /// All of `steps`, or none: a failure takes back the ones done, last first.

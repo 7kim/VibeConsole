@@ -1,7 +1,11 @@
 use crate::key::Key;
 use crate::mappings::{Behavior, Mapping};
+pub use crate::system::lights::{RAZER, RAZER_ACCESSORY};
+pub(crate) use crate::system::typing::OUTPUT_NAME;
+#[cfg(test)]
+use crate::system::typing::pointer_events;
+use crate::system::{lights, typing};
 use crate::{Control, Event, Result};
-use evdev::{AttributeSet, EventType, InputEvent, uinput::VirtualDevice};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
@@ -467,42 +471,6 @@ impl Keyboard {
     }
 }
 
-// The Linux output (the later `cfg(target_os = "linux")` gate): the only place a `Key` becomes
-// an evdev key on its way to the desktop.
-
-/// A key as evdev names it.
-fn linux(key: Key) -> evdev::KeyCode {
-    evdev::KeyCode(key.0)
-}
-
-/// What the desktop sees VibeConsole's own keyboard as.
-pub(crate) const OUTPUT_NAME: &str = "VibeConsole virtual keyboard";
-
-fn create_output() -> Result<VirtualDevice> {
-    // Advertise a standard keyboard range so modifier-only mappings are classified as keyboards.
-    let mut supported = AttributeSet::<evdev::KeyCode>::new();
-    for code in 1..=Key::KEY_RIGHTMETA.0 {
-        supported.insert(linux(Key(code)));
-    }
-    // v7.8 ticket 10: the media keys Music & Sound taps.
-    for media in crate::actions::Media::ALL {
-        supported.insert(linux(media.key()));
-    }
-    let output = VirtualDevice::builder()
-        .and_then(|builder| builder.name(OUTPUT_NAME).with_keys(&supported)?.build())
-        .map_err(|error| {
-            // wispr-flow ticket 01: why, when it is the device that doesn't open.
-            match crate::uinput::check(std::path::Path::new("/")) {
-                None => format!("cannot create keyboard through /dev/uinput: {error}"),
-                Some(access) => format!(
-                    "cannot create keyboard through /dev/uinput: {}; fix it in 8 System › Problems, then Resume",
-                    access.explain()
-                ),
-            }
-        })?;
-    Ok(output)
-}
-
 /// Gives these keys back to the window in front, or says why it can't.
 pub type GiveBack = Box<dyn FnMut(&[Key]) -> Result<()>>;
 
@@ -511,10 +479,7 @@ pub struct Output {
     /// What times a risky hold: the system clock, or in tests the session's stopped one.
     pub time: crate::gamepad::Clock,
     /// None: a recording output (v7 ticket 51), for session tests; nothing reaches the desktop.
-    device: Option<VirtualDevice>,
-    /// v7.8 ticket 11: the mouse buttons and wheel, created at the first mouse key (never for
-    /// a recording output, which records them with the keys).
-    pointer: Option<VirtualDevice>,
+    device: Option<typing::Typing>,
     pub node: std::path::PathBuf,
     /// v9 ticket 117: asked before each key goes down, so a key picked on the user's own
     /// keyboard is given back by the desktop first and reaches the window.
@@ -526,50 +491,8 @@ pub struct Output {
     pub fail_next_press: bool,
 }
 
-/// v7.8 ticket 11: a key the pointer sends (mouse buttons, and the wheel's scroll keys).
-fn pointer_key(key: Key) -> bool {
-    matches!(
-        key,
-        Key::BTN_LEFT | Key::BTN_RIGHT | Key::BTN_MIDDLE | Key::KEY_SCROLLUP | Key::KEY_SCROLLDOWN
-    )
-}
-/// The pointer's events for a mouse key: a button follows the key; a scroll key's press is one
-/// wheel step (in hi-res units too), its release nothing.
-fn pointer_events(key: Key, down: bool) -> Vec<InputEvent> {
-    use evdev::RelativeAxisCode as Rel;
-    let step = match key {
-        Key::KEY_SCROLLUP => 1,
-        Key::KEY_SCROLLDOWN => -1,
-        _ => return vec![InputEvent::new(EventType::KEY.0, key.0, i32::from(down))],
-    };
-    match down {
-        true => vec![
-            InputEvent::new(EventType::RELATIVE.0, Rel::REL_WHEEL.0, step),
-            InputEvent::new(EventType::RELATIVE.0, Rel::REL_WHEEL_HI_RES.0, 120 * step),
-        ],
-        false => Vec::new(),
-    }
-}
-fn create_pointer() -> io::Result<VirtualDevice> {
-    use evdev::RelativeAxisCode as Rel;
-    let buttons =
-        AttributeSet::from_iter([Key::BTN_LEFT, Key::BTN_RIGHT, Key::BTN_MIDDLE].map(linux));
-    let axes = AttributeSet::from_iter([
-        Rel::REL_X,
-        Rel::REL_Y,
-        Rel::REL_WHEEL,
-        Rel::REL_WHEEL_HI_RES,
-    ]);
-    VirtualDevice::builder()?
-        .name("VibeConsole mouse buttons")
-        .with_keys(&buttons)?
-        .with_relative_axes(&axes)?
-        .build()
-}
-
 fn send(
-    device: &mut Option<VirtualDevice>,
-    pointer: &mut Option<VirtualDevice>,
+    device: &mut Option<typing::Typing>,
     give_back: &mut Option<GiveBack>,
     recorded: &mut Vec<(Key, bool)>,
     key: Key,
@@ -580,17 +503,7 @@ fn send(
         let _ = give_back(&[key]);
     }
     match device {
-        Some(_) if pointer_key(key) => {
-            if pointer.is_none() {
-                *pointer = Some(create_pointer()?);
-            }
-            let events = pointer_events(key, down);
-            match (events.is_empty(), pointer) {
-                (false, Some(pointer)) => pointer.emit(&events),
-                _ => Ok(()),
-            }
-        }
-        Some(device) => device.emit(&[InputEvent::new(EventType::KEY.0, key.0, i32::from(down))]),
+        Some(device) => device.send(key, down),
         None => {
             recorded.push((key, down));
             // v7.8 ticket 01: an emulated run's keys, for its checks to read.
@@ -620,15 +533,6 @@ pub struct LockLights {
     lit: Option<bool>,
     /// Chosen lights no keyboard offers, as messages (v7 ticket 128).
     pub missing: Vec<String>,
-}
-/// OpenRazer's keyboard driver in sysfs (v7 ticket 128).
-pub const RAZER: &str = "/sys/bus/hid/drivers/razerkbd";
-fn led_name(led: evdev::LedCode) -> &'static str {
-    match led {
-        evdev::LedCode::LED_CAPSL => "Caps Lock",
-        evdev::LedCode::LED_NUML => "Num Lock",
-        _ => "Scroll Lock",
-    }
 }
 /// v8 ticket 204: how long the session waits for one OpenRazer write.
 const RAZER_DEADLINE: Duration = Duration::from_secs(2);
@@ -733,60 +637,9 @@ impl LockLights {
     /// OpenRazer's driver files under `razer`). None chosen: Scroll Lock, else Caps Lock.
     /// A chosen light no keyboard offers is named in `missing`; nothing is sent until `show`.
     pub fn open_with(chosen: [bool; 4], razer: &Path) -> Result<Self> {
-        use evdev::{EventType, InputEvent, LedCode};
         off_when_emulated("Keyboard lights")?;
-        let auto = chosen == [false; 4];
-        let codes = [LedCode::LED_SCROLLL, LedCode::LED_CAPSL, LedCode::LED_NUML];
-        let mut leds = Vec::new();
-        let mut found = [false; 4];
-        for (path, device) in evdev::enumerate() {
-            let Some(supported) = device.supported_leds() else {
-                continue;
-            };
-            let wanted = if auto {
-                codes[..2]
-                    .iter()
-                    .find(|c| supported.contains(**c))
-                    .into_iter()
-                    .copied()
-                    .collect::<Vec<_>>()
-            } else {
-                codes
-                    .iter()
-                    .zip(chosen)
-                    .filter(|(c, on)| *on && supported.contains(**c))
-                    .map(|(c, _)| *c)
-                    .collect()
-            };
-            let typing = device
-                .supported_keys()
-                .is_some_and(|k| k.contains(linux(Key::KEY_A)));
-            let writable = std::fs::OpenOptions::new().write(true).open(&path).is_ok();
-            if wanted.is_empty() || !typing || !writable {
-                continue;
-            }
-            for led in wanted {
-                let Ok(mut device) = evdev::Device::open(&path) else {
-                    continue;
-                };
-                let was = device.get_led_state().is_ok_and(|s| s.contains(led));
-                let name = device.name().unwrap_or("keyboard").to_owned();
-                if let Some(i) = codes.iter().position(|c| *c == led) {
-                    found[i] = true;
-                }
-                leds.push(Led::new(
-                    &format!("{name}: {}", led_name(led)),
-                    was,
-                    Box::new(move |on| {
-                        device.send_events(&[InputEvent::new(
-                            EventType::LED.0,
-                            led.0,
-                            i32::from(on),
-                        )])
-                    }),
-                ));
-            }
-        }
+        let (mut leds, [scroll, caps, num]) = lights::lock_leds(chosen);
+        let mut found = [scroll, caps, num, false];
         if chosen[3] {
             let macros = macro_leds(razer);
             found[3] = !macros.is_empty();
@@ -951,8 +804,6 @@ impl RgbBoard {
         Ok(true)
     }
 }
-/// v7.7 ticket 189: OpenRazer's driver for speakers, mousepads and other accessories.
-pub const RAZER_ACCESSORY: &str = "/sys/bus/hid/drivers/razeraccessory";
 impl RgbKeyboards {
     /// Every keyboard under `driver` whose brightness can be read and whose effect files can
     /// be written. Nothing is sent until `show`.
@@ -989,10 +840,8 @@ impl RgbKeyboards {
         // v8 ticket 204: never blocks (a sysfs file opens at once; anything that would wait
         // counts as not writable).
         let writable = |dir: &Path, file: &str| {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
+            crate::system::files::never_waits(&mut std::fs::OpenOptions::new())
                 .write(true)
-                .custom_flags(libc::O_NONBLOCK)
                 .open(dir.join(file))
                 .is_ok()
         };
@@ -1486,36 +1335,13 @@ impl Output {
         }
         let mut keyboard = Keyboard::new(mappings)?;
         keyboard.running = false;
-        // v7.9 ticket 206: the virtual keyboard's errors are staged "keyboard output".
-        let mut device = create_output().map_err(crate::staged(crate::Stage::KeyboardOutput))?;
-        let started = std::time::Instant::now();
-        let node = loop {
-            match device.enumerate_dev_nodes_blocking() {
-                Ok(mut nodes) => {
-                    if let Some(path) = nodes
-                        .next()
-                        .transpose()
-                        .map_err(crate::staged(crate::Stage::KeyboardOutput))?
-                        && path.exists()
-                    {
-                        break path;
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(crate::staged(crate::Stage::KeyboardOutput)(e)),
-            }
-            if started.elapsed() > Duration::from_secs(2) {
-                return Err("keyboard output: keyboard registration timed out".into());
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
+        let device = typing::Typing::open()?;
         Ok(Self {
             keyboard,
             time: Default::default(),
+            node: device.node.clone(),
             device: Some(device),
-            pointer: None,
             give_back: None,
-            node,
             recorded: Vec::new(),
             #[cfg(any(test, feature = "fakes"))]
             fail_next_press: false,
@@ -1530,7 +1356,6 @@ impl Output {
             keyboard,
             time: Default::default(),
             device: None,
-            pointer: None,
             give_back: None,
             node: std::path::PathBuf::new(),
             recorded: Vec::new(),
@@ -1543,27 +1368,27 @@ impl Output {
         self.keyboard.take_early()
     }
     pub fn fire_due(&mut self) -> Result<Vec<(Control, bool)>> {
-        let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
+        let (device, recorded) = (&mut self.device, &mut self.recorded);
         let give_back = &mut self.give_back;
         (self.keyboard.fire_due(self.time.now(), &mut |key, down| {
             #[cfg(any(test, feature = "fakes"))]
             if down && std::mem::take(&mut self.fail_next_press) {
                 return Err(io::Error::other("simulated keyboard write failure"));
             }
-            send(device, pointer, give_back, recorded, key, down)
+            send(device, give_back, recorded, key, down)
         }))
         .map_err(crate::staged(crate::Stage::KeyboardOutput))
     }
     pub fn observe(&mut self, event: Event) -> Result<Option<(Control, bool)>> {
         let now = self.time.now();
-        let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
+        let (device, recorded) = (&mut self.device, &mut self.recorded);
         let give_back = &mut self.give_back;
         (self.keyboard.observe_at(event, now, &mut |key, down| {
             #[cfg(any(test, feature = "fakes"))]
             if down && std::mem::take(&mut self.fail_next_press) {
                 return Err(io::Error::other("simulated keyboard write failure"));
             }
-            send(device, pointer, give_back, recorded, key, down)
+            send(device, give_back, recorded, key, down)
         }))
         .map_err(crate::staged(crate::Stage::KeyboardOutput))
     }
@@ -1577,7 +1402,6 @@ impl Output {
             self.keyboard.held.insert(key);
             send(
                 &mut self.device,
-                &mut self.pointer,
                 &mut self.give_back,
                 &mut self.recorded,
                 key,
@@ -1589,10 +1413,10 @@ impl Output {
     }
 
     pub fn tap(&mut self, keys: &[Key]) -> Result<()> {
-        let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
+        let (device, recorded) = (&mut self.device, &mut self.recorded);
         let give_back = &mut self.give_back;
         (self.keyboard.tap(keys, &mut |key, down| {
-            send(device, pointer, give_back, recorded, key, down)
+            send(device, give_back, recorded, key, down)
         }))
         .map_err(crate::staged(crate::Stage::KeyboardOutput))
     }
@@ -1620,10 +1444,7 @@ impl Output {
                         return Err(io::Error::other("simulated keyboard write failure"));
                     }
                     match device {
-                        Some(device) => {
-                            let event = InputEvent::new(EventType::KEY.0, key.0, i32::from(down));
-                            device.emit(&[event])
-                        }
+                        Some(device) => device.send(key, down),
                         None => {
                             recorded.push((key, down));
                             Ok(())
@@ -1642,17 +1463,17 @@ impl Output {
         Ok(())
     }
     pub fn pause(&mut self) -> Result<()> {
-        let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
+        let (device, recorded) = (&mut self.device, &mut self.recorded);
         let give_back = &mut self.give_back;
         self.keyboard
-            .pause(&mut |key, down| send(device, pointer, give_back, recorded, key, down))
+            .pause(&mut |key, down| send(device, give_back, recorded, key, down))
             .map_err(crate::staged(crate::Stage::KeyboardOutput))
     }
     pub fn clear(&mut self) -> Result<()> {
-        let (device, pointer, recorded) = (&mut self.device, &mut self.pointer, &mut self.recorded);
+        let (device, recorded) = (&mut self.device, &mut self.recorded);
         let give_back = &mut self.give_back;
         self.keyboard
-            .clear(&mut |key, down| send(device, pointer, give_back, recorded, key, down))
+            .clear(&mut |key, down| send(device, give_back, recorded, key, down))
             .map_err(crate::staged(crate::Stage::KeyboardOutput))
     }
 }

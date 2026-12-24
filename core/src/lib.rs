@@ -17,19 +17,16 @@ pub mod mappings;
 pub mod midi;
 pub mod motion;
 pub mod numbers;
-pub mod owner;
 pub mod passwords;
-pub mod recording;
 pub mod replay;
 pub mod screen;
-pub mod sound;
 pub mod speed;
 pub mod status;
-pub mod uinput;
+pub mod system;
 pub mod usage;
-pub mod usb;
 pub mod varlock;
-pub mod wake;
+
+pub use system::{owner, recording, sound, uinput, usb, wake};
 
 // v7.9 ticket 255: tests only: a stand-in desktop for this thread. While set, every
 // `program` is the script `<root>/bin/<name>` run by sh, the configuration is under
@@ -94,7 +91,7 @@ pub fn program(name: impl AsRef<std::ffi::OsStr>) -> Command {
     match emulated() {
         None => Command::new(name),
         Some(dir) => {
-            let mut command = Command::new("/proc/self/exe");
+            let mut command = Command::new(system::process::THIS_PROGRAM);
             command.arg("emulated-tool").arg(dir).arg(name);
             command
         }
@@ -429,11 +426,7 @@ impl Detector {
 /// The Akai is on USB (`lsusb -d 09e8:1049`), checked before any MIDI port is opened.
 pub fn akai_connected() -> Result<()> {
     midi::real_midi()?; // v7.7 ticket 258: not even lsusb in tests
-    akai_connected_with(lsusb)
-}
-
-fn lsusb(args: &[&str]) -> std::io::Result<std::process::Output> {
-    program("lsusb").args(args).output()
+    akai_connected_with(system::desktop::usb_list)
 }
 
 fn akai_connected_with(
@@ -469,7 +462,7 @@ fn check_akai_usb(output: std::io::Result<std::process::Output>) -> Result<()> {
 /// failures name the "MIDI input" stage, as the session's open does (ticket 175).
 pub fn input_port() -> Result<String> {
     midi::real_midi()?;
-    input_port_with(lsusb, || {
+    input_port_with(system::desktop::usb_list, || {
         let midi = midir::MidiInput::new("VibeConsole probe")?;
         Ok(midi::akai_port(&midi)?.1)
     })

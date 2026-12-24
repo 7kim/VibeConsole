@@ -1,9 +1,7 @@
 use crate::Result;
 use std::{
-    collections::HashSet,
     fs,
     io::{self, Read},
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
@@ -14,6 +12,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+pub use crate::system::desktop::*;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Target {
@@ -378,13 +378,7 @@ impl Browser {
             Self::Firefox => ("firefox", "org.mozilla.firefox"),
             Self::Chrome => ("google-chrome", "com.google.Chrome"),
         };
-        if installed(binary) {
-            Some((binary, Vec::new()))
-        } else if installed("flatpak") {
-            Some(("flatpak", strings(&["run", flatpak])))
-        } else {
-            None
-        }
+        browser(binary, flatpak, installed)
     }
 }
 impl BrowserDo {
@@ -612,34 +606,6 @@ pub fn bluetooth_address(text: &str) -> bool {
             .iter()
             .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
 }
-/// v7.8 ticket 13: the connected Xbox controller's Bluetooth address, from sysfs: an input
-/// device on the Bluetooth bus (5) named like an Xbox controller, its `uniq` an address.
-/// Err says why not (over USB, or none connected).
-pub fn controller_address(sys: &Path) -> Result<String> {
-    let read =
-        |dir: &Path, f: &str| std::fs::read_to_string(dir.join(f)).map(|s| s.trim().to_owned());
-    let mut usb = false;
-    for input in std::fs::read_dir(sys.join("class/input"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let dir = input.path();
-        let name = read(&dir, "name").unwrap_or_default().to_lowercase();
-        if !name.contains("xbox") || crate::is_emulator(&name) {
-            continue;
-        }
-        let uniq = read(&dir, "uniq").unwrap_or_default().to_uppercase();
-        match read(&dir, "id/bustype").as_deref() {
-            Ok("0005") if bluetooth_address(&uniq) => return Ok(uniq),
-            _ => usb = true,
-        }
-    }
-    Err(match usb {
-        true => "Turn off Xbox controller: unavailable over USB (it turns off with the cable out, or by holding its Xbox button)".into(),
-        false => "Turn off Xbox controller: no Xbox controller is connected over Bluetooth".into(),
-    })
-}
 impl System {
     /// Every action but the panel (its rows follow these in Configure).
     pub const FIXED: [System; 16] = [
@@ -660,7 +626,7 @@ impl System {
         Self::Bluetooth(true),
         Self::Bluetooth(false),
     ];
-    fn on(on: bool) -> &'static str {
+    pub(crate) fn on(on: bool) -> &'static str {
         if on { "on" } else { "off" }
     }
     /// The config word after `system:`.
@@ -759,61 +725,7 @@ impl System {
     }
     /// The program and its single arguments; None for the screenshot (a key, not a program).
     pub fn command(&self) -> Option<(&'static str, Vec<String>)> {
-        let set = |schema: &str, key: &str, value: &str| {
-            ("gsettings", strings(&["set", schema, key, value]))
-        };
-        let tf = |b: bool| if b { "true" } else { "false" };
-        Some(match self {
-            // GNOME's own lock, on the session bus: it works from the login service too, which
-            // has no logind session for `loginctl lock-session` to lock.
-            Self::Lock => (
-                "gdbus",
-                strings(&[
-                    "call",
-                    "--session",
-                    "--dest",
-                    "org.gnome.ScreenSaver",
-                    "--object-path",
-                    "/org/gnome/ScreenSaver",
-                    "--method",
-                    "org.gnome.ScreenSaver.Lock",
-                ]),
-            ),
-            Self::Suspend => ("systemctl", strings(&["suspend"])),
-            // v7.9 ticket 241: GNOME asks the user and honours inhibitors and authorization;
-            // never --force or --no-prompt, and no fallback to systemctl.
-            Self::ShutDown => ("gnome-session-quit", strings(&["--power-off"])),
-            Self::Restart => ("gnome-session-quit", strings(&["--reboot"])),
-            Self::LogOut => ("gnome-session-quit", strings(&["--logout"])),
-            Self::Screenshot => return None,
-            // Banners off is Do Not Disturb on.
-            Self::DoNotDisturb(on) => {
-                set("org.gnome.desktop.notifications", "show-banners", tf(!on))
-            }
-            Self::NightLight(on) => set(
-                "org.gnome.settings-daemon.plugins.color",
-                "night-light-enabled",
-                tf(*on),
-            ),
-            Self::DarkStyle(on) => set(
-                "org.gnome.desktop.interface",
-                "color-scheme",
-                if *on { "prefer-dark" } else { "default" },
-            ),
-            Self::WiFi(on) => ("nmcli", strings(&["radio", "wifi", Self::on(*on)])),
-            Self::Bluetooth(on) => ("bluetoothctl", strings(&["power", Self::on(*on)])),
-            Self::EmptyTrash => ("gio", strings(&["trash", "--empty"])),
-            Self::Settings(panel) => ("gnome-control-center", vec![panel.clone()]),
-            Self::BluetoothDevice { address, connect } => (
-                "bluetoothctl",
-                vec![
-                    (if *connect { "connect" } else { "disconnect" }).into(),
-                    address.clone(),
-                ],
-            ),
-            // The address is looked up when pressed (`system`).
-            Self::ControllerOff => ("bluetoothctl", strings(&["disconnect"])),
-        })
+        crate::system::desktop::system_command(self)
     }
 }
 /// v7.8 ticket 12: a Fedora System action through `run` (program, arguments) or, for the
@@ -824,7 +736,13 @@ pub fn system(
     mut run: impl FnMut(&str, &[String]) -> Result<String>,
     tap: &dyn Fn(Vec<crate::key::Key>) -> Result<()>,
 ) -> Result<String> {
-    system_at(action, Path::new("/sys"), installed, &mut run, tap)
+    system_at(
+        action,
+        Path::new(crate::system::SYS),
+        installed,
+        &mut run,
+        tap,
+    )
 }
 /// [`system`] with sysfs at `sys` (tests pass a fixture for the controller's address).
 pub fn system_at(
@@ -844,18 +762,18 @@ pub fn system_at(
     if !installed(program) {
         return Err(format!("{}: unavailable: {program} isn't installed", action.label()).into());
     }
-    run(program, &args).map_err(|e| format!("{}: process: {e}", action.label()))?;
-    Ok(format!("{}: done", action.label()))
+    let done = match action {
+        System::Lock => crate::system::lock::lock_screen(run),
+        _ => run(program, &args).map(|_| "done".into()),
+    }
+    .map_err(|e| format!("{}: process: {e}", action.label()))?;
+    Ok(format!("{}: {done}", action.label()))
 }
 /// A program found on PATH (an absolute PATH entry holding an executable file of that name).
 pub fn on_path(program: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .filter(|dir| dir.is_absolute())
-        .any(|dir| {
-            std::fs::metadata(dir.join(program))
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        .any(|dir| crate::system::files::is_program(&dir.join(program)))
 }
 impl Action {
     /// v7.8 ticket 17: a one-per-press sequence as the prompt-sequence machinery runs it: each
@@ -1687,254 +1605,8 @@ impl Action {
     }
 }
 
-pub(crate) fn data_roots() -> Vec<PathBuf> {
-    let home = std::env::var_os("XDG_DATA_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")));
-    let dirs = std::env::var_os("XDG_DATA_DIRS")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    home.into_iter()
-        .chain(std::env::split_paths(&dirs))
-        .filter(|p| p.is_absolute())
-        .collect()
-}
-fn desktop(text: &str, desktops: &[&str]) -> Option<String> {
-    let values = entry_fields(text);
-    let get = |key| values.get(key).copied().unwrap_or("");
-    let matches = |value: &str| {
-        value
-            .split(';')
-            .any(|s| !s.is_empty() && desktops.contains(&s))
-    };
-    if get("Type") != "Application"
-        || get("Hidden") == "true"
-        || get("NoDisplay") == "true"
-        || (!get("OnlyShowIn").is_empty() && !matches(get("OnlyShowIn")))
-        || matches(get("NotShowIn"))
-        || (get("Exec").is_empty() && get("DBusActivatable") != "true")
-    {
-        return None;
-    }
-    let try_exec = get("TryExec");
-    if !try_exec.is_empty() {
-        use std::os::unix::fs::PermissionsExt;
-        let executable = |p: PathBuf| {
-            fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        };
-        if !(if Path::new(try_exec).is_absolute() {
-            executable(try_exec.into())
-        } else {
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                .any(|dir| executable(dir.join(try_exec)))
-        }) {
-            return None;
-        }
-    }
-    let name = get("Name")
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(120)
-        .collect::<String>();
-    (!name.is_empty()).then_some(name)
-}
-fn catalog_at(roots: &[PathBuf], desktops: &[&str]) -> Result<Vec<(String, String)>> {
-    fn files(dir: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
-        for item in fs::read_dir(dir)? {
-            let item = item?;
-            if item.file_type()?.is_dir() {
-                files(&item.path(), found)?;
-            } else if item.path().extension().is_some_and(|s| s == "desktop") {
-                found.push(item.path());
-            }
-        }
-        Ok(())
-    }
-    let mut seen = HashSet::new();
-    let mut result = Vec::new();
-    for root in roots {
-        if !root.exists() {
-            continue;
-        }
-        let mut paths = Vec::new();
-        files(root, &mut paths)?;
-        paths.sort();
-        for path in paths {
-            let id = path.strip_prefix(root)?.to_string_lossy().replace('/', "-");
-            if !seen.insert(id) {
-                continue;
-            }
-            let text = fs::read_to_string(&path)?;
-            if let Some(name) = desktop(&text, desktops) {
-                let path = path
-                    .to_str()
-                    .ok_or("non-UTF8 desktop entry path")?
-                    .to_owned();
-                Action::Application(path.clone()).validate()?;
-                result.push((name, path));
-            }
-        }
-    }
-    result.sort_by(|a, b| {
-        a.0.to_lowercase()
-            .cmp(&b.0.to_lowercase())
-            .then(a.1.cmp(&b.1))
-    });
-    Ok(result)
-}
-pub fn catalog() -> Result<Vec<(String, String)>> {
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    let roots = data_roots()
-        .iter()
-        .map(|p| p.join("applications"))
-        .collect::<Vec<_>>();
-    catalog_at(&roots, &desktop.split(':').collect::<Vec<_>>())
-}
-/// v7.9 ticket 267: this user's processes, as their folders in `proc` (`/proc`; tests: a made-up
-/// one). A process may exit while it's looked at; that is not an error, it's just not listed.
-pub(crate) fn my_processes(proc: &Path) -> Result<Vec<PathBuf>> {
-    let me = unsafe { libc::geteuid() };
-    let mut mine = Vec::new();
-    for entry in fs::read_dir(proc)? {
-        let p = entry?.path();
-        let pid = p.file_name().unwrap().to_string_lossy();
-        if pid.chars().all(|c| c.is_ascii_digit()) && fs::metadata(&p).is_ok_and(|m| m.uid() == me)
-        {
-            mine.push(p);
-        }
-    }
-    Ok(mine)
-}
-/// v7.9 ticket 106: whether Handy runs as this user (a process named `handy`).
-pub fn handy_running() -> Result<bool> {
-    Ok(my_processes(Path::new("/proc"))?
-        .iter()
-        .any(|p| fs::read_to_string(p.join("comm")).is_ok_and(|c| c.trim_end() == "handy")))
-}
-/// The unique name owning a well-known session-bus name when it was checked.
-pub struct BusOwner(String);
-
-/// Who owns a well-known name (OpenWhispr's, Vocalinux's), checked without starting the app.
-pub fn bus_owner(
-    name: &str,
-    mut run: impl FnMut(&[&str]) -> Result<String>,
-) -> Result<Option<BusOwner>> {
-    let reply = match run(&[
-        "gdbus",
-        "call",
-        "--session",
-        "--timeout",
-        "2",
-        "--dest",
-        "org.freedesktop.DBus",
-        "--object-path",
-        "/org/freedesktop/DBus",
-        "--method",
-        "org.freedesktop.DBus.GetNameOwner",
-        name,
-    ]) {
-        Ok(reply) => reply,
-        Err(error)
-            if error
-                .to_string()
-                .contains("org.freedesktop.DBus.Error.NameHasNoOwner:") =>
-        {
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
-    };
-    let owner = reply
-        .trim()
-        .strip_prefix("('")
-        .and_then(|reply| reply.strip_suffix("',)"))
-        .filter(|owner| {
-            owner.strip_prefix(':').is_some_and(|name| {
-                name.contains('.')
-                    && name.split('.').all(|part| {
-                        !part.is_empty()
-                            && part
-                                .bytes()
-                                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-                    })
-            })
-        })
-        .ok_or("unexpected D-Bus GetNameOwner reply")?;
-    Ok(Some(BusOwner(owner.into())))
-}
-
-/// v7.9 ticket 277: a D-Bus dictation app, defined once: its well-known name, object path,
-/// the press's and release's methods (a cancel is a release), its words when the name is
-/// unowned, and when a call fails (`start_failed` with `{error}` in it).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BusApp {
-    pub name: &'static str,
-    pub bus: &'static str,
-    pub path: &'static str,
-    pub start: &'static str,
-    pub stop: &'static str,
-    pub off: &'static str,
-    pub start_failed: &'static str,
-    pub stop_failed: &'static str,
-}
-
-pub const OPENWHISPR_BUS: &str = "com.openwhispr.App";
-pub const VOCALINUX_BUS: &str = "com.vocalinux.Vocalinux";
-
-pub const OPENWHISPR: BusApp = BusApp {
-    name: "OpenWhispr",
-    bus: OPENWHISPR_BUS,
-    path: "/com/openwhispr/App",
-    start: "com.openwhispr.App.Toggle",
-    stop: "com.openwhispr.App.Toggle",
-    off: "unavailable: OpenWhispr isn't running",
-    start_failed: "didn't confirm the toggle ({error}); check its recording indicator",
-    stop_failed: "didn't confirm the stop toggle",
-};
-/// Tell an agent: OpenWhispr's Voice Assistant, toggled the same way.
-pub const OPENWHISPR_ASSISTANT: BusApp = BusApp {
-    start: "com.openwhispr.App.ToggleVoiceAgent",
-    stop: "com.openwhispr.App.ToggleVoiceAgent",
-    ..OPENWHISPR
-};
-/// v7.9 ticket 109: its bus name is owned only with External Activation on.
-pub const VOCALINUX: BusApp = BusApp {
-    name: "Vocalinux",
-    bus: VOCALINUX_BUS,
-    path: "/com/vocalinux/Vocalinux",
-    start: "com.vocalinux.Vocalinux.Start",
-    stop: "com.vocalinux.Vocalinux.Stop",
-    off: "unavailable: turn on External Activation in Vocalinux (Settings → Shortcuts)",
-    start_failed: "didn't answer Start: {error}",
-    stop_failed: "didn't answer Stop",
-};
-
-/// One of a [`BusApp`]'s methods, sent to the owner seen at the press, so a release cannot
-/// start the app or reach a replacement process after it restarts.
-pub fn bus_call(
-    owner: &BusOwner,
-    app: &BusApp,
-    method: &str,
-    mut run: impl FnMut(&[&str]) -> Result<String>,
-) -> Result<()> {
-    run(&[
-        "gdbus",
-        "call",
-        "--session",
-        "--timeout",
-        "2",
-        "--dest",
-        &owner.0,
-        "--object-path",
-        app.path,
-        "--method",
-        method,
-    ])
-    .map(drop)
-}
-
 /// How long a dispatched request may take.
-const DISPATCH_LIMIT: Duration = Duration::from_secs(5);
+pub(crate) const DISPATCH_LIMIT: Duration = Duration::from_secs(5);
 /// v9 ticket 13: how long Orca may watch for a sent prompt to start a turn.
 const TURN_START: Duration = Duration::from_secs(2);
 // Only child dispatch requests are cancellable. Never kill the resulting application.
@@ -1967,7 +1639,7 @@ fn dispatch(command: Command, args: &[String], cancelled: &impl Fn() -> bool) ->
 }
 /// `dispatch` for a launcher, its output thrown away: the app it starts inherits stdout and
 /// stderr and outlives it, so with our pipes the app's next print would kill it (SIGPIPE).
-fn dispatch_unpiped(
+pub(crate) fn dispatch_unpiped(
     mut command: Command,
     args: &[String],
     cancelled: &impl Fn() -> bool,
@@ -2040,14 +1712,11 @@ pub(crate) fn dispatch_bytes(
         .spawn()?;
     let mut out = child.stdout.take().unwrap();
     let mut err = child.stderr.take().unwrap();
-    for fd in [out.as_raw_fd(), err.as_raw_fd()] {
-        // SAFETY: owned pipe descriptor, preserve flags and enable nonblocking reads.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::last_os_error().into());
-        }
+    use crate::system::files::reads_never_wait;
+    if let Err(error) = reads_never_wait(&out).and_then(|()| reads_never_wait(&err)) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error.into());
     }
     let mut data = Vec::new();
     let mut errors = Vec::new();
@@ -2088,89 +1757,6 @@ pub(crate) fn dispatch_bytes(
 }
 pub fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|s| s.to_string()).collect()
-}
-fn audio(action: &Action, mut run: impl FnMut(&[String]) -> Result<String>) -> Result<String> {
-    let default = if *action == Action::MicrophoneMute {
-        "@DEFAULT_AUDIO_SOURCE@"
-    } else {
-        "@DEFAULT_AUDIO_SINK@"
-    };
-    // Resolve anew for each activation, then read back the exact object we changed.
-    let info = run(&strings(&["inspect", default]))?;
-    let id = info
-        .split_whitespace()
-        .skip_while(|s| *s != "id")
-        .nth(1)
-        .ok_or("wpctl did not resolve a default audio target")?
-        .trim_end_matches(',')
-        .parse::<u32>()?
-        .to_string();
-    let request = match action {
-        Action::Volume { up, step } => vec![
-            "set-volume".into(),
-            id.clone(),
-            format!("{step}%{}", if *up { "+" } else { "-" }),
-            "--limit".into(),
-            "1.0".into(),
-        ],
-        Action::OutputMute | Action::MicrophoneMute => {
-            vec!["set-mute".into(), id.clone(), "toggle".into()]
-        }
-        _ => return Err("not an audio action".into()),
-    };
-    run(&request)?;
-    let state = run(&["get-volume".into(), id])?;
-    let volume = state
-        .strip_prefix("Volume: ")
-        .and_then(|s| s.split_whitespace().next())
-        .and_then(|s| s.parse::<f64>().ok());
-    if !volume.is_some_and(|v| v.is_finite() && v >= 0.0) {
-        return Err("audio request sent but read-back was invalid".into());
-    }
-    Ok(format!("{}: {state}", action.description()))
-}
-fn launch_request(
-    path: &str,
-    apps: &[(String, String)],
-    session: bool,
-    mut run: impl FnMut(&[String]) -> Result<String>,
-) -> Result<String> {
-    if !apps.iter().any(|(_, p)| p == path) {
-        return Err(if Path::new(path).exists() {
-            format!("launcher rejected: {path} is hidden, NoDisplay, not for this desktop, or its TryExec program is missing")
-        } else {
-            format!("launcher missing: {path} no longer exists; reselect the application in configuration")
-        }
-        .into());
-    }
-    if !session {
-        return Err("launcher failed to start: desktop session unavailable".into());
-    }
-    // The desktop entry path is an identifier for gio, never a shell command.
-    run(&strings(&["launch", path])).map_err(|e| format!("launcher failed to start: {e}"))?;
-    Ok("Native launch request accepted; window/readiness not verified".into())
-}
-pub(crate) fn launch(path: &str, cancelled: &impl Fn() -> bool) -> Result<String> {
-    let session = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
-        && (std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some());
-    launch_request(path, &catalog()?, session, |args| {
-        dispatch_unpiped(launcher(in_unit()), args, cancelled).map(|()| String::new())
-    })
-}
-/// `gio`, scoped inside the login service: stopping it must not half-kill Flow or apps (ticket 18).
-/// Its own process group: Ctrl+C in VibeConsole's terminal must not reach the launched app.
-fn launcher(in_unit: bool) -> Command {
-    use std::os::unix::process::CommandExt;
-    let mut command = scoped("gio", in_unit);
-    command.process_group(0);
-    command
-}
-/// `wl-copy` forks a clipboard owner that must outlive a service stop (ticket 19) and Ctrl+C.
-fn wl_copy(in_unit: bool) -> Command {
-    use std::os::unix::process::CommandExt;
-    let mut command = scoped("wl-copy", in_unit);
-    command.process_group(0);
-    command
 }
 
 /// Desktop ID of an installed entry path, as the catalog and GNOME derive it: the path below
@@ -2306,24 +1892,6 @@ fn agent_app_id(id: &str) -> Option<&'static str> {
     }
 }
 
-/// `gdbus call` argv for the window extension's `method` (2 s timeout: never hang a caller).
-pub fn windows_call(method: &str, args: &[&str]) -> Vec<String> {
-    let mut argv = strings(&[
-        "call",
-        "--session",
-        "--timeout",
-        "2",
-        "--dest",
-        "org.vibeconsole.Windows",
-        "--object-path",
-        "/org/vibeconsole/Windows",
-        "--method",
-    ]);
-    argv.push(format!("org.vibeconsole.Windows.{method}"));
-    argv.extend(args.iter().map(|a| a.to_string()));
-    argv
-}
-
 /// A live pane in `list-panes -F '#{pane_dead}'` output (remain-on-exit keeps dead ones).
 pub fn pane_alive(ok: bool, output: &str) -> bool {
     ok && output.lines().any(|line| line.trim() == "0")
@@ -2442,77 +2010,11 @@ pub fn running(action: &Action, agents: &[(String, String)]) -> Option<bool> {
         } => window(&agents.iter().find(|(name, _)| name == agent)?.1),
         Action::Application(path) | Action::AppToggle { path, .. } => {
             let id = desktop_id(path)?;
-            let output = crate::program("gdbus")
-                .args(windows_call("State", &[&id]))
-                .output()
-                .ok()
-                .filter(|o| o.status.success())?;
-            Some(!String::from_utf8_lossy(&output.stdout).contains("'none'"))
+            let state = gdbus_output(&windows_call("State", &[&id])).ok()?;
+            Some(!state.contains("'none'"))
         }
         _ => None,
     }
-}
-
-/// The focused app's desktop ID from the window extension (v7 ticket 12): `Ok(None)` when
-/// no app has focus, `Err` when the desktop can't tell (no extension) — never a guess.
-/// ponytail: asked once per status refresh; add a focus-changed signal if that lags.
-pub fn focused_app(mut gdbus: impl FnMut(&[String]) -> Result<String>) -> Result<Option<String>> {
-    let reply = gdbus(&windows_call("Focused", &[]))
-        .map_err(|e| format!("focused app unavailable: {e}"))?;
-    // gdbus prints `('firefox.desktop',)`.
-    let id = reply
-        .trim()
-        .strip_prefix("('")
-        .and_then(|r| r.strip_suffix("',)"))
-        .ok_or("focused app unavailable: unexpected reply")?;
-    if id.is_empty() {
-        return Ok(None);
-    }
-    if !crate::mappings::valid_app_id(id) {
-        return Err(format!("focused app unavailable: invalid ID {id:?}").into());
-    }
-    Ok(Some(id.to_owned()))
-}
-/// v7.7 ticket 208: the focused window's title through the window extension (an older
-/// extension without `FocusedTitle` answers with an error: unavailable).
-pub fn focused_title(mut gdbus: impl FnMut(&[String]) -> Result<String>) -> Result<String> {
-    let reply = gdbus(&windows_call("FocusedTitle", &[]))
-        .map_err(|e| format!("own terminal focus unavailable: {e}"))?;
-    // GVariant prints a title holding ' in double quotes; escapes stay (only equality with
-    // our own plain title matters).
-    let reply = reply.trim();
-    reply
-        .strip_prefix("('")
-        .and_then(|r| r.strip_suffix("',)"))
-        .or_else(|| reply.strip_prefix("(\"")?.strip_suffix("\",)"))
-        .map(str::to_owned)
-        .ok_or_else(|| "own terminal focus unavailable: unexpected reply".into())
-}
-/// v7.7 ticket 230: the running window extension's version. `Ok(None)`: it runs but is too
-/// old to have `Version` (an older copy); `Err`: it doesn't answer (off, no session bus),
-/// so unknown, never "older".
-pub fn running_extension_version(
-    mut gdbus: impl FnMut(&[String]) -> Result<String>,
-) -> Result<Option<u32>> {
-    match gdbus(&windows_call("Version", &[])) {
-        Ok(reply) => (reply.trim().strip_prefix("(uint32 "))
-            .and_then(|r| r.strip_suffix(",)"))
-            .and_then(|n| n.parse().ok())
-            .map(Some)
-            .ok_or_else(|| format!("unexpected reply {:?}", reply.trim()).into()),
-        Err(e) if e.to_string().contains("UnknownMethod") => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-pub fn gdbus_output(argv: &[String]) -> Result<String> {
-    let output = crate::program("gdbus").args(argv).output()?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr)
-            .trim()
-            .to_owned()
-            .into());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 pub fn t3_key_file() -> Result<std::path::PathBuf> {
@@ -3170,22 +2672,6 @@ pub fn prompts_dir_for(config: &Path) -> Result<PathBuf> {
         .join("prompts"))
 }
 
-/// `program`, in its own transient scope when `in_unit` (VibeConsole runs as a systemd
-/// service): stopping the service kills its whole group, which must not take the tmux
-/// server, agents or opened terminals with it.
-fn scoped(program: &str, in_unit: bool) -> Command {
-    if !in_unit {
-        return crate::program(program);
-    }
-    let mut command = crate::program("systemd-run");
-    command.args(["--user", "--scope", "--quiet", "--collect", "--", program]);
-    command
-}
-/// systemd sets INVOCATION_ID for every unit it starts.
-fn in_unit() -> bool {
-    std::env::var_os("INVOCATION_ID").is_some()
-}
-
 fn tmux(args: &[&str]) -> Result<std::process::Output> {
     // Only new-session can start the server; every other call talks to it.
     let server = args.first() == Some(&"new-session");
@@ -3419,54 +2905,8 @@ fn show_command(
     })
 }
 
-/// Key/value pairs of a desktop entry's [Desktop Entry] group.
-pub(crate) fn entry_fields(text: &str) -> std::collections::HashMap<&str, &str> {
-    let mut entry = false;
-    let mut values = std::collections::HashMap::new();
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('[') {
-            entry = line == "[Desktop Entry]";
-        } else if entry
-            && !line.starts_with('#')
-            && let Some((k, v)) = line.split_once('=')
-        {
-            values.insert(k.trim(), v.trim());
-        }
-    }
-    values
-}
-
 /// What a terminal opened on the `vibe` session runs.
 const ATTACH: [&str; 4] = ["tmux", "attach-session", "-t", "=vibe"];
-/// argv running `tail` in the first terminal entry of `texts`: the entry's Exec program run
-/// directly (no shell), then its X-ExecArg (default `-e`), then `tail` (e.g. `ATTACH`).
-fn terminal_argv(texts: &[&str], tail: &[&str]) -> Option<Vec<String>> {
-    texts.iter().find_map(|text| {
-        let fields = entry_fields(text);
-        if !fields
-            .get("Categories")
-            .is_some_and(|c| c.split(';').any(|c| c == "TerminalEmulator"))
-        {
-            return None;
-        }
-        let program = fields.get("Exec")?.split_whitespace().next()?;
-        // Wrapped or quoted launchers (flatpak, env, "…") cannot reach the host tmux reliably.
-        if program.contains(['=', '"', '\''])
-            || program.starts_with('%')
-            || ["env", "flatpak"].contains(&program.rsplit('/').next()?)
-        {
-            return None;
-        }
-        let mut argv = vec![program.to_string()];
-        match fields.get("X-ExecArg") {
-            Some(&"") => {}
-            Some(arg) => argv.push(arg.to_string()),
-            None => argv.push("-e".into()),
-        }
-        argv.extend(strings(tail));
-        Some(argv)
-    })
-}
 
 /// Open the installed terminal (Ptyxis first) attached to the `vibe` session, detached from us.
 fn open_terminal() -> Result<()> {
@@ -3479,36 +2919,6 @@ fn open_vibeconsole() -> Result<String> {
     let exe = exe.to_str().ok_or("VibeConsole's path is not text")?;
     open_terminal_running(&[exe])?;
     Ok("VibeConsole opened in a terminal; it takes over from the login service".into())
-}
-/// The installed terminal (Ptyxis first) running `tail`, detached from us.
-pub fn open_terminal_running(tail: &[&str]) -> Result<()> {
-    let mut paths = catalog()?.into_iter().map(|(_, p)| p).collect::<Vec<_>>();
-    paths.sort_by_key(|p| !p.ends_with("/org.gnome.Ptyxis.desktop"));
-    let texts = paths
-        .iter()
-        .filter_map(|p| fs::read_to_string(p).ok())
-        .collect::<Vec<_>>();
-    let argv = terminal_argv(&texts.iter().map(String::as_str).collect::<Vec<_>>(), tail)
-        .ok_or("no terminal emulator desktop entry installed")?;
-    use std::os::unix::process::CommandExt;
-    let mut child = scoped(&argv[0], in_unit())
-        .args(&argv[1..])
-        .process_group(0) // Ctrl+C in VibeConsole's own terminal must not reach it
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("{}: {e}", argv[0]))?;
-    // A terminal that fails at once is reported; one that stays open is reaped when it exits.
-    thread::sleep(Duration::from_millis(300));
-    if let Some(status) = child.try_wait()? {
-        if !status.success() {
-            return Err(format!("{} exited: {status}", argv[0]).into());
-        }
-    } else {
-        thread::spawn(move || child.wait());
-    }
-    Ok(())
 }
 
 fn read_prompt(path: &Path) -> Result<Vec<u8>> {
@@ -3768,7 +3178,7 @@ fn with_own_text_in<T>(dir: &Path, text: &str, send: impl FnOnce(&Path) -> Resul
 }
 
 /// v7.9 ticket 34: the most a `${SELECTION}` or `${CLIPBOARD}` may insert.
-const MAX_PASTED_CHARS: usize = 20_000;
+pub(crate) const MAX_PASTED_CHARS: usize = 20_000;
 /// The prompt words, whether each is the primary selection, and how a notice names it.
 const PASTED: [(&str, bool, &str); 2] = [
     ("${SELECTION}", true, "the selection"),
@@ -3956,22 +3366,6 @@ fn grouped(n: usize) -> String {
         out.push(c);
     }
     out
-}
-/// `wl-paste` reads the primary selection or the clipboard as text (`--type text`: an image
-/// alone fails), with room for 20,000 characters of up to 4 bytes and no more.
-fn wl_paste(primary: bool, cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>> {
-    let mut args = strings(&["--no-newline", "--type", "text"]);
-    if primary {
-        args.push("--primary".into());
-    }
-    let limit = MAX_PASTED_CHARS * 4;
-    dispatch_bytes(
-        crate::program("wl-paste"),
-        &args,
-        &cancelled,
-        limit,
-        DISPATCH_LIMIT,
-    )
 }
 
 /// v9 ticket 98: what a skill run from 0 AI reads: the selection (`primary`) or the clipboard.
@@ -4758,7 +4152,7 @@ fn perform(
         Action::AppToggle { path, close } => app_toggle(
             path,
             *close,
-            |args| command("gdbus", args, &cancelled),
+            |args| command(BUS, args, &cancelled),
             || launch(path, &cancelled),
         ),
         Action::Flow => {
@@ -4769,10 +4163,10 @@ fn perform(
         Action::AppToggleQuit(path) => app_toggle(
             path,
             false,
-            |args| command("gdbus", args, &cancelled),
+            |args| command(BUS, args, &cancelled),
             || launch(path, &cancelled),
         ),
-        Action::AppQuit(path) => app_quit(path, |args| command("gdbus", args, &cancelled)),
+        Action::AppQuit(path) => app_quit(path, |args| command(BUS, args, &cancelled)),
         Action::T3(command) => t3_press(command, tap).map(|sent| sent.unwrap_or_else(|why| why)),
         Action::HerdrFocus(name) => {
             command(
@@ -4847,7 +4241,7 @@ fn perform(
             Err("knob actions run in the session".into())
         }
         Action::Password { .. } => Err("a saved password is typed by the session".into()),
-        _ => audio(action, |args| command("wpctl", args, &cancelled)),
+        _ => audio(action, |args| command(MIXER, args, &cancelled)),
     }
 }
 
@@ -6975,6 +6369,50 @@ mod tests {
         assert!(Action::parse("media:louder").is_err());
     }
 
+    /// v9 ticket 14: Lock screen asks logind, which every desktop has, then GNOME itself. Only
+    /// GNOME's answer says it is locked.
+    #[test]
+    fn lock_screen_asks_logind_before_gnome() {
+        const LOGIND: &str = "org.freedesktop.login1.Session.Lock";
+        const GNOME: &str = "org.gnome.ScreenSaver.Lock";
+        let lock = |fails: &[&str]| {
+            let mut asked = Vec::new();
+            let mut run = |program: &str, args: &[String]| -> Result<String> {
+                assert_eq!(program, "gdbus");
+                let method = &args[args.iter().position(|a| a == "--method").unwrap() + 1];
+                if method == LOGIND {
+                    assert!(args.contains(&"/org/freedesktop/login1/session/_32".to_owned()));
+                }
+                asked.push(method.clone());
+                if fails.contains(&method.as_str()) {
+                    return Err("no answer".into());
+                }
+                Ok("(<('2', objectpath '/org/freedesktop/login1/session/_32')>,)".into())
+            };
+            let said = system_at(
+                &System::Lock,
+                Path::new("/nonexistent"),
+                |_| true,
+                &mut run,
+                &|_| panic!("Lock screen taps no key"),
+            );
+            (said.map_err(|e| e.to_string()), asked[1..].to_vec())
+        };
+        let both = [LOGIND.to_owned(), GNOME.to_owned()];
+        assert_eq!(lock(&[]), (Ok("Lock screen: done".into()), both.to_vec()));
+        assert_eq!(lock(&[LOGIND]).0, Ok("Lock screen: done".into()));
+        let (said, asked) = lock(&[GNOME]); // KDE and others
+        assert_eq!(asked, both);
+        assert_eq!(
+            said.unwrap(),
+            "Lock screen: asked through logind, but the desktop didn't confirm it locked: no answer"
+        );
+        assert_eq!(
+            lock(&[LOGIND, GNOME]).0.unwrap_err(),
+            "Lock screen: process: no answer; logind: no answer"
+        );
+    }
+
     /// v7.8 ticket 12: each Fedora System action runs its one fixed program with single
     /// arguments through the injected runner (the screenshot taps Print); a program not
     /// installed is unavailable and nothing runs; every word round-trips; panels are fixed.
@@ -7010,6 +6448,7 @@ mod tests {
                     assert!(ran.is_empty());
                     assert_eq!(taps, [vec![crate::key::Key::KEY_SYSRQ]]);
                 }
+                System::Lock => assert!(notice.ends_with("done"), "{notice}"), // its own test
                 _ => {
                     assert_eq!(ran.len(), 1, "{action:?}");
                     assert!(taps.is_empty());
@@ -7070,7 +6509,7 @@ mod tests {
                 _ => None,
             };
             if let Some(want) = want {
-                assert_eq!(ran[0], want, "{action:?}");
+                assert_eq!(ran.last(), Some(&want), "{action:?}");
             }
         }
         // Not installed: unavailable, by name, and nothing runs.

@@ -1310,12 +1310,9 @@ pub fn executable_on_path(path_var: &str, name: &str) -> bool {
 }
 
 pub fn executable_path(path_var: &str, name: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(path_var)
         .map(|dir| dir.join(name))
-        .find(|path| {
-            fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        .find(|path| crate::system::files::is_program(path))
 }
 /// A mapping's favourite key: its context and control, which stay the same when its
 /// action is edited.
@@ -2790,8 +2787,8 @@ pub fn starter_pack(
     use gilrs::Button::*;
     let b = |button| crate::gamepad::control(button).expect("listed button");
     let stick = |i: u8| Control::button(crate::gamepad::STICK_BASE + i);
-    let wm = "org.gnome.desktop.wm.keybindings";
-    let tiles = "org.gnome.mutter.keybindings";
+    let wm = crate::system::desktop::WINDOW_SHORTCUTS;
+    let tiles = crate::system::desktop::TILE_SHORTCUTS;
     let browse = |what| Act(Action::Browser { browser, what });
     let layers = &config.tuning.layers;
     let mut left_out = Vec::new();
@@ -2820,7 +2817,12 @@ pub fn starter_pack(
         1 => vec![
             (
                 b(South),
-                Desktop("Overview", "org.gnome.mutter", "overlay-key", false),
+                Desktop(
+                    "Overview",
+                    crate::system::desktop::OVERVIEW_SETTINGS,
+                    "overlay-key",
+                    false,
+                ),
             ),
             (
                 b(West),

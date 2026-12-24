@@ -17,10 +17,7 @@ pub use vibeconsole_core::{Result, note};
 /// instead of panicking. Not for the session or daemon: they must outlive a dead child's
 /// pipe so held keys are always released.
 fn plain_output() {
-    // SAFETY: restores the default disposition before any output; no handler is installed.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
+    vibeconsole_core::system::process::end_with_the_pipe();
 }
 
 /// `vibeconsole <version>` from Cargo.toml (ticket 23), plus the spec version, last ticket
@@ -228,14 +225,12 @@ fn help(color: bool) -> String {
 /// `<dir>` (HOME and XDG_RUNTIME_DIR are set before anything reads them), so the run takes
 /// no owner lock and never touches the login service, the real config or a real device.
 fn emulate(dir: &str) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
     if dir.is_empty() || dir.starts_with('-') {
         return Err("Startup: --emulated needs a folder: vibeconsole --emulated <dir>".into());
     }
     let run = std::path::Path::new(dir).join("run");
-    std::fs::DirBuilder::new()
+    vibeconsole_core::system::files::owner_only_dir(&mut std::fs::DirBuilder::new())
         .recursive(true)
-        .mode(0o700)
         .create(&run)
         .map_err(|e| format!("Startup: emulated folder {dir}: {e}"))?;
     let dir = std::fs::canonicalize(dir)?;
@@ -331,11 +326,7 @@ fn main() -> Result<()> {
     // v7.7 ticket 187: read-only; the service's environment through systemctl, nothing else.
     if args == ["compare-modes"] {
         plain_output();
-        let service = std::process::Command::new("systemctl")
-            .args(["--user", "show-environment"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
+        let service = vibeconsole_core::system::service::login_environment();
         let look = mappings::config_path()
             .and_then(|path| mappings::read_config(&path))
             .unwrap_or_default()
@@ -435,28 +426,11 @@ fn main() -> Result<()> {
         && command == "xbox-driver"
     {
         plain_output();
-        let mut run = vibeconsole_core::gamepad::run_program();
-        let installed = vibeconsole_core::gamepad::xone_installed(&mut run);
-        let loaded = std::fs::read_to_string("/proc/modules").unwrap_or_default();
-        let done = vibeconsole_core::gamepad::switch_driver(
-            driver,
-            std::path::Path::new("/etc/modprobe.d"),
-            std::path::Path::new("/sys/bus/usb/drivers"),
-            &loaded,
-            installed,
-            &mut run,
-            // v7.9 ticket 279: each stage is on disk before it runs (`journalctl --sync` returns
-            // once everything sent is stored; 2 s at most, and a failed sync changes nothing).
-            &mut |line| {
-                runtime::journal(line);
-                let _ = vibeconsole_core::gamepad::run_program()(&[
-                    "timeout",
-                    "2",
-                    "journalctl",
-                    "--sync",
-                ]);
-            },
-        )?;
+        // v7.9 ticket 279: each stage is on disk before it runs.
+        let done = vibeconsole_core::gamepad::switch_driver_here(driver, &mut |line| {
+            runtime::journal(line);
+            vibeconsole_core::system::service::store_journal();
+        })?;
         println!("{done}");
         return Ok(());
     }
@@ -481,7 +455,7 @@ fn main() -> Result<()> {
         plain_output();
         let done = vibeconsole_core::gamepad::light_rule(
             action,
-            std::path::Path::new("/etc/udev/rules.d"),
+            std::path::Path::new(vibeconsole_core::gamepad::RULES),
             &mut vibeconsole_core::gamepad::run_program(),
         )?;
         println!("{done}");
@@ -496,8 +470,7 @@ fn main() -> Result<()> {
             return Err("uinput-access: choose install".into());
         }
         // Readable by every account's check, whatever umask sudo kept.
-        // SAFETY: sets this process's file mode mask only.
-        unsafe { libc::umask(0o022) };
+        vibeconsole_core::system::files::new_files_are_readable();
         // Who asked: the account the repair checks, never root's own access.
         let user = ["PKEXEC_UID", "SUDO_UID"]
             .iter()

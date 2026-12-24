@@ -11,6 +11,7 @@
 
 use super::*;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use vibeconsole_core::system::lock::logind_locked;
 
 /// v9 ticket 47: the note `doctor` reads while the session asks instead of listening, in
 /// `status::state_dir()`.
@@ -64,98 +65,6 @@ impl LockSources {
             (Err(g), Ok(_)) => format!("logind answers; GNOME doesn't ({g})"),
             (Err(g), Err(l)) => format!("GNOME doesn't ({g}); logind doesn't ({l})"),
         }
-    }
-}
-
-/// v9 ticket 48: `user/self`'s display session, from the system bus (the login service has
-/// no session of its own, so `session/auto` would name none).
-const LOGIND_DISPLAY: [&str; 13] = [
-    "gdbus",
-    "call",
-    "--system",
-    "--timeout",
-    "2",
-    "--dest",
-    "org.freedesktop.login1",
-    "--object-path",
-    "/org/freedesktop/login1/user/self",
-    "--method",
-    "org.freedesktop.DBus.Properties.Get",
-    "org.freedesktop.login1.User",
-    "Display",
-];
-const LOGIND_SESSIONS: &str = "/org/freedesktop/login1/session/";
-
-/// The session path in Display's reply, `(<('2', objectpath '/org/…/session/_32')>,)`, used
-/// only when it is one plain name under [`LOGIND_SESSIONS`].
-fn display_session(reply: &str) -> std::result::Result<&str, String> {
-    let path = (reply.trim().strip_prefix("(<('"))
-        .and_then(|rest| rest.split_once("', objectpath '"))
-        .and_then(|(_, rest)| rest.strip_suffix("')>,)"))
-        .ok_or("unknown Display answer")?;
-    let name = path
-        .strip_prefix(LOGIND_SESSIONS)
-        .ok_or("no display session")?;
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err("no display session".into());
-    }
-    Ok(path)
-}
-
-/// logind's LockedHint for the user's display session; an error says why there is none.
-/// Review: a display session that isn't the active one on its seat (another user switched
-/// to, a greeter) counts as locked: keys would land in a session the user isn't in.
-/// v9 ticket 59: `session` remembers the path between asks (with how many asks it answered),
-/// so an ask runs `busctl` alone. It is trusted only while it says active and unlocked; any
-/// other answer (gone, unknown, locked, inactive) forgets it and Display is read again in the
-/// same ask. Review: and only for [`REMEMBERED_ASKS`], so a Display that moved to another
-/// session while the old one stays active (another seat, a remote login) is read within 5 s.
-pub(super) fn logind_locked(
-    run: &mut dyn FnMut(&[&str]) -> Result<String>,
-    session: &mut Option<(String, u8)>,
-) -> std::result::Result<bool, String> {
-    if let Some((path, asks)) = session.take()
-        && asks < REMEMBERED_ASKS
-        && session_locked(run, &path) == Ok(false)
-    {
-        *session = Some((path, asks + 1));
-        return Ok(false);
-    }
-    let reply = run(&LOGIND_DISPLAY).map_err(|e| e.to_string())?;
-    let path = display_session(&reply)?;
-    let locked = session_locked(run, path)?;
-    if !locked {
-        *session = Some((path.to_owned(), 1));
-    }
-    Ok(locked)
-}
-
-/// v9 ticket 59 review: the asks one Display reading answers (10 × STATUS_EVERY: 5 s).
-const REMEMBERED_ASKS: u8 = 10;
-
-/// Active and LockedHint of one display session (a path [`display_session`] passed).
-fn session_locked(
-    run: &mut dyn FnMut(&[&str]) -> Result<String>,
-    session: &str,
-) -> std::result::Result<bool, String> {
-    // Review: busctl prints one typed value a line, so no string property can pass for one.
-    let both = [
-        "busctl",
-        "--system",
-        "--timeout=2",
-        "get-property",
-        "org.freedesktop.login1",
-        session,
-        "org.freedesktop.login1.Session",
-        "Active",
-        "LockedHint",
-    ];
-    let reply = run(&both).map_err(|e| e.to_string())?;
-    match reply.lines().map(str::trim).collect::<Vec<_>>()[..] {
-        ["b false", "b true" | "b false"] => Ok(true),
-        ["b true", "b true"] => Ok(true),
-        ["b true", "b false"] => Ok(false),
-        _ => Err("unknown session answer".into()),
     }
 }
 
@@ -298,23 +207,9 @@ impl Terminal {
         #[cfg(not(test))]
         {
             use std::io::BufRead;
-            use std::os::unix::process::CommandExt;
-            use std::process::Stdio;
-            let mut command = vibeconsole_core::program("gdbus");
-            command
-                .args(["monitor", "--session", "--dest", "org.gnome.ScreenSaver"])
-                .args(["--object-path", "/org/gnome/ScreenSaver"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            // SAFETY: prctl is async-signal-safe. A session that dies without dropping the
-            // watcher (a crash, a signal) takes it along.
-            unsafe {
-                command.pre_exec(|| {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                    Ok(())
-                });
-            }
+            // A session that dies without dropping the watcher (a crash, a signal) takes it
+            // along.
+            let mut command = vibeconsole_core::system::lock::watch();
             let mut child = command.spawn().map_err(|e| format!("gdbus monitor: {e}"))?;
             let out = child.stdout.take().ok_or("gdbus monitor: no output")?;
             let (send, lines) = channel();

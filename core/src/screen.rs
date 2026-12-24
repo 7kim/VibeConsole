@@ -1,33 +1,4 @@
-use std::sync::OnceLock;
-
-unsafe extern "C" {
-    fn wcwidth(character: libc::wchar_t) -> libc::c_int;
-}
-
-fn cells(text: &str) -> Vec<(char, usize)> {
-    // ponytail: native widths count code points; use grapheme-aware rendering if labels need joined emoji.
-    static LOCALE: OnceLock<usize> = OnceLock::new();
-    // Use a thread-local locale while measuring, without changing other workers' locale.
-    let locale = *LOCALE.get_or_init(|| unsafe {
-        libc::newlocale(
-            libc::LC_CTYPE_MASK,
-            c"C.UTF-8".as_ptr(),
-            std::ptr::null_mut(),
-        ) as usize
-    }) as libc::locale_t;
-    // SAFETY: the locale remains allocated for the process; restore this thread's previous locale.
-    let previous = unsafe { libc::uselocale(locale) };
-    let cells = text
-        .chars()
-        .map(|c| {
-            let c = if c.is_control() { ' ' } else { c };
-            let width = unsafe { wcwidth(c as libc::wchar_t) };
-            (c, if width < 0 { 1 } else { width as usize })
-        })
-        .collect();
-    unsafe { libc::uselocale(previous) };
-    cells
-}
+use crate::system::terminal::cells;
 
 pub fn fit(text: &str, width: usize) -> String {
     let cells = cells(text);

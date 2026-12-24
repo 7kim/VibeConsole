@@ -319,8 +319,7 @@ pub fn read_codex(path: &Path, cache: &mut CodexRead) -> std::io::Result<()> {
 /// v9 ticket 03 review: the Codex home a running Codex process uses: its `CODEX_HOME`, else
 /// `~/.codex` (`home`). A second account usually runs under its own.
 pub fn codex_home_of(pid: u32, home: &Path) -> PathBuf {
-    let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
-    (environ.split(|b| *b == 0))
+    (crate::system::process::environment(pid).iter())
         .find_map(|var| var.strip_prefix(b"CODEX_HOME="))
         .filter(|dir| dir.first() == Some(&b'/'))
         .and_then(|dir| std::str::from_utf8(dir).ok())

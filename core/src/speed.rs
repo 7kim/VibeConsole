@@ -3,6 +3,7 @@
 //! 🟢/🟡/🔴 band, the USB link read from sysfs (read-only), and the last result per device and
 //! connection kept in `speed-tests.tsv`. Nothing here talks to a device.
 
+pub use crate::system::usb::usb_link;
 use std::path::Path;
 
 /// Starting bands (spec): 🟢 below 10 ms, 🟡 10–20 ms, 🔴 above 20 ms or a dropped report.
@@ -115,66 +116,6 @@ pub fn delays(ms: &[f64]) -> Option<Delays> {
         high: ms.iter().copied().fold(0.0, f64::max),
         average: ms.iter().sum::<f64>() / ms.len() as f64,
     })
-}
-
-/// The USB link of the device `vendor:product` (lowercase hex, as sysfs writes it), read from
-/// `<sys>/bus/usb/devices`: its speed and each input endpoint's kind and interval. None when
-/// it isn't on USB here.
-pub fn usb_link(sys: &Path, vendor: &str, product: &str) -> Option<String> {
-    let read = |p: &Path| std::fs::read_to_string(p).ok().map(|s| s.trim().to_owned());
-    let devices = sys.join("bus/usb/devices");
-    let mut entries = std::fs::read_dir(&devices)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .collect::<Vec<_>>();
-    entries.sort();
-    let device = entries.iter().find(|d| {
-        read(&d.join("idVendor")).as_deref() == Some(vendor)
-            && read(&d.join("idProduct")).as_deref() == Some(product)
-    })?;
-    let name = device.file_name()?.to_str()?.to_owned();
-    let speed = read(&device.join("speed")).unwrap_or_else(|| "?".into());
-    let mut ins = Vec::new();
-    for interface in entries.iter().filter(|e| {
-        e.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(&format!("{name}:")))
-    }) {
-        let mut endpoints = std::fs::read_dir(interface)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("ep_"))
-            })
-            .collect::<Vec<_>>();
-        endpoints.sort();
-        for ep in endpoints {
-            if read(&ep.join("direction")).as_deref() != Some("in") {
-                continue;
-            }
-            let text = match read(&ep.join("type")).as_deref() {
-                Some("Interrupt") => format!(
-                    "polled every {}",
-                    read(&ep.join("interval")).unwrap_or_else(|| "?".into())
-                ),
-                Some("Bulk") => "bulk, read on demand".into(),
-                _ => continue,
-            };
-            if !ins.contains(&text) {
-                ins.push(text);
-            }
-        }
-    }
-    let mut link = format!("USB {speed} Mb/s");
-    for text in ins {
-        link.push_str(&format!(" · {text}"));
-    }
-    Some(link)
 }
 
 /// The last result for one device and connection.
@@ -300,25 +241,17 @@ pub fn keep(path: &Path, result: Kept) -> crate::Result<Vec<Kept>> {
 
 /// `today 14:02`, or `12 Nov` for another day, in local time.
 pub fn date(when: u64, now: u64) -> String {
-    let local = |secs: u64| {
-        let time = secs as libc::time_t;
-        // SAFETY: localtime_r fills the zeroed tm it is given and touches nothing else.
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        unsafe { libc::localtime_r(&time, &mut tm) };
-        tm
+    use crate::system::clock::local;
+    let (Some(then), Some(today)) = (local(when), local(now)) else {
+        return "unknown time".into();
     };
-    let (then, today) = (local(when), local(now));
-    if (then.tm_year, then.tm_yday) == (today.tm_year, today.tm_yday) {
-        format!("today {:02}:{:02}", then.tm_hour, then.tm_min)
+    if (then.year, then.year_day) == (today.year, today.year_day) {
+        format!("today {:02}:{:02}", then.hour, then.minute)
     } else {
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
-        format!(
-            "{} {}",
-            then.tm_mday,
-            MONTHS[then.tm_mon.clamp(0, 11) as usize]
-        )
+        format!("{} {}", then.day, MONTHS[(then.month as usize - 1).min(11)])
     }
 }
 

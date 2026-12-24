@@ -1,0 +1,55 @@
+# How far the code is from compiling on Windows and macOS (v9 ticket 14): each push to master
+# runs `cargo check` on both and prints the error count, in the log and the run's summary.
+#
+# It only informs. Errors in the code don't fail it, and continue-on-error on each step keeps a
+# broken download from marking master red either; the log then says it couldn't count. Nothing is built, deployed or given a secret.
+# The count is the least there is: a crate that needs a failing one isn't reached yet.
+#
+# Rust 1.98.1, as mise.toml pins it (setup-rust reads the pin, so the two can't differ).
+name: Windows and macOS check
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  check:
+    name: ${{ matrix.system }}
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: true
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: Windows
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - system: macOS
+            runner: macos-latest
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+        continue-on-error: true
+      - uses: ./.github/actions/setup-rust
+        continue-on-error: true
+        with:
+          system-libs: "false"
+      - name: Count the errors
+        continue-on-error: true
+        shell: bash
+        env:
+          SYSTEM: ${{ matrix.system }}
+          TARGET: ${{ matrix.target }}
+        run: .github/scripts/count-errors.sh "$SYSTEM" "$TARGET"

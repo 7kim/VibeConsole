@@ -6,10 +6,10 @@
 use crate::Result;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
+use vibeconsole_core::button_devices::{IsDown, on_device};
 use vibeconsole_core::key::Key;
+use vibeconsole_core::system::sockets::{UnixListener, UnixStream};
 
 /// The picked keys being caught. Dropping it gives them back.
 pub struct Caught {
@@ -25,29 +25,6 @@ pub struct Caught {
     /// Whether a key is down on an input device now; a device that can't be read has none
     /// down, so its presses are taps.
     is_down: IsDown,
-}
-
-pub type IsDown = Box<dyn FnMut(&str, u16) -> bool>;
-
-/// Reads the real input devices. Each stays open while keys are caught: closing one waits on
-/// the kernel, too long for the session's loop.
-fn on_device() -> IsDown {
-    let mut open = HashMap::<String, evdev::Device>::new();
-    Box::new(move |node, key| {
-        if !open.contains_key(node) {
-            match evdev::Device::open(node) {
-                Ok(device) => open.insert(node.into(), device),
-                Err(_) => return false,
-            };
-        }
-        match open[node].get_key_state() {
-            Ok(keys) => keys.contains(evdev::KeyCode(key)), // Linux only: gate with the port
-            Err(_) => {
-                open.remove(node); // unplugged
-                false
-            }
-        }
-    })
 }
 
 pub type Catch = Box<dyn FnMut(&[u16]) -> Result<Caught>>;
@@ -281,7 +258,7 @@ fn catch_in(dir: &std::path::Path, keys: &[u16]) -> Result<Caught> {
     }
     let listener = UnixListener::bind(&path)?;
     let asked = (|| {
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        vibeconsole_core::system::files::make_owner_only(&path)?;
         listener.set_nonblocking(true)?;
         let text = path.to_str().ok_or("the runtime folder isn't valid text")?;
         ask(keys, text, crate::actions::gdbus_output)

@@ -1,11 +1,11 @@
 use crate::Result;
 use std::collections::VecDeque;
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs::{self, DirBuilder};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use vibeconsole_core::system::files;
+use vibeconsole_core::system::sockets::{UnixListener, UnixStream};
 
 const LINE: usize = 256;
 const CLIENTS: usize = 32;
@@ -63,39 +63,36 @@ pub struct Server {
     refusing: Option<&'static str>,
 }
 
-/// Makes sure the runtime folder `dir` is there and only this user can write to it; returns
-/// the user's id.
-pub fn private_dir(dir: &Path) -> Result<u32> {
+/// Makes sure the runtime folder `dir` is there and only this user can write to it.
+pub fn private_dir(dir: &Path) -> Result<()> {
     let runtime = dir
         .parent()
         .filter(|p| p.is_absolute())
         .ok_or("invalid runtime directory")?;
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
     let parent = fs::symlink_metadata(runtime)?;
-    if !parent.is_dir() || parent.uid() != uid || parent.mode() & 0o077 != 0 {
+    if !parent.is_dir() || !files::is_private(&parent) {
         return Err("XDG_RUNTIME_DIR must be a private directory owned by this user".into());
     }
-    match DirBuilder::new().mode(0o700).create(dir) {
+    match files::owner_only_dir(&mut DirBuilder::new()).create(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.into()),
     }
     let meta = fs::symlink_metadata(dir)?;
-    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+    if !meta.is_dir() || !files::only_i_write(&meta) {
         return Err(
             "VibeConsole runtime directory must be owned and writable only by this user".into(),
         );
     }
-    Ok(uid)
+    Ok(())
 }
 
 impl Server {
     pub fn bind(dir: &Path) -> Result<Self> {
-        let uid = private_dir(dir)?;
+        private_dir(dir)?;
         let path = dir.join("control.sock");
         match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_socket() && meta.uid() == uid => {
+            Ok(meta) if files::is_socket(&meta) && files::is_mine(&meta) => {
                 match UnixStream::connect(&path) {
                     Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
                         fs::remove_file(&path)?
@@ -111,13 +108,13 @@ impl Server {
         let meta = fs::symlink_metadata(&path)?;
         let server = Self {
             path,
-            identity: (meta.dev(), meta.ino()),
+            identity: files::identity(&meta),
             listener,
             clients: Vec::new(),
             requests: VecDeque::new(),
             refusing: None,
         };
-        fs::set_permissions(&server.path, Permissions::from_mode(0o600))?;
+        files::make_owner_only(&server.path)?;
         server.listener.set_nonblocking(true)?;
         Ok(server)
     }
@@ -227,7 +224,7 @@ fn reply(mut stream: UnixStream, result: Result<String>) {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        if fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.identity) {
+        if fs::symlink_metadata(&self.path).is_ok_and(|m| files::identity(&m) == self.identity) {
             let _ = fs::remove_file(&self.path);
         }
     }

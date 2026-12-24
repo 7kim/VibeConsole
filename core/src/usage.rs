@@ -106,15 +106,11 @@ pub fn weekday(days: i64) -> i64 {
 }
 /// Today's day number in local time.
 pub fn today() -> i64 {
-    // SAFETY: time(NULL) and localtime_r fill a zeroed struct from a valid time_t.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let now = unsafe { libc::time(std::ptr::null_mut()) };
-    unsafe { libc::localtime_r(&now, &mut tm) };
-    days_from_civil(
-        i64::from(tm.tm_year) + 1900,
-        (tm.tm_mon + 1) as u32,
-        tm.tm_mday as u32,
-    )
+    let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_secs());
+    match crate::system::clock::local(now) {
+        Some(at) => days_from_civil(at.year.into(), at.month, at.day),
+        None => (now / 86400) as i64,
+    }
 }
 pub fn file(dir: &Path, day: i64) -> PathBuf {
     let (y, m, d) = civil(day);

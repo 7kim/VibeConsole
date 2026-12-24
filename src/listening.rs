@@ -1,8 +1,5 @@
 use crate::Result;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 #[cfg(not(test))]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +7,11 @@ use std::time::{Duration, Instant};
 use vibeconsole_core::{
     actions,
     listen_probe::{FIRST, QUIET},
+    system::{
+        files,
+        sockets::{UnixListener, UnixStream},
+        terminal,
+    },
 };
 
 const MAX_BYTES: usize = 80_000;
@@ -35,8 +37,7 @@ fn runtime() -> Result<PathBuf> {
         .filter(|p| p.is_absolute())
         .ok_or("invalid runtime directory")?;
     let meta = std::fs::symlink_metadata(dir)?;
-    // SAFETY: geteuid has no preconditions.
-    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+    if !meta.is_dir() || !files::is_private(&meta) {
         return Err("the runtime directory must be private and owned by this user".into());
     }
     Ok(dir.to_owned())
@@ -240,17 +241,8 @@ pub fn window(title: &str, path: &str, agent: &str, previous: &str, mode: &str) 
         return Err("invalid listening window arguments".into());
     }
     let mut out = io::stdout().lock();
-    // SAFETY: tcgetattr initializes the termios structure for stdin on success.
-    let mut original: libc::termios = unsafe { std::mem::zeroed() };
-    if unsafe { libc::tcgetattr(0, &mut original) } != 0 {
-        return Err("listening window requires a terminal".into());
-    }
-    let mut raw = original;
-    // SAFETY: termios was populated above. The original is restored after capture.
-    unsafe { libc::cfmakeraw(&mut raw) };
-    if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    let original = terminal::Settings::now().map_err(|_| "listening window requires a terminal")?;
+    original.raw().apply()?; // the original is restored after capture
     let result = (|| -> Result<()> {
         // Alternate screen keeps dictated text out of the terminal's scrollback.
         write!(
@@ -285,38 +277,18 @@ pub fn window(title: &str, path: &str, agent: &str, previous: &str, mode: &str) 
                 out.flush()?;
                 stream.write_all(b"v")?;
             }
-            let mut fds = [
-                libc::pollfd {
-                    fd: stream.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: 0,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            // SAFETY: fds contains two initialized descriptors.
-            if unsafe { libc::poll(fds.as_mut_ptr(), 2, 40) } < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(e.into());
-            }
-            if fds[0].revents != 0 {
+            let inputs = [terminal::input(&stream), terminal::STDIN];
+            let [message, key] = match terminal::readable(inputs, 40) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                ready => ready?,
+            };
+            if message.any {
                 match stream.read(&mut command)? {
                     0 => {
                         let began = Instant::now();
                         while began.elapsed() < QUIET {
-                            let mut stdin = libc::pollfd {
-                                fd: 0,
-                                events: libc::POLLIN,
-                                revents: 0,
-                            };
-                            // SAFETY: stdin points to one initialized descriptor.
-                            if unsafe { libc::poll(&mut stdin, 1, 40) } > 0 {
+                            if terminal::readable([terminal::STDIN], 40).is_ok_and(|[key]| key.any)
+                            {
                                 let mut discard = [0; 4096];
                                 if io::stdin().read(&mut discard)? == 0 {
                                     break;
@@ -337,7 +309,7 @@ pub fn window(title: &str, path: &str, agent: &str, previous: &str, mode: &str) 
                     _ => return Ok(()),
                 }
             }
-            if fds[1].revents != 0 {
+            if key.any {
                 let mut bytes = [0; 4096];
                 let n = io::stdin().read(&mut bytes)?;
                 match &bytes[..n] {
@@ -370,8 +342,7 @@ pub fn window(title: &str, path: &str, agent: &str, previous: &str, mode: &str) 
             }
         }
     })();
-    // SAFETY: original is still the initialized termios snapshot.
-    unsafe { libc::tcsetattr(0, libc::TCSANOW, &original) };
+    let _ = original.apply();
     let _ = out.write_all(b"\x1b[?1049l");
     let _ = out.flush();
     result

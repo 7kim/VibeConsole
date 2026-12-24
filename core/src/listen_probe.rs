@@ -351,20 +351,10 @@ fn announcements() -> crate::Result<Announcements> {
             let _ = self.0.wait();
         }
     }
-    let mut child = crate::program("gdbus")
-        .args([
-            "monitor",
-            "--session",
-            "--dest",
-            "org.vibeconsole.Windows",
-            "--object-path",
-            "/org/vibeconsole/Windows",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("gdbus monitor: {e}"))?;
+    let mut child =
+        crate::actions::bus_monitor("org.vibeconsole.Windows", "/org/vibeconsole/Windows")
+            .spawn()
+            .map_err(|e| format!("gdbus monitor: {e}"))?;
     let stdout = child.stdout.take().ok_or("gdbus monitor: no output")?;
     let monitor = Monitor(child);
     let (send, lines) = std::sync::mpsc::channel();
@@ -425,6 +415,7 @@ pub fn window(title: &str, result: &str, expect: Option<&str>) -> crate::Result<
     {
         return Err("listen-probe-window: only `vibeconsole listen-probe` opens this".into());
     }
+    use crate::system::terminal;
     use std::io::Write;
     let mut out = std::io::stdout();
     write!(
@@ -434,26 +425,15 @@ pub fn window(title: &str, result: &str, expect: Option<&str>) -> crate::Result<
     )?;
     out.flush()?;
     // Raw input: each piece Flow types arrives at once, and nothing is echoed twice.
-    // SAFETY: plain termios calls on stdin with a zeroed, then filled, struct.
-    let saved = unsafe {
-        let mut t: libc::termios = std::mem::zeroed();
-        (libc::tcgetattr(0, &mut t) == 0).then(|| {
-            let saved = t;
-            t.c_lflag &= !(libc::ICANON | libc::ECHO);
-            libc::tcsetattr(0, libc::TCSANOW, &t);
-            saved
-        })
-    };
+    let saved = terminal::Settings::now().ok();
+    if let Some(saved) = saved {
+        let _ = saved.unechoed().apply();
+    }
     // v7.9 ticket 251: the opener's stop file, checked every 100 ms while listening.
     let stop = path.with_extension("stop");
     let mut told = false;
     let heard = listen(
         |limit| {
-            let mut fd = libc::pollfd {
-                fd: 0,
-                events: libc::POLLIN,
-                revents: 0,
-            };
             let until = std::time::Instant::now() + limit;
             loop {
                 if std::fs::remove_file(&stop).is_ok() {
@@ -464,15 +444,14 @@ pub fn window(title: &str, result: &str, expect: Option<&str>) -> crate::Result<
                 if left.is_zero() {
                     return Ok(None);
                 }
-                // SAFETY: one pollfd on stdin.
-                if unsafe { libc::poll(&mut fd, 1, left.min(STEP).as_millis() as i32) } > 0 {
+                let ms = left.min(STEP).as_millis() as i32;
+                if terminal::readable([terminal::STDIN], ms).is_ok_and(|[key]| key.any) {
                     break;
                 }
             }
-            // SAFETY: a buffer we own for read.
             let mut buf = [0u8; 4096];
-            let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
-            Ok((n > 0).then(|| buf[..n as usize].to_vec()))
+            let n = terminal::read(&mut buf).unwrap_or(0);
+            Ok((n > 0).then(|| buf[..n].to_vec()))
         },
         |piece| {
             let _ = write!(out, "{}", piece.replace('\n', "\r\n"));
@@ -480,7 +459,7 @@ pub fn window(title: &str, result: &str, expect: Option<&str>) -> crate::Result<
         },
     );
     if let Some(t) = saved {
-        unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
+        let _ = t.apply();
     }
     let heard = heard?;
     if told {

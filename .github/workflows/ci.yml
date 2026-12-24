@@ -11,8 +11,8 @@
 # There is no daily schedule: master is checked on every push, and the Weekly canary covers
 # what changes without a push (new Rust, new crate versions, advisories).
 #
-# Linux only: evdev, udev (gilrs) and ALSA (midir) are Linux crates, so a Windows or macOS
-# build isn't a cheap check here.
+# Linux only: how far the code is from compiling on Windows and macOS is counted by
+# windows-check.yml, which never blocks.
 name: CI
 
 on:
