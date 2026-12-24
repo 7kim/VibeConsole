@@ -246,6 +246,33 @@ pub fn pad_controls(payload: &crate::feedback::Payload) -> Vec<Option<Control>> 
         .collect()
 }
 
+/// v9 ticket 18: the joystick's axis (X or Y) that sends CC `id` in the program. Each axis is a
+/// mode (0 pitch bend, 1 one CC, 2 a CC per side) and its two CCs, X at 0x1E and Y at 0x21: as in
+/// the recorded programs (testdata/mpk-mini3-programs.hex), where the factory ones bend on X and
+/// send CC1 on both sides of Y, and one sends CC80 and CC81.
+pub fn joystick_axis(payload: &crate::feedback::Payload, id: u8) -> Option<char> {
+    let sends = |at: usize| match payload[at] {
+        1 => payload[at + 1] == id,
+        2 => payload[at + 1..at + 3].contains(&id),
+        _ => false,
+    };
+    [('X', 0x1E), ('Y', 0x21)]
+        .into_iter()
+        .find_map(|(axis, at)| sends(at).then_some(axis))
+}
+/// v9 ticket 18: whether a moved control (a CC or pitch bend) is a knob, and whether it is the
+/// joystick, by the program; both when they send the same CC.
+pub fn knob_or_joystick(payload: &crate::feedback::Payload, moved: Control) -> (bool, bool) {
+    match moved.message {
+        crate::Message::Bend => (false, true),
+        crate::Message::Cc => (
+            (0..8).any(|k| payload[0x55 + 20 * k] == moved.id),
+            joystick_axis(payload, moved.id).is_some(),
+        ),
+        _ => (false, false),
+    }
+}
+
 /// Physical position of a control in the verified program, or its raw identity with the reason.
 /// Display only: saved identities are unchanged. `program` is the verified (context, payload).
 pub fn physical_name(
@@ -300,6 +327,11 @@ pub fn physical_name(
             k % 8 + 1
         )),
         [k] => Ok(format!("Knob {}{side}", k + 1)),
+        [] if kind == "knob"
+            && let Some(axis) = joystick_axis(payload, control.id) =>
+        {
+            Ok(format!("Joystick {axis}{side}"))
+        }
         [] => Err(format!("{raw} (not on a {kind} in {program})")),
         _ => Err(format!("{raw} (on several {kind}s in {program})")),
     }

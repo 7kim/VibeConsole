@@ -1,7 +1,9 @@
 mod change_input;
 mod crash;
+mod detect;
 mod dictation;
 mod history;
+mod insights;
 mod needs_me;
 mod passwords;
 mod practice;
@@ -9,6 +11,7 @@ mod projects;
 mod prompts;
 mod refresh;
 mod remove_many;
+mod report;
 mod run_mode;
 mod screen_lock;
 mod show_lights;
@@ -32,6 +35,7 @@ use passwords::{Passwords, Varlock, password_action, passwords_menu};
 use projects::*;
 use prompts::*;
 use refresh::Refresh;
+use report::{Ran, ask_report};
 use speaker::Speaker;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -564,6 +568,14 @@ trait Host {
         self.run(&args)
             .map_err(|e| format!("{} (the default agent): {e}", one_shot_name(argv)).into())
     }
+    /// v9 ticket 18: a program that ends when the person is done with it; None: stopped here.
+    fn run_tool(&mut self, _waiting: &str, args: &[&str]) -> Result<Option<Ran>> {
+        Err(format!("{}: unavailable here", args[0]).into())
+    }
+    /// v9 ticket 18: an action a menu sends once, as a press would.
+    fn submit(&mut self, _action: crate::actions::Action) -> Result<()> {
+        Err("sending is unavailable here".into())
+    }
     /// v9 ticket 98: the same with the request on the agent's standard input.
     fn ask_agent_piped(&mut self, argv: &[String], request: &str) -> Result<String> {
         #[cfg(test)]
@@ -731,6 +743,8 @@ struct Terminal {
     catch_at: Option<Instant>,
     /// What the last try said, so the same reason isn't announced every two seconds.
     catch_said: String,
+    /// v9 ticket 18: the last press and movement Detect saw.
+    detected_press: detect::Shown,
     /// Detect's saved Xbox labels, refreshed before a frame is drawn.
     detect_xbox: Option<DetectXbox>,
     /// v7 ticket 108: the controller headset as default speaker and mic; dropping it puts
@@ -909,6 +923,8 @@ struct Terminal {
     usage_dir: Option<PathBuf>,
     usage_pending: crate::usage::Day,
     usage_at: Instant,
+    /// v9 ticket 18: the last knob step counted.
+    turned: Option<(Control, Instant)>,
     insights_at: Option<Instant>,
     status_at: Instant,
     controller: Option<crate::feedback::Controller>,
@@ -1535,6 +1551,7 @@ impl Terminal {
         }) {
             rows.append(&mut measurements);
         }
+        rows.extend(self.press_lines().iter().flat_map(|line| wrap(line, width)));
         let Some((_, payload)) = self.program() else {
             let mut items = self
                 .note_flashes
@@ -1630,15 +1647,21 @@ impl Terminal {
                 )
             })
             .collect::<Vec<_>>();
-        items.push(format!(
-            "Joystick X: {}",
-            value(self.bend.map(|(_, v)| v.to_string()))
-        ));
+        // v9 ticket 18: an axis that sends a CC is shown by it, not as a bend that never comes.
+        if payload[0x1E] == 0 {
+            let bend = self.bend.map(|(_, v)| v.to_string());
+            items.push(format!("Joystick X: {}", value(bend)));
+        }
         items.extend(
             self.cc_values
                 .iter()
                 .filter(|((_, id), _)| !knobs.contains(id))
-                .map(|((channel, id), v)| format!("CC ch{channel} #{id}: {v}")),
+                .map(
+                    |((channel, id), v)| match mappings::joystick_axis(&payload, *id) {
+                        Some(axis) => format!("Joystick {axis} · CC {id}: {v}"),
+                        None => format!("CC ch{channel} #{id}: {v}"),
+                    },
+                ),
         );
         // Notes off the pad table, e.g. piano keys; mapped ones keep their saved physical name.
         items.extend(
@@ -1680,105 +1703,6 @@ impl Terminal {
         let lit = |c| live && self.note_light(c, now);
         let share = self.gamepad.as_ref().and_then(|pad| pad.share_key());
         xbox_group(xbox, &warnings, guide, lock, share, lit, width)
-    }
-    fn refresh_detect_xbox(&mut self) {
-        if self.gamepad.is_none() {
-            self.detect_xbox = None;
-            return;
-        }
-        // The in-process save count cannot see config edits and replacements by another process.
-        let stamp = |path: &Path| {
-            path.metadata()
-                .map(|file| {
-                    use vibeconsole_core::system::files;
-                    (files::identity(&file), files::changed(&file))
-                })
-                .map_err(|error| error.kind())
-        };
-        let dir = self.path.parent().unwrap_or(Path::new(""));
-        let files = vibeconsole_core::config::FILES.map(|name| stamp(&dir.join(name)));
-        let legacy = stamp(&self.path);
-        if self.detect_xbox.as_ref().is_some_and(|xbox| {
-            xbox.files == files
-                && xbox.legacy == legacy
-                && xbox.program == self.xbox_program
-                && xbox.layer == self.layer
-                && xbox.profile == self.profile
-        }) {
-            return;
-        }
-
-        let mut xbox = DetectXbox {
-            files,
-            legacy,
-            program: self.xbox_program,
-            layer: self.layer,
-            profile: self.profile.clone(),
-            program_name: String::new(),
-            guide_mapped: None,
-            lock: None,
-        };
-        if let Ok(config) = mappings::load_config(&self.path) {
-            xbox.program_name = mappings::xbox_program_name(&config, self.xbox_program);
-            xbox.guide_mapped =
-                Some(self.xbox_layout_in(&config).iter().any(|m| {
-                    m.control.direction == 2 && crate::gamepad::is_guide_press(m.control)
-                }));
-            xbox.lock = config.lock.map(|lock| match lock {
-                mappings::Lock::Default => "Default".into(),
-                mappings::Lock::Profile(name) => name,
-            });
-        }
-        self.detect_xbox = Some(xbox);
-    }
-
-    fn detect(&mut self) -> Result<()> {
-        self.suspend(ModeCause::Opened(Page::Detect))?;
-        if self.input.is_none() && !self.scripted() {
-            match self.open_input() {
-                Ok(input) => {
-                    self.input = Some(input);
-                    self.reset_input_lights();
-                }
-                // v7 ticket 44: an Xbox controller alone is enough to detect.
-                Err(_) if self.gamepad.is_some() => {}
-                Err(error) => return Err(error),
-            }
-        }
-        // v7.8 ticket 26: the speed rows live only on this page; leaving (or an error) ends
-        // any test, so nothing is measured while Run sends keys.
-        self.speed = Some(self.speed_devices());
-        if let Some(pad) = &mut self.gamepad {
-            pad.button_reported_at.clear();
-        }
-        let result = self.detect_loop();
-        self.detect_xbox = None;
-        self.speed = None;
-        self.because(ModeCause::Closed(Page::Detect));
-        if let Some(pad) = &mut self.gamepad {
-            pad.reports = None;
-        }
-        result
-    }
-    fn detect_loop(&mut self) -> Result<()> {
-        loop {
-            self.tick()?;
-            self.speed_tick();
-            self.refresh_detect_xbox();
-            let live = self.input.is_some() || self.gamepad.is_some();
-            let view = self.detection_view(self.size(), live);
-            self.draw_frame(&view)?;
-            if self.input.is_none() && self.gamepad.is_none() && !self.scripted() {
-                return Err(stage(Stage::ControllerIo)(&self.error));
-            }
-            match self.key()? {
-                Some(Key::Enter | Key::Escape) => return Ok(()),
-                // Only the keyboard's T: controller buttons are what Detect is showing.
-                Some(Key::Character(b't' | b'T')) => self.speed_start(),
-                Some(Key::Character(b'k' | b'K')) => self.kept_view()?,
-                _ => {}
-            }
-        }
     }
     /// v7.8 ticket 58: Detect's kept results on a page of their own (Up/Down scroll; K, Esc
     /// or Enter: back to live Detect). Only reads speed-tests.tsv: no test starts or is kept.
@@ -2188,6 +2112,7 @@ impl Terminal {
             ))),
             catch_at: None,
             catch_said: String::new(),
+            detected_press: detect::Shown::default(),
             detect_xbox: None,
             headset_audio: None,
             layer: 1,
@@ -2315,6 +2240,7 @@ impl Terminal {
             usage_dir: crate::usage::dir().ok(),
             usage_pending: crate::usage::Day::default(),
             usage_at: Instant::now(),
+            turned: None,
             insights_at: None,
             status_at: Instant::now(),
             controller: None,
@@ -2538,55 +2464,6 @@ impl Terminal {
     /// decision, working, idle, finished (stable within a state).
     fn agent_rows(&self) -> Vec<AgentRow> {
         self.agents.rows_at(Instant::now(), &self.lights)
-    }
-    /// v7.7 ticket 164: a press, and what it fired: its family, the keys a shortcut typed, the
-    /// prompt it sent. Counts and names only, never the text.
-    fn count_press(&mut self, control: Control, fired: Option<&Mapping>) {
-        let name = self.name(control);
-        let day = &mut self.usage_pending;
-        day.add("press", &name, 1);
-        if let Some(project) = &self.project {
-            day.add("project", project, 1); // v9 ticket 17
-        }
-        let Some(mapping) = fired else {
-            return;
-        };
-        day.add("family", mapping.action.family(), 1);
-        if mapping.action == crate::actions::Action::Shortcut {
-            let keys = mapping.keys.iter().map(|k| k.split('+').count() as u64);
-            day.add("keys", "-", keys.sum());
-        }
-        for prompt in mapping.action.prompt_files() {
-            day.add("prompt", prompt, 1);
-            if let Some(project) = &self.project {
-                day.add("project-prompt", project, 1);
-            }
-        }
-    }
-    /// v7.7 ticket 164: write the counts gathered since the last write into today's file.
-    fn flush_usage(&mut self) {
-        self.usage_at = Instant::now();
-        let Some(dir) = &self.usage_dir else {
-            return;
-        };
-        match crate::usage::flush(dir, crate::usage::today(), &self.usage_pending) {
-            Ok(()) => self.usage_pending = crate::usage::Day::default(),
-            Err(error) => self.notice = format!("usage: {error}; counts kept for the next try"),
-        }
-    }
-    /// v7.7 ticket 164: Insights' panes from the last 40 weeks of day files.
-    fn read_insights(&mut self) {
-        use crate::usage::load;
-        self.insights_at = Some(Instant::now());
-        let Some(dir) = self.usage_dir.clone() else {
-            return;
-        };
-        let today = crate::usage::today();
-        let (days, notices) = load(&dir, today, 280);
-        if let Some(notice) = notices.first() {
-            self.notice = notice.clone();
-        }
-        self.pages.insights = insights(&days, today);
     }
     /// v7.7 ticket 151: Enter on an agent: Orca jump or herdr focus through the dispatcher,
     /// tmux `select-window` through the runner, identifiers as single arguments. Going to a
@@ -3833,11 +3710,15 @@ impl Terminal {
                 let Some(action) = self.for_project_or_say(action) else {
                     return;
                 };
+                let sent = action.clone();
                 let submitted = self.actions.submit(action, None);
                 if self.refused_by_flow(&submitted) {
                     return;
                 }
                 self.motion.choice_sent(control, zone);
+                if submitted.is_ok() {
+                    self.count_dial(|m| m.control == control, Some(sent));
+                }
                 self.notice = choice;
                 if let Err(error) = submitted {
                     self.error = format!("Choice not sent: {error}");
@@ -3899,6 +3780,7 @@ impl Terminal {
                 match submitted {
                     Ok(id) => {
                         self.motion.sent(control, &agent, &line, zone);
+                        self.count_dial(|m| m.control == control, None);
                         if let Some(id) = id {
                             self.knob_lines.insert(control, (id, agent, line, zone));
                         }
@@ -3918,6 +3800,10 @@ impl Terminal {
                     self.error = format!("Value not written to {path}: {error}");
                 } else {
                     self.notice = format!("Value {} → {path}", text.trim_end());
+                    self.count_dial(
+                        |m| matches!(&m.action, crate::actions::Action::Value { path: p, .. } if *p == path),
+                        None,
+                    );
                 }
             }
         }
@@ -6717,6 +6603,7 @@ impl Terminal {
                 let at = self.last_event.find(" | ").unwrap_or(self.last_event.len());
                 self.last_event.insert_str(at, &hit);
             }
+            self.detect_event(&event);
             if let Event::Press(pad) = &event {
                 self.last_press = Some(*pad);
                 self.pressed = Some((*pad, Instant::now())); // v7.7 ticket 160: the map's ◆
@@ -6762,13 +6649,20 @@ impl Terminal {
                     _ => {}
                 }
             }
+            if let Event::Pulse(knob) = &event {
+                let firing =
+                    self.output.is_some() && self.modes.wanted_run && !self.modes.suspended;
+                let fired = self.fired(*knob)?.filter(|_| firing);
+                self.count_turn(*knob, fired.as_ref());
+            }
             // v7 ticket 21: hold-to-quit pads decide on release (tap) or at one second (quit).
             if let Event::Press(pad) | Event::Release(pad, _) = &event {
                 let fired = self.fired(*pad)?;
                 if let (Event::Press(_), Some(mapping)) = (&event, &fired) {
                     let firing =
                         self.output.is_some() && self.modes.wanted_run && !self.modes.suspended;
-                    self.count_press(*pad, firing.then_some(mapping));
+                    // A risky one counts what it did once its second is up (`tick`).
+                    self.count_press(*pad, Some(mapping).filter(|m| firing && !m.risky));
                 } else if matches!(event, Event::Press(_)) {
                     self.count_press(*pad, None);
                 }
@@ -7450,91 +7344,60 @@ impl Terminal {
         Ok(names)
     }
 
-    fn select_program(&mut self, xbox_connected: bool, current: &[Mapping]) -> Result<()> {
+    fn select_program(&mut self, current: &[Mapping]) -> Result<()> {
         let was_running = self.modes.wanted_run;
-        let xbox = if xbox_connected {
-            let config = mappings::load_config(&self.path)?;
-            (1..=mappings::XBOX_PROGRAMS)
-                .map(|p| mappings::xbox_program_name(&config, p))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let akai = match self.akai_program_names() {
-            Ok(names) => names,
-            Err(_) if !xbox.is_empty() => Vec::new(),
-            Err(error) => return Err(error),
-        };
-        let at = if self.last_xbox && !xbox.is_empty() {
-            Picked::Xbox(self.xbox_program)
-        } else {
-            Picked::Akai(self.context)
-        };
-        let programs = mappings::load_config(&self.path)?.program_projects;
+        let akai = self.akai_program_names()?;
+        let projects = mappings::load_config(&self.path)?.program_projects;
+        let at = self.context;
         let picked = self.menu_fires(Page::ProgSelect, true, |ui| {
-            program_select(ui, &akai, &xbox, at, &programs)
+            program_select(ui, &akai, at, &projects[0])
         })?;
-        let xbox_notice = match picked {
-            Some(Picked::Xbox(program)) => {
-                let unsaved = self.remember_xbox_program(program)?;
-                let name = &xbox[usize::from(program - 1)];
-                Some(match unsaved {
-                    Some(unsaved) => format!("Xbox · {name} · {unsaved}"),
-                    None => format!("Xbox · {name}"),
-                })
-            }
-            Some(Picked::Akai(context @ mappings::Context::Akai(slot))) => {
-                let slot = slot.get();
-                self.program_connection(ModeCause::Closed(Page::ProgSelect))?;
-                self.modes.context_verified = false;
-                self.feedback_allowed = false;
-                let input = self
-                    .input
-                    .as_mut()
-                    .ok_or("MIDI input: disconnected during program selection")?;
-                let snapshot = crate::feedback::select(input, slot)?;
-                // Bound draining even if the controller generates continuous arpeggiator traffic.
-                for _ in 0..1024 {
-                    if input.next()?.is_none() {
-                        break;
-                    }
+        if let Some(context @ mappings::Context::Akai(slot)) = picked {
+            let slot = slot.get();
+            self.program_connection(ModeCause::Closed(Page::ProgSelect))?;
+            self.modes.context_verified = false;
+            self.feedback_allowed = false;
+            let input = self
+                .input
+                .as_mut()
+                .ok_or("MIDI input: disconnected during program selection")?;
+            let snapshot = crate::feedback::select(input, slot)?;
+            // Bound draining even if the controller generates continuous arpeggiator traffic.
+            for _ in 0..1024 {
+                if input.next()?.is_none() {
+                    break;
                 }
-                if input.next()?.is_some() {
-                    return Err(
+            }
+            if input.next()?.is_some() {
+                return Err(
                         "validation: continuous MIDI input during selection; stop input and select again"
                             .into(),
                     );
-                }
-                self.program_snapshot = Some(snapshot);
-                self.context = context;
-                self.modes.context_verified = true;
-                self.because(ModeCause::ProgramChosen(context));
-                self.notice.clear();
-                self.program_chosen(
-                    crate::projects::Device::Akai,
-                    context.slot().map_or(8, usize::from),
-                );
-                self.feedback_allowed = true;
-                self.idle = mappings::load_config(&self.path)?.idle_for(context);
-                self.run_mappings = self.context_mappings(current);
-                let all = self.with_gamepad(&self.run_mappings)?;
-                if let Some(output) = &mut self.output {
-                    output.keyboard.replace(&all)?;
-                }
-                self.reconnected = true;
-                None
             }
-            Some(Picked::Akai(_)) | None => None,
-        };
+            self.program_snapshot = Some(snapshot);
+            self.context = context;
+            self.modes.context_verified = true;
+            self.because(ModeCause::ProgramChosen(context));
+            self.notice.clear();
+            self.program_chosen(
+                crate::projects::Device::Akai,
+                context.slot().map_or(8, usize::from),
+            );
+            self.feedback_allowed = true;
+            self.idle = mappings::load_config(&self.path)?.idle_for(context);
+            self.run_mappings = self.context_mappings(current);
+            let all = self.with_gamepad(&self.run_mappings)?;
+            if let Some(output) = &mut self.output {
+                output.keyboard.replace(&all)?;
+            }
+            self.reconnected = true;
+        }
         if self.modes.context_verified {
             if was_running {
                 self.run_mode(&self.context_mappings(current), false)?;
             } else {
                 self.selected_idle()?;
             }
-        }
-        if let Some(notice) = xbox_notice {
-            self.notice = notice;
         }
         Ok(())
     }
@@ -8514,6 +8377,7 @@ impl Terminal {
                 self.speed_knob(message, timing);
             }
         }
+        self.detect_moved(message);
         match message[0] & 0xf0 {
             0xb0 => {
                 self.cc_values.insert((channel, message[1]), message[2]);
@@ -8749,7 +8613,15 @@ impl Terminal {
                 self.dialed(dialed);
             }
         }
+        let armed = (self.output.as_ref()).map_or_else(Vec::new, |o| o.keyboard.armed());
         let fired = self.output.as_mut().map(|output| output.fire_due());
+        for pad in armed {
+            if (self.output.as_ref()).is_some_and(|o| !o.keyboard.armed().contains(&pad))
+                && let Some(mapping) = self.fired(pad)?
+            {
+                self.count_fired(pad, &mapping);
+            }
+        }
         match fired {
             Some(Ok(fired)) => {
                 for (pad, active) in fired {
@@ -9147,7 +9019,9 @@ Changing musical settings while running is unsupported.",
                         }
                     }
                     // v7 ticket 45: a pad, key or button pressed here goes to its own page.
-                    if let Some(control) = self.last_press.take() {
+                    // v9 ticket 18: so does the joystick on the knob page, and a knob here.
+                    let pressed = self.last_press.take();
+                    if let Some(control) = pressed.or_else(|| self.moved_elsewhere(knob)) {
                         return Ok(Some(Learned::Press(control)));
                     }
                     // v7.9 ticket 233: the lost Akai is named until it is back, as on Learn a
@@ -9210,6 +9084,33 @@ Changing musical settings while running is unsupported.",
         result
     }
 
+    /// What was moved on Learn a knob (`knob`) or Learn joystick, when it is only the other one.
+    fn moved_elsewhere(&self, knob: bool) -> Option<Control> {
+        let program = self.program();
+        (self.capture.iter().flatten()).find_map(|[status, id, _]| {
+            let (message, id) = match status & 0xf0 {
+                0xb0 => (crate::Message::Cc, *id),
+                0xe0 => (crate::Message::Bend, 0),
+                _ => return None,
+            };
+            let moved = Control {
+                message,
+                channel: (status & 15) + 1,
+                id,
+                direction: 0,
+            };
+            let (is_knob, is_joystick) = match &program {
+                Some((_, payload)) => mappings::knob_or_joystick(payload, moved),
+                None => (false, message == crate::Message::Bend),
+            };
+            (if knob {
+                is_joystick && !is_knob
+            } else {
+                is_knob && !is_joystick
+            })
+            .then_some(moved)
+        })
+    }
     fn learn_relative_knob(
         &mut self,
         samples: Vec<[u8; 3]>,
@@ -10031,6 +9932,17 @@ impl Host for Terminal {
     fn usage_dir(&self) -> Option<PathBuf> {
         self.usage_dir.clone()
     }
+    fn run_tool(&mut self, waiting: &str, args: &[&str]) -> Result<Option<Ran>> {
+        #[cfg(test)]
+        {
+            Err(format!("{}: not started in tests ({waiting})", args[0]).into())
+        }
+        #[cfg(not(test))]
+        self.wait_for_tool(waiting, args)
+    }
+    fn submit(&mut self, action: crate::actions::Action) -> Result<()> {
+        self.actions.submit(action, None)
+    }
     fn lookup_env(&self) -> (String, Option<PathBuf>, Option<PathBuf>) {
         #[cfg(test)]
         let home = self.lookup_home.clone().or_else(home_dir);
@@ -10338,7 +10250,11 @@ fn xbox_group(
         });
     }
     for (name, (x, y)) in [("Left", analog.left), ("Right", analog.right)] {
-        items.push(format!("{name} stick x {x:+.2} y {y:+.2}"));
+        let angle = match x.hypot(y) > 0.2 {
+            true => format!(" · {:.0}°", crate::gamepad::angle_of(x, y)), // v9 ticket 18
+            false => String::new(),
+        };
+        items.push(format!("{name} stick x {x:+.2} y {y:+.2}{angle}"));
     }
     let inner = width.saturating_sub(4);
     // Keep the lock hint above the button grid so short terminals show it.
@@ -10382,53 +10298,28 @@ enum Resume {
     Failed(String),
 }
 
-/// v7.8 ticket 07: a program picked in program select.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Picked {
-    /// The Akai's program.
-    Akai(mappings::Context),
-    /// The Xbox program (1–8).
-    Xbox(u8),
-}
-/// v7.8 ticket 07: program select: the Akai's programs (`Program N — name` as read) then the
-/// Xbox programs, each by its name; with both devices listed, each row says which.
-/// v7.8 ticket 52: the Akai rows follow the names as they arrive (the watcher's first scan
-/// can finish while it is open); the cursor stays on its row, so on the same program.
+/// Program select: the Akai's programs by name, read again while it is open (v9 ticket 18: the
+/// Xbox's are in `/prog-select (Xbox)`).
 fn program_select<U: Ui>(
     ui: &mut U,
     akai: &[String],
-    xbox: &[String],
-    at: Picked,
-    projects: &crate::projects::Programs,
-) -> Result<Option<Picked>> {
-    let both = !akai.is_empty() && !xbox.is_empty();
-    let name = |name: &str, device: &str| match both {
-        true => format!("{name} · {device}"),
-        false => name.to_owned(),
-    };
-    let labels = |akai: &[String]| {
-        let mut akai = (akai.iter())
-            .map(|t| name(named_program(t), "Akai"))
+    at: mappings::Context,
+    projects: &[Option<String>; 8],
+) -> Result<Option<mappings::Context>> {
+    let labels = |names: &[String]| {
+        let mut names = (names.iter())
+            .map(|t| named_program(t).to_owned())
             .collect::<Vec<_>>();
-        let mut xbox = xbox.iter().map(|t| name(t, "Xbox")).collect::<Vec<_>>();
-        crate::projects::name_projects(&projects[0], &mut akai);
-        crate::projects::name_projects(&projects[1], &mut xbox);
-        [akai, xbox].concat()
+        crate::projects::name_projects(projects, &mut names);
+        names
     };
-    let rows = (0..akai.len() as u8)
-        .map(|slot| Picked::Akai(mappings::Context::akai(slot)))
-        .chain((1..=xbox.len() as u8).map(Picked::Xbox))
-        .collect::<Vec<_>>();
-    let initial = rows.iter().position(|p| *p == at).unwrap_or(0);
+    let initial = at.slot().map_or(0, usize::from);
     let title = "/prog-select — pick a program.
-An Akai program replaces its RAM with the stored preset; an Xbox program switches as View/Menu + bumper does.
+An Akai program replaces its RAM with the stored preset.
 Running/paused mode is retained; held keys and toggles start inactive.";
-    let refresh = |ui: &U| match akai.is_empty() {
-        true => Vec::new(),
-        false => labels(&ui.program_names()),
-    };
+    let refresh = |ui: &U| labels(&ui.program_names());
     let picked = pick_inner(ui, title, &labels(akai), initial, true, &[], Some(&refresh))?;
-    Ok(picked.map(|(i, _)| rows[i]))
+    Ok(picked.map(|(i, _)| mappings::Context::akai(i as u8)))
 }
 
 fn choose(ui: &mut impl Screen, title: &str, options: &[String]) -> Result<Option<usize>> {
@@ -13349,7 +13240,7 @@ fn pick_devices(
     }
 }
 fn ask_for(ui: &mut impl Ui, path: &Path, kind: AskKind) -> Result<()> {
-    if kind != AskKind::Improve && !ask_where(ui, path)? {
+    if !matches!(kind, AskKind::Improve | AskKind::Report) && !ask_where(ui, path)? {
         return Ok(());
     }
     match kind {
@@ -13365,6 +13256,7 @@ fn ask_for(ui: &mut impl Ui, path: &Path, kind: AskKind) -> Result<()> {
         AskKind::SetupAgents => ask_setup_agents(ui, path),
         AskKind::About => ask_about(ui, path),
         AskKind::Recommendations => ask_recommendations(ui, path),
+        AskKind::Report => ask_report(ui, path),
     }
 }
 /// v7.7 ticket 175: ask the default agent (3 Agents › Default agent) through its one-shot
@@ -20674,19 +20566,28 @@ fn settle(
                 }
             },
             Message::Cc | Message::Bend => {
-                let knob = control.message == Message::Cc
-                    && program
-                        .as_ref()
-                        .is_some_and(|(_, p)| (0..8).any(|k| p[0x55 + 20 * k] == control.id));
-                let next = if knob {
-                    2
-                } else if control.message == Message::Bend || control.id == 1 {
-                    3
-                } else {
-                    return Err(format!(
-                        "validation: {name} is neither a knob of this program nor the joystick; a pedal is learned on Learn a knob"
-                    )
-                    .into());
+                // v9 ticket 18: the joystick by its CCs in the program; CC1 without one.
+                let next = match program
+                    .as_ref()
+                    .map(|(_, p)| mappings::knob_or_joystick(p, control))
+                {
+                    Some((true, true)) => {
+                        let title =
+                            format!("{name}: a knob and the joystick both send this. Which is it?");
+                        match choose(ui, &title, &strings(&["The knob", "The joystick"]))? {
+                            Some(row) => 2 + row,
+                            None => return Ok(None),
+                        }
+                    }
+                    Some((true, false)) => 2,
+                    Some((false, true)) => 3,
+                    None if control.message == Message::Bend || control.id == 1 => 3,
+                    _ => {
+                        return Err(format!(
+                            "validation: {name} is neither a knob of this program nor the joystick; a pedal is learned on Learn a knob"
+                        )
+                        .into());
+                    }
                 };
                 let Some(again) = learn_on(ui, next)? else {
                     return Ok(None);
@@ -22123,6 +22024,7 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
                             ui.notice = error.to_string();
                         }
                     }
+                    Some(Open::Insights(family)) => ui.open_insights(family)?,
                     Some(Open::WhatMoved) => {
                         ui.at_menu = false;
                         let picked = what_moved(ui);
@@ -22425,7 +22327,7 @@ fn dispatch_menu(
             }
             Ok(())
         })(),
-        10 => ui.select_program(ui.xbox_connected(), current),
+        10 => ui.select_program(current),
         12 => ui.request_flow(),
         14 => ui.rename_program(),
         // v7.7 ticket 152: Devices' Xbox rows. Picking a program is a transition (held
@@ -22503,6 +22405,7 @@ fn dispatch_menu(
             // ticket 150: each Settings row is a tab row of its own.
             // A preset (or anything else in Settings) may replace the mappings: picked up
             // below, only when this process saved them (v7.9 ticket 173).
+            ui.flush_usage(); // v9 ticket 18: a report has the presses made just now
             ui.menu_fires(Page::Settings, false, |ui| tab_row(ui, path, command))
         }
         _ => return Ok(true),

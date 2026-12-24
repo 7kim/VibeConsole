@@ -20,7 +20,7 @@ Akai MPK mini · Program 1 (hardware/RAM verified) | Default | Xbox Prog 1 | RUN
 │   Claude Code · CLI not found · hooks not set up · no report received yet · Enter: install or … │
 │   Codex · CLI not found · hooks not set up · no report received yet · Enter: install or repair… │
 │   Oh My Pi · CLI not found · hooks not set up · no report received yet · Enter: install or rep… │
-│   Install /skills · 24 VibeConsole skills → ~/.claude/skills and ~/.agents/skills · not instal… │
+│   Install /skills · 25 VibeConsole skills → ~/.claude/skills and ~/.agents/skills · not instal… │
 │   Default agent directory · not set (tmux default)                                              │
 │   My tmux agents are shown in · not set (answering, A needs a 1 s hold)                         │
 │   Default AI agent · Claude Code · answers 0 AI's asks · Enter: next installed agent            │

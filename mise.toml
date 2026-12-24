@@ -36,6 +36,7 @@ run = [
   "uv run scripts/emulate/check-agent-state.py",
   "uv run scripts/emulate/check-varlock.py",
   "uv run scripts/emulate/check-projects.py",
+  "uv run scripts/emulate/check-report.py",
 ]
 
 [tasks.gate]

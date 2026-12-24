@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// What is counted: presses per control, fired actions per family, keys typed for you,
-/// prompts sent per prompt name, agents answered (key: seconds they waited).
-pub const KINDS: [&str; 7] = [
+/// prompts sent per prompt name, agents answered (key: seconds they waited), and (v9 ticket 18)
+/// what fired: `family: word` ([`word`]), and `control → word` for each control.
+pub const KINDS: [&str; 9] = [
     "press",
     "family",
     "keys",
@@ -15,7 +16,78 @@ pub const KINDS: [&str; 7] = [
     "answered",
     "project",
     "project-prompt",
+    "fired",
+    "control",
 ];
+/// 9 Insights' and the report's ranges, in days; 0 is all time.
+pub const RANGES: [(&str, i64); 6] = [
+    ("today", 1),
+    ("last 7 days", 7),
+    ("last 30 days", 30),
+    ("last 60 days", 60),
+    ("last 90 days", 90),
+    ("all time", 0),
+];
+
+/// v9 ticket 18: what a press fired, in words that hold no text of the user's: never a command,
+/// a link, a folder or anything typed. A new action has to choose its word here.
+pub fn word(mapping: &crate::mappings::Mapping) -> String {
+    use crate::actions::{Action, BrowserDo, Playwright};
+    let app = |path: &str| {
+        let file = Path::new(path).file_stem().unwrap_or_default();
+        file.to_string_lossy().into_owned()
+    };
+    match &mapping.action {
+        Action::Shortcut => mapping.keys.join("+"),
+        // Never its steps: keys in a row can spell a text.
+        Action::Sequence(_) | Action::PressSequence(_) => match mapping.label.is_empty() {
+            true => "a step sequence".into(),
+            false => format!("the step sequence on {}", mapping.label),
+        },
+        Action::Prompt { file, .. } | Action::PromptOwn { file, .. } => file.clone(),
+        Action::PromptSequence(_) | Action::Choice(_) => "a prompt sequence".into(),
+        Action::SavedSequence(name) | Action::SoundCombo(name) => name.clone(),
+        Action::Application(path)
+        | Action::AppToggle { path, .. }
+        | Action::AppToggleQuit(path)
+        | Action::AppQuit(path) => app(path),
+        Action::Volume { up, step } => {
+            format!("Volume {} {step}%", if *up { "up" } else { "down" })
+        }
+        Action::Media(media) => media.label().into(),
+        Action::Browser {
+            what: BrowserDo::OpenUrl(_),
+            browser,
+        } => {
+            format!("Open a link in {}", browser.name())
+        }
+        Action::Playwright(Playwright::Codegen(_)) => "Playwright codegen".into(),
+        Action::Playwright(Playwright::Script(name)) => format!("Playwright script {name}"),
+        Action::Command { .. } => "a terminal command".into(),
+        Action::Password { .. } => "a saved password".into(),
+        Action::OrcaKeys(_) => "Orca's keys".into(),
+        Action::Value { .. } => "a value in a file".into(),
+        Action::AgentKnob { agent, slash, .. } => format!("/{slash} of {agent}"),
+        Action::TellAgent { agent, .. } | Action::DictatedPrompt { agent, .. } => agent.clone(),
+        Action::OrcaJump { agent, .. } => agent.clone(),
+        Action::HerdrFocus(name) | Action::TmuxJump(name) => name.clone(),
+        action @ (Action::Nothing
+        | Action::OutputMute
+        | Action::MicrophoneMute
+        | Action::System(_)
+        | Action::Browser { .. }
+        | Action::Flow
+        | Action::HoldToTalk
+        | Action::OpenWhisprAssistant
+        | Action::Answer
+        | Action::T3(_)
+        | Action::OpenVibeConsole
+        | Action::Project(_)) => action.description(),
+    }
+}
+
+/// A fired family, its count, and what fired in it.
+pub type Family<'a> = (&'a str, u64, Vec<(String, u64)>);
 
 /// One day's counts by (kind, key).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -23,7 +95,7 @@ pub struct Day(pub BTreeMap<(String, String), u64>);
 
 impl Day {
     /// Adds `n` to (kind, key). The key is a name (a control, a family, a prompt file),
-    /// cut to one line of 64 characters.
+    /// cut to one line of 160 characters.
     pub fn add(&mut self, kind: &'static str, key: &str, n: u64) {
         if n == 0 || !KINDS.contains(&kind) {
             return;
@@ -31,7 +103,7 @@ impl Day {
         let key = key
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
-            .take(64)
+            .take(160)
             .collect::<String>();
         *self.0.entry((kind.into(), key)).or_default() += n;
     }
@@ -48,6 +120,41 @@ impl Day {
             .iter()
             .filter(move |((k, _), _)| k == kind)
             .map(|((_, key), n)| (key.as_str(), *n))
+    }
+    /// `kind`'s names and counts, the most first.
+    pub fn most<'a>(&'a self, kind: &'a str) -> Vec<(&'a str, u64)> {
+        let mut all = self.of(kind).collect::<Vec<_>>();
+        all.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        all
+    }
+    /// v9 ticket 18: each fired family with its count and what fired in it, the most first. The
+    /// counts from before the words were kept are one row of their own.
+    pub fn families(&self) -> Vec<Family<'_>> {
+        let fired = self.most("fired");
+        (self.most("family").into_iter())
+            .map(|(family, n)| {
+                let mut rows = (fired.iter())
+                    .filter_map(|(key, n)| {
+                        let (f, word) = key.split_once(": ")?;
+                        (f == family).then(|| (word.to_owned(), *n))
+                    })
+                    .collect::<Vec<_>>();
+                let named = rows.iter().map(|(_, n)| n).sum::<u64>();
+                if named < n {
+                    rows.push(("counted before their names were".into(), n - named));
+                }
+                (family, n, rows)
+            })
+            .collect()
+    }
+    /// v9 ticket 18: what `control` fired, the most first.
+    pub fn fired_by(&self, control: &str) -> Vec<(&str, u64)> {
+        (self.most("control").into_iter())
+            .filter_map(|(key, n)| {
+                let (c, word) = key.split_once(" → ")?;
+                (c == control).then_some((word, n))
+            })
+            .collect()
     }
     pub fn text(&self) -> String {
         self.0
@@ -163,6 +270,21 @@ pub fn load(dir: &Path, today: i64, count: i64) -> (Vec<(i64, Day)>, Vec<String>
         })
         .collect();
     (days, notices)
+}
+
+/// How many days up to `today` there are day files for; 1 without any.
+pub fn all_time(dir: &Path, today: i64) -> i64 {
+    let first = (std::fs::read_dir(dir).into_iter().flatten().flatten())
+        .filter_map(|file| {
+            let name = file.file_name().into_string().ok()?;
+            let mut parts = name.strip_suffix(".tsv")?.splitn(3, '-');
+            let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
+            let day = days_from_civil(y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
+            // A name that is no date gives another one back.
+            (self::file(dir, day).file_name()?.to_str()? == name).then_some(day)
+        })
+        .min();
+    first.map_or(1, |first| (today - first + 1).max(1))
 }
 
 /// The heatmap's band for a day's presses: 0, 1–49, 50–149, 150–299, 300+.

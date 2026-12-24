@@ -20,6 +20,7 @@ pub mod numbers;
 pub mod passwords;
 pub mod projects;
 pub mod replay;
+pub mod report;
 pub mod screen;
 pub mod session;
 pub mod speed;

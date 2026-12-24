@@ -182,6 +182,10 @@ impl Keyboard {
     pub fn take_early(&mut self) -> Option<Control> {
         self.early.take()
     }
+    /// The risky controls held now whose second isn't up.
+    pub fn armed(&self) -> Vec<Control> {
+        self.armed.keys().copied().collect()
+    }
     /// Fire risky controls held for at least `ARM` by `now`.
     pub fn fire_due(
         &mut self,

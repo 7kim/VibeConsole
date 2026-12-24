@@ -324,6 +324,8 @@ impl ProjectDo {
 }
 /// v9 ticket 17: the inline prompt's name, as notices say it, and its text.
 pub const HANDOFF: &str = "handoff-note";
+/// v9 ticket 18: the name an approved report is sent under.
+pub const REPORT: &str = "approved-report";
 pub const HANDOFF_TEXT: &str = "Write a handoff note for whoever continues this project, as a new Markdown file in the project folder named handoff-YYYY-MM-DD.md with today's date (add -2, -3 if it exists; never overwrite one). Say what was done today, what is unfinished, the next step, and any command or file needed to continue. Never include a password, key or token. Then reply with only the file's name.";
 /// v7.8 ticket 10: the media keys a Music & Sound action taps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4309,10 +4311,12 @@ fn perform(
                 send_prompt_at(path, file, agent, *enter, cancelled)
             })
         })
-        .map(|(done, _, project)| match file == HANDOFF {
-            true => done,
-            false => format!("{done} (Edited in this sequence){project}"),
-        }),
+        .map(
+            |(done, _, project)| match file == HANDOFF || file == REPORT {
+                true => done,
+                false => format!("{done} (Edited in this sequence){project}"),
+            },
+        ),
         Action::PromptOwn {
             file,
             target: Target::Focused { shift },

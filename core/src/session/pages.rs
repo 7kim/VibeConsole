@@ -52,7 +52,11 @@ pub struct Pages {
     /// 2 Mappings.
     pub undo_row: String,
     /// [`insights`]; empty until read.
-    pub insights: Vec<(String, Vec<String>)>,
+    pub insights: Vec<Pane>,
+    /// v9 ticket 18: Insights' range (a place in `usage::RANGES`), and each family's name with
+    /// a row for everything that fired in it.
+    pub insights_range: usize,
+    pub fired: Vec<(String, Vec<String>)>,
     /// v7.7 ticket 151: the Live Agents pane shows cards (config `agents-view gallery`).
     pub agent_cards: bool,
     /// v7.7 ticket 160: the controller map shows Bank B / Layer 2 (the view only).
@@ -113,6 +117,8 @@ impl Default for Pages {
             login_on: None,
             undo_row: String::new(),
             insights: Vec::new(),
+            insights_range: 2, // 30 days
+            fired: Vec::new(),
             agent_cards: false,
             map_bank_b: false,
             map_layer: 1,
@@ -159,6 +165,8 @@ pub enum Open {
     MapLayer,
     /// Show "What moved in 7.7" again (v7.7 ticket 155).
     WhatMoved,
+    /// v9 ticket 18: Insights' next range, or everything that fired in its family `n`.
+    Insights(Option<usize>),
 }
 /// One row of a page: its lines, and what Enter does; None: nothing to open there.
 #[derive(Clone, Debug, PartialEq)]
@@ -222,6 +230,8 @@ pub const DEFAULT_AGENT_SWITCH: usize = 18 * ROWS;
 pub const INSTALL_AGENT: usize = 19 * ROWS;
 /// v9 ticket 97: 0 AI › Create a skill.
 pub const CREATE_SKILL: usize = 20 * ROWS;
+/// v9 ticket 18: 9 Insights › What do you know about me?
+pub const ASK_REPORT: usize = 23 * ROWS;
 /// v9 ticket 98: 0 AI › Your skills, one row each, and the deleted ones.
 pub const MY_SKILL: usize = 21 * ROWS;
 pub const DELETED_SKILLS: usize = 22 * ROWS;
@@ -580,8 +590,10 @@ pub enum AskKind {
     About,
     Recommendations,
     CreateSkill,
+    /// v9 ticket 18: What do you know about me?
+    Report,
 }
-pub const ASK_SKILL_ROWS: [(&str, AskKind); 13] = [
+pub const ASK_SKILL_ROWS: [(&str, AskKind); 14] = [
     ("Ask for a profile", AskKind::Profile),
     ("Ask for mappings", AskKind::Mappings),
     ("Ask to set up agents", AskKind::SetupAgents),
@@ -595,6 +607,7 @@ pub const ASK_SKILL_ROWS: [(&str, AskKind); 13] = [
     ("Ask about my setup", AskKind::About),
     ("Ask how to improve VibeConsole", AskKind::Improve),
     ("AI Recommendations", AskKind::Recommendations),
+    ("What do you know about me?", AskKind::Report),
 ];
 /// v7.7 ticket 183: each kind's own skill (ticket 184).
 pub fn skill_name(kind: AskKind) -> &'static str {
@@ -612,6 +625,7 @@ pub fn skill_name(kind: AskKind) -> &'static str {
         AskKind::About => "vibeconsole-ask-about",
         AskKind::Recommendations => "vibeconsole-ask-recommendations",
         AskKind::CreateSkill => "vibeconsole-create-skill",
+        AskKind::Report => "vibeconsole-ask-report",
     }
 }
 /// v7.8 ticket 23: a layer button's name (a `gamepad::BUTTONS` index).
@@ -855,17 +869,24 @@ pub fn tuning_rows(
         ),
     ]
 }
-/// v7.7 ticket 164: 9 Insights' panes, from `days`' counts up to `today`.
-pub fn insights(days: &[(i64, crate::usage::Day)], today: i64) -> Vec<(String, Vec<String>)> {
+/// v7.7 ticket 164: 9 Insights' panes, from `days`' counts up to `today`; and [`Pages::fired`].
+/// `range`: how many days the counts are of (v9 ticket 18), `named` at that place in `RANGES`.
+pub fn insights(
+    days: &[(i64, crate::usage::Day)],
+    today: i64,
+    range: i64,
+    named: usize,
+) -> (Vec<Pane>, Vec<(String, Vec<String>)>) {
     use crate::usage::{band, civil, streaks, weekday};
     let presses = days
         .iter()
         .map(|(_, d)| d.total("press"))
         .collect::<Vec<_>>();
     let mut all = crate::usage::Day::default();
-    for (_, day) in days {
+    for (_, day) in days.iter().filter(|(day, _)| *day > today - range) {
         all.merge(day);
     }
+    let named = crate::usage::RANGES[named].0;
     let name = |day: i64| {
         const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
         const MONTHS: [&str; 12] = [
@@ -883,7 +904,7 @@ pub fn insights(days: &[(i64, crate::usage::Day)], today: i64) -> Vec<(String, V
             .max_by_key(|(_, n)| *n)
             .map(|(k, n)| (k.to_owned(), n))
     };
-    let mut panes = Vec::new();
+    let mut panes = Vec::<(String, Vec<String>)>::new();
     // Weekly recap: last Monday–Sunday, once a whole week has been counted.
     let monday = today - weekday(today) - 7;
     let first = days.iter().position(|(_, d)| !d.0.is_empty());
@@ -931,7 +952,9 @@ pub fn insights(days: &[(i64, crate::usage::Day)], today: i64) -> Vec<(String, V
         .map_or("—".into(), |s| format!("{s} s"));
     let prompt = top(&all, "prompt").map_or("none yet".into(), |(k, n)| format!("{k} ×{n}"));
     panes.push((
-        "What you use · counts only, kept on this computer; never the text you send".into(),
+        format!(
+            "What you use · {named} · counts only, kept on this computer; never the text you send"
+        ),
         vec![
             format!(
                 "  Presses {total} · today {today_presses} · Akai {}% · Xbox {}%",
@@ -988,46 +1011,60 @@ pub fn insights(days: &[(i64, crate::usage::Day)], today: i64) -> Vec<(String, V
         "  Current streak {current} days · longest {longest}"
     ));
     panes.push(("Activity · presses per day, last 40 weeks".into(), grid));
-    // Actions by family and most-used controls (30 days).
-    let families = all.total("family");
-    let mut by_family = all.of("family").collect::<Vec<_>>();
-    by_family.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-    let bars = by_family
-        .iter()
-        .take(8)
-        .map(|(family, n)| {
-            let share = n * 100 / families.max(1);
-            let bar = "█".repeat((share as usize).div_ceil(10));
-            format!("  {:<16}{bar:<11}{share}%", family)
+    // v9 ticket 18: what each control fired.
+    let controls = (all.most("press").iter().take(8))
+        .map(|(control, n)| {
+            let fired = all.fired_by(control);
+            let what = (fired.iter().take(3))
+                .map(|(word, n)| format!("{word} ×{n}"))
+                .collect::<Vec<_>>();
+            let more = if fired.len() > 3 { ", …" } else { "" };
+            match what.is_empty() {
+                true => format!("  {control} · {n}"),
+                false => format!("  {control} · {n} · {}{more}", what.join(", ")),
+            }
         })
         .collect::<Vec<_>>();
     panes.push((
-        "Actions by family".into(),
-        if bars.is_empty() {
-            vec!["  Nothing fired yet".into()]
-        } else {
-            bars
+        format!("Most-used controls · {named}"),
+        match controls.is_empty() {
+            true => vec!["  No presses yet".into()],
+            false => controls,
         },
     ));
-    let mut month = crate::usage::Day::default();
-    for (_, day) in days.iter().rev().take(30) {
-        month.merge(day);
+    let mut panes = (panes.into_iter())
+        .map(|(title, rows)| {
+            let rows = rows.into_iter().map(|row| Row::from((vec![row], None)));
+            (title, rows.collect())
+        })
+        .collect::<Vec<Pane>>();
+    // First, so a short terminal shows what can be opened.
+    let one = |line: String, open| Row::from((vec![line], Some(open)));
+    let report = "What do you know about me? · a report of your use, in a folder you choose";
+    let first = vec![
+        one(
+            format!("Range: {named} · Enter: the next one"),
+            Open::Insights(None),
+        ),
+        one(report.into(), Open::Command(ASK_REPORT)),
+    ];
+    let mut families = Vec::new();
+    let mut fired = Vec::new();
+    let total = all.total("family").max(1);
+    for (at, (family, n, rows)) in all.families().into_iter().enumerate() {
+        let share = n * 100 / total;
+        let bar = "█".repeat((share as usize).div_ceil(10));
+        let line = format!("{family:<16}{bar:<11}{share}% · {n}");
+        families.push(one(line, Open::Insights(Some(at))));
+        let rows = rows.iter().map(|(word, n)| format!("{word} · {n}"));
+        fired.push((family.to_owned(), rows.collect()));
     }
-    let mut controls = month.of("press").collect::<Vec<_>>();
-    controls.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-    panes.push((
-        "Most-used controls · 30 days · AI Recommendations use these".into(),
-        if controls.is_empty() {
-            vec!["  No presses yet".into()]
-        } else {
-            controls
-                .iter()
-                .take(8)
-                .map(|(k, n)| format!("  {k} · {n}"))
-                .collect()
-        },
-    ));
-    panes
+    let title = "Actions by family · Enter: each one with its count";
+    if families.is_empty() {
+        families.push(Row::from((vec!["  Nothing fired yet".into()], None)));
+    }
+    panes.splice(0..0, [("Insights".into(), first), (title.into(), families)]);
+    (panes, fired)
 }
 /// 3 Agents' Reporting rows: each tool's CLI (as `found` on PATH), its hooks (`hooks_file`) and
 /// its last report in `dir`.
@@ -1081,6 +1118,7 @@ pub fn ask_kind(block: usize) -> Option<AskKind> {
         ASK_SETUP => AskKind::Setup,
         ASK_FAMILY => AskKind::Family,
         ASK_IMPROVE => AskKind::Improve,
+        ASK_REPORT => AskKind::Report,
         CREATE_SKILL => AskKind::CreateSkill,
         _ => return None,
     })
@@ -1183,6 +1221,9 @@ impl Pages {
         let head = |text: &str| (vec![format!("── {text}")], None);
         let on = |b: bool| if b { "On" } else { "Off" };
         let cap = |n: usize| n.min(ROWS - 3);
+        if tab == 8 && !self.insights.is_empty() {
+            return self.insights.clone();
+        }
         let panes: Vec<(String, Vec<Entry>)> = match tab {
             1 => vec![(
                 "Mappings · Learn controls and keep what you assigned.".into(),
@@ -1874,6 +1915,11 @@ impl Pages {
                         ),
                         Some(ASK_IMPROVE),
                     ),
+                    one(
+                        "What do you know about me?… · a report of your use, in a folder you choose"
+                            .into(),
+                        Some(ASK_REPORT),
+                    ),
                 ];
                 let mut skills = (self.my_skills.iter().take(ROWS).enumerate())
                     .map(|(i, (name, what))| one(format!("{name} · {what}"), Some(MY_SKILL + i)))
@@ -1950,12 +1996,6 @@ impl Pages {
                     ("AI settings".into(), settings),
                 ]
             }
-            8 if !self.insights.is_empty() => (self.insights.iter())
-                .map(|(title, rows)| {
-                    let rows = rows.iter().map(|row| (vec![row.clone()], None)).collect();
-                    (title.clone(), rows)
-                })
-                .collect(),
             _ => vec![(
                 TABS[tab].0.split_once(' ').map_or("", |p| p.1).to_owned(),
                 TABS[tab].1.iter().map(|(name, _)| head(name)).collect(),

@@ -19,6 +19,7 @@ Akai MPK mini · Program 1 (hardware/RAM verified) | Default | Xbox Prog 1 | RUN
 │   Create a skill… · describe it; Claude Code, Codex and Oh My Pi use it                         │
 │   Ask Claude Code about my setup… · "Why didn't Pad 6 fire?" · read-only                        │
 │   Ask Claude Code how to improve VibeConsole… · Claude Code on its source                       │
+│   What do you know about me?… · a report of your use, in a folder you choose                    │
 └─────────────────────────────────────────────────────────────────────────────────────────────────┘
 ┌─ Your skills · made with Create a skill ────────────────────────────────────────────────────────┐
 │   none yet                                                                                      │
@@ -43,6 +44,7 @@ Akai MPK mini · Program 1 (hardware/RAM verified) | Default | Xbox Prog 1 | RUN
 │     Ask about my setup · vibeconsole-ask-about                                                  │
 │     Ask how to improve VibeConsole · vibeconsole-ask-improve                                    │
 │     AI Recommendations · vibeconsole-ask-recommendations                                        │
+│     What do you know about me? · vibeconsole-ask-report                                         │
 └─────────────────────────────────────────────────────────────────────────────────────────────────┘
 Xbox controller ready: Stand-in controller
 Keys: tabs 1–0 · Tab · ←→ | find / | move ↑↓ | open Enter | select Space | back Esc | quit Ctrl+C

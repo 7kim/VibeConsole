@@ -742,11 +742,12 @@ mod tests {
         let recommendations = mappings::recommendations_from_reply(&reply("recommendations"));
         assert_eq!(recommendations.len(), 1);
         mappings::mappings_from_reply(&recommendations[0].text, &config, &devices).unwrap();
+        vibeconsole_core::report::findings(&reply("report")).unwrap();
         let asks = crate::runtime::SKILLS
             .iter()
             .filter(|(p, _)| p.starts_with("vibeconsole-ask-"))
             .collect::<Vec<_>>();
-        assert_eq!(asks.len(), 12);
+        assert_eq!(asks.len(), 13);
         for (path, text) in asks {
             assert!(text.len() <= 8192, "{path}");
             assert!(
@@ -810,6 +811,7 @@ mod tests {
             "vibeconsole-ask-profile",
             "vibeconsole-ask-prompt",
             "vibeconsole-ask-recommendations",
+            "vibeconsole-ask-report",
             "vibeconsole-ask-sequence",
             "vibeconsole-ask-setup",
             "vibeconsole-ask-setup-agents",

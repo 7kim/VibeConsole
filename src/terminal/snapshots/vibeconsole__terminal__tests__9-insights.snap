@@ -6,16 +6,20 @@ expression: text
 VibeConsole | MIDI 💡 OFF closed/disconnected | Input 💡 OFF
 Akai MPK mini · Program 1 (hardware/RAM verified) | Default | Xbox Prog 1 | RUNNING
 13 saved (/list shows keys/modes) | 0 await release
-┌─▸ What you use · counts only, kept on this computer; never the text you send ───────────────────┐
+┌─▸ Insights ─────────────────────────────────────────────────────────────────────────────────────┐
+│ > Range: last 30 days · Enter: the next one                                                     │
+│   What do you know about me? · a report of your use, in a folder you choose                     │
+└─────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Actions by family · Enter: each one with its count ────────────────────────────────────────────┐
+│   Nothing fired yet                                                                             │
+└─────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ What you use · last 30 days · counts only, kept on this computer; never the text you send ─────┐
 │   Presses 0 · today 0 · Akai 0% · Xbox 0%                                                       │
 │   Keys typed for you 0                                                                          │
 │   Prompts sent to agents 0 · top none yet                                                       │
 │   Agents answered 0 · median wait —                                                             │
 └─────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌─ Actions by family ─────────────────────────────────────────────────────────────────────────────┐
-│   Nothing fired yet                                                                             │
-└─────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌─ Most-used controls · 30 days · AI Recommendations use these ───────────────────────────────────┐
+┌─ Most-used controls · last 30 days ─────────────────────────────────────────────────────────────┐
 │   No presses yet                                                                                │
 └─────────────────────────────────────────────────────────────────────────────────────────────────┘
 Xbox controller ready: Stand-in controller

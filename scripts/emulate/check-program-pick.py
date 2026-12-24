@@ -2,10 +2,11 @@
 # requires-python = ">=3.12"
 # dependencies = ["pyte"]
 # ///
-"""v7.8 ticket 51: the real binary with the Akai and Xbox emulators together drives the shared
-program picker. Run: uv run scripts/emulate/check-program-pick.py
+"""v7.8 ticket 51: the real binary with the Akai and Xbox emulators together drives both
+program pickers (v9 ticket 18: each lists only its own device's programs). Run: uv run scripts/emulate/check-program-pick.py
 
-Checks: /prog-select lists both devices' programs; picking the Xbox's "Editor" shows it in the
+Checks: /prog-select lists the Akai's programs and no Xbox one, /prog-select (Xbox) the Xbox's and
+no Akai one; picking the Xbox's "Editor" shows it in the
 header with the Akai still connected; the first Akai pad press after the pick records exactly
 one F1 and no rumble. Both emulators are isolated (drive.py: --emulated, bwrap, recorded keys).
 """
@@ -27,11 +28,20 @@ def main():
         d.run.xbox_ready(d.xbox)
         d.type("/prog-select", "enter")
         d.pick("/prog-select")
-        d.wait("Apps · Xbox")
-        assert any("TradingView · Akai" in row for row in d.screen()), "\n".join(d.screen())
+        d.wait("pick a program")
+        d.wait("TradingView")
+        screen = "\n".join(d.screen())
+        assert "Editor" not in screen, screen
+        d.type("esc", "5")
+        d.pick("/prog-select (Xbox)")
+        d.wait("which Xbox program?")
+        d.wait("Editor")
+        screen = "\n".join(d.screen()).split("which Xbox program?")[1]
+        assert "TradingView" not in screen, screen
+        print("ok: each list has only its own device's programs")
         mark = d.mark()
-        d.pick("Editor · Xbox")
-        d.wait("Xbox · Editor", since=mark)
+        d.pick("Editor")
+        d.wait("Xbox Prog 2", since=mark)
         header = "\n".join(d.screen()[:4])
         assert "MIDI 💡 ON connected VibeConsole emulator · MPK mini 3" in header, header
         print("ok: picking the Xbox's Editor shows it; the Akai stays connected")

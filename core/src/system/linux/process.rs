@@ -57,6 +57,11 @@ pub fn ask_to_end(child: &Child) {
 pub fn on_its_own(command: &mut Command) -> &mut Command {
     command.process_group(0)
 }
+/// Kills a child started [`on_its_own`], with everything it started.
+pub fn kill_group(child: &Child) {
+    // SAFETY: the group is our own child's, not yet waited for, so not reused.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+}
 /// What `command` starts ends with this process, however that ends.
 pub fn ends_with_us(command: &mut Command) {
     // SAFETY: prctl is async-signal-safe.
@@ -72,5 +77,26 @@ pub fn end_with_the_pipe() {
     // SAFETY: restores the default disposition before any output; no handler is installed.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    /// Stop ends what the child started too: the pipe they share closes at once.
+    #[test]
+    fn a_killed_group_takes_its_grandchildren() {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "sleep 30 & echo up; wait"]);
+        command.stdout(std::process::Stdio::piped());
+        let mut child = super::on_its_own(&mut command).spawn().unwrap();
+        let mut out = child.stdout.take().unwrap();
+        out.read_exact(&mut [0; 3]).unwrap();
+        let start = std::time::Instant::now();
+        super::kill_group(&child);
+        child.wait().unwrap();
+        out.read_to_end(&mut Vec::new()).unwrap();
+        assert!(start.elapsed().as_secs() < 5);
     }
 }

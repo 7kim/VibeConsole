@@ -504,7 +504,7 @@ pub fn compare_text(rows: &[ModeRow]) -> String {
 }
 /// v7.7 ticket 158: the VibeConsole skills (the hub, the focused ones, one per Ask), embedded at build time: (path under
 /// `~/.claude/skills`, text). A test keeps this list equal to the repo's `.claude/skills`.
-pub const SKILLS: [(&str, &str); 31] = [
+pub const SKILLS: [(&str, &str); 32] = [
     // v7.8 ticket 31: adding a new MIDI device or gamepad.
     (
         "vibeconsole-add-controller/SKILL.md",
@@ -613,6 +613,10 @@ pub const SKILLS: [(&str, &str); 31] = [
     (
         "vibeconsole-ask-recommendations/SKILL.md",
         include_str!("../.claude/skills/vibeconsole-ask-recommendations/SKILL.md"),
+    ),
+    (
+        "vibeconsole-ask-report/SKILL.md",
+        include_str!("../.claude/skills/vibeconsole-ask-report/SKILL.md"),
     ),
     (
         "vibeconsole-ask-sequence/SKILL.md",

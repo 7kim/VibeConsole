@@ -278,12 +278,7 @@ impl Terminal {
     /// The control, the profile or program that wins, and what it does.
     fn practice_line(&self, control: Control, mapping: &Mapping) -> Result<String> {
         let config = self.config()?;
-        let profile = (self.profile.as_deref())
-            .and_then(|name| config.profile(name))
-            .filter(|p| {
-                (p.mappings.iter())
-                    .any(|m| m.context == mapping.context && m.control == mapping.control)
-            });
+        let profile = self.profile_with(&config, mapping);
         let from = match profile {
             Some(profile) => format!("profile {}", profile.name),
             None => mappings::program_label(mapping.context),

@@ -233,6 +233,11 @@ struct Script {
     sound_fails: Option<String>,
     /// v7.7 ticket 146: the usage log a recommendations ask reads.
     usage: Option<PathBuf>,
+    /// v9 ticket 18: what each tool the person works in ends with (none: stopped here), each
+    /// tool's call, and what a menu sent.
+    tools: VecDeque<Option<(i32, &'static str, &'static str)>>,
+    tool_calls: Vec<Vec<String>>,
+    submitted: Vec<crate::actions::Action>,
     /// The runtime folder Test mic records into (None: `XDG_RUNTIME_DIR` isn't set).
     runtime: Option<PathBuf>,
     /// v7.7 ticket 168: the PATH and home folder Set up agents looks in.
@@ -590,6 +595,19 @@ impl Host for Script {
     }
     fn t3_key_file(&mut self) -> Result<String> {
         Ok(self.t3.clone())
+    }
+    fn run_tool(&mut self, _: &str, args: &[&str]) -> Result<Option<super::report::Ran>> {
+        self.tool_calls.push(crate::actions::strings(args));
+        let ended = self.tools.pop_front().ok_or("No such file or directory")?;
+        Ok(ended.map(|(code, out, err)| super::report::Ran {
+            code: Some(code),
+            out: out.into(),
+            err: err.into(),
+        }))
+    }
+    fn submit(&mut self, action: crate::actions::Action) -> Result<()> {
+        self.submitted.push(action);
+        Ok(())
     }
     fn usage_dir(&self) -> Option<PathBuf> {
         self.usage.clone()
@@ -1759,7 +1777,8 @@ fn learn_pages_switch_to_the_kind_you_press() {
     );
 
     // "Learn a pad", then a knob turned: the knob is calibrated and saved as a knob.
-    let mut keys = vec![Enter, Down, Enter, Enter]; // pad page, Music & Sound, volume up
+    // Program 2's joystick sends its CC too, so it asks which one (v9 ticket 18).
+    let mut keys = vec![Enter, Enter, Down, Enter, Enter]; // pad page, the knob, Music & Sound, volume up
     keys.extend([Enter]); // step 5
     keys.extend([Enter, Enter, Tab, Tab, Enter]);
     let increase = Control {
@@ -3923,66 +3942,31 @@ fn volume_mute_and_media_are_music_and_sound() {
     }
 }
 
-/// v7.8 ticket 07: program select lists both devices' programs by name (each row saying
-/// which device only when both are there), opens on the one in use, and says what was picked.
+/// v9 ticket 18: program select lists only the Akai's programs, each with its project beside its
+/// name (v9 ticket 17), opens on the one in use, and says what was picked.
 #[test]
-fn program_select_lists_both_devices_by_name() {
+fn program_select_lists_the_akais_programs_by_name() {
     use Key::*;
-    let akai = strings(&["Program 1 — TradingView", "Program 2"]);
-    let xbox = strings(&["Apps", "Program 2"]);
-    let mut ui = Script {
-        keys: [Down, Down, Enter].into(),
-        ..Default::default()
-    };
-    let none = crate::projects::Programs::default();
-    let mut programs = none.clone(); // v9 ticket 17: each program's project beside its name
-    programs[0][1] = Some("site".into());
-    let picked = program_select(
-        &mut ui,
-        &akai,
-        &xbox,
-        Picked::Akai(mappings::Context::akai(0)),
-        &programs,
-    )
-    .unwrap();
-    let screen = ui.screens.last().unwrap();
-    for row in [
-        "TradingView · Akai",
-        "Program 2 · Akai · project site",
-        "Apps · Xbox",
-        "Program 2 · Xbox",
-    ] {
-        assert!(screen.contains(row), "{screen}");
-    }
-    assert_eq!(picked, Some(Picked::Xbox(1)));
-    // Only the Xbox connected: its programs alone, no device names; opens on the one in use.
-    let mut ui = Script {
-        keys: [Enter].into(),
-        ..Default::default()
-    };
-    let picked = program_select(&mut ui, &[], &xbox, Picked::Xbox(2), &none).unwrap();
-    let screen = ui.screens.last().unwrap();
-    assert!(screen.contains("Apps") && !screen.contains("· Xbox") && !screen.contains("· Akai"));
-    assert_eq!(picked, Some(Picked::Xbox(2)));
-    // Only the Akai: its programs alone.
+    let akai = strings(&["Program 1 — TradingView", "Program 2", "Program 3"]);
     let mut ui = Script {
         keys: [Down, Enter].into(),
         ..Default::default()
     };
-    let picked = program_select(
-        &mut ui,
-        &akai,
-        &[],
-        Picked::Akai(mappings::Context::akai(0)),
-        &none,
-    )
-    .unwrap();
-    assert!(!ui.screens.last().unwrap().contains("Apps"));
-    assert_eq!(picked, Some(Picked::Akai(mappings::Context::akai(1))));
+    let mut projects = <[Option<String>; 8]>::default();
+    projects[1] = Some("site".into());
+    let at = mappings::Context::akai(1);
+    let picked = program_select(&mut ui, &akai, at, &projects).unwrap();
+    let screen = &ui.screens[0];
+    assert!(
+        screen.contains("TradingView") && screen.contains("> Program 2 · project site"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Xbox"), "{screen}");
+    assert_eq!(picked, Some(mappings::Context::akai(2)));
 }
 
 /// v7.8 ticket 52: names that arrive while the picker is open replace its Akai rows'
-/// labels; the cursor stays on the same program and the Xbox rows stay as they were.
+/// labels; the cursor stays on the same program and
 #[test]
 fn program_select_shows_late_akai_names_on_the_same_row() {
     use Key::*;
@@ -3990,7 +3974,6 @@ fn program_select_shows_late_akai_names_on_the_same_row() {
     let late = (1..=8)
         .map(|n| format!("Program {n} — Late {n}"))
         .collect::<Vec<_>>();
-    let xbox = strings(&["Apps", "Program 2"]);
     let mut ui = Script {
         keys: [Down, Enter].into(),
         late_names: Some(late),
@@ -3999,23 +3982,15 @@ fn program_select_shows_late_akai_names_on_the_same_row() {
     let picked = program_select(
         &mut ui,
         &defaults,
-        &xbox,
-        Picked::Akai(mappings::Context::akai(2)),
+        mappings::Context::akai(2),
         &<_>::default(),
     )
     .unwrap();
-    assert!(
-        ui.screens[0].contains("> Program 3 · Akai"),
-        "{}",
-        ui.screens[0]
-    );
+    assert!(ui.screens[0].contains("> Program 3"), "{}", ui.screens[0]);
     let screen = ui.screens.last().unwrap();
-    assert!(screen.contains("> Late 4 · Akai"), "{screen}");
-    assert!(
-        screen.contains("Late 1 · Akai") && screen.contains("Apps · Xbox"),
-        "{screen}"
-    );
-    assert_eq!(picked, Some(Picked::Akai(mappings::Context::akai(3))));
+    assert!(screen.contains("> Late 4"), "{screen}");
+    assert!(screen.contains("Late 1"), "{screen}");
+    assert_eq!(picked, Some(mappings::Context::akai(3)));
 }
 /// v7.8 ticket 52: the watcher's first scan finishing while a command's menu is open
 /// gives its names at once; the program itself is adopted only back at Commands.
@@ -4067,21 +4042,21 @@ fn xbox_program_pick_keeps_its_notice_and_the_akai_connection() {
     });
     ui.xbox_program = 4;
     ui.last_xbox = true;
-    ui.select_program(true, &config.mappings).unwrap();
+    ui.pick_xbox_program().unwrap();
     let screen = ui.screen("").render(120, 40, false);
     assert!(screen.contains("Xbox · Editor"), "{screen}");
     assert!(!screen.contains("MIDI reconnected"), "{screen}");
     assert_eq!(ui.xbox_program, 2);
     assert!(ui.controller.is_some());
     assert_eq!(ui.program_snapshot, Some(snapshot));
-    assert!(ui.output.as_ref().unwrap().keyboard.running());
+    assert!(ui.modes.wanted_run);
 
-    // The Akai branch still hands the port back from the watcher to program selection.
+    // The Akai's own select hands the port back from the watcher to program selection.
     // The scripted build refuses the subsequent real MIDI open.
     ui.script.as_mut().unwrap().steps = [Step::Key(Key::Enter)].into();
     ui.last_xbox = false;
     ui.rows_left.clear();
-    let error = ui.select_program(true, &config.mappings).unwrap_err();
+    let error = ui.select_program(&config.mappings).unwrap_err();
     assert!(
         error
             .to_string()
@@ -4943,6 +4918,7 @@ fn a_walk_of_the_tabs_opens_every_old_command_and_settings_row() {
             ASK_SETUP,
             ASK_FAMILY,
             ASK_IMPROVE,
+            ASK_REPORT,
             CREATE_SKILL,
             DEFAULT_AGENT_SWITCH,
         ])
@@ -7418,7 +7394,10 @@ fn usage_counts_fired_actions_and_insights_read_the_days() {
         .pages
         .insights
         .iter()
-        .flat_map(|(title, rows)| std::iter::once(title.clone()).chain(rows.clone()))
+        .flat_map(|(title, rows)| {
+            let rows = rows.iter().flat_map(|row| row.lines.clone());
+            std::iter::once(title.clone()).chain(rows)
+        })
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
@@ -12833,6 +12812,12 @@ fn change_mapped_input_takes_a_shortcut_to_every_kind_of_control() {
         if button {
             keys.insert(0, Enter); // Layer 1
         }
+        // Program 2's knob 1 and joystick both send CC1, so it asks which (v9 ticket 18).
+        match to.message == crate::Message::Cc {
+            true if behavior == "pulse" => keys.insert(0, Enter), // The knob
+            true => drop(keys.splice(0..0, [Down, Enter])),       // The joystick
+            false => {}
+        }
         let mut ui = Script {
             keys: keys.into(),
             // A knob or the joystick is noticed on the pad page, then calibrated on its own.
@@ -12911,7 +12896,7 @@ fn change_mapped_input_offers_change_action_when_the_kind_cant_do_it() {
     let expected = current.clone();
     let run = |keys: &[Key], current: &mut Vec<Mapping>| {
         let mut ui = Script {
-            keys: keys.iter().copied().collect(),
+            keys: [&[Down, Enter], keys].concat().into(), // CC1 here: The joystick
             pads: [stick].into(),
             motions: motion.clone().into_iter().collect(),
             context,
@@ -12928,7 +12913,7 @@ fn change_mapped_input_offers_change_action_when_the_kind_cant_do_it() {
         assert_eq!((finish, applied), (false, 0));
         assert_eq!(current, expected);
         assert_unchanged(&config_folder(&path), &before, "the config folder");
-        let asked = &screens[0];
+        let asked = &screens[2];
         for part in [
             "can't go on",
             "takes: Keyboard shortcut, Mouse Actions",
@@ -34744,7 +34729,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 22583;
+    const TERMINAL_LINES: usize = 22486;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`.
     const HOST_USES: usize = 40;
@@ -37463,10 +37448,13 @@ fn a_renamed_prompt_keeps_each_sequences_place() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 mod agent_state;
+mod detect;
 mod held_keys;
+mod insights;
 mod projects;
 mod refresh;
 mod remove_many;
+mod report;
 mod run_modes;
 mod skill_names;
 mod varlock;

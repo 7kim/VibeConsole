@@ -7,9 +7,8 @@ Run: uv run scripts/emulate/check-xbox-program-restore.py (VIBECONSOLE_BINARY=�
 
 Checks, in drive.py's sandbox (--emulated, bwrap; both emulators; keys go to output.log): X types F6
 on Program 1 and F7 on Program 6. 5 Devices › /prog-select (Xbox) › Program 6, then 1 Live › Quit.
-Started again from the saved config, X types F7 (Program 6 kept). The same through the Xbox row of
-the shared 5 Devices › /prog-select (Program 3, X types F8 after a reopen); /prog-select (Xbox) ›
-Program 1 puts the original back.
+Started again from the saved config, X types F7 (Program 6 kept). The same with
+Program 3 (X types F8 after a reopen); /prog-select (Xbox) › Program 1 puts the original back.
 """
 from pathlib import Path
 import json
@@ -78,11 +77,11 @@ def main():
         again = x_types(d)
         assert again and all("F7" in k for k in again), again
         print("ok: reopened: X types F7 (Program 6's mapping)")
-        # The Xbox row of the shared /prog-select.
+        # Another program, the same way.
         d.type("5")
-        d.pick("/prog-select")
+        d.pick("/prog-select (Xbox)")
         time.sleep(0.5)
-        d.pick("Program 3 · Xbox")
+        d.pick("Program 3")
         time.sleep(1.5)
         d.type("1")
         time.sleep(1)
@@ -93,7 +92,7 @@ def main():
         d.wait("RUNNING", 20)
         time.sleep(2)
         assert only(x_types(d), "F8"), "Program 3 not kept"
-        print("ok: shared /prog-select › Program 3 · Xbox, quit, reopen: X types F8")
+        print("ok: /prog-select (Xbox) › Program 3, quit, reopen: X types F8")
         d.type("5")
         d.pick("/prog-select (Xbox)")
         time.sleep(0.5)

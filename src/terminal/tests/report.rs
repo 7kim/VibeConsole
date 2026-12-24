@@ -1,0 +1,380 @@
+//! v9 ticket 18: "What do you know about me?": its tables are the counts, it is saved where the
+//! person chose, and nothing is sent before they say so.
+
+use super::*;
+use crate::actions::{Action, Target};
+use crate::usage::{Day, flush, today};
+use Key::*;
+
+const REPLY: &str =
+    "Sure!\n## What stands out\n\n- You press Pad 5 a lot.\n\n## Recommendations\n\n1. Rest it.";
+
+/// A folder with a space, counts of three days and two agents.
+fn setup(name: &str) -> (PathBuf, PathBuf, Script) {
+    let (dir, _ui, _ran, _) = configure_session(name);
+    let path = dir.join("mappings.tsv");
+    let home = dir.join("my home");
+    std::fs::create_dir_all(home.join("Documents")).unwrap();
+    let mut config = mappings::load_config(&path).unwrap();
+    config.agents = [("one", "codex"), ("two", "claude --resume")]
+        .map(|(name, launch)| mappings::Agent::new(name, launch, name).unwrap())
+        .to_vec();
+    mappings::save_config(&path, &config).unwrap();
+    let usage = dir.join("state").join("usage");
+    for (back, n) in [(0, 7), (3, 20), (200, 1000)] {
+        let mut day = Day::default();
+        day.add("press", "Bank A Pad 5", n);
+        day.add("press", "Xbox A", 1);
+        day.add("keys", "-", 2 * n);
+        day.add("family", "shortcut", n);
+        day.add("fired", "shortcut: Ctrl+|", n);
+        day.add("control", "Bank A Pad 5 → Ctrl+|", n);
+        day.add("family", "prompt", 1);
+        day.add("fired", "prompt: re_view", 1);
+        day.add("control", "Xbox A → re_view", 1);
+        day.add("prompt", "re_view", 1);
+        day.add("project", "a \"b\" #1; <c>", n + 1);
+        day.add("project-prompt", "a \"b\" #1; <c>", 1);
+        flush(&usage, today() - back, &day).unwrap();
+    }
+    let ui = Script {
+        usage: Some(usage),
+        lookup: (String::new(), Some(home.clone()), None),
+        ..Default::default()
+    };
+    (dir, home, ui)
+}
+fn run(ui: &mut Script, dir: &Path, keys: &[Key]) {
+    ui.keys = keys.iter().copied().collect();
+    ask_for(ui, &dir.join("mappings.tsv"), AskKind::Report).unwrap();
+    assert!(ui.keys.is_empty(), "{}", ui.screens.join("\n----\n"));
+}
+fn reports(folder: &Path) -> Vec<PathBuf> {
+    let mut files = (std::fs::read_dir(folder).unwrap().flatten())
+        .map(|f| f.path())
+        .filter(|f| f.extension().is_some_and(|e| e == "md"))
+        .collect::<Vec<_>>();
+    files.sort();
+    files
+}
+/// The numbers of the table under `heading`: its first two columns.
+fn rows(text: &str, heading: &str) -> Vec<(String, u64)> {
+    let (_, after) = text.split_once(&format!("\n{heading}\n")).unwrap();
+    (after.lines())
+        .skip_while(|l| !l.starts_with("| ---"))
+        .skip(1)
+        .take_while(|l| l.starts_with('|'))
+        .map(|l| {
+            let mut cells = l.trim_matches('|').split(" | ").map(str::trim);
+            let name = cells.next().unwrap().to_owned();
+            (
+                name,
+                cells
+                    .next()
+                    .unwrap()
+                    .trim_end_matches(" |")
+                    .parse()
+                    .unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Range, tables only, folder: a report whose tables and charts hold the range's counts.
+#[test]
+fn the_reports_tables_and_charts_match_the_counts() {
+    let (dir, home, mut ui) = setup("report-tables");
+    // Last 30 days, VibeConsole alone, Documents; then Read it, back, Back.
+    run(&mut ui, &dir, &[Enter, Enter, Enter, Enter, Escape, Escape]);
+    assert!(
+        ui.asked.is_empty() && ui.submitted.is_empty(),
+        "nothing sent"
+    );
+    let files = reports(&home.join("Documents"));
+    let text = std::fs::read_to_string(&files[0]).unwrap();
+    let pairs = |of: &[(&str, u64)]| {
+        of.iter()
+            .map(|(k, n)| (k.to_string(), *n))
+            .collect::<Vec<_>>()
+    };
+    let is = |heading: &str, want: &[(&str, u64)]| {
+        assert_eq!(rows(&text, heading), pairs(want), "{heading}\n{text}");
+    };
+    is(
+        "## Summary",
+        &[
+            ("Presses", 29),
+            ("Keys typed for you", 54),
+            ("Prompts sent to agents", 2),
+            ("Agents answered", 0),
+        ],
+    );
+    is("## Actions by family", &[("shortcut", 27), ("prompt", 2)]);
+    is("### shortcut", &[("Ctrl+\\|", 27)]);
+    is("### prompt", &[("re\\_view", 2)]);
+    is(
+        "## Most-used controls",
+        &[("Bank A Pad 5", 27), ("Xbox A", 2)],
+    );
+    is("## Prompts", &[("re\\_view", 2)]);
+    is("## Projects", &[("a \"b\" #1; &lt;c>", 29)]);
+    let days = rows(&text, "## Activity");
+    assert_eq!(days.len(), 30);
+    assert_eq!(days.iter().map(|(_, n)| n).sum::<u64>(), 29);
+    // The charts hold the same numbers.
+    let bar = text.lines().find_map(|l| l.trim().strip_prefix("bar ["));
+    let bar = bar.unwrap().trim_end_matches(']').split(", ");
+    let bar = bar.map(|n| n.parse::<u64>().unwrap()).collect::<Vec<_>>();
+    assert_eq!(bar, days.iter().map(|(_, n)| *n).collect::<Vec<_>>());
+    assert!(
+        text.contains("  \"shortcut\" : 27\n  \"prompt\" : 2\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  \"a 'b' #35;1#59; #60;c#62;\" : 29\n"),
+        "{text}"
+    );
+    assert!(
+        ui.screens.iter().any(|s| s.contains("## Summary")),
+        "read here"
+    );
+
+    // All time is per month and has the old day too; the same day's report gets its own file.
+    let all = [Enter, Down, Down, Down, Enter, Enter, Enter, Escape]; // New report, all time
+    run(&mut ui, &dir, &all);
+    let files = reports(&home.join("Documents"));
+    assert_eq!(files.len(), 2, "{files:?}");
+    let longer = std::fs::read_to_string(
+        files
+            .iter()
+            .find(|f| f.to_str().unwrap().ends_with("-2.md"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rows(&longer, "## Summary")[0].1, 1030);
+    assert!(longer.contains("Presses per month"), "{longer}");
+
+    // The last one opens again without asking anything.
+    run(&mut ui, &dir, &[Down, Enter, Escape]);
+    assert_eq!(reports(&home.join("Documents")).len(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The agent gets the tables only after a yes, and adds its two parts; when it fails, or answers
+/// something else, the tables stay and the stage is named.
+#[test]
+fn an_agent_adds_words_and_a_failure_keeps_the_tables() {
+    let (dir, home, mut ui) = setup("report-agent");
+    let ask = [Enter, Down, Enter, Enter, Escape]; // 30 days, also ask, Documents, leave
+    ui.replies = [REPLY.to_string(), "No idea.".into()].into();
+    run(&mut ui, &dir, &ask);
+    let consent = (ui.screens.iter())
+        .find(|s| s.contains("Who writes the report?"))
+        .unwrap();
+    for part in [
+        "prompts",
+        "projects",
+        "what is on each control",
+        "Never prompt text",
+        "send nothing",
+    ] {
+        assert!(consent.contains(part), "{part}: {consent}");
+    }
+    let files = reports(&home.join("Documents"));
+    let text = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(
+        text.contains("## Summary") && text.ends_with("1. Rest it.\n"),
+        "{text}"
+    );
+    assert!(!text.contains("Sure!"), "{text}");
+    let sent = &ui.asked[0];
+    assert!(
+        sent.contains("vibeconsole-ask-report") && sent.contains("| Presses | 29 |"),
+        "{sent}"
+    );
+    assert!(
+        sent.contains("Bank A Pad 2: Down"),
+        "what is on each control: {sent}"
+    );
+    assert!(!text.contains("What is on each control"), "{text}");
+    assert!(!sent.contains(home.to_str().unwrap()), "no folder is sent");
+
+    let again = [&[Enter][..], &ask].concat(); // New report first
+    run(&mut ui, &dir, &again);
+    let said = ui.screens.last().unwrap();
+    assert!(
+        said.contains("Only the tables are saved: validation:"),
+        "{said}"
+    );
+    ui.ask_error = Some("timeout".into());
+    run(&mut ui, &dir, &again);
+    let said = ui.screens.last().unwrap();
+    assert!(
+        said.contains("Only the tables are saved: process: timeout"),
+        "{said}"
+    );
+    let files = reports(&home.join("Documents"));
+    assert_eq!(files.len(), 3);
+    for file in files {
+        assert!(
+            std::fs::read_to_string(file)
+                .unwrap()
+                .contains("| Presses | 29 |")
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A range with nothing in it says so and asks no agent.
+#[test]
+fn an_empty_range_says_nothing_was_counted() {
+    let (dir, home, mut ui) = setup("report-empty");
+    std::fs::remove_dir_all(ui.usage.as_ref().unwrap()).unwrap();
+    std::fs::create_dir_all(ui.usage.as_ref().unwrap()).unwrap();
+    run(&mut ui, &dir, &[Enter, Enter, Escape]); // 30 days, Documents
+    let text = std::fs::read_to_string(&reports(&home.join("Documents"))[0]).unwrap();
+    assert!(
+        text.contains("Nothing was counted") && !text.contains("mermaid"),
+        "{text}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Approve, an extra prompt, an agent, Send: only Send sends, and it sends the report's path.
+/// Plannotator's approval opens the same picker; every other outcome sends nothing.
+#[test]
+fn only_send_sends_the_report_whatever_the_review_said() {
+    let (dir, home, mut ui) = setup("report-send");
+    run(&mut ui, &dir, &[Enter, Enter, Enter, Escape]);
+    let file = reports(&home.join("Documents")).remove(0);
+    let name = file.to_str().unwrap().to_owned();
+    let open = [Down, Enter]; // the last report
+    let approve = [Down, Enter];
+    // Back at the picker, the extra prompt and the question: nothing is sent.
+    for back in [&[Escape][..], &[Enter, Escape], &[Enter, Enter, Enter]] {
+        run(
+            &mut ui,
+            &dir,
+            &[&open[..], &approve, back, &[Escape]].concat(),
+        );
+        assert!(ui.submitted.is_empty());
+    }
+    let typed = "go".bytes().map(Character).collect::<Vec<_>>();
+    let send = [&[Down, Enter][..], &typed, &[Enter, Down, Enter]].concat(); // agent two, Send
+    run(
+        &mut ui,
+        &dir,
+        &[&open[..], &approve, &send, &[Escape]].concat(),
+    );
+    let [
+        Action::PromptOwn {
+            target,
+            enter,
+            text,
+            ..
+        },
+    ] = &ui.submitted[..]
+    else {
+        panic!("{:?}", ui.submitted);
+    };
+    assert_eq!((target, *enter), (&Target::Agent("two".into()), true));
+    assert!(
+        text.contains(&name) && text.ends_with("Change nothing yet.\ngo"),
+        "{text}"
+    );
+    ui.submitted[0].validate().unwrap();
+    ui.submitted.clear();
+
+    let review = [Down, Down, Enter];
+    for (ended, says) in [
+        (
+            Some((1, r#"{"decision":"annotated","feedback":"too long"}"#, "")),
+            "too long",
+        ),
+        (
+            Some((1, r#"{"decision":"dismissed","closedBy":"tab"}"#, "")),
+            "closed without approval",
+        ),
+        (
+            Some((
+                1,
+                r#"{"decision":"dismissed","feedback":"wrong range"}"#,
+                "",
+            )),
+            "wrong range",
+        ),
+        (Some((2, "", "File not found")), "File not found"),
+        (Some((0, "not json", "")), "can't be read"),
+        (Some((1, r#"{"decision":"approved"}"#, "")), "don't agree"),
+        (Some((0, r#"{"decision":"dismissed"}"#, "")), "don't agree"),
+        (None, "stopped"),
+    ] {
+        ui.tools = [ended].into();
+        run(&mut ui, &dir, &[&open[..], &review, &[Escape]].concat());
+        let said = ui.screens.last().unwrap();
+        assert!(said.contains(says), "{says}: {said}");
+        assert!(ui.submitted.is_empty(), "{ended:?}");
+    }
+    // Missing: named, and the report stays open.
+    run(&mut ui, &dir, &[&open[..], &review, &[Escape]].concat());
+    assert!(
+        ui.screens
+            .last()
+            .unwrap()
+            .contains("Plannotator review: No such file")
+    );
+    let approved = Some((0, r#"{"decision":"approved"}"#, ""));
+    for (then, sends) in [(&[Escape][..], 0), (&[Enter, Enter, Down, Enter], 1)] {
+        ui.tools = [approved].into();
+        run(
+            &mut ui,
+            &dir,
+            &[&open[..], &review, then, &[Escape]].concat(),
+        );
+        assert_eq!(ui.submitted.len(), sends);
+    }
+    let call = [
+        "plannotator",
+        "annotate",
+        &name,
+        "--gate",
+        "--json",
+        "--require-approval",
+    ];
+    assert!(name.contains("my home") && ui.tool_calls.iter().all(|c| *c == call));
+    ui.submitted.clear();
+
+    // A web page is asked only of a Claude Code agent, and only on Send.
+    let web = [Down, Down, Down, Down, Enter];
+    run(
+        &mut ui,
+        &dir,
+        &[&open[..], &web, &[Enter, Down, Enter, Escape]].concat(),
+    );
+    let [Action::PromptOwn { target, text, .. }] = &ui.submitted[..] else {
+        panic!("{:?}", ui.submitted);
+    };
+    assert_eq!(target, &Target::Agent("two".into()));
+    assert!(text.contains("only I can open"), "{text}");
+
+    // The charts beside the report; a failure keeps it and names the stage.
+    let svg = [Down, Down, Down, Enter];
+    for (ended, says) in [
+        ((0, "", ""), "Charts saved:"),
+        (
+            (1, "", "\nno browser"),
+            "Chart drawing: no browser; the report is still here",
+        ),
+    ] {
+        ui.tools = [Some(ended)].into();
+        run(&mut ui, &dir, &[&open[..], &svg, &[Escape]].concat());
+        assert!(ui.screens.last().unwrap().contains(says), "{says}");
+    }
+    let out = name.replace(".md", ".svg");
+    assert_eq!(
+        ui.tool_calls.last().unwrap(),
+        &["mmdc", "-i", &name, "-o", &out]
+    );
+    assert!(file.is_file());
+    std::fs::remove_dir_all(dir).unwrap();
+}
