@@ -2,7 +2,10 @@
 # runs `cargo check` on both and prints the error count, in the log and the run's summary.
 #
 # It only informs. Errors in the code don't fail it, and continue-on-error on each step keeps a
-# broken download from marking master red either; the log then says it couldn't count. Nothing is built, deployed or given a secret.
+# broken download from marking master red either; the log then says it couldn't count.
+# Nothing is built, deployed or given a secret.
+# macOS is checked from Linux: `cargo check` needs no Mac, and a job GitHub finds no Mac for is
+# marked failed whatever continue-on-error says (seen on 24 Dec 2026).
 # The count is the least there is: a crate that needs a failing one isn't reached yet.
 #
 # Rust 1.98.1, as mise.toml pins it (setup-rust reads the pin, so the two can't differ).
@@ -37,7 +40,7 @@ jobs:
             runner: windows-latest
             target: x86_64-pc-windows-msvc
           - system: macOS
-            runner: macos-latest
+            runner: ubuntu-latest
             target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v7
@@ -52,4 +55,6 @@ jobs:
         env:
           SYSTEM: ${{ matrix.system }}
           TARGET: ${{ matrix.target }}
-        run: .github/scripts/count-errors.sh "$SYSTEM" "$TARGET"
+        run: |
+          rustup target add "$TARGET"
+          .github/scripts/count-errors.sh "$SYSTEM" "$TARGET"
