@@ -172,8 +172,8 @@ fn service_follows_verified_programs_and_leaves_unmatched_or_piano_inactive() {
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     ui.at_menu = true;
     ui.follow_programs = true;
-    ui.context_verified = false;
-    ui.wanted_run = true;
+    ui.modes.context_verified = false;
+    ui.modes.wanted_run = true;
     let observation = |context| crate::feedback::ProgramObservation::Detected {
         context,
         payload: [0; 245],
@@ -187,16 +187,16 @@ fn service_follows_verified_programs_and_leaves_unmatched_or_piano_inactive() {
     assert!(!ui.feedback_allowed);
     ui.observe_program(observation(Some(0))).unwrap();
     assert_eq!(ui.context, mappings::Context::akai(0));
-    assert!(ui.context_verified && ui.feedback_allowed && ui.wanted_run);
+    assert!(ui.modes.context_verified && ui.feedback_allowed && ui.modes.wanted_run);
     ui.observe_program(observation(Some(2))).unwrap();
     assert_eq!(ui.context, mappings::Context::akai(2));
     assert!(
         ui.notice
             .contains("Detected Program 3 — Prompts from current hardware")
     );
-    assert!(ui.context_verified && ui.feedback_allowed && ui.wanted_run);
+    assert!(ui.modes.context_verified && ui.feedback_allowed && ui.modes.wanted_run);
     ui.observe_program(observation(None)).unwrap();
-    assert!(!ui.context_verified && !ui.feedback_allowed);
+    assert!(!ui.modes.context_verified && !ui.feedback_allowed);
     assert!(
         ui.notice
             .contains("so output stays inactive. To fix it: select Program 1 on the Akai")
@@ -209,13 +209,13 @@ fn service_follows_verified_programs_and_leaves_unmatched_or_piano_inactive() {
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     ui.at_menu = true;
     ui.follow_programs = true;
-    ui.context_verified = false;
-    ui.wanted_run = true;
+    ui.modes.context_verified = false;
+    ui.modes.wanted_run = true;
     ui.observe_program(observation(Some(1))).unwrap();
-    assert!(ui.wanted_run && ui.suspended && ui.output.is_none());
+    assert!(ui.modes.wanted_run && ui.modes.suspended && ui.output.is_none());
     assert!(ui.notice.contains("interactive Run confirmation required"));
     ui.observe_program(observation(Some(0))).unwrap();
-    assert!(ui.wanted_run && !ui.suspended && ui.context_verified);
+    assert!(ui.modes.wanted_run && !ui.modes.suspended && ui.modes.context_verified);
     std::fs::remove_dir_all(dir).unwrap();
 }
 #[derive(Default)]
@@ -698,8 +698,8 @@ fn detected_hardware_context_overrides_old_context_preserves_pause_and_refuses_a
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     ui.at_menu = true;
     ui.context = mappings::Context::akai(2); // last used program was 3; hardware now has Program 1
-    ui.context_verified = false;
-    ui.wanted_run = true;
+    ui.modes.context_verified = false;
+    ui.modes.wanted_run = true;
     let observation = |context| crate::feedback::ProgramObservation::Detected {
         context,
         payload: [0; 245],
@@ -707,18 +707,18 @@ fn detected_hardware_context_overrides_old_context_preserves_pause_and_refuses_a
     };
     ui.observe_program(observation(Some(0))).unwrap();
     assert_eq!(ui.context, mappings::Context::akai(0));
-    assert!(ui.context_verified && ui.wanted_run && !ui.suspended);
+    assert!(ui.modes.context_verified && ui.modes.wanted_run && !ui.modes.suspended);
     assert!(ui.output.is_none()); // no mappings means no virtual keyboard needed
     ui.pause(PauseCause::PauseCommand).unwrap();
     ui.observe_program(observation(Some(2))).unwrap();
     assert_eq!(ui.context, mappings::Context::akai(2));
-    assert!(ui.context_verified && !ui.wanted_run && ui.suspended);
+    assert!(ui.modes.context_verified && !ui.modes.wanted_run && ui.modes.suspended);
     ui.observe_program(observation(None)).unwrap();
-    assert!(!ui.context_verified && !ui.feedback_allowed);
+    assert!(!ui.modes.context_verified && !ui.feedback_allowed);
     assert!(ui.notice.contains("matches no single stored program"));
     ui.at_menu = false;
     assert!(ui.observe_program(observation(Some(0))).is_err()); // interrupt a configuration menu
-    assert!(!ui.context_verified);
+    assert!(!ui.modes.context_verified);
     drop(ui);
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -1864,7 +1864,7 @@ fn detection_splits_banks_by_verified_program_and_falls_back_to_unidentified() {
                 .contains(";1;38;2;158;206;106mBank B")
         );
     }
-    ui.context_verified = false;
+    ui.modes.context_verified = false;
     let view = ui.detection_view((120, 40), true);
     assert!(view.contains(" Unidentified ") && !view.contains("Bank A"));
     assert!(view.contains("💡 ON  Note ch1 #29") && view.contains("CC ch1 #70: 64"));
@@ -4014,7 +4014,7 @@ fn a_first_scan_during_a_menu_gives_its_names_and_waits_to_adopt() {
     ));
     ui.follow_programs = true;
     ui.at_menu = false;
-    ui.context_verified = false;
+    ui.modes.context_verified = false;
     let names = (1..=8)
         .map(|n| format!("Program {n} — Late {n}"))
         .collect::<Vec<_>>();
@@ -4029,7 +4029,7 @@ fn a_first_scan_during_a_menu_gives_its_names_and_waits_to_adopt() {
         ui.controller.as_ref().unwrap().program.is_some(),
         "still waiting to adopt"
     );
-    assert!(!ui.context_verified);
+    assert!(!ui.modes.context_verified);
     std::fs::remove_dir_all(dir).unwrap();
 }
 #[test]
@@ -4402,23 +4402,23 @@ fn running_intent_survives_menu_suspension_but_explicit_pause_stays_paused() {
     mappings::save(&path, &[]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     ui.run_mode(&[], false).unwrap();
-    assert!(ui.wanted_run && !ui.suspended);
+    assert!(ui.modes.wanted_run && !ui.modes.suspended);
     ui.suspend(ModeCause::Reloaded).unwrap();
-    assert!(ui.wanted_run && ui.suspended);
+    assert!(ui.modes.wanted_run && ui.modes.suspended);
     ui.run_mode(&[], false).unwrap();
-    assert!(ui.wanted_run && !ui.suspended);
-    ui.context_verified = false;
+    assert!(ui.modes.wanted_run && !ui.modes.suspended);
+    ui.modes.context_verified = false;
     ui.suspend(ModeCause::Reloaded).unwrap();
-    assert!(ui.wanted_run && ui.run_mode(&[], false).is_err());
-    ui.context_verified = true;
+    assert!(ui.modes.wanted_run && ui.run_mode(&[], false).is_err());
+    ui.modes.context_verified = true;
     ui.run_mode(&[], false).unwrap();
-    assert!(ui.wanted_run && !ui.suspended);
+    assert!(ui.modes.wanted_run && !ui.modes.suspended);
     ui.pause(PauseCause::PauseCommand).unwrap();
-    assert!(!ui.wanted_run);
+    assert!(!ui.modes.wanted_run);
     ui.suspend(ModeCause::Reloaded).unwrap();
-    assert!(!ui.wanted_run); // selector/configuration must not undo explicit pause
+    assert!(!ui.modes.wanted_run); // selector/configuration must not undo explicit pause
     ui.run_mode(&[], false).unwrap();
-    assert!(ui.wanted_run);
+    assert!(ui.modes.wanted_run);
     assert_eq!(
         (0..8)
             .map(|slot| mappings::program_label(mappings::Context::akai(slot)))
@@ -4935,12 +4935,12 @@ fn a_walk_of_the_tabs_opens_every_old_command_and_settings_row() {
         ])
         .chain(
             (0..mappings::AgentKind::ALL.len())
-                .filter(|i| ui.agents_found.get(*i).is_none_or(Option::is_none))
+                .filter(|i| ui.pages.agents_found.get(*i).is_none_or(Option::is_none))
                 .map(|i| INSTALL_AGENT + i),
         )
         .chain((0..3).map(|n| PROFILE + n))
         // Every Xbox tuning row is on 7 Xbox (rumble, hard point and layer button were missing).
-        .chain((0..ui.tuning_rows.len()).map(|n| TUNING + n));
+        .chain((0..ui.pages.tuning_rows.len()).map(|n| TUNING + n));
     let mut expected = commands
         .into_iter()
         .chain(settings)
@@ -6146,7 +6146,7 @@ fn install_agents_marks_found_ones_and_installs_after_the_confirm() {
     ui.lookup_path = Some(bun_bin.display().to_string());
     ui.read_view(None);
     assert_eq!(
-        ui.agents_found[3].as_deref(),
+        ui.pages.agents_found[3].as_deref(),
         Some("installed · unavailable on this PATH")
     );
     let bun = bun_bin.join("bun");
@@ -6154,7 +6154,7 @@ fn install_agents_marks_found_ones_and_installs_after_the_confirm() {
     std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).unwrap();
     ui.read_view(None);
     assert_eq!(
-        ui.agents_found[3].as_deref(),
+        ui.pages.agents_found[3].as_deref(),
         Some("installed (omp on PATH)")
     );
     std::fs::remove_dir_all(dir).unwrap();
@@ -7248,7 +7248,7 @@ fn find_actions_run_once_and_never_list_risky_ones() {
         ran.recv_timeout(Duration::from_millis(300)).is_err(),
         "once"
     );
-    ui.wanted_run = false;
+    ui.modes.wanted_run = false;
     ui.script = Some(Play {
         steps: [
             Key::Character(b'/'),
@@ -7280,7 +7280,7 @@ fn terminal_run_journals_each_status_change_once() {
             _ => Err("Prompt review.md not sent: agent missing".into()),
         }
     });
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.at_menu = true;
     ui.script = Some(Play::default());
     let press = |ui: &mut Terminal| {
@@ -7325,7 +7325,7 @@ fn terminal_run_journals_each_status_change_once() {
 #[test]
 fn a_signal_stop_journals_the_pause_and_the_signal_before_quit() {
     let (dir, mut ui, _ran, [.., shift]) = configure_session("signal-stop");
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.at_menu = true;
     ui.script = Some(Play::default());
     ui.draw("").unwrap();
@@ -7400,6 +7400,7 @@ fn usage_counts_fired_actions_and_insights_read_the_days() {
     }
     ui.read_insights();
     let all = ui
+        .pages
         .insights
         .iter()
         .flat_map(|(title, rows)| std::iter::once(title.clone()).chain(rows.clone()))
@@ -7434,7 +7435,7 @@ fn agent_context_and_tokens_render_and_dash_without_them() {
     assert_eq!(tokens_text(Some(240_500)), "240k");
     let (dir, mut ui, _ran, _) = configure_session("context");
     ui.status_at = Instant::now() + Duration::from_secs(3600);
-    ui.agent_states = vec![
+    ui.agents.states = vec![
         ("claude".into(), "w1".into(), AgentState::Thinking),
         ("codex".into(), "w2".into(), AgentState::Idle),
     ];
@@ -7444,9 +7445,10 @@ fn agent_context_and_tokens_render_and_dash_without_them() {
         tokens: Some(1_400_000),
         ..Default::default()
     };
-    ui.contexts
+    ui.agents
+        .contexts
         .insert("claude".into(), (numbers, std::time::SystemTime::now()));
-    let rows = ui.live_panes(120, usize::MAX).remove(1).1;
+    let rows = ui.tab_panes(0, 120, usize::MAX).remove(1).1;
     let lines = rows.iter().map(|(l, _)| l[0].clone()).collect::<Vec<_>>();
     assert!(
         lines[1].contains("CONTEXT") && lines[1].contains("TOKENS"),
@@ -7463,8 +7465,8 @@ fn agent_context_and_tokens_render_and_dash_without_them() {
         codex.contains("IDLE") && codex.matches('—').count() >= 2,
         "{codex}"
     );
-    ui.agent_cards = true;
-    let cards = ui.live_panes(120, usize::MAX).remove(1).1;
+    ui.pages.agent_cards = true;
+    let cards = ui.tab_panes(0, 120, usize::MAX).remove(1).1;
     let text = cards
         .iter()
         .flat_map(|(l, _)| l.clone())
@@ -7476,9 +7478,9 @@ fn agent_context_and_tokens_render_and_dash_without_them() {
     assert!(text.contains("Context — · tokens —"));
     assert!(text.contains("Model — · cost —"), "v9 ticket 03: {text}");
     // Numbers without a percentage: a dash, never 0%.
-    let (numbers, _) = ui.contexts.get_mut("claude").unwrap();
+    let (numbers, _) = ui.agents.contexts.get_mut("claude").unwrap();
     (numbers.used, numbers.tokens) = (None, Some(60_290));
-    let cards = ui.live_panes(120, usize::MAX).remove(1).1;
+    let cards = ui.tab_panes(0, 120, usize::MAX).remove(1).1;
     let text = format!("{cards:?}");
     assert!(text.contains("Context — · 60k tokens"), "{text}");
     assert!(!text.contains("0%"), "{text}");
@@ -7525,21 +7527,22 @@ fn orca_pair(ui: &mut Terminal, kinds: [&str; 2], tab: &str) {
         kinds[0], kinds[1]
     ))
     .unwrap();
-    ui.orca_places = BTreeMap::new();
+    ui.agents.orca_places = BTreeMap::new();
     for (name, session) in ["first", "second"].into_iter().zip(&live) {
-        ui.orca_places
+        ui.agents
+            .orca_places
             .insert(name.into(), OrcaPlace::Live(session.clone(), None));
     }
-    ui.agent_states = vec![
+    ui.agents.states = vec![
         ("first".into(), String::new(), AgentState::Thinking),
         ("second".into(), String::new(), AgentState::Thinking),
     ];
-    ui.agent_places = vec![(mappings::Host::Orca, None); 2];
+    ui.agents.places = vec![(mappings::Host::Orca, None); 2];
 }
 /// Live's agent entries at 140 columns; a row's numbers line (an entry of its own) joined to it.
 fn live_text(ui: &Terminal) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
-    for (lines, _) in ui.live_panes(140, usize::MAX).remove(1).1 {
+    for (lines, _) in ui.tab_panes(0, 140, usize::MAX).remove(1).1 {
         if lines.len() > 1 {
             rows.extend(lines); // the limits entry: a line per account
             continue;
@@ -7569,7 +7572,7 @@ fn a_claude_status_line_from_an_orca_pane_lands_on_its_row_only() {
         hook_session(b, "claude", "/work/api", "tab31:pane2"),
     ];
     claude_line(a, "/home/u/.claude", "Opus 5.5", "1.25", "61.6", "42");
-    ui.read_contexts();
+    ui.agents.read_contexts();
     let rows = live_text(&ui);
     let first = rows.iter().find(|r| r.contains("● first")).unwrap();
     let second = rows.iter().find(|r| r.contains("● second")).unwrap();
@@ -7592,7 +7595,7 @@ fn a_claude_status_line_from_an_orca_pane_lands_on_its_row_only() {
 
     // The second session, under another account: its own row, its own limits line.
     claude_line(b, "/home/u/.claude-work", "Sonnet 5.5", "0.10", "12", "90");
-    ui.read_contexts();
+    ui.agents.read_contexts();
     let rows = live_text(&ui);
     let first = rows.iter().find(|r| r.contains("● first")).unwrap();
     let second = rows.iter().find(|r| r.contains("● second")).unwrap();
@@ -7650,8 +7653,8 @@ fn a_codex_token_count_fills_its_row_and_the_account_limits() {
         .replace("1798330976", &(now + 6 * 24 * 3600).to_string());
     let file = days.join(format!("rollout-2026-12-21T17-15-42-{id}.jsonl"));
     std::fs::write(&file, rollout).unwrap();
-    ui.codex_sessions = Some(dir.join("codex/sessions"));
-    ui.read_contexts();
+    ui.agents.codex_sessions = Some(dir.join("codex/sessions"));
+    ui.agents.read_contexts();
     let rows = live_text(&ui);
     let first = rows.iter().find(|r| r.contains("● first")).unwrap();
     let second = rows.iter().find(|r| r.contains("● second")).unwrap();
@@ -7677,7 +7680,7 @@ fn a_codex_token_count_fills_its_row_and_the_account_limits() {
         "{}",
         limits[0]
     );
-    let all = format!("{rows:?}{:?}", ui.contexts);
+    let all = format!("{rows:?}{:?}", ui.agents.contexts);
     assert!(
         !all.contains("MUST-NOT-SHOW") && !all.contains("/work/api\""),
         "{all}"
@@ -7701,7 +7704,7 @@ fn a_codex_token_count_fills_its_row_and_the_account_limits() {
         .write_all(half.as_bytes().split_last().unwrap().1)
         .unwrap();
     drop(append);
-    ui.read_contexts();
+    ui.agents.read_contexts();
     let rows = live_text(&ui);
     let first = rows.iter().find(|r| r.contains("● first")).unwrap();
     assert!(
@@ -7747,8 +7750,8 @@ fn a_codex_session_older_than_31_days_still_fills_its_row() {
     // Its UTC day is the 21st; a zone ahead of UTC can file it under the 22nd.
     write("2026/12/22", old);
     let beyond = write("2026/12/21", timeless);
-    ui.codex_sessions = Some(sessions.clone());
-    ui.read_contexts();
+    ui.agents.codex_sessions = Some(sessions.clone());
+    ui.agents.read_contexts();
     let row = |ui: &Terminal, name: &str| {
         let rows = live_text(ui);
         rows.into_iter().find(|r| r.contains(name)).unwrap()
@@ -7762,8 +7765,8 @@ fn a_codex_session_older_than_31_days_still_fills_its_row() {
     // Within the 31 newest folders, the search finds it.
     std::fs::remove_file(beyond).unwrap();
     write("2027/02/01", timeless);
-    ui.codex_missing.clear();
-    ui.read_contexts();
+    ui.agents.codex_missing.clear();
+    ui.agents.read_contexts();
     let second = row(&ui, "● second");
     assert!(second.contains("91%"), "{second}");
     for hook in hooks {
@@ -7809,12 +7812,12 @@ fn a_tmux_agents_numbers_follow_the_program_its_hook_ran_as() {
         files.extend([last, context, state.join(format!("numbers-{id}"))]);
     }
     mappings::save_config(&ui.path, &config).unwrap();
-    ui.codex_sessions = Some(dir.join("codex/sessions"));
+    ui.agents.codex_sessions = Some(dir.join("codex/sessions"));
     ui.refresh_agent_states();
-    ui.agent_states = (config.agents.iter())
+    ui.agents.states = (config.agents.iter())
         .map(|a| (a.name.clone(), a.window.clone(), AgentState::Thinking))
         .collect();
-    ui.read_contexts();
+    ui.agents.read_contexts();
     let rows = live_text(&ui);
     for (name, _, _, shown) in agents {
         let row = (rows.iter())
@@ -7873,8 +7876,8 @@ fn two_codex_accounts_and_sessions_never_mix() {
         let file = days.join(format!("rollout-2026-12-21T17-15-42-{id}.jsonl"));
         std::fs::write(file, rollout).unwrap();
     }
-    ui.codex_sessions = Some(dir.join("codex/sessions"));
-    ui.read_contexts();
+    ui.agents.codex_sessions = Some(dir.join("codex/sessions"));
+    ui.agents.read_contexts();
     let rows = live_text(&ui);
     let first = rows.iter().find(|r| r.contains("● first")).unwrap();
     let second = rows.iter().find(|r| r.contains("● second")).unwrap();
@@ -7913,8 +7916,8 @@ fn two_codex_accounts_and_sessions_never_mix() {
 fn agent_waits_sort_and_focus_lists_only_who_needs_you() {
     let (dir, mut ui, _ran, _) = configure_session("waits");
     ui.status_at = Instant::now() + Duration::from_secs(3600);
-    let t0 = ui.started;
-    ui.agent_states = vec![
+    let t0 = ui.agents.started;
+    ui.agents.states = vec![
         ("newer".into(), "w1".into(), AgentState::Thinking),
         ("older".into(), "w2".into(), AgentState::Thinking),
         ("worker".into(), "w3".into(), AgentState::Thinking),
@@ -7922,14 +7925,15 @@ fn agent_waits_sort_and_focus_lists_only_who_needs_you() {
     ];
     // All working for 20 minutes, sampled every 5 s.
     for tick in 0..240 {
-        ui.track_agents(t0 + Duration::from_secs(5 * tick));
+        ui.agents
+            .track(t0 + Duration::from_secs(5 * tick), &ui.lights);
     }
-    ui.agent_states[1].2 = AgentState::NeedsInput; // older asks first
-    ui.track_agents(t0 + Duration::from_secs(1200));
-    ui.agent_states[0].2 = AgentState::NeedsInput; // newer a minute later
-    ui.track_agents(t0 + Duration::from_secs(1260));
+    ui.agents.states[1].2 = AgentState::NeedsInput; // older asks first
+    ui.agents.track(t0 + Duration::from_secs(1200), &ui.lights);
+    ui.agents.states[0].2 = AgentState::NeedsInput; // newer a minute later
+    ui.agents.track(t0 + Duration::from_secs(1260), &ui.lights);
     let now = t0 + Duration::from_secs(1200 + 240);
-    let rows = ui.agent_rows_at(now);
+    let rows = ui.agents.rows_at(now, &ui.lights);
     let names = rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>();
     assert_eq!(
         names,
@@ -7963,7 +7967,7 @@ fn agent_waits_sort_and_focus_lists_only_who_needs_you() {
     assert!(focus.contains("older") && focus.contains("newer"));
     assert!(!focus.contains("● worker") && !focus.contains("● rester"));
     assert!(focus.contains("1 more working · 1 idle · 0 finished"));
-    assert!(!ui.focus, "Esc left Focus");
+    assert!(!ui.pages.focus, "Esc left Focus");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -8004,7 +8008,7 @@ fn controller_map_labels_marks_places_and_profile_chip() {
     );
     ui.pressed = Some((mute, Instant::now()));
     assert!(ui.map_rows(&config, 120)[1].starts_with("◆Pad 5"));
-    ui.map_bank_b = true;
+    ui.pages.map_bank_b = true;
     let bank_b = ui.map_rows(&config, 120);
     assert!(
         bank_b[2].starts_with(" Pad 1 Down"),
@@ -8017,7 +8021,7 @@ fn controller_map_labels_marks_places_and_profile_chip() {
         rows[at + 1..].to_vec()
     };
     let layer1 = xbox(&ui);
-    ui.map_layer = 2;
+    ui.pages.map_layer = 2;
     let layer2 = xbox(&ui);
     let place = |rows: &[String]| {
         let row = rows.iter().position(|r| r.contains(" A ")).unwrap();
@@ -8059,7 +8063,7 @@ fn controller_map_names_a_layer_buttons_layer() {
     mappings::save_config(&path, &config).unwrap();
     ui.read_view(Some(config.clone()));
     for layer in 1..=3 {
-        ui.map_layer = layer;
+        ui.pages.map_layer = layer;
         let rows = ui.map_rows(&config, 120);
         let grid = &rows[rows.iter().position(|r| r.starts_with("── Xbox")).unwrap()..];
         let cell = |name: &str| {
@@ -8101,7 +8105,7 @@ fn controller_map_shows_the_held_layer() {
     ui.read_view(Some(config.clone()));
     stand_in(&mut ui);
     let map = |ui: &Terminal| {
-        let panes = ui.live_panes(120, usize::MAX);
+        let panes = ui.tab_panes(0, 120, usize::MAX);
         let (_, rows) = (panes.into_iter())
             .find(|(title, _)| title.starts_with("Controller map"))
             .expect("the map pane");
@@ -8193,16 +8197,16 @@ fn system_lists_the_flow_note_and_its_fix_starts_the_repair() {
     ui.dictation.set_marker(marker.clone());
     ui.read_problems();
     assert!(
-        !ui.problems.iter().any(|p| p.fix == Fix::Flow),
+        !ui.pages.problems.iter().any(|p| p.fix == Fix::Flow),
         "no note, nothing"
     );
     std::fs::write(&marker, "Flow can't hear VibeConsole's keyboard (the login service, after: Flow repair failed); select Start or repair Wispr Flow\n").unwrap();
     ui.read_problems();
-    let index = (ui.problems.iter())
+    let index = (ui.pages.problems.iter())
         .position(|p| p.fix == Fix::Flow)
         .expect("the note is listed");
     assert!(
-        ui.problems[index]
+        ui.pages.problems[index]
             .message
             .starts_with("Flow can't hear VibeConsole's keyboard")
     );
@@ -8231,7 +8235,7 @@ fn system_counts_definite_flow_shortcut_clashes_and_only_shows_the_fix() {
     ui.tab = 7;
     ui.read_problems();
     let baseline = ui.screen("").tabs[7].clone();
-    let count = ui.problems.len();
+    let count = ui.pages.problems.len();
     let path = ui.path.clone();
     let mut config = mappings::load_config(&path).unwrap();
     config.flow_shortcut = mappings::parse_shortcut("Ctrl+Space").unwrap();
@@ -8362,7 +8366,7 @@ fn doctor_problems_show_in_system_and_fix_through_the_runner() {
 
     let (dir, mut ui, _ran, _) = configure_session("problems");
     ui.status_at = Instant::now() + Duration::from_secs(3600);
-    ui.problems = found;
+    ui.pages.problems = found;
     ui.problems_at = Some(Instant::now());
     assert_eq!(ui.screen("").tabs[7], "8 System !2");
     ui.script = Some(Play {
@@ -8396,8 +8400,8 @@ fn doctor_problems_show_in_system_and_fix_through_the_runner() {
     }
 
     // Probed again after a fix, whatever it printed: the (scripted) extension is still off.
-    ui.problems = problems(None, |_| true, false, None);
-    ui.problems[0].message = "another cause".into();
+    ui.pages.problems = problems(None, |_| true, false, None);
+    ui.pages.problems[0].message = "another cause".into();
     ui.script = Some(Play {
         steps: VecDeque::from([Step::Key(Key::Down), Step::Key(Key::Enter)]),
         ..Play::default()
@@ -8429,7 +8433,7 @@ fn doctor_problems_show_in_system_and_fix_through_the_runner() {
         ),
     ] {
         ui.notice.clear();
-        ui.problems = uinput.clone();
+        ui.pages.problems = uinput.clone();
         ui.script = Some(Play {
             steps: keys.iter().map(|key| Step::Key(*key)).collect(),
             pkexec_fails: fails,
@@ -8484,10 +8488,10 @@ fn hints_follow_the_device_used_last_and_badges_follow_their_state() {
     // (The Xbox's own lines: v7.8 ticket 19's test.)
 
     ui.status_at = Instant::now() + Duration::from_secs(3600);
-    ui.agent_states = vec![("claude".into(), "w".into(), AgentState::NeedsInput)];
+    ui.agents.states = vec![("claude".into(), "w".into(), AgentState::NeedsInput)];
     assert_eq!(ui.screen("").tabs[2], "3 Agents ●1");
     assert_eq!(ui.screen("").tabs[4], "5 Devices !", "no MIDI device open");
-    ui.agent_states[0].2 = AgentState::Thinking;
+    ui.agents.states[0].2 = AgentState::Thinking;
     assert_eq!(ui.screen("").tabs[2], "3 Agents", "gone when it clears");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -8581,7 +8585,7 @@ fn akai_hints_on_every_screen() {
 #[test]
 fn prompt_page_takes_its_keys_from_any_device() {
     let (dir, mut ui, ran, [mute, down, enter, shift]) = configure_session("prompt-page");
-    ui.modes.set_configuring(true); // a menu that fires mapped controls, as `menu_fires` opens it
+    ui.modes.enter(&RunMode::Configuring, true); // a menu that fires mapped controls, as `menu_fires` opens it
     let path = dir.join("mappings.tsv");
     let mut config = mappings::load_config(&path).unwrap();
     let save = Control::button(3);
@@ -8663,7 +8667,7 @@ fn prompt_page_refuses_where_no_menu_resumes_output() {
             .contains("prompt page: open it from a menu"),
         "{error}"
     );
-    assert!(!ui.suspended && !ui.modes.detecting() && !ui.prompt_page);
+    assert!(!ui.modes.suspended && !ui.modes.detecting() && !ui.prompt_page);
     assert!(ui.output.as_ref().unwrap().keyboard.running());
     assert_eq!(std::fs::read_dir(&prompts).unwrap().count(), 0);
     std::fs::remove_dir_all(dir).unwrap();
@@ -8756,10 +8760,10 @@ fn xbox_hints_say_menus_are_unavailable_until_a_focus_report() {
         "the saved Xbox keys still lead: {hints}"
     );
     // On Learn and Detect the press is captured anyway: focus isn't why, so no note.
-    ui.modes.set_detecting(true);
+    ui.modes.enter(&RunMode::Detecting, true);
     let hints = ui.screen("").hints;
     assert!(!hints.contains("menus: unavailable"), "{hints}");
-    ui.modes.set_detecting(false);
+    ui.modes.enter(&RunMode::Running, true);
     ui.focus_report(false).unwrap();
     let hints = ui.screen("").hints;
     assert!(!hints.contains("menus: unavailable"), "{hints}");
@@ -8818,12 +8822,12 @@ fn an_xbox_double_tap_fires_in_a_running_session_and_after_a_save() {
     assert_eq!(gesture(&mut ui, &double), [KEY_F5, KEY_F5]);
     // Saved in Configure while the session runs: Configure suspends output, saves,
     // then resumes it with the saved mappings.
-    ui.modes.set_configuring(true);
+    ui.modes.enter(&RunMode::Configuring, true);
     ui.suspend(ModeCause::Reloaded).unwrap();
     save(&[(Press::Double, "F7")]);
     ui.resume_configure().unwrap();
     ui.tick().unwrap(); // the session's next tick runs the keyboard again
-    assert!(!ui.suspended && ui.output.as_ref().unwrap().keyboard.running());
+    assert!(!ui.modes.suspended && ui.output.as_ref().unwrap().keyboard.running());
     for _ in 0..3 {
         assert_eq!(
             gesture(&mut ui, &double),
@@ -8831,7 +8835,7 @@ fn an_xbox_double_tap_fires_in_a_running_session_and_after_a_save() {
             "the double-tap, not the tap"
         );
     }
-    ui.modes.set_configuring(false);
+    ui.modes.enter(&RunMode::Running, true);
     ui.reload_keyboard().unwrap(); // a later transition changes nothing
     for _ in 0..3 {
         assert_eq!(
@@ -9507,7 +9511,7 @@ fn a_combo_whose_first_press_has_an_old_stamp_fires_once() {
         match case {
             "pause" => ui.pause(PauseCause::PauseCommand).unwrap(),
             "resume" => {
-                ui.suspended = false; // as Resume does, before its reconnect
+                ui.modes.suspended = false; // as Resume does, before its reconnect
                 ui.prepare_connection().unwrap();
             }
             _ => {
@@ -9603,7 +9607,7 @@ fn an_akai_pads_tap_hold_and_double_tap_fire_in_a_running_session() {
         .mappings
         .push(Mapping::new(hard, "F8", "tap").unwrap());
     mappings::save_config(&path, &config).unwrap();
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.run_mappings = ui.context_mappings(&config.mappings);
     ui.reload_keyboard().unwrap();
     assert!(ui.gamepad.is_none());
@@ -9665,7 +9669,7 @@ fn every_transition_releases_held_keys_and_drains_queued_presses() {
         let (dir, mut ui, _ran, _) = configure_session("transition");
         let path = dir.join("mappings.tsv");
         let mut current = mappings::load_config(&path).unwrap().mappings;
-        ui.context_verified = true;
+        ui.modes.context_verified = true;
         let (input, mut midi) = midi::Input::fake();
         ui.input = Some(input);
         let keys = |ui: &Terminal| ui.output.as_ref().unwrap().recorded.clone();
@@ -9689,8 +9693,8 @@ fn every_transition_releases_held_keys_and_drains_queued_presses() {
                 assert_eq!(keys(&ui), released, "{case}: released at once");
                 let (input, fresh) = midi::Input::fake();
                 (ui.input, midi) = (Some(input), fresh);
-                ui.context_verified = true;
-                ui.suspended = false; // as Resume does, before its reconnect
+                ui.modes.context_verified = true;
+                ui.modes.suspended = false; // as Resume does, before its reconnect
                 ui.prepare_connection().unwrap();
             }
             "configure" => {
@@ -9701,7 +9705,10 @@ fn every_transition_releases_held_keys_and_drains_queued_presses() {
                 });
                 ui.configure(&path, &mut current).unwrap();
                 ui.script = None;
-                assert!(ui.suspended, "{case}: still a transition as it closes");
+                assert!(
+                    ui.modes.suspended,
+                    "{case}: still a transition as it closes"
+                );
                 resume(&mut ui);
             }
             _ => ui.release_all(ModeCause::ReleaseAll).unwrap(),
@@ -9792,7 +9799,7 @@ fn a_pad_deciding_during_a_transition_fires_nothing() {
             .push(Mapping::new(with_press(pad, press), key, "tap").unwrap());
     }
     mappings::save_config(&path, &config).unwrap();
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.run_mappings = ui.context_mappings(&config.mappings);
     ui.reload_keyboard().unwrap();
     let (on, off, program) = ([0x99, 40, 60], [0x89, 40, 0], [0xC0, 1, 0]);
@@ -9833,7 +9840,7 @@ fn a_pad_deciding_during_a_transition_fires_nothing() {
                 "pause" => ui.pause(PauseCause::PauseCommand).unwrap(),
                 _ => send(&mut ui, &midi, program),
             }
-            assert!(ui.suspended, "{case}");
+            assert!(ui.modes.suspended, "{case}");
             assert_eq!(
                 ui.input.is_none(),
                 follow,
@@ -9845,7 +9852,7 @@ fn a_pad_deciding_during_a_transition_fires_nothing() {
                 false => (ui.input.take().unwrap(), midi),
             };
             ui.input = Some(input);
-            ui.context_verified = true;
+            ui.modes.context_verified = true;
             resume(&mut ui);
             if !waiting {
                 wait(&mut ui, 500); // past the hold time
@@ -9888,7 +9895,7 @@ fn a_pads_risky_hold_waits_one_second() {
     config.mappings.push(hold);
     mappings::save_config(&path, &config).unwrap();
     assert_eq!(config.tuning.hold_ms, 400);
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.run_mappings = ui.context_mappings(&config.mappings);
     ui.reload_keyboard().unwrap();
     let (on, off) = ([0x99, 40, 60], [0x89, 40, 0]);
@@ -9978,7 +9985,7 @@ fn a_pedals_tap_hold_and_double_tap_fire_in_a_running_session() {
     }
     add(pedal(67), "F8"); // a second pedal with one action
     mappings::save_config(&path, &config).unwrap();
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.run_mappings = ui.context_mappings(&config.mappings);
     ui.motion = crate::motion::Motion::new(&ui.run_mappings).unwrap();
     ui.reload_keyboard().unwrap();
@@ -10336,7 +10343,7 @@ fn akai_hints_name_pads_short_while_unverified() {
     ui.run_mappings.push(m);
     ui.context = context;
     ui.program_snapshot = Some(payload);
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.refresh_hints(&config);
     let akai = ui.hints_for(false);
     assert!(
@@ -10758,14 +10765,16 @@ fn find_by_label_and_old_name_and_what_moved_once() {
     );
     assert_eq!(ui.tab, 6, "Enter went to 7 Xbox");
     // Ticket 153: the old login switch's name finds Start at login.
-    let login = ui.find_matches("when this session closes");
+    let login = ui
+        .pages
+        .find("when this session closes", &ui.page_run(0, 80));
     assert_eq!(login.len(), 1);
     assert_eq!(
         login[0].0,
         "Start the service when this session closes → 8 System"
     );
     // v7.8 ticket 74: the old Settings › App profiles is the 6 Apps & profiles tab.
-    let profiles = ui.find_matches("app profiles");
+    let profiles = ui.pages.find("app profiles", &ui.page_run(0, 80));
     assert!(
         profiles.iter().any(|(label, tab, _)| label
             == "Settings › App profiles → 6 Apps & profiles"
@@ -10989,12 +10998,13 @@ fn live_orca_uses_hook_folder_and_labels_workspace_fallback() {
             id: String::new(),
         },
     ];
-    ui.orca_places = orca_places(&config, Some(&live), &hooks);
+    ui.agents.orca_places = orca_places(&config, Some(&live), &hooks);
     for agent in &config.agents {
-        let (orca, cwd) = ui.orca_places[&agent.name].live().unwrap();
-        ui.agent_states
+        let (orca, cwd) = ui.agents.orca_places[&agent.name].live().unwrap();
+        ui.agents
+            .states
             .push((agent.name.clone(), agent.window.clone(), orca.state));
-        ui.agent_places.push((agent.host, cwd.cloned()));
+        ui.agents.places.push((agent.host, cwd.cloned()));
     }
     let rows = ui.agent_rows();
     assert_eq!(rows[0].project, "VibeConsole");
@@ -11003,7 +11013,7 @@ fn live_orca_uses_hook_folder_and_labels_workspace_fallback() {
     assert_eq!(rows[1].place(), "/work/VibeConsole");
     assert_eq!(rows[1].place_suffix(), " (workspace)");
     assert_eq!(rows[1].state, AgentState::Finished);
-    let panes = ui.live_panes(140, usize::MAX);
+    let panes = ui.tab_panes(0, 140, usize::MAX);
     assert!(
         panes[1]
             .1
@@ -11012,15 +11022,16 @@ fn live_orca_uses_hook_folder_and_labels_workspace_fallback() {
     );
 
     let omp_status = |ui: &mut Terminal| {
-        ui.settle_agents(&[]);
+        ui.agents
+            .settle(&[], &ui.lights, |name| ui.refresh.tmux_there(name));
         (ui.agent_rows().into_iter())
             .find(|r| r.name == "orca-omp")
             .unwrap()
             .state
             .label()
     };
-    ui.agent_states[1].2 = AgentState::Idle;
-    ui.orca_places = orca_places(&config, Some(&live[..1]), &hooks);
+    ui.agents.states[1].2 = AgentState::Idle;
+    ui.agents.orca_places = orca_places(&config, Some(&live[..1]), &hooks);
     assert_eq!(omp_status(&mut ui), "NOT RUNNING");
     assert!(
         orca_live_sessions(
@@ -11028,14 +11039,14 @@ fn live_orca_uses_hook_folder_and_labels_workspace_fallback() {
         )
         .is_none()
     );
-    ui.orca_places = orca_places(&config, orca_live_sessions("invalid").as_deref(), &hooks);
+    ui.agents.orca_places = orca_places(&config, orca_live_sessions("invalid").as_deref(), &hooks);
     assert_eq!(omp_status(&mut ui), "STATUS UNKNOWN");
 
     let mut other = live[1].clone();
     other.workspace = "/work/Other".into();
     other.pane = "another:omp".into();
     live.push(other);
-    ui.orca_places = orca_places(&config, Some(&live), &hooks);
+    ui.agents.orca_places = orca_places(&config, Some(&live), &hooks);
     assert_eq!(omp_status(&mut ui), "STATUS UNKNOWN");
     config.agents[1].dir = Some("/work/VibeConsole".into());
     assert_eq!(
@@ -11061,8 +11072,8 @@ fn orca_agent_folder_matches_workspaces_inside_it() {
     agent.host = mappings::Host::Orca;
     agent.dir = Some("/x/Documents".into());
     config.agents = vec![agent];
-    ui.agent_states = vec![("orca-claude".into(), "orca-claude".into(), AgentState::Idle)];
-    ui.agent_places = vec![(mappings::Host::Orca, None)];
+    ui.agents.states = vec![("orca-claude".into(), "orca-claude".into(), AgentState::Idle)];
+    ui.agents.places = vec![(mappings::Host::Orca, None)];
     let reply = |paths: &[&str]| {
         let worktrees = paths
                 .iter()
@@ -11081,17 +11092,19 @@ fn orca_agent_folder_matches_workspaces_inside_it() {
         .unwrap()
     };
     let word = |ui: &mut Terminal, paths: &[&str]| {
-        ui.orca_places = orca_places(&config, Some(&reply(paths)), &[]);
-        ui.settle_agents(&[]);
+        ui.agents.orca_places = orca_places(&config, Some(&reply(paths)), &[]);
+        ui.agents
+            .settle(&[], &ui.lights, |name| ui.refresh.tmux_there(name));
         ui.agent_rows()[0].state.label()
     };
     assert_eq!(word(&mut ui, &["/x/Documents/VibeConsole"]), "WORKING");
     assert_eq!(word(&mut ui, &["/x/Documents"]), "WORKING");
     // v7.8 ticket 70: live, but only outside the folder.
     assert_eq!(word(&mut ui, &["/x/Documents-old"]), "OTHER FOLDER");
-    ui.agent_states[0].2 = AgentState::Thinking;
-    ui.settle_agents(&[]);
-    assert!(!ui.agent_states[0].2.is_busy(), "its light rests");
+    ui.agents.states[0].2 = AgentState::Thinking;
+    ui.agents
+        .settle(&[], &ui.lights, |name| ui.refresh.tmux_there(name));
+    assert!(!ui.agents.states[0].2.is_busy(), "its light rests");
     assert_eq!(word(&mut ui, &[]), "NOT RUNNING");
     assert_eq!(
         word(
@@ -11108,13 +11121,13 @@ fn orca_agent_folder_matches_workspaces_inside_it() {
 fn live_tells_not_running_idle_and_working_apart() {
     let (_dir, mut ui, _ran, _) = configure_session("live-not-running");
     ui.status_at = Instant::now() + Duration::from_secs(3600); // keep these agents
-    ui.agent_states = vec![
+    ui.agents.states = vec![
         ("codex".into(), "codex".into(), AgentState::NotRunning),
         ("claude".into(), "claude".into(), AgentState::Thinking),
         ("helper".into(), "helper".into(), AgentState::Idle),
     ];
-    ui.agent_places = vec![(mappings::Host::Tmux, None); 3];
-    let wide = ui.live_panes(120, usize::MAX);
+    ui.agents.places = vec![(mappings::Host::Tmux, None); 3];
+    let wide = ui.tab_panes(0, 120, usize::MAX);
     let lines = wide[1]
         .1
         .iter()
@@ -11130,9 +11143,9 @@ fn live_tells_not_running_idle_and_working_apart() {
     assert!(row("claude").contains("WORKING"), "{}", row("claude"));
     assert!(row("helper").contains("IDLE") && !row("helper").contains("NOT RUNNING"));
     assert!(
-        ui.lights_holder().contains("agent claude"),
+        ui.lights.holder(&ui.agents.states).contains("agent claude"),
         "only the working agent holds the lights: {}",
-        ui.lights_holder()
+        ui.lights.holder(&ui.agents.states)
     );
 }
 
@@ -11146,7 +11159,7 @@ fn live_agents_sort_go_to_the_agent_and_switch_to_cards() {
     std::fs::create_dir_all(repo.join("docs")).unwrap();
     let docs = repo.join("docs").to_string_lossy().into_owned();
     ui.status_at = Instant::now() + Duration::from_secs(3600); // keep these fake agents
-    ui.agent_states = vec![
+    ui.agents.states = vec![
         ("idler".into(), "w1".into(), AgentState::Idle),
         ("done".into(), "w2".into(), AgentState::Finished),
         ("busy".into(), "w3".into(), AgentState::Thinking),
@@ -11159,7 +11172,7 @@ fn live_agents_sort_go_to_the_agent_and_switch_to_cards() {
         ("herdr-one".into(), String::new(), AgentState::Idle),
     ];
     let tmux = (mappings::Host::Tmux, Some(docs.clone()));
-    ui.agent_places = vec![
+    ui.agents.places = vec![
         tmux.clone(),
         tmux.clone(),
         tmux.clone(),
@@ -11167,7 +11180,7 @@ fn live_agents_sort_go_to_the_agent_and_switch_to_cards() {
         tmux,
         (mappings::Host::Herdr, None),
     ];
-    ui.orca_places.insert(
+    ui.agents.orca_places.insert(
         "orca-claude".into(),
         OrcaPlace::Live(
             crate::status::OrcaSession {
@@ -11183,16 +11196,17 @@ fn live_agents_sort_go_to_the_agent_and_switch_to_cards() {
             Some(docs.clone()),
         ),
     );
-    *ui.lights.sessions_mut() = vec![("/srv/outside".into(), AgentState::Thinking, 0)];
-    ui.projects.insert(docs.clone(), project_of(&docs));
-    ui.projects
+    ui.lights.sessions = vec![("/srv/outside".into(), AgentState::Thinking, 0)];
+    ui.agents.projects.insert(docs.clone(), project_of(&docs));
+    ui.agents
+        .projects
         .insert("/srv/outside".into(), project_of("/srv/outside"));
     assert_eq!(
-        ui.projects[&docs], "VibeConsole",
+        ui.agents.projects[&docs], "VibeConsole",
         "the git top-level's name"
     );
 
-    let wide = ui.live_panes(120, usize::MAX);
+    let wide = ui.tab_panes(0, 120, usize::MAX);
     let (title, agents) = &wide[1];
     assert!(title.starts_with("Agents · most urgent first"));
     let lines = agents.iter().map(|(l, _)| l[0].clone()).collect::<Vec<_>>();
@@ -11299,7 +11313,7 @@ fn live_agents_sort_go_to_the_agent_and_switch_to_cards() {
         last.contains("[Gallery]") && last.contains("┌─ asker "),
         "{last}"
     );
-    let cards = ui.live_panes(80, 5).remove(1).1; // entry 5 is asker's card now
+    let cards = ui.tab_panes(0, 80, 5).remove(1).1; // entry 5 is asker's card now
     assert!(
         cards[1].0[0].starts_with("╔═ > asker "),
         "selected: {:?}",
@@ -11424,10 +11438,10 @@ fn reset_pauses_and_makes_no_fake_controller_write() {
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
-    ui.wanted_run = true;
+    ui.modes.wanted_run = true;
     ui.run_mappings = current.clone();
     let backup = ui.reset_confirmed(&mut current).unwrap();
-    assert!(!ui.wanted_run && ui.suspended && current.is_empty());
+    assert!(!ui.modes.wanted_run && ui.modes.suspended && current.is_empty());
     assert_eq!(*writes.lock().unwrap(), 0);
     assert_eq!(
         mappings::load_config(&path).unwrap(),
@@ -15727,7 +15741,7 @@ fn terminal_commands_always_need_a_one_second_hold() {
 #[test]
 fn live_rows_name_the_program_that_reported_them() {
     let (dir, mut ui, _, _) = configure_session("live-kinds");
-    *ui.lights.sessions_mut() = vec![
+    ui.lights.sessions = vec![
         (
             "/work/customer-service-agent".into(),
             AgentState::Thinking,
@@ -15735,16 +15749,16 @@ fn live_rows_name_the_program_that_reported_them() {
         ),
         ("/work/plain".into(), AgentState::Finished, 0),
     ];
-    *ui.lights.kinds_mut() = [(
+    ui.lights.kinds = [(
         "/work/customer-service-agent".to_owned(),
         "codex".to_owned(),
     )]
     .into();
     for folder in ["/work/customer-service-agent", "/work/plain"] {
-        ui.projects.insert(folder.into(), project_of(folder)); // as the status refresh does
+        ui.agents.projects.insert(folder.into(), project_of(folder)); // as the status refresh does
     }
     for width in [60, 120] {
-        let panes = ui.live_panes(width, usize::MAX);
+        let panes = ui.tab_panes(0, width, usize::MAX);
         let (_, agents) = panes.iter().find(|(t, _)| t.starts_with("Agents")).unwrap();
         let lines = agents.iter().map(|(l, _)| l[0].clone()).collect::<Vec<_>>();
         let codex = (lines.iter())
@@ -15855,7 +15869,7 @@ fn a_non_akai_device_runs_from_the_start() {
         ui.idle = config.idle; // as the session's start sets it
         ui.use_device(&config, &config.mappings).unwrap();
         ui.output = Some(crate::keyboard::Output::recording(&ui.run_mappings).unwrap());
-        ui.wanted_run = true; // as the session's start sets it
+        ui.modes.wanted_run = true; // as the session's start sets it
         ui.start_device().unwrap();
     };
     let mut ui = Terminal::open_mode(&path, true).unwrap();
@@ -15867,7 +15881,7 @@ fn a_non_akai_device_runs_from_the_start() {
         "{}",
         ui.error
     );
-    assert!(ui.retry.is_some() && ui.wanted_run && !ui.suspended);
+    assert!(ui.retry.is_some() && ui.modes.wanted_run && !ui.modes.suspended);
     // A start that can't run (the saved file changed under it) pauses with its stage.
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     ui.use_device(&config, &config.mappings).unwrap();
@@ -15880,9 +15894,9 @@ fn a_non_akai_device_runs_from_the_start() {
     )
     .unwrap();
     ui.output = Some(crate::keyboard::Output::recording(&ui.run_mappings).unwrap());
-    ui.wanted_run = true;
+    ui.modes.wanted_run = true;
     ui.start_device().unwrap();
-    assert!(!ui.wanted_run, "paused");
+    assert!(!ui.modes.wanted_run, "paused");
     assert!(ui.error.starts_with("validation: "), "{}", ui.error);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -16284,7 +16298,7 @@ fn the_session_fires_a_pads_hard_press_at_its_level() {
     let mut output = crate::keyboard::Output::recording(&ui.run_mappings).unwrap();
     output.keyboard.resume();
     ui.output = Some(output);
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.at_menu = true;
     ui.hard_level = 90;
     for bytes in [[0x99, 36, 95], [0x89, 36, 0], [0x99, 36, 89], [0x89, 36, 0]] {
@@ -16361,6 +16375,9 @@ fn the_akai_header_shows_the_level_and_the_last_hit() {
             shown,
             "{width}: {header}"
         );
+        // v9 ticket 16: with or without it, the line says whether the program is verified.
+        let verified = ["(hardware/RAM verified)", "(select hardware to verify)"];
+        assert!(verified.iter().any(|v| header.contains(v)), "{header}");
     }
     ui.script = None;
     ui.tab = 0;
@@ -18407,7 +18424,7 @@ fn effort_knob_types_into_a_waiting_agent_only() {
             "Effort not sent: claude is asking you something",
         ),
     ] {
-        ui.agent_states = vec![("claude".into(), "w".into(), state)];
+        ui.agents.states = vec![("claude".into(), "w".into(), state)];
         turn(&mut ui, 0, 0);
         turn(&mut ui, 70, 100);
         turn(&mut ui, 70, 500); // settled on high
@@ -18416,7 +18433,7 @@ fn effort_knob_types_into_a_waiting_agent_only() {
         ui.motion = crate::motion::Motion::new(&ui.run_mappings).unwrap();
     }
     // Claude waits at its prompt: sweeping sends nothing, settling on high sends once.
-    ui.agent_states = vec![("claude".into(), "w".into(), AgentState::Finished)];
+    ui.agents.states = vec![("claude".into(), "w".into(), AgentState::Finished)];
     for (i, value) in [0, 40, 127, 70].into_iter().enumerate() {
         turn(&mut ui, value, i as u64 * 100);
     }
@@ -18506,7 +18523,7 @@ fn effort_knob_sends_the_level_it_rests_on_once() {
         ui.take_results();
         lines
     };
-    ui.agent_states = vec![("claude".into(), "w".into(), AgentState::Finished)];
+    ui.agents.states = vec![("claude".into(), "w".into(), AgentState::Finished)];
     // From rest on low: low once.
     turn(&mut ui, &[0, 0, 0, 0, 0], 100);
     assert_eq!(typed(&mut ui), ["/effort low"]);
@@ -18532,13 +18549,13 @@ fn effort_knob_sends_the_level_it_rests_on_once() {
         "medium, then its border"
     );
     // Back to high while Claude works: refused and said; nothing typed, nothing queued.
-    ui.agent_states = vec![("claude".into(), "w".into(), AgentState::Thinking)];
+    ui.agents.states = vec![("claude".into(), "w".into(), AgentState::Thinking)];
     turn(&mut ui, &[60, 70, 70, 70, 70], 100);
     assert_eq!(ui.notice, "Effort not sent: claude is working");
     ui.notice.clear();
     turn(&mut ui, &[71, 70, 71, 70, 71, 70, 70], 200);
     assert_eq!(ui.notice, "", "jitter doesn't retry a refused level");
-    ui.agent_states = vec![("claude".into(), "w".into(), AgentState::Finished)];
+    ui.agents.states = vec![("claude".into(), "w".into(), AgentState::Finished)];
     turn(&mut ui, &[70, 70, 71, 70, 71, 70, 70], 200);
     ui.release_all(ModeCause::ReleaseAll).unwrap();
     turn(&mut ui, &[71, 70, 71, 70], 200);
@@ -18615,12 +18632,12 @@ fn resume_keeps_the_knobs_last_sent_level() {
         ui.take_results();
         lines
     };
-    ui.agent_states = vec![("claude".into(), "w".into(), AgentState::Finished)];
+    ui.agents.states = vec![("claude".into(), "w".into(), AgentState::Finished)];
     turn(&mut ui, &[127]);
     assert_eq!(typed(&mut ui), ["/effort max"]);
     // Pause, Resume (its reconnect), a touch at max: nothing.
     ui.suspend(ModeCause::Reloaded).unwrap();
-    ui.suspended = false; // as Resume does, before its reconnect
+    ui.modes.suspended = false; // as Resume does, before its reconnect
     ui.prepare_connection().unwrap();
     turn(&mut ui, &[124]);
     assert_eq!(typed(&mut ui), Vec::<String>::new(), "max isn't sent again");
@@ -18629,7 +18646,7 @@ fn resume_keeps_the_knobs_last_sent_level() {
     ui.release_all(ModeCause::ReleaseAll).unwrap(); // a focus or profile change while paused
     turn(&mut ui, &[0]);
     assert_eq!(typed(&mut ui), Vec::<String>::new(), "nothing while paused");
-    ui.suspended = false; // as Resume does, before its reconnect
+    ui.modes.suspended = false; // as Resume does, before its reconnect
     ui.prepare_connection().unwrap();
     turn(&mut ui, &[1]);
     assert_eq!(typed(&mut ui), ["/effort low"], "the level it was moved to");
@@ -18637,7 +18654,7 @@ fn resume_keeps_the_knobs_last_sent_level() {
     assert_eq!(typed(&mut ui), Vec::<String>::new(), "once");
     // The Akai unplugged and back: the knob starts fresh, its next rest sends.
     ui.input_lost("MIDI input: device disconnected".into());
-    ui.suspended = false; // as Resume does, before its reconnect
+    ui.modes.suspended = false; // as Resume does, before its reconnect
     ui.prepare_connection().unwrap();
     turn(&mut ui, &[3]);
     assert_eq!(
@@ -18749,7 +18766,7 @@ fn effort_knob_says_what_it_typed_and_never_starts_an_idle_agent() {
         ..Play::default()
     };
     // Finished: the line goes, and its notice says what was typed, to whom.
-    ui.agent_states = vec![
+    ui.agents.states = vec![
         ("claude".into(), "w".into(), AgentState::Finished),
         ("oc".into(), "w".into(), AgentState::Finished),
     ];
@@ -18774,7 +18791,7 @@ fn effort_knob_says_what_it_typed_and_never_starts_an_idle_agent() {
         ui.notice
     );
     // Idle, its window gone: nothing typed (it would have been started), and said.
-    ui.agent_states = vec![
+    ui.agents.states = vec![
         ("claude".into(), "w".into(), AgentState::Idle),
         ("oc".into(), "w".into(), AgentState::Idle),
     ];
@@ -18921,7 +18938,7 @@ fn the_keyboard_led_follows_agents_and_goes_back_on_pause() {
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = writes.clone();
-    ui.lock_lights = Some(crate::keyboard::LockLights::with(vec![
+    ui.lights.lock_lights = Some(crate::keyboard::LockLights::with(vec![
         crate::keyboard::Led::new(
             "test keyboard",
             false,
@@ -18936,10 +18953,10 @@ fn the_keyboard_led_follows_agents_and_goes_back_on_pause() {
         ..crate::status::DevicePatterns::default()
     };
     patterns.keyboard[1] = crate::status::Light::Steady; // needs input
-    ui.device_lights = Some(patterns);
-    ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
+    ui.lights.devices = Some(patterns);
+    ui.agents.states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
-    ui.suspended = false;
+    ui.modes.suspended = false;
     ui.show_lock_light();
     assert_eq!(*writes.lock().unwrap(), [true], "lit for needs input");
     ui.suspend(ModeCause::Reloaded).unwrap();
@@ -18977,7 +18994,7 @@ fn a_stuck_razer_write_is_given_up_once_and_the_keyboard_not_reopened() {
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
     let (mut failed, mut notice, mut opened) = (false, String::new(), 0);
     let started = Instant::now();
-    show_lights::drive_rgb(
+    vibeconsole_core::session::lights::drive_rgb(
         (&mut slot, &mut failed, &mut notice),
         true,
         Some((Some(Rgb::Static([255, 128, 0])), 120, Rgb::SPECTRUM)),
@@ -18998,7 +19015,7 @@ fn a_stuck_razer_write_is_given_up_once_and_the_keyboard_not_reopened() {
         "{notice}"
     );
     let again = Instant::now();
-    show_lights::drive_rgb(
+    vibeconsole_core::session::lights::drive_rgb(
         (&mut slot, &mut failed, &mut notice),
         true,
         Some((Some(Rgb::BreathRandom), 120, Rgb::SPECTRUM)),
@@ -19050,16 +19067,16 @@ fn keyboard_rgb_follows_agents_and_rests_on_idle_pause_and_quit() {
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
-    ui.rgb =
+    ui.lights.rgb =
         Some(crate::keyboard::RgbKeyboards::open(&dir.join("razerkbd"), Rgb::SPECTRUM).unwrap());
     let mut patterns = crate::status::DevicePatterns::default();
     patterns.rgb_devices[0].on = true;
     patterns.rgb_brightness = [120; 4];
     patterns.rgb_in_step = false; // each device's firmware breath (ticket 212)
-    ui.device_lights = Some(patterns);
-    ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
+    ui.lights.devices = Some(patterns);
+    ui.agents.states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
-    ui.suspended = false;
+    ui.modes.suspended = false;
     ui.show_rgb();
     assert_eq!(
         read("matrix_effect_static"),
@@ -19067,7 +19084,7 @@ fn keyboard_rgb_follows_agents_and_rests_on_idle_pause_and_quit() {
         "needs input: orange"
     );
     assert_eq!(read("matrix_brightness"), b"120");
-    ui.agent_states[0].2 = AgentState::Idle;
+    ui.agents.states[0].2 = AgentState::Idle;
     ui.show_rgb();
     assert_eq!(
         read("matrix_effect_spectrum"),
@@ -19080,7 +19097,7 @@ fn keyboard_rgb_follows_agents_and_rests_on_idle_pause_and_quit() {
         "idle: the brightness from before"
     );
     clear();
-    ui.agent_states[0].2 = AgentState::Thinking;
+    ui.agents.states[0].2 = AgentState::Thinking;
     ui.show_rgb();
     assert_eq!(
         read("matrix_effect_breath"),
@@ -19099,7 +19116,7 @@ fn keyboard_rgb_follows_agents_and_rests_on_idle_pause_and_quit() {
         read("matrix_effect_breath").is_empty(),
         "nothing while paused"
     );
-    ui.suspended = false;
+    ui.modes.suspended = false;
     ui.show_rgb();
     assert_eq!(read("matrix_effect_breath"), [0, 0, 255]);
     clear();
@@ -19132,36 +19149,36 @@ fn keyboard_rgb_brightness_follows_each_state_and_rests_at_your_own() {
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
-    ui.rgb =
+    ui.lights.rgb =
         Some(crate::keyboard::RgbKeyboards::open(&dir.join("razerkbd"), Rgb::SPECTRUM).unwrap());
     let mut patterns = crate::status::DevicePatterns::default();
     patterns.rgb_devices[0].on = true;
     patterns.rgb_brightness = [200, 120, 60, 20];
-    ui.device_lights = Some(patterns);
+    ui.lights.devices = Some(patterns);
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
-    ui.suspended = false;
-    ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Idle)];
+    ui.modes.suspended = false;
+    ui.agents.states = vec![("claude".into(), "claude".into(), AgentState::Idle)];
     for (state, want) in crate::status::BUSY.iter().zip(["200", "120", "60", "20"]) {
-        ui.agent_states[0].2 = *state;
+        ui.agents.states[0].2 = *state;
         ui.show_rgb();
         assert_eq!(level(), want, "{state}");
     }
-    ui.agent_states[0].2 = AgentState::Idle;
+    ui.agents.states[0].2 = AgentState::Idle;
     ui.show_rgb();
     assert_eq!(level(), "90", "every agent idle: your own brightness");
     // The report: claude idle, an outside session still finished.
-    *ui.lights.sessions_mut() = vec![("/home/me/other".into(), AgentState::Finished, 0)];
+    ui.lights.sessions = vec![("/home/me/other".into(), AgentState::Finished, 0)];
     ui.show_rgb();
     assert_eq!(level(), "20", "a session still finished keeps finished's");
-    ui.lights.sessions_mut()[0].1 = AgentState::Idle;
+    ui.lights.sessions[0].1 = AgentState::Idle;
     ui.show_rgb();
     assert_eq!(level(), "90", "all idle again: yours");
-    ui.agent_states[0].2 = AgentState::Thinking;
+    ui.agents.states[0].2 = AgentState::Thinking;
     ui.show_rgb();
     assert_eq!(level(), "60");
     ui.suspend(ModeCause::Reloaded).unwrap();
     assert_eq!(level(), "90", "pause: yours");
-    ui.suspended = false;
+    ui.modes.suspended = false;
     ui.show_rgb();
     assert_eq!(level(), "60");
     drop(ui);
@@ -19189,16 +19206,16 @@ fn keyboard_rgb_resting_effect_shows_when_idle_from_the_start_and_when_changed()
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
-    ui.rgb =
+    ui.lights.rgb =
         Some(crate::keyboard::RgbKeyboards::open(&dir.join("razerkbd"), Rgb::SPECTRUM).unwrap());
     let mut patterns = crate::status::DevicePatterns::default();
     patterns.rgb_devices[0].on = true;
     patterns.rgb_brightness = [120; 4];
     patterns.rgb_shared.rest = Rgb::Static([255, 255, 255]);
-    ui.device_lights = Some(patterns.clone());
-    ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Idle)];
+    ui.lights.devices = Some(patterns.clone());
+    ui.agents.states = vec![("claude".into(), "claude".into(), AgentState::Idle)];
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
-    ui.suspended = false;
+    ui.modes.suspended = false;
     ui.show_rgb();
     assert_eq!(
         read("matrix_effect_static"),
@@ -19210,7 +19227,7 @@ fn keyboard_rgb_resting_effect_shows_when_idle_from_the_start_and_when_changed()
     ui.show_rgb();
     assert!(read("matrix_effect_static").is_empty(), "not sent twice");
     patterns.rgb_shared.rest = Rgb::Static([255, 0, 0]);
-    ui.device_lights = Some(patterns);
+    ui.lights.devices = Some(patterns);
     ui.show_rgb();
     assert_eq!(
         read("matrix_effect_static"),
@@ -19247,16 +19264,16 @@ fn xbox_light_blinks_at_the_status_tempo_capped_and_is_restored() {
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
-    ui.button_light = Some(crate::gamepad::ButtonLight::open(&dir.join("leds")).unwrap());
+    ui.lights.button_light = Some(crate::gamepad::ButtonLight::open(&dir.join("leds")).unwrap());
     let mut patterns = crate::status::DevicePatterns::default();
     patterns.xbox[0].0 = Light::TempoFast; // needs a decision
     patterns.xbox[2].0 = Light::TempoSlow; // thinking
-    ui.device_lights = Some(patterns);
-    ui.lights.patterns_mut().slow = 60;
-    ui.lights.patterns_mut().fast = 120;
-    ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Thinking)];
+    ui.lights.devices = Some(patterns);
+    ui.lights.patterns.slow = 60;
+    ui.lights.patterns.fast = 120;
+    ui.agents.states = vec![("claude".into(), "claude".into(), AgentState::Thinking)];
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
-    ui.suspended = false;
+    ui.modes.suspended = false;
     let seen = |ui: &mut Terminal, from: u64, to: u64| {
         let mut modes = Vec::new();
         for ms in (from..to).step_by(10) {
@@ -19274,17 +19291,17 @@ fn xbox_light_blinks_at_the_status_tempo_capped_and_is_restored() {
     );
     assert_eq!(changes(&slow), 3, "on, off, on, off over two seconds");
     // The fast tempo (120 BPM): twice a second.
-    ui.agent_states[0].2 = AgentState::NeedsDecision;
+    ui.agents.states[0].2 = AgentState::NeedsDecision;
     let fast = seen(&mut ui, 2000, 3000);
     assert_eq!(
         (&fast[0][..], &fast[25][..], &fast[50][..]),
         ("1", "0", "1")
     );
     // 300 BPM would be 10 changes a second; the cap holds it to 8.
-    ui.lights.patterns_mut().fast = 300;
+    ui.lights.patterns.fast = 300;
     let capped = seen(&mut ui, 3000, 4000);
     assert!(changes(&capped) <= 8, "{} changes", changes(&capped));
-    ui.button_light = None; // quit
+    ui.lights.button_light = None; // quit
     assert_eq!(mode(), "3", "the light found at open comes back");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -19306,7 +19323,7 @@ fn status_lights_run_on_every_connected_device() {
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
-    ui.button_light = Some(crate::gamepad::ButtonLight::open(&dir.join("leds")).unwrap());
+    ui.lights.button_light = Some(crate::gamepad::ButtonLight::open(&dir.join("leds")).unwrap());
     let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let led = |name: &'static str, works: std::sync::Arc<std::sync::atomic::AtomicBool>| {
         let seen = writes.clone();
@@ -19323,7 +19340,7 @@ fn status_lights_run_on_every_connected_device() {
         )
     };
     let second = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    ui.lock_lights = Some(crate::keyboard::LockLights::with(vec![
+    ui.lights.lock_lights = Some(crate::keyboard::LockLights::with(vec![
         led("one", std::sync::Arc::new(true.into())),
         led("two", second.clone()),
     ]));
@@ -19332,10 +19349,10 @@ fn status_lights_run_on_every_connected_device() {
         ..crate::status::DevicePatterns::default()
     };
     patterns.keyboard[1] = crate::status::Light::Steady; // needs input
-    ui.device_lights = Some(patterns);
-    ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
+    ui.lights.devices = Some(patterns);
+    ui.agents.states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
-    ui.suspended = false;
+    ui.modes.suspended = false;
     ui.show_button_light();
     ui.show_lock_light();
     assert_eq!(
@@ -19344,24 +19361,24 @@ fn status_lights_run_on_every_connected_device() {
     );
     assert_eq!(*writes.lock().unwrap(), [("one", true), ("two", true)]);
     // The Xbox switch off: both controllers show the plain running light, keyboards stay.
-    ui.device_lights.as_mut().unwrap().on[1] = false;
+    ui.lights.devices.as_mut().unwrap().on[1] = false;
     ui.show_button_light();
     assert_eq!(
         (mode("gip0.0").unwrap(), mode("gip1.0").unwrap()),
         ("1".into(), "1".into())
     );
-    ui.device_lights.as_mut().unwrap().on[1] = true;
+    ui.lights.devices.as_mut().unwrap().on[1] = true;
     // One controller and one keyboard unplugged: the others keep showing.
     std::fs::remove_dir_all(dir.join("leds/gip1.0")).unwrap();
     second.store(false, std::sync::atomic::Ordering::Relaxed);
     ui.show_button_light();
     assert_eq!(mode("gip0.0").unwrap(), "2");
-    assert!(ui.button_light.is_some(), "{}", ui.notice);
-    ui.agent_states[0].2 = AgentState::Idle;
+    assert!(ui.lights.button_light.is_some(), "{}", ui.notice);
+    ui.agents.states[0].2 = AgentState::Idle;
     ui.show_lock_light();
-    ui.agent_states[0].2 = AgentState::NeedsInput;
+    ui.agents.states[0].2 = AgentState::NeedsInput;
     ui.show_lock_light();
-    assert!(ui.lock_lights.is_some(), "{}", ui.notice);
+    assert!(ui.lights.lock_lights.is_some(), "{}", ui.notice);
     assert_eq!(writes.lock().unwrap().last(), Some(&("one", true)));
     drop(ui);
     assert_eq!(
@@ -19414,8 +19431,8 @@ fn two_pads_share_a_saved_sequence_and_an_edit_reaches_both() {
     let mut output = crate::keyboard::Output::recording(&ui.run_mappings).unwrap();
     output.keyboard.resume();
     ui.output = Some(output);
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     let tap = |ui: &mut Terminal, pad| {
         ui.handle_events(vec![
             Event::Press(pad),
@@ -19786,8 +19803,8 @@ fn one_per_press_sequence_steps_once_per_press() {
     let mut output = crate::keyboard::Output::recording(&ui.run_mappings).unwrap();
     output.keyboard.resume();
     ui.output = Some(output);
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     let press = |ui: &mut Terminal| ui.handle_events(vec![Event::Press(pad)]).unwrap();
     let release = |ui: &mut Terminal| {
         ui.handle_events(vec![Event::Release(pad, crate::ReleaseType::NoteOff)])
@@ -19874,8 +19891,8 @@ fn a_finished_sequence_restarts_only_after_a_full_hold() {
     let mut output = crate::keyboard::Output::recording(&ui.run_mappings).unwrap();
     output.keyboard.resume();
     ui.output = Some(output);
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     let press = |ui: &mut Terminal| ui.handle_events(vec![Event::Press(pad)]).unwrap();
     let release = |ui: &mut Terminal| {
         ui.handle_events(vec![Event::Release(pad, crate::ReleaseType::NoteOff)])
@@ -19975,8 +19992,8 @@ fn ending_the_session_is_asked_only_after_a_one_second_hold() {
     let mut output = crate::keyboard::Output::recording(&ui.run_mappings).unwrap();
     output.keyboard.resume();
     ui.output = Some(output);
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     let nothing = |ran: &std::sync::mpsc::Receiver<Action>| {
         assert!(
             ran.recv_timeout(Duration::from_millis(200)).is_err(),
@@ -20073,8 +20090,8 @@ fn a_tapped_risky_pad_says_to_hold_it() {
     let mut output = crate::keyboard::Output::recording(&ui.run_mappings).unwrap();
     output.keyboard.resume();
     ui.output = Some(output);
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     ui.handle_events(vec![
         Event::Press(pad),
         Event::Release(pad, crate::ReleaseType::NoteOff),
@@ -20116,14 +20133,14 @@ fn xbox_shortcuts_keep_a_verified_akai_session_running() {
         arp: false,
     };
     ui.resolver = Some(Resolver::new(&ui.run_mappings, baseline, Settings::default()).unwrap());
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     // The keyboard as Run builds it with an Xbox controller connected.
     let all = [ui.run_mappings.clone(), ui.xbox_layout().unwrap()].concat();
     let mut output = crate::keyboard::Output::recording(&all).unwrap();
     output.keyboard.resume();
     ui.output = Some(output);
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     for button in [y.control, Control::button(0), y.control] {
         ui.handle_events(vec![
             Event::Press(button),
@@ -20136,7 +20153,11 @@ fn xbox_shortcuts_keep_a_verified_akai_session_running() {
         ])
         .unwrap(); // the Akai pad between Xbox presses
     }
-    assert!(ui.wanted_run && !ui.suspended, "paused: {}", ui.error);
+    assert!(
+        ui.modes.wanted_run && !ui.modes.suspended,
+        "paused: {}",
+        ui.error
+    );
     assert!(ui.error.is_empty(), "{}", ui.error);
     let recorded = &ui.output.as_ref().unwrap().recorded;
     for key in [K::KEY_LEFT, K::KEY_ENTER, K::KEY_F1] {
@@ -20302,10 +20323,10 @@ fn the_xbox_controller_notice_stays_through_detection_notices() {
     for _ in 0..3 {
         ui.status_notice("Waiting to detect controller program: no MIDI port".into());
     }
-    ui.context_verified = false;
-    ui.wanted_run = true;
+    ui.modes.context_verified = false;
+    ui.modes.wanted_run = true;
     ui.at_menu = true;
-    ui.suspended = true;
+    ui.modes.suspended = true;
     ui.tick().unwrap();
     assert!(
         ui.notice.starts_with("Xbox controller connected: Pad"),
@@ -20356,14 +20377,14 @@ fn a_disconnect_mid_press_releases_once_and_queued_presses_after_it_fire_nothing
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     let saved = mappings::load_config(&path).unwrap().mappings;
     ui.run_mappings = ui.context_mappings(&saved);
-    ui.context_verified = false;
-    ui.wanted_run = true;
+    ui.modes.context_verified = false;
+    ui.modes.wanted_run = true;
     ui.at_menu = true;
-    ui.suspended = true;
+    ui.modes.suspended = true;
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
     ui.use_gamepad(crate::gamepad::Pad::stand_in());
     ui.tick().unwrap();
-    assert!(!ui.suspended && ui.error.is_empty(), "{}", ui.error);
+    assert!(!ui.modes.suspended && ui.error.is_empty(), "{}", ui.error);
     fn pad(ui: &mut Terminal) -> &mut crate::gamepad::Pad {
         ui.gamepad.as_mut().unwrap()
     }
@@ -20423,17 +20444,17 @@ fn xbox_runs_alone_until_a_midi_program_is_verified() {
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     let saved = mappings::load_config(&path).unwrap().mappings;
     ui.run_mappings = ui.context_mappings(&saved);
-    ui.context_verified = false; // no MIDI device: no program detected
-    ui.wanted_run = true;
+    ui.modes.context_verified = false; // no MIDI device: no program detected
+    ui.modes.wanted_run = true;
     ui.at_menu = true;
-    ui.suspended = true;
+    ui.modes.suspended = true;
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
     ui.tick().unwrap();
-    assert!(ui.suspended, "no controller connected: nothing runs");
+    assert!(ui.modes.suspended, "no controller connected: nothing runs");
     // v7.9 ticket 168: the stand-in counts as connected; the session's tick runs it alone.
     ui.use_gamepad(crate::gamepad::Pad::stand_in());
     ui.tick().unwrap();
-    assert!(!ui.suspended && ui.error.is_empty(), "{}", ui.error);
+    assert!(!ui.modes.suspended && ui.error.is_empty(), "{}", ui.error);
     let tap = |ui: &mut Terminal, control: Control| {
         ui.handle_events(vec![
             Event::Press(control),
@@ -20459,7 +20480,7 @@ fn xbox_runs_alone_until_a_midi_program_is_verified() {
     ui.tick().unwrap();
     ui.suspend(ModeCause::Reloaded).unwrap();
     ui.tick().unwrap();
-    assert!(!ui.suspended);
+    assert!(!ui.modes.suspended);
     assert_eq!(
         ui.notice
             .matches("Current RAM matches no single stored program")
@@ -20478,10 +20499,10 @@ fn xbox_runs_alone_until_a_midi_program_is_verified() {
     );
     // The program is verified: a transition first (observe_program suspends).
     ui.suspend(ModeCause::Reloaded).unwrap();
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.tick().unwrap();
     assert!(
-        ui.suspended,
+        ui.modes.suspended,
         "verified: Run, not the Xbox-only path, resumes"
     );
     let mut held = std::collections::HashSet::new();
@@ -20565,21 +20586,21 @@ fn flow_success_restores_running_and_failure_stays_paused_with_its_stage() {
                 Err("Flow current keyboard capture: timed out. Manual recovery: reopen Flow".into())
             }
         });
-        ui.wanted_run = was_running;
+        ui.modes.wanted_run = was_running;
         ui.context = mappings::Context::akai(2); // headless = service: Program 3 must resume too (run_mode refuses it)
         ui.begin_flow(None).unwrap();
-        assert!(!ui.wanted_run && ui.dictation.pending()); // keys released, output paused meanwhile
+        assert!(!ui.modes.wanted_run && ui.dictation.pending()); // keys released, output paused meanwhile
         let deadline = Instant::now() + Duration::from_secs(2);
         while ui.dictation.pending() {
             ui.tick().unwrap(); // inside a menu: never resumes here
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(!ui.wanted_run);
+        assert!(!ui.modes.wanted_run);
         ui.at_menu = true; // back on the command list
         ui.tick().unwrap();
         assert_eq!(
-            ui.wanted_run,
+            ui.modes.wanted_run,
             was_running && (ok || !terminal),
             "ok {ok}, running {was_running}, terminal {terminal}"
         );
@@ -20661,7 +20682,7 @@ fn a_failed_flow_step_leaves_keys_released_and_says_what_to_do_by_hand() {
         }
         ui.at_menu = true;
         ui.tick().unwrap();
-        assert!(!ui.wanted_run, "{why}: output resumed");
+        assert!(!ui.modes.wanted_run, "{why}: output resumed");
         assert!(
             ui.error.contains(why) && ui.error.contains(". Stage: "),
             "{why}: {}",
@@ -20737,15 +20758,18 @@ fn service_resumes_after_a_cancelled_flow_repair_and_names_the_cause() {
     let before = ui.output.as_ref().unwrap().recorded.len();
     ui.handle_events(vec![Event::Press(down)]).unwrap(); // queued while paused
     ui.tick().unwrap();
-    assert!(!ui.wanted_run, "not while the Flow work is still stopping");
+    assert!(
+        !ui.modes.wanted_run,
+        "not while the Flow work is still stopping"
+    );
     drop(still_stopping);
     let deadline = Instant::now() + Duration::from_secs(2);
-    while !ui.wanted_run {
+    while !ui.modes.wanted_run {
         ui.tick().unwrap();
         assert!(Instant::now() < deadline, "never resumed: {}", ui.error);
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(!ui.suspended);
+    assert!(!ui.modes.suspended);
     assert_eq!(
         ui.notice,
         "Flow work cancelled (Status lights failed: test; paused); held keys released, queued presses dropped; output resumed. Flow can't hear VibeConsole's keyboard."
@@ -20875,7 +20899,10 @@ fn presses_while_a_cancelled_repair_reopens_flow_are_refused_and_never_run() {
 
     press(&mut ui, launch);
     assert_eq!(ui.notice, FLOW_REOPENING);
-    assert!(ui.wanted_run && !ui.suspended, "a refusal never pauses");
+    assert!(
+        ui.modes.wanted_run && !ui.modes.suspended,
+        "a refusal never pauses"
+    );
     ui.notice = "something else".into();
     assert_eq!(ui.phases.get(&launch), Some(&Phase::Failed), "not sent");
     for pad in [launch, steps, toggle] {
@@ -20907,10 +20934,10 @@ fn presses_while_a_cancelled_repair_reopens_flow_are_refused_and_never_run() {
     assert_eq!(again.to_string(), FLOW_REOPENING);
     ui.request_flow().unwrap(); // 8 System's row: an error there would pause
     assert_eq!(ui.notice, FLOW_REOPENING);
-    assert!(ui.wanted_run, "a refused repair doesn't pause");
+    assert!(ui.modes.wanted_run, "a refused repair doesn't pause");
     // Answer mode can't open its terminal: it doesn't half start.
-    ui.agent_places = vec![(mappings::Host::Tmux, None)];
-    ui.agent_states = vec![("asker".into(), "w1".into(), AgentState::NeedsInput)];
+    ui.agents.places = vec![(mappings::Host::Tmux, None)];
+    ui.agents.states = vec![("asker".into(), "w1".into(), AgentState::NeedsInput)];
     ui.script = Some(Play {
         tmux_windows: "@1\tw1\n",
         tmux_panes: "%7\n",
@@ -20924,7 +20951,7 @@ fn presses_while_a_cancelled_repair_reopens_flow_are_refused_and_never_run() {
         !asked.iter().any(|r| r.contains("select-window")),
         "{asked:?}"
     );
-    ui.agent_states.clear();
+    ui.agents.states.clear();
     ui.script = None;
     press(&mut ui, down);
     let key = (vibeconsole_core::key::Key::KEY_DOWN, true);
@@ -20978,7 +21005,7 @@ fn a_flow_reopened_after_a_cancel_gets_time_before_an_automatic_repair() {
         ui.pause(PauseCause::PauseCommand).unwrap();
         until(|| !ui.actions.busy());
         ui.tick().unwrap();
-        assert!(ui.wanted_run, "{}", ui.error);
+        assert!(ui.modes.wanted_run, "{}", ui.error);
         clock.advance(Duration::from_millis(4900));
         ui.tick().unwrap();
         assert_eq!(runs.load(Ordering::SeqCst), 1, "still starting");
@@ -21067,10 +21094,10 @@ fn running_flow_is_preserved_on_cancel_or_while_listening() {
     let path = ui.path.clone();
     dispatch_menu(&mut ui, &path, &mut Vec::new(), 12).unwrap();
     assert!(ui.notice.contains("recording"));
-    assert!(ui.wanted_run && !ui.suspended);
+    assert!(ui.modes.wanted_run && !ui.modes.suspended);
     ui.listening = Some("Listening".into());
     ui.request_flow().unwrap();
-    assert!(ui.listening.is_some() && ui.wanted_run);
+    assert!(ui.listening.is_some() && ui.modes.wanted_run);
     assert!(!ui.dictation.pending() && ran.try_recv().is_err());
     drop(ui);
     std::fs::remove_dir_all(dir).unwrap();
@@ -21087,7 +21114,7 @@ fn flow_startup(
     std::sync::mpsc::Receiver<crate::actions::Action>,
 ) {
     let (dir, mut ui, ran, _) = configure_session(name);
-    ui.wanted_run = false;
+    ui.modes.wanted_run = false;
     ui.dictation.fake_installed(|| Ok(true));
     ui.dictation.fake_ready_as_is(ready);
     stop_clock(&mut ui);
@@ -21145,7 +21172,10 @@ fn startup_reopens_a_flow_that_never_turns_ready_once() {
     assert_eq!(ui.clock.now() - started, Duration::from_secs(5));
     // Confirmed: an unconfirmed repair never quits a running Flow.
     assert_eq!(ran.try_recv().unwrap(), (Action::Flow, true));
-    assert!(ui.suspended && !ui.wanted_run, "output stays paused");
+    assert!(
+        ui.modes.suspended && !ui.modes.wanted_run,
+        "output stays paused"
+    );
     // Reopened, then closed and started by a later try, then stuck again.
     ui.dictation.fake_running(|| Ok(false));
     ui.dictation.fake_ready_as_is(|| Ok(None));
@@ -21267,7 +21297,10 @@ fn startup_waits_for_the_flow_its_login_entry_opens() {
         );
         assert!(ran.try_recv().is_err(), "{name}: no Flow work started");
         assert!(ui.notice.contains("not restarted"), "{name}: {}", ui.notice);
-        assert!(ui.suspended && !ui.wanted_run, "{name}: output was paused");
+        assert!(
+            ui.modes.suspended && !ui.modes.wanted_run,
+            "{name}: output was paused"
+        );
         drop(ui);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -21435,11 +21468,11 @@ fn run_state_says_running_or_paused_and_why() {
     );
     ui.error.clear();
     assert_eq!(ui.run_state(), "paused: Enter on Live ❚❚ Pause");
-    ui.pause_cause = None;
+    ui.modes.pause_cause = None;
     ui.notice.clear();
     assert_eq!(ui.run_state(), "paused: no reason recorded");
-    ui.wanted_run = true;
-    ui.context_verified = false;
+    ui.modes.wanted_run = true;
+    ui.modes.context_verified = false;
     assert_eq!(
         ui.run_state(),
         "running (Program 1 unverified; detecting program; actions inactive)"
@@ -21463,7 +21496,7 @@ fn a_program_mismatch_says_prog_select_and_a_device_pick_recovers() {
         names: Vec::new(),
     })
     .unwrap();
-    assert!(!ui.context_verified);
+    assert!(!ui.modes.context_verified);
     let fix = "To fix it: select Program 1 on the Akai (Prog Select), or unplug and replug it.";
     assert!(ui.notice.ends_with(fix), "{}", ui.notice);
     let state = ui.run_state();
@@ -21486,7 +21519,7 @@ fn a_program_mismatch_says_prog_select_and_a_device_pick_recovers() {
         names: Vec::new(),
     })
     .unwrap();
-    assert!(ui.context_verified, "{} {}", ui.notice, ui.error);
+    assert!(ui.modes.context_verified, "{} {}", ui.notice, ui.error);
     assert_eq!(ui.run_state(), "running (Program 1 verified)");
     drop(ui);
     std::fs::remove_dir_all(dir).unwrap();
@@ -21510,8 +21543,8 @@ fn pause_and_resume_rewrite_the_run_state_file_with_the_cause() {
     );
     let leftovers = std::fs::read_dir(file.parent().unwrap()).unwrap().count();
     assert_eq!(leftovers, 1, "no staging file left behind");
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     write_run_state(&file, &ui.run_state(), Duration::ZERO).unwrap();
     assert_eq!(read(), "running (Program 1 verified)\n");
     drop(ui);
@@ -21550,8 +21583,8 @@ fn a_flow_retry_writes_its_try_to_the_run_state_file() {
     assert_eq!(seen[0], "paused: trying Wispr Flow, try 1 of 12\n");
     assert_eq!(seen[2], "paused: trying Wispr Flow, try 3 of 12\n");
     // As the service goes on after a working try.
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     ui.write_state(ui.run_state());
     assert_eq!(read(), "running (Program 1 verified)\n");
 
@@ -21605,8 +21638,8 @@ fn startup_status_counts_the_whole_flow_wait_then_starts_over() {
             .elapsed()
             .unwrap()
     };
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     ui.write_state(ui.run_state());
     assert!(age() < Duration::from_secs(5), "running since {:?}", age());
 
@@ -21645,7 +21678,7 @@ fn the_service_tries_one_flow_repair_when_flow_cant_hear() {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             ui.tick().unwrap();
-            if ui.wanted_run
+            if ui.modes.wanted_run
                 && !ui.dictation.pending()
                 && !ui.dictation.repair_due()
                 && !ui.actions.busy()
@@ -21716,7 +21749,7 @@ fn terminal_run_stays_paused_after_a_cancelled_flow_repair() {
         ui.tick().unwrap();
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(!ui.wanted_run && ui.suspended);
+    assert!(!ui.modes.wanted_run && ui.modes.suspended);
     drop(ui);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -21737,7 +21770,7 @@ fn releasing_lb_after_the_hold_keeps_the_flow_repair() {
     assert!(!ui.error.contains("cancelled"), "{}", ui.error);
     done.store(true, Ordering::SeqCst);
     let deadline = Instant::now() + Duration::from_secs(2);
-    while !ui.wanted_run {
+    while !ui.modes.wanted_run {
         ui.tick().unwrap();
         assert!(Instant::now() < deadline, "{}", ui.error);
         std::thread::sleep(Duration::from_millis(5));
@@ -21798,7 +21831,7 @@ fn login_service_retries_flow_startup_until_it_works_or_time_runs_out() {
     let (dispatcher, tries) = flow(usize::MAX, None);
     ui.actions = dispatcher;
     assert!(!ui.retry_flow_startup(every, window, attempt).unwrap());
-    assert!(!ui.wanted_run);
+    assert!(!ui.modes.wanted_run);
     assert_eq!(tries.load(Ordering::SeqCst), 12, "every 5 s for 60 s");
     assert_eq!(ui.error.matches("Automatic Flow startup failed").count(), 1);
     assert!(
@@ -21840,7 +21873,7 @@ fn login_service_retries_flow_startup_until_it_works_or_time_runs_out() {
     assert!(!ui.retry_flow_startup(long, long * 2, attempt).unwrap());
     stopper.join().unwrap();
     assert!(clock.now() - began < long, "the stop ended the wait");
-    assert!(!ui.wanted_run && ui.suspended);
+    assert!(!ui.modes.wanted_run && ui.modes.suspended);
     assert_eq!(tries.load(Ordering::SeqCst), 1);
     assert!(ui.error.contains("stopped after 1 tries"), "{}", ui.error);
 
@@ -21851,7 +21884,7 @@ fn login_service_retries_flow_startup_until_it_works_or_time_runs_out() {
     let began = clock.now();
     assert!(!ui.retry_flow_startup(every, window, attempt).unwrap());
     assert_eq!(clock.now(), began, "it didn't wait");
-    assert!(!ui.wanted_run && ui.suspended);
+    assert!(!ui.modes.wanted_run && ui.modes.suspended);
     assert_eq!(tries.load(Ordering::SeqCst), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -21919,7 +21952,7 @@ fn a_flow_retry_on_test_time_ends_once_and_a_stop_puts_keys_and_lights_back() {
     assert!(!ui.retry_flow_startup(every, window, attempt).unwrap());
     assert_eq!(tries(&counts), 12, "every 5 s for 60 s");
     assert!(clock.now() - started < window);
-    assert!(!ui.wanted_run && ui.suspended);
+    assert!(!ui.modes.wanted_run && ui.modes.suspended);
     assert!(
         ui.error
             .starts_with("Automatic Flow startup failed after 12 tries:")
@@ -22189,7 +22222,7 @@ fn the_status_refresh_reads_prompts_and_creates_no_folder() {
     ui.tick().unwrap();
     assert!(ui.status_at.elapsed() < STATUS_EVERY, "the refresh ran");
     assert_unchanged(&Folder::of(&dir), &before, "nothing created");
-    assert!(ui.prompt_names.is_empty());
+    assert!(ui.pages.prompt_names.is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -22559,14 +22592,14 @@ fn agents_offer_app_server_for_a_codex_launch() {
 #[test]
 fn a_failed_app_server_turn_shows_on_live_naming_its_stage() {
     let (dir, mut ui, _ran, _) = configure_session("failed-turn");
-    ui.agent_states = vec![("cx".into(), "cx".into(), AgentState::Idle)];
-    ui.agent_places = vec![(mappings::Host::AppServer, None)];
-    ui.turn_notes = vec![
+    ui.agents.states = vec![("cx".into(), "cx".into(), AgentState::Idle)];
+    ui.agents.places = vec![(mappings::Host::AppServer, None)];
+    ui.agents.turn_notes = vec![
         "cx: last turn 2.1 s · thread 9025 tokens".into(),
         "cx: turn/completed: the turn failed".into(),
     ];
     let shown = |ui: &Terminal| {
-        let text = (ui.live_panes(140, usize::MAX)[1].1.iter())
+        let text = (ui.tab_panes(0, 140, usize::MAX)[1].1.iter())
             .map(|(lines, _)| lines.join("\n"))
             .collect::<Vec<_>>()
             .join("\n");
@@ -22575,9 +22608,9 @@ fn a_failed_app_server_turn_shows_on_live_naming_its_stage() {
     };
     assert_eq!(ui.agent_rows()[0].state.label(), "IDLE");
     assert!(shown(&ui), "table view");
-    ui.agent_cards = true;
+    ui.pages.agent_cards = true;
     assert!(shown(&ui), "gallery view");
-    ui.turn_notes.clear(); // the server closed
+    ui.agents.turn_notes.clear(); // the server closed
     assert!(!shown(&ui));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -22767,16 +22800,20 @@ fn an_orca_agent_is_the_session_you_choose_until_that_one_ends() {
     assert_eq!(chosen().as_deref(), Some("id-2"));
 
     let config = mappings::load_config(&path).unwrap();
-    ui.agent_states = vec![("orca-claude".into(), "orca-claude".into(), AgentState::Idle)];
-    ui.agent_places = vec![(mappings::Host::Orca, None)];
+    ui.agents.states = vec![("orca-claude".into(), "orca-claude".into(), AgentState::Idle)];
+    ui.agents.places = vec![(mappings::Host::Orca, None)];
     let mut row = |live: &[(&str, &str, &str)]| {
         let live = crate::status::orca_live_sessions(&orca_claudes(&folder, live)).unwrap();
-        ui.orca_places = orca_places(&config, Some(&live), &[]);
-        ui.agent_states[0].2 = AgentState::Thinking;
+        ui.agents.orca_places = orca_places(&config, Some(&live), &[]);
+        ui.agents.states[0].2 = AgentState::Thinking;
         // Another session's hook in the folder is not this agent's state.
-        ui.settle_agents(&[("orca-claude".into(), AgentState::NeedsInput, String::new())]);
+        ui.agents.settle(
+            &[("orca-claude".into(), AgentState::NeedsInput, String::new())],
+            &ui.lights,
+            |name| ui.refresh.tmux_there(name),
+        );
         let row = ui.agent_rows().remove(0);
-        let light = ui.agent_states[0].2;
+        let light = ui.agents.states[0].2;
         // Only an ended one is pressed: a live one's jump would run the real `orca`.
         let went = (row.state == AgentState::SessionEnded)
             .then(|| ui.go_to_agent(&row).unwrap_err().to_string());
@@ -22794,8 +22831,9 @@ fn an_orca_agent_is_the_session_you_choose_until_that_one_ends() {
     // Not known isn't ended: a live session without an ID, or no answer from Orca.
     let unnamed = orca_claudes(&folder, &both[..1]).replace(r#""orcaSessionId":"id-1","#, "");
     for live in [crate::status::orca_live_sessions(&unnamed), None] {
-        ui.orca_places = orca_places(&config, live.as_deref(), &[]);
-        ui.settle_agents(&[]);
+        ui.agents.orca_places = orca_places(&config, live.as_deref(), &[]);
+        ui.agents
+            .settle(&[], &ui.lights, |name| ui.refresh.tmux_there(name));
         assert_eq!(ui.agent_rows()[0].state.label(), "STATUS UNKNOWN");
     }
 
@@ -22810,24 +22848,6 @@ fn an_orca_agent_is_the_session_you_choose_until_that_one_ends() {
     run([&menu[..], &[Up, Enter]].concat(), &both);
     assert_eq!(chosen(), None);
     std::fs::remove_dir_all(dir).unwrap();
-}
-
-/// v9 ticket 102: one missed answer from Orca keeps what was known, so a waiting agent's light
-/// doesn't go out and alert again; a second says nothing is known.
-#[test]
-fn one_missed_answer_from_orca_changes_nothing() {
-    let live = crate::status::orca_live_sessions(&orca_claudes("/w", &[("id-1", "a", "waiting")]));
-    let mut known = OrcaKnown::default();
-    let mut after = |answer: Option<Vec<crate::status::OrcaSession>>| {
-        known.answered(answer);
-        known.live.is_some()
-    };
-    assert!(!after(None));
-    assert!(after(live.clone()));
-    assert!(after(None));
-    assert!(after(live));
-    assert!(after(None));
-    assert!(!after(None));
 }
 
 /// v9 ticket 102: an agent with no folder of its own matches sessions anywhere, so all of them
@@ -23839,10 +23859,10 @@ fn the_system_tab_refreshes_speaker_availability_and_keeps_other_errors() {
     let mut patterns = crate::status::DevicePatterns::default();
     patterns.rgb_devices[1].on = true;
     patterns.rgb_shared.rest = crate::status::Rgb::Off;
-    ui.device_lights = Some(patterns);
+    ui.lights.devices = Some(patterns);
     ui.tab = 7;
     ui.read_problems();
-    ui.problems.push(crate::runtime::light_problem(
+    ui.pages.problems.push(crate::runtime::light_problem(
         "Mousepad RGB",
         "Mousepad RGB: separate failure".into(),
     ));
@@ -23886,10 +23906,10 @@ fn the_system_tab_refreshes_speaker_availability_and_keeps_other_errors() {
     assert!(displayed(&ui).contains("Speakers RGB: unavailable"));
     probe(&mut ui, online());
     assert!(!displayed(&ui).contains("Speakers RGB: unavailable"));
-    assert!(ui.accessories[0].is_some());
+    assert!(ui.lights.accessories[0].is_some());
     probe(&mut ui, offline());
     assert!(displayed(&ui).contains("Speakers RGB: unavailable"));
-    assert!(ui.accessories[0].is_none());
+    assert!(ui.lights.accessories[0].is_none());
 
     probe(&mut ui, online());
     std::fs::remove_file(&effect).unwrap();
@@ -23901,7 +23921,7 @@ fn the_system_tab_refreshes_speaker_availability_and_keeps_other_errors() {
     probe(&mut ui, online());
     assert!(displayed(&ui).contains("Speakers RGB: a lighting effect could not be written"));
     assert!(displayed(&ui).contains("Mousepad RGB: separate failure"));
-    assert!(ui.accessories[0].is_none());
+    assert!(ui.lights.accessories[0].is_none());
     probe(&mut ui, offline());
     probe(&mut ui, online());
     assert!(!displayed(&ui).contains("Speakers RGB:"));
@@ -23944,7 +23964,7 @@ fn accessory_rgb_follows_agents_names_what_it_lacks_and_rests() {
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
-    ui.accessories[0] = Some(
+    ui.lights.accessories[0] = Some(
         crate::keyboard::RgbKeyboards::open_accessory(&dir, Rgb::SPECTRUM, "Speakers RGB", "Nommo")
             .unwrap(),
     );
@@ -23954,10 +23974,10 @@ fn accessory_rgb_follows_agents_names_what_it_lacks_and_rests() {
     own.rest = Rgb::Static([255, 255, 255]);
     own.states[2] = Rgb::Reactive([255, 0, 0], None);
     patterns.rgb_devices[1].own = Some(own);
-    ui.device_lights = Some(patterns);
-    ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
+    ui.lights.devices = Some(patterns);
+    ui.agents.states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
-    ui.suspended = false;
+    ui.modes.suspended = false;
     ui.show_rgb();
     assert_eq!(
         read(&nommo, "matrix_effect_static"),
@@ -23968,7 +23988,7 @@ fn accessory_rgb_follows_agents_names_what_it_lacks_and_rests() {
         read(&firefly, "matrix_effect_static").is_empty(),
         "mousepad switched off"
     );
-    ui.agent_states[0].2 = AgentState::Thinking;
+    ui.agents.states[0].2 = AgentState::Thinking;
     ui.show_rgb();
     assert!(
         ui.notice
@@ -23977,7 +23997,7 @@ fn accessory_rgb_follows_agents_names_what_it_lacks_and_rests() {
         ui.notice
     );
     assert!(!nommo.join("matrix_effect_reactive").exists());
-    ui.agent_states[0].2 = AgentState::Idle;
+    ui.agents.states[0].2 = AgentState::Idle;
     ui.show_rgb();
     assert_eq!(
         read(&nommo, "matrix_effect_static"),
@@ -24016,27 +24036,27 @@ fn g502_logo_follows_agents_and_puts_the_stored_effect_back() {
     let run = fake_logirgb(&calls, Duration::ZERO);
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     let mut patterns = crate::status::DevicePatterns::default();
-    ui.device_lights = Some(patterns.clone());
-    ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
+    ui.lights.devices = Some(patterns.clone());
+    ui.agents.states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
-    ui.suspended = false;
+    ui.modes.suspended = false;
     ui.show_rgb();
-    assert!(ui.mouse.is_none(), "switched off: nothing opened");
-    ui.mouse = Some(crate::keyboard::MouseWorker::start(run));
+    assert!(ui.lights.mouse.is_none(), "switched off: nothing opened");
+    ui.lights.mouse = Some(crate::keyboard::MouseWorker::start(run));
     patterns.rgb_devices[3].on = true;
     let mut own = patterns.rgb_shared;
     own.states[2] = Rgb::Wave(None);
     patterns.rgb_devices[3].own = Some(own);
-    ui.device_lights = Some(patterns);
+    ui.lights.devices = Some(patterns);
     ui.show_rgb();
     until(|| calls.lock().unwrap().len() == 2);
     ui.show_rgb();
-    ui.agent_states[0].2 = AgentState::Thinking;
+    ui.agents.states[0].2 = AgentState::Thinking;
     until(|| {
         ui.show_rgb();
         ui.notice.contains("Wave unavailable on the G502 logo")
     });
-    ui.agent_states[0].2 = AgentState::Idle;
+    ui.agents.states[0].2 = AgentState::Idle;
     ui.show_rgb();
     until(|| calls.lock().unwrap().len() == 5);
     ui.suspend(ModeCause::Reloaded).unwrap();
@@ -24084,16 +24104,16 @@ fn live_opens_off_pause_so_a_stray_enter_never_pauses() {
         recorded.last(),
         Some(&(vibeconsole_core::key::Key::KEY_LEFTSHIFT, false))
     );
-    assert!(ui.wanted_run, "output keeps running");
+    assert!(ui.modes.wanted_run, "output keeps running");
     drop(ui);
     std::fs::remove_dir_all(dir).unwrap();
 
     // One agent: Enter goes to it; then up to Pause, and Enter pauses.
     let (dir, mut ui, _ran, _) = configure_session("live-start-agent");
     ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
-    ui.agent_states = vec![("asker".into(), "w5".into(), AgentState::NeedsInput)];
+    ui.agents.states = vec![("asker".into(), "w5".into(), AgentState::NeedsInput)];
     let folder = dir.to_string_lossy().into_owned();
-    ui.agent_places = vec![(mappings::Host::Tmux, Some(folder))];
+    ui.agents.places = vec![(mappings::Host::Tmux, Some(folder))];
     ui.at_menu = true;
     let (id, play) = enter_then(&mut ui, &[Key::Escape]);
     assert_eq!(id, None);
@@ -24104,7 +24124,7 @@ fn live_opens_off_pause_so_a_stray_enter_never_pauses() {
             "tmux select-window -t @5"
         ]
     );
-    assert!(ui.wanted_run, "output keeps running");
+    assert!(ui.modes.wanted_run, "output keeps running");
     // Up: View, Quit until next login, Quit, Release all, Pause.
     ui.script = Some(Play {
         steps: [Key::Up, Key::Up, Key::Up, Key::Up, Key::Up, Key::Enter]
@@ -24114,7 +24134,7 @@ fn live_opens_off_pause_so_a_stray_enter_never_pauses() {
     });
     assert_eq!(command_menu(&mut ui).unwrap(), Some(1), "❚❚ Pause");
     ui.pause(PauseCause::PauseCommand).unwrap(); // what the session does with it while running
-    assert!(!ui.wanted_run);
+    assert!(!ui.modes.wanted_run);
     drop(ui);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -24125,9 +24145,9 @@ fn live_opens_off_pause_so_a_stray_enter_never_pauses() {
 fn going_to_a_tmux_agent_selects_its_window_by_exact_name() {
     let (dir, mut ui, _ran, _) = configure_session("exact-tmux-go-to");
     ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
-    ui.agent_states = vec![("2".into(), "2".into(), AgentState::NeedsInput)];
+    ui.agents.states = vec![("2".into(), "2".into(), AgentState::NeedsInput)];
     let folder = dir.to_string_lossy().into_owned();
-    ui.agent_places = vec![(mappings::Host::Tmux, Some(folder))];
+    ui.agents.places = vec![(mappings::Host::Tmux, Some(folder))];
     ui.at_menu = true;
     ui.script = Some(Play {
         steps: [Key::Enter, Key::Escape].map(Step::Key).into(),
@@ -24154,9 +24174,9 @@ fn going_to_an_app_server_agent_selects_its_window_by_id() {
     let (dir, mut ui, _, _) = configure_session("exact-app-server-go-to");
     ui.actions = crate::actions::Dispatcher::with(|_, _, _| Ok("started 2".into()));
     ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
-    ui.agent_states = vec![("2".into(), "2".into(), AgentState::Idle)];
+    ui.agents.states = vec![("2".into(), "2".into(), AgentState::Idle)];
     let folder = dir.to_string_lossy().into_owned();
-    ui.agent_places = vec![(mappings::Host::AppServer, Some(folder))];
+    ui.agents.places = vec![(mappings::Host::AppServer, Some(folder))];
     ui.lookup_home = Some(dir.clone()); // the state folder is <dir>/run
     std::fs::create_dir_all(dir.join("run")).unwrap();
     std::fs::write(dir.join("run/thread-2"), "t-9\n").unwrap();
@@ -24191,8 +24211,8 @@ fn going_to_an_app_server_agent_selects_its_window_by_id() {
 #[test]
 fn resuming_in_a_test_never_opens_real_midi() {
     let (dir, mut ui, _ran, _) = configure_session("no-real-midi");
-    ui.context_verified = true;
-    ui.wanted_run = false;
+    ui.modes.context_verified = true;
+    ui.modes.wanted_run = false;
     ui.input = None;
     let current = mappings::load_config(&dir.join("mappings.tsv")).unwrap();
     ui.run_mode(&current.mappings, false).unwrap();
@@ -24382,8 +24402,8 @@ fn the_midi_retry_waits_only_for_an_absent_device() {
     let (dir, mut ui, _ran, _) = configure_session("midi-retry-by-type");
     let current = mappings::load_config(&dir.join("mappings.tsv")).unwrap();
     let resume = |ui: &mut Terminal, midi: fn() -> Box<dyn std::error::Error>| {
-        ui.context_verified = true;
-        ui.wanted_run = false;
+        ui.modes.context_verified = true;
+        ui.modes.wanted_run = false;
         ui.input = None;
         ui.script = Some(Play {
             midi: Some(midi),
@@ -24444,8 +24464,8 @@ fn a_replugged_akai_without_its_port_yet_waits_through_the_grace() {
     let no_port: fn() -> Box<dyn std::error::Error> =
         || NoPort::new("MPK mini 3 is connected, but no matching MIDI port is available");
     let resume = |ui: &mut Terminal, midi: fn() -> Box<dyn std::error::Error>| {
-        ui.context_verified = true;
-        ui.wanted_run = false;
+        ui.modes.context_verified = true;
+        ui.modes.wanted_run = false;
         ui.input = None;
         ui.script = Some(Play {
             midi: Some(midi),
@@ -24511,9 +24531,9 @@ fn going_to_an_agent_not_in_tmux_offers_to_start_it() {
     use crate::actions::Action;
     let (dir, mut ui, ran, _) = configure_session("agent-not-in-tmux");
     ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
-    ui.agent_states = vec![("asker".into(), "w5".into(), AgentState::NeedsInput)];
+    ui.agents.states = vec![("asker".into(), "w5".into(), AgentState::NeedsInput)];
     let folder = dir.to_string_lossy().into_owned();
-    ui.agent_places = vec![(mappings::Host::Tmux, Some(folder))];
+    ui.agents.places = vec![(mappings::Host::Tmux, Some(folder))];
     ui.at_menu = true;
     let asked = "asker isn't running in tmux yet: start it?";
     let go = |ui: &mut Terminal, keys: &[Key]| {
@@ -24571,9 +24591,9 @@ fn going_to_an_app_server_agent_opens_codex_on_its_thread() {
         }
     });
     ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
-    ui.agent_states = vec![("cx".into(), "cx".into(), AgentState::Idle)];
+    ui.agents.states = vec![("cx".into(), "cx".into(), AgentState::Idle)];
     let folder = dir.to_string_lossy().into_owned();
-    ui.agent_places = vec![(mappings::Host::AppServer, Some(folder))];
+    ui.agents.places = vec![(mappings::Host::AppServer, Some(folder))];
     ui.lookup_home = Some(dir.clone()); // the state folder is <dir>/run
     std::fs::create_dir_all(dir.join("run")).unwrap();
     std::fs::write(dir.join("run/thread-cx"), "t-9\n").unwrap();
@@ -24781,7 +24801,7 @@ fn quit_says_what_it_did_about_the_login_service() {
 fn each_way_to_pause_shows_and_journals_its_cause() {
     let (dir, mut ui, _ran, [.., shift]) = configure_session("pause-cause");
     ui.status_at = Instant::now() + Duration::from_secs(3600); // no agents appear
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.at_menu = true;
     // Draw Live once to find the Pause button.
     ui.script = Some(Play {
@@ -24904,12 +24924,12 @@ fn a_rejected_action_and_a_lost_controller_name_their_stage() {
     let mut output = crate::keyboard::Output::recording(&ui.run_mappings).unwrap();
     output.keyboard.resume();
     ui.output = Some(output);
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.at_menu = true;
     ui.handle_events(vec![Event::Press(shift)]).unwrap();
     assert_eq!(shifts(&ui), 1);
     ui.handle_events(vec![Event::Press(pad)]).unwrap();
-    assert!(!ui.wanted_run);
+    assert!(!ui.modes.wanted_run);
     let recorded = &ui.output.as_ref().unwrap().recorded;
     assert_eq!(
         (recorded.iter().rev()).find(|(k, _)| *k == vibeconsole_core::key::Key::KEY_LEFTSHIFT),
@@ -24935,7 +24955,7 @@ fn a_rejected_action_and_a_lost_controller_name_their_stage() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(ui.controller.is_none());
-    assert!(ui.wanted_run && !ui.context_verified);
+    assert!(ui.modes.wanted_run && !ui.modes.context_verified);
     let recorded = &ui.output.as_ref().unwrap().recorded;
     assert_eq!(
         (recorded.iter().rev()).find(|(k, _)| *k == vibeconsole_core::key::Key::KEY_LEFTSHIFT),
@@ -24955,7 +24975,10 @@ fn a_rejected_action_and_a_lost_controller_name_their_stage() {
     // v7.9 ticket 168: a stand-in Xbox; the session's tick runs it alone.
     ui.use_gamepad(crate::gamepad::Pad::stand_in());
     ui.tick().unwrap();
-    assert!(!ui.suspended, "the Xbox runs on its own while pads wait");
+    assert!(
+        !ui.modes.suspended,
+        "the Xbox runs on its own while pads wait"
+    );
 
     // A pause the user chose stays a pause, with its own cause.
     ui.pause_by(Opener::Enter).unwrap();
@@ -24967,7 +24990,7 @@ fn a_rejected_action_and_a_lost_controller_name_their_stage() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(!ui.wanted_run);
+    assert!(!ui.modes.wanted_run);
     assert!(
         ui.run_state().starts_with("paused: Enter on Live ❚❚ Pause"),
         "{}",
@@ -25095,8 +25118,8 @@ fn spoken_feedback_says_switched_on_phrases_through_spd_say() {
     ui.tick().unwrap();
     assert_eq!(said(&ui)[1], "Error: keyboard output");
     ui.speaker.skip_gap();
-    let before = ui.alert_states();
-    ui.agent_states = vec![("claude".into(), "w".into(), AgentState::NeedsInput)];
+    let before = ui.lights.sources(&ui.agents.states);
+    ui.agents.states = vec![("claude".into(), "w".into(), AgentState::NeedsInput)];
     ui.rumble_since(&before);
     ui.tick().unwrap();
     assert_eq!(said(&ui)[2], "claude needs input");
@@ -25128,10 +25151,10 @@ fn the_listening_notice_is_cleared_by_state_not_by_its_text() {
         panic!("Hold to talk runs no action: {action:?}")
     });
     ui.dictation.fake_running(|| Ok(true));
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     let start = |ui: &mut Terminal| {
-        ui.wanted_run = true;
-        ui.suspended = false;
+        ui.modes.wanted_run = true;
+        ui.modes.suspended = false;
         ui.run_mappings = ui.context_mappings(&mappings::load_config(&path).unwrap().mappings);
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
         ui.reload_keyboard().unwrap();
@@ -25182,7 +25205,7 @@ fn button_key_releases_on_unplug_and_fires_on_first_fresh_press() {
         .push(Mapping::new(key, "Shift", "hold").unwrap());
     mappings::save_config(&ui.path, &config).unwrap();
     ui.approved_buttons = config.button_devices;
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.reload_keyboard().unwrap();
     let connect = |ui: &mut Terminal, pad: &Fixture| {
         let opening = pad.clone();
@@ -25204,7 +25227,7 @@ fn button_key_releases_on_unplug_and_fires_on_first_fresh_press() {
     ui.button_source = Box::new(|| Ok(Vec::new()));
     ui.poll_button_devices().unwrap();
     assert!(shift_up(&ui), "unplugging releases what the key held");
-    assert!(ui.wanted_run && ui.button_devices.is_empty());
+    assert!(ui.modes.wanted_run && ui.button_devices.is_empty());
 
     let again = Fixture::new("Numpad", "usb2", "event2", false);
     connect(&mut ui, &again);
@@ -25221,12 +25244,12 @@ fn button_key_releases_on_unplug_and_fires_on_first_fresh_press() {
     ui.poll_button_devices().unwrap();
     assert!(shift_up(&ui));
 
-    ui.context_verified = false;
+    ui.modes.context_verified = false;
     ui.at_menu = true;
     ui.suspend(ModeCause::Reloaded).unwrap(); // gives the device back; at the menu it is taken over again
     connect(&mut ui, &again);
     ui.gamepad_only(false).unwrap();
-    assert!(!ui.suspended, "{}", ui.notice);
+    assert!(!ui.modes.suspended, "{}", ui.notice);
     assert!(ui.notice.contains("button devices run on their own"));
     again.key(K::KEY_KP7, true);
     ui.poll_button_devices().unwrap();
@@ -25247,7 +25270,7 @@ fn picked_keyboard_keys_fire_and_go_back_to_the_desktop_on_pause_and_when_lost()
     let key = Control::key(KEYBOARD, 71);
     (config.mappings).push(Mapping::new(key, "Shift", "hold").unwrap());
     mappings::save_config(&ui.path, &config).unwrap();
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.picked_keys = mappings::picked_keys(&config);
     ui.reload_keyboard().unwrap();
     // The extension's ends of the sockets, with the keys each was asked for.
@@ -25318,7 +25341,7 @@ fn picked_keyboard_keys_fire_and_go_back_to_the_desktop_on_pause_and_when_lost()
     assert_eq!(shifts(&ui), 3);
     asked.borrow_mut().clear();
     ui.poll_keyboard_keys().unwrap();
-    assert!(shift_up(&ui) && ui.wanted_run && ui.picked.borrow().caught.is_none());
+    assert!(shift_up(&ui) && ui.modes.wanted_run && ui.picked.borrow().caught.is_none());
     ui.poll_keyboard_keys().unwrap();
     assert!(asked.borrow().is_empty(), "not asked again at once");
     ui.catch_at = None; // two seconds later
@@ -25331,8 +25354,8 @@ fn picked_keyboard_keys_fire_and_go_back_to_the_desktop_on_pause_and_when_lost()
     assert!(asked.borrow().is_empty(), "paused: nothing is caught");
 
     // Without the extension the session runs on and says why, once.
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     ui.picked.borrow_mut().catch = Box::new(|_| {
         std::thread::sleep(Duration::from_millis(300)); // GNOME Shell answers slowly
         Err("the window extension isn't running".into())
@@ -25367,14 +25390,14 @@ fn picked_keyboard_keys_fire_and_go_back_to_the_desktop_on_pause_and_when_lost()
     ui.notice.clear();
     ui.catch_at = None;
     ui.poll_keyboard_keys().unwrap();
-    assert!(ui.notice.is_empty() && ui.wanted_run);
+    assert!(ui.notice.is_empty() && ui.modes.wanted_run);
 
     // With no verified MIDI program and no other device, Run still runs the picked keys.
-    ui.context_verified = false;
+    ui.modes.context_verified = false;
     let mut nothing = crate::keyboard::Output::recording(&[]).unwrap();
     nothing.pause().unwrap();
     ui.output = Some(nothing);
-    ui.suspended = true;
+    ui.modes.suspended = true;
     ui.at_menu = true;
     ui.gamepad_only(false).unwrap();
     assert!(ui.notice.contains("picked keys"), "{}", ui.notice);
@@ -25409,7 +25432,7 @@ fn keys_vibeconsole_types_get_past_the_keys_picked_on_the_keyboard() {
         Mapping::new(zero, "A", "tap").unwrap(),
     ]);
     mappings::save_config(&ui.path, &config).unwrap();
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.picked_keys = mappings::picked_keys(&config);
     ui.run_mappings = ui.context_mappings(&config.mappings);
     ui.reload_keyboard().unwrap();
@@ -25493,8 +25516,8 @@ fn keys_vibeconsole_types_get_past_the_keys_picked_on_the_keyboard() {
     assert!(ui.picked.borrow().caught.is_none());
 
     // The desktop doesn't answer: a button's key is still sent, and the session runs on.
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     ui.output.as_mut().unwrap().keyboard.resume();
     ui.catch_at = None;
     ui.poll_keyboard_keys().unwrap();
@@ -25517,7 +25540,7 @@ fn keys_vibeconsole_types_get_past_the_keys_picked_on_the_keyboard() {
     assert_eq!(typed(&ui, K::KEY_0).len(), sent + 1);
     let shift_up = (vibeconsole_core::key::Key::KEY_LEFTSHIFT, false);
     ui.poll_keyboard_keys().unwrap();
-    assert!(ui.wanted_run && ui.picked.borrow().caught.is_none());
+    assert!(ui.modes.wanted_run && ui.picked.borrow().caught.is_none());
     assert_eq!(
         typed(&ui, K::KEY_0).last(),
         Some(&true),
@@ -25556,7 +25579,7 @@ fn button_devices_wait_for_release_and_are_given_back_on_pause_unplug_and_remova
             .is_empty()
     );
     ui.approved_buttons = config.button_devices;
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     let plugged = std::rc::Rc::new(std::cell::Cell::new(true));
     let connected = std::rc::Rc::clone(&plugged);
     let opening = pad.clone();
@@ -25595,7 +25618,7 @@ fn button_devices_wait_for_release_and_are_given_back_on_pause_unplug_and_remova
     plugged.set(false);
     pad.unplug();
     poll(&mut ui);
-    assert!(ui.wanted_run && ui.button_devices.is_empty());
+    assert!(ui.modes.wanted_run && ui.button_devices.is_empty());
     assert_eq!(pad.transitions(), [true, false, true, false]);
 
     let replug = Fixture::new("Test numpad", "usb3", "event2", false);
@@ -25679,7 +25702,7 @@ fn tell_agent_waits_for_focus_review_and_never_replays_a_release() {
         tell
     );
     ui.dictation.fake_running(|| Ok(true));
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.run_mappings = ui.context_mappings(&config.mappings);
     ui.reload_keyboard().unwrap();
     ui.script = Some(Play {
@@ -25689,13 +25712,14 @@ fn tell_agent_waits_for_focus_review_and_never_replays_a_release() {
     let press = Event::Press(pad);
     let release = Event::Release(pad, crate::ReleaseType::NoteOff);
 
-    ui.agent_states
+    ui.agents
+        .states
         .push((agent.clone(), "test".into(), AgentState::NeedsInput));
     ui.handle_events(vec![press.clone()]).unwrap();
     assert!(ui.notice.contains("use Answer mode"));
     assert!(ui.output.as_ref().unwrap().recorded.is_empty());
     ui.handle_events(vec![release.clone()]).unwrap();
-    ui.agent_states.clear();
+    ui.agents.states.clear();
 
     for (id, key, reply) in [
         (0, K::KEY_ENTER, b"sHello ${SELECTION}".as_slice()),
@@ -25810,9 +25834,9 @@ fn hold_to_talk_holds_flows_shortcut_until_release_or_pause() {
         panic!("Hold to talk runs no action: {action:?}")
     });
     ui.dictation.fake_running(|| Ok(true));
-    ui.context_verified = true;
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.context_verified = true;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     let start = |ui: &mut Terminal| {
         ui.run_mappings = ui.context_mappings(&mappings::load_config(&path).unwrap().mappings);
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
@@ -25862,8 +25886,8 @@ fn hold_to_talk_holds_flows_shortcut_until_release_or_pause() {
     assert_eq!(recorded(&ui), after_pause);
 
     // VibeConsole's own window in front: a modifier-only shortcut never reaches it, said.
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     ui.own_focus = Some(true);
     start(&mut ui);
     ui.handle_events(vec![press.clone(), release.clone()])
@@ -25878,8 +25902,8 @@ fn hold_to_talk_holds_flows_shortcut_until_release_or_pause() {
 
     // Flow not running: refused, nothing held, Flow not started.
     ui.dictation.fake_running(|| Ok(false));
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     start(&mut ui);
     ui.handle_events(vec![press, release]).unwrap();
     assert!(recorded(&ui).is_empty());
@@ -25894,12 +25918,12 @@ fn hold_to_talk_holds_flows_shortcut_until_release_or_pause() {
 #[test]
 fn answer_mode_reports_waiting_herdr_agents_as_unavailable() {
     let (dir, mut ui, _ran, _) = configure_session("answer-herdr");
-    ui.agent_states = vec![(
+    ui.agents.states = vec![(
         "herdr-claude".into(),
         "claude".into(),
         AgentState::NeedsDecision,
     )];
-    ui.agent_places = vec![(mappings::Host::Herdr, None)];
+    ui.agents.places = vec![(mappings::Host::Herdr, None)];
     ui.script = Some(Play::default());
     ui.answer_next().unwrap();
     assert!(ui.notice.contains("unavailable on herdr"), "{}", ui.notice);
@@ -25914,7 +25938,7 @@ fn answer_mode_reports_waiting_herdr_agents_as_unavailable() {
 #[test]
 fn answer_mode_names_agents_waiting_where_it_cant_answer() {
     let (dir, mut ui, _ran, _) = configure_session("answer-elsewhere");
-    ui.agent_states = vec![
+    ui.agents.states = vec![
         ("codex".into(), "codex".into(), AgentState::NeedsInput),
         (
             "herdr-claude".into(),
@@ -25928,7 +25952,7 @@ fn answer_mode_names_agents_waiting_where_it_cant_answer() {
             AgentState::NeedsInput,
         ),
     ];
-    ui.agent_places = vec![
+    ui.agents.places = vec![
         (mappings::Host::AppServer, None),
         (mappings::Host::Herdr, None),
         (mappings::Host::AppServer, None),
@@ -25943,7 +25967,7 @@ fn answer_mode_names_agents_waiting_where_it_cant_answer() {
     );
     assert!(ui.answer.is_none());
     assert!(ui.script.as_ref().unwrap().ran.is_empty());
-    for (_, _, state) in &mut ui.agent_states {
+    for (_, _, state) in &mut ui.agents.states {
         *state = AgentState::Idle;
     }
     ui.answer_next().unwrap();
@@ -25971,10 +25995,11 @@ fn orca_answer_mode_targets_the_exact_local_pane_and_holds_when_focus_is_unknown
                 "agents":[{"agentType":"claude","paneKey":"tab0:pane2","state":"permission","hasLivePty":true}]}]}}"#)
             .unwrap();
     assert_eq!(live[0].state, AgentState::NeedsDecision);
-    ui.orca_places
+    ui.agents
+        .orca_places
         .insert("orca-claude".into(), OrcaPlace::Live(live[0].clone(), None));
-    ui.agent_states = vec![("orca-claude".into(), "".into(), live[0].state)];
-    ui.agent_places = vec![(mappings::Host::Orca, None)];
+    ui.agents.states = vec![("orca-claude".into(), "".into(), live[0].state)];
+    ui.agents.places = vec![(mappings::Host::Orca, None)];
     let list = r#"{"ok":true,"result":{"terminals":[
             {"agentIdentity":"claude","worktreePath":"/workspace with spaces","tabId":"tab0","leafId":"pane1","executionHostId":"local","handle":"wrong-pane"},
             {"agentIdentity":"claude","worktreePath":"/workspace with spaces","tabId":"tab0","leafId":"pane2","executionHostId":"remote","handle":"wrong-host"},
@@ -26063,7 +26088,8 @@ fn orca_answer_mode_targets_the_exact_local_pane_and_holds_when_focus_is_unknown
 
     let mut replacement = live[0].clone();
     replacement.pane = "tab0:replacement".into();
-    ui.orca_places
+    ui.agents
+        .orca_places
         .insert("orca-claude".into(), OrcaPlace::Live(replacement, None));
     ui.tick().unwrap();
     assert!(ui.answer.is_none(), "a changed pane must exit answer mode");
@@ -26118,8 +26144,8 @@ fn answer_mode_sends_keys_to_the_waiting_tmux_agent() {
 
     // A decision before input; of two decisions, the longer wait.
     let folder = Some(dir.to_string_lossy().into_owned());
-    ui.agent_places = vec![(mappings::Host::Tmux, folder); 3];
-    ui.agent_states = vec![
+    ui.agents.places = vec![(mappings::Host::Tmux, folder); 3];
+    ui.agents.states = vec![
         ("asker".into(), "w1".into(), AgentState::NeedsInput),
         ("newer".into(), "w2".into(), AgentState::NeedsDecision),
         ("older".into(), "w3".into(), AgentState::NeedsDecision),
@@ -26130,7 +26156,7 @@ fn answer_mode_sends_keys_to_the_waiting_tmux_agent() {
         ("newer", AgentState::NeedsDecision, 10),
         ("older", AgentState::NeedsDecision, 60),
     ] {
-        ui.agent_since.insert(name.into(), (state, ago(wait)));
+        ui.agents.since.insert(name.into(), (state, ago(wait)));
     }
     ui.script = Some(Play {
         tmux_windows: "@1\tw1\n@2\tw2\n@3\tw3\n",
@@ -26212,11 +26238,11 @@ fn answer_mode_sends_keys_to_the_waiting_tmux_agent() {
     ui.script.as_mut().unwrap().tmux_clients = "/dev/pts/3\n";
 
     // newer has its answer: on to one still waiting; once none waits, back to normal.
-    ui.agent_states[1].2 = AgentState::Thinking;
+    ui.agents.states[1].2 = AgentState::Thinking;
     ui.tick().unwrap();
     assert!(ui.notice.starts_with("Answering older"), "{}", ui.notice);
-    ui.agent_states[0].2 = AgentState::Idle;
-    ui.agent_states[2].2 = AgentState::Finished;
+    ui.agents.states[0].2 = AgentState::Idle;
+    ui.agents.states[2].2 = AgentState::Finished;
     ui.tick().unwrap();
     assert_eq!(ui.notice, "No agent waits any more: the controller is back");
     let sent = ran(&ui).len();
@@ -26229,7 +26255,7 @@ fn answer_mode_sends_keys_to_the_waiting_tmux_agent() {
     );
 
     // B held one second leaves without answering (no Escape); so does a pause.
-    ui.agent_states[0].2 = AgentState::NeedsInput;
+    ui.agents.states[0].2 = AgentState::NeedsInput;
     tap(&mut ui, y);
     assert!(
         ui.notice.starts_with("Answering asker (needs input)"),
@@ -26282,8 +26308,8 @@ fn answer_keys_go_to_the_agents_own_pane_in_a_split_window() {
     };
     let ran = |ui: &Terminal| ui.script.as_ref().unwrap().ran.clone();
     let folder = Some(dir.to_string_lossy().into_owned());
-    ui.agent_places = vec![(mappings::Host::Tmux, folder)];
-    ui.agent_states = vec![("claude".into(), "w1".into(), AgentState::NeedsInput)];
+    ui.agents.places = vec![(mappings::Host::Tmux, folder)];
+    ui.agents.states = vec![("claude".into(), "w1".into(), AgentState::NeedsInput)];
     let list = "tmux list-windows -t =vibe -F #{window_id}\t#{window_name}";
     let panes = "tmux list-panes -t @4 -F #{pane_id}";
     let kept = dir.join("run/pane-claude");
@@ -26422,10 +26448,10 @@ fn hold_to_talk_with_handy_toggles_its_recording_and_cancels_on_pause() {
         panic!("Hold to talk runs no action: {action:?}")
     });
     ui.handy_running = || Ok(true);
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     let start = |ui: &mut Terminal| {
-        ui.wanted_run = true;
-        ui.suspended = false;
+        ui.modes.wanted_run = true;
+        ui.modes.suspended = false;
         ui.run_mappings = ui.context_mappings(&mappings::load_config(&path).unwrap().mappings);
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
         ui.reload_keyboard().unwrap();
@@ -26511,7 +26537,7 @@ fn hold_to_talk_with_handy_toggles_its_recording_and_cancels_on_pause() {
     // v7.9 ticket 265: a hung Handy is stopped at the limit: the press says so naming the
     // stage and to check Handy's indicator (review of 265: the late toggle may have reached
     // it), records nothing, and the session goes on handling events.
-    ui.context_verified = true; // the program confirmed again after the reconnect
+    ui.modes.context_verified = true; // the program confirmed again after the reconnect
     start(&mut ui);
     ui.script.as_mut().unwrap().handy_hangs = true;
     let asked = Instant::now();
@@ -26658,8 +26684,8 @@ fn hold_to_talk_with_vocalinux_starts_and_stops_it_over_d_bus() {
     assert_eq!(ran(&ui)[3..], [probe, start.as_str(), stop.as_str()]);
 
     // External Activation off: the hint, naming the stage; only the probe ran.
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
     ui.reload_keyboard().unwrap();
     ui.script.as_mut().unwrap().vocalinux_owner = None;
@@ -26797,7 +26823,10 @@ fn only_the_selected_dictation_app_is_started_repaired_or_driven() {
                     "{case}: {step}: {}",
                     ui.notice
                 );
-                assert!(ui.wanted_run && !ui.suspended, "{case}: {step} paused");
+                assert!(
+                    ui.modes.wanted_run && !ui.modes.suspended,
+                    "{case}: {step} paused"
+                );
             };
             // What the repair asked for, once it has ended and output is back.
             let settle = |ui: &mut Terminal| {
@@ -26809,8 +26838,8 @@ fn only_the_selected_dictation_app_is_started_repaired_or_driven() {
                 }
                 let asked = ran.try_iter().collect::<Vec<_>>();
                 ui.dictation.take_resume();
-                ui.wanted_run = true;
-                ui.suspended = false;
+                ui.modes.wanted_run = true;
+                ui.modes.suspended = false;
                 let mut output = crate::keyboard::Output::recording(&[]).unwrap();
                 output.keyboard.resume();
                 ui.output = Some(output);
@@ -26858,9 +26887,9 @@ fn only_the_selected_dictation_app_is_started_repaired_or_driven() {
             ui.dictation
                 .mark(Some("Flow can't hear VibeConsole's keyboard"));
             ui.read_problems();
-            let offered = (ui.problems.iter()).any(|p| p.fix == crate::runtime::Fix::Flow);
+            let offered = (ui.pages.problems.iter()).any(|p| p.fix == crate::runtime::Fix::Flow);
             assert_eq!(offered, selected, "{case}");
-            ui.view = Some(config.clone());
+            ui.pages.view = Some(config.clone());
             let pane = (ui.tab_panes(7, 120, usize::MAX).into_iter())
                 .flat_map(|(_, rows)| rows)
                 .flat_map(|(lines, _)| lines)
@@ -26922,7 +26951,7 @@ fn an_automatic_flow_repair_is_dropped_once_another_app_is_selected() {
     ui.at_menu = true;
     ui.tick().unwrap();
     assert!(!ui.dictation.repair_due() && !ui.dictation.pending());
-    assert!(ui.wanted_run && !ui.suspended);
+    assert!(ui.modes.wanted_run && !ui.modes.suspended);
     assert!(ran.try_recv().is_err(), "no Flow work started");
     drop(ui);
     std::fs::remove_dir_all(dir).unwrap();
@@ -26994,7 +27023,7 @@ fn a_dictation_app_changed_outside_never_drives_both() {
         "{}",
         ui.notice
     );
-    assert!(!ui.dictation.pending() && ui.wanted_run);
+    assert!(!ui.dictation.pending() && ui.modes.wanted_run);
     assert!(ran.try_recv().is_err(), "no Flow work started");
     drop(ui);
     std::fs::remove_dir_all(dir).unwrap();
@@ -27220,7 +27249,11 @@ fn a_shortcut_the_desktop_didnt_approve_for_flow_is_warned_about_until_they_matc
         ui.read_problems();
         ui.dictation.wait_shortcuts();
         ui.read_problems();
-        let found = ui.problems.iter().find(|p| p.stage == "Flow shortcut");
+        let found = ui
+            .pages
+            .problems
+            .iter()
+            .find(|p| p.stage == "Flow shortcut");
         found.map(|p| match &p.fix {
             crate::runtime::Fix::Show(fix) => format!("{} / {fix}", p.message),
             _ => panic!("a fix that does something"),
@@ -27408,7 +27441,11 @@ fn a_saved_flow_shortcut_the_desktop_cant_bind_loads_with_guidance() {
         ui.read_problems();
         ui.dictation.wait_shortcuts();
         ui.read_problems();
-        let found = ui.problems.iter().find(|p| p.stage == "Flow shortcut");
+        let found = ui
+            .pages
+            .problems
+            .iter()
+            .find(|p| p.stage == "Flow shortcut");
         found.map(|p| p.message.clone())
     };
     ui.dictation.fake_shortcuts(|_| portal(&[]));
@@ -27440,7 +27477,7 @@ fn a_saved_flow_shortcut_the_desktop_cant_bind_loads_with_guidance() {
     });
     for _ in 0..2 {
         ui.read_problems();
-        assert!(ui.problems.iter().all(|p| p.stage != "Flow shortcut"));
+        assert!(ui.pages.problems.iter().all(|p| p.stage != "Flow shortcut"));
     }
     HUNG.store(false, std::sync::atomic::Ordering::Relaxed);
     assert!(listed(&mut ui).is_some());
@@ -27559,7 +27596,7 @@ fn the_view_and_menu_combo_pauses_resumes_and_panics() {
     ui.handle_events(vec![Event::Press(shift)]).unwrap();
     assert!(held(&ui), "Shift is held");
     ui.combo_toggle().unwrap();
-    assert!(!ui.wanted_run && !held(&ui), "paused, Shift let go");
+    assert!(!ui.modes.wanted_run && !held(&ui), "paused, Shift let go");
     assert!(
         ui.run_state().starts_with("paused: View + Menu"),
         "{}",
@@ -27572,7 +27609,12 @@ fn the_view_and_menu_combo_pauses_resumes_and_panics() {
     // Paused: the combo still works, and resumes on the main screen.
     ui.combo_toggle().unwrap();
     ui.tick().unwrap();
-    assert!(ui.wanted_run && !ui.suspended, "{} {}", ui.notice, ui.error);
+    assert!(
+        ui.modes.wanted_run && !ui.modes.suspended,
+        "{} {}",
+        ui.notice,
+        ui.error
+    );
     assert_eq!(ui.notice, "Running again (View + Menu)");
     // Away from the main screen it waits; a second tap cancels it.
     ui.combo_toggle().unwrap();
@@ -27586,15 +27628,15 @@ fn the_view_and_menu_combo_pauses_resumes_and_panics() {
     ui.combo_toggle().unwrap();
     ui.at_menu = true;
     ui.tick().unwrap();
-    assert!(!ui.wanted_run, "cancelled: {}", ui.notice);
+    assert!(!ui.modes.wanted_run, "cancelled: {}", ui.notice);
     // Panic, from running: Shift let go, paused, a pending resume dropped.
     ui.combo_toggle().unwrap();
     ui.tick().unwrap();
-    assert!(ui.wanted_run);
+    assert!(ui.modes.wanted_run);
     ui.handle_events(vec![Event::Press(shift)]).unwrap();
     assert!(held(&ui));
     ui.combo_panic().unwrap();
-    assert!(!ui.wanted_run && !held(&ui));
+    assert!(!ui.modes.wanted_run && !held(&ui));
     assert!(
         ui.notice.starts_with("Panic: every key released"),
         "{}",
@@ -27606,11 +27648,11 @@ fn the_view_and_menu_combo_pauses_resumes_and_panics() {
         ui.run_state()
     );
     // On Detect, nothing.
-    ui.modes.set_detecting(true);
+    ui.modes.enter(&RunMode::Detecting, true);
     ui.combo_toggle().unwrap();
-    ui.modes.set_detecting(false);
+    ui.modes.enter(&RunMode::Running, true);
     ui.tick().unwrap();
-    assert!(!ui.wanted_run);
+    assert!(!ui.modes.wanted_run);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -27723,7 +27765,7 @@ fn combo_resumes_xbox_only(terminal_run: bool) {
     left.context = mappings::Context::xbox(1, 1);
     config.mappings.push(left);
     mappings::save_config(&path, &config).unwrap();
-    ui.context_verified = false; // the Akai answers, but no program is verified
+    ui.modes.context_verified = false; // the Akai answers, but no program is verified
     ui.feedback_allowed = false;
     ui.at_menu = true;
     stand_in(&mut ui);
@@ -27734,10 +27776,10 @@ fn combo_resumes_xbox_only(terminal_run: bool) {
         }
     };
     combo(&mut ui);
-    assert!(!ui.wanted_run, "paused: {}", ui.notice);
+    assert!(!ui.modes.wanted_run, "paused: {}", ui.notice);
     combo(&mut ui);
-    assert!(ui.wanted_run, "resumed");
-    assert!(!ui.suspended && ui.error.is_empty(), "{}", ui.error);
+    assert!(ui.modes.wanted_run, "resumed");
+    assert!(!ui.modes.suspended && ui.error.is_empty(), "{}", ui.error);
     assert!(
         ui.notice
             .starts_with("Running again (View + Menu) No verified MIDI program"),
@@ -27807,7 +27849,7 @@ fn open_vibeconsole_runs_only_from_the_login_service() {
 fn a_shift_hold_fires_on_every_screen_while_another_app_is_focused() {
     let (dir, mut ui, _ran, [.., shift]) = configure_session("shift-everywhere");
     let path = dir.join("mappings.tsv");
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.at_menu = true;
     let mut steps = Vec::from(hold(shift)); // Live
     steps.push(Step::Key(Key::Character(b'3'))); // 3 Agents: not a transition
@@ -27851,7 +27893,7 @@ fn hold(control: Control) -> [Step; 2] {
 fn own_terminal_focus_holds_back_shift_alone_and_releases_it() {
     let (dir, mut ui, _ran, [_, down, _, shift]) = configure_session("own-focus");
     let path = dir.join("mappings.tsv");
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.at_menu = true;
     let own = ui.own_title.clone();
     let downs = |ui: &Terminal| {
@@ -27902,7 +27944,7 @@ fn own_terminal_focus_holds_back_shift_alone_and_releases_it() {
     assert_eq!(shifts(&ui), 3, "Live, focus unknown");
     ui.read_view(None); // Live's controller map
     ui.script = Some(Play::default());
-    let titles = (ui.live_panes(200, usize::MAX).into_iter())
+    let titles = (ui.tab_panes(0, 200, usize::MAX).into_iter())
         .map(|(title, _)| title)
         .collect::<Vec<_>>();
     ui.script = None;
@@ -28212,7 +28254,7 @@ fn a_switched_on_unavailable_light_is_a_system_problem() {
     let calls = Arc::new(Mutex::new(Vec::<String>::new()));
     let log = calls.clone();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
-    ui.mouse = Some(crate::keyboard::MouseWorker::start(move || {
+    ui.lights.mouse = Some(crate::keyboard::MouseWorker::start(move || {
         let log = log.clone();
         Box::new(move |args: &[&str]| {
             log.lock().unwrap().push(args.join(" "));
@@ -28221,18 +28263,19 @@ fn a_switched_on_unavailable_light_is_a_system_problem() {
     }));
     let mut patterns = crate::status::DevicePatterns::default();
     patterns.rgb_devices[3].on = true;
-    ui.device_lights = Some(patterns.clone());
-    ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
+    ui.lights.devices = Some(patterns.clone());
+    ui.agents.states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
-    ui.suspended = false;
+    ui.modes.suspended = false;
     ui.show_rgb();
-    until(|| ui.mouse.as_ref().unwrap().unavailable());
-    let mouse =
-        |ui: &Terminal| (ui.problems.iter()).any(|p| p.stage == "Mouse light (Logitech G502)");
+    until(|| ui.lights.mouse.as_ref().unwrap().unavailable());
+    let mouse = |ui: &Terminal| {
+        (ui.pages.problems.iter()).any(|p| p.stage == "Mouse light (Logitech G502)")
+    };
     ui.read_problems();
-    assert!(mouse(&ui), "{:?}", ui.problems);
+    assert!(mouse(&ui), "{:?}", ui.pages.problems);
     patterns.rgb_devices[3].on = false;
-    ui.device_lights = Some(patterns);
+    ui.lights.devices = Some(patterns);
     ui.read_problems();
     assert!(!mouse(&ui), "switched off: no problem");
     drop(ui);
@@ -28255,7 +28298,7 @@ fn g502_logo_never_holds_up_the_screen_and_sends_only_the_latest() {
     mappings::save(&path, &[]).unwrap();
     let calls = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut ui = Terminal::open_mode(&path, true).unwrap();
-    ui.mouse = Some(crate::keyboard::MouseWorker::start(fake_logirgb(
+    ui.lights.mouse = Some(crate::keyboard::MouseWorker::start(fake_logirgb(
         &calls,
         Duration::from_millis(300),
     )));
@@ -28269,10 +28312,10 @@ fn g502_logo_never_holds_up_the_screen_and_sends_only_the_latest() {
         Rgb::Static([0, 0, 4]), // finished
     ];
     patterns.rgb_devices[3].own = Some(own);
-    ui.device_lights = Some(patterns);
+    ui.lights.devices = Some(patterns);
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
-    ui.suspended = false;
-    ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
+    ui.modes.suspended = false;
+    ui.agents.states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
     let pass = |ui: &mut Terminal| {
         let at = Instant::now();
         ui.show_rgb();
@@ -28281,7 +28324,7 @@ fn g502_logo_never_holds_up_the_screen_and_sends_only_the_latest() {
     assert!(pass(&mut ui) < Duration::from_millis(50));
     until(|| calls.lock().unwrap().len() == 1); // the open; the set now takes 300 ms
     for state in [AgentState::Thinking, AgentState::Finished] {
-        ui.agent_states[0].2 = state;
+        ui.agents.states[0].2 = state;
         assert!(pass(&mut ui) < Duration::from_millis(50), "{state}");
     }
     until(|| calls.lock().unwrap().len() == 3);
@@ -28294,7 +28337,7 @@ fn g502_logo_never_holds_up_the_screen_and_sends_only_the_latest() {
         ],
         "thinking came and went while a change was pending: never sent"
     );
-    ui.agent_states[0].2 = AgentState::NeedsDecision;
+    ui.agents.states[0].2 = AgentState::NeedsDecision;
     ui.show_rgb();
     drop(ui); // quit while that change is pending
     let calls = calls.lock().unwrap();
@@ -28540,26 +28583,26 @@ fn test_the_lights_runs_each_state_ten_seconds_and_esc_stops_it() {
 fn live_names_what_holds_the_lights() {
     let (dir, mut ui, _ran, _) = configure_session("light-holder");
     let title = |ui: &Terminal| {
-        (ui.live_panes(240, 0).into_iter())
+        (ui.tab_panes(0, 240, 0).into_iter())
             .map(|(title, _)| title)
             .find(|t| t.starts_with("Agents"))
             .unwrap()
     };
-    ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Idle)];
-    *ui.lights.sessions_mut() = vec![("/home/me/other".into(), AgentState::Finished, 0)];
+    ui.agents.states = vec![("claude".into(), "claude".into(), AgentState::Idle)];
+    ui.lights.sessions = vec![("/home/me/other".into(), AgentState::Finished, 0)];
     assert!(
         title(&ui).ends_with("Lights: finished · session /home/me/other"),
         "{}",
         title(&ui)
     );
-    ui.agent_states[0].2 = AgentState::Thinking; // thinking is more urgent than finished
+    ui.agents.states[0].2 = AgentState::Thinking; // thinking is more urgent than finished
     assert!(
         title(&ui).ends_with("Lights: thinking · agent claude"),
         "{}",
         title(&ui)
     );
-    ui.agent_states[0].2 = AgentState::Idle;
-    ui.lights.sessions_mut()[0].1 = AgentState::Idle;
+    ui.agents.states[0].2 = AgentState::Idle;
+    ui.lights.sessions[0].1 = AgentState::Idle;
     assert!(
         title(&ui).ends_with("Lights: resting (every agent and session idle)"),
         "{}",
@@ -28580,31 +28623,39 @@ fn failed_xbox_and_m_lights_show_in_system() {
     std::fs::create_dir_all(&gip).unwrap();
     std::fs::write(gip.join("mode"), "3\n").unwrap();
     std::fs::write(gip.join("brightness"), "20\n").unwrap();
-    ui.button_light = Some(crate::gamepad::ButtonLight::open(&dir.join("leds")).unwrap());
+    ui.lights.button_light = Some(crate::gamepad::ButtonLight::open(&dir.join("leds")).unwrap());
     let mut patterns = crate::status::DevicePatterns::default();
     patterns.on[1] = true;
     patterns.keyboard_on = true;
     patterns.keyboard_leds = [false, false, false, true];
-    ui.device_lights = Some(patterns.clone());
+    ui.lights.devices = Some(patterns.clone());
     std::fs::remove_dir_all(&gip).unwrap(); // unplugged: the write fails
     ui.show_button_light_at(0);
-    assert!(ui.button_light.is_none(), "given up");
+    assert!(ui.lights.button_light.is_none(), "given up");
     // The M light as LockLights reports it when its driver file is missing.
     let said = ["M light: unavailable: OpenRazer's razerkbd driver isn't loaded".to_owned()];
-    assert!(macro_missing([false, false, false, true], &said));
+    assert!(vibeconsole_core::session::lights::macro_missing(
+        [false, false, false, true],
+        &said
+    ));
     assert!(
-        !macro_missing([true, false, false, false], &said),
+        !vibeconsole_core::session::lights::macro_missing([true, false, false, false], &said),
         "not chosen"
     );
-    ui.macro_missing = macro_missing(patterns.keyboard_leds, &said);
+    ui.lights.macro_missing =
+        vibeconsole_core::session::lights::macro_missing(patterns.keyboard_leds, &said);
     ui.read_problems();
-    let named =
-        |ui: &Terminal, label: &str| ui.problems.iter().any(|p| p.message.starts_with(label));
-    assert!(named(&ui, "Xbox button light"), "{:?}", ui.problems);
-    assert!(named(&ui, "Keyboard M light"), "{:?}", ui.problems);
+    let named = |ui: &Terminal, label: &str| {
+        ui.pages
+            .problems
+            .iter()
+            .any(|p| p.message.starts_with(label))
+    };
+    assert!(named(&ui, "Xbox button light"), "{:?}", ui.pages.problems);
+    assert!(named(&ui, "Keyboard M light"), "{:?}", ui.pages.problems);
     patterns.on[1] = false;
     patterns.keyboard_leds = [false; 4];
-    ui.device_lights = Some(patterns);
+    ui.lights.devices = Some(patterns);
     ui.show_button_light_at(10);
     ui.read_problems();
     assert!(!named(&ui, "Xbox button light") && !named(&ui, "Keyboard M light"));
@@ -28710,7 +28761,7 @@ fn test_the_lights_shows_over_the_agents_and_gives_the_lights_back() {
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
-    ui.rgb =
+    ui.lights.rgb =
         Some(crate::keyboard::RgbKeyboards::open(&dir.join("razerkbd"), Rgb::SPECTRUM).unwrap());
     let (red, orange, blue, green, white) = (
         [255, 0, 0],
@@ -28729,10 +28780,10 @@ fn test_the_lights_shows_over_the_agents_and_gives_the_lights_back() {
     }
     patterns.rgb_shared.states = [red, orange, blue, green].map(Rgb::Static);
     patterns.rgb_shared.rest = Rgb::Static(white);
-    ui.device_lights = Some(patterns);
-    ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Thinking)];
+    ui.lights.devices = Some(patterns);
+    ui.agents.states = vec![("claude".into(), "claude".into(), AgentState::Thinking)];
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
-    ui.suspended = false;
+    ui.modes.suspended = false;
     ui.show_rgb();
     assert_eq!(shown(), blue, "the agent: thinking");
     clear();
@@ -28741,7 +28792,7 @@ fn test_the_lights_shows_over_the_agents_and_gives_the_lights_back() {
         .unwrap();
     assert_eq!(shown(), red, "the test step, at once");
     clear();
-    ui.agent_states[0].2 = AgentState::NeedsInput;
+    ui.agents.states[0].2 = AgentState::NeedsInput;
     ui.show_rgb();
     assert!(
         shown().is_empty(),
@@ -28751,7 +28802,7 @@ fn test_the_lights_shows_over_the_agents_and_gives_the_lights_back() {
     assert_eq!(shown(), white, "idle: the resting effect");
     ui.light_test(None).unwrap();
     assert_eq!(shown(), orange, "ended: the agent's own needs input shows");
-    ui.agent_states[0].2 = AgentState::Idle;
+    ui.agents.states[0].2 = AgentState::Idle;
     ui.show_rgb();
     ui.light_test(Some(AgentState::Thinking)).unwrap().unwrap();
     assert_eq!(shown(), blue);
@@ -28768,11 +28819,11 @@ fn test_the_lights_shows_over_the_agents_and_gives_the_lights_back() {
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
-    ui.lights.set_agents(Some(vec![
+    ui.lights.agents = Some(vec![
         mappings::Agent::new("claude", "claude", "claude").unwrap(),
-    ]));
-    ui.device_lights.as_mut().unwrap().on[0] = true;
-    ui.context_verified = false;
+    ]);
+    ui.lights.devices.as_mut().unwrap().on[0] = true;
+    ui.modes.context_verified = false;
     let notes = ui
         .light_test(Some(AgentState::NeedsInput))
         .unwrap()
@@ -29116,27 +29167,27 @@ fn a_changed_resting_effect_shows_at_once_while_paused() {
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
-    ui.rgb = Some(RgbKeyboards::open(&dir.join("razerkbd"), Rgb::SPECTRUM).unwrap());
+    ui.lights.rgb = Some(RgbKeyboards::open(&dir.join("razerkbd"), Rgb::SPECTRUM).unwrap());
     let acc = dir.join("acc");
-    ui.accessories[0] =
+    ui.lights.accessories[0] =
         Some(RgbKeyboards::open_accessory(&acc, Rgb::SPECTRUM, "Speakers RGB", "Nommo").unwrap());
-    ui.accessories[1] =
+    ui.lights.accessories[1] =
         Some(RgbKeyboards::open_accessory(&acc, Rgb::SPECTRUM, "Mousepad RGB", "Firefly").unwrap());
     let mut patterns = crate::status::DevicePatterns::default();
     for d in &mut patterns.rgb_devices[..3] {
         d.on = true;
     }
     patterns.rgb_in_step = false;
-    ui.device_lights = Some(patterns.clone());
+    ui.lights.devices = Some(patterns.clone());
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
-    ui.suspended = false;
+    ui.modes.suspended = false;
     ui.show_rgb_at(Instant::now()); // running, idle: spectrum rests on all three
     ui.pause_by(Opener::Enter).unwrap();
-    assert!(ui.suspended);
+    assert!(ui.modes.suspended);
     assert_eq!(breaths(), [Vec::<u8>::new(), Vec::new(), Vec::new()]);
     // Changed in Status light patterns while paused: Breath · Blue.
     patterns.rgb_shared.rest = Rgb::Breath([0, 0, 255], Default::default());
-    ui.device_lights = Some(patterns);
+    ui.lights.devices = Some(patterns);
     ui.show_rgb_at(Instant::now());
     let blue = vec![0u8, 0, 255];
     assert_eq!(
@@ -29188,13 +29239,13 @@ fn rgb_in_step_writes_one_frame_to_every_device_and_stops_on_pause() {
     mappings::save(&path, &[]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     use crate::keyboard::RgbKeyboards;
-    ui.rgb = Some(RgbKeyboards::open(&dir.join("razerkbd"), Rgb::SPECTRUM).unwrap());
+    ui.lights.rgb = Some(RgbKeyboards::open(&dir.join("razerkbd"), Rgb::SPECTRUM).unwrap());
     let acc = dir.join("acc");
-    ui.accessories[0] =
+    ui.lights.accessories[0] =
         Some(RgbKeyboards::open_accessory(&acc, Rgb::SPECTRUM, "Speakers RGB", "Nommo").unwrap());
-    ui.accessories[1] =
+    ui.lights.accessories[1] =
         Some(RgbKeyboards::open_accessory(&acc, Rgb::SPECTRUM, "Mousepad RGB", "Firefly").unwrap());
-    ui.mouse = Some(crate::keyboard::MouseWorker::start(run));
+    ui.lights.mouse = Some(crate::keyboard::MouseWorker::start(run));
     let mut patterns = crate::status::DevicePatterns::default();
     for d in &mut patterns.rgb_devices {
         d.on = true;
@@ -29208,10 +29259,10 @@ fn rgb_in_step_writes_one_frame_to_every_device_and_stops_on_pause() {
         },
     );
     patterns.rgb_shared.states[2] = thinking;
-    ui.device_lights = Some(patterns);
-    ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Thinking)];
+    ui.lights.devices = Some(patterns);
+    ui.agents.states = vec![("claude".into(), "claude".into(), AgentState::Thinking)];
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
-    ui.suspended = false;
+    ui.modes.suspended = false;
     let start = Instant::now();
     let at = |ms: u64| start + Duration::from_millis(ms);
     ui.show_rgb_at(at(0));
@@ -29225,8 +29276,8 @@ fn rgb_in_step_writes_one_frame_to_every_device_and_stops_on_pause() {
         assert!(breath.is_empty(), "no firmware breath: {d:?}");
     }
     // v7.7 ticket 239: the cycle counts from when the mouse's set returned.
-    until(|| ui.mouse.as_ref().unwrap().shown_since().is_some());
-    let mouse = ui.mouse.as_ref().unwrap().shown_since().unwrap();
+    until(|| ui.lights.mouse.as_ref().unwrap().shown_since().is_some());
+    let mouse = ui.lights.mouse.as_ref().unwrap().shown_since().unwrap();
     let at = |ms: u64| mouse + Duration::from_millis(ms);
     ui.show_rgb_at(at(500));
     let quarter = crate::status::rgb_frame(thinking, 500, 4000).unwrap();
@@ -29283,11 +29334,11 @@ fn the_in_step_cycle_starts_when_the_mouse_confirms() {
         mappings::save(&path, &[]).unwrap();
         let calls = Arc::new(Mutex::new(Vec::<String>::new()));
         let mut ui = Terminal::open_mode(&path, true).unwrap();
-        ui.rgb = Some(
+        ui.lights.rgb = Some(
             crate::keyboard::RgbKeyboards::open(&dir.join("razerkbd"), Rgb::SPECTRUM).unwrap(),
         );
         let fake = fake_logirgb(&calls, Duration::from_millis(delay));
-        ui.mouse = Some(crate::keyboard::MouseWorker::start(fake));
+        ui.lights.mouse = Some(crate::keyboard::MouseWorker::start(fake));
         let mut patterns = crate::status::DevicePatterns {
             keyboard_on: false, // no real lock-key LED in a test
             ..crate::status::DevicePatterns::default()
@@ -29302,17 +29353,17 @@ fn the_in_step_cycle_starts_when_the_mouse_confirms() {
         };
         let thinking = Rgb::Breath([0, 0, 255], period);
         patterns.rgb_shared.states[2] = thinking;
-        ui.device_lights = Some(patterns);
-        ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Thinking)];
+        ui.lights.devices = Some(patterns);
+        ui.agents.states = vec![("claude".into(), "claude".into(), AgentState::Thinking)];
         ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
-        ui.suspended = false;
+        ui.modes.suspended = false;
         let start = Instant::now();
         ui.show_rgb_at(start);
         ui.show_rgb_at(start + Duration::from_millis(200)); // before the mouse answers
         assert_eq!(frame(), [0, 0, 0], "{delay} ms: the first frame holds");
         if delay == 300 {
-            until(|| ui.mouse.as_ref().unwrap().shown_since().is_some());
-            let mouse = ui.mouse.as_ref().unwrap().shown_since().unwrap();
+            until(|| ui.lights.mouse.as_ref().unwrap().shown_since().is_some());
+            let mouse = ui.lights.mouse.as_ref().unwrap().shown_since().unwrap();
             assert!(mouse >= start + Duration::from_millis(300));
             ui.show_rgb_at(mouse + Duration::from_millis(1000));
             assert_eq!(
@@ -29376,9 +29427,9 @@ fn the_in_step_period_setting_reaches_frames_and_the_mouse() {
 
     let calls = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut ui = Terminal::open_mode(&path, true).unwrap();
-    ui.rgb =
+    ui.lights.rgb =
         Some(crate::keyboard::RgbKeyboards::open(&dir.join("razerkbd"), Rgb::SPECTRUM).unwrap());
-    ui.mouse = Some(crate::keyboard::MouseWorker::start(fake_logirgb(
+    ui.lights.mouse = Some(crate::keyboard::MouseWorker::start(fake_logirgb(
         &calls,
         Duration::ZERO,
     )));
@@ -29388,10 +29439,10 @@ fn the_in_step_period_setting_reaches_frames_and_the_mouse() {
         device.own = None;
     }
     patterns.rgb_shared.states[2] = Rgb::Breath([0, 0, 255], Default::default());
-    ui.device_lights = Some(patterns);
-    ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Thinking)];
+    ui.lights.devices = Some(patterns);
+    ui.agents.states = vec![("claude".into(), "claude".into(), AgentState::Thinking)];
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
-    ui.suspended = false;
+    ui.modes.suspended = false;
     let start = Instant::now();
     ui.show_rgb_at(start);
     ui.show_rgb_at(start + Duration::from_millis(3000));
@@ -29441,13 +29492,13 @@ fn rgb_shared_set_reaches_every_light_and_an_override_wins_for_its_own() {
     mappings::save(&path, &[]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     use crate::keyboard::RgbKeyboards;
-    ui.rgb = Some(RgbKeyboards::open(&dir.join("razerkbd"), Rgb::SPECTRUM).unwrap());
+    ui.lights.rgb = Some(RgbKeyboards::open(&dir.join("razerkbd"), Rgb::SPECTRUM).unwrap());
     let acc = dir.join("acc");
-    ui.accessories[0] =
+    ui.lights.accessories[0] =
         Some(RgbKeyboards::open_accessory(&acc, Rgb::SPECTRUM, "Speakers RGB", "Nommo").unwrap());
-    ui.accessories[1] =
+    ui.lights.accessories[1] =
         Some(RgbKeyboards::open_accessory(&acc, Rgb::SPECTRUM, "Mousepad RGB", "Firefly").unwrap());
-    ui.mouse = Some(crate::keyboard::MouseWorker::start(run));
+    ui.lights.mouse = Some(crate::keyboard::MouseWorker::start(run));
     let mut patterns = crate::status::DevicePatterns::default();
     for d in &mut patterns.rgb_devices {
         d.on = true;
@@ -29457,10 +29508,10 @@ fn rgb_shared_set_reaches_every_light_and_an_override_wins_for_its_own() {
     own.states[1] = Rgb::Static([1, 2, 3]);
     patterns.rgb_devices[2].own = Some(own);
     patterns.rgb_in_step = false; // each device's firmware breath (ticket 212)
-    ui.device_lights = Some(patterns);
-    ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
+    ui.lights.devices = Some(patterns);
+    ui.agents.states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
-    ui.suspended = false;
+    ui.modes.suspended = false;
     ui.show_rgb();
     assert_eq!(
         read(&kbd),
@@ -29473,7 +29524,7 @@ fn rgb_shared_set_reaches_every_light_and_an_override_wins_for_its_own() {
         (calls.lock().unwrap().iter())
             .any(|c| c == "logirgb set -d g502 -z 1 static --color #123456 --preview")
     });
-    ui.agent_states[0].2 = AgentState::Thinking;
+    ui.agents.states[0].2 = AgentState::Thinking;
     ui.show_rgb();
     for d in [&kbd, &nommo, &firefly] {
         assert_eq!(
@@ -29499,28 +29550,28 @@ fn xbox_light_shows_agent_patterns_under_its_switches() {
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
-    ui.button_light = Some(crate::gamepad::ButtonLight::open(&dir.join("leds")).unwrap());
+    ui.lights.button_light = Some(crate::gamepad::ButtonLight::open(&dir.join("leds")).unwrap());
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
-    ui.suspended = false;
-    ui.device_lights = Some(crate::status::DevicePatterns::default());
-    ui.agent_states = vec![
+    ui.modes.suspended = false;
+    ui.lights.devices = Some(crate::status::DevicePatterns::default());
+    ui.agents.states = vec![
         ("claude".into(), "claude".into(), AgentState::Thinking),
         ("codex".into(), "codex".into(), AgentState::NeedsDecision),
     ];
     let mode = || std::fs::read_to_string(gip.join("mode")).unwrap();
     ui.show_button_light();
     assert_eq!(mode(), "2", "needs a decision: fast blink");
-    ui.agent_states[1].2 = AgentState::Idle;
+    ui.agents.states[1].2 = AgentState::Idle;
     ui.show_button_light();
     assert_eq!(mode(), "8", "thinking: slow pulse");
-    ui.device_lights.as_mut().unwrap().on[1] = false;
+    ui.lights.devices.as_mut().unwrap().on[1] = false;
     ui.show_button_light();
     assert_eq!(mode(), "1", "Xbox switch off: plain running light");
-    ui.device_lights = None; // master Status lights off
+    ui.lights.devices = None; // master Status lights off
     ui.show_button_light();
     assert_eq!(mode(), "1");
-    ui.device_lights = Some(crate::status::DevicePatterns::default());
-    ui.suspended = true;
+    ui.lights.devices = Some(crate::status::DevicePatterns::default());
+    ui.modes.suspended = true;
     ui.show_button_light();
     assert_eq!(mode(), "4", "paused stays paused");
     drop(ui);
@@ -29539,30 +29590,29 @@ fn status_lights_need_a_running_interactive_non_piano_session_and_can_be_turned_
     let path = dir.join("mappings.tsv");
     mappings::save(&path, &[]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
-    ui.lights
-        .set_agents(Some(mappings::Config::default().agents));
-    ui.device_lights = Some(crate::status::DevicePatterns::default());
-    ui.agent_states = vec![
+    ui.lights.agents = Some(mappings::Config::default().agents);
+    ui.lights.devices = Some(crate::status::DevicePatterns::default());
+    ui.agents.states = vec![
         ("claude".into(), "claude".into(), AgentState::NeedsInput),
         ("codex".into(), "codex".into(), AgentState::Idle),
     ];
-    (ui.wanted_run, ui.suspended) = (true, false);
-    (ui.context_verified, ui.feedback_allowed) = (true, true);
+    (ui.modes.wanted_run, ui.modes.suspended) = (true, false);
+    (ui.modes.context_verified, ui.feedback_allowed) = (true, true);
     let shown = ui.wanted_lights().unwrap();
     assert_eq!((shown.octave, shown.tempo), (Some(1), Some(240)));
     // v7 ticket 86: the MPK's own switch off gives the program its feedback back.
-    ui.device_lights.as_mut().unwrap().on[0] = false;
+    ui.lights.devices.as_mut().unwrap().on[0] = false;
     assert_eq!(ui.wanted_lights(), None);
-    ui.device_lights.as_mut().unwrap().on[0] = true;
+    ui.lights.devices.as_mut().unwrap().on[0] = true;
     // v7.7 ticket 186: the login service (no terminal) lights them the same way.
     ui.original = None;
     assert_eq!(
         ui.wanted_lights().map(|s| (s.octave, s.tempo)),
         Some((Some(1), Some(240)))
     );
-    ui.suspended = true; // paused
+    ui.modes.suspended = true; // paused
     assert_eq!(ui.wanted_lights(), None);
-    ui.suspended = false;
+    ui.modes.suspended = false;
     ui.feedback_allowed = false; // unverified program
     assert_eq!(ui.wanted_lights(), None);
     ui.feedback_allowed = true;
@@ -29571,9 +29621,9 @@ fn status_lights_need_a_running_interactive_non_piano_session_and_can_be_turned_
     ui.run_mappings = vec![piano];
     assert_eq!(ui.wanted_lights(), None); // octave/arpeggiator would change the notes
     ui.run_mappings.clear();
-    ui.agent_states[0].2 = AgentState::Idle;
+    ui.agents.states[0].2 = AgentState::Idle;
     assert_eq!(ui.wanted_lights(), None); // all idle: program feedback
-    ui.agent_states[0].2 = AgentState::Thinking;
+    ui.agents.states[0].2 = AgentState::Thinking;
     assert!(ui.wanted_lights().is_some());
     // Agents -> Status lights (just above Prompts, the last row) toggles and saves Off.
     let mut menu = Script {
@@ -29583,14 +29633,13 @@ fn status_lights_need_a_running_interactive_non_piano_session_and_can_be_turned_
     agents_menu(&mut menu, &path).unwrap();
     assert!(menu.screens.iter().any(|s| s.contains("Status lights: On")));
     assert!(!mappings::load_config(&path).unwrap().status_lights);
-    ui.lights.set_agents(None); // what refresh_agent_states sets for Off
+    ui.lights.agents = None; // what refresh_agent_states sets for Off
     assert_eq!(ui.wanted_lights(), None);
     // Ticket 16: a busy folder source lights the controller next to idle agents.
-    ui.lights
-        .set_agents(Some(mappings::Config::default().agents));
-    ui.agent_states[0].2 = AgentState::Idle;
+    ui.lights.agents = Some(mappings::Config::default().agents);
+    ui.agents.states[0].2 = AgentState::Idle;
     let folder = -3;
-    *ui.lights.sessions_mut() = vec![("/work/app".into(), AgentState::NeedsInput, folder)];
+    ui.lights.sessions = vec![("/work/app".into(), AgentState::NeedsInput, folder)];
     let shown = ui.wanted_lights().unwrap();
     assert_eq!((shown.octave, shown.tempo), (Some(-3), Some(240)));
     // Folders, Every other session and edited patterns survive a save in config v15.
@@ -30003,9 +30052,9 @@ fn a_single_use_prompt_sent_once_moves_to_done_with_its_note() {
             false => Ok("Prompt fix-bug sent to claude".into()),
         }
     });
-    ui.context_verified = true;
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.context_verified = true;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     ui.run_mappings = ui.context_mappings(&mappings::load_config(&path).unwrap().mappings);
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
     ui.reload_keyboard().unwrap();
@@ -30209,9 +30258,9 @@ fn a_failed_use_up_leaves_everything_as_it_was() {
         sent.send(action.clone()).unwrap();
         Ok("Prompt fix-bug sent to claude".into())
     });
-    ui.context_verified = true;
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.context_verified = true;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     ui.run_mappings = ui.context_mappings(&mappings::load_config(&path).unwrap().mappings);
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
     ui.reload_keyboard().unwrap();
@@ -30340,9 +30389,9 @@ fn a_step_sequence_uses_up_its_single_use_prompt() {
             false => Ok("Sequence done".into()),
         }
     });
-    ui.context_verified = true;
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.context_verified = true;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     ui.run_mappings = ui.context_mappings(&mappings::load_config(&path).unwrap().mappings);
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
     ui.reload_keyboard().unwrap();
@@ -30465,16 +30514,17 @@ fn a_single_use_prompt_to_an_orca_agent_notes_its_session() {
         title: None,
         updated: None,
     };
-    ui.orca_places
+    ui.agents
+        .orca_places
         .insert("orca-claude".into(), OrcaPlace::Live(live, None));
     let (sent, ran) = std::sync::mpsc::channel();
     ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
         sent.send(action.clone()).unwrap();
         Ok("Prompt sent to orca-claude".into())
     });
-    ui.context_verified = true;
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.context_verified = true;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     ui.run_mappings = ui.context_mappings(&mappings::load_config(&path).unwrap().mappings);
     ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
     ui.reload_keyboard().unwrap();
@@ -30499,7 +30549,7 @@ fn a_single_use_prompt_to_an_orca_agent_notes_its_session() {
         "{note}"
     );
     // Two live panes matched: which is its can't be told, so no session is named.
-    ui.orca_places.insert(
+    ui.agents.orca_places.insert(
         "orca-claude".into(),
         OrcaPlace::Several(vec!["/a".into(), "/b".into()]),
     );
@@ -32594,8 +32644,8 @@ fn configure_session(
     let mut output = crate::keyboard::Output::recording(&ui.run_mappings).unwrap();
     output.keyboard.resume();
     ui.output = Some(output);
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
     (dir, ui, ran, pads)
 }
 /// v7.9 ticket 57: a stand-in Xbox controller, taken as `open_gamepad` takes a real one
@@ -32625,8 +32675,8 @@ fn xbox(ui: &mut Terminal, button: Control, down: bool) {
 /// ▶ Resume as `configure_session` starts the run: `run_mode` would open the real MIDI.
 fn resume(ui: &mut Terminal) {
     ui.output.as_mut().unwrap().keyboard.resume();
-    ui.wanted_run = true;
-    ui.suspended = false;
+    ui.modes.wanted_run = true;
+    ui.modes.suspended = false;
 }
 fn tap(pad: Control) -> Step {
     Step::Events(vec![
@@ -32839,7 +32889,7 @@ fn mapped_controls_fire_in_configure_menus_but_not_while_learning() {
     );
     assert_eq!(shifts(&ui), 1, "Shift stayed silent inside configure");
     // Back in Run (the session resumes after the menu), Shift fires again.
-    ui.suspended = false;
+    ui.modes.suspended = false;
     ui.reload_keyboard().unwrap();
     ui.handle_events(vec![Event::Press(shift)]).unwrap();
     assert_eq!(shifts(&ui), 2, "Shift fires in Run after configure");
@@ -33066,12 +33116,12 @@ fn a_menu_commands_message_outlives_the_resume() {
     mappings::save_config(&path, &config).unwrap();
     let mut current = config.mappings;
     ui.run_mappings = ui.context_mappings(&current);
-    ui.context_verified = true;
-    ui.wanted_run = true;
+    ui.modes.context_verified = true;
+    ui.modes.wanted_run = true;
     let (input, _midi) = midi::Input::fake();
     ui.input = Some(input);
     dispatch_menu(&mut ui, &path, &mut current, 23).unwrap();
-    assert!(ui.wanted_run && !ui.suspended, "{}", ui.error);
+    assert!(ui.modes.wanted_run && !ui.modes.suspended, "{}", ui.error);
     assert!(ui.notice.starts_with("Undone:"), "{:?}", ui.notice);
     // The next command's own message takes its place.
     dispatch_menu(&mut ui, &path, &mut current, 25).unwrap();
@@ -33270,12 +33320,12 @@ fn dispatch_menu_errors_show_the_failing_stage() {
         ui.handle_events(vec![Event::Press(held)]).unwrap();
         let mut play = Play::default();
         if matches!(command, 23 | 24) {
-            ui.wanted_run = false; // See the notice without attempting to resume.
+            ui.modes.wanted_run = false; // See the notice without attempting to resume.
         }
         match command {
             1 if expected == "validation" => {
-                ui.wanted_run = false;
-                ui.context_verified = true;
+                ui.modes.wanted_run = false;
+                ui.modes.context_verified = true;
                 ui.dictation.set_pending(true);
             }
             1 | 3 | 5 => play.release_fails = true,
@@ -33444,7 +33494,7 @@ fn menu_command_errors_name_their_stage() {
 fn run_with_saved_piano_mappings_asks_to_confirm_the_arpeggiator() {
     let (dir, mut ui, _ran, _) = configure_session("piano-confirm");
     let path = dir.join("mappings.tsv");
-    (ui.terminal_run, ui.context_verified) = (true, true);
+    (ui.terminal_run, ui.modes.context_verified) = (true, true);
     let mut piano = Mapping::new(Control::note(1, 60).unwrap(), "Shift", "hold").unwrap();
     piano.input = mappings::Input::Piano;
     let mut config = mappings::load_config(&path).unwrap();
@@ -33468,9 +33518,9 @@ fn run_with_saved_piano_mappings_asks_to_confirm_the_arpeggiator() {
     let is_piano =
         |ui: &Terminal| (ui.run_mappings.iter()).any(|m| m.input == mappings::Input::Piano);
     run(&mut ui, &[Key::Enter]); // Cancel: the piano set isn't taken in, output stays off
-    assert!(!is_piano(&ui) && ui.suspended);
+    assert!(!is_piano(&ui) && ui.modes.suspended);
     run(&mut ui, &[Key::Down, Key::Enter]); // Confirm
-    assert!(is_piano(&ui) && ui.wanted_run, "{}", ui.run_label());
+    assert!(is_piano(&ui) && ui.modes.wanted_run, "{}", ui.run_label());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -33481,7 +33531,7 @@ fn runs_refusals_pause_with_their_stage() {
     let (dir, mut ui, _ran, _) = configure_session("run-refusals");
     let path = dir.join("mappings.tsv");
     ui.terminal_run = true;
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     let refused = |ui: &mut Terminal, said: &str| {
         let current = mappings::load_config(&path).unwrap().mappings;
         let error = ui.run(&ui.context_mappings(&current)).unwrap_err();
@@ -33500,9 +33550,9 @@ fn runs_refusals_pause_with_their_stage() {
     ui.dictation.set_pending(true);
     refused(&mut ui, "Flow operation still pending");
     ui.dictation.set_pending(false);
-    ui.context_verified = false;
+    ui.modes.context_verified = false;
     refused(&mut ui, "unverified program transition");
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
 
     let mut piano = Mapping::new(Control::note(1, 60).unwrap(), "Shift", "hold").unwrap();
     piano.input = mappings::Input::Piano;
@@ -34059,12 +34109,8 @@ fn detect_measures_one_akai_knob_and_keeps_it_beside_press_delays() {
 fn each_device_shows_the_agent_it_follows() {
     let (dir, mut ui, _ran, _) = configure_session("follows");
     let agent = |name: &str| mappings::Agent::new(name, name, name).unwrap();
-    ui.lights.set_agents(Some(vec![
-        agent("claude"),
-        agent("codex"),
-        agent("orca-claude"),
-    ]));
-    ui.agent_states = vec![
+    ui.lights.agents = Some(vec![agent("claude"), agent("codex"), agent("orca-claude")]);
+    ui.agents.states = vec![
         ("claude".into(), "claude".into(), AgentState::Thinking),
         ("codex".into(), "codex".into(), AgentState::NeedsInput),
     ];
@@ -34073,20 +34119,29 @@ fn each_device_shows_the_agent_it_follows() {
     lights.follows[2] = Some("claude".into()); // keyboard LEDs
     lights.follows[4] = Some("orca-claude".into()); // speakers: no session
     lights.follows[5] = Some("gone".into()); // mousepad: not an agent
-    ui.device_lights = Some(lights.clone());
-    assert_eq!(ui.device_states(2), [AgentState::Thinking]);
-    assert_eq!(ui.device_states(1), [AgentState::NeedsInput]);
+    ui.lights.devices = Some(lights.clone());
     assert_eq!(
-        ui.device_states(4),
+        ui.lights.device_states(2, &ui.agents.states),
+        [AgentState::Thinking]
+    );
+    assert_eq!(
+        ui.lights.device_states(1, &ui.agents.states),
+        [AgentState::NeedsInput]
+    );
+    assert_eq!(
+        ui.lights.device_states(4, &ui.agents.states),
         Vec::<AgentState>::new(),
         "no session: it rests"
     );
     assert_eq!(
-        crate::status::rgb_for(&ui.device_states(4), &lights.rgb_set(1)),
+        crate::status::rgb_for(
+            &ui.lights.device_states(4, &ui.agents.states),
+            &lights.rgb_set(1)
+        ),
         None
     );
     for every in [0, 3, 5] {
-        let states = ui.device_states(every);
+        let states = ui.lights.device_states(every, &ui.agents.states);
         assert_eq!(
             states,
             [AgentState::Thinking, AgentState::NeedsInput],
@@ -34100,21 +34155,21 @@ fn each_device_shows_the_agent_it_follows() {
     }
     ui.lights.set_test(Some(AgentState::Finished));
     assert_eq!(
-        ui.device_states(2),
+        ui.lights.device_states(2, &ui.agents.states),
         [AgentState::Finished],
         "Test the lights reaches it"
     );
     ui.lights.set_test(None);
     // The Akai following claude lights only claude's octave (+1), with codex and a
     // folder session (−3) needing input too.
-    ui.agent_states[0].2 = AgentState::NeedsInput;
-    *ui.lights.sessions_mut() = vec![("/work/app".into(), AgentState::NeedsInput, -3)];
-    (ui.context_verified, ui.feedback_allowed) = (true, true);
-    ui.device_lights.as_mut().unwrap().follows[0] = Some("claude".into());
+    ui.agents.states[0].2 = AgentState::NeedsInput;
+    ui.lights.sessions = vec![("/work/app".into(), AgentState::NeedsInput, -3)];
+    (ui.modes.context_verified, ui.feedback_allowed) = (true, true);
+    ui.lights.devices.as_mut().unwrap().follows[0] = Some("claude".into());
     for _ in 0..3 {
         assert_eq!(ui.wanted_lights().map(|s| s.octave), Some(Some(1)));
     }
-    ui.agent_states[0].2 = AgentState::Idle;
+    ui.agents.states[0].2 = AgentState::Idle;
     assert_eq!(
         ui.wanted_lights(),
         None,
@@ -34172,7 +34227,7 @@ fn renaming_or_removing_an_agent_carries_its_devices() {
 fn nothing_fires_on_a_detecting_screen_and_menus_fire_again_after() {
     use crate::actions::Action;
     let (dir, mut ui, ran, [mute, ..]) = configure_session("configure-detecting");
-    ui.modes.set_configuring(true);
+    ui.modes.enter(&RunMode::Configuring, true);
     ui.script = Some(Play {
         steps: VecDeque::from([tap(mute), tap(mute)]),
         ..Play::default()
@@ -34222,7 +34277,7 @@ fn menus_fire_in_settings_and_agents_and_only_the_xbox_in_the_akai_screens() {
     })
     .unwrap();
     // Leaving paused output: a press on the next screen does not fire (no replay).
-    assert!(ui.suspended);
+    assert!(ui.modes.suspended);
     ui.script.as_mut().unwrap().steps.push_back(tap(mute));
     ui.key().unwrap();
     assert!(
@@ -34243,7 +34298,7 @@ fn menus_fire_in_settings_and_agents_and_only_the_xbox_in_the_akai_screens() {
     );
     assert!(!ui.modes.akai_owned() && !ui.modes.configuring());
     // Held keys are released on entering a screen.
-    ui.suspended = false;
+    ui.modes.suspended = false;
     ui.reload_keyboard().unwrap(); // as `run_mode` does after the command
     ui.handle_events(vec![Event::Press(shift)]).unwrap();
     assert_eq!(shifts(&ui), 1);
@@ -34356,7 +34411,7 @@ fn a_refresh_in_tests_reads_a_temp_state_folder_never_the_real_one() {
     crate::status::write("iso318", AgentState::Idle).unwrap();
     ui.refresh_agent_states();
     assert_eq!(
-        ui.agent_states[0].2,
+        ui.agents.states[0].2,
         AgentState::Idle,
         "read from the temp folder"
     );
@@ -34385,7 +34440,7 @@ fn live_says_terminal_turns_are_not_seen_while_codex_hooks_are_missing() {
     mappings::save_config(&path, &config).unwrap();
     let live = |ui: &mut Terminal| {
         ui.refresh_agent_states();
-        (ui.live_panes(200, usize::MAX)[1].1.iter())
+        (ui.tab_panes(0, 200, usize::MAX)[1].1.iter())
             .map(|(lines, _)| lines.join("\n"))
             .collect::<Vec<_>>()
             .join("\n")
@@ -34523,7 +34578,7 @@ fn a_failed_or_cancelled_knob_line_is_sent_again_on_the_next_touch() {
         ui.take_results();
         lines
     };
-    ui.agent_states = vec![("claude".into(), "w".into(), AgentState::Finished)];
+    ui.agents.states = vec![("claude".into(), "w".into(), AgentState::Finished)];
     // Fails after it was queued: said with its stage; nothing more by itself.
     plan.lock().unwrap().push_back("fail");
     turn(&mut ui, &[70, 70, 70, 70]);
@@ -34576,7 +34631,7 @@ fn a_failed_or_cancelled_knob_line_is_sent_again_on_the_next_touch() {
     }
     assert_eq!(lines, ["/effort medium"], "running");
     ui.suspend(ModeCause::Reloaded).unwrap();
-    ui.suspended = false;
+    ui.modes.suspended = false;
     ui.prepare_connection().unwrap(); // ▶ Resume's reconnect
     assert_eq!(
         typed(&mut ui),
@@ -34651,7 +34706,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 25949;
+    const TERMINAL_LINES: usize = 22711;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`.
     const HOST_USES: usize = 40;
@@ -34737,7 +34792,7 @@ fn main_menus_look_as_stored() {
         );
         return;
     }
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.at_menu = true;
     stand_in(&mut ui);
     ui.status_at = Instant::now() + Duration::from_secs(3600); // no real agents are read
@@ -34833,7 +34888,7 @@ fn replay(recording: &Path) -> String {
         Ok("done".into())
     });
     let saved = mappings::load_config(&path).unwrap().mappings;
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.run_mappings = ui.context_mappings(&saved);
     ui.output = Some(crate::keyboard::Output::recording(&ui.run_mappings).unwrap());
     ui.at_menu = true; // on the Live page, as recorded
@@ -34847,14 +34902,14 @@ fn replay(recording: &Path) -> String {
         Ok(())
     });
     let led = crate::keyboard::Led::new("test keyboard", false, write);
-    ui.lock_lights = Some(crate::keyboard::LockLights::with(vec![led]));
+    ui.lights.lock_lights = Some(crate::keyboard::LockLights::with(vec![led]));
     let mut patterns = crate::status::DevicePatterns {
         keyboard_on: true,
         ..crate::status::DevicePatterns::default()
     };
     patterns.keyboard = [crate::status::Light::Steady; 4];
-    ui.device_lights = Some(patterns);
-    ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
+    ui.lights.devices = Some(patterns);
+    ui.agents.states = vec![("claude".into(), "claude".into(), AgentState::NeedsInput)];
     ui.status_at = Instant::now() + Duration::from_secs(3600); // no real agents are read
     let files = |dir: &Path| {
         (std::fs::read_dir(dir).unwrap())
@@ -35042,7 +35097,7 @@ fn a_saved_password_holding_a_picked_key_is_typed_whole_or_not_at_all() {
         (config.mappings).push(Mapping::new(key, "F6", "tap").unwrap());
     }
     mappings::save_config(&ui.path, &config).unwrap();
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     ui.picked_keys = mappings::picked_keys(&config);
     ui.run_mappings = ui.context_mappings(&config.mappings);
     ui.reload_keyboard().unwrap();
@@ -35088,7 +35143,10 @@ fn a_saved_password_holding_a_picked_key_is_typed_whole_or_not_at_all() {
         "nothing typed: keyboard output: the desktop didn't answer",
     );
     assert_eq!(recorded(&ui), before);
-    assert!(ui.wanted_run && !ui.suspended, "the session runs on");
+    assert!(
+        ui.modes.wanted_run && !ui.modes.suspended,
+        "the session runs on"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -35154,14 +35212,14 @@ fn a_press_asks_for_the_pin_types_the_password_and_then_needs_one_press() {
     ui.script.as_mut().unwrap().locked = Some(true);
     clock.advance(STATUS_EVERY);
     ui.tick().unwrap();
-    assert!(!ui.wanted_run, "the lock paused the run");
+    assert!(!ui.modes.wanted_run, "the lock paused the run");
     ui.script.as_mut().unwrap().locked = Some(false);
     clock.advance(STATUS_EVERY);
     ui.at_menu = true; // the unlock resumes on the main screen, as View + Menu does
     ui.tick().unwrap();
     ui.at_menu = false;
     assert!(
-        ui.wanted_run,
+        ui.modes.wanted_run,
         "the unlock resumed: {} {}",
         ui.notice, ui.error
     );
@@ -35290,11 +35348,11 @@ fn a_silent_store_view_and_menu_and_a_failed_keyboard_end_the_press() {
     xbox_taps(&mut ui, &[0, 1]);
     xbox(&mut ui, Control::button(8), true);
     xbox(&mut ui, Control::button(9), true);
-    assert!(ui.suspended && ui.notice.contains("Paused (View + Menu)"));
+    assert!(ui.modes.suspended && ui.notice.contains("Paused (View + Menu)"));
     assert!(!ui.passwords.asking());
     xbox(&mut ui, Control::button(8), false);
     xbox(&mut ui, Control::button(9), false);
-    assert!(ui.suspended, "letting them go changes nothing");
+    assert!(ui.modes.suspended, "letting them go changes nothing");
     resume(&mut ui);
     ui.reload_keyboard().unwrap();
 
@@ -35303,7 +35361,7 @@ fn a_silent_store_view_and_menu_and_a_failed_keyboard_end_the_press() {
     ui.output.as_mut().unwrap().fail_next_press = true;
     xbox_taps(&mut ui, &[1]);
     until_notice(&mut ui, "part of it may be in the window");
-    assert!(ui.suspended && ui.error.contains("keyboard output"));
+    assert!(ui.modes.suspended && ui.error.contains("keyboard output"));
     let ran = ui.script.as_ref().unwrap().ran.join("\n");
     assert!(!ran.contains("nothing typed"), "{ran}");
     std::fs::remove_dir_all(dir).unwrap();
@@ -36118,7 +36176,7 @@ fn a_locked_screen_pauses_both_run_modes_and_unlocking_resumes_only_its_own_paus
         ui.terminal_run = terminal;
         ui.at_menu = true;
         // No Akai program (tests never open real MIDI, ticket 258): the Xbox runs alone.
-        ui.context_verified = false;
+        ui.modes.context_verified = false;
         stand_in(&mut ui);
         let clock = stop_clock(&mut ui);
         ui.script = Some(Play {
@@ -36142,7 +36200,11 @@ fn a_locked_screen_pauses_both_run_modes_and_unlocking_resumes_only_its_own_paus
             xbox(ui, button, false);
         };
         lock(&mut ui, false);
-        assert!(ui.wanted_run, "{terminal}: {} {}", ui.notice, ui.error);
+        assert!(
+            ui.modes.wanted_run,
+            "{terminal}: {} {}",
+            ui.notice, ui.error
+        );
         xbox(&mut ui, shift, true);
         assert!(
             held(&ui, vibeconsole_core::key::Key::KEY_LEFTSHIFT),
@@ -36151,7 +36213,7 @@ fn a_locked_screen_pauses_both_run_modes_and_unlocking_resumes_only_its_own_paus
 
         lock(&mut ui, true);
         assert!(
-            !ui.wanted_run && !held(&ui, vibeconsole_core::key::Key::KEY_LEFTSHIFT),
+            !ui.modes.wanted_run && !held(&ui, vibeconsole_core::key::Key::KEY_LEFTSHIFT),
             "{terminal}: paused, Shift let go"
         );
         assert!(
@@ -36176,7 +36238,7 @@ fn a_locked_screen_pauses_both_run_modes_and_unlocking_resumes_only_its_own_paus
         tap(&mut ui, down);
         lock(&mut ui, false);
         assert!(
-            ui.wanted_run,
+            ui.modes.wanted_run,
             "{terminal}: resumed: {} {}",
             ui.notice, ui.error
         );
@@ -36199,29 +36261,29 @@ fn a_locked_screen_pauses_both_run_modes_and_unlocking_resumes_only_its_own_paus
         ui.combo_toggle().unwrap();
         ui.tick().unwrap();
         assert!(
-            !ui.wanted_run && ui.run_state().starts_with("paused: the screen is locked"),
+            !ui.modes.wanted_run && ui.run_state().starts_with("paused: the screen is locked"),
             "{terminal}: {} · {}",
             ui.run_state(),
             ui.notice
         );
         lock(&mut ui, false);
-        assert!(ui.wanted_run, "{terminal}: the unlock resumed it");
+        assert!(ui.modes.wanted_run, "{terminal}: the unlock resumed it");
         // Review: Detect captures every press and sends nothing: the lock pauses after it.
-        ui.modes.set_detecting(true);
+        ui.modes.enter(&RunMode::Detecting, true);
         lock(&mut ui, true);
-        assert!(ui.wanted_run, "{terminal}: Detect left as it was");
-        ui.modes.set_detecting(false);
+        assert!(ui.modes.wanted_run, "{terminal}: Detect left as it was");
+        ui.modes.enter(&RunMode::Running, true);
         lock(&mut ui, true);
-        assert!(!ui.wanted_run, "{terminal}: paused once Detect ended");
+        assert!(!ui.modes.wanted_run, "{terminal}: paused once Detect ended");
         lock(&mut ui, false);
-        assert!(ui.wanted_run);
+        assert!(ui.modes.wanted_run);
 
         // Paused before the lock: still paused after it, with its own cause.
         ui.combo_toggle().unwrap();
         lock(&mut ui, true);
         lock(&mut ui, false);
         assert!(
-            !ui.wanted_run && ui.run_state().starts_with("paused: View + Menu"),
+            !ui.modes.wanted_run && ui.run_state().starts_with("paused: View + Menu"),
             "{terminal}: {}",
             ui.run_state()
         );
@@ -36238,7 +36300,7 @@ fn the_lock_signal_pauses_at_once_and_a_lost_watcher_falls_back_to_asking() {
     let (dir, mut ui, _ran, _) = configure_session("lock-signal");
     ui.terminal_run = true;
     ui.at_menu = true;
-    ui.context_verified = false;
+    ui.modes.context_verified = false;
     stand_in(&mut ui);
     let clock = stop_clock(&mut ui);
     let marker = dir.join(screen_lock::SCREEN_LOCK_MARKER);
@@ -36255,7 +36317,7 @@ fn the_lock_signal_pauses_at_once_and_a_lost_watcher_falls_back_to_asking() {
     };
     ui.tick().unwrap();
     ui.tick().unwrap();
-    assert!(ui.wanted_run, "{} {}", ui.notice, ui.error);
+    assert!(ui.modes.wanted_run, "{} {}", ui.notice, ui.error);
     assert_eq!(asked(&ui), 1, "the first state is asked once");
     for line in [
         "Monitoring signals on object /org/gnome/ScreenSaver owned by org.gnome.ScreenSaver",
@@ -36271,7 +36333,7 @@ fn the_lock_signal_pauses_at_once_and_a_lost_watcher_falls_back_to_asking() {
         clock.advance(STATUS_EVERY);
         ui.tick().unwrap();
     }
-    assert!(ui.wanted_run, "{} {}", ui.notice, ui.error);
+    assert!(ui.modes.wanted_run, "{} {}", ui.notice, ui.error);
     assert_eq!(asked(&ui), 1, "no gdbus per tick while the watcher runs");
     assert!(!marker.exists(), "doctor's note only when asking");
 
@@ -36281,7 +36343,7 @@ fn the_lock_signal_pauses_at_once_and_a_lost_watcher_falls_back_to_asking() {
     );
     ui.tick().unwrap();
     assert!(
-        !ui.wanted_run && ui.run_state().starts_with("paused: the screen is locked"),
+        !ui.modes.wanted_run && ui.run_state().starts_with("paused: the screen is locked"),
         "paused on the tick it arrived: {}",
         ui.run_state()
     );
@@ -36291,7 +36353,7 @@ fn the_lock_signal_pauses_at_once_and_a_lost_watcher_falls_back_to_asking() {
     );
     ui.tick().unwrap();
     assert!(
-        ui.wanted_run,
+        ui.modes.wanted_run,
         "the unlock resumed: {} {}",
         ui.notice, ui.error
     );
@@ -36320,11 +36382,11 @@ fn the_lock_signal_pauses_at_once_and_a_lost_watcher_falls_back_to_asking() {
     ui.script.as_mut().unwrap().locked = Some(true);
     clock.advance(STATUS_EVERY);
     ui.tick().unwrap();
-    assert!(!ui.wanted_run, "{}", ui.run_state());
+    assert!(!ui.modes.wanted_run, "{}", ui.run_state());
     ui.script.as_mut().unwrap().locked = Some(false);
     clock.advance(STATUS_EVERY);
     ui.tick().unwrap();
-    assert!(ui.wanted_run, "{} {}", ui.notice, ui.error);
+    assert!(ui.modes.wanted_run, "{} {}", ui.notice, ui.error);
 
     // A watcher that ends: the same fallback, naming that.
     ui.screen_lock = Default::default();
@@ -36337,23 +36399,23 @@ fn the_lock_signal_pauses_at_once_and_a_lost_watcher_falls_back_to_asking() {
     assert_eq!(asked(&ui), before + 1, "asked at once");
     let note = std::fs::read_to_string(&marker).unwrap();
     assert!(note.contains("the lock watcher ended"), "{note}");
-    assert!(ui.wanted_run, "{} {}", ui.notice, ui.error);
+    assert!(ui.modes.wanted_run, "{} {}", ui.notice, ui.error);
 
     // Review: a lock heard during Detect pauses the run once Detect ends, with no new answer.
     ui.screen_lock = Default::default();
     ui.screen_lock.set_marker(marker.clone());
     ui.tick().unwrap();
-    ui.modes.set_detecting(true);
+    ui.modes.enter(&RunMode::Detecting, true);
     heard(
         &ui,
         "/org/gnome/ScreenSaver: org.gnome.ScreenSaver.ActiveChanged (true,)",
     );
     ui.tick().unwrap();
-    assert!(ui.wanted_run, "Detect left as it was");
-    ui.modes.set_detecting(false);
+    assert!(ui.modes.wanted_run, "Detect left as it was");
+    ui.modes.enter(&RunMode::Running, true);
     ui.tick().unwrap();
     assert!(
-        !ui.wanted_run,
+        !ui.modes.wanted_run,
         "paused once Detect ended: {}",
         ui.run_state()
     );
@@ -36362,7 +36424,7 @@ fn the_lock_signal_pauses_at_once_and_a_lost_watcher_falls_back_to_asking() {
         "/org/gnome/ScreenSaver: org.gnome.ScreenSaver.ActiveChanged (false,)",
     );
     ui.tick().unwrap();
-    assert!(ui.wanted_run, "{} {}", ui.notice, ui.error);
+    assert!(ui.modes.wanted_run, "{} {}", ui.notice, ui.error);
 
     // Review: a first answer that fails (the shell not up yet) is asked again every
     // STATUS_EVERY until one comes, then no more.
@@ -36508,7 +36570,7 @@ fn logind_locked_hint_pauses_the_run_when_gnome_does_not_answer() {
     let (dir, mut ui, _ran, _) = configure_session("lock-logind");
     ui.terminal_run = true;
     ui.at_menu = true;
-    ui.context_verified = false;
+    ui.modes.context_verified = false;
     stand_in(&mut ui);
     let clock = stop_clock(&mut ui);
     ui.screen_lock
@@ -36530,7 +36592,7 @@ fn logind_locked_hint_pauses_the_run_when_gnome_does_not_answer() {
         .send("The name org.gnome.ScreenSaver does not have an owner".into())
         .unwrap();
     ui.tick().unwrap();
-    assert!(ui.wanted_run, "{} {}", ui.notice, ui.error);
+    assert!(ui.modes.wanted_run, "{} {}", ui.notice, ui.error);
     assert!(
         (calls.lock().unwrap().iter()).any(|c| c.contains("--system")
             && c.contains("/org/freedesktop/login1/session/_32")
@@ -36542,7 +36604,7 @@ fn logind_locked_hint_pauses_the_run_when_gnome_does_not_answer() {
     clock.advance(STATUS_EVERY);
     ui.tick().unwrap();
     assert!(
-        !ui.wanted_run && ui.run_state().starts_with("paused: the screen is locked"),
+        !ui.modes.wanted_run && ui.run_state().starts_with("paused: the screen is locked"),
         "logind's lock paused: {}",
         ui.run_state()
     );
@@ -36551,7 +36613,7 @@ fn logind_locked_hint_pauses_the_run_when_gnome_does_not_answer() {
     ui.tick().unwrap();
     ui.tick().unwrap();
     assert!(
-        ui.wanted_run,
+        ui.modes.wanted_run,
         "the unlock resumed: {} {}",
         ui.notice, ui.error
     );
@@ -36569,7 +36631,7 @@ fn logind_display_session_is_remembered_between_asks() {
     let (dir, mut ui, _ran, _) = configure_session("lock-logind-remembered");
     ui.terminal_run = true;
     ui.at_menu = true;
-    ui.context_verified = false;
+    ui.modes.context_verified = false;
     stand_in(&mut ui);
     let clock = stop_clock(&mut ui);
     ui.screen_lock
@@ -36622,7 +36684,7 @@ fn logind_display_session_is_remembered_between_asks() {
         clock.advance(STATUS_EVERY);
         ui.tick().unwrap();
     }
-    assert!(ui.wanted_run, "{} {}", ui.notice, ui.error);
+    assert!(ui.modes.wanted_run, "{} {}", ui.notice, ui.error);
     let asked = count("Active LockedHint");
     assert_eq!(asked, 9, "{:?}", calls.lock().unwrap());
     assert_eq!(
@@ -36638,7 +36700,7 @@ fn logind_display_session_is_remembered_between_asks() {
     clock.advance(STATUS_EVERY);
     ui.tick().unwrap();
     assert!(
-        !ui.wanted_run && ui.run_state().starts_with("paused: the screen is locked"),
+        !ui.modes.wanted_run && ui.run_state().starts_with("paused: the screen is locked"),
         "the new session's lock paused: {}",
         ui.run_state()
     );
@@ -36652,7 +36714,7 @@ fn logind_display_session_is_remembered_between_asks() {
     ui.tick().unwrap();
     ui.tick().unwrap();
     assert!(
-        ui.wanted_run,
+        ui.modes.wanted_run,
         "the unlock resumed: {} {}",
         ui.notice, ui.error
     );
@@ -36661,7 +36723,7 @@ fn logind_display_session_is_remembered_between_asks() {
         ui.tick().unwrap();
     }
     assert_eq!(count(" Display"), 4, "{:?}", calls.lock().unwrap());
-    assert!(ui.wanted_run);
+    assert!(ui.modes.wanted_run);
     // Ten asks, one read (the unlocked one and nine after); review: the eleventh reads
     // Display again, in case it moved while that session stays active.
     for _ in 0..4 {
@@ -36749,7 +36811,7 @@ fn a_lock_only_logind_reports_is_asked_until_it_ends() {
     let (dir, mut ui, _ran, _) = configure_session("lock-logind-only");
     ui.terminal_run = true;
     ui.at_menu = true;
-    ui.context_verified = false;
+    ui.modes.context_verified = false;
     stand_in(&mut ui);
     let clock = stop_clock(&mut ui);
     ui.screen_lock
@@ -36774,7 +36836,11 @@ fn a_lock_only_logind_reports_is_asked_until_it_ends() {
     });
     ui.tick().unwrap();
     ui.tick().unwrap();
-    assert!(!ui.wanted_run, "logind's lock paused: {}", ui.run_state());
+    assert!(
+        !ui.modes.wanted_run,
+        "logind's lock paused: {}",
+        ui.run_state()
+    );
     // Review: GNOME's unlock signal doesn't end a lock logind still reports.
     let play = ui.script.as_ref().unwrap();
     (play.lock_lines.as_ref().unwrap())
@@ -36782,13 +36848,17 @@ fn a_lock_only_logind_reports_is_asked_until_it_ends() {
         .unwrap();
     ui.tick().unwrap();
     ui.tick().unwrap();
-    assert!(!ui.wanted_run, "still locked by logind: {}", ui.run_state());
+    assert!(
+        !ui.modes.wanted_run,
+        "still locked by logind: {}",
+        ui.run_state()
+    );
     locked.store(false, Ordering::Relaxed);
     clock.advance(STATUS_EVERY);
     ui.tick().unwrap();
     ui.tick().unwrap();
     assert!(
-        ui.wanted_run,
+        ui.modes.wanted_run,
         "asked again; the unlock resumed: {} {}",
         ui.notice, ui.error
     );
@@ -36841,7 +36911,7 @@ fn a_failed_resume_after_the_unlock_names_its_own_cause() {
     ui.script.as_mut().unwrap().locked = Some(false);
     clock.advance(STATUS_EVERY);
     ui.tick().unwrap();
-    assert!(!ui.wanted_run);
+    assert!(!ui.modes.wanted_run);
     assert!(ui.error.starts_with("Unlocked: "), "{}", ui.error);
     assert!(
         ui.run_state()

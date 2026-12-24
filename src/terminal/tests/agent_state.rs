@@ -41,7 +41,7 @@ fn said(ui: &Terminal, agent: &str) -> [String; 3] {
         .flat_map(|(lines, _)| lines)
         .find(|line| line.contains(&format!("{agent} · ")))
         .unwrap();
-    let light = (ui.alert_states().into_iter())
+    let light = (ui.lights.sources(&ui.agents.states).into_iter())
         .find(|(name, _)| name == agent)
         .unwrap();
     [
@@ -74,18 +74,26 @@ fn live_the_agents_page_and_the_lights_say_the_same_of_an_orca_agent() {
         (OrcaPlace::Live(session(NeedsInput), None), NeedsInput),
         (OrcaPlace::Live(session(StatusUnknown), None), StatusUnknown),
     ] {
-        ui.orca_places.insert("one-state-orca".into(), place);
-        ui.settle_agents(&[]);
+        ui.agents.orca_places.insert("one-state-orca".into(), place);
+        ui.agents
+            .settle(&[], &ui.lights, |name| ui.refresh.tmux_there(name));
         assert_eq!(said(&ui, "one-state-orca"), [state.label(); 3]);
         assert_eq!(
-            ui.lights_holder().contains("agent one-state-orca"),
+            ui.lights
+                .holder(&ui.agents.states)
+                .contains("agent one-state-orca"),
             state == NeedsInput
         );
     }
     // Its own hook says what Orca can't, on every page too.
-    ui.orca_places
+    ui.agents
+        .orca_places
         .insert("one-state-orca".into(), OrcaPlace::Unknown);
-    ui.settle_agents(&[("one-state-orca".into(), Thinking, String::new())]);
+    ui.agents.settle(
+        &[("one-state-orca".into(), Thinking, String::new())],
+        &ui.lights,
+        |name| ui.refresh.tmux_there(name),
+    );
     assert_eq!(said(&ui, "one-state-orca"), ["WORKING"; 3]);
     // Its hook session went quiet: unknown with its age, unless Orca has its pane.
     let file = crate::status::state_dir()
@@ -94,13 +102,15 @@ fn live_the_agents_page_and_the_lights_say_the_same_of_an_orca_agent() {
     std::fs::write(&file, "thinking\t0\tclaude\t/work/app\n").unwrap();
     aged("session-quiet-one", 45);
     let quiet = [("one-state-orca".into(), StatusUnknown, "quiet-one".into())];
-    ui.settle_agents(&quiet);
+    ui.agents
+        .settle(&quiet, &ui.lights, |name| ui.refresh.tmux_there(name));
     let row = ui.agent_rows().remove(0);
     let age = row.wait.map(|age| age.as_secs() / 60);
     assert_eq!((row.state, age), (StatusUnknown, Some(45)));
     let place = OrcaPlace::Live(session(StatusUnknown), None);
-    ui.orca_places.insert("one-state-orca".into(), place);
-    ui.settle_agents(&quiet);
+    ui.agents.orca_places.insert("one-state-orca".into(), place);
+    ui.agents
+        .settle(&quiet, &ui.lights, |name| ui.refresh.tmux_there(name));
     assert_eq!(said(&ui, "one-state-orca"), ["WORKING"; 3]);
     std::fs::remove_file(file).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
@@ -122,7 +132,7 @@ fn a_report_older_than_the_limit_is_unknown_with_its_age() {
     let [live, page, light] = said(&ui, "old-report-a");
     assert_eq!([&live, &light], ["STATUS UNKNOWN"; 2]);
     assert_eq!(page, "STATUS UNKNOWN, last report 45 min ago");
-    assert!(ui.lights_holder().contains("resting"));
+    assert!(ui.lights.holder(&ui.agents.states).contains("resting"));
     // The user's own limit.
     let mut config = mappings::load_config(&ui.path).unwrap();
     config.stale_after_minutes = 60;

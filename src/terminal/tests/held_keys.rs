@@ -44,12 +44,13 @@ impl Desk {
         ui.clock = clock.clone();
         let rest = Rgb::SPECTRUM;
         use crate::keyboard::RgbKeyboards;
-        ui.rgb = Some(RgbKeyboards::open(&dir.join("kbd"), rest).unwrap());
-        ui.accessories[1] = Some(
+        ui.lights.rgb = Some(RgbKeyboards::open(&dir.join("kbd"), rest).unwrap());
+        ui.lights.accessories[1] = Some(
             RgbKeyboards::open_accessory(&dir.join("accessory"), rest, "Mousepad", "Firefly")
                 .unwrap(),
         );
-        ui.button_light = Some(crate::gamepad::ButtonLight::open(&dir.join("leds")).unwrap());
+        ui.lights.button_light =
+            Some(crate::gamepad::ButtonLight::open(&dir.join("leds")).unwrap());
         let leds = Arc::new(Mutex::new(Vec::new()));
         let seen = leds.clone();
         let led = crate::keyboard::Led::new(
@@ -60,7 +61,7 @@ impl Desk {
                 Ok(())
             }),
         );
-        ui.lock_lights = Some(crate::keyboard::LockLights::with(vec![led]));
+        ui.lights.lock_lights = Some(crate::keyboard::LockLights::with(vec![led]));
         let mut patterns = DevicePatterns {
             keyboard_on: true,
             rgb_in_step: false,
@@ -70,14 +71,14 @@ impl Desk {
         patterns.on[1] = true;
         patterns.rgb_devices[0].on = true;
         patterns.rgb_devices[2].on = true;
-        ui.device_lights = Some(patterns);
-        ui.agent_states = vec![("claude".into(), "claude".into(), AgentState::Idle)];
+        ui.lights.devices = Some(patterns);
+        ui.agents.states = vec![("claude".into(), "claude".into(), AgentState::Idle)];
         let pad = Control::from_note(10, 36).unwrap();
         let mapping = mappings::Mapping::new(pad, "F", "hold").unwrap();
         let mut output = crate::keyboard::Output::recording(&[mapping]).unwrap();
         output.keyboard.resume();
         ui.output = Some(output);
-        ui.suspended = false;
+        ui.modes.suspended = false;
         let mut desk = Self {
             dir,
             ui,
@@ -103,7 +104,7 @@ impl Desk {
         self.ui.show_lights();
     }
     fn agent(&mut self, state: AgentState) {
-        self.ui.agent_states[0].2 = state;
+        self.ui.agents.states[0].2 = state;
         self.ui.show_lights();
     }
     fn file(&self, board: &str, file: &str) -> Vec<u8> {
@@ -180,7 +181,7 @@ fn a_held_key_shows_on_every_light_until_it_is_let_go() {
 #[test]
 fn a_held_key_never_hides_an_agent_that_waits() {
     let mut desk = Desk::new("held-asking");
-    let shown = &mut desk.ui.device_lights.as_mut().unwrap();
+    let shown = &mut desk.ui.lights.devices.as_mut().unwrap();
     shown.keyboard[1] = crate::status::Light::Off; // needs input: the lock LED stays off
     desk.agent(AgentState::NeedsInput);
     let pattern = desk.xbox()[0].clone();
@@ -235,7 +236,7 @@ fn pause_and_quit_take_the_held_key_off_every_light() {
 #[test]
 fn a_switched_off_light_shows_no_held_key() {
     let mut desk = Desk::new("held-off");
-    let lights = desk.ui.device_lights.as_mut().unwrap();
+    let lights = desk.ui.lights.devices.as_mut().unwrap();
     lights.on[1] = false;
     lights.keyboard_on = false;
     lights.rgb_devices[0].on = false;

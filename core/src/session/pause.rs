@@ -8,7 +8,7 @@ use std::fmt;
 /// How the last Live row was opened: Enter on it, a click, or Find (it put the cursor there,
 /// and Enter there pauses as `/pause`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Opener {
+pub enum Opener {
     #[default]
     Enter,
     Click,
@@ -17,7 +17,7 @@ pub(super) enum Opener {
 
 /// Why the run the user wanted is paused. `Display` gives the text the user reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum PauseCause {
+pub enum PauseCause {
     /// Live's ❚❚ Pause, named by how it was opened.
     LivePause(Opener),
     /// The `pause` control-socket command.
@@ -55,7 +55,7 @@ pub(super) enum PauseCause {
     /// v7.7 ticket 226: a stop signal, named as the user knows it ("SIGINT (Ctrl+C)").
     Stopped(&'static str),
     /// v7.9 ticket 99: the stage an error names failed.
-    StageFailed(vibeconsole_core::Stage),
+    StageFailed(crate::Stage),
 }
 
 impl fmt::Display for PauseCause {

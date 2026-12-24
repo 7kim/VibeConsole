@@ -275,14 +275,8 @@ pub(super) struct PromptCategoryMove {
 }
 impl Terminal {
     pub(super) fn prompt_category_move(&self, target: Option<Open>) -> Option<PromptCategoryMove> {
-        let Some(Open::Command(id @ PROMPT..SEQUENCE)) = target else {
-            return None;
-        };
-        let name = self
-            .prompt_names
-            .get(..self.prompt_names.len().min(ROWS - 3))?
-            .get(id - PROMPT)?;
-        let config = self.view.as_ref()?;
+        let name = self.pages.movable_prompt(target)?;
+        let config = self.pages.view.as_ref()?;
         let (from, to) = prompt_category_step(config, name);
         Some(PromptCategoryMove {
             name: name.clone(),
@@ -323,6 +317,7 @@ impl Terminal {
         mappings::save_config(&self.path, &config)?;
         self.read_view(Some(config));
         if let Some(index) = self
+            .pages
             .prompt_names
             .iter()
             .take(ROWS - 3)

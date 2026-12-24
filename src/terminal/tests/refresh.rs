@@ -36,7 +36,7 @@ fn session(
         ],
     });
     mappings::save_config(&ui.path, &config).unwrap();
-    ui.context_verified = true;
+    ui.modes.context_verified = true;
     let (input, midi) = midi::Input::fake();
     ui.input = Some(input);
     let clock = stop_clock(&mut ui);
@@ -373,8 +373,8 @@ fn answering(
     config.tmux_app = Some("firefox.desktop".into());
     mappings::save_config(&ui.path, &config).unwrap();
     ui.last_focus = config.tmux_app;
-    ui.agent_places = vec![(mappings::Host::Tmux, None)];
-    ui.agent_states = vec![("claude".into(), "w1".into(), AgentState::NeedsInput)];
+    ui.agents.places = vec![(mappings::Host::Tmux, None)];
+    ui.agents.states = vec![("claude".into(), "w1".into(), AgentState::NeedsInput)];
     ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
     ui.answer_next().unwrap();
     assert!(ui.answer_in_front(), "{}", ui.notice);
@@ -663,7 +663,7 @@ impl Drop for Tmux {
 }
 /// The states on screen; their files say the same.
 fn states(ui: &Terminal) -> Vec<AgentState> {
-    (ui.agent_states.iter())
+    (ui.agents.states.iter())
         .map(|(name, _, state)| {
             assert_eq!(crate::status::read(name), *state, "{name}");
             *state
@@ -731,7 +731,7 @@ fn an_outdated_tmux_answer_clears_no_changed_agent() {
     tmux.answer(&mut ui);
     assert_eq!(states(&ui)[..3], [Thinking, NeedsInput, Finished]);
     assert_eq!(crate::status::read("late-agents-d"), Thinking);
-    assert_eq!(ui.agent_states[4].2, Idle);
+    assert_eq!(ui.agents.states[4].2, Idle);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -748,7 +748,7 @@ fn an_agent_you_look_at_finishes_without_a_word() {
             crate::status::write(name, state).unwrap();
         }
     };
-    let shown = |ui: &Terminal| [0, 1].map(|agent: usize| ui.agent_states[agent].2);
+    let shown = |ui: &Terminal| [0, 1].map(|agent: usize| ui.agents.states[agent].2);
     tmux.ask(&mut ui);
     tmux.answer(&mut ui);
     report(Finished);
@@ -779,12 +779,12 @@ fn a_finished_agent_stops_asking_before_tmux_answers() {
     tmux.windows.lock().unwrap().extend(names.clone());
     tmux.ask(&mut ui);
     tmux.answer(&mut ui);
-    assert_eq!(ui.agent_states[0].2, NeedsInput);
+    assert_eq!(ui.agents.states[0].2, NeedsInput);
     crate::status::write(&names[0], Finished).unwrap();
     ui.refresh_agent_states();
-    assert_eq!(ui.agent_states[0].2, Thinking);
+    assert_eq!(ui.agents.states[0].2, Thinking);
     ui.clear_finished(&names[..1]);
-    assert_eq!(ui.agent_states[0].2, Idle);
+    assert_eq!(ui.agents.states[0].2, Idle);
     assert_eq!(crate::status::read(&names[0]), Idle);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -804,7 +804,7 @@ fn an_old_report_counts_only_while_tmux_confirms_the_agent() {
             .set_modified(hour_ago)
             .unwrap();
     }
-    let shown = |ui: &Terminal| [0, 1].map(|agent: usize| ui.agent_states[agent].2);
+    let shown = |ui: &Terminal| [0, 1].map(|agent: usize| ui.agents.states[agent].2);
     tmux.ask(&mut ui);
     assert_eq!(shown(&ui), [NeedsInput, Idle], "tmux wasn't heard yet");
     tmux.answer(&mut ui);

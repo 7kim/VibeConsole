@@ -366,7 +366,7 @@ impl Terminal {
         if enter {
             strokes.push((false, vibeconsole_core::key::Key::KEY_ENTER));
         }
-        if self.suspended || !self.wanted_run || self.output.is_none() {
+        if self.modes.suspended || !self.modes.wanted_run || self.output.is_none() {
             return Err("keyboard output: paused".into());
         }
         Ok(strokes)

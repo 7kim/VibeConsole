@@ -1,336 +1,40 @@
-//! v9 ticket 12 (refactor step 7): what the session is doing ([`RunMode`]) and the one way to
-//! change it, [`Terminal::transition`]: held keys released, risky holds cancelled, queued MIDI
-//! dropped, owned feedback restored, then the new mode. What to resume to (`wanted_run`) and
-//! why it's paused (`pause_cause`) stay on the session: a pause inside Configure leaves its
-//! menu open.
+//! v9 ticket 12 (refactor step 7): the one way to change what the session is doing
+//! ([`RunMode`]), [`Terminal::transition`]: held keys released, risky holds cancelled, queued
+//! MIDI dropped, owned feedback restored, then the new mode. What to resume to and why it's
+//! paused stay on [`Modes`]: a pause inside Configure leaves its menu open.
 
-use super::{Key, PauseCause, Screen, Terminal, configure, mappings};
+use super::{Key, ModeCause, Page, PauseCause, RunMode, Screen, Terminal, configure, mappings};
 use crate::{Result, mappings::Mapping, runtime::MODE_LINE};
-use std::fmt;
 use std::path::Path;
-
-/// What the session is doing, as the journal and `doctor` name it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) enum RunMode {
-    /// Waiting for the Akai's program; nothing runs yet.
-    #[default]
-    Starting,
-    Running,
-    /// `cause`: None before the first Run.
-    Paused {
-        cause: Option<PauseCause>,
-    },
-    /// `/configure` or a command's menus: mapped controls still fire (v7 ticket 112).
-    Configuring,
-    /// A screen that captures each press; nothing fires.
-    Detecting,
-    /// Presses are only listed: no key is sent and nothing starts.
-    Practicing,
-    /// The MIDI device was lost and is waited for.
-    Reconnecting,
-    Quitting,
-}
-impl fmt::Display for RunMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Starting => "starting",
-            Self::Running => "running",
-            Self::Paused { cause: None } => "paused",
-            Self::Paused { cause: Some(cause) } => return write!(f, "paused ({cause})"),
-            Self::Configuring => "configuring",
-            Self::Detecting => "detecting",
-            Self::Practicing => "practicing",
-            Self::Reconnecting => "reconnecting",
-            Self::Quitting => "quitting",
-        })
-    }
-}
-
-/// v9 ticket 125: the screens a cause names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Page {
-    Configure,
-    Detect,
-    Practice,
-    Learn,
-    Recording,
-    Text,
-    HardPress,
-    Pin,
-    ButtonDevice,
-    ProgSelect,
-    XboxProgSelect,
-    ProgramName,
-    XboxProgramName,
-    FeedbackIdle,
-    FeedbackCheck,
-    Agents,
-    History,
-    DonePrompt,
-    Skill,
-    Settings,
-}
-impl fmt::Display for Page {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Configure => "/configure",
-            Self::Detect => "/detect",
-            Self::Practice => "/practice",
-            Self::Learn => "Learn",
-            Self::Recording => "shortcut recording",
-            Self::Text => "a text page",
-            Self::HardPress => "Hard-press level",
-            Self::Pin => "the PIN page",
-            Self::ButtonDevice => "Add a button device",
-            Self::ProgSelect => "/prog-select",
-            Self::XboxProgSelect => "/prog-select (Xbox)",
-            Self::ProgramName => "/program-name",
-            Self::XboxProgramName => "/program-name (Xbox)",
-            Self::FeedbackIdle => "/feedback-idle",
-            Self::FeedbackCheck => "/feedback-check",
-            Self::Agents => "Agents",
-            Self::History => "undo or history",
-            Self::DonePrompt => "a done prompt",
-            Self::Skill => "a skill",
-            Self::Settings => "a settings row",
-        })
-    }
-}
-
-/// v9 ticket 125: why the mode changed, or why a gate let go in the same one. Like
-/// [`PauseCause`], a closed list: no text from a config, a prompt or a window title.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ModeCause {
-    Started,
-    Resumed,
-    ComboResumed,
-    FlowReady,
-    Unlocked,
-    /// The pause names its own cause ([`PauseCause`]).
-    Paused,
-    /// None: no single stored program matches.
-    ProgramDetected(Option<mappings::Context>),
-    ProgramChosen(mappings::Context),
-    ProgramChanged,
-    XboxProgram(u8),
-    ProgramWatchFailed,
-    WithoutProgram,
-    DeviceLost,
-    DeviceBack,
-    Opened(Page),
-    Closed(Page),
-    Quit,
-    Crashed,
-    // These let keys go and keep the mode.
-    ReleaseAll,
-    MenuButtons,
-    ButtonDevices,
-    XboxController,
-    XboxDriver,
-    TellAgent,
-    AnswerMode,
-    Saved,
-    Reloaded,
-    Editor,
-}
-impl ModeCause {
-    /// A program or device change gets its line even when the mode stays and nothing was let go.
-    fn always(self) -> bool {
-        matches!(
-            self,
-            Self::ProgramDetected(_)
-                | Self::ProgramChosen(_)
-                | Self::ProgramChanged
-                | Self::XboxProgram(_)
-                | Self::DeviceLost
-                | Self::DeviceBack
-        )
-    }
-}
-impl fmt::Display for ModeCause {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Started => "VibeConsole started",
-            Self::Resumed => "Resume",
-            Self::ComboResumed => "View + Menu",
-            Self::FlowReady => "Flow is ready",
-            Self::Unlocked => "the screen was unlocked",
-            Self::Paused => "paused",
-            Self::ProgramDetected(None) => "no single stored program matches the Akai",
-            Self::ProgramDetected(Some(context)) => {
-                return write!(f, "{} detected", mappings::program_label(*context));
-            }
-            Self::ProgramChosen(context) => {
-                return write!(f, "{} chosen", mappings::program_label(*context));
-            }
-            Self::ProgramChanged => "the Akai's program changed",
-            Self::XboxProgram(program) => return write!(f, "Xbox program {program} chosen"),
-            Self::ProgramWatchFailed => "the Akai's program can't be read",
-            Self::WithoutProgram => "Xbox, keys and button devices run without a verified program",
-            Self::DeviceLost => "the MIDI device was lost",
-            Self::DeviceBack => "the MIDI device is back",
-            Self::Opened(page) => return write!(f, "{page} opened"),
-            Self::Closed(page) => return write!(f, "{page} closed"),
-            Self::Quit => "quit",
-            Self::Crashed => "crash",
-            Self::ReleaseAll => "Release all",
-            Self::MenuButtons => "VibeConsole's window came to the front or left it",
-            Self::ButtonDevices => "a button device or picked key was taken or given back",
-            Self::XboxController => "the Xbox controller connected or disconnected",
-            Self::XboxDriver => "the Xbox driver was switched",
-            Self::TellAgent => "Tell an agent",
-            Self::AnswerMode => "answer mode",
-            Self::Saved => "assignments saved",
-            Self::Reloaded => "Reload from disk",
-            Self::Editor => "the editor opened",
-        })
-    }
-}
-
-/// The screens open over the run. Its fields are private, so only [`Terminal::transition`]
-/// and the screens below change them.
-#[derive(Default)]
-pub(super) struct Modes {
-    configuring: bool,
-    /// Over `configuring` when Learn opens from Configure.
-    detecting: bool,
-    practicing: bool,
-    quitting: bool,
-    /// v7 ticket 144: a screen that holds the Akai's own port (a program query, a rename, a
-    /// hardware check) is open: only the Xbox controller fires there.
-    akai_owned: bool,
-    /// Configure stays silent: piano mappings need Run's confirmation.
-    silent: bool,
-    /// The Akai's program changed in a menu and isn't detected again yet.
-    pending: bool,
-    /// A Program Change or an input error met while draining: the next tick handles it.
-    kept: Option<Result<[u8; 3]>>,
-    /// The mode last written to the journal, and what the gates since then let go.
-    journaled: RunMode,
-    /// Why the next line is written; kept till then, as the mode may settle later in the tick.
-    why: Option<ModeCause>,
-    released: usize,
-    drained: usize,
-}
-impl Modes {
-    /// Mapped controls fire in a menu.
-    pub(super) fn configuring(&self) -> bool {
-        self.configuring && !self.silent
-    }
-    pub(super) fn detecting(&self) -> bool {
-        self.detecting
-    }
-    pub(super) fn practicing(&self) -> bool {
-        self.practicing
-    }
-    pub(super) fn akai_owned(&self) -> bool {
-        self.akai_owned
-    }
-    /// The Akai's program may change here without closing the screen.
-    pub(super) fn follows_programs(&self) -> bool {
-        (self.configuring || self.practicing) && !self.akai_owned
-    }
-    pub(super) fn program_changing(&mut self) {
-        self.pending = self.follows_programs();
-    }
-    pub(super) fn program_detected(&mut self) {
-        (self.pending, self.silent) = (false, false);
-    }
-    pub(super) fn program_pending(&self) -> bool {
-        self.pending && self.follows_programs()
-    }
-    /// Run after a menu goes on for that menu's reason; else the user chose Resume.
-    pub(super) fn why_or_resumed(&self) -> ModeCause {
-        self.why.unwrap_or(ModeCause::Resumed)
-    }
-    /// A session that just started.
-    pub(super) fn started() -> Self {
-        Self {
-            why: Some(ModeCause::Started),
-            ..Self::default()
-        }
-    }
-    /// The MIDI input is another one now.
-    pub(super) fn input_changed(&mut self) {
-        self.kept = None;
-    }
-    #[cfg(test)]
-    pub(super) fn set_configuring(&mut self, on: bool) {
-        self.configuring = on;
-    }
-    #[cfg(test)]
-    pub(super) fn set_detecting(&mut self, on: bool) {
-        self.detecting = on;
-    }
-}
 
 impl Terminal {
     /// What the session is doing now.
     pub(super) fn mode(&self) -> RunMode {
-        if self.modes.quitting {
-            RunMode::Quitting
-        } else if self.modes.detecting || self.speed.is_some() {
-            RunMode::Detecting
-        } else if !self.wanted_run {
-            RunMode::Paused {
-                cause: self.pause_cause.clone(),
-            }
-        } else if self.modes.practicing {
-            RunMode::Practicing
-        } else if self.modes.configuring {
-            RunMode::Configuring
-        } else if self.midi_lost {
-            RunMode::Reconnecting
-        } else if self.suspended && !self.context_verified {
-            RunMode::Starting
-        } else {
-            RunMode::Running
-        }
+        self.modes.mode(self.speed.is_some())
     }
     /// The one gate every change of mode goes through. Every step runs even after one fails, so held keys are
     /// always let go and owned feedback restored; the first error is returned. Output stays
     /// suspended until the new mode resumes it.
     pub(super) fn transition(&mut self, to: RunMode, why: ModeCause) -> Result<()> {
         let was = self.mode();
-        let waiting = self.modes.why.replace(why);
+        let waiting = self.modes.because(why);
         let held = |ui: &Self| ui.output.as_ref().map_or(0, |o| o.keyboard.held());
         let before = held(self);
         let same = to == was;
         if let RunMode::Paused { cause } = &to {
-            self.pause_cause.clone_from(cause);
-            self.wanted_run = false;
+            self.modes.pause_cause.clone_from(cause);
+            self.modes.wanted_run = false;
         }
         let result = self.halt();
-        self.journal_waiting(was, waiting, why); // only once the held keys are up
+        self.journal_waiting(was, waiting); // only once the held keys are up
         self.modes.released += before.saturating_sub(held(self));
         self.drain_midi();
-        match to {
-            _ if same => return result, // the tick journals what it let go
-            RunMode::Paused { .. } => {}
-            RunMode::Quitting => self.modes.quitting = true,
-            // A screen opens only once everything was let go.
-            RunMode::Configuring | RunMode::Detecting | RunMode::Practicing if result.is_err() => {}
-            RunMode::Configuring => {
-                self.modes.configuring = true;
-                self.modes.practicing = false;
-                self.modes.silent = false;
-                self.modes.detecting = false;
-            }
-            RunMode::Detecting => self.modes.detecting = true,
-            RunMode::Practicing => {
-                self.modes.practicing = true;
-                self.wanted_run = true;
-            }
-            // The screens over the run close; whether it runs is `wanted_run`'s.
-            RunMode::Starting | RunMode::Running | RunMode::Reconnecting => {
-                self.modes.configuring = false;
-                self.modes.detecting = false;
-                self.modes.practicing = false;
-                self.modes.akai_owned = false;
-                return result; // journaled by the tick, once it's known what runs
-            }
+        if same {
+            return result; // the tick journals what it let go
         }
-        self.journal_mode();
+        if self.modes.enter(&to, result.is_ok()) {
+            self.journal_mode();
+        }
         result
     }
     /// The gate alone: the mode stays.
@@ -339,24 +43,19 @@ impl Terminal {
     }
     /// v9 ticket 125: `why` is the next line's cause.
     pub(super) fn because(&mut self, why: ModeCause) {
-        let waiting = self.modes.why.replace(why);
-        self.journal_waiting(self.mode(), waiting, why);
+        let waiting = self.modes.because(why);
+        self.journal_waiting(self.mode(), waiting);
     }
-    /// As [`Self::because`], unless a cause already waits for its line: what follows from it
-    /// never hides it.
-    pub(super) fn else_because(&mut self, why: ModeCause) {
-        self.modes.why.get_or_insert(why);
-    }
-    /// A program or device change that `why` replaces before its line is written gets it now.
-    fn journal_waiting(&mut self, mode: RunMode, waiting: Option<ModeCause>, why: ModeCause) {
-        if let Some(waiting) = waiting.filter(|w| w.always() && *w != why) {
-            self.journal_change(mode, Some(waiting));
+    /// A program or device change replaced before its line is written gets it now.
+    fn journal_waiting(&mut self, mode: RunMode, waiting: Option<ModeCause>) {
+        if waiting.is_some() {
+            self.journal_change(mode, waiting);
         }
     }
     /// The run is wanted from here on.
     pub(super) fn wants_run(&mut self, why: ModeCause) {
         self.because(why);
-        self.wanted_run = true;
+        self.modes.wanted_run = true;
     }
     /// v7.7 ticket 204: every pause names its cause, kept for the screen, the journal line
     /// (ticket 203) and the run state (ticket 224).
@@ -380,7 +79,7 @@ impl Terminal {
                 Ok(None) => return,
                 Ok(Some(message)) if message[0] & 0xf0 != 0xc0 => message,
                 kept => {
-                    self.modes.kept = Some(kept.map(Option::unwrap_or_default));
+                    self.kept_midi = Some(kept.map(Option::unwrap_or_default));
                     return;
                 }
             };
@@ -389,7 +88,7 @@ impl Terminal {
                 && let Some(output) = &mut self.output
             {
                 // Paused, it only tracks what is down; running, a dropped press is never seen.
-                if self.suspended {
+                if self.modes.suspended {
                     let _ = output.observe(event);
                 }
             }
@@ -397,7 +96,7 @@ impl Terminal {
     }
     /// The next MIDI message, one a transition kept first.
     pub(super) fn next_midi(&mut self) -> Result<Option<[u8; 3]>> {
-        match (&self.input, self.modes.kept.take()) {
+        match (&self.input, self.kept_midi.take()) {
             (None, _) => Ok(None),
             (_, Some(kept)) => kept.map(Some),
             (Some(input), None) => input.next(),
@@ -407,28 +106,13 @@ impl Terminal {
     /// a gate that let something go in the same one, with why (ticket 125: also for a program
     /// or device change that did neither). `doctor` shows the last 20.
     pub(super) fn journal_mode(&mut self) {
-        let why = self.modes.why.take();
+        let why = self.modes.take_why();
         self.journal_change(self.mode(), why);
     }
     fn journal_change(&mut self, to: RunMode, why: Option<ModeCause>) {
-        let modes = &mut self.modes;
-        let same = to == modes.journaled;
-        if same && modes.released + modes.drained == 0 && !why.is_some_and(ModeCause::always) {
-            return;
+        if let Some(change) = self.modes.change(to, why) {
+            self.journal_always(&format!("{MODE_LINE}{change}"));
         }
-        let why = match (&to, why) {
-            (RunMode::Paused { .. }, Some(ModeCause::Paused)) => String::new(), // it says why
-            (_, why) => why.map(|why| format!(" ({why})")).unwrap_or_default(),
-        };
-        let from = std::mem::replace(&mut modes.journaled, to.clone());
-        let (released, drained) = (
-            std::mem::take(&mut modes.released),
-            std::mem::take(&mut modes.drained),
-        );
-        let line = format!(
-            "{MODE_LINE}{from} → {to}{why} | keys released: {released} | MIDI messages dropped: {drained}"
-        );
-        self.journal_always(&line);
     }
     /// To the journal from the login service too, which logs its status on its own.
     pub(super) fn journal_always(&mut self, line: &str) {
@@ -442,7 +126,7 @@ impl Terminal {
 
     /// Everything a transition lets go or puts back.
     fn halt(&mut self) -> Result<()> {
-        self.suspended = true;
+        self.modes.suspended = true;
         self.password_cancelled();
         self.passwords.close(); // v9 ticket 01: the next one asks for the PIN again
         self.answer = None; // v7.9 ticket 36: a pause or any suspend leaves answer mode
@@ -454,20 +138,7 @@ impl Terminal {
         self.button_combos.cancel_at(self.clock.now());
         self.layer_tap_press = None;
         self.program_keys.cancel();
-        if let Some(lights) = &mut self.lock_lights {
-            lights.restore(); // v7 ticket 113: paused, the keyboard LED shows its own state
-        }
-        // v7 ticket 128, v7.7 ticket 189: paused, the resting effects.
-        for rgb in std::iter::once(&mut self.rgb)
-            .chain(&mut self.accessories)
-            .flatten()
-        {
-            rgb.restore();
-        }
-        if let Some(mouse) = &mut self.mouse {
-            // v7.7 ticket 190: paused, the mouse's own stored lighting.
-            mouse.want(crate::keyboard::MouseWant::Rest);
-        }
+        self.lights.rest();
         self.holds.clear();
         if let Some(pad) = &mut self.gamepad {
             pad.stop_rumble();
@@ -550,7 +221,7 @@ impl Terminal {
         menu: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         self.transition(RunMode::Configuring, ModeCause::Opened(page))?;
-        self.modes.akai_owned = akai_owned;
+        self.modes.own_akai(akai_owned);
         let result = menu(self);
         let left = self.transition(RunMode::Running, ModeCause::Closed(page));
         let result = result?;
@@ -574,12 +245,12 @@ impl Terminal {
     }
     /// Detection is over.
     pub(super) fn detected(&mut self, page: Page) -> Result<()> {
-        self.close_screen(page, self.modes.detecting)
+        self.close_screen(page, self.modes.detecting())
     }
     /// A screen that captured presses closes (if it is `open`): back to the menu it opened
     /// from, or the run.
     pub(super) fn close_screen(&mut self, page: Page, open: bool) -> Result<()> {
-        match (open, self.modes.configuring) {
+        match (open, self.modes.in_menu()) {
             (false, _) => Ok(()),
             (true, true) => self.transition(RunMode::Configuring, ModeCause::Closed(page)),
             (true, false) => self.transition(RunMode::Running, ModeCause::Closed(page)),
@@ -590,10 +261,10 @@ impl Terminal {
     /// keyboard takes the saved mappings afresh and runs again, as after any transition.
     pub(super) fn resume_configure(&mut self) -> Result<()> {
         if !(self.modes.configuring()
-            && !self.modes.detecting
-            && !self.modes.practicing
-            && self.suspended)
-            || !self.wanted_run
+            && !self.modes.detecting()
+            && !self.modes.practicing()
+            && self.modes.suspended)
+            || !self.modes.wanted_run
             || self.dictation.pending()
         {
             return Ok(());
@@ -601,7 +272,7 @@ impl Terminal {
         // Still suspended: presses queued meanwhile (a Learn screen, the editor) are read
         // and dropped here, so none fires once output runs. No replay.
         self.tick()?;
-        if !(self.suspended && self.wanted_run) {
+        if !(self.modes.suspended && self.modes.wanted_run) {
             return Ok(()); // the tick paused
         }
         let config = mappings::load_config(&self.path)?;
@@ -609,7 +280,7 @@ impl Terminal {
         if mappings.iter().any(|m| m.input == mappings::Input::Piano) {
             // ponytail: piano mappings need Run's confirmation dialog, so with one saved
             // configure stays silent as before; ask once per visit if that is ever wanted.
-            self.modes.silent = true;
+            self.modes.stay_silent();
             return Ok(());
         }
         // A reassigned pad must not keep its old action's status.
@@ -625,8 +296,8 @@ impl Terminal {
             }
             self.output = Some(crate::keyboard::Output::new(&all)?);
         }
-        self.suspended = false;
-        if self.context_verified && !self.modes.akai_owned {
+        self.modes.suspended = false;
+        if self.modes.context_verified && !self.modes.akai_owned() {
             self.connecting = true; // `tick` rebuilds feedback and resumes the keyboard
             Ok(())
         } else {
@@ -638,7 +309,7 @@ impl Terminal {
     /// 40) and the pads wait until their program is detected again. A chosen pause stays.
     pub(super) fn program_lost(&mut self) -> Result<()> {
         self.suspend(ModeCause::ProgramWatchFailed)?;
-        if self.wanted_run {
+        if self.modes.wanted_run {
             self.notice =
                 "Akai program lost: pads wait until it is detected again; the Xbox keeps running."
                     .into();
@@ -648,14 +319,14 @@ impl Terminal {
     /// v7.9 ticket 211: the MIDI input was lost and a reconnect is still pending (the run's
     /// retry, or the program watch), so Learn can say it waits for the device.
     pub(super) fn reconnecting(&self) -> bool {
-        self.midi_lost && !self.midi_open() && (self.retry.is_some() || self.follow_programs)
+        self.modes.midi_lost && !self.midi_open() && (self.retry.is_some() || self.follow_programs)
     }
     /// A transition that keeps the mode.
     pub(super) fn release_all(&mut self, why: ModeCause) -> Result<()> {
         let result = self.release(true);
         match why.always() {
             true => self.because(why),
-            false => self.else_because(why),
+            false => self.modes.else_because(why),
         }
         result
     }
@@ -692,7 +363,7 @@ impl Terminal {
             self.actions_cancelled();
         }
         let result = self.let_go(true);
-        self.else_because(ModeCause::AnswerMode);
+        self.modes.else_because(ModeCause::AnswerMode);
         result
     }
     /// [`Self::release`] without its actions.

@@ -763,25 +763,7 @@ pub fn statusline() -> Result<()> {
     Ok(())
 }
 
-/// v7.7 ticket 157: a problem `doctor` reports, with its fix.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Problem {
-    /// What it is about (`uinput`, `prerequisite`, `window extension`).
-    pub stage: &'static str,
-    pub message: String,
-    pub fix: Fix,
-}
-#[derive(Clone, Debug, PartialEq)]
-pub enum Fix {
-    /// A fixed program with fixed arguments (never a shell line), run after `ask` is
-    /// answered yes.
-    Run { args: Vec<String>, ask: String },
-    /// What to run yourself.
-    Show(String),
-    /// v7.7 ticket 242: VibeConsole's own Start or repair Wispr Flow (a transition: held keys
-    /// released, output paused while it runs), after asking.
-    Flow,
-}
+pub use vibeconsole_core::session::pages::{Fix, Problem};
 /// v7.7 ticket 157: doctor's problems that have a fix, from what was probed: `/dev/uinput`
 /// (`None` when it opens), the prerequisites on PATH and the window extension answering.
 /// `exe`: this program, which the uinput repair runs as root.
@@ -1659,7 +1641,7 @@ pub fn command(command: Setup) -> Result<()> {
             {
                 out.extend(orca_doctor(
                     &config,
-                    crate::terminal::orca_live().as_deref(),
+                    vibeconsole_core::session::agents::orca_live().as_deref(),
                 ));
             }
             let path = std::env::var("PATH").unwrap_or_default();
@@ -1815,8 +1797,8 @@ fn orca_doctor(
     config: &crate::mappings::Config,
     live: Option<&[crate::status::OrcaSession]>,
 ) -> Vec<String> {
-    use crate::terminal::OrcaPlace;
-    let places = crate::terminal::orca_places(config, live, &[]);
+    use vibeconsole_core::session::agents::OrcaPlace;
+    let places = vibeconsole_core::session::agents::orca_places(config, live, &[]);
     config
         .agents
         .iter()

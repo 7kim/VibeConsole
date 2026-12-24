@@ -290,9 +290,9 @@ impl Terminal {
     pub(super) fn follow_tmux_agents(&mut self) {
         let now = self.clock.now();
         let old = |agent: &str| {
-            crate::status::report_age(agent).is_some_and(|age| age >= self.stale_after)
+            crate::status::report_age(agent).is_some_and(|age| age >= self.agents.stale_after)
         };
-        let mut agents = (self.agent_states.iter().zip(&self.agent_places))
+        let mut agents = (self.agents.states.iter().zip(&self.agents.places))
             .filter(|((name, _, state), (host, _))| {
                 host.backend().windows && (state.is_busy() || old(name))
             })
@@ -330,7 +330,7 @@ impl Terminal {
             let names = agents.iter().map(|a| (a.agent.0.clone(), false));
             self.refresh.there = names.collect();
         }
-        agents.retain(|a| self.agent_states.contains(&a.agent)); // not those just cleared
+        agents.retain(|a| self.agents.states.contains(&a.agent)); // not those just cleared
         // Each question starts tmux: an agent that does nothing is asked about less often.
         let quiet = |at: Instant| now.saturating_duration_since(at) >= QUIET_EVERY;
         if self.refresh.quiet_asked.is_none_or(quiet) {
@@ -350,7 +350,7 @@ impl Terminal {
         // One that finished since tmux last answered shows as thinking until the next answer:
         // you may be looking at it, and then nothing says it finished.
         if let Some(looked) = &self.refresh.looked {
-            for shown in (self.agent_states.iter_mut())
+            for shown in (self.agents.states.iter_mut())
                 .filter(|a| a.2 == AgentState::Finished)
                 .filter(|a| agents.iter().any(|b| b.agent == **a))
                 .filter(|a| {

@@ -1,11 +1,8 @@
-mod agent_state;
 mod change_input;
 mod crash;
 mod dictation;
 mod history;
-mod lights;
 mod passwords;
-mod pause;
 mod practice;
 mod prompts;
 mod refresh;
@@ -29,12 +26,9 @@ use crate::{
 use change_input::change_input;
 use dictation::{Cancelled, Dictation};
 use history::*;
-use lights::Lights;
 use passwords::{Passwords, Varlock, password_action, passwords_menu};
-use pause::{Opener, PauseCause};
 use prompts::*;
 use refresh::Refresh;
-use run_mode::{ModeCause, Modes, Page, RunMode};
 use speaker::Speaker;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,7 +40,12 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use vibeconsole_core::config::{PROGRAM, preset_files, preset_name};
-use vibeconsole_core::numbers::{self, Numbers};
+use vibeconsole_core::session::agents::*;
+use vibeconsole_core::session::families::*;
+use vibeconsole_core::session::lights::Lights;
+use vibeconsole_core::session::pages::*;
+use vibeconsole_core::session::pause::{Opener, PauseCause};
+use vibeconsole_core::session::run_mode::{ModeCause, Modes, Page, RunMode};
 use vibeconsole_core::system::clock::local;
 use vibeconsole_core::system::desktop::{AS_ADMIN, SETTINGS, SPEAK, on_bus};
 use vibeconsole_core::system::terminal as tty;
@@ -688,7 +687,6 @@ enum VoicePhase {
 /// v9 ticket 05: whether a status pad's action runs: `Ok(None)` can't be known, `Err` the
 /// probe failed, and why.
 type Sample = std::result::Result<Option<bool>, String>;
-const SHORTCUT_CLASH: &str = "Shortcut clash";
 type ClashProbe = (Vec<String>, std::sync::mpsc::Receiver<Vec<String>>);
 struct StatusProbe {
     /// Each with the action it was taken for: a layer change may have given the control another.
@@ -718,9 +716,6 @@ struct Terminal {
     catch_said: String,
     /// Detect's saved Xbox labels, refreshed before a frame is drawn.
     detect_xbox: Option<DetectXbox>,
-    /// The controller's Xbox button light (v7 ticket 64): steady while running, slow blink
-    /// otherwise; dropping it (unplug, quit) puts back what it showed before.
-    button_light: Option<crate::gamepad::ButtonLight>,
     /// v7 ticket 108: the controller headset as default speaker and mic; dropping it puts
     /// the old defaults back. None until the option is first on.
     headset_audio: Option<crate::gamepad::HeadsetAudio>,
@@ -762,26 +757,6 @@ struct Terminal {
     /// that doesn't report focus), and since when B is down on Learn or Detect.
     terminal_focus: Option<bool>,
     leave_hold: Option<Instant>,
-    /// v7 ticket 113: the keyboard's lock-key LEDs, opened when first needed; a failure to
-    /// open is said once, not retried every tick.
-    lock_lights: Option<crate::keyboard::LockLights>,
-    lock_failed: bool,
-    /// The keyboard lights `lock_lights` was opened with (v7 ticket 128).
-    lock_choice: [bool; 4],
-    /// v7 ticket 128: Razer keyboards' RGB backlight, opened when an effect is first due.
-    rgb: Option<crate::keyboard::RgbKeyboards>,
-    rgb_failed: bool,
-    /// v7.7 ticket 228: the Xbox button light failed a write this run (until it reopens on a
-    /// connection or is switched off), and the M light was chosen but couldn't be opened.
-    button_light_failed: bool,
-    macro_missing: bool,
-    /// v7.7 ticket 189: the Razer speakers and mousepad, in `status::ACCESSORIES` order.
-    accessories: [Option<crate::keyboard::RgbKeyboards>; 2],
-    accessories_failed: [bool; 2],
-    speakers_unavailable: Option<String>,
-    /// v7.7 ticket 190: the Logitech G502's logo light through logirgb, started when a state
-    /// is first due; ticket 191: on its own thread.
-    mouse: Option<crate::keyboard::MouseWorker>,
     /// The focused app's profile (v7 ticket 12); None is Default.
     profile: Option<String>,
     /// Real sessions follow the focused app; tests never call the desktop.
@@ -812,7 +787,6 @@ struct Terminal {
     pointer: Option<crate::gamepad::Pointer>,
     pointer_carry: (f32, f32),
     pointer_at: Instant,
-    context_verified: bool,
     follow_programs: bool,
     follow_retry: Instant,
     /// v7.9 ticket 232: since when the connected Akai has had no MIDI port.
@@ -851,16 +825,6 @@ struct Terminal {
     combo_resume: bool,
     /// v9 ticket 39: whether the screen is locked, and the resume its unlock owes.
     screen_lock: screen_lock::ScreenLock,
-    /// (agent, tmux window, state), refreshed every `STATUS_EVERY`.
-    agent_states: Vec<(String, String, AgentState)>,
-    /// v9 ticket 13: how old the last report of each agent or outside folder is whose state
-    /// is unknown because of it, and the limit (`Config::stale_after_minutes`).
-    report_ages: BTreeMap<String, Duration>,
-    stale_after: Duration,
-    /// v7.9 tickets 151, 153: each app-server agent's last turn (duration, thread tokens,
-    /// failed) as Live shows it, "cx: last turn 2.1 s · thread 9025 tokens"; refreshed with
-    /// the states.
-    turn_notes: Vec<String>,
     /// v7.9 ticket 320: each agent knob's latest queued line, until answered: its job id,
     /// agent, line and level. An older line's result changes nothing.
     knob_lines: std::collections::HashMap<Control, (u64, String, String, usize)>,
@@ -872,15 +836,10 @@ struct Terminal {
     reopening_said: bool,
     /// Status lights' own state and Test the lights (`lights.rs`).
     lights: Lights,
-    /// v7.7 ticket 212: the busy state the RGB lights show and when it began: in-step frames
-    /// count their cycle from then.
-    rgb_step: (Option<usize>, Instant),
-    /// v9 ticket 13: the keys held now, each since when.
-    held_since: BTreeMap<vibeconsole_core::key::Key, Instant>,
+    agents: Agents,
+    pages: Pages,
     /// v7.7 ticket 225: the pointer stick is off centre, so the wait for a key is short.
     pointer_moving: bool,
-    /// v7.7 ticket 204: why output was last paused (a key, a click, an event; never prompt text).
-    pause_cause: Option<PauseCause>,
     /// v7.7 ticket 224: where the login service keeps its run state for `startup-status`
     /// (None in every other session), and the state last written there.
     run_state_file: Option<PathBuf>,
@@ -908,27 +867,8 @@ struct Terminal {
     /// Tests: act as a terminal run, though opened headless.
     #[cfg(test)]
     terminal_run: bool,
-    /// v7.7 ticket 151: each agent's host and folder, in `agent_states` order.
-    agent_places: Vec<(mappings::Host, Option<String>)>,
-    orca_places: BTreeMap<String, OrcaPlace>,
-    /// v7.7 ticket 151: folder → project (its git top-level folder's name), found in the
-    /// status refresh, never while drawing.
-    projects: BTreeMap<String, String>,
-    /// v7.7 ticket 151: the Live Agents pane shows cards (config `agents-view gallery`).
-    agent_cards: bool,
     /// v7.7 ticket 151: the status control pressed last and when, for its lit line.
     pressed: Option<(Control, Instant)>,
-    /// v7.7 ticket 152: what the tabs list, read after each command and with the status
-    /// refresh, never while drawing: the config, the prompt files, Xbox tuning's rows.
-    view: Option<mappings::Config>,
-    prompt_names: Vec<String>,
-    done_names: Vec<String>,
-    /// v9 ticket 98: the skills made here (name, description), and how many are deleted.
-    my_skills: Vec<(String, String)>,
-    deleted_skills: usize,
-    /// Delete's dry run copies config. Reuse its counts until the view changes.
-    prompt_sequence_use_counts: OnceCell<Vec<Option<usize>>>,
-    tuning_rows: Vec<String>,
     /// v7.7 ticket 156: a MIDI press was seen (with `last_xbox`: the device used last); an
     /// Xbox controller was connected at some point; the hint line for the device used last.
     midi_used: bool,
@@ -937,86 +877,32 @@ struct Terminal {
     hint_line: [String; 2],
     /// v7.9 ticket 52: the config's save count the hints were last built at.
     seen_saves: u64,
-    /// v7.7 ticket 157: doctor's problems with a fix, read on 8 System and every 30 s.
-    problems: Vec<crate::runtime::Problem>,
     problems_at: Option<Instant>,
     clash_keys: Vec<String>,
     clash_at: Option<Instant>,
     clash_probe: Option<ClashProbe>,
-    /// v7.7 ticket 158: every VibeConsole skill is in `~/.claude/skills` (read on 3 Agents).
-    skills_installed: bool,
-    /// Install status of each agent on 3 Agents.
-    agents_found: Vec<Option<String>>,
-    /// v7.8 ticket 47: per agent, the method and command Install agents would use, or why
-    /// none can; and the installer tools found on PATH (looked up, never run).
-    install_plans: Vec<std::result::Result<(mappings::Installer, &'static str), String>>,
-    installer_tools: Vec<&'static str>,
-    /// v7.8 ticket 50: 3 Agents' Claude Code and Codex rows: CLI, hooks, last report.
-    reporting: [String; crate::status::TOOLS.len()],
-    /// v7.9 ticket 126: the Orca folder check for this visit to 3 Agents.
-    orca_check: Option<OrcaFolderCheck>,
     lookup_path: Option<String>,
     #[cfg(test)]
     lookup_home: Option<PathBuf>,
     /// v7.9 ticket 143: the app-server agents Go to opens once their Ensure agent step is
     /// done; a cancel forgets them.
     codex_go_to: std::collections::BTreeSet<String>,
-    /// v7.7 ticket 179: Start at login as the login service said when 8 System was drawn;
-    /// None when it couldn't be read.
-    login_on: Option<bool>,
-    /// v7.7 ticket 160: the controller map shows Bank B / Layer 2 (the view only).
-    map_bank_b: bool,
-    /// v7.9 ticket 11: the layer the map shows (1–8).
-    map_layer: u8,
-    /// v7.7 ticket 161: per agent (or outside session), its state and since when; seconds
-    /// busy (not idle) per 7½-minute slot, the last eight kept; in memory only.
-    agent_since: BTreeMap<String, (AgentState, Instant)>,
-    busy: BTreeMap<String, std::collections::VecDeque<(u64, u32)>>,
-    tracked_at: Instant,
-    started: Instant,
-    /// v7.7 ticket 161: `z` Focus: only the agents that need you.
-    focus: bool,
-    /// v7.7 ticket 162: per agent, (percent used, window size, tokens so far) from its
-    /// context file and transcript; read in the status refresh; transcripts by bytes read.
-    /// v9 ticket 03: each row's numbers by its session ID (key: the agent's name, or a
-    /// folder row's folder), and when they were reported.
-    contexts: BTreeMap<String, (Numbers, std::time::SystemTime)>,
-    token_cache: BTreeMap<PathBuf, (u64, u64)>,
-    /// v9 ticket 03: Codex session files by session ID, how far each was read, and IDs with
-    /// no file yet (looked for again after a while).
-    codex_files: BTreeMap<String, PathBuf>,
-    codex_reads: BTreeMap<PathBuf, numbers::CodexRead>,
-    codex_missing: BTreeMap<String, Instant>,
-    /// v9 ticket 03: `<CODEX_HOME>/sessions` (tests set their own; none by default).
-    codex_sessions: Option<PathBuf>,
-    /// v9 ticket 03: each folder row's busy sessions (hook session ID, program).
-    folder_ids: BTreeMap<String, Vec<(String, &'static str)>>,
-    /// v9 ticket 03 review: whether each agent (as `agent_places`) launches Codex.
-    agent_codex: Vec<bool>,
-    /// v7.7 ticket 163: what Undo would undo (`14:02 · Bank A Pad 5 → Orca IDE`), read on
-    /// 2 Mappings.
-    undo_row: String,
     /// v7.7 ticket 164: the usage log's folder (a temporary one in tests), the counts not
     /// written yet, when they were last written, and Insights' panes (read on 9 Insights).
     usage_dir: Option<PathBuf>,
     usage_pending: crate::usage::Day,
     usage_at: Instant,
-    insights: Vec<(String, Vec<String>)>,
     insights_at: Option<Instant>,
-    /// v7 ticket 86: each device's switch and patterns; None while Status lights is off.
-    device_lights: Option<crate::status::DevicePatterns>,
-    /// v7.8 ticket 28: devices following an agent that isn't in the Agents list (named once).
-    unknown_follows: Vec<String>,
     status_at: Instant,
     controller: Option<crate::feedback::Controller>,
     resolver: Option<crate::feedback::Resolver>,
     idle: crate::feedback::Settings,
     path: PathBuf,
     run_mappings: Vec<Mapping>,
-    wanted_run: bool,
-    suspended: bool,
-    /// v9 ticket 12: the screens open over the run; only `run_mode` writes it.
+    /// What the session is doing and wants to do; only `run_mode` opens and closes its screens.
     modes: Modes,
+    /// A Program Change or an input error met while draining: the next tick handles it.
+    kept_midi: Option<Result<[u8; 3]>>,
     /// v9 ticket 12: the Practice page's presses and unsaved setup, while it's open.
     practice: Option<practice::Practice>,
     crash: crash::Crash,
@@ -1042,8 +928,6 @@ struct Terminal {
     cc_values: BTreeMap<(u8, u8), u8>,
     bend: Option<(u8, u16)>,
     at_menu: bool,
-    /// v7.9 ticket 211: the MIDI input was lost and a reconnect is pending; cleared once open.
-    midi_lost: bool,
     menu: usize,
     /// The active tab (v7.7 ticket 150); `menu` is the selected row inside it.
     tab: usize,
@@ -1073,21 +957,7 @@ struct Terminal {
 
 impl Terminal {
     fn run_label(&self) -> String {
-        if !self.wanted_run {
-            // v7.7 ticket 204: with its cause.
-            match &self.pause_cause {
-                None => "PAUSED".into(),
-                Some(cause) => format!("PAUSED ({cause})"),
-            }
-        } else if !self.context_verified {
-            "RUNNING (detecting program; actions inactive)".into()
-        } else if self.suspended {
-            "RUNNING (menu open; actions suspended)".into()
-        } else if self.retry.is_some() || self.connecting {
-            "RUNNING (waiting for MIDI/readiness)".into()
-        } else {
-            "RUNNING".into()
-        }
+        (self.modes).label(self.retry.is_some() || self.connecting)
     }
 
     /// v7.7 ticket 224: the run state `startup-status` shows: running, with the program and
@@ -1097,7 +967,7 @@ impl Terminal {
         let program = format!(
             "{} {}",
             mappings::program_label(self.context),
-            if self.context_verified {
+            if self.modes.context_verified {
                 "verified"
             } else {
                 "unverified"
@@ -1109,7 +979,7 @@ impl Terminal {
             // v7.7 ticket 253: unverified, the notice says why and how to recover.
             // v7.7 ticket 269: the kept reason first, whatever notice came after it.
             Some(more)
-                if !self.context_verified
+                if !self.modes.context_verified
                     && !(self.waiting.is_empty() && self.notice.is_empty()) =>
             {
                 format!(
@@ -1130,6 +1000,7 @@ impl Terminal {
                 // v7.7 ticket 204: the cause first, then what went wrong (the error, which
                 // names its stage), else the notice.
                 let mut why = self
+                    .modes
                     .pause_cause
                     .iter()
                     .map(ToString::to_string)
@@ -1171,7 +1042,7 @@ impl Terminal {
         let program = format!(
             "{} {}",
             mappings::program_label(self.context),
-            if self.context_verified {
+            if self.modes.context_verified {
                 "verified"
             } else {
                 "unverified"
@@ -1267,6 +1138,57 @@ impl Terminal {
         Ok(())
     }
 
+    /// The controller used last, as the status line names it; `level_shown`: with 2
+    /// Mappings' hard-press level.
+    fn controller_used(&self, level_shown: bool) -> Used {
+        if self.last_xbox && self.gamepad.is_some() {
+            // v7 ticket 115; v7.8 ticket 06: its name (or Program N), link and driver.
+            let name = match &self.detect_xbox {
+                Some(xbox) => xbox.program_name.clone(),
+                None => mappings::load_config(&self.path)
+                    .map(|c| mappings::xbox_program_name(&c, self.xbox_program))
+                    .unwrap_or_default(),
+            };
+            // v7.9 ticket 11: the layer in use, while a layer button holds one.
+            let layer = match self.layer_key {
+                Some(key) if self.layer > 1 => {
+                    format!(" · layer {} ({})", self.layer, layer_label(key.id))
+                }
+                _ => String::new(),
+            };
+            let link = format!("{layer}{}", self.xbox_link);
+            return Used::Xbox(xbox_header(&name, self.xbox_program, &link));
+        }
+        // Stored names are only shown while the MPK is connected (ticket 85).
+        let stored = (self.program_names)
+            .get(usize::from(self.context.slot().unwrap_or(u8::MAX)))
+            .filter(|_| self.input.is_some());
+        let program = match (&self.device, stored) {
+            (Some(device), _) => format!("MIDI device {device}"),
+            (None, Some(name)) => format!("Akai MPK mini · {}", named_program(name)),
+            (None, None) => format!("Akai MPK mini · {}", mappings::program_label(self.context)),
+        };
+        let level = self.hard_level;
+        let hit = self.detector.velocity.map(|(_, hit)| hit);
+        // v7.9 ticket 84: on 1 Live, the hard-press level, and the last hit's strength once
+        // there is one; ticket 163: hard or soft, by the session's own test. Other tabs keep
+        // their rows.
+        let hard = match hit {
+            Some(hit) if level_shown => format!(" · hard ≥{level} · hit {hit}"),
+            None if level_shown => format!(" · hard ≥{level}"),
+            _ if self.tab != 0 => String::new(),
+            Some(hit) => {
+                let kind = hit_kind(hit, level);
+                format!(" · hard press from {level} · last hit {hit} ({kind})")
+            }
+            None => format!(" · hard press from {level}"),
+        };
+        Used::Akai {
+            program,
+            verified: self.modes.context_verified,
+            hard,
+        }
+    }
     /// Tiled layout for `text` in the details pane (SPEC-UI layout).
     fn screen(&self, text: &str) -> crate::screen::Screen {
         let size = self.size();
@@ -1320,81 +1242,17 @@ impl Terminal {
                 crate::screen::bulb(input_on)
             )
         };
-        // Stored names are only shown while the MPK is connected (ticket 85).
-        let program = match (
-            &self.device,
-            self.program_names
-                .get(usize::from(self.context.slot().unwrap_or(u8::MAX)))
-                .filter(|_| self.input.is_some()),
-        ) {
-            (Some(device), _) => format!("MIDI device {device}"),
-            (None, Some(name)) => format!("Akai MPK mini · {}", named_program(name)),
-            (None, None) => format!("Akai MPK mini · {}", mappings::program_label(self.context)),
-        };
-        let xbox = self.last_xbox && self.gamepad.is_some();
-        let program = if xbox {
-            // v7 ticket 115; v7.8 ticket 06: its name (or Program N), link and driver.
-            let name = match &self.detect_xbox {
-                Some(xbox) => xbox.program_name.clone(),
-                None => mappings::load_config(&self.path)
-                    .map(|c| mappings::xbox_program_name(&c, self.xbox_program))
-                    .unwrap_or_default(),
-            };
-            // v7.9 ticket 11: the layer in use, while a layer button holds one.
-            let layer = match self.layer_key {
-                Some(key) if self.layer > 1 => {
-                    format!(" · layer {} ({})", self.layer, layer_label(key.id))
-                }
-                _ => String::new(),
-            };
-            xbox_header(
-                &name,
-                self.xbox_program,
-                &format!("{layer}{}", self.xbox_link),
-            )
-        } else {
-            let verified = if self.context_verified {
-                "hardware/RAM verified"
-            } else {
-                "select hardware to verify"
-            };
-            // v7.9 ticket 84: on 1 Live, the hard-press level, and the last hit's strength once
-            // there is one; ticket 163: hard or soft, by the session's own test. Other tabs keep
-            // their rows (Mappings' short form is added below, only when it fits).
-            let level = self.hard_level;
-            let strength = match self.detector.velocity {
-                _ if self.tab != 0 => String::new(),
-                Some((_, hit)) => {
-                    let kind = hit_kind(hit, level);
-                    format!(" · hard press from {level} · last hit {hit} ({kind})")
-                }
-                None => format!(" · hard press from {level}"),
-            };
-            format!("{program} ({verified}){strength}")
-        };
         // v7.7 ticket 160: the app profile in use, as a chip.
         let chip = self.profile_chip();
-        let header = if xbox {
-            // v7.8 ticket 06: `Xbox · Apps · USB · xone · RUNNING | … | 0 await release`.
-            format!(
-                "{connection_line}\n{program} · {} | {chip}",
-                state_lines.next().unwrap_or_default()
-            )
-        } else {
-            let state = state_lines.next().unwrap_or_default();
-            // v7.9 ticket 164 (in 163): Mappings shows a short form only when its row still fits,
-            // so Configure keeps every row (narrow_resize at 19x100).
-            let short = match self.detector.velocity {
-                Some((_, hit)) => format!(" · hard ≥{} · hit {hit}", self.hard_level),
-                None => format!(" · hard ≥{}", self.hard_level),
-            };
-            let with = format!("{program}{short} | {chip} | {state}");
-            if self.tab == 1 && with.chars().count() < size.0 {
-                format!("{connection_line}\n{with}")
-            } else {
-                format!("{connection_line}\n{program} | {chip} | {state}")
-            }
-        };
+        let run = state_lines.next().unwrap_or_default();
+        let line = |short| status_line(&self.controller_used(short), &chip, run);
+        // v7.9 ticket 164 (in 163): Mappings names the hard-press level only when its row still
+        // fits, so Configure keeps every row (narrow_resize at 19x100).
+        let status = (self.tab == 1 && !(self.last_xbox && self.gamepad.is_some()))
+            .then(|| line(true))
+            .filter(|long| long.chars().count() < size.0)
+            .unwrap_or_else(|| line(false));
+        let header = format!("{connection_line}\n{status}");
         let mut live = state_lines.map(String::from).collect::<Vec<_>>();
         let notice = if !self.error.is_empty() {
             format!("Error: {}", self.error.replace('\n', " "))
@@ -1476,8 +1334,8 @@ impl Terminal {
         if unplugged {
             tabs[4] += " !";
         }
-        if !self.problems.is_empty() {
-            tabs[7] += &format!(" !{}", self.problems.len());
+        if !self.pages.problems.is_empty() {
+            tabs[7] += &format!(" !{}", self.pages.problems.len());
         }
         let mut screen = crate::screen::Screen {
             tabs,
@@ -1490,7 +1348,7 @@ impl Terminal {
             details: text.into(),
             notice,
             live: Vec::new(),
-            hints: hints.into(),
+            hints,
             panes: Vec::new(),
         };
         // `> ` marks the selection only on the menu; a command's screen shows it as `• `.
@@ -1552,7 +1410,7 @@ impl Terminal {
         self.detector.observe(message)
     }
     fn reset_input_lights(&mut self) {
-        self.modes.input_changed();
+        self.kept_midi = None;
         self.detector = Detector::default();
         self.input_flash = None;
         self.note_flashes.clear();
@@ -2314,7 +2172,6 @@ impl Terminal {
             catch_at: None,
             catch_said: String::new(),
             detect_xbox: None,
-            button_light: None,
             headset_audio: None,
             layer: 1,
             layer_key: None,
@@ -2335,17 +2192,6 @@ impl Terminal {
             terminal_focus: None,
             leave_hold: None,
             answer: None,
-            lock_lights: None,
-            lock_failed: false,
-            lock_choice: [false; 4],
-            rgb: None,
-            rgb_failed: false,
-            button_light_failed: false,
-            macro_missing: false,
-            accessories: [None, None],
-            accessories_failed: [false; 2],
-            speakers_unavailable: None,
-            mouse: None,
             profile: None,
             follow_apps: false,
             focus_unavailable: false,
@@ -2361,7 +2207,6 @@ impl Terminal {
             pointer: None,
             pointer_carry: (0.0, 0.0),
             pointer_at: Instant::now(),
-            context_verified: true,
             follow_programs: false,
             follow_retry: Instant::now(),
             port_missing_since: None,
@@ -2389,18 +2234,25 @@ impl Terminal {
             probed: BTreeMap::new(),
             xbox_status: Vec::new(),
             probe: None,
-            agent_states: Vec::new(),
-            report_ages: BTreeMap::new(),
-            stale_after: Duration::from_secs(30 * 60),
-            turn_notes: Vec::new(),
             knob_lines: Default::default(),
             overtaken_knob_lines: Default::default(),
             reopening_said: false,
-            lights: Lights::default(),
-            rgb_step: (None, Instant::now()),
-            held_since: BTreeMap::new(),
+            #[cfg(test)]
+            agents: Agents::default(),
+            #[cfg(not(test))]
+            agents: Agents {
+                codex_sessions: (crate::status::TOOLS[1].hooks_file().ok())
+                    .and_then(|file| Some(file.parent()?.join("sessions"))),
+                ask_processes: true,
+                ..Agents::default()
+            },
+            // Tests never start the real logirgb; they put a fake one in `lights.mouse`.
+            #[cfg(test)]
+            lights: Lights::new(|| Box::new(|_: &[&str]| Err("logirgb: not run in tests".into()))),
+            #[cfg(not(test))]
+            lights: Lights::new(crate::keyboard::logirgb_runner),
+            pages: Pages::default(),
             pointer_moving: false,
-            pause_cause: None,
             run_state_file: None,
             stated: String::new(),
             waiting: String::new(),
@@ -2418,58 +2270,19 @@ impl Terminal {
             listening: None,
             #[cfg(test)]
             terminal_run: false,
-            agent_places: Vec::new(),
-            orca_places: BTreeMap::new(),
-            projects: BTreeMap::new(),
-            agent_cards: false,
             pressed: None,
-            view: None,
-            prompt_names: Vec::new(),
-            done_names: Vec::new(),
-            my_skills: Vec::new(),
-            deleted_skills: 0,
-            prompt_sequence_use_counts: OnceCell::new(),
-            tuning_rows: Vec::new(),
             midi_used: false,
             xbox_seen: false,
             hint_line: Default::default(),
             seen_saves: 0,
-            problems: Vec::new(),
             problems_at: None,
             clash_keys: Vec::new(),
             clash_at: None,
             clash_probe: None,
-            skills_installed: false,
-            agents_found: Vec::new(),
-            install_plans: Vec::new(),
-            installer_tools: Vec::new(),
-            reporting: Default::default(),
-            orca_check: None,
             lookup_path: None,
             #[cfg(test)]
             lookup_home: None,
             codex_go_to: Default::default(),
-            login_on: None,
-            map_bank_b: false,
-            map_layer: 1,
-            agent_since: BTreeMap::new(),
-            busy: BTreeMap::new(),
-            tracked_at: Instant::now(),
-            started: Instant::now(),
-            focus: false,
-            contexts: BTreeMap::new(),
-            token_cache: BTreeMap::new(),
-            codex_files: BTreeMap::new(),
-            codex_reads: BTreeMap::new(),
-            codex_missing: BTreeMap::new(),
-            #[cfg(not(test))]
-            codex_sessions: (crate::status::TOOLS[1].hooks_file().ok())
-                .and_then(|file| Some(file.parent()?.join("sessions"))),
-            #[cfg(test)]
-            codex_sessions: None,
-            folder_ids: BTreeMap::new(),
-            agent_codex: Vec::new(),
-            undo_row: String::new(),
             #[cfg(test)]
             usage_dir: Some(std::env::temp_dir().join(format!(
                 "vibeconsole-test-usage-{}-{:?}",
@@ -2480,19 +2293,15 @@ impl Terminal {
             usage_dir: crate::usage::dir().ok(),
             usage_pending: crate::usage::Day::default(),
             usage_at: Instant::now(),
-            insights: Vec::new(),
             insights_at: None,
-            device_lights: None,
-            unknown_follows: Vec::new(),
             status_at: Instant::now(),
             controller: None,
             resolver: None,
             idle: crate::feedback::Settings::default(),
             path: path.to_path_buf(),
             run_mappings: Vec::new(),
-            wanted_run: false,
-            suspended: false,
             modes: Modes::started(),
+            kept_midi: None,
             practice: None,
             crash: crash::Crash::default(),
             crashed_in: None,
@@ -2514,7 +2323,6 @@ impl Terminal {
             cc_values: BTreeMap::new(),
             bend: None,
             at_menu: false,
-            midi_lost: false,
             menu: 0,
             tab: 0,
             tab_rows: [0; 10],
@@ -2579,20 +2387,22 @@ impl Terminal {
                 Ok(probed) => {
                     self.probed = probed.mappings;
                     if let Some(speakers) = probed.speakers
-                        && self.speakers_on()
+                        && self.lights.speakers_on()
                     {
                         match speakers {
                             Ok(rgb) => {
-                                if self.speakers_unavailable.take().is_some() {
-                                    self.accessories_failed[0] = false;
+                                if self.lights.speakers_unavailable.take().is_some() {
+                                    self.lights.accessories_failed[0] = false;
                                 }
-                                if self.accessories[0].is_none() && !self.accessories_failed[0] {
-                                    self.accessories[0] = Some(rgb);
+                                if self.lights.accessories[0].is_none()
+                                    && !self.lights.accessories_failed[0]
+                                {
+                                    self.lights.accessories[0] = Some(rgb);
                                 }
                             }
                             Err(error) => {
-                                self.speakers_unavailable = Some(error);
-                                if let Some(rgb) = self.accessories[0].take() {
+                                self.lights.speakers_unavailable = Some(error);
+                                if let Some(rgb) = self.lights.accessories[0].take() {
                                     rgb.disconnected();
                                 }
                             }
@@ -2612,7 +2422,7 @@ impl Terminal {
             .status_mappings()
             .map(|m| (m.control, m.action.clone()))
             .collect::<Vec<_>>();
-        let speakers_on = !cfg!(test) && self.speakers_on();
+        let speakers_on = !cfg!(test) && self.lights.speakers_on();
         if pads.is_empty() && !speakers_on {
             return;
         }
@@ -2628,7 +2438,8 @@ impl Terminal {
         // v9 ticket 05: Flow is asked as the dictation asks it, so a failure keeps its words.
         let flow = self.dictation.running_probe();
         let agents = self
-            .agent_states
+            .agents
+            .states
             .iter()
             .map(|(name, window, _)| (name.clone(), window.clone()))
             .collect::<Vec<_>>();
@@ -2701,152 +2512,10 @@ impl Terminal {
             })
             .collect()
     }
-    /// v7.7 ticket 231: what the lights show and who sets it, from the same `alert_states`
-    /// the lights use: `Lights: finished · session /home/me/other`, or that they rest.
-    fn lights_holder(&self) -> String {
-        let sources = self.alert_states();
-        let states = sources.iter().map(|(_, s)| *s).collect::<Vec<_>>();
-        let Some(i) = crate::status::busy_index(&states) else {
-            return "Lights: resting (every agent and session idle)".into();
-        };
-        let state = crate::status::BUSY[i];
-        let who = (sources.iter())
-            .find(|(_, s)| *s == state)
-            .map_or("", |(who, _)| who.as_str());
-        if self.lights.testing() {
-            format!("Lights: {state} · Test the lights")
-        } else if self.agent_states.iter().any(|(name, _, _)| name == who) {
-            format!("Lights: {state} · agent {who}")
-        } else {
-            format!("Lights: {state} · session {who}")
-        }
-    }
     /// v7.7 ticket 151: every agent and outside session, most urgent first: needs input,
     /// decision, working, idle, finished (stable within a state).
     fn agent_rows(&self) -> Vec<AgentRow> {
-        self.agent_rows_at(Instant::now())
-    }
-    /// v7.7 ticket 161: what was tracked, seen at `now`: the wait and the last hour.
-    fn agent_rows_at(&self, now: Instant) -> Vec<AgentRow> {
-        // v9 ticket 03: the row's numbers and their age; how long it has been in its state.
-        let numbers_seen = |key: &str| {
-            let (numbers, at) = self.contexts.get(key)?;
-            Some((numbers.clone(), at.elapsed().unwrap_or_default()))
-        };
-        // CI's PTY check: whole minutes only, so an idle screen stays quiet; a row that
-        // isn't running has no time in it.
-        let in_state = |name: &str, state: AgentState| {
-            let running = !matches!(
-                state,
-                AgentState::NotRunning
-                    | AgentState::OtherFolder
-                    | AgentState::SessionEnded
-                    | AgentState::StatusUnknown
-            );
-            (self.agent_since.get(name))
-                .filter(|(since, _)| running && *since == state)
-                .map(|(_, at)| now.saturating_duration_since(*at))
-                .filter(|lasted| *lasted >= Duration::from_secs(60))
-                .map(|lasted| Duration::from_secs(lasted.as_secs() / 60 * 60))
-        };
-        let waiting = |name: &str, state: AgentState| {
-            (state.asks() || state == AgentState::Finished)
-                .then(|| self.agent_since.get(name))
-                .flatten()
-                .filter(|(since, _)| *since == state)
-                .map(|(_, at)| now.saturating_duration_since(*at))
-        };
-        let hour = |name: &str| {
-            let slot = now.saturating_duration_since(self.started).as_secs() / 450;
-            let busy = self.busy.get(name);
-            (slot.saturating_sub(7)..=slot)
-                .map(|s| {
-                    let secs = busy
-                        .and_then(|b| b.iter().find(|(at, _)| *at == s))
-                        .map_or(0, |(_, secs)| *secs);
-                    match secs {
-                        0 => ' ',
-                        1..=112 => '▁',
-                        113..=225 => '▃',
-                        226..=337 => '▅',
-                        _ => '█',
-                    }
-                })
-                .collect::<String>()
-        };
-        let project = |folder: &Option<String>| {
-            folder
-                .as_ref()
-                .and_then(|f| self.projects.get(f).cloned())
-                .unwrap_or_else(|| "—".into())
-        };
-        let mut rows = self
-            .agent_states
-            .iter()
-            .enumerate()
-            .map(|(index, (name, window, state))| {
-                let (host, folder) = self
-                    .agent_places
-                    .get(index)
-                    .cloned()
-                    .unwrap_or((mappings::Host::Tmux, None));
-                let orca = (self.orca_places.get(name).and_then(OrcaPlace::live))
-                    .map(|(session, _)| session);
-                let state = *state;
-                AgentRow {
-                    name: name.clone(),
-                    project: orca.map_or_else(|| project(&folder), |s| s.project.clone()),
-                    window: window.clone(),
-                    folder,
-                    workspace: orca.map(|s| s.workspace.clone()),
-                    state,
-                    host: Some(host),
-                    wait: waiting(name, state).or(self.report_ages.get(name).copied()),
-                    hour: hour(name),
-                    context: numbers_seen(name),
-                    in_state: in_state(name, state),
-                }
-            })
-            .chain(self.lights.sessions().iter().map(|(source, state, _)| {
-                let folder = Some(source.clone());
-                // Waits and hours stay keyed by the folder's name (`track_agents`).
-                let key = folder_name(source).to_owned();
-                // v7.9 ticket 47: the program that reported it, when the hook said; its
-                // project (or folder) shows beside it, so the row reads "codex · project".
-                let name =
-                    (self.lights.kind(source).map(str::to_owned)).unwrap_or_else(|| key.clone());
-                AgentRow {
-                    project: project(&folder),
-                    window: String::new(),
-                    folder,
-                    workspace: None,
-                    state: *state,
-                    host: None,
-                    wait: waiting(&key, *state).or(self.report_ages.get(source).copied()),
-                    hour: hour(&key),
-                    context: numbers_seen(source),
-                    in_state: in_state(&key, *state),
-                    name,
-                }
-            }))
-            .collect::<Vec<_>>();
-        // Most urgent first; within a state, the longest wait on top.
-        rows.sort_by_key(|row| {
-            // Every state is listed, so a new one won't compile until it has a rank.
-            let rank = match row.state {
-                AgentState::NeedsInput => 0,
-                AgentState::NeedsDecision => 1,
-                AgentState::Thinking => 2,
-                AgentState::Idle
-                | AgentState::NotRunning
-                | AgentState::OtherFolder
-                | AgentState::SessionEnded
-                | AgentState::StatusUnknown => 3,
-                AgentState::Finished => 4,
-            };
-            (rank, std::cmp::Reverse(row.wait))
-        });
-        rows
+        self.agents.rows_at(Instant::now(), &self.lights)
     }
     /// v7.7 ticket 164: a press, and what it fired: its family, the keys a shortcut typed, the
     /// prompt it sent. Counts and names only, never the text.
@@ -2879,7 +2548,7 @@ impl Terminal {
     }
     /// v7.7 ticket 164: Insights' panes from the last 40 weeks of day files.
     fn read_insights(&mut self) {
-        use crate::usage::{band, civil, load, streaks, weekday};
+        use crate::usage::load;
         self.insights_at = Some(Instant::now());
         let Some(dir) = self.usage_dir.clone() else {
             return;
@@ -2889,323 +2558,7 @@ impl Terminal {
         if let Some(notice) = notices.first() {
             self.notice = notice.clone();
         }
-        let presses = days
-            .iter()
-            .map(|(_, d)| d.total("press"))
-            .collect::<Vec<_>>();
-        let mut all = crate::usage::Day::default();
-        for (_, day) in &days {
-            all.merge(day);
-        }
-        let name = |day: i64| {
-            const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-            const MONTHS: [&str; 12] = [
-                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-            ];
-            let (_, m, d) = civil(day);
-            format!(
-                "{} {d} {}",
-                DAYS[weekday(day) as usize],
-                MONTHS[m as usize - 1]
-            )
-        };
-        let top = |day: &crate::usage::Day, kind: &str| {
-            day.of(kind)
-                .max_by_key(|(_, n)| *n)
-                .map(|(k, n)| (k.to_owned(), n))
-        };
-        let mut panes = Vec::new();
-        // Weekly recap: last Monday–Sunday, once a whole week has been counted.
-        let monday = today - weekday(today) - 7;
-        let first = days.iter().position(|(_, d)| !d.0.is_empty());
-        if first.is_some_and(|at| days[at].0 <= monday) {
-            let mut week = crate::usage::Day::default();
-            let mut daily = Vec::new();
-            for (day, counts) in days
-                .iter()
-                .filter(|(d, _)| (monday..monday + 7).contains(d))
-            {
-                let _ = day;
-                week.merge(counts);
-                daily.push(counts.total("press"));
-            }
-            let pad = top(&week, "press").map_or("none".into(), |(k, _)| k);
-            panes.push((
-                "Weekly recap".into(),
-                vec![format!(
-                    "  Last week · {} – {} · {} presses · top control {pad} · {} prompts · longest streak {} days · {} agents answered",
-                    name(monday),
-                    name(monday + 6),
-                    week.total("press"),
-                    week.total("prompt"),
-                    streaks(&daily).1,
-                    week.total("answered")
-                )],
-            ));
-        }
-        // Tiles.
-        let today_presses = presses.last().copied().unwrap_or(0);
-        let total = all.total("press");
-        let xbox = all
-            .of("press")
-            .filter(|(k, _)| k.starts_with("Xbox"))
-            .map(|(_, n)| n)
-            .sum::<u64>();
-        let percent = |n: u64| (n * 100).checked_div(total).unwrap_or(0);
-        let mut waits = all
-            .of("answered")
-            .flat_map(|(k, n)| std::iter::repeat_n(k.parse::<u64>().unwrap_or(0), n as usize))
-            .collect::<Vec<_>>();
-        waits.sort();
-        let median = waits
-            .get(waits.len() / 2)
-            .map_or("—".into(), |s| format!("{s} s"));
-        let prompt = top(&all, "prompt").map_or("none yet".into(), |(k, n)| format!("{k} ×{n}"));
-        panes.push((
-            "What you use · counts only, kept on this computer; never the text you send".into(),
-            vec![
-                format!(
-                    "  Presses {total} · today {today_presses} · Akai {}% · Xbox {}%",
-                    percent(total - xbox),
-                    percent(xbox)
-                ),
-                format!("  Keys typed for you {}", all.total("keys")),
-                format!(
-                    "  Prompts sent to agents {} · top {prompt}",
-                    all.total("prompt")
-                ),
-                format!(
-                    "  Agents answered {} · median wait {median}",
-                    all.total("answered")
-                ),
-            ],
-        ));
-        // Activity: 40 weeks × 7 days.
-        const SHADES: [char; 5] = ['·', '░', '▒', '▓', '█'];
-        let start = today - weekday(today) - 39 * 7;
-        let mut grid = Vec::new();
-        for (row, label) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
-            .iter()
-            .enumerate()
-        {
-            let cells = (0..40)
-                .map(|week| {
-                    let day = start + week * 7 + row as i64;
-                    match days.iter().position(|(d, _)| *d == day) {
-                        Some(at) if day <= today => SHADES[band(presses[at])],
-                        _ => ' ',
-                    }
-                })
-                .collect::<String>();
-            grid.push(format!("  {label} {cells}"));
-        }
-        let (current, longest) = streaks(&presses);
-        grid.push(format!(
-            "  Today · {} · {today_presses} presses",
-            name(today)
-        ));
-        grid.push("  · 0  ░ 1–49  ▒ 50–149  ▓ 150–299  █ 300+ a day".into());
-        grid.push(format!(
-            "  Current streak {current} days · longest {longest}"
-        ));
-        panes.push(("Activity · presses per day, last 40 weeks".into(), grid));
-        // Actions by family and most-used controls (30 days).
-        let families = all.total("family");
-        let mut by_family = all.of("family").collect::<Vec<_>>();
-        by_family.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-        let bars = by_family
-            .iter()
-            .take(8)
-            .map(|(family, n)| {
-                let share = n * 100 / families.max(1);
-                let bar = "█".repeat((share as usize).div_ceil(10));
-                format!("  {:<16}{bar:<11}{share}%", family)
-            })
-            .collect::<Vec<_>>();
-        panes.push((
-            "Actions by family".into(),
-            if bars.is_empty() {
-                vec!["  Nothing fired yet".into()]
-            } else {
-                bars
-            },
-        ));
-        let mut month = crate::usage::Day::default();
-        for (_, day) in days.iter().rev().take(30) {
-            month.merge(day);
-        }
-        let mut controls = month.of("press").collect::<Vec<_>>();
-        controls.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-        panes.push((
-            "Most-used controls · 30 days · AI Recommendations use these".into(),
-            if controls.is_empty() {
-                vec!["  No presses yet".into()]
-            } else {
-                controls
-                    .iter()
-                    .take(8)
-                    .map(|(k, n)| format!("  {k} · {n}"))
-                    .collect()
-            },
-        ));
-        self.insights = panes;
-    }
-    /// v7.7 ticket 162: each agent's context file and transcript tokens (new lines only).
-    /// v9 ticket 03: by session ID first, for every host: a tmux or herdr agent's last hook
-    /// session, an Orca agent's live pane's, a folder row's one busy session (several: whose
-    /// numbers is unknown, so none). Then a tmux agent's own context file.
-    fn read_contexts(&mut self) {
-        let Ok(dir) = crate::status::state_dir() else {
-            return;
-        };
-        // (row key, its session ID and whether Codex reported it, whether an agent's own
-        // context file may stand in)
-        let mut rows = Vec::new();
-        for (index, (name, _, _)) in self.agent_states.iter().enumerate() {
-            let orca =
-                self.agent_places.get(index).map(|(host, _)| *host) == Some(mappings::Host::Orca);
-            let codex = self.agent_codex.get(index).copied().unwrap_or(false);
-            // v9 ticket 61: a tmux agent's by the program its hook ran as; a file without one
-            // goes by the launch command.
-            let mut own = true;
-            let id = match self.orca_places.get(name).and_then(OrcaPlace::live) {
-                Some((session, _)) => {
-                    crate::status::orca_last_session_in(&dir, &session.pane, &session.kind)
-                        .map(|id| (id, session.kind == "codex"))
-                }
-                None if !orca => match crate::status::last_session_in(&dir, name) {
-                    Some((id, None)) => Some((id, codex)),
-                    // Both report through `vibeconsole statusline`.
-                    Some((id, Some("claude" | "omp"))) => Some((id, false)),
-                    Some((id, Some(program))) => {
-                        // Review: its own context file is an earlier program's.
-                        own = false;
-                        (program == "codex").then_some((id, true))
-                    }
-                    None => None,
-                },
-                None => None,
-            };
-            rows.push((name.clone(), id, own));
-        }
-        for (folder, ids) in &self.folder_ids {
-            let id = match &ids[..] {
-                [(id, kind)] if !id.is_empty() => Some((id.clone(), *kind == "codex")),
-                _ => None,
-            };
-            rows.push((folder.clone(), id, false));
-        }
-        self.contexts.clear();
-        for (key, id, agent) in rows {
-            let found = (id.and_then(|(id, codex)| self.session_numbers(&dir, &id, codex)))
-                .or_else(|| agent.then(|| self.agent_context(&dir, &key)).flatten());
-            if let Some(found) = found {
-                self.contexts.insert(key, found);
-            }
-        }
-    }
-    /// A transcript's tokens so far, new lines only.
-    fn transcript_tokens(&mut self, path: Option<PathBuf>) -> Option<u64> {
-        let path = path?;
-        let cache = self.token_cache.entry(path.clone()).or_default();
-        crate::status::transcript_tokens(&path, cache).ok()
-    }
-    /// v9 ticket 03: session `id`'s numbers: Claude's status line's, or (`codex`) its Codex
-    /// session file's, found under the Codex home that session's process runs with.
-    fn session_numbers(
-        &mut self,
-        dir: &Path,
-        id: &str,
-        codex: bool,
-    ) -> Option<(Numbers, std::time::SystemTime)> {
-        if !codex {
-            let (mut found, at) = numbers::read_claude(dir, id)?;
-            found.tokens = self.transcript_tokens(found.transcript.clone());
-            return Some((found, at));
-        }
-        let file = match self.codex_files.get(id) {
-            Some(file) => file.clone(),
-            None => {
-                // ponytail: a Codex session whose file isn't there yet is looked for again
-                // every 30 s, each time through every day folder of its Codex home.
-                if (self.codex_missing.get(id))
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
-                {
-                    return None;
-                }
-                let sessions = self.codex_sessions.clone()?;
-                #[cfg(not(test))]
-                let sessions = match crate::status::session_pid_in(dir, id).filter(|p| *p > 0) {
-                    Some(pid) => numbers::codex_home_of(pid, sessions.parent()?).join("sessions"),
-                    None => sessions,
-                };
-                let Some(file) = numbers::codex_file(&sessions, id) else {
-                    self.codex_missing.insert(id.to_owned(), Instant::now());
-                    return None;
-                };
-                self.codex_files.insert(id.to_owned(), file.clone());
-                file
-            }
-        };
-        let read = self.codex_reads.entry(file.clone()).or_default();
-        // Review: a failed read keeps what was read before.
-        let _ = numbers::read_codex(&file, read);
-        let found = read.numbers.clone();
-        let at = std::fs::metadata(&file).ok()?.modified().ok()?;
-        (found != Numbers::default()).then_some((found, at))
-    }
-    /// v7.7 ticket 162: a tmux agent's own context file (its status line with
-    /// `VIBECONSOLE_AGENT`), when no session's numbers are known.
-    fn agent_context(
-        &mut self,
-        dir: &Path,
-        name: &str,
-    ) -> Option<(Numbers, std::time::SystemTime)> {
-        let context = crate::status::read_context(dir, name)?;
-        let file = crate::status::context_file(dir, name);
-        let at = std::fs::metadata(file).ok()?.modified().ok()?;
-        let tokens = self.transcript_tokens(context.transcript.clone());
-        let found = Numbers {
-            used: context.used,
-            size: context.size,
-            tokens,
-            transcript: context.transcript,
-            ..Numbers::default()
-        };
-        Some((found, at))
-    }
-    /// v7.7 ticket 161: each agent's state change time and busy seconds, at `now` (the status
-    /// refresh calls it; tests pass a clock).
-    fn track_agents(&mut self, now: Instant) {
-        let elapsed = now
-            .saturating_duration_since(self.tracked_at)
-            .min(Duration::from_secs(5));
-        self.tracked_at = now;
-        let slot = now.saturating_duration_since(self.started).as_secs() / 450;
-        let states = (self.agent_states.iter().map(|(n, _, s)| (n.clone(), *s)))
-            .chain((self.lights.sessions().iter()).map(|(f, s, _)| (folder_name(f).to_owned(), *s)))
-            .collect::<Vec<_>>();
-        for (name, state) in states {
-            let since = self.agent_since.entry(name.clone()).or_insert((state, now));
-            if since.0 != state {
-                // v7.7 ticket 164: needs you → anything else is an answer, with its wait.
-                if since.0.asks() && state != AgentState::StatusUnknown {
-                    let wait = now.saturating_duration_since(since.1).as_secs();
-                    self.usage_pending.add("answered", &wait.to_string(), 1);
-                }
-                *since = (state, now);
-            }
-            if state.is_busy() {
-                let busy = self.busy.entry(name).or_default();
-                match busy.back_mut() {
-                    Some((at, secs)) if *at == slot => *secs += elapsed.as_secs() as u32,
-                    _ => busy.push_back((slot, elapsed.as_secs() as u32)),
-                }
-                while busy.front().is_some_and(|(at, _)| *at + 7 < slot) {
-                    busy.pop_front();
-                }
-            }
-        }
+        self.pages.insights = insights(&days, today);
     }
     /// v7.7 ticket 151: Enter on an agent: Orca jump or herdr focus through the dispatcher,
     /// tmux `select-window` through the runner, identifiers as single arguments. Going to a
@@ -3215,6 +2568,7 @@ impl Terminal {
         match row.host {
             Some(mappings::Host::Orca) => {
                 let (session, _) = self
+                    .agents
                     .orca_places
                     .get(&row.name)
                     .and_then(OrcaPlace::live)
@@ -3383,33 +2737,30 @@ impl Terminal {
         self.notice = format!("Starting {name} in tmux.");
         Ok(())
     }
-    fn speakers_on(&self) -> bool {
-        self.device_lights
-            .as_ref()
-            .is_some_and(|lights| lights.rgb_devices[1].on)
-    }
     fn refresh_speaker_problem(&mut self) {
         let label = "Speakers RGB";
-        let message = if self.accessories_failed[0] {
+        let message = if self.lights.accessories_failed[0] {
             Some("Speakers RGB: a lighting effect could not be written")
         } else {
-            self.speakers_unavailable.as_deref()
+            self.lights.speakers_unavailable.as_deref()
         };
         let existing = self
+            .pages
             .problems
             .iter()
             .position(|problem| problem.stage == label);
-        match (existing, message.filter(|_| self.speakers_on())) {
+        match (existing, message.filter(|_| self.lights.speakers_on())) {
             (Some(index), Some(message)) => {
-                if self.problems[index].message != message {
-                    self.problems[index].message = message.into();
+                if self.pages.problems[index].message != message {
+                    self.pages.problems[index].message = message.into();
                 }
             }
             (Some(index), None) => {
-                self.problems.remove(index);
+                self.pages.problems.remove(index);
             }
             (None, Some(message)) => {
-                self.problems
+                self.pages
+                    .problems
                     .push(crate::runtime::light_problem(label, message.into()));
             }
             (None, None) => {}
@@ -3421,10 +2772,11 @@ impl Terminal {
             Host::run(self, &crate::runtime::EXTENSION_PROBE).is_ok_and(|out| out.contains("true"));
         let exe = std::env::current_exe().ok();
         let clashes = self
+            .pages
             .problems
             .extract_if(.., |p| p.stage == SHORTCUT_CLASH)
             .collect::<Vec<_>>();
-        self.problems = crate::runtime::problems(
+        self.pages.problems = crate::runtime::problems(
             vibeconsole_core::uinput::check(Path::new("/")),
             crate::runtime::on_path,
             extension,
@@ -3433,15 +2785,15 @@ impl Terminal {
         // v7.7 ticket 192: a light switched on in Status light patterns that this run found
         // unavailable (no probe here: the mouse's would take half a second). The Xbox button
         // light and the M light keep no such record; doctor checks those.
-        if let Some(lights) = &self.device_lights {
-            let mouse = self.mouse.as_ref().is_some_and(|m| m.unavailable());
+        if let Some(lights) = &self.lights.devices {
+            let mouse = self.lights.mouse.as_ref().is_some_and(|m| m.unavailable());
             let failed = [
-                self.button_light_failed,
-                self.lock_failed,
-                self.macro_missing,
-                self.rgb_failed,
+                self.lights.button_light_failed,
+                self.lights.lock_failed,
+                self.lights.macro_missing,
+                self.lights.rgb_failed,
                 false, // The background speaker probe refreshes its own row.
-                self.accessories_failed[1],
+                self.lights.accessories_failed[1],
                 mouse,
             ];
             for ((label, on), failed) in crate::runtime::light_switches(true, lights)
@@ -3449,7 +2801,7 @@ impl Terminal {
                 .zip(failed)
             {
                 if on && failed {
-                    self.problems.push(crate::runtime::light_problem(
+                    self.pages.problems.push(crate::runtime::light_problem(
                         label,
                         format!("{label}: unavailable when this run tried it; vibeconsole doctor says why"),
                     ));
@@ -3464,11 +2816,11 @@ impl Terminal {
         });
         let installed = crate::runtime::installed_extension_version();
         if let Some((_, Some(problem))) = crate::runtime::extension_age(installed, running) {
-            self.problems.push(problem);
+            self.pages.problems.push(problem);
         }
         // v7.7 ticket 250: this run's Xbox watcher couldn't start: presses show within 50 ms.
         if let Some(why) = crate::wake::watcher_error() {
-            self.problems.push(crate::runtime::Problem {
+            self.pages.problems.push(crate::runtime::Problem {
                 stage: "Xbox wake",
                 message: crate::wake::line(Err(why.to_owned())),
                 fix: crate::runtime::Fix::Show(
@@ -3483,7 +2835,7 @@ impl Terminal {
         if let Some(note) = self.dictation.note()
             && config.as_ref().is_none_or(|c| c.dictation.repairable())
         {
-            self.problems.push(crate::runtime::Problem {
+            self.pages.problems.push(crate::runtime::Problem {
                 stage: "Wispr Flow",
                 message: note,
                 fix: crate::runtime::Fix::Flow,
@@ -3498,7 +2850,7 @@ impl Terminal {
             && let crate::flow::Verdict::Bad(why, approved) =
                 (self.dictation.desktop_shortcuts()).verdict(&keys)
         {
-            self.problems.push(crate::runtime::Problem {
+            self.pages.problems.push(crate::runtime::Problem {
                 stage: "Flow shortcut",
                 message: why,
                 fix: crate::runtime::Fix::Show(format!(
@@ -3509,7 +2861,7 @@ impl Terminal {
         }
         self.refresh_speaker_problem();
         if keys == self.clash_keys {
-            self.problems.extend(clashes);
+            self.pages.problems.extend(clashes);
         } else {
             self.clash_keys = keys;
             self.clash_at = None;
@@ -3548,23 +2900,25 @@ impl Terminal {
         if !current {
             return;
         }
-        self.problems.retain(|p| p.stage != SHORTCUT_CLASH);
-        self.problems.extend(lines.into_iter().filter_map(|line| {
-            let shown = line.strip_prefix("Problem · ")?;
-            let (message, fix) = shown.rsplit_once("; ")?;
-            message.strip_prefix("Shortcut clash: ")?;
-            Some(crate::runtime::Problem {
-                stage: SHORTCUT_CLASH,
-                message: message.into(),
-                fix: crate::runtime::Fix::Show(fix.into()),
-            })
-        }));
+        self.pages.problems.retain(|p| p.stage != SHORTCUT_CLASH);
+        self.pages
+            .problems
+            .extend(lines.into_iter().filter_map(|line| {
+                let shown = line.strip_prefix("Problem · ")?;
+                let (message, fix) = shown.rsplit_once("; ")?;
+                message.strip_prefix("Shortcut clash: ")?;
+                Some(crate::runtime::Problem {
+                    stage: SHORTCUT_CLASH,
+                    message: message.into(),
+                    fix: crate::runtime::Fix::Show(fix.into()),
+                })
+            }));
     }
     /// v7.7 ticket 157: Enter on a problem: a fixed command asks first and runs through the
     /// runner (one argument each, never a shell); a shown fix says what to run.
     fn fix_problem(&mut self, index: usize) -> Result<()> {
         use crate::runtime::Fix;
-        let Some(problem) = self.problems.get(index).cloned() else {
+        let Some(problem) = self.pages.problems.get(index).cloned() else {
             return Ok(());
         };
         match &problem.fix {
@@ -3585,7 +2939,7 @@ impl Terminal {
                     self.read_problems();
                     // Probed again, never assumed (wispr-flow ticket 01).
                     let said = match said.trim() {
-                        _ if self.problems.iter().any(|p| p.stage == problem.stage) => {
+                        _ if self.pages.problems.iter().any(|p| p.stage == problem.stage) => {
                             "fix run, but it is still listed"
                         }
                         "" => "fix run",
@@ -3651,40 +3005,6 @@ impl Terminal {
         }
         best.map(|(index, _)| Clicked::Entry(index))
     }
-    /// v7.7 ticket 155: Find's matches for `query`: every row that opens something on every
-    /// tab, as `Tab › row`, and every old name, as `old → tab`; a match has every word of the
-    /// query (case ignored). Each is (label, tab, entry index in that tab).
-    fn find_matches(&self, query: &str) -> Vec<(String, usize, usize)> {
-        let words = query.to_lowercase();
-        let words = words.split_whitespace().collect::<Vec<_>>();
-        let mut found = Vec::new();
-        for (tab, (label, _)) in TABS.iter().enumerate() {
-            let name = label.split_once(' ').map_or(*label, |p| p.1);
-            let entries = (self.tab_panes(tab, 80, usize::MAX).into_iter())
-                .flat_map(|(_, entries)| entries)
-                .collect::<Vec<_>>();
-            for (index, (lines, open)) in entries.iter().enumerate() {
-                if open.is_none() {
-                    continue;
-                }
-                let row = lines[0].trim_matches(|c: char| " >┌╔─═┐╗".contains(c));
-                found.push((format!("{name} › {row}"), tab, index));
-            }
-            for (old, _, id) in MOVED.iter().filter(|(_, t, _)| *t == tab) {
-                let index = entries
-                    .iter()
-                    .position(|(_, open)| id.is_some() && *open == id.map(Open::Command))
-                    .or_else(|| entries.iter().position(|(_, open)| open.is_some()))
-                    .unwrap_or(0);
-                found.push((format!("{old} → {label}"), tab, index));
-            }
-        }
-        found.retain(|(label, _, _)| {
-            let label = label.to_lowercase();
-            words.iter().all(|word| label.contains(word))
-        });
-        found
-    }
     /// v7.7 ticket 165: Find's `>` actions: the argument-free actions the dispatcher knows
     /// (volume, mutes) and every action a mapping uses, by label, family and control. Never
     /// listed: risky mappings, commands, app quits, Flow, shortcuts (the keyboard's), knob
@@ -3693,7 +3013,7 @@ impl Terminal {
         use crate::actions::Action;
         let words = query.to_lowercase();
         let words = words.split_whitespace().collect::<Vec<_>>();
-        let config = self.view.clone().unwrap_or_default();
+        let config = self.pages.view.clone().unwrap_or_default();
         let mapped = (self.run_mappings.iter().cloned())
             .chain(self.xbox_layout_in(&config))
             .collect::<Vec<_>>();
@@ -3764,15 +3084,17 @@ impl Terminal {
                     Some(Key::Escape) => break None,
                     Some(Key::Enter) => {
                         if let Some((label, action)) = actions.get(at) {
-                            self.notice =
-                                if self.output.is_some() && self.wanted_run && !self.suspended {
-                                    match self.actions.submit(action.clone(), None) {
-                                        Ok(()) => format!("Ran {label}"),
-                                        Err(error) => format!("find: {error}"),
-                                    }
-                                } else {
-                                    "Paused: nothing fires. Resume first.".into()
-                                };
+                            self.notice = if self.output.is_some()
+                                && self.modes.wanted_run
+                                && !self.modes.suspended
+                            {
+                                match self.actions.submit(action.clone(), None) {
+                                    Ok(()) => format!("Ran {label}"),
+                                    Err(error) => format!("find: {error}"),
+                                }
+                            } else {
+                                "Paused: nothing fires. Resume first.".into()
+                            };
                         }
                         break None;
                     }
@@ -3788,7 +3110,7 @@ impl Terminal {
                 }
                 continue;
             }
-            let matches = self.find_matches(&query);
+            let matches = self.pages.find(&query, &self.page_run(0, 80));
             at = at.min(matches.len().saturating_sub(1));
             let mut tabs = matches.iter().map(|m| m.1).collect::<Vec<_>>();
             tabs.dedup();
@@ -3848,9 +3170,9 @@ impl Terminal {
     /// keeps the file and the view).
     fn switch_agents_view(&mut self) -> Result<()> {
         let mut config = mappings::load_config(&self.path)?;
-        config.look.agent_cards = !self.agent_cards;
+        config.look.agent_cards = !self.pages.agent_cards;
         mappings::save_config(&self.path, &config)?;
-        self.agent_cards = config.look.agent_cards;
+        self.pages.agent_cards = config.look.agent_cards;
         Ok(())
     }
     /// v7.7 ticket 152: what the tabs list, from `config` (or the file). Xbox tuning's rows
@@ -3865,17 +3187,17 @@ impl Terminal {
         self.read_config_view(config);
     }
     fn read_config_view(&mut self, config: mappings::Config) {
-        self.my_skills = crate::skills::mine(&self.path);
-        self.deleted_skills = crate::skills::deleted(&self.path).len();
+        self.pages.my_skills = crate::skills::mine(&self.path);
+        self.pages.deleted_skills = crate::skills::deleted(&self.path).len();
         if let Ok(dir) = crate::actions::prompts_dir_for(&self.path) {
-            self.prompt_names = prompt_files(&dir).unwrap_or_default();
-            self.done_names = done_files(&dir).unwrap_or_default();
+            self.pages.prompt_names = prompt_files(&dir).unwrap_or_default();
+            self.pages.done_names = done_files(&dir).unwrap_or_default();
         } else {
-            self.prompt_names.clear();
-            self.done_names.clear();
+            self.pages.prompt_names.clear();
+            self.pages.done_names.clear();
         }
         if self.tab == 6 {
-            self.tuning_rows = tuning_items(self, &config);
+            self.pages.tuning_rows = tuning_items(self, &config);
         }
         if self.tab == 8
             && self
@@ -3885,24 +3207,24 @@ impl Terminal {
             self.read_insights();
         }
         if self.tab == 1 {
-            self.undo_row = match last_change(&self.path, &config) {
+            self.pages.undo_row = match last_change(&self.path, &config) {
                 Ok(Some((_, change))) => change,
                 Ok(None) => "nothing to undo yet".into(),
                 Err(error) => error.to_string(),
             };
         }
         if self.tab == 2 || self.tab == 9 {
-            self.skills_installed =
+            self.pages.skills_installed =
                 home_dir().is_some_and(|h| crate::runtime::skills_installed(&h));
             let (path_var, home, _) = self.lookup_env();
-            self.agents_found = mappings::AgentKind::ALL
+            self.pages.agents_found = mappings::AgentKind::ALL
                 .iter()
                 .map(|agent| agent_install_status(&path_var, home.as_deref(), agent.binary()))
                 .collect();
             let choice = mappings::load_config(&self.path)
                 .map(|c| c.look.agent_installer)
                 .unwrap_or_default();
-            self.install_plans = mappings::AgentKind::ALL
+            self.pages.install_plans = mappings::AgentKind::ALL
                 .into_iter()
                 .map(|agent| {
                     mappings::pick_installer(choice, agent, |m| {
@@ -3910,38 +3232,35 @@ impl Terminal {
                     })
                 })
                 .collect();
-            self.installer_tools = ["curl", "bun", "npm", "pnpm", "mise"]
+            self.pages.installer_tools = ["curl", "bun", "npm", "pnpm", "mise"]
                 .into_iter()
                 .filter(|tool| mappings::executable_on_path(&path_var, tool))
                 .collect();
-            self.reporting = self.reporting_rows();
+            self.pages.reporting = self.reporting_rows();
         }
         if self.tab == 2 {
-            let previous = self.orca_check.take();
-            self.orca_check = Some(OrcaFolderCheck::refresh(self, previous, &config));
+            let previous = self.pages.orca_check.take();
+            self.pages.orca_check = Some(orca_folder_check(self, previous, &config));
         } else {
-            self.orca_check = None;
+            self.pages.orca_check = None;
         }
         if self.tab == 7 {
             // v7.7 ticket 179: asked each time, never a saved copy (ticket 21).
-            self.login_on = self.login(crate::runtime::Login::Enabled).ok();
+            self.pages.login_on = self.login(crate::runtime::Login::Enabled).ok();
         }
-        self.agent_cards = config.look.agent_cards;
+        self.pages.agent_cards = config.look.agent_cards;
         crate::screen::set_theme(&config.look.theme); // v7.7 ticket 154
-        if self.prompt_sequence_use_counts.get().is_some() && self.view.as_ref() != Some(&config) {
-            self.prompt_sequence_use_counts = OnceCell::new();
+        if self.pages.prompt_sequence_use_counts.get().is_some()
+            && self.pages.view.as_ref() != Some(&config)
+        {
+            self.pages.prompt_sequence_use_counts = OnceCell::new();
         }
-        self.view = Some(config);
+        self.pages.view = Some(config);
     }
     /// v7.8 ticket 66: F on 6 Apps & profiles: star or unstar the profile row `command` opens
     /// (other rows: nothing), saved atomically as `profile:<name>`; the cursor follows it.
     fn star_profile(&mut self, command: usize) {
-        let Some(config) = &self.view else {
-            return;
-        };
-        let Some(profile) = command
-            .checked_sub(PROFILE)
-            .and_then(|i| config.profiles.get(i))
+        let (Some(config), Some(profile)) = (&self.pages.view, self.pages.profile_at(command))
         else {
             return;
         };
@@ -4015,1133 +3334,101 @@ impl Terminal {
         crate::status::state_dir()
     }
     fn reporting_rows(&self) -> [String; crate::status::TOOLS.len()] {
-        let dir = self.reports_dir();
-        let now = std::time::SystemTime::now();
-        crate::status::TOOLS.map(|tool| {
-            let found = mappings::AgentKind::ALL
-                .iter()
-                .position(|agent| agent.binary() == tool.program)
-                .and_then(|i| self.agents_found.get(i));
-            let cli = match found {
-                Some(Some(_)) => "CLI found",
-                _ => "CLI not found",
-            };
-            let hooks = match self.hooks_file(tool) {
-                Ok(path) => tool.hooks_summary(&path),
-                Err(_) => "hooks unreadable".into(),
-            };
-            let report = match dir
-                .as_ref()
-                .ok()
-                .and_then(|d| crate::status::last_report(d, tool.program))
-            {
-                Some((at, state)) => format!(
-                    "last report{} ago: {}",
-                    wait_text(Some(now.duration_since(at).unwrap_or_default()), false),
-                    state.label()
-                ),
-                None => "no report received yet".into(),
-            };
-            format!(
-                "{} · {cli} · {hooks} · {report} · Enter: install or repair hooks",
-                tool.name
-            )
-        })
+        let hooks = |tool| self.hooks_file(tool);
+        reporting_rows(self.reports_dir().ok(), &self.pages.agents_found, hooks)
     }
-    /// v7.7 ticket 152: a tab's panes (Live's from [`Self::live_panes`]); one-line entries
-    /// that open something get `> ` when `selected`, else two spaces.
-    fn tab_panes(&self, tab: usize, width: usize, selected: usize) -> Vec<(String, Vec<Entry>)> {
-        if self.focus {
-            return self.focus_panes(selected);
-        }
-        if tab == 0 {
-            return self.live_panes(width, selected);
-        }
-        let default = mappings::Config::default();
-        let config = self.view.as_ref().unwrap_or(&default);
-        let one = |line: String, open: Option<usize>| (vec![line], open.map(Open::Command));
-        let head = |text: &str| (vec![format!("── {text}")], None);
-        let on = |b: bool| if b { "On" } else { "Off" };
-        let cap = |n: usize| n.min(ROWS - 3);
-        let mut panes: Vec<(String, Vec<Entry>)> = match tab {
-            1 => vec![(
-                "Mappings · Learn controls and keep what you assigned.".into(),
-                vec![
-                    head("Assign"),
-                    one("/configure".into(), Some(0)),
-                    one("/list".into(), Some(2)),
-                    head("Keep"),
-                    one(
-                        format!("Favourites ({})", favourite_rows(config).len()),
-                        Some(SETTING + 10),
-                    ),
-                    one("Presets".into(), Some(SETTING + 11)),
-                    head("History · your last 10 saves"),
-                    one(format!("Undo last change · {}", self.undo_row), Some(23)),
-                    one(
-                        "History… · put back one of the last 10 saves".into(),
-                        Some(24),
-                    ),
-                    // v7.9 ticket 205: the way out of "changed outside this session".
-                    one(
-                        "Reload from disk · take in a change made outside this session".into(),
-                        Some(25),
-                    ),
-                    (vec![String::new()], None),
-                    (
-                        vec!["━━ Start over (asks first, keeps a backup)".into()],
-                        None,
-                    ),
-                    one("⚠ Reset settings".into(), Some(15)),
-                ],
-            )],
-            2 => {
-                let n = cap(config.agents.len());
-                let mut rows = vec![head("Agents · tmux attach -t vibe")];
-                for (index, agent) in config.agents.iter().take(n).enumerate() {
-                    let host = match agent.host {
-                        mappings::Host::Tmux => format!("tmux {}", agent.launch),
-                        mappings::Host::Orca => format!("Orca {}", agent.launch),
-                        mappings::Host::Herdr => "herdr".into(),
-                        mappings::Host::AppServer => format!("app-server {}", agent.launch),
-                    };
-                    let state = (self.agent_states.iter())
-                        .find(|(name, _, _)| *name == agent.name)
-                        .map_or(AgentState::StatusUnknown, |(_, _, state)| *state);
-                    let directory = config.agent_directory(agent).ok().flatten();
-                    let mark = self
-                        .orca_check
-                        .as_ref()
-                        .map_or("", |check| check.mark(agent.host, directory.as_deref()));
-                    let mark = match self.orca_places.get(&agent.name) {
-                        Some(OrcaPlace::Ended) => " · ⚠ its session ended",
-                        _ => mark,
-                    };
-                    let folder = AgentRow {
-                        name: String::new(),
-                        project: String::new(),
-                        folder: directory,
-                        workspace: None,
-                        window: String::new(),
-                        state,
-                        host: None,
-                        wait: None,
-                        hour: String::new(),
-                        context: None,
-                        in_state: None,
-                    }
-                    .place();
-                    rows.push(one(
-                        format!(
-                            "{} · {host} · {folder}{mark} · {}",
-                            agent.name,
-                            self.state_text(&agent.name, state)
-                        ),
-                        Some(AGENT + index),
-                    ));
-                }
-                if let Some(notice) = self.orca_check.as_ref().and_then(OrcaFolderCheck::notice) {
-                    rows.push((vec![notice], None));
-                }
-                rows.push(one(
-                    if n == 0 {
-                        "No agents yet · Enter: Add agent".into()
-                    } else {
-                        "Add agent".into()
-                    },
-                    Some(AGENT + n),
-                ));
-                rows.extend([
-                    head("Lights"),
-                    one(
-                        format!("Status lights · {}", on(config.status_lights)),
-                        Some(AGENT + n + crate::status::TOOLS.len() + 1),
-                    ),
-                    one(
-                        format!(
-                            "Status light sources · {} folders · every other session {}",
-                            config.light_folders.len(),
-                            on(config.light_other_on)
-                        ),
-                        Some(SETTING + 4),
-                    ),
-                    one(
-                        format!(
-                            "Status light patterns · slow {} · fast {} BPM",
-                            config.light_patterns.slow, config.light_patterns.fast
-                        ),
-                        Some(SETTING + 5),
-                    ),
-                    head("Reporting"),
-                ]);
-                // v7.8 ticket 74: one row per agent tool, opening its hook setup.
-                for (i, row) in self.reporting.iter().enumerate() {
-                    rows.push(one(row.clone(), Some(AGENT + n + 1 + i)));
-                }
-                rows.extend([
-                    (
-                        vec![format!(
-                            "Install /skills · {} VibeConsole skills → ~/.claude/skills and ~/.agents/skills · {}",
-                            crate::runtime::SKILLS
-                                .iter()
-                                .filter(|(path, _)| path.ends_with("/SKILL.md"))
-                                .count(),
-                            if self.skills_installed {
-                                "installed"
-                            } else {
-                                "not installed"
-                            }
-                        )],
-                        Some(Open::InstallSkills),
-                    ),
-                    one(
-                        format!(
-                            "Default agent directory · {}",
-                            config
-                                .agent_dir
-                                .as_deref()
-                                .unwrap_or("not set (tmux default)")
-                        ),
-                        Some(SETTING),
-                    ),
-                    // v7.9 ticket 36
-                    one(
-                        format!(
-                            "My tmux agents are shown in · {}",
-                            config
-                                .tmux_app
-                                .as_deref()
-                                .unwrap_or("not set (answering, A needs a 1 s hold)")
-                        ),
-                        Some(SETTING + 17),
-                    ),
-                    one(
-                        format!(
-                            "Default AI agent · {} · answers 0 AI's asks · Enter: next installed agent",
-                            config.look.agent_label()
-                        ),
-                        Some(DEFAULT_AGENT_SWITCH),
-                    ),
-                    head("Install agents · found on PATH or not"),
-                    // v7.8 ticket 47: the method Install agents uses, and the tools here.
-                    one(
-                        format!(
-                            "Agent installer · {} · found: {} · Enter: choose or provision",
-                            installer_label(config.look.agent_installer),
-                            if self.installer_tools.is_empty() {
-                                "none".into()
-                            } else {
-                                self.installer_tools.join(", ")
-                            }
-                        ),
-                        Some(SETTING + 13),
-                    ),
-                    // v7.9 ticket 44
-                    one(
-                        format!(
-                            "Spoken feedback · {} · Enter: choose what is said",
-                            if config.look.spoken.is_empty() {
-                                "off".to_owned()
-                            } else {
-                                format!("{} of {} on", config.look.spoken.len(), Spoken::ALL.len())
-                            }
-                        ),
-                        Some(SETTING + 14),
-                    ),
-                ]);
-                // v7.7 ticket 176: each agent found on PATH, or how it would be installed
-                // (v7.8 ticket 47: the method and command, or why it can't be).
-                for (i, name) in mappings::AgentKind::ALL.iter().enumerate() {
-                    rows.push(if let Some(Some(status)) = self.agents_found.get(i) {
-                        (vec![format!("✓ {name} · {status}")], None)
-                    } else {
-                        let plan = match self.install_plans.get(i) {
-                            Some(Ok((method, command))) => format!("{} · {command}", method.word()),
-                            Some(Err(why)) => format!("can't install: {why}"),
-                            None => "not checked yet".into(),
-                        };
-                        one(format!("+ {name} · {plan}"), Some(INSTALL_AGENT + i))
-                    });
-                }
-                rows.push((
-                    vec!["  Others… · added as plugins later (v7.9 note)".into()],
-                    None,
-                ));
-                vec![(
-                    "Agents · who runs where, what the lights show, how agents report".into(),
-                    rows,
-                )]
-            }
-            3 => {
-                let users = |test: &dyn Fn(&crate::actions::Action) -> bool| {
-                    let names = (config.mappings.iter())
-                        .chain(config.profiles.iter().flat_map(|p| p.mappings.iter()))
-                        .filter(|m| test(&m.action))
-                        .map(|m| m.name(None))
-                        .collect::<Vec<_>>();
-                    match names.as_slice() {
-                        [] => "not used".to_owned(),
-                        [one] => one.clone(),
-                        [first, rest @ ..] => format!("{first} and {} more", rest.len()),
-                    }
-                };
-                // v9 ticket 26: Saved prompts (no category), one pane per category in its
-                // order, then Single use.
-                let n = cap(self.prompt_names.len());
-                let mut prompt_panes = std::iter::once("Saved prompts")
-                    .chain(config.prompt_categories.iter().map(|(c, _)| c.as_str()))
-                    .chain(["Single use"])
-                    .map(|title| (title.to_owned(), Vec::new()))
-                    .collect::<Vec<(String, Vec<Entry>)>>();
-                let single = prompt_panes.len() - 1;
-                for (index, name) in self.prompt_names.iter().take(n).enumerate() {
-                    let used = users(&|a| a.prompt_files().contains(&name.as_str()));
-                    let pane = match config.single_use.contains(name) {
-                        true => single,
-                        false => (config.prompt_categories.iter())
-                            .position(|(_, prompts)| prompts.contains(name))
-                            .map_or(0, |i| i + 1),
-                    };
-                    prompt_panes[pane]
-                        .1
-                        .push(one(format!("{name} · {used}"), Some(PROMPT + index)));
-                }
-                for (i, (title, rows)) in prompt_panes.iter_mut().enumerate() {
-                    *title = format!("{title} ({})", rows.len());
-                    if !rows.is_empty() {
-                        continue;
-                    }
-                    rows.push(match i {
-                        0 if n == 0 => {
-                            one("No prompts yet · Enter: New prompt".into(), Some(PROMPT))
-                        }
-                        0 => one("Every prompt is in a category".into(), None),
-                        i if i == single => one("None · a prompt's menu › Single use".into(), None),
-                        _ => one(
-                            "Empty · a prompt's menu › Category puts one here".into(),
-                            None,
-                        ),
-                    });
-                }
-                let m = cap(config.sequences.len());
-                let counts = self.prompt_sequence_use_counts.get_or_init(|| {
-                    config
-                        .sequences
-                        .iter()
-                        .take(m)
-                        .map(|(name, _)| {
-                            preview_prompt_sequence_delete(config, None, name)
-                                .ok()
-                                .map(|(_, uses)| uses.len())
-                        })
-                        .collect()
-                });
-                let mut sequences = config
-                    .sequences
-                    .iter()
-                    .zip(counts)
-                    .enumerate()
-                    .map(|(index, ((name, steps), count))| {
-                        let used = match count {
-                            Some(0) => "not used".to_owned(),
-                            Some(n) => format!("used by {n}"),
-                            None => "use count unavailable".to_owned(),
-                        };
-                        let line = format!("{name} · {} steps · {used}", steps.len());
-                        one(line, Some(SEQUENCE + index))
-                    })
-                    .collect::<Vec<_>>();
-                if m == 0 {
-                    sequences.push(one(
-                        "No sequences yet · Enter: New sequence".into(),
-                        Some(SEQUENCE),
-                    ));
-                }
-                let count = self.done_names.len();
-                let mut done = self
-                    .done_names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| one(name.clone(), Some(DONE_PROMPT + i)))
-                    .collect::<Vec<_>>();
-                if done.is_empty() {
-                    done.push(one("No completed single-use prompts yet".into(), None));
-                }
-                prompt_panes.extend([
-                    (format!("Saved prompt sequences ({m})"), sequences),
-                    (format!("Done ({count})"), done),
-                    (
-                        "Commands".into(),
-                        vec![
-                            one(
-                                "New prompt · write it here (Ctrl+E: your editor)".into(),
-                                Some(PROMPT + n),
-                            ),
-                            one(
-                                "New sequence · pick prompts in order".into(),
-                                Some(SEQUENCE + m),
-                            ),
-                            one(
-                                "Categories · make, rename, reorder or delete panes".into(),
-                                Some(PROMPT_CATEGORIES),
-                            ),
-                        ],
-                    ),
-                ]);
-                prompt_panes
-            }
-            4 => vec![(
-                "Devices · each connected device and its own checks".into(),
-                vec![
-                    one("Hard-press level".into(), Some(SETTING + 15)),
-                    head("Akai MPK mini 3"),
-                    one("/prog-select".into(), Some(10)),
-                    one("/program-name".into(), Some(14)),
-                    one("/feedback-idle".into(), Some(9)),
-                    one("/feedback-check".into(), Some(8)),
-                    head("Xbox Wireless Controller"),
-                    one("/prog-select (Xbox)".into(), Some(19)),
-                    one("/program-name (Xbox)".into(), Some(20)),
-                    head("Inspect"),
-                    one("/detect".into(), Some(7)),
-                    one("/get".into(), Some(6)),
-                    one("/practice".into(), Some(PRACTICE)),
-                    head("Choose"),
-                    one(
-                        format!(
-                            "MIDI device · {} (takes effect next launch)",
-                            config.midi_active.as_deref().unwrap_or("Akai MPK mini 3")
-                        ),
-                        Some(SETTING + 7),
-                    ),
-                    one("Add a button device".into(), Some(ADD_BUTTON_DEVICE)),
-                    one("Remove a button device".into(), Some(REMOVE_BUTTON_DEVICE)),
-                ],
-            )],
-            5 => {
-                let n = cap(config.profiles.len());
-                // v7.8 ticket 66: starred profiles (F) first, with ★, as in every starred list.
-                let starred = |p: &mappings::Profile| {
-                    config
-                        .favourites
-                        .contains(&mappings::profile_favourite_key(&p.name))
-                };
-                let mut order = (0..config.profiles.len()).collect::<Vec<_>>();
-                order.sort_by_key(|&i| !starred(&config.profiles[i]));
-                let mut set = (order.into_iter().take(n))
-                    .map(|index| {
-                        let p = &config.profiles[index];
-                        let apps = if p.apps.is_empty() {
-                            "no apps".to_owned()
-                        } else {
-                            p.apps.join(", ")
-                        };
-                        let star = if starred(p) { "★ " } else { "" };
-                        let line =
-                            format!("{star}{} · {apps} · {} overrides", p.name, p.mappings.len());
-                        one(line, Some(PROFILE + index))
-                    })
-                    .collect::<Vec<_>>();
-                if n == 0 {
-                    set.push(one(
-                        "No profiles yet · Enter: New profile".into(),
-                        Some(PROFILE),
-                    ));
-                }
-                set.push(head("Every other app"));
-                set.push(one(
-                    "Default · the base mappings (/configure)".into(),
-                    Some(0),
-                ));
-                vec![
-                    (format!("Profiles set ({n})"), set),
-                    (
-                        "Add a profile".into(),
-                        vec![
-                            one(
-                                "New profile · pick the app, then its pads".into(),
-                                Some(PROFILE + n),
-                            ),
-                            one("Import a profile file".into(), Some(PROFILE + n + 1)),
-                            one("Ask Claude for a profile…".into(), Some(PROFILE + n + 2)),
-                        ],
-                    ),
-                ]
-            }
-            6 => {
-                let row = |index: usize| {
-                    let text = self.tuning_rows.get(index).cloned().unwrap_or_default();
-                    one(text, Some(TUNING + index))
-                };
-                vec![(
-                    "Xbox · sticks, feedback, headset and driver".into(),
-                    vec![
-                        head("Sticks and triggers"),
-                        row(0),
-                        row(1),
-                        row(3),
-                        row(4),
-                        row(5),
-                        row(6),
-                        row(16), // Hard point (v7.8 ticket 29)
-                        row(12), // Layer 2 button (v7.8 ticket 23)
-                        row(17), // Restore Xbox button defaults (v7.9 ticket 19)
-                        row(18), // Hold and double-tap times (v7.9 ticket 27)
-                        row(19),
-                        row(20), // Two-button combo time
-                        head("Feedback"),
-                        row(2),
-                        row(13), // Rumble strength, length, Test rumble (v7.8 ticket 24)
-                        row(14),
-                        row(21), // Trigger motors (v9 ticket 68)
-                        row(15),
-                        row(11),
-                        head("Headset and driver"),
-                        row(7),
-                        row(8),
-                        row(9),
-                        row(10),
-                    ],
-                )]
-            }
-            7 => vec![
-                (
-                    format!("Problems (from doctor) · {}", self.problems.len()),
-                    if self.problems.is_empty() {
-                        vec![(
-                            vec!["  No problems: doctor found nothing to fix".into()],
-                            None,
-                        )]
-                    } else {
-                        (self.problems.iter().enumerate())
-                            .map(|(index, problem)| {
-                                let fix = match problem.fix {
-                                    crate::runtime::Fix::Run { .. } => "Enter: fix (asks first)",
-                                    crate::runtime::Fix::Show(_)
-                                        if problem.stage == SHORTCUT_CLASH =>
-                                    {
-                                        "Enter: see fix"
-                                    }
-                                    crate::runtime::Fix::Show(_) => "Enter: what to run",
-                                    crate::runtime::Fix::Flow => {
-                                        "Enter: start or repair Wispr Flow (asks first)"
-                                    }
-                                };
-                                let line = format!("! {} · {fix}", problem.message);
-                                (vec![line], Some(Open::Problem(index)))
-                            })
-                            .collect()
-                    },
-                ),
-                (
-                    "System · VibeConsole itself: login, Wispr Flow, Hold to talk, variables"
-                        .into(),
-                    vec![
-                        head("Login service"),
-                        one(
-                            format!(
-                                "Start at login · {}",
-                                match self.login_on {
-                                    Some(true) => "On",
-                                    Some(false) => "Off",
-                                    None => "unknown",
-                                }
-                            ),
-                            Some(SETTING + 6),
-                        ),
-                        head("Wispr Flow"),
-                        one(
-                            format!(
-                                "Start Wispr Flow with VibeConsole · {} ({})",
-                                on(self.dictation.start_enabled()),
-                                match config.dictation.repairable() {
-                                    true => "next launch".into(),
-                                    false => format!("not used with {}", config.dictation.name()),
-                                }
-                            ),
-                            Some(16),
-                        ),
-                        one(
-                            match config.dictation.repairable() {
-                                true => {
-                                    "Start or repair Wispr Flow · output pauses meanwhile".into()
-                                }
-                                false => format!(
-                                    "Start or repair Wispr Flow · unavailable: {} is the Dictation app",
-                                    config.dictation.name()
-                                ),
-                            },
-                            Some(12),
-                        ),
-                        // v7.9 ticket 266: its own section, so Handy isn't picked under Flow.
-                        head("Hold to talk"),
-                        one(
-                            format!(
-                                "Dictation app · {} (what Hold to talk drives)",
-                                config.dictation.name()
-                            ),
-                            Some(SETTING + 18),
-                        ),
-                        one(
-                            format!(
-                                "Push-to-talk shortcut · {} (Wispr Flow's; Hold to talk holds it)",
-                                match config.flow_shortcut.is_empty() {
-                                    true => "none recorded".into(),
-                                    false => config.flow_shortcut.join("+"),
-                                }
-                            ),
-                            Some(SETTING + 16),
-                        ),
-                        one(
-                            "Dictation health · ready or not, what's wrong, the last repair".into(),
-                            Some(DICTATION_HEALTH),
-                        ),
-                        // v7.8 ticket 25 (developer test 25: it was missing from this pane).
-                        head("Sound"),
-                        one(
-                            format!(
-                                "Sound combos ({}) · speaker, mic and card mode",
-                                config.sound_combos.len()
-                            ),
-                            Some(SETTING + 12),
-                        ),
-                        head("Passwords"),
-                        one(
-                            format!(
-                                "Saved passwords ({}) · typed after your PIN",
-                                config.passwords.len()
-                            ),
-                            Some(PASSWORDS),
-                        ),
-                        head("Variables"),
-                        one(
-                            format!(
-                                "Startup variables ({}) · exported into tmux",
-                                config.env.len()
-                            ),
-                            Some(SETTING + 2),
-                        ),
-                        one(
-                            format!(
-                                "User variables ({}) · ${{NAME}} in commands",
-                                config.vars.len()
-                            ),
-                            Some(SETTING + 3),
-                        ),
-                    ],
-                ),
-                {
-                    // v7.7 ticket 154: the 14 themes, each with a strip of its colours.
-                    let picked = mappings::THEMES
-                        .iter()
-                        .position(|t| *t == config.look.theme)
-                        .unwrap_or(0);
-                    let mut rows = (mappings::THEMES.iter().enumerate())
-                        .map(|(index, name)| {
-                            let mark = if index == picked { "●" } else { " " };
-                            let line = format!("{mark} {} ■■■■■■", crate::screen::fit(name, 21));
-                            (vec![line], Some(Open::Theme(index)))
-                        })
-                        .collect::<Vec<_>>();
-                    let note = crate::screen::THEME_NOTES[picked];
-                    let name = mappings::THEMES[picked];
-                    rows.push((
-                        vec![if note.is_empty() {
-                            format!("  {name}")
-                        } else {
-                            format!("  {name}: {note}")
-                        }],
-                        None,
-                    ));
-                    rows.push((vec!["── About".into()], None));
-                    rows.push((
-                        vec!["What moved in 7.7 · where every old command went".into()],
-                        Some(Open::WhatMoved),
-                    ));
-                    ("Theme · 14 themes · Enter picks one".into(), rows)
-                },
-            ],
-            9 => {
-                // v7.7 ticket 167: the AI tab. The Ask list sends to the default agent; each
-                // reply is checked like an import and saved only on Save.
-                let agent = config.look.default_agent;
-                let profile = PROFILE + cap(config.profiles.len()) + 2;
-                let ask = vec![
-                    one(
-                        format!(
-                            "Ask {agent} for a profile… · an app's pads · same as Apps & profiles"
-                        ),
-                        Some(profile),
-                    ),
-                    one(
-                        format!("Ask {agent} for mappings… · fills your empty Default buttons"),
-                        Some(ASK_MAPPINGS),
-                    ),
-                    one(
-                        format!(
-                            "Ask {agent} to set up agents… · finds agent CLIs and project folders"
-                        ),
-                        Some(ASK_SETUP_AGENTS),
-                    ),
-                    one(
-                        format!(
-                            "Ask {agent} to map agents… · jump buttons, octave lights, needs-me"
-                        ),
-                        Some(ASK_MAP_AGENTS),
-                    ),
-                    one(
-                        format!("Ask {agent} for a prompt… · asks what you need, then writes it"),
-                        Some(ASK_PROMPT),
-                    ),
-                    one(
-                        format!(
-                            "Ask {agent} for a prompt sequence… · from your skills and prompts"
-                        ),
-                        Some(ASK_SEQUENCE),
-                    ),
-                    one(
-                        format!("Ask {agent} for a preset… · a named whole setup, saved for later"),
-                        Some(ASK_PRESET),
-                    ),
-                    one(
-                        format!(
-                            "Ask {agent} for a whole setup… · \"I stream\", \"I code with Claude\""
-                        ),
-                        Some(ASK_SETUP),
-                    ),
-                    one(
-                        format!(
-                            "Ask {agent} for an action family… · a named group of your actions"
-                        ),
-                        Some(ASK_FAMILY),
-                    ),
-                    one(
-                        "Create a skill… · describe it; Claude Code, Codex and Oh My Pi use it"
-                            .into(),
-                        Some(CREATE_SKILL),
-                    ),
-                    one(
-                        format!(
-                            "Ask {agent} about my setup… · \"Why didn't Pad 6 fire?\" · read-only"
-                        ),
-                        Some(ASK_ABOUT),
-                    ),
-                    one(
-                        format!(
-                            "Ask {agent} how to improve VibeConsole… · Claude Code on its source"
-                        ),
-                        Some(ASK_IMPROVE),
-                    ),
-                ];
-                let mut skills = (self.my_skills.iter().take(ROWS).enumerate())
-                    .map(|(i, (name, what))| one(format!("{name} · {what}"), Some(MY_SKILL + i)))
-                    .collect::<Vec<_>>();
-                if skills.is_empty() {
-                    skills.push((vec!["  none yet".into()], None));
-                }
-                if self.deleted_skills > 0 {
-                    skills.push(one(
-                        format!("Deleted skills ({})…", self.deleted_skills),
-                        Some(DELETED_SKILLS),
-                    ));
-                }
-                let settings = vec![
-                    (
-                        vec![format!(
-                            "Share usage counts with {agent} · {} · asked once; counts only, never text",
-                            on(config.look.share_usage)
-                        )],
-                        Some(Open::Command(SHARE_SWITCH)),
-                    ),
-                    (
-                        vec![format!(
-                            "  Terminal commands from {agent} · never · add them yourself in /configure"
-                        )],
-                        None,
-                    ),
-                    (
-                        vec![format!(
-                            "  VibeConsole skills · {} · each Ask sends its own skill to {agent}{}",
-                            if self.skills_installed {
-                                "installed"
-                            } else {
-                                "not installed"
-                            },
-                            if agent == mappings::AgentKind::ClaudeCode {
-                                "; installed, Claude Code also uses it by name"
-                            } else {
-                                " (only Claude Code reads installed skills)"
-                            }
-                        )],
-                        None,
-                    ),
-                ];
-                // v7.7 ticket 185: each Ask and its own skill, from the table the asks use.
-                let mut settings = settings;
-                settings.extend(
-                    ASK_SKILL_ROWS.iter().map(|(ask, kind)| {
-                        (vec![format!("    {ask} · {}", skill_name(*kind))], None)
-                    }),
-                );
-                vec![
-                    (
-                        format!(
-                            "Ask {agent} · its own login, 3 min max; change the agent in 3 Agents · nothing is saved until you press Save"
-                        ),
-                        ask,
-                    ),
-                    ("Your skills · made with Create a skill".into(), skills),
-                    (
-                        "AI Recommendations · from your usage counts and mappings".into(),
-                        vec![one(
-                            format!(
-                                "Get recommendations · from your usage counts, 30 days{}",
-                                if config.look.share_usage {
-                                    ""
-                                } else {
-                                    " · asks first"
-                                }
-                            ),
-                            Some(ASK_RECOMMENDATIONS),
-                        )],
-                    ),
-                    ("AI settings".into(), settings),
-                ]
-            }
-            8 if !self.insights.is_empty() => (self.insights.iter())
-                .map(|(title, rows)| {
-                    let rows = rows.iter().map(|row| (vec![row.clone()], None)).collect();
-                    (title.clone(), rows)
-                })
-                .collect(),
-            _ => vec![(
-                TABS[tab].0.split_once(' ').map_or("", |p| p.1).to_owned(),
-                TABS[tab].1.iter().map(|(name, _)| head(name)).collect(),
-            )],
-        };
-        let mut number = 0;
-        for (_, entries) in &mut panes {
-            for (lines, open) in entries {
-                if open.is_some() && lines.len() == 1 {
-                    let mark = if number == selected { "> " } else { "  " };
-                    lines[0] = format!("{mark}{}", lines[0]);
-                }
-                number += 1;
-            }
-        }
-        panes
-    }
-    /// v7.7 ticket 161: `z` Focus: only the agents that need input or a decision, longest
-    /// wait first, then how many are doing what; Enter goes to one.
-    fn focus_panes(&self, selected: usize) -> Vec<(String, Vec<Entry>)> {
-        let rows = self.agent_rows();
-        let mut entries = Vec::new();
-        for (number, row) in rows.iter().enumerate() {
-            if !row.state.asks() {
-                continue;
-            }
-            let open = row.host.is_some().then_some(Open::Agent(number));
-            let mark = if entries.len() == selected && open.is_some() {
-                "> "
-            } else {
-                "  "
-            };
-            let line = format!(
-                "{mark}● {}   {}   {}{}",
-                row.name,
-                row.project,
-                row.state.label(),
-                wait_text(row.wait, false)
-            );
-            entries.push((vec![line], open));
-        }
-        if entries.is_empty() {
-            entries.push((vec!["  Nobody needs you right now.".into()], None));
-        }
-        let count = |state: AgentState| rows.iter().filter(|r| r.state == state).count();
-        let rest = format!(
-            "  {} more working · {} idle · {} finished",
-            count(AgentState::Thinking),
-            count(AgentState::Idle),
-            count(AgentState::Finished)
-        );
-        entries.push((vec![String::new()], None));
-        entries.push((vec![rest], None));
-        vec![(
-            "Focus · the agents that need you, longest wait first · z or Esc leaves".into(),
-            entries,
-        )]
-    }
-    /// v7.7 ticket 151: Live's panes: its buttons, Agents, Pads and buttons, Toggles. Each
-    /// entry is its lines and what Enter does; entry `selected` (counted over every pane)
+    /// A page's panes as this terminal draws them: entry `selected` (counted over every pane)
     /// gets `> `, or a double border when it is an agent card.
-    fn live_panes(&self, width: usize, selected: usize) -> Vec<(String, Vec<Entry>)> {
-        use crate::screen::fit;
-        let one = |line: String, open: Option<Open>| (vec![line], open);
-        let buttons = tab_rows(0, self.wanted_run)
-            .into_iter()
-            .filter_map(|(name, target)| Some(one(name.into(), Some(Open::Command(target?.0)))))
-            .collect::<Vec<_>>();
-        let view = if self.agent_cards {
-            "View: Table  [Gallery]"
-        } else {
-            "View: [Table]  Gallery"
-        };
-        let mut agents = vec![one(view.into(), Some(Open::AgentsView))];
-        let rows = self.agent_rows();
-        if rows.is_empty() {
-            agents.push(one(
-                "No agents yet · Enter: Add agent".into(),
-                Some(Open::Command(AGENT)),
-            ));
-            agents.push(one(
-                "  Agents in other terminals appear once Status light sources lists their folder."
-                    .into(),
-                None,
-            ));
-        } else if self.agent_cards {
-            for (number, row) in rows.iter().enumerate() {
-                let open = row.host.is_some().then_some(Open::Agent(number));
-                let chosen = buttons.len() + agents.len() == selected && open.is_some();
-                let mut lines = vec![format!(
-                    "● {}{}  {}",
-                    row.state.label(),
-                    wait_text(row.wait, false),
-                    row.hour
-                )];
-                lines.extend(crate::screen::wrap(
-                    &format!("{} · {}{}", row.project, row.place(), row.place_suffix()),
-                    width.saturating_sub(4),
-                ));
-                let numbers = row.context.as_ref().map(|(numbers, _)| numbers);
-                // v9 ticket 90: no window size: the percentage may be of a smaller one.
-                lines.push(format!(
-                    "Context {} · {}",
-                    (numbers.and_then(|n| n.used)).map_or("—".into(), |u| format!("{u}% used")),
-                    match numbers.and_then(|n| n.tokens) {
-                        None => "tokens —".into(),
-                        tokens => format!("{} tokens", tokens_text(tokens)),
-                    }
-                ));
-                // v9 ticket 03: the model, cost and the numbers' age.
-                lines.push(match &row.context {
-                    Some((numbers, age)) => numbers_text(numbers, *age),
-                    None => "Model — · cost —".into(),
-                });
-                let card = crate::screen::card(&row.name, &lines, width, chosen);
-                agents.push((card, open));
-            }
-        } else {
-            // Below 100 columns LAST HOUR goes, then FOLDER, then PROJECT (v7.7 spec, Sizes).
-            let (project, folder) = (width >= 55, width >= 100);
-            let (context, hour) = (width >= 75, width >= 118);
-            let mut head = format!("── {}", fit("AGENT", 18));
-            let line = |row: &AgentRow| {
-                let mut text = format!("● {}", fit(&row.name, 18));
-                if project {
-                    text += &fit(&row.project, 16);
+    fn tab_panes(&self, tab: usize, width: usize, selected: usize) -> Vec<(String, Vec<Entry>)> {
+        let mut number = 0;
+        (self
+            .pages
+            .rows(tab, width, &self.page_run(tab, width))
+            .into_iter())
+        .map(|(title, rows)| {
+            let entries = rows.into_iter().map(|row| {
+                let (mut lines, chosen) = (row.lines, number == selected);
+                number += 1;
+                if let Some(name) = &row.card {
+                    lines = crate::screen::card(name, &lines, width, chosen && row.open.is_some());
+                } else if row.open.is_some() && lines.len() == 1 {
+                    lines[0].insert_str(0, if chosen { "> " } else { "  " });
                 }
-                if folder {
-                    // A folder keeps its end, the part that names it: `…/VibeConsole/docs`.
-                    let place = row.place();
-                    let count = place.chars().count();
-                    let suffix = row.place_suffix();
-                    let path_width = 27 - suffix.len();
-                    let place = if count <= path_width {
-                        place
-                    } else {
-                        format!(
-                            "…{}",
-                            place
-                                .chars()
-                                .skip(count + 1 - path_width)
-                                .collect::<String>()
-                        )
-                    };
-                    text += &fit(&format!("{place}{suffix}"), 28);
-                }
-                // v9 ticket 03: every state shows how long it has lasted.
-                let status = format!(
-                    "{}{}",
-                    row.state.label(),
-                    wait_text(row.wait.or(row.in_state), true)
-                );
-                let (used, tokens) =
-                    (row.context.as_ref()).map_or((None, None), |(n, _)| (n.used, n.tokens));
-                match (context, hour) {
-                    (false, _) => text + &status,
-                    (true, false) => {
-                        text + &fit(&status, 18)
-                            + &fit(&context_text(used), 11)
-                            + &tokens_text(tokens)
-                    }
-                    (true, true) => {
-                        text + &fit(&status, 18)
-                            + &fit(&context_text(used), 11)
-                            + &fit(&tokens_text(tokens), 7)
-                            + &row.hour
-                    }
-                }
-            };
-            if project {
-                head += &fit("PROJECT", 16);
-            }
-            if folder {
-                head += &fit("FOLDER", 28);
-            }
-            agents.push(one(
-                head + match (context, hour) {
-                    (false, _) => "STATUS",
-                    (true, false) => "STATUS            CONTEXT    TOKENS",
-                    (true, true) => "STATUS            CONTEXT    TOKENS LAST HOUR",
-                },
-                None,
-            ));
-            for (number, row) in rows.iter().enumerate() {
-                let open = row.host.is_some().then_some(Open::Agent(number));
-                let text = line(row);
-                agents.push(one(
-                    if open.is_some() {
-                        text
-                    } else {
-                        format!("  {text}")
-                    },
-                    open,
-                ));
-                // v9 ticket 03: its model, cost and the numbers' age, under it (review: an
-                // entry of its own, so the row's selection mark stays on the row, and always
-                // there, so a refresh never moves the selection).
-                let numbers = match &row.context {
-                    Some((numbers, age)) => numbers_text(numbers, *age),
-                    None => "Model — · cost —".into(),
-                };
-                agents.push(one(fit(&format!("    {numbers}"), width), None));
-            }
+                (lines, row.open)
+            });
+            (title, entries.collect())
+        })
+        .collect()
+    }
+    /// The run as page `tab` shows it.
+    fn page_run(&self, tab: usize, width: usize) -> Run<'_> {
+        Run {
+            running: self.modes.wanted_run,
+            start_flow: self.dictation.start_enabled(),
+            skills: (crate::runtime::SKILLS.iter())
+                .filter(|(path, _)| path.ends_with("/SKILL.md"))
+                .count(),
+            agents: &self.agents,
+            lights: &self.lights,
+            now: Instant::now(),
+            live: match tab {
+                0 => self.live(width),
+                _ => Live::default(),
+            },
         }
-        // v7.9 tickets 151, 153: app-server agents' last turns, a failure naming its stage.
-        for note in &self.turn_notes {
-            agents.push(one(format!("  {note}"), None));
-        }
-        // v9 ticket 03: each account's limits, once, in one entry (review: always one, so
-        // the panes after it keep their places).
-        let limits = account_lines(&self.contexts, std::time::SystemTime::now());
-        let limits = if limits.is_empty() {
-            vec!["  Limits —".into()]
-        } else {
-            (limits.iter())
-                .map(|line| fit(&format!("  {line}"), width))
-                .collect()
-        };
-        agents.push((limits, None));
-        let mut panes = vec![
-            ("Live".to_owned(), buttons),
-            (
-                // v7.7 ticket 231: what holds the lights, in the title (one line, cut when
-                // narrow; it adds no row, so the selection is unchanged).
-                format!(
-                    "Agents · most urgent first · Enter: go to the agent · {}",
-                    self.lights_holder()
-                ),
-                agents,
-            ),
-        ];
-        // v7.7 ticket 160: the controller map.
-        if let Some(config) = &self.view {
-            let bank = if self.map_bank_b {
-                "View: Bank A  [Bank B]"
-            } else {
-                "View: [Bank A]  Bank B"
-            };
-            let layer = std::iter::once("Layer 1".to_string())
-                .chain(
-                    (2..)
-                        .zip(&config.tuning.layers)
-                        .map(|(n, b)| format!("Layer {n} ({})", layer_label(*b))),
-                )
-                .enumerate()
-                .map(|(i, name)| {
-                    if i + 1 == usize::from(self.map_layer) {
-                        format!("[{name}]")
-                    } else {
-                        name
-                    }
-                })
-                .collect::<Vec<_>>();
-            // v7.9 ticket 60: the layer in use, from the session's own held layer button.
-            let in_use = match self.layer_key {
-                Some(key) => format!("Layer {} ({} held)", self.layer, layer_label(key.id)),
-                None => "Layer 1".into(),
-            };
-            let layer = format!("View: {} · in use: {in_use}", layer.join("  "));
-            let mut map = vec![
-                one(bank.into(), Some(Open::MapBank)),
-                one(layer, Some(Open::MapLayer)),
-            ];
-            map.extend(
-                self.map_rows(config, width)
-                    .into_iter()
-                    .map(|row| one(row, None)),
-            );
-            // v7.7 ticket 208: Live says when this run can't tell its own terminal is focused
-            // (a title is cut to fit, never wrapped; doctor says why).
-            let focus = if (self.original.is_some() || self.scripted()) && self.own_focus.is_none()
-            {
-                " · own terminal focus: unavailable"
-            } else {
-                ""
-            };
-            panes.push((
-                format!(
-                    "Controller map · ◆ pressed or held ▶ running ● on · nothing mapped{focus}"
-                ),
-                map,
-            ));
-        }
-        let pads = self.status_lines();
-        if !pads.is_empty() {
-            panes.push((
-                "Pads and buttons · the one you just pressed lights up".into(),
-                pads.into_iter().map(|line| one(line, None)).collect(),
-            ));
-        }
-        let toggles = self
-            .run_mappings
-            .iter()
+    }
+    fn live(&self, width: usize) -> Live {
+        let toggles = (self.run_mappings.iter())
             .filter(|m| m.behavior == mappings::Behavior::Toggle)
             .map(|m| {
                 let on = (self.output.as_ref()).is_some_and(|o| o.keyboard.active(m.control));
-                (m, on)
-            })
-            .collect::<Vec<_>>();
-        if !toggles.is_empty() {
-            let on = toggles.iter().filter(|(_, on)| *on).count();
-            let lines = toggles
-                .iter()
-                .enumerate()
-                .map(|(number, (m, active))| {
-                    let line = crate::screen::toggle_line(
-                        number + 1,
-                        &self.name(m.control),
-                        &m.action_label(),
-                        *active,
-                    );
-                    one(format!("  {line}"), None)
-                })
-                .collect();
-            panes.push((format!("Toggles · {on} of {} on", toggles.len()), lines));
+                (self.name(m.control), m.action_label(), on)
+            });
+        Live {
+            pads: self.status_lines(),
+            toggles: toggles.collect(),
+            map: (self.pages.view.as_ref())
+                .map(|config| self.map_rows(config, width))
+                .unwrap_or_default(),
+            // v7.9 ticket 60: the layer in use, from the session's own held layer button.
+            layer: match self.layer_key {
+                Some(key) => format!("Layer {} ({} held)", self.layer, layer_label(key.id)),
+                None => "Layer 1".into(),
+            },
+            focus_unknown: (self.original.is_some() || self.scripted()) && self.own_focus.is_none(),
         }
-        // One-line entries that open something get their mark.
-        let mut number = 0;
-        for (_, entries) in &mut panes {
-            for (lines, open) in entries {
-                if open.is_some() && lines.len() == 1 {
-                    let mark = if number == selected { "> " } else { "  " };
-                    lines[0] = format!("{mark}{}", lines[0]);
-                }
-                number += 1;
+    }
+    /// The controller map's rows, as pressed, running and switched on now.
+    fn map_rows(&self, config: &mappings::Config, width: usize) -> Vec<String> {
+        let now = Instant::now();
+        let mark = |m: &Mapping| {
+            if self.pressed.is_some_and(|(control, at)| {
+                control == m.control && now.duration_since(at) < Duration::from_secs(1)
+            }) {
+                '◆'
+            } else if matches!(self.sample(m), Some(Ok(Some(true)))) {
+                '▶'
+            } else if m.behavior == mappings::Behavior::Toggle
+                && (self.output.as_ref()).is_some_and(|o| o.keyboard.active(m.control))
+            {
+                '●'
+            } else {
+                ' '
             }
+        };
+        ControllerMap {
+            akai: &self.run_mappings,
+            pads: (self.program().as_ref())
+                .filter(|(slot, _)| *slot == self.context)
+                .map(|(_, payload)| mappings::pad_controls(payload)),
+            xbox: &self.xbox_layer_in(config, self.pages.map_layer),
+            bank_b: self.pages.map_bank_b,
+            shown_layer: self.pages.map_layer,
+            held_layer: self.layer_key,
+            last_xbox: self.last_xbox,
+            mark: &mark,
         }
-        panes
+        .rows(config, width)
     }
     fn refresh_agent_states(&mut self) {
         let Ok(config) = mappings::load_config(&self.path) else {
@@ -5151,11 +3438,10 @@ impl Terminal {
         };
         self.approved_buttons.clone_from(&config.button_devices);
         self.picked_keys = mappings::picked_keys(&config);
-        let before = self.alert_states();
+        let before = self.lights.sources(&self.agents.states);
         self.speaker.set_switches(config.look.spoken.clone());
-        self.lights
-            .set_agents(config.status_lights.then(|| config.agents.clone()));
-        self.device_lights = config.status_lights.then(|| config.device_lights.clone());
+        self.lights.agents = config.status_lights.then(|| config.agents.clone());
+        self.lights.devices = config.status_lights.then(|| config.device_lights.clone());
         // v7.8 ticket 28: an unknown agent loads as every agent, said once.
         let unknown = (crate::status::FOLLOWERS
             .iter()
@@ -5166,15 +3452,15 @@ impl Terminal {
                 .then(|| format!("{device} follows {name}"))
         })
         .collect::<Vec<_>>();
-        if unknown != self.unknown_follows && !unknown.is_empty() {
+        if unknown != self.lights.unknown_follows && !unknown.is_empty() {
             self.notice = format!(
                 "Lights: {}, not in the Agents list: showing every agent",
                 unknown.join(", ")
             );
         }
-        self.unknown_follows = unknown;
+        self.lights.unknown_follows = unknown;
         self.hard_level = config.hard_level(); // v7.9 ticket 32
-        self.stale_after = Duration::from_secs(60 * u64::from(config.stale_after_minutes));
+        self.agents.stale_after = Duration::from_secs(60 * u64::from(config.stale_after_minutes));
         // Settings -> Xbox tuning applies within a status refresh; a stick mode change is a
         // transition (v7 ticket 75).
         // v7.8 ticket 23: so is a new layer 2 button (layer 1 again, held keys released).
@@ -5218,69 +3504,13 @@ impl Terminal {
                 self.notice = error.to_string();
             }
         }
-        self.lights.set_patterns(config.light_patterns);
-        // v7 ticket 59: an Orca-hosted agent's sessions light its own octave light; the
-        // rest light by folder.
-        let has_orca = config.agents.iter().any(|a| a.host.backend().workspaces);
-        let mut sessions = if config.status_lights || has_orca {
-            crate::status::sessions(self.stale_after)
-        } else {
-            Vec::new()
-        };
+        self.lights.patterns = config.light_patterns;
         #[cfg(not(test))]
-        let live = has_orca.then(orca_snapshot).flatten();
+        let live = orca_snapshot;
         #[cfg(test)]
-        let live: Option<Vec<_>> = None;
-        self.orca_places = orca_places(&config, live.as_deref(), &sessions);
-        sessions.retain(|s| {
-            s.pane.as_ref().is_none_or(|pane| {
-                !self
-                    .orca_places
-                    .values()
-                    .filter_map(OrcaPlace::live)
-                    .any(|(live, _)| &live.pane == pane)
-            })
-        });
-        let (hosted, sessions) = if config.status_lights {
-            let orca = config
-                .agents
-                .iter()
-                .filter(|a| a.host.backend().workspaces)
-                .filter_map(|a| {
-                    let folder = config.agent_directory(a).ok()??;
-                    // v9 ticket 102: one that names its session takes no other's state.
-                    let name = match a.session {
-                        None => a.name.clone(),
-                        Some(_) => String::new(),
-                    };
-                    Some((name, a.launch.clone(), folder))
-                })
-                .collect::<Vec<_>>();
-            crate::status::hosted_states(sessions, &orca)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let other = config.light_other_on.then_some(config.light_other);
-        let (light_sessions, light_kinds) = if config.status_lights {
-            (
-                crate::status::source_states(&sessions, &config.light_folders, other),
-                crate::status::source_kinds(&sessions, &config.light_folders, other)
-                    .into_iter()
-                    .collect(),
-            )
-        } else {
-            Default::default()
-        };
-        self.lights.set_sessions(light_sessions, light_kinds);
-        // v9 ticket 03: which hook sessions each folder row stands for, to join numbers.
-        self.folder_ids = if config.status_lights {
-            crate::status::source_ids(&sessions, &config.light_folders, other)
-                .into_iter()
-                .collect()
-        } else {
-            BTreeMap::new()
-        };
-        self.agent_cards = config.look.agent_cards;
+        let live = || None;
+        let hosted = self.agents.hear(&config, live, &mut self.lights);
+        self.pages.agent_cards = config.look.agent_cards;
         self.xbox_seen |= self
             .gamepad
             .as_ref()
@@ -5295,48 +3525,7 @@ impl Terminal {
             self.read_problems();
         }
         self.read_config_view(config.clone());
-        // Review: the program, past `env` and `NAME=value` words, by its file name.
-        // v9 ticket 61: only for a last-session file that names no program.
-        self.agent_codex = (config.agents.iter())
-            .map(|a| {
-                let program = (a.launch.split_whitespace())
-                    .find(|word| *word != "env" && !word.contains('='));
-                program.and_then(|p| Path::new(p).file_name()) == Some("codex".as_ref())
-            })
-            .collect();
-        self.agent_places = config
-            .agents
-            .iter()
-            .map(|a| {
-                let folder = if a.host.backend().workspaces {
-                    self.orca_places
-                        .get(&a.name)
-                        .and_then(OrcaPlace::live)
-                        .and_then(|(_, cwd)| cwd.cloned())
-                } else {
-                    config.agent_directory(a).ok().flatten()
-                };
-                (a.host, folder)
-            })
-            .collect();
-        let folders = self.agent_places.iter().filter_map(|(_, f)| f.clone());
-        let outside = self.lights.sessions().iter().map(|(f, _, _)| f.clone());
-        for folder in folders.chain(outside).collect::<Vec<_>>() {
-            if let std::collections::btree_map::Entry::Vacant(entry) = self.projects.entry(folder) {
-                let project = project_of(entry.key());
-                entry.insert(project);
-            }
-        }
-        let state_dir = crate::status::state_dir().ok();
-        self.turn_notes = (config.agents.iter())
-            .filter(|a| a.host.backend().threads)
-            .flat_map(|a| {
-                let notes = (state_dir.as_deref())
-                    .map(|d| crate::app_server::turn_notes(d, &a.name))
-                    .unwrap_or_default();
-                notes.into_iter().map(|n| format!("{}: {n}", a.name))
-            })
-            .collect();
+        self.agents.read(&config, &self.lights);
         let app_server = (config.agents.iter()).filter(|a| a.host.backend().threads);
         if let Some(note) = app_server
             .clone()
@@ -5345,24 +3534,21 @@ impl Terminal {
         {
             for agent in app_server {
                 let line = format!("{}: turns typed in Codex's terminal{note}", agent.name);
-                self.turn_notes.push(line);
+                self.agents.turn_notes.push(line);
             }
         }
-        self.agent_states = config
-            .agents
-            .into_iter()
-            .map(|a| {
-                let state = agent_state(&a);
-                (a.name, a.window, state)
-            })
-            .collect();
         self.follow_tmux_agents();
-        self.settle_agents(&hosted); // v9 ticket 13: after the tmux checks
-        self.track_agents(Instant::now()); // v7.7 ticket 161
+        self.agents
+            .settle(&hosted, &self.lights, |name| self.refresh.tmux_there(name)); // v9 ticket 13: after the tmux checks
+        // v7.7 tickets 161, 164: needs you → anything else is an answer, with its wait.
+        for wait in self.agents.track(Instant::now(), &self.lights) {
+            let secs = wait.as_secs().to_string();
+            self.usage_pending.add("answered", &secs, 1);
+        }
         if self.usage_at.elapsed() >= Duration::from_secs(30) {
             self.flush_usage(); // v7.7 ticket 164
         }
-        self.read_contexts();
+        self.agents.read_contexts();
         self.rumble_since(&before);
     }
     /// v7.9 ticket 44: a named agent that moved into needs-decision, needs-input or finished.
@@ -5374,7 +3560,7 @@ impl Terminal {
         if !self.speaker.hear_agents() {
             return;
         }
-        let changed = (self.agent_states.iter())
+        let changed = (self.agents.states.iter())
             .filter(|(name, _, state)| !before.iter().any(|(n, s)| n == name && s == state))
             .filter_map(|(name, _, state)| crate::status::agent_phrase(name, *state))
             .collect::<Vec<_>>();
@@ -5385,7 +3571,7 @@ impl Terminal {
     /// v7.9 ticket 44: Paused or Running, a program or layer change, a new error's stage. The
     /// first reading only records.
     fn speak_changes(&mut self) {
-        self.speaker.run(self.wanted_run);
+        self.speaker.run(self.modes.wanted_run);
         let programs = (self.context, self.xbox_program);
         match self.speaker.programs(programs) {
             Some((_, xbox)) if xbox != programs.1 => {
@@ -5399,7 +3585,7 @@ impl Terminal {
                 };
                 self.speaker.say(Spoken::Program, phrase);
             }
-            Some((akai, _)) if akai != programs.0 && self.context_verified => {
+            Some((akai, _)) if akai != programs.0 && self.modes.context_verified => {
                 self.speaker
                     .say(Spoken::Program, mappings::program_label(programs.0));
             }
@@ -5449,7 +3635,7 @@ impl Terminal {
     }
     /// Why there is no pane to go to for an Orca agent.
     fn no_orca_pane(&self, agent: &str) -> String {
-        match self.orca_places.get(agent) {
+        match self.agents.orca_places.get(agent) {
             Some(OrcaPlace::Ended) => format!(
                 "Orca: the session chosen for {agent} has ended; choose another in 3 Agents"
             ),
@@ -5460,12 +3646,14 @@ impl Terminal {
     /// rumbles, under the Status lights and Xbox switches.
     fn rumble_since(&mut self, before: &[(String, AgentState)]) {
         self.speak_agents(before);
-        let rumble = self.device_lights.as_ref().filter(|p| p.on[1]).map_or(
+        let rumble = self.lights.devices.as_ref().filter(|p| p.on[1]).map_or(
             crate::status::Rumble::Off,
             |p| {
                 crate::status::rumble_for(
-                    &self.states_for(1, before),
-                    &self.states_for(1, &self.alert_states()),
+                    &self.lights.states_for(1, before),
+                    &self
+                        .lights
+                        .states_for(1, &self.lights.sources(&self.agents.states)),
                     p,
                 )
             },
@@ -5479,20 +3667,20 @@ impl Terminal {
     /// v7.7 ticket 211: each light that won't show Test the lights, and why. Never guessed:
     /// a device is named only from what VibeConsole knows of it.
     fn light_test_notes(&self) -> Vec<String> {
-        let Some(d) = &self.device_lights else {
+        let Some(d) = &self.lights.devices else {
             return vec!["Status lights are off, so no light shows the test.".into()];
         };
         let mut notes = Vec::new();
-        if !(self.output.is_some() && !self.suspended) {
+        if !(self.output.is_some() && !self.modes.suspended) {
             notes.push("Paused: the lights show states only while running.".into());
         }
         let piano = (self.run_mappings.iter()).any(|m| m.input == mappings::Input::Piano);
-        let no_octave = self.lights.agents().is_none_or(<[_]>::is_empty);
+        let no_octave = self.lights.agents.as_ref().is_none_or(Vec::is_empty);
         notes.extend(
             match () {
                 _ if !d.on[0] => Some("MPK lights: off."),
                 _ if self.controller.is_none() => Some("MPK: not connected."),
-                _ if !(self.context_verified && self.feedback_allowed) => {
+                _ if !(self.modes.context_verified && self.feedback_allowed) => {
                     Some("MPK: no verified program, so nothing shows on it.")
                 }
                 _ if piano => Some("MPK: a piano program keeps its own lights."),
@@ -5508,16 +3696,18 @@ impl Terminal {
         }
         if !d.keyboard_on {
             notes.push("Keyboard light: off.".into());
-        } else if self.lock_failed {
+        } else if self.lights.lock_failed {
             notes.push("Keyboard light: unavailable.".into());
         }
         for (j, (_, label, _)) in crate::status::RGB_DEVICES.iter().enumerate() {
             let label = label.split(" (").next().unwrap_or(label);
             let missing = match j {
-                0 => self.rgb_failed,
-                1 => self.accessories_failed[0] || self.speakers_unavailable.is_some(),
-                2 => self.accessories_failed[1],
-                _ => self.mouse.as_ref().is_some_and(|m| m.unavailable()),
+                0 => self.lights.rgb_failed,
+                1 => {
+                    self.lights.accessories_failed[0] || self.lights.speakers_unavailable.is_some()
+                }
+                2 => self.lights.accessories_failed[1],
+                _ => self.lights.mouse.as_ref().is_some_and(|m| m.unavailable()),
             };
             if !d.rgb_devices[j].on {
                 notes.push(format!("{label}: off."));
@@ -5526,44 +3716,6 @@ impl Terminal {
             }
         }
         notes
-    }
-    /// Every agent and outside-folder source with its state, for rumble alerts.
-    fn alert_states(&self) -> Vec<(String, AgentState)> {
-        if let Some(state) = self.lights.test() {
-            return vec![("light test".into(), state)]; // v7.7 ticket 211
-        }
-        self.agent_states
-            .iter()
-            .map(|(name, _, state)| (name.clone(), *state))
-            .chain(
-                self.lights
-                    .sessions()
-                    .iter()
-                    .map(|(folder, state, _)| (folder.clone(), *state)),
-            )
-            .collect()
-    }
-    /// v7.8 ticket 28: the agent light device `device` (`status::FOLLOWERS` order) follows,
-    /// when it's in the Agents list; else None: every agent, as before.
-    fn follows(&self, device: usize) -> Option<&str> {
-        let name = self.device_lights.as_ref()?.follows[device].as_deref()?;
-        (self.lights.agents()?.iter())
-            .any(|a| a.name == name)
-            .then_some(name)
-    }
-    /// v7.8 ticket 28: of `all` (source, state), what device `device` shows: its agent's
-    /// alone (none while that agent has no session: the device rests), or every source's.
-    /// Test the lights reaches every device.
-    fn states_for(&self, device: usize, all: &[(String, AgentState)]) -> Vec<(String, AgentState)> {
-        match self.follows(device).filter(|_| !self.lights.testing()) {
-            Some(name) => all.iter().filter(|(s, _)| s == name).cloned().collect(),
-            None => all.to_vec(),
-        }
-    }
-    fn device_states(&self, device: usize) -> Vec<AgentState> {
-        (self.states_for(device, &self.alert_states()).into_iter())
-            .map(|(_, state)| state)
-            .collect()
     }
     /// Attending to an agent (its tmux window, or a mapping sent to it) clears its finished state.
     fn clear_finished(&mut self, agents: &[String]) {
@@ -5575,7 +3727,7 @@ impl Terminal {
     }
     /// The agents `which` names go to idle, in their state files too.
     fn to_idle(&mut self, which: impl Fn(&(String, String, AgentState)) -> bool) {
-        for agent in self.agent_states.iter_mut().filter(|a| which(a)) {
+        for agent in self.agents.states.iter_mut().filter(|a| which(a)) {
             match crate::status::write(&agent.0, AgentState::Idle) {
                 Ok(()) => agent.2 = AgentState::Idle,
                 Err(error) => self.error = format!("Agent status not cleared: {error}"),
@@ -5589,11 +3741,11 @@ impl Terminal {
     /// lights work outside tmux after boot"); ticket 14's terminal-only rule kept the Akai dark
     /// whenever VibeConsole ran in the background. Every other gate stays.
     fn wanted_lights(&self) -> Option<crate::feedback::Settings> {
-        let agents = self.lights.agents()?;
-        if !self.device_lights.as_ref().is_some_and(|p| p.on[0]) // the MPK's own switch
-            || !self.wanted_run
-            || self.suspended
-            || !self.context_verified
+        let agents = self.lights.agents.as_ref()?;
+        if !self.lights.devices.as_ref().is_some_and(|p| p.on[0]) // the MPK's own switch
+            || !self.modes.wanted_run
+            || self.modes.suspended
+            || !self.modes.context_verified
             || !self.feedback_allowed
             || self
                 .run_mappings
@@ -5608,16 +3760,17 @@ impl Terminal {
             return self.lights.octaves(&states);
         }
         // v7.8 ticket 28: following one agent, only its octave light (no folder sessions).
-        let follows = self.follows(0);
+        let follows = self.lights.follows(0);
         let states = self
-            .agent_states
+            .agents
+            .states
             .iter()
             .zip(agents)
             .filter(|((name, _, _), agent)| *name == agent.name)
             .filter(|((name, _, _), _)| follows.is_none_or(|f| name == f))
             .map(|((_, _, state), agent)| (*state, agent.octave))
             .chain(
-                (self.lights.sessions().iter())
+                (self.lights.sessions.iter())
                     .filter(|_| follows.is_none())
                     .map(|(_, state, octave)| (*state, *octave)),
             )
@@ -5668,7 +3821,7 @@ impl Terminal {
                 } else {
                     "Model"
                 };
-                let state = (self.agent_states.iter())
+                let state = (self.agents.states.iter())
                     .find(|(name, _, _)| *name == agent)
                     .map(|(_, _, state)| *state);
                 let why = match state {
@@ -5830,7 +3983,7 @@ impl Terminal {
         if self.modes.detecting() || self.speed.is_some() {
             return Ok(());
         }
-        if self.wanted_run {
+        if self.modes.wanted_run {
             self.pause(PauseCause::Combo)?;
             self.notice = "Paused (View + Menu): press both again to resume".into();
         } else if std::mem::take(&mut self.combo_resume) {
@@ -5884,7 +4037,7 @@ impl Terminal {
         // v7.9 ticket 89: no verified program: resume as startup does (v7 ticket 40). The
         // Xbox runs alone (`gamepad_only`, later in this tick); pads wait for their program.
         self.drain_midi(); // nothing queued before the resume fires
-        if !self.context_verified {
+        if !self.modes.context_verified {
             self.wants_run(why);
             return Ok(Ok(()));
         }
@@ -5897,7 +4050,7 @@ impl Terminal {
         // Service: resume as program detection does; run_mode's interactive-only guards
         // would keep every program but Program 1 paused.
         self.wants_run(why);
-        self.suspended = false;
+        self.modes.suspended = false;
         self.connecting = true;
         if let Err(error) = self.prepare_connection() {
             self.pause(cause)?;
@@ -6056,7 +4209,7 @@ impl Terminal {
         self.reopening_said = false;
         // v7.7 ticket 241: a repair started by hand allows one automatic repair again.
         self.dictation.allow_auto_repair();
-        let resume = self.wanted_run;
+        let resume = self.modes.wanted_run;
         self.pause(PauseCause::FlowRepair)?;
         self.retry = None;
         self.connecting = false;
@@ -6519,7 +4672,8 @@ impl Terminal {
     fn voice_waiting(&mut self, agent: &str) -> bool {
         let waiting = |state| matches!(state, AgentState::NeedsDecision | AgentState::NeedsInput);
         if self
-            .agent_states
+            .agents
+            .states
             .iter()
             .any(|(name, _, state)| name == agent && waiting(*state))
         {
@@ -6529,7 +4683,8 @@ impl Terminal {
         self.refresh_agent_states();
         waiting(crate::status::read(agent))
             || self
-                .agent_states
+                .agents
+                .states
                 .iter()
                 .any(|(name, _, state)| name == agent && waiting(*state))
     }
@@ -7059,7 +5214,7 @@ impl Terminal {
     /// v7.9 ticket 33: Hold to talk becomes a held shortcut of Flow's recorded keys.
     fn with_gamepad(&self, mappings: &[Mapping]) -> Result<Vec<Mapping>> {
         // v7 ticket 40: until a program is verified, MIDI pads stay out of the keyboard.
-        let mut all = if self.context_verified && !self.modes.akai_owned() {
+        let mut all = if self.modes.context_verified && !self.modes.akai_owned() {
             mappings.to_vec()
         } else {
             Vec::new()
@@ -7147,144 +5302,6 @@ impl Terminal {
             .and_then(|name| config.profile(name));
         let context = mappings::Context::xbox(self.xbox_program, layer_n);
         mappings::overlay(&layer, profile, context)
-    }
-    /// v7.7 ticket 160: one map cell `width` wide: a mark (◆ pressed in the last second or
-    /// the layer button held now (v7.9 ticket 60),
-    /// ▶ running, ● toggle on, · nothing mapped), the control's short name and its action's
-    /// short label (shortcuts as ⌃⇧⌥⌘). v7.9 ticket 114: a layer button (from the saved
-    /// `layers`) shows the layer it holds instead: its press only switches layers.
-    fn map_cell(
-        &self,
-        name: &str,
-        control: Option<Control>,
-        mapped: &[Mapping],
-        layers: &[u8],
-        width: usize,
-    ) -> String {
-        let layer = control.and_then(|c| crate::gamepad::layer_of(c, layers));
-        let mapping = control
-            .filter(|_| layer.is_none())
-            .and_then(|c| mapped.iter().find(|m| m.control == c));
-        let now = Instant::now();
-        let mark = match (control, mapping) {
-            // v7.9 ticket 60: the layer button held now (its press only switches layers).
-            (Some(c), _) if self.layer_key == Some(c) => '◆',
-            _ if layer.is_some() => ' ',
-            (_, None) => '·',
-            (Some(c), Some(_))
-                if self.pressed.is_some_and(|(p, at)| {
-                    p == c && now.duration_since(at) < Duration::from_secs(1)
-                }) =>
-            {
-                '◆'
-            }
-            (Some(_), Some(m)) if matches!(self.sample(m), Some(Ok(Some(true)))) => '▶',
-            (Some(c), Some(m))
-                if m.behavior == mappings::Behavior::Toggle
-                    && self.output.as_ref().is_some_and(|o| o.keyboard.active(c)) =>
-            {
-                '●'
-            }
-            _ => ' ',
-        };
-        let label = match layer {
-            Some(n) => format!("layer {n}"),
-            None => mapping.map_or(String::new(), |m| {
-                m.action_label()
-                    .replace("Ctrl+", "⌃")
-                    .replace("Shift+", "⇧")
-                    .replace("Alt+", "⌥")
-                    .replace("Super+", "⌘")
-            }),
-        };
-        crate::screen::fit(&format!("{mark}{name} {label}"), width.saturating_sub(1)) + " "
-    }
-    /// v7.7 ticket 160: the controller map's rows: the Akai's shown bank (Pads 5–8 over 1–4,
-    /// then the knobs) and the Xbox's grouped pins. Below 90 columns only the device used last is shown. Labels come from the shown bank and layer.
-    fn map_rows(&self, config: &mappings::Config, width: usize) -> Vec<String> {
-        let mut rows = Vec::new();
-        let both = width >= 90;
-        if both || !self.last_xbox {
-            let bank = if self.map_bank_b { 'B' } else { 'A' };
-            let program = self.program();
-            let pads = program
-                .as_ref()
-                .filter(|(slot, _)| *slot == self.context)
-                .map(|(_, payload)| mappings::pad_controls(payload));
-            let pad = |n: usize| -> Option<Control> {
-                let k = n - 1 + if self.map_bank_b { 8 } else { 0 };
-                match &pads {
-                    Some(pads) => pads[k],
-                    None => (self.run_mappings.iter())
-                        .find(|m| m.label == format!("Bank {bank} Pad {n}"))
-                        .map(|m| m.control),
-                }
-            };
-            let cell = width / 4;
-            rows.push(format!("── Akai MPK mini 3 · Bank {bank}"));
-            for line in [[5, 6, 7, 8], [1, 2, 3, 4]] {
-                rows.push(
-                    line.iter()
-                        .map(|&n| {
-                            self.map_cell(
-                                &format!("Pad {n}"),
-                                pad(n),
-                                &self.run_mappings,
-                                &[],
-                                cell,
-                            )
-                        })
-                        .collect(),
-                );
-            }
-            let knob = |n: usize| {
-                (self.run_mappings.iter())
-                    .find(|m| m.label.starts_with(&format!("Knob {n}")))
-                    .map(|m| m.control)
-            };
-            rows.push(
-                (1..=8)
-                    .map(|n| {
-                        self.map_cell(
-                            &format!("K{n}"),
-                            knob(n),
-                            &self.run_mappings,
-                            &[],
-                            width / 8,
-                        )
-                    })
-                    .collect(),
-            );
-        }
-        if both || self.last_xbox {
-            let layout = self.xbox_layer_in(config, self.map_layer);
-            let layer = match config
-                .tuning
-                .layers
-                .get(usize::from(self.map_layer).wrapping_sub(2))
-            {
-                Some(button) => format!("Layer {} ({})", self.map_layer, layer_label(*button)),
-                None => "Layer 1".into(),
-            };
-            rows.push(format!("── Xbox · {layer}"));
-            for (group, buttons) in XBOX_PIN_GROUPS {
-                let cell = width.saturating_sub(10) / buttons.len();
-                let pins = buttons
-                    .iter()
-                    .map(|&(button, name)| {
-                        self.map_cell(
-                            name,
-                            Some(Control::button(button)),
-                            &layout,
-                            &config.tuning.layers,
-                            cell,
-                        )
-                    })
-                    .collect::<String>();
-                rows.push(crate::screen::fit(group, 10) + &pins);
-            }
-        }
-        rows
     }
     /// v7.7 ticket 156: the tab menu's hints for the keyboard, or after an Akai press the
     /// pads its open program saves as each key (v7.9 ticket 06: else "no button for" it).
@@ -7383,7 +5400,7 @@ impl Terminal {
     }
     /// Mapped presses are decided (tap, hold, combo): output runs, or Practice lists them.
     fn decides_presses(&self) -> bool {
-        self.wanted_run && (!self.suspended || self.modes.practicing())
+        self.modes.wanted_run && (!self.modes.suspended || self.modes.practicing())
     }
     /// v7.9 ticket 26: an Xbox event for the menus. With the screen in focus, a press of the
     /// D-pad, A, B, LB or RB queues its menu key, and the event (press or release) goes no
@@ -7419,7 +5436,7 @@ impl Terminal {
             }
             return true;
         }
-        let firing = self.output.is_some() && self.wanted_run && !self.suspended;
+        let firing = self.output.is_some() && self.modes.wanted_run && !self.modes.suspended;
         if pressed
             && self.terminal_focus.or(self.own_focus).is_none()
             && !firing
@@ -7606,7 +5623,7 @@ impl Terminal {
         }
         let all = self.with_gamepad(&self.run_mappings)?;
         // Unverified, `all` holds the Xbox layout only (ticket 40), so it may run.
-        let resume = self.wanted_run && !self.suspended;
+        let resume = self.modes.wanted_run && !self.modes.suspended;
         let paused = self
             .output
             .as_mut()
@@ -7801,7 +5818,7 @@ impl Terminal {
                         .any(|a| a.name == *agent && a.host.backend().workspaces);
                     let session = state.as_deref().and_then(|d| match orca {
                         true => {
-                            let (pane, _) = self.orca_places.get(agent)?.live()?;
+                            let (pane, _) = self.agents.orca_places.get(agent)?.live()?;
                             crate::status::orca_last_session_in(d, &pane.pane, &pane.kind)
                         }
                         false => crate::status::last_session_in(d, agent).map(|(id, _)| id),
@@ -7974,12 +5991,12 @@ impl Terminal {
     /// The light exists only while a controller on xone is plugged in; unavailable is
     /// shown by `doctor` and Xbox tuning, not as a session error.
     fn open_button_light(&mut self) {
-        self.button_light = crate::gamepad::ButtonLight::reopen(
-            self.button_light.take(),
+        self.lights.button_light = crate::gamepad::ButtonLight::reopen(
+            self.lights.button_light.take(),
             std::path::Path::new(crate::gamepad::LEDS),
         );
-        if self.button_light.is_some() {
-            self.button_light_failed = false; // ticket 228: it works again
+        if self.lights.button_light.is_some() {
+            self.lights.button_light_failed = false; // ticket 228: it works again
         }
     }
     /// v7 ticket 40: Run with no verified MIDI program (none connected, or not detected yet)
@@ -7987,11 +6004,11 @@ impl Terminal {
     /// can't fire. A program verified later suspends first (held keys released) and Run takes
     /// over with the full set. Only on the command list, as every resume.
     fn gamepad_only(&mut self, connected: bool) -> Result<()> {
-        let idle = self.output.is_none() || self.suspended;
+        let idle = self.output.is_none() || self.modes.suspended;
         // v7.9 ticket 41: taken-over button devices run on their own as well.
         let keys = !self.button_devices.is_empty() || !self.picked_keys.is_empty();
-        if !((connected || keys) && idle && self.wanted_run && self.at_menu)
-            || self.context_verified
+        if !((connected || keys) && idle && self.modes.wanted_run && self.at_menu)
+            || self.modes.context_verified
             || self.dictation.pending()
         {
             return Ok(());
@@ -8011,8 +6028,8 @@ impl Terminal {
         if let Some(output) = &mut self.output {
             output.keyboard.resume();
         }
-        self.else_because(ModeCause::WithoutProgram);
-        self.suspended = false;
+        self.modes.else_because(ModeCause::WithoutProgram);
+        self.modes.suspended = false;
         // v7.7 ticket 265: keep why the pads wait (e.g. ticket 253's recovery hint), once.
         const ALONE: &str = "No verified MIDI program: the Xbox controller runs on its own; pads wait for their program.";
         const KEYS: &str = "No verified MIDI program: picked keys and button devices run on their own; pads wait for their program.";
@@ -8034,11 +6051,11 @@ impl Terminal {
     /// Whether button devices and picked keys are controls now. An unverified Akai keeps its
     /// mappings inactive, but other devices can run.
     fn keys_run(&self) -> bool {
-        self.wanted_run
+        self.modes.wanted_run
             && !self.dictation.pending()
             && !self.modes.detecting()
             && !self.modes.configuring()
-            && (self.decides_presses() || (self.at_menu && !self.context_verified))
+            && (self.decides_presses() || (self.at_menu && !self.modes.context_verified))
     }
 
     /// A transition drops whatever key was pressed before it.
@@ -8458,12 +6475,14 @@ impl Terminal {
             Some("session is stopping")
         } else if self.voice.is_some() {
             Some("listening window is active")
-        } else if self.suspended
+        } else if self.modes.suspended
             || self.modes.detecting()
-            || (!self.wanted_run && self.pause_cause.is_some())
+            || (!self.modes.wanted_run && self.modes.pause_cause.is_some())
         {
             Some("session paused")
-        } else if !(self.wanted_run && self.output.as_ref().is_some_and(|o| o.keyboard.running())) {
+        } else if !(self.modes.wanted_run
+            && self.output.as_ref().is_some_and(|o| o.keyboard.running()))
+        {
             Some("session is not running")
         } else {
             None
@@ -8493,7 +6512,7 @@ impl Terminal {
             return Err("request contains control characters".into());
         }
         if line == "state" {
-            let midi = if self.context_verified {
+            let midi = if self.modes.context_verified {
                 mappings::program_label(self.context)
             } else {
                 "unverified".into()
@@ -8698,7 +6717,8 @@ impl Terminal {
             if let Event::Press(pad) | Event::Release(pad, _) = &event {
                 let fired = self.fired(*pad)?;
                 if let (Event::Press(_), Some(mapping)) = (&event, &fired) {
-                    let firing = self.output.is_some() && self.wanted_run && !self.suspended;
+                    let firing =
+                        self.output.is_some() && self.modes.wanted_run && !self.modes.suspended;
                     self.count_press(*pad, firing.then_some(mapping));
                 } else if matches!(event, Event::Press(_)) {
                     self.count_press(*pad, None);
@@ -8708,7 +6728,8 @@ impl Terminal {
                     _ => None,
                 });
                 if let Some(path) = quit {
-                    let running = self.output.is_some() && self.wanted_run && !self.suspended;
+                    let running =
+                        self.output.is_some() && self.modes.wanted_run && !self.modes.suspended;
                     match event {
                         Event::Press(pad) if running => self.holds.press(pad, Instant::now()),
                         Event::Release(pad, _) if self.holds.release(pad, Instant::now()) => {
@@ -8724,8 +6745,8 @@ impl Terminal {
             // next one the app selected now.
             if let Event::Press(pad) = &event
                 && self.output.is_some()
-                && self.wanted_run
-                && !self.suspended
+                && self.modes.wanted_run
+                && !self.modes.suspended
                 && (self.fired(*pad)?)
                     .is_some_and(|m| m.action == crate::actions::Action::HoldToTalk)
                 && self.talk_keys_stale(*pad)
@@ -8742,8 +6763,8 @@ impl Terminal {
             // one whose press wasn't seen) and Flow isn't started.
             if let Event::Press(pad) = &event
                 && self.output.is_some()
-                && self.wanted_run
-                && !self.suspended
+                && self.modes.wanted_run
+                && !self.modes.suspended
                 && (self.fired(*pad)?)
                     .is_some_and(|m| m.action == crate::actions::Action::HoldToTalk)
                 && let Some(why) = self.talk_refused()
@@ -8937,7 +6958,7 @@ impl Terminal {
             mappings::MouseStick::Left => pad.analog.left,
             mappings::MouseStick::Right => pad.analog.right,
         };
-        if !(self.output.is_some() && self.wanted_run && !self.suspended) {
+        if !(self.output.is_some() && self.modes.wanted_run && !self.modes.suspended) {
             self.pointer_carry = (0.0, 0.0);
             return;
         }
@@ -8965,12 +6986,14 @@ impl Terminal {
     fn waiting_agents(&self) -> Vec<(String, String, AgentState, mappings::Host)> {
         let now = Instant::now();
         let mut waiting = self
-            .agent_states
+            .agents
+            .states
             .iter()
             .enumerate()
             .filter_map(|(i, (name, window, state))| {
                 let host = self
-                    .agent_places
+                    .agents
+                    .places
                     .get(i)
                     .map_or(mappings::Host::Tmux, |p| p.0);
                 (state.asks() && host.backend().answers)
@@ -8978,7 +7001,7 @@ impl Terminal {
             })
             .collect::<Vec<_>>();
         waiting.sort_by_key(|(name, _, state, _)| {
-            let since = (self.agent_since.get(name))
+            let since = (self.agents.since.get(name))
                 .filter(|(s, _)| s == state)
                 .map_or(now, |(_, at)| *at);
             (*state != AgentState::NeedsDecision, since)
@@ -8993,7 +7016,7 @@ impl Terminal {
             .into_iter()
             .filter(|h| !h.backend().answers);
         let hosts = elsewhere.map(|host| {
-            let names = (self.agent_states.iter().zip(&self.agent_places))
+            let names = (self.agents.states.iter().zip(&self.agents.places))
                 .filter(|((_, _, state), (h, _))| *h == host && state.asks())
                 .map(|((name, ..), _)| name.as_str())
                 .collect::<Vec<_>>();
@@ -9105,6 +7128,7 @@ impl Terminal {
             }
             mappings::Host::Orca => {
                 let Some(pane) = self
+                    .agents
                     .orca_places
                     .get(&agent)
                     .and_then(OrcaPlace::live)
@@ -9245,7 +7269,8 @@ impl Terminal {
     }
 
     fn orca_answer_pane_matches(&self, agent: &str, pane: &crate::status::OrcaSession) -> bool {
-        self.orca_places
+        self.agents
+            .orca_places
             .get(agent)
             .and_then(OrcaPlace::live)
             .is_some_and(|(current, _)| {
@@ -9265,7 +7290,7 @@ impl Terminal {
         {
             return self.end_answer("Answer mode ended: the Orca pane changed");
         }
-        let waits = (self.agent_states.iter())
+        let waits = (self.agents.states.iter())
             .any(|(name, _, state)| *name == answer.agent && state.asks());
         if !waits {
             let waiting = self.waiting_agents();
@@ -9376,7 +7401,7 @@ impl Terminal {
         self.device = Some(name);
         self.context = context;
         self.idle = config.idle_for(context); // not Program 1's, which the start set
-        self.context_verified = true;
+        self.modes.context_verified = true;
         self.follow_programs = false;
         self.feedback_allowed = false;
         self.run_mappings = self.context_mappings(current);
@@ -9386,7 +7411,7 @@ impl Terminal {
     /// detection opens its input (found 15 Dec 2026: its pads stayed dead until Pause and
     /// Resume). A run it can't take pauses, naming its stage, as Flow's startup does.
     fn start_device(&mut self) -> Result<()> {
-        if !self.wanted_run || self.device.is_none() {
+        if !self.modes.wanted_run || self.device.is_none() {
             return Ok(());
         }
         let mappings = self.run_mappings.clone();
@@ -9427,7 +7452,7 @@ impl Terminal {
             let restored = controller.finish();
             self.input = None;
             if let Err(error) = restored {
-                self.context_verified = false;
+                self.modes.context_verified = false;
                 self.feedback_allowed = false;
                 self.program_snapshot = None;
                 return Err(error);
@@ -9455,7 +7480,7 @@ impl Terminal {
     }
 
     fn select_program(&mut self, xbox_connected: bool, current: &[Mapping]) -> Result<()> {
-        let was_running = self.wanted_run;
+        let was_running = self.modes.wanted_run;
         let xbox = if xbox_connected {
             let config = mappings::load_config(&self.path)?;
             (1..=mappings::XBOX_PROGRAMS)
@@ -9489,7 +7514,7 @@ impl Terminal {
             Some(Picked::Akai(context @ mappings::Context::Akai(slot))) => {
                 let slot = slot.get();
                 self.program_connection(ModeCause::Closed(Page::ProgSelect))?;
-                self.context_verified = false;
+                self.modes.context_verified = false;
                 self.feedback_allowed = false;
                 let input = self
                     .input
@@ -9510,7 +7535,7 @@ impl Terminal {
                 }
                 self.program_snapshot = Some(snapshot);
                 self.context = context;
-                self.context_verified = true;
+                self.modes.context_verified = true;
                 self.because(ModeCause::ProgramChosen(context));
                 self.notice.clear();
                 self.feedback_allowed = true;
@@ -9525,7 +7550,7 @@ impl Terminal {
             }
             Some(Picked::Akai(_)) | None => None,
         };
-        if self.context_verified {
+        if self.modes.context_verified {
             if was_running {
                 self.run_mode(&self.context_mappings(current), false)?;
             } else {
@@ -9546,7 +7571,7 @@ impl Terminal {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             self.tick()?;
-            if !self.context_verified {
+            if !self.modes.context_verified {
                 return Err(stage(Stage::ControllerIo)(&self.error));
             }
             if let Some(baseline) = self.controller.as_ref().and_then(|c| c.baseline) {
@@ -9816,7 +7841,7 @@ impl Terminal {
         self.waiting.clear(); // v7.7 ticket 269: a new detection gives its own reason
         self.modes.program_changing();
         self.suspend(why)?; // release keys before joining any controller work
-        self.context_verified = false;
+        self.modes.context_verified = false;
         self.feedback_allowed = false;
         self.program_snapshot = None;
         if let Some(mut controller) = self.controller.take() {
@@ -9854,7 +7879,7 @@ impl Terminal {
             return Ok(());
         };
         if !here
-            && !self.context_verified
+            && !self.modes.context_verified
             && matches!(
                 observation,
                 crate::feedback::ProgramObservation::Detected { .. }
@@ -9893,7 +7918,7 @@ impl Terminal {
             } => {
                 let context = context.map(mappings::Context::akai);
                 self.program_names = names;
-                if self.context_verified
+                if self.modes.context_verified
                     && context == Some(self.context)
                     && self.program_snapshot == Some(payload)
                 {
@@ -9907,7 +7932,7 @@ impl Terminal {
                 self.suspend(ModeCause::ProgramDetected(context))?;
                 let Some(context) = context else {
                     self.modes.program_detected();
-                    self.context_verified = false;
+                    self.modes.context_verified = false;
                     self.feedback_allowed = false;
                     self.program_snapshot = None;
                     // v7.7 ticket 253: say how to recover. A program picked on the Akai changes
@@ -9922,7 +7947,7 @@ impl Terminal {
                 };
                 self.context = context;
                 self.program_snapshot = Some(payload);
-                self.context_verified = true;
+                self.modes.context_verified = true;
                 self.waiting.clear();
                 self.feedback_allowed = true;
                 self.error.clear();
@@ -9941,14 +7966,18 @@ impl Terminal {
                 let service_piano = piano && self.original.is_none();
                 // `/configure` and Practice only stay silent for one; Run asks after them.
                 if piano && !service_piano && !self.modes.follows_programs() {
-                    self.wanted_run = false;
+                    self.modes.wanted_run = false;
                     // v7.7 ticket 204: this pause names its cause too (suspend follows).
-                    self.pause_cause = Some(PauseCause::PianoNeedsRun);
+                    self.modes.pause_cause = Some(PauseCause::PianoNeedsRun);
                 }
                 // In a menu the next key read resumes output (`resume_configure`).
-                self.suspended = !self.wanted_run || service_piano || !self.at_menu;
+                self.modes.suspended = !self.modes.wanted_run || service_piano || !self.at_menu;
                 let all = self.with_gamepad(&self.run_mappings)?;
-                if self.output.is_none() && self.wanted_run && !self.suspended && !all.is_empty() {
+                if self.output.is_none()
+                    && self.modes.wanted_run
+                    && !self.modes.suspended
+                    && !all.is_empty()
+                {
                     self.output = Some(crate::keyboard::Output::new(&all)?);
                 }
                 if let Some(output) = &mut self.output {
@@ -10395,7 +8424,7 @@ impl Terminal {
         }
         self.resolver = None; // no idle update under an unverified preset transition
         self.suspend(ModeCause::ProgramChanged)?;
-        self.context_verified = false;
+        self.modes.context_verified = false;
         self.feedback_allowed = false;
         self.program_snapshot = None;
         self.retry = None;
@@ -10547,7 +8576,7 @@ impl Terminal {
         // v7.9 ticket 211: on Learn (a command, so the program watch waits for the command
         // list) only the lost input reopens, every second: nothing is written to the device;
         // the watch starts on it back at the command list.
-        if self.midi_lost
+        if self.modes.midi_lost
             && self.modes.detecting()
             && self.follow_programs
             && !self.at_menu
@@ -10568,12 +8597,12 @@ impl Terminal {
                 }
                 Err(error) => {
                     self.pause(PauseCause::MidiReconnectFailed)?;
-                    self.midi_lost = false;
+                    self.modes.midi_lost = false;
                     self.error = error.to_string();
                 }
             }
         }
-        if self.midi_open() && std::mem::take(&mut self.midi_lost) {
+        if self.midi_open() && std::mem::take(&mut self.modes.midi_lost) {
             self.because(ModeCause::DeviceBack);
         }
         if let Err(error) = self.retry_connection() {
@@ -10624,7 +8653,7 @@ impl Terminal {
         if self.dictation.repair_due()
             && self.service()
             && self.at_menu
-            && self.wanted_run
+            && self.modes.wanted_run
             && !self.dictation.pending()
             && !self.actions.busy()
             && (self.dictation).repair_ready(
@@ -10752,7 +8781,7 @@ impl Terminal {
         if let Some(controller) = &mut self.controller
             && let Err(error) = controller.poll()
         {
-            self.context_verified = false;
+            self.modes.context_verified = false;
             self.feedback_allowed = false;
             self.program_snapshot = None;
             self.resolver = None;
@@ -10793,7 +8822,7 @@ impl Terminal {
     }
 
     fn feedback_enabled(&self) -> bool {
-        self.context_verified
+        self.modes.context_verified
             && self.feedback_allowed
             && (self.idle.enabled() || self.run_mappings.iter().any(|m| m.feedback.enabled()))
     }
@@ -10851,7 +8880,7 @@ impl Terminal {
                     .into(),
             );
         }
-        if !self.context_verified {
+        if !self.modes.context_verified {
             return Err(
                 "validation: unverified program transition; select /prog-select before resuming"
                     .into(),
@@ -10902,7 +8931,7 @@ Changing musical settings while running is unsupported.",
         self.run_mappings = mappings.to_vec();
         self.refuse_control_socket("session paused");
         self.wants_run(self.modes.why_or_resumed());
-        self.suspended = false;
+        self.modes.suspended = false;
         let all = self.with_gamepad(mappings)?;
         if all.is_empty() && !self.feedback_enabled() {
             self.motion = crate::motion::Motion::default();
@@ -10961,7 +8990,7 @@ Changing musical settings while running is unsupported.",
                 &self.detector.down,
                 &mut self.reconnected,
             )?;
-            if self.wanted_run && !self.suspended && self.context_verified {
+            if self.modes.wanted_run && !self.modes.suspended && self.modes.context_verified {
                 output.keyboard.resume();
             }
         }
@@ -10970,7 +8999,7 @@ Changing musical settings while running is unsupported.",
         self.motion.renew(&self.run_mappings)?;
         self.motion.resume();
         self.connecting = false;
-        self.error = if !self.context_verified {
+        self.error = if !self.modes.context_verified {
             "Reconnected but preset/input calibration is unverified; select /prog-select and confirm the matching preset before resuming.".into()
         } else {
             String::new()
@@ -10987,12 +9016,12 @@ Changing musical settings while running is unsupported.",
     /// program is re-confirmed and a reconnect is scheduled. v7.9 ticket 211: while one is
     /// pending (`retry`, or the program watch reopening it), `midi_lost` lets Learn say so.
     fn input_lost(&mut self, error: Box<dyn std::error::Error>) {
-        let resume = self.wanted_run;
-        self.context_verified = false;
+        let resume = self.modes.wanted_run;
+        self.modes.context_verified = false;
         self.feedback_allowed = false;
         self.program_snapshot = None;
         let cleanup = self.suspend(ModeCause::DeviceLost);
-        self.suspended = true;
+        self.modes.suspended = true;
         // v7.9 ticket 297: the device went away; whether the agent's level changed meanwhile
         // can't be known, so the knobs start fresh.
         self.motion = crate::motion::Motion::default();
@@ -11014,7 +9043,7 @@ Changing musical settings while running is unsupported.",
         self.reset_input_lights();
         self.last_press = None;
         if self.output.is_some() {
-            self.wanted_run = resume;
+            self.modes.wanted_run = resume;
             self.reconnected = true;
             self.connecting = false;
             self.retry = if self.follow_programs {
@@ -11024,7 +9053,7 @@ Changing musical settings while running is unsupported.",
             };
         }
         self.follow_retry = Instant::now() + Duration::from_secs(1);
-        self.midi_lost = self.retry.is_some() || self.follow_programs;
+        self.modes.midi_lost = self.retry.is_some() || self.follow_programs;
     }
     /// Whether a MIDI input is open (tests: unless a script step took it away, ticket 211).
     fn midi_open(&self) -> bool {
@@ -11233,7 +9262,7 @@ Changing musical settings while running is unsupported.",
             true,
         )
         .inspect_err(|_| {
-            self.context_verified = false;
+            self.modes.context_verified = false;
             self.feedback_allowed = false;
             self.program_snapshot = None;
         })?;
@@ -11301,7 +9330,7 @@ Changing musical settings while running is unsupported.",
             match restored {
                 Ok(payload) => self.program_snapshot = Some(payload),
                 Err(error) => {
-                    self.context_verified = false;
+                    self.modes.context_verified = false;
                     self.feedback_allowed = false;
                     self.program_snapshot = None;
                     return Err(format!(
@@ -11629,7 +9658,7 @@ impl Screen for Terminal {
 }
 impl Devices for Terminal {
     fn paused(&self) -> bool {
-        !self.wanted_run
+        !self.modes.wanted_run
     }
     fn run_now(&mut self) -> Result<()> {
         let saved = mappings::load_config(&self.path)?.mappings;
@@ -11644,7 +9673,7 @@ impl Devices for Terminal {
             return Ok(None);
         }
         if self.lights.test() != state {
-            let before = self.alert_states();
+            let before = self.lights.sources(&self.agents.states);
             self.lights.set_test(state);
             if state.is_some() {
                 self.rumble_since(&before);
@@ -11688,7 +9717,7 @@ impl Devices for Terminal {
     fn prompt_page(&mut self, on: bool) -> Result<()> {
         // v7.9 ticket 92: only a menu (`/configure`, `menu_fires`) resumes output after the
         // page, so running output with none around it is refused before anything changes.
-        if on && self.wanted_run && !self.suspended && !self.modes.configuring() {
+        if on && self.modes.wanted_run && !self.modes.suspended && !self.modes.configuring() {
             return Err(
                 "prompt page: open it from a menu; output is running and nothing would resume it; nothing changed"
                     .into(),
@@ -11821,7 +9850,7 @@ impl Devices for Terminal {
     }
     fn program(&self) -> Option<(crate::mappings::Context, crate::feedback::Payload)> {
         self.program_snapshot
-            .filter(|_| self.context_verified)
+            .filter(|_| self.modes.context_verified)
             .map(|payload| (self.context, payload))
     }
     fn label(&mut self, control: Control, current: &[Mapping]) -> Result<Option<String>> {
@@ -11913,8 +9942,8 @@ impl Terminal {
 
 impl Host for Terminal {
     fn agent_words(&self, agent: &mappings::Agent) -> String {
-        match self.agent_states.iter().find(|(n, ..)| *n == agent.name) {
-            Some((name, _, state)) => self.state_text(name, *state),
+        match self.agents.states.iter().find(|(n, ..)| *n == agent.name) {
+            Some((name, _, state)) => self.agents.state_text(name, *state),
             None => agent_state(agent).label().into(), // added just now
         }
     }
@@ -13310,12 +11339,6 @@ enum Phase {
     Failed,
 }
 
-/// `HH:MM` local time for seconds since 1970 (v7.7 ticket 163).
-fn clock(secs: u64) -> String {
-    local(secs).map_or("unknown".into(), |at| {
-        format!("{:02}:{:02}", at.hour, at.minute)
-    })
-}
 /// v7.9 ticket 15: `YYYY-MM-DD HH:MM` local time now, for a single-use prompt's note.
 fn sent_at() -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
@@ -13373,400 +11396,8 @@ enum Clicked {
     Tab(usize),
     Entry(usize),
 }
-/// Xbox controller-map pins, ordered by physical control group.
-const XBOX_PIN_GROUPS: [(&str, &[(u8, &str)]); 6] = [
-    ("Sticks", &[(11, "L3"), (12, "R3")]),
-    ("Face", &[(0, "A"), (1, "B"), (2, "X"), (3, "Y")]),
-    ("Triggers", &[(6, "LT"), (7, "RT")]),
-    ("Bumpers", &[(4, "LB"), (5, "RB")]),
-    (
-        "System",
-        &[
-            (10, "Xbox"),
-            (crate::gamepad::SHARE, "Share"),
-            (8, "View"),
-            (9, "Menu"),
-        ],
-    ),
-    ("D-pad", &[(13, "↑"), (14, "↓"), (15, "←"), (16, "→")]),
-];
-/// What Enter does on a tab row (v7.7 tickets 150, 151).
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Open {
-    /// A session command id, or `SETTING + n`.
-    Command(usize),
-    /// Go to the agent at this place in `agent_rows`.
-    Agent(usize),
-    /// Switch the Agents pane between Table and Gallery.
-    AgentsView,
-    /// Pick theme `n` of `mappings::THEMES` (v7.7 ticket 154).
-    Theme(usize),
-    /// Fix doctor problem `n` (v7.7 ticket 157).
-    Problem(usize),
-    /// Install the VibeConsole skills (v7.7 ticket 158).
-    InstallSkills,
-    /// The controller map's Bank A | B and Layer 1 | 2 switches (v7.7 ticket 160).
-    MapBank,
-    MapLayer,
-    /// Show "What moved in 7.7" again (v7.7 ticket 155).
-    WhatMoved,
-}
 /// A tab entry: its lines (one row, or an agent card) and what Enter does.
 type Entry = (Vec<String>, Option<Open>);
-/// One row of the Live Agents pane (v7.7 ticket 151). `host` is None for a session found by
-/// Status light sources: VibeConsole can't go to it.
-#[derive(Clone, Debug)]
-struct AgentRow {
-    name: String,
-    project: String,
-    folder: Option<String>,
-    workspace: Option<String>,
-    window: String,
-    state: AgentState,
-    host: Option<mappings::Host>,
-    /// v7.7 ticket 161: how long it has waited for you (needs input, decision, finished).
-    wait: Option<Duration>,
-    /// v7.7 ticket 161: how busy it was in each 7½ minutes of the last hour (▁▃▅█).
-    hour: String,
-    /// v7.7 ticket 162: percent of the context used, tokens so far; `None`
-    /// for an agent that doesn't report them. v9 ticket 03: all its session's numbers, and
-    /// how old they are.
-    context: Option<(Numbers, Duration)>,
-    /// v9 ticket 03: how long it has been in its state.
-    in_state: Option<Duration>,
-}
-/// v9 ticket 03: `Opus 4.6 · $1.24 · 3 min ago`: the model, the cost so far, the numbers' age.
-fn numbers_text(numbers: &Numbers, age: Duration) -> String {
-    format!(
-        "{} · {} · {}",
-        numbers.model.as_deref().unwrap_or("—"),
-        numbers.cost.map_or("—".into(), |c| format!("${c:.2}")),
-        age_text(age)
-    )
-}
-/// v9 ticket 03: how old numbers are, in whole minutes (an idle screen redraws at most once
-/// a minute): `under a minute ago`, `3 min ago`, `2 h ago`.
-fn age_text(age: Duration) -> String {
-    if age < Duration::from_secs(60) {
-        return "under a minute ago".into();
-    }
-    format!("{} ago", wait_text(Some(age), false).trim_start())
-}
-/// v9 ticket 03: a reset time: `18:30` within a day, else `Fri 09:00`.
-fn reset_text(resets: u64, now: u64) -> String {
-    if resets <= now + 24 * 3600 {
-        return clock(resets);
-    }
-    let day = local(resets).map_or("", |at| {
-        ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][at.weekday]
-    });
-    format!("{day} {}", clock(resets))
-}
-/// v9 ticket 03: each account's limits once, from its newest report: `Claude · 5h 58% left,
-/// resets 18:30 · week 80% left, resets Fri 09:00 · 3 min ago`. A window past its reset is
-/// left out (what is left then isn't known); an account with none left says nothing.
-fn account_lines(
-    reports: &BTreeMap<String, (Numbers, std::time::SystemTime)>,
-    now: std::time::SystemTime,
-) -> Vec<String> {
-    let mut newest: BTreeMap<&str, (&Numbers, std::time::SystemTime)> = BTreeMap::new();
-    for (numbers, at) in reports.values() {
-        let Some(account) = numbers.account.as_deref() else {
-            continue;
-        };
-        if numbers.limits.is_empty() || newest.get(account).is_some_and(|(_, seen)| seen >= at) {
-            continue;
-        }
-        newest.insert(account, (numbers, *at));
-    }
-    let secs = now
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let codex_accounts = newest.keys().filter(|a| a.starts_with("codex")).count();
-    (newest.iter())
-        .filter_map(|(account, (numbers, at))| {
-            let label = match account.split_once(':') {
-                Some(("claude", dir)) if dir.ends_with("/.claude") => "Claude".to_owned(),
-                Some(("claude", dir)) => format!("Claude ({})", folder_name(dir)),
-                Some(("codex", home)) if codex_accounts > 1 && home.starts_with('/') => {
-                    format!("Codex ({})", folder_name(home))
-                }
-                Some(("codex", id)) if codex_accounts > 1 => {
-                    let tail: String = id
-                        .chars()
-                        .rev()
-                        .take(4)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect();
-                    format!("Codex …{tail}")
-                }
-                _ if account.starts_with("codex") => "Codex".to_owned(),
-                _ => return None,
-            };
-            let windows = (numbers.limits.iter())
-                .filter(|l| l.resets > secs)
-                .map(|l| {
-                    format!(
-                        "{} {}% left, resets {}",
-                        l.name,
-                        100 - l.used.min(100),
-                        reset_text(l.resets, secs)
-                    )
-                })
-                .collect::<Vec<_>>();
-            let age = now.duration_since(*at).unwrap_or_default();
-            (!windows.is_empty())
-                .then(|| format!("{label} · {} · {}", windows.join(" · "), age_text(age)))
-        })
-        .collect()
-}
-/// v7.7 ticket 162: `▰▰▰▱▱ 62%`, or `—`.
-fn context_text(used: Option<u8>) -> String {
-    match used {
-        Some(p) => {
-            let filled = usize::from(p.min(100) + 10) / 20;
-            format!("{}{} {p}%", "▰".repeat(filled), "▱".repeat(5 - filled))
-        }
-        None => "—".into(),
-    }
-}
-/// v7.7 ticket 162: `1.4M`, `240k`, `950`, or `—`.
-fn tokens_text(tokens: Option<u64>) -> String {
-    match tokens {
-        Some(t) if t >= 1_000_000 => format!("{:.1}M", t as f64 / 1e6),
-        Some(t) if t >= 1_000 => format!("{}k", t / 1000),
-        Some(t) => t.to_string(),
-        None => "—".into(),
-    }
-}
-/// v7.7 ticket 161: a wait as `40s`, `4m`, `1h` (short) or `40 s`, `4 min`, `1 h`.
-fn wait_text(wait: Option<Duration>, short: bool) -> String {
-    let Some(wait) = wait else {
-        return String::new();
-    };
-    let secs = wait.as_secs();
-    let (n, unit) = match secs {
-        0..60 => (secs, if short { "s" } else { " s" }),
-        60..3600 => (secs / 60, if short { "m" } else { " min" }),
-        _ => (secs / 3600, if short { "h" } else { " h" }),
-    };
-    format!(" {n}{unit}")
-}
-impl AgentRow {
-    /// The folder with the home folder as `~`, or `—` (a herdr agent without one).
-    fn place(&self) -> String {
-        let Some(folder) = self.folder.as_ref().or(self.workspace.as_ref()) else {
-            return "—".into();
-        };
-        match std::env::var("HOME") {
-            Ok(home)
-                if !home.is_empty()
-                    && folder
-                        .strip_prefix(&home)
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) =>
-            {
-                format!("~{}", &folder[home.len()..])
-            }
-            _ => folder.clone(),
-        }
-    }
-    fn place_suffix(&self) -> &'static str {
-        if self.folder.is_none() && self.workspace.is_some() {
-            " (workspace)"
-        } else {
-            ""
-        }
-    }
-}
-/// v7.9 ticket 02: an agent's own state file. Only a tmux agent's hooks write it, so only
-/// there does no file mean not running; Orca and herdr places decide the rest.
-fn agent_state(agent: &mappings::Agent) -> AgentState {
-    // v7.9 ticket 149: an app-server agent runs only while this process holds its server;
-    // while a start or prompt is under way, what its turns last reported (no file: not-running).
-    if agent.host.backend().threads {
-        match crate::app_server::running(&agent.name) {
-            Some(false) => return AgentState::NotRunning,
-            None => return crate::status::read(&agent.name),
-            Some(true) => {}
-        }
-    }
-    match crate::status::read(&agent.name) {
-        AgentState::NotRunning if !agent.host.backend().windows => AgentState::Idle,
-        state => state,
-    }
-}
-fn folder_name(folder: &str) -> &str {
-    folder.rsplit('/').find(|p| !p.is_empty()).unwrap_or(folder)
-}
-/// A folder's project: the name of the nearest folder above it holding `.git` (a folder, or
-/// a file in a worktree), else the folder's own name. No git process is started.
-fn project_of(folder: &str) -> String {
-    let path = Path::new(folder);
-    path.ancestors()
-        .find(|dir| dir.join(".git").exists())
-        .and_then(|dir| dir.file_name())
-        .map_or_else(
-            || folder_name(folder).into(),
-            |n| n.to_string_lossy().into(),
-        )
-}
-
-pub(crate) enum OrcaPlace {
-    Live(crate::status::OrcaSession, Option<String>),
-    NotRunning,
-    /// v7.8 ticket 70: live panes of its kind, all outside its folder (their workspaces).
-    OtherFolder(Vec<String>),
-    /// v7.8 ticket 71: more than one live pane matched (their workspaces); never a guess.
-    Several(Vec<String>),
-    /// v9 ticket 102: the session chosen for it isn't live; no other is taken.
-    Ended,
-    /// Orca didn't answer, or the agent's folder is invalid.
-    Unknown,
-}
-
-impl OrcaPlace {
-    fn live(&self) -> Option<(&crate::status::OrcaSession, Option<&String>)> {
-        match self {
-            Self::Live(session, cwd) => Some((session, cwd.as_ref())),
-            _ => None,
-        }
-    }
-}
-
-/// Resolve an Orca entry by agent kind and, if set explicitly, workspace.
-pub(crate) fn orca_places(
-    config: &mappings::Config,
-    live: Option<&[crate::status::OrcaSession]>,
-    hooks: &[crate::status::Session],
-) -> BTreeMap<String, OrcaPlace> {
-    config
-        .agents
-        .iter()
-        .filter(|a| a.host.backend().workspaces)
-        .map(|agent| (agent.name.clone(), orca_place(config, agent, live, hooks)))
-        .collect()
-}
-
-fn orca_place(
-    config: &mappings::Config,
-    agent: &mappings::Agent,
-    live: Option<&[crate::status::OrcaSession]>,
-    hooks: &[crate::status::Session],
-) -> OrcaPlace {
-    let folder = agent
-        .dir
-        .as_ref()
-        .map(|_| config.agent_directory(agent))
-        .transpose();
-    let (Some(live), Ok(folder)) = (live, folder) else {
-        return OrcaPlace::Unknown;
-    };
-    let chosen =
-        (agent.session.as_deref()).map(|id| crate::status::orca_session(live, &agent.launch, id));
-    let named = match chosen {
-        None => None,
-        Some(Ok(Some(named))) => Some(named),
-        Some(Ok(None)) => return OrcaPlace::Ended,
-        Some(Err(_)) => return OrcaPlace::Unknown,
-    };
-    let mut panes = live.iter().filter(|pane| {
-        if let Some(named) = named {
-            return pane.pane == named.pane;
-        }
-        pane.kind == agent.launch
-            && folder
-                .as_ref()
-                .and_then(Option::as_deref)
-                // v7.8 ticket 69: the folder or any folder inside it, by path component.
-                .is_none_or(|f| Path::new(&pane.workspace).starts_with(f))
-    });
-    let Some(pane) = panes.next() else {
-        // No folder matches every pane, so this is non-empty only for an agent with a folder.
-        let elsewhere = live
-            .iter()
-            .filter(|pane| pane.kind == agent.launch)
-            .map(|pane| pane.workspace.clone())
-            .collect::<Vec<_>>();
-        return if elsewhere.is_empty() {
-            OrcaPlace::NotRunning
-        } else {
-            OrcaPlace::OtherFolder(elsewhere)
-        };
-    };
-    let others = panes.map(|p| p.workspace.clone()).collect::<Vec<_>>();
-    if !others.is_empty() {
-        return OrcaPlace::Several([vec![pane.workspace.clone()], others].concat());
-    }
-    let mut folders = hooks.iter().filter_map(|hook| {
-        (hook.pane.as_deref() == Some(&pane.pane)
-            && hook.kind == pane.kind
-            && Path::new(&hook.cwd).is_absolute()
-            && !hook.cwd.chars().any(char::is_control))
-        .then_some(&hook.cwd)
-    });
-    let cwd = folders
-        .next()
-        .filter(|first| folders.all(|f| f == *first))
-        .cloned();
-    OrcaPlace::Live(pane.clone(), cwd)
-}
-
-/// The controller loop uses the latest result while Orca runs off-thread.
-#[cfg(not(test))]
-fn orca_snapshot() -> Option<Vec<crate::status::OrcaSession>> {
-    use std::sync::Mutex;
-    static CACHE: Mutex<(Option<Instant>, OrcaKnown)> = Mutex::new((
-        None,
-        OrcaKnown {
-            live: None,
-            missed: false,
-        },
-    ));
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if cache
-        .0
-        .is_none_or(|last| last.elapsed() >= Duration::from_secs(4))
-    {
-        cache.0 = Some(Instant::now());
-        std::thread::spawn(|| {
-            let sessions = orca_live();
-            let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            cache.1.answered(sessions);
-        });
-    }
-    cache.1.live.clone()
-}
-/// v9 ticket 102: what Orca last said is live. One missed answer keeps it, so a slow moment
-/// doesn't put a waiting agent's light out and alert again; the second says nothing is known.
-#[derive(Default)]
-struct OrcaKnown {
-    live: Option<Vec<crate::status::OrcaSession>>,
-    missed: bool,
-}
-impl OrcaKnown {
-    fn answered(&mut self, answer: Option<Vec<crate::status::OrcaSession>>) {
-        let missed = answer.is_none();
-        if !missed || self.missed {
-            self.live = answer;
-        }
-        self.missed = missed;
-    }
-}
-
-/// Orca's live agent panes, or None when its CLI is missing, slow, fails or answers
-/// something invalid. Blocks up to 3 s.
-pub(crate) fn orca_live() -> Option<Vec<crate::status::OrcaSession>> {
-    let program = crate::actions::orca_program().ok()?;
-    let output = vibeconsole_core::program("timeout")
-        .args(["--kill-after=1", "2", &program, "worktree", "ps", "--json"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
-    crate::status::orca_live_sessions(&String::from_utf8_lossy(&output.stdout))
-}
-
 /// A failed press stays failed until the next press; otherwise the derived state wins, so a
 /// stopped process or killed server never shows a stale "running".
 /// v9 ticket 05: `sample` None is no sample yet (checking), never unavailable.
@@ -13786,7 +11417,7 @@ fn agents_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let mut previous = None;
     loop {
         let config = mappings::load_config(path)?;
-        let check = OrcaFolderCheck::refresh(ui, previous, &config);
+        let check = orca_folder_check(ui, previous, &config);
         let mut choices = config
             .agents
             .iter()
@@ -14342,47 +11973,28 @@ fn save_with_agent_folders(
     }
 }
 
-/// v7.9 tickets 126, 194, 195: one check per visit, repeated when the distinct resolved folders
-/// from the Orca agents change.
-struct OrcaFolderCheck {
-    folders: BTreeSet<String>,
-    refused: BTreeSet<String>,
-    unchecked: Option<String>,
-}
-
-impl OrcaFolderCheck {
-    fn refresh(ui: &mut impl Ui, previous: Option<Self>, config: &mappings::Config) -> Self {
-        let folders = config
-            .agents
-            .iter()
-            .filter(|agent| agent.host.backend().workspaces)
-            .filter_map(|agent| config.agent_directory(agent).ok().flatten())
-            .collect();
-        previous
-            .filter(|check| check.folders == folders)
-            .unwrap_or_else(|| {
-                let (refused, unchecked) = check_orca_folders(ui, &folders);
-                Self {
-                    folders,
-                    refused,
-                    unchecked,
-                }
-            })
-    }
-
-    fn mark(&self, host: mappings::Host, folder: Option<&str>) -> &'static str {
-        if host.backend().workspaces && folder.is_some_and(|folder| self.refused.contains(folder)) {
-            " · ⚠ folder isn't an Orca workspace"
-        } else {
-            ""
-        }
-    }
-
-    fn notice(&self) -> Option<String> {
-        self.unchecked
-            .as_ref()
-            .map(|why| format!("Orca folders weren't checked: {why}"))
-    }
+/// [`OrcaFolderCheck`] for `config`: `previous` while its folders are the same.
+fn orca_folder_check(
+    ui: &mut impl Ui,
+    previous: Option<OrcaFolderCheck>,
+    config: &mappings::Config,
+) -> OrcaFolderCheck {
+    let folders = config
+        .agents
+        .iter()
+        .filter(|agent| agent.host.backend().workspaces)
+        .filter_map(|agent| config.agent_directory(agent).ok().flatten())
+        .collect();
+    previous
+        .filter(|check| check.folders == folders)
+        .unwrap_or_else(|| {
+            let (refused, unchecked) = check_orca_folders(ui, &folders);
+            OrcaFolderCheck {
+                folders,
+                refused,
+                unchecked,
+            }
+        })
 }
 
 const ORCA_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -15724,25 +13336,6 @@ fn pick_devices(
         }
     }
 }
-/// v7.7 ticket 167: what the AI tab can ask the default agent for. One path: gather the
-/// input, build the request, ask, check the reply in full like an import, review it in plain
-/// words with what was sent, Save or Cancel. Kinds arrive with their tickets (168–170).
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum AskKind {
-    Profile,
-    Mappings,
-    SetupAgents,
-    MapAgents,
-    Prompt,
-    Sequence,
-    Preset,
-    Setup,
-    Family,
-    Improve,
-    About,
-    Recommendations,
-    CreateSkill,
-}
 fn ask_for(ui: &mut impl Ui, path: &Path, kind: AskKind) -> Result<()> {
     match kind {
         AskKind::Profile => ai_profile(ui, path),
@@ -15783,39 +13376,6 @@ fn ask(ui: &mut impl Ui, path: &Path, kind: AskKind, request: &str) -> Result<St
     .map_err(stage(Stage::Process))
 }
 /// v7.7 ticket 185: the AI tab's asks as AI settings names them, each with its kind.
-const ASK_SKILL_ROWS: [(&str, AskKind); 13] = [
-    ("Ask for a profile", AskKind::Profile),
-    ("Ask for mappings", AskKind::Mappings),
-    ("Ask to set up agents", AskKind::SetupAgents),
-    ("Ask to map agents", AskKind::MapAgents),
-    ("Ask for a prompt", AskKind::Prompt),
-    ("Ask for a prompt sequence", AskKind::Sequence),
-    ("Ask for a preset", AskKind::Preset),
-    ("Ask for a whole setup", AskKind::Setup),
-    ("Ask for an action family", AskKind::Family),
-    ("Create a skill", AskKind::CreateSkill),
-    ("Ask about my setup", AskKind::About),
-    ("Ask how to improve VibeConsole", AskKind::Improve),
-    ("AI Recommendations", AskKind::Recommendations),
-];
-/// v7.7 ticket 183: each kind's own skill (ticket 184).
-fn skill_name(kind: AskKind) -> &'static str {
-    match kind {
-        AskKind::Profile => "vibeconsole-ask-profile",
-        AskKind::Mappings => "vibeconsole-ask-mappings",
-        AskKind::SetupAgents => "vibeconsole-ask-setup-agents",
-        AskKind::MapAgents => "vibeconsole-ask-map-agents",
-        AskKind::Prompt => "vibeconsole-ask-prompt",
-        AskKind::Sequence => "vibeconsole-ask-sequence",
-        AskKind::Preset => "vibeconsole-ask-preset",
-        AskKind::Setup => "vibeconsole-ask-setup",
-        AskKind::Family => "vibeconsole-ask-family",
-        AskKind::Improve => "vibeconsole-ask-improve",
-        AskKind::About => "vibeconsole-ask-about",
-        AskKind::Recommendations => "vibeconsole-ask-recommendations",
-        AskKind::CreateSkill => "vibeconsole-create-skill",
-    }
-}
 /// v7.7 ticket 183: `request` with its kind's skill text in front (and, when `named`, the
 /// line telling Claude Code to use that skill). The request's own rules come last and win.
 fn with_skill(kind: AskKind, named: bool, request: &str) -> String {
@@ -16153,14 +13713,6 @@ fn installer_missing(
         return Some("bunx needs ~/.bun/bin on PATH, where Bun puts what it installs".into());
     }
     None
-}
-/// The installer choice as the screen names it.
-fn installer_label(choice: mappings::Installer) -> String {
-    match choice {
-        mappings::Installer::Auto => "Auto (curl, then bunx, then npm)".into(),
-        mappings::Installer::Bunx => "bunx (Bun's global install)".into(),
-        other => other.word().into(),
-    }
 }
 /// v7.8 ticket 47: 3 Agents › Agent installer. Each method with whether its tool is here
 /// (looked up, never run); picking one saves it (Auto or a method, kept until changed); the
@@ -18186,25 +15738,6 @@ fn tuning_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         None => Ok(()),
     }
 }
-/// v7.9 ticket 10: Xbox tuning's mouse row: each Xbox program's own mouse stick.
-fn mouse_row(config: &mappings::Config) -> String {
-    let [first, rest @ ..] = &config.xbox_mouse;
-    if rest.iter().all(|m| m == first) {
-        return format!("Mouse: {} (every Xbox program)", mouse_text(*first));
-    }
-    let each = (1..=mappings::XBOX_PROGRAMS)
-        .zip(config.xbox_mouse)
-        .map(|(p, m)| format!("{} {}", mappings::xbox_program_name(config, p), m.text()))
-        .collect::<Vec<_>>();
-    format!("Mouse stick per Xbox program: {}", each.join(" · "))
-}
-fn mouse_text(mouse: mappings::MouseStick) -> &'static str {
-    match mouse {
-        mappings::MouseStick::Off => "Off",
-        mappings::MouseStick::Left => "left stick moves the pointer",
-        mappings::MouseStick::Right => "right stick moves the pointer",
-    }
-}
 /// What Test rumble did: whether a controller's main motors and (v9 ticket 68) the trigger
 /// motors took it. The triggers are named only when Xbox tuning has them on.
 fn rumble_said(tuning: &mappings::Tuning, motors: bool, triggers: bool) -> String {
@@ -18223,97 +15756,9 @@ fn rumble_said(tuning: &mappings::Tuning, motors: bool, triggers: bool) -> Strin
         ),
     }
 }
-/// Xbox tuning's rows with their values (v7.7 ticket 152: also the rows of 7 Xbox); the
-/// driver and the light rule are read from the system, never a saved copy.
+/// [`tuning_rows`] with the driver and the light rule read from the system now.
 fn tuning_items(ui: &impl Ui, config: &mappings::Config) -> Vec<String> {
-    let tuning = &config.tuning;
-    vec![
-        format!("Stick dead zone: {}%", tuning.dead_zone),
-        format!("Triggers fire at: {}% of travel", tuning.trigger),
-        format!(
-            "Rumble when an agent finishes or needs you: {}",
-            if tuning.rumble { "On" } else { "Off" }
-        ),
-        mouse_row(config),
-        format!("Mouse speed: {}", tuning.mouse_speed),
-        format!("Left stick: {}", stick_text(&tuning.sticks[0])),
-        format!("Right stick: {}", stick_text(&tuning.sticks[1])),
-        format!(
-            "Use the controller headset as speaker and mic: {}",
-            if tuning.headset { "On" } else { "Off" }
-        ),
-        // v7 ticket 129: what the system uses, not a saved copy.
-        match ui.xbox_link() {
-            (Some(crate::gamepad::Link::Bluetooth), driver) => format!(
-                "Xbox driver: {} (Bluetooth)",
-                driver.as_deref().unwrap_or("unknown")
-            ),
-            (Some(crate::gamepad::Link::UsbDongle), driver) => format!(
-                "Xbox driver: {} (USB dongle; the dongle needs xone)",
-                driver.as_deref().unwrap_or("unknown")
-            ),
-            (link, Some(driver)) => format!(
-                "Xbox driver: {driver} ({}; xpad is the default)",
-                link.unwrap_or(crate::gamepad::Link::Usb)
-            ),
-            (_, None) => "Xbox driver: no controller connected".into(),
-        },
-        "Test speaker (plays a test sound in the controller headset; xone only)".into(),
-        "Test mic (records 5 s, then plays it back; xone only)".into(),
-        format!(
-            "Xbox button light rule: {}",
-            if ui.light_rule() {
-                "installed (Remove…)"
-            } else {
-                "not installed (Install…)"
-            }
-        ),
-        // v7.8 ticket 23
-        format!(
-            "Layer buttons (hold for a layer): {}",
-            layer_names(&tuning.layers)
-        ),
-        // v7.8 ticket 24
-        format!("Rumble strength: {}", tuning.rumble_strength.word()),
-        format!(
-            "Rumble length: {} ms (long patterns {} ms)",
-            tuning.rumble_ms,
-            u32::from(tuning.rumble_ms) * 3
-        ),
-        "Test rumble (one rumble with these settings)".into(),
-        format!(
-            "Hard point: {}",
-            tuning.hard_point.map_or_else(
-                || "unavailable at a 100% fire point".into(),
-                |value| format!("{value}%")
-            )
-        ),
-        // v7.9 ticket 19
-        match xbox_button_assignments(config) {
-            0 => {
-                "Restore Xbox button defaults: built in (D-pad cycles profiles, hold locks)".into()
-            }
-            n => format!("Restore Xbox button defaults: {n} assignment(s) replace them"),
-        },
-        // v7.9 ticket 27
-        format!(
-            "Hold time: {} ms (a button or pad's hold fires after it)",
-            tuning.hold_ms
-        ),
-        format!(
-            "Double-tap time: {} ms (a second press within it is the double-tap)",
-            tuning.double_ms
-        ),
-        format!(
-            "Combo time: {} ms (how close together two buttons must be pressed)",
-            tuning.combo_ms
-        ),
-        // v9 ticket 68
-        format!(
-            "Rumbles use the trigger motors (needs VibeConsole's own Xbox driver): {}",
-            if tuning.rumble_triggers { "On" } else { "Off" }
-        ),
-    ]
+    tuning_rows(config, ui.xbox_link(), ui.light_rule())
 }
 
 /// v7.9 ticket 19: an assignment of the Xbox button (any program, layer or app profile).
@@ -18353,33 +15798,7 @@ fn guide_restore(
         },
     )
 }
-fn is_xbox_button(m: &Mapping) -> bool {
-    m.context.xbox_program().is_some() && crate::gamepad::is_guide_press(m.control)
-}
-fn xbox_button_assignments(config: &mappings::Config) -> usize {
-    (config.mappings.iter())
-        .chain(config.profiles.iter().flat_map(|p| &p.mappings))
-        .filter(|m| is_xbox_button(m))
-        .count()
-}
 
-/// v7.9 ticket 11: the layer buttons as "LB (layer 2), RB (layer 3)"; ticket 112: "none".
-fn layer_names(layers: &[u8]) -> String {
-    if layers.is_empty() {
-        return "none".into();
-    }
-    (2..)
-        .zip(layers)
-        .map(|(n, b)| format!("{} (layer {n})", layer_label(*b)))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-/// v7.8 ticket 23: a layer button's name (a `gamepad::BUTTONS` index).
-fn layer_label(layer: u8) -> &'static str {
-    crate::gamepad::BUTTONS
-        .get(usize::from(layer))
-        .map_or("LB", |(_, name)| *name)
-}
 /// v7.9 ticket 59: Layer buttons › Remove a layer: which layer (2–8) and where its
 /// assignments go (`Some` layer, numbered as now, or `None` to clear them). A control already
 /// assigned on that layer is named, and moved onto only if the user picks to replace it.
@@ -18804,21 +16223,6 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
     mappings::save_config(path, &config)
 }
 
-/// A stick's mode for Settings -> Xbox tuning (v7 ticket 75).
-fn stick_text(mode: &mappings::StickMode) -> String {
-    match mode {
-        mappings::StickMode::Linear => "Linear (up, down, left, right)".into(),
-        mappings::StickMode::Angle(ranges) => format!(
-            "Angle: {}",
-            ranges
-                .iter()
-                .map(|(a, b)| format!("{a}°–{b}°"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
-}
-
 /// Settings -> MIDI device (v7 ticket 06): the Akai, or another MIDI device, connected now
 /// or used before. A new device is added to the list and gets its own mappings.
 fn midi_device_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
@@ -18968,11 +16372,6 @@ fn write_run_state(file: &Path, state: &str, lasted: Duration) -> Result<()> {
 }
 /// v7.7 ticket 224: the service's run state, in `status::state_dir()`, for `startup-status`.
 pub const RUN_STATE: &str = "run-state";
-/// v7.7 ticket 228: the M light was chosen and what opening the keyboard lights said names it
-/// as unavailable (`LockLights`' own words).
-fn macro_missing(chosen: [bool; 4], said: &[String]) -> bool {
-    chosen[3] && said.iter().any(|s| s.contains("M light: unavailable"))
-}
 /// v7.7 ticket 214: the note `doctor` reads from the service, in `status::state_dir()`.
 pub const FLOW_MARKER: &str = "flow-deaf";
 const FLOW_DEAF: &str = "Flow can't hear VibeConsole's keyboard";
@@ -20599,75 +17998,6 @@ fn family_rows(
 }
 
 /// v7.8 ticket 18: the word a family's star is saved under (`family:<word>`).
-const FAMILY_WORDS: [&str; FAMILIES.len()] = [
-    "shortcut",
-    "app",
-    "music",
-    "prompt",
-    "command",
-    "sequence",
-    "choice",
-    "value",
-    "orca",
-    "t3",
-    "herdr",
-    "prompt-sequence",
-    "terminal",
-    "favourites",
-    "your-families",
-    "tmux",
-    "mouse",
-    "fedora",
-    "browser",
-    "agent-knob",
-    "voice",    // v7.9 ticket 33
-    "agents",   // v7.9 ticket 36
-    "password", // v9 ticket 01
-];
-fn family_star(family: usize) -> String {
-    format!("family:{}", FAMILY_WORDS[family])
-}
-fn action_star(family: usize, label: &str) -> String {
-    format!("action:{}:{label}", FAMILY_WORDS[family])
-}
-/// v7.8 ticket 18: what a starred action names: (family, row label).
-fn starred_action(key: &str) -> Option<(usize, &str)> {
-    let (word, label) = key.strip_prefix("action:")?.split_once(':')?;
-    Some((FAMILY_WORDS.iter().position(|w| *w == word)?, label))
-}
-
-/// v7.9 ticket 01: Favourites' rows (label, star): starred families first, as their own
-/// group, then each starred action under its family ("Music & Sound → Next track"), in
-/// family order. A star whose family is gone is skipped; profile stars belong to 6 Apps &
-/// profiles. (Before, only action stars counted, so family stars showed "Favourites (0)".)
-fn favourite_rows(config: &mappings::Config) -> Vec<(String, String)> {
-    let migrated = migrated_stars(config);
-    let stars = migrated.as_deref().unwrap_or(&config.favourites);
-    let families = stars.iter().filter_map(|key| {
-        let word = key.strip_prefix("family:")?;
-        let family = FAMILY_WORDS.iter().position(|w| *w == word)?;
-        Some((family, format!("★ {}", FAMILIES[family]), key.clone()))
-    });
-    let mut actions = stars
-        .iter()
-        .filter_map(|key| {
-            let (family, label) = starred_action(key)?;
-            Some((
-                family,
-                format!("★ {} → {label}", FAMILIES[family]),
-                key.clone(),
-            ))
-        })
-        .collect::<Vec<_>>();
-    actions.sort_by_key(|(family, _, _)| *family);
-    let mut rows = families.collect::<Vec<_>>();
-    rows.sort_by_key(|(family, _, _)| *family);
-    rows.into_iter()
-        .chain(actions)
-        .map(|(_, label, key)| (label, key))
-        .collect()
-}
-
 fn favourites_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let mut cursor = 0;
     loop {
@@ -20783,63 +18113,6 @@ fn migrate_stars(path: &Path) -> Result<()> {
     mappings::save_config(path, &config).map_err(stage(Stage::FileIo))
 }
 
-fn migrated_stars(config: &mappings::Config) -> Option<Vec<String>> {
-    // v7.9 ticket 83: a star on "Run command in tmux" moves to Terminal command.
-    let merged = |k: &String| k == "family:command" || k.starts_with("action:command:");
-    let old = |k: &String| {
-        merged(k)
-            || !["family:", "action:", "profile:"]
-                .iter()
-                .any(|p| k.starts_with(p))
-    };
-    if !config.favourites.iter().any(old) {
-        return None;
-    }
-    let mut stars = Vec::new();
-    for key in &config.favourites {
-        let new = match old(key) {
-            false => vec![key.clone()],
-            true if merged(key) => vec![key.replacen("command", "terminal", 1)],
-            true => config
-                .mappings
-                .iter()
-                .find(|m| mappings::favourite_key(m) == *key)
-                .map(|m| {
-                    let family = action_family(m);
-                    let row = action_row_label(m);
-                    std::iter::once(family_star(family))
-                        .chain(row.map(|label| action_star(family, &label)))
-                        .collect()
-                })
-                .unwrap_or_default(),
-        };
-        for star in new {
-            if !stars.contains(&star) {
-                stars.push(star);
-            }
-        }
-    }
-    Some(stars)
-}
-/// The row an assignment's action has in its family's list, where that list can be starred.
-fn action_row_label(mapping: &Mapping) -> Option<String> {
-    use crate::actions::Action;
-    match &mapping.action {
-        Action::Volume { up: true, .. } => Some("Output volume up".into()),
-        Action::Volume { up: false, .. } => Some("Output volume down".into()),
-        Action::OutputMute => Some("Output mute".into()),
-        Action::MicrophoneMute => Some("Microphone mute".into()),
-        Action::Media(m) => Some(m.label().into()),
-        Action::SoundCombo(_) => Some("Use sound combo".into()),
-        Action::System(s) if crate::actions::System::FIXED.contains(s) => Some(s.label()),
-        Action::System(crate::actions::System::EmptyTrash) => Some("Empty trash".into()),
-        Action::Shortcut if mappings::mouse_action(&mapping.keys) => mappings::MOUSE_KEYS
-            .iter()
-            .find(|(k, _)| mapping.keys == [*k])
-            .map(|(_, l)| l.to_string()),
-        _ => None,
-    }
-}
 /// v7.7 ticket 206: a list's name for [`Screen::rows_left`]: its title's first line up to the
 /// first `(`, `:` or `.`, so a count or value in the title doesn't make it a new list.
 fn list_name(title: &str) -> String {
@@ -22241,91 +19514,6 @@ fn configure_choice(ui: &mut impl Ui) -> Result<Option<usize>> {
 /// 173, 175; v7.9 ticket 206: any stage, the one rule core uses too).
 use vibeconsole_core::{Stage, staged as stage};
 
-/// Action families (indexes into `FAMILIES`) a control can use; others are not offered.
-fn families(input: mappings::Input) -> Vec<usize> {
-    let mut offered = match input {
-        // v7.9 ticket 83: no 4; every command is held, so Terminal command (12) is the one.
-        mappings::Input::Pad | mappings::Input::Piano | mappings::Input::Pedal => {
-            vec![0, 1, 2, 3, 5, 8, 9, 10, 11, 12]
-        }
-        mappings::Input::Knob { .. } => vec![0, 2, 6, 7, 19], // v7.9 ticket 107: 19
-        mappings::Input::RelativeKnob { .. } => vec![0, 2],
-        mappings::Input::Joystick { .. } => vec![0],
-    };
-    offered.push(16); // v7.8 ticket 11: Mouse Actions, wherever a shortcut can go
-    // v7.7 ticket 169: the families made in 0 AI hold press actions.
-    if input.press() {
-        offered.push(14);
-        offered.push(15); // v7.7 ticket 182
-        offered.push(17); // v7.8 ticket 12
-        offered.push(18); // v7.8 ticket 14
-        offered.push(20); // v7.9 ticket 33: Voice
-        offered.push(21); // v7.9 ticket 36: Agents
-        offered.push(22); // v9 ticket 01: Saved password
-    }
-    offered
-}
-
-/// The family (index into `FAMILIES`) a saved assignment's action belongs to: the one
-/// /configure opens on when it's edited (v7 ticket 55). Orca's "needs me" is a key
-/// sequence, recognised as Orca's.
-fn action_family(mapping: &Mapping) -> usize {
-    use crate::actions::Action;
-    match &mapping.action {
-        Action::OrcaKeys(_) => 8,
-        Action::Shortcut if mappings::mouse_action(&mapping.keys) => 16,
-        Action::Shortcut => 0,
-        // v7.8 ticket 12: the ready-made updates edit in Fedora System.
-        Action::Command { .. } if mapping.risky && mapping.action.holds_sequence() => 17,
-        Action::Command { .. } if mapping.risky => 12,
-        Action::Command { .. } => 4,
-        Action::Prompt { .. } => 3,
-        Action::Sequence(_) | Action::PressSequence(_) => 5,
-        Action::Choice(_) => 6,
-        Action::Value { .. } => 7,
-        Action::AgentKnob { .. } => 19,
-        Action::OrcaJump { .. } => 8,
-        Action::T3(_) => 9,
-        Action::HerdrFocus(_) => 10,
-        Action::TmuxJump(_) => 15,
-        Action::PromptSequence(_) | Action::SavedSequence(_) => 11,
-        Action::Media(_) | Action::SoundCombo(_) => 2,
-        Action::System(_) => 17,
-        Action::Browser { .. } | Action::Playwright(_) => 18,
-        Action::HoldToTalk | Action::OpenWhisprAssistant | Action::TellAgent { .. } => 20,
-        Action::Answer => 21,
-        Action::Password { .. } => 22,
-        action if action.audio() => 2,
-        _ => 1, // launchers, hold to quit, Wispr Flow
-    }
-}
-
-const FAMILIES: [&str; 23] = [
-    "Keyboard shortcut",
-    "Launch application",
-    "Music & Sound", // v7.8 ticket 10: was "Fedora system action" (volume and mute only)
-    "Prompt",
-    "Run command in tmux", // v7.9 ticket 83: merged into 12, never offered; kept so indexes stay
-    "Sequence of steps",
-    "Choice knob (one prompt per zone)",
-    "Value knob (number written to a file)",
-    "Orca (needs me, jump to an agent, its shortcuts)",
-    "T3 Code (keys from its own key file)",
-    "herdr (focus an agent)",
-    "Prompt sequence (tap 1 sends prompt 1, tap 2 prompt 2, …)",
-    "Terminal command (runs in tmux, hold 1 second)", // v7.9 ticket 83: the one command family
-    "Favourites (the same action as a starred assignment)",
-    "Your families (named groups made in 0 AI)",
-    "tmux agent (go to its window)",
-    "Mouse Actions (click, hold to drag, scroll)", // v7.8 ticket 11
-    "Fedora System (updates, lock, suspend, Wi-Fi, Bluetooth, …)", // v7.8 ticket 12
-    "Browser (Firefox, Google Chrome: tabs, open a URL)", // v7.8 ticket 14
-    "Agent knob (/effort or /model per zone, typed while the agent waits)", // v7.9 ticket 107
-    "Voice (Hold to talk and Tell an agent)",      // v7.9 ticket 33
-    "Agents (Answer the waiting agent: the controller becomes its answer pad)", // v7.9 ticket 36
-    "Saved password (typed into its allowed windows, after your PIN)", // v9 ticket 01
-];
-
 /// v7.9 ticket 21: a Mermaid mind map of the tabs, devices and action families, built from
 /// the lists above so it stays true (`docs/mind-map.md`; its test checks the file).
 #[cfg(test)]
@@ -22590,26 +19778,6 @@ fn saved_sequences_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         sequence_choice(ui, path, index)?;
     }
 }
-/// Build Delete's exact list of affected controls and steps along with its proposed config.
-fn preview_prompt_sequence_delete(
-    config: &mappings::Config,
-    program: Option<&(crate::mappings::Context, crate::feedback::Payload)>,
-    name: &str,
-) -> Result<(mappings::Config, Vec<String>)> {
-    use crate::actions::{Action, Step};
-    let names = |action: &Action| matches!(action, Action::SavedSequence(n) if n == name);
-    let mut users = mappings::uses_of(config, program, &names);
-    let mut next = config.clone();
-    mappings::clear_uses(&mut next, &names).map_err(stage(Stage::Validation))?;
-    let sends = |step: &Step| matches!(step, Step::NextPrompt(n) if n == name);
-    users.extend(
-        mappings::drop_steps(&mut next, &sends, |m| m.uses_name(program))
-            .map_err(stage(Stage::Validation))?,
-    );
-    next.sequences.retain(|(n, _)| n != name);
-    Ok((next, users))
-}
-
 /// One row of Saved prompt sequences (v7.7 ticket 152: also a row of 4 Prompts): sequence
 /// `index`, then New sequence.
 fn sequence_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
@@ -23271,22 +20439,6 @@ fn configure_for(
     }
 }
 
-/// v7.8 ticket 06: the Xbox header's start: the program's name (`Program N` when unnamed,
-/// never both) and the link from [`link_text`].
-fn xbox_header(name: &str, program: u8, link: &str) -> String {
-    let number = format!("Program {program}");
-    let label = if name.is_empty() { &number } else { name };
-    format!("Xbox · {label}{link}")
-}
-
-fn hit_kind(velocity: u8, level: u8) -> &'static str {
-    if velocity >= level { "hard" } else { "soft" }
-}
-
-fn named_program(title: &str) -> &str {
-    title.split_once(" — ").map_or(title, |(_, name)| name)
-}
-/// " · USB dongle · xone · battery 62%", " · Bluetooth", or "" when nothing is known.
 fn link_text(parts: &[String]) -> String {
     parts.iter().map(|part| format!(" · {part}")).collect()
 }
@@ -24811,7 +21963,7 @@ fn daemon_in(ui: &mut Terminal, path: &Path, current: Vec<Mapping>) -> Result<()
         .filter(|m| m.context == mappings::Context::FIRST)
         .cloned()
         .collect();
-    ui.context_verified = false;
+    ui.modes.context_verified = false;
     ui.follow_programs = true;
     ui.use_device(&config, &current)?;
     ui.open_gamepad();
@@ -24844,7 +21996,7 @@ fn daemon_in(ui: &mut Terminal, path: &Path, current: Vec<Mapping>) -> Result<()
         let status = format!(
             "{} {} | {} | {} | {}",
             mappings::program_label(ui.context),
-            if ui.context_verified {
+            if ui.modes.context_verified {
                 "verified"
             } else {
                 "unverified"
@@ -24879,89 +22031,22 @@ fn daemon_in(ui: &mut Terminal, path: &Path, current: Vec<Mapping>) -> Result<()
 }
 
 // Command pane groups (SPEC-UI). Numbers are the command ids `start` dispatches on.
-/// A tab row that opens a Settings row (v7.7 ticket 150): `SETTING + n` runs [`setting`]
-/// `n`, so the session's dispatch stays one match on a number.
-const SETTING: usize = 100;
-/// v9 ticket 12: what a press would do, with nothing sent.
-const PRACTICE: usize = 26;
-const ADD_BUTTON_DEVICE: usize = SETTING + 19;
-const REMOVE_BUTTON_DEVICE: usize = SETTING + 20;
-const PASSWORDS: usize = SETTING + 21; // v9 ticket 01
-const DICTATION_HEALTH: usize = SETTING + 22; // v9 ticket 05
-const PROMPT_CATEGORIES: usize = SETTING + 23; // v9 ticket 26
-/// v7.7 ticket 152: tab rows that open one row of an old list, `BASE + n` each; see
-/// [`tab_row`]. A list shows at most `ROWS - 3` items as rows.
-const ROWS: usize = 1000;
-const AGENT: usize = ROWS;
-const PROMPT: usize = 2 * ROWS;
-const SEQUENCE: usize = 3 * ROWS;
-const PROFILE: usize = 4 * ROWS;
-const TUNING: usize = 5 * ROWS;
-/// v7.7 ticket 148: the AI tab's "about my setup" row.
-const ASK_ABOUT: usize = 6 * ROWS;
-/// v7.7 ticket 146: AI Recommendations and the sharing switch.
-const ASK_RECOMMENDATIONS: usize = 7 * ROWS;
-const SHARE_SWITCH: usize = 8 * ROWS;
-/// v7.7 ticket 168: the AI tab's mappings and agents rows.
-const ASK_MAPPINGS: usize = 9 * ROWS;
-const ASK_SETUP_AGENTS: usize = 10 * ROWS;
-const ASK_MAP_AGENTS: usize = 11 * ROWS;
-/// v7.7 ticket 169: prompt, sequence, preset, setup and family.
-const ASK_PROMPT: usize = 12 * ROWS;
-const ASK_SEQUENCE: usize = 13 * ROWS;
-const ASK_PRESET: usize = 14 * ROWS;
-const ASK_SETUP: usize = 15 * ROWS;
-const ASK_FAMILY: usize = 16 * ROWS;
-/// v7.7 ticket 170: how to improve VibeConsole.
-const ASK_IMPROVE: usize = 17 * ROWS;
-/// v7.7 ticket 175: 3 Agents › Default agent.
-const DEFAULT_AGENT_SWITCH: usize = 18 * ROWS;
-/// v7.7 ticket 176: 3 Agents › Install agents, one row per `mappings::AgentKind`.
-const INSTALL_AGENT: usize = 19 * ROWS;
-/// v9 ticket 97: 0 AI › Create a skill.
-const CREATE_SKILL: usize = 20 * ROWS;
-/// v9 ticket 98: 0 AI › Your skills, one row each, and the deleted ones.
-const MY_SKILL: usize = 21 * ROWS;
-const DELETED_SKILLS: usize = 22 * ROWS;
-/// Done has no list limit. Reserve the upper half of command IDs for its rows.
-const DONE_PROMPT: usize = usize::MAX / 2 + 1;
 /// Opens tab row `id` (`SETTING..`): one Settings row, or one row of the Agents, Prompts,
 /// Saved prompt sequences, App profiles or Xbox tuning lists, as those lists do.
 fn tab_row(ui: &mut impl Ui, path: &Path, id: usize) -> Result<()> {
-    let row = id % ROWS;
-    match id / ROWS * ROWS {
+    let (block, row) = (id / ROWS * ROWS, id % ROWS);
+    if let Some(kind) = ask_kind(block) {
+        return match ask_for(ui, path, kind) {
+            Err(error) => not_saved(ui, &error),
+            ok => ok,
+        };
+    }
+    match block {
         0 => setting(ui, path, id - SETTING),
         AGENT => agent_choice(ui, path, row),
         PROMPT => prompt_choice(ui, path, row),
         SEQUENCE => sequence_choice(ui, path, row),
         PROFILE => profile_choice(ui, path, row),
-        ASK_ABOUT => match ask_for(ui, path, AskKind::About) {
-            Err(error) => not_saved(ui, &error),
-            ok => ok,
-        },
-        ASK_RECOMMENDATIONS => match ask_for(ui, path, AskKind::Recommendations) {
-            Err(error) => not_saved(ui, &error),
-            ok => ok,
-        },
-        ASK_MAPPINGS | ASK_SETUP_AGENTS | ASK_MAP_AGENTS | ASK_PROMPT | ASK_SEQUENCE
-        | ASK_PRESET | ASK_SETUP | ASK_FAMILY | ASK_IMPROVE | CREATE_SKILL => {
-            let kind = match id / ROWS * ROWS {
-                ASK_MAPPINGS => AskKind::Mappings,
-                ASK_SETUP_AGENTS => AskKind::SetupAgents,
-                ASK_MAP_AGENTS => AskKind::MapAgents,
-                ASK_PROMPT => AskKind::Prompt,
-                ASK_SEQUENCE => AskKind::Sequence,
-                ASK_PRESET => AskKind::Preset,
-                ASK_SETUP => AskKind::Setup,
-                ASK_FAMILY => AskKind::Family,
-                CREATE_SKILL => AskKind::CreateSkill,
-                _ => AskKind::Improve,
-            };
-            match ask_for(ui, path, kind) {
-                Err(error) => not_saved(ui, &error),
-                ok => ok,
-            }
-        }
         DELETED_SKILLS => match deleted_skills(ui, path) {
             Err(error) => not_saved(ui, &error),
             ok => ok,
@@ -24984,316 +22069,6 @@ fn tab_row(ui: &mut impl Ui, path: &Path, id: usize) -> Result<()> {
         },
     }
 }
-/// A tab's rows: a heading has no target; a row has (command id, what it does).
-type TabRows = &'static [(&'static str, Option<(usize, &'static str)>)];
-/// The ten tabs in the user's order (v7.7 spec, The frame). Every old command and every old
-/// Settings row has a row here; their screens are unchanged until ticket 152 fills the tabs.
-/// Settings' "Start Wispr Flow" row is the same switch as command 16.
-const TABS: [(&str, TabRows); 10] = [
-    // v7.7 ticket 151: Live's buttons; its other panes are built from the session.
-    (
-        "1 Live",
-        &[
-            (
-                "▶ Resume",
-                Some((
-                    1,
-                    "Enable the verified program's mappings; retain applicable safety confirmations.",
-                )),
-            ),
-            (
-                "Release all",
-                Some((5, "Clear holds/toggles while retaining running mode.")),
-            ),
-            (
-                "Quit",
-                Some((
-                    11,
-                    "Release keys, attempt owned-feedback restoration, and restore the terminal.",
-                )),
-            ),
-            (
-                "Quit until next login",
-                Some((
-                    21,
-                    "Quit; the login service stays stopped until you log in again.",
-                )),
-            ),
-        ],
-    ),
-    (
-        "2 Mappings",
-        &[
-            ("Assign", None),
-            (
-                "/configure",
-                Some((
-                    0,
-                    "Learn controls; edit, save, or explicitly remove assignments.",
-                )),
-            ),
-            (
-                "/list",
-                Some((2, "Inspect saved mappings and toggle states.")),
-            ),
-            ("Keep", None),
-            (
-                "Favourites",
-                Some((SETTING + 10, "View or unstar favourite actions.")),
-            ),
-            (
-                "Presets",
-                Some((SETTING + 11, "Save the whole setup by name, load it later.")),
-            ),
-            ("Start over (asks first, keeps a backup)", None),
-            (
-                "Reset settings",
-                Some((
-                    15,
-                    "Back up and clear every program's mappings and idle feedback.",
-                )),
-            ),
-        ],
-    ),
-    (
-        "3 Agents",
-        &[
-            ("Agents · tmux attach -t vibe", None),
-            (
-                "Agents",
-                Some((
-                    17,
-                    "Add, edit, or remove tmux agents; status lights; saved prompts.",
-                )),
-            ),
-            ("Lights", None),
-            (
-                "Status light sources",
-                Some((SETTING + 4, "Agents outside VibeConsole's tmux.")),
-            ),
-            (
-                "Status light patterns",
-                Some((SETTING + 5, "What each agent state shows.")),
-            ),
-            ("Reporting", None),
-            (
-                "Default agent directory",
-                Some((
-                    SETTING,
-                    "Where new agents start (absolute path or ${NAME}).",
-                )),
-            ),
-            // v7.9 ticket 36
-            (
-                "My tmux agents are shown in",
-                Some((
-                    SETTING + 17,
-                    "The app showing tmux session vibe: answering, A is a tap while it's focused.",
-                )),
-            ),
-        ],
-    ),
-    (
-        "4 Prompts",
-        &[(
-            "Saved prompts and sequences: 3 Agents › Agents › Prompts",
-            None,
-        )],
-    ),
-    (
-        "5 Devices",
-        &[
-            ("Akai MPK mini 3", None),
-            (
-                "/prog-select",
-                Some((10, "Select and verify an actual hardware program.")),
-            ),
-            (
-                "/program-name",
-                Some((14, "Review, rename, and verify a stored program name.")),
-            ),
-            (
-                "/feedback-idle",
-                Some((9, "Configure the selected program's idle musical settings.")),
-            ),
-            (
-                "/feedback-check",
-                Some((
-                    8,
-                    "Run the bounded original-program feedback/restoration trial.",
-                )),
-            ),
-            ("Inspect", None),
-            (
-                "/detect",
-                Some((
-                    7,
-                    "Show paged Note activity, identities, and events without mapped effects.",
-                )),
-            ),
-            (
-                "/get",
-                Some((
-                    6,
-                    "Inspect an observed Note control in the selected context.",
-                )),
-            ),
-            (
-                "/practice",
-                Some((
-                    PRACTICE,
-                    "List what each press would do; no key is sent and nothing starts.",
-                )),
-            ),
-            ("Choose", None),
-            (
-                "MIDI device",
-                Some((
-                    SETTING + 7,
-                    "The MIDI device to use (takes effect next launch).",
-                )),
-            ),
-            // v7.9 ticket 32
-            (
-                "Hard-press level",
-                Some((
-                    SETTING + 15,
-                    "How hard a hit must be for a pad's hard press (a live meter suggests one).",
-                )),
-            ),
-            (
-                "Add a button device",
-                Some((
-                    ADD_BUTTON_DEVICE,
-                    "Choose a physical numpad, pedal, macro pad or presenter by pressing one of its keys.",
-                )),
-            ),
-            (
-                "Remove a button device",
-                Some((
-                    REMOVE_BUTTON_DEVICE,
-                    "Give an added button device back to the desktop.",
-                )),
-            ),
-        ],
-    ),
-    // v7.8 ticket 74: its rows are the profiles themselves (`Terminal::tab_panes`).
-    ("6 Apps & profiles", &[]),
-    (
-        "7 Xbox",
-        &[(
-            "Xbox tuning",
-            Some((
-                SETTING + 8,
-                "Sticks, triggers, mouse, rumble, button light, headset and driver.",
-            )),
-        )],
-    ),
-    (
-        "8 System",
-        &[
-            ("Login service", None),
-            (
-                "Start at login",
-                Some((SETTING + 6, "The login service and what Quit does.")),
-            ),
-            ("Wispr Flow", None),
-            (
-                "Start Wispr Flow with VibeConsole",
-                Some((
-                    16,
-                    "Toggle automatic Flow startup for interactive sessions and the login service. Used only while Wispr Flow is the Dictation app.",
-                )),
-            ),
-            (
-                "Start or repair Wispr Flow",
-                Some((
-                    12,
-                    "Only while Wispr Flow is the Dictation app. Starts Flow if it is not running, or quits and reopens it once if it is, then checks it opened VibeConsole's keyboard. Output pauses meanwhile and resumes on success.",
-                )),
-            ),
-            ("Hold to talk", None),
-            (
-                "Dictation app",
-                Some((
-                    SETTING + 18,
-                    "Choose Wispr Flow, Handy, OpenWhispr or Vocalinux for Hold to talk.",
-                )),
-            ),
-            (
-                "Push-to-talk shortcut",
-                Some((
-                    SETTING + 16,
-                    "Wispr Flow's push-to-talk shortcut, recorded once: Hold to talk holds it while its control is held.",
-                )),
-            ),
-            (
-                "Dictation health",
-                Some((
-                    DICTATION_HEALTH,
-                    "Whether dictation is ready, what is wrong and what to do, and how the last Flow repair ended. Opening it changes nothing.",
-                )),
-            ),
-            ("Sound", None),
-            (
-                "Sound combos",
-                Some((
-                    SETTING + 12,
-                    "A speaker, a microphone and a card's mode, saved by name.",
-                )),
-            ),
-            ("Passwords", None),
-            (
-                "Saved passwords",
-                Some((
-                    PASSWORDS,
-                    "Typed by a control into allowed windows, after your PIN; the config holds only names.",
-                )),
-            ),
-            ("Variables", None),
-            (
-                "Startup variables",
-                Some((SETTING + 2, "Exported into tmux sessions and commands.")),
-            ),
-            (
-                "User variables",
-                Some((SETTING + 3, "${NAME} in commands and directories.")),
-            ),
-        ],
-    ),
-    ("9 Insights", &[("Nothing here yet", None)]),
-    (
-        "0 AI",
-        &[("Ask Claude for a profile: 6 Apps & profiles", None)],
-    ),
-];
-/// v7.7 ticket 155: where every old command and Settings row went: (old name, tab, the id
-/// its row there opens, or `None` for the tab's first row). Find indexes these names, and
-/// "What moved in 7.7" lists them.
-const MOVED: &[(&str, usize, Option<usize>)] = &[
-    ("/pause", 0, Some(1)),
-    ("/release-all", 0, Some(5)),
-    ("/quit", 0, Some(11)),
-    ("Status <pad>: <state> lines", 0, None),
-    ("Settings › Presets", 1, Some(SETTING + 11)),
-    ("Agents (the list)", 2, None),
-    ("Settings › Default agent directory", 2, Some(SETTING)),
-    ("Settings › Status light sources", 2, Some(SETTING + 4)),
-    ("Settings › Status light patterns", 2, Some(SETTING + 5)),
-    ("Agents › Prompts", 3, None),
-    ("Settings › MIDI device", 4, Some(SETTING + 7)),
-    ("Settings › App profiles", 5, None),
-    ("Settings › Xbox tuning", 6, None),
-    ("Settings › Login service", 7, Some(SETTING + 6)),
-    (
-        "Start the service when this session closes",
-        7,
-        Some(SETTING + 6),
-    ),
-    ("Settings › Start Wispr Flow with VibeConsole", 7, Some(16)),
-    ("Settings › Startup variables", 7, Some(SETTING + 2)),
-    ("Settings › User variables", 7, Some(SETTING + 3)),
-];
 /// v7.7 ticket 155: "What moved in 7.7": one line per old name (`old → tab`), a list that
 /// scrolls; Enter on a line returns its tab, Esc closes.
 fn what_moved(ui: &mut impl Ui) -> Result<Option<usize>> {
@@ -25334,31 +22109,6 @@ fn xbox_lock_notice_once(path: &Path) -> Result<Option<&'static str>> {
         "Xbox button: holding it 1 s now locks the profile even with its tap mapped; map its hold to turn the lock off",
     ))
 }
-/// Tabs that start a group: `1 Live │ 2–4 │ 5–7 │ 8–0`.
-const TAB_GROUPS: [usize; 3] = [1, 4, 7];
-
-/// The active tab's rows; Run reads Pause while running.
-fn tab_rows(tab: usize, running: bool) -> Vec<(&'static str, Option<(usize, &'static str)>)> {
-    TABS[tab]
-        .1
-        .iter()
-        .map(|&(name, target)| match target {
-            Some((1, _)) if running => (
-                "❚❚ Pause",
-                Some((1, "Release synthetic keys and pause output.")),
-            ),
-            _ => (name, target),
-        })
-        .collect()
-}
-
-/// The next row after `from` that opens something, `step` 1 down or `len - 1` up, wrapping.
-fn next_row(opens: &[bool], from: usize, step: usize) -> Option<usize> {
-    (1..=opens.len())
-        .map(|k| (from + step * k) % opens.len())
-        .find(|&index| opens[index])
-}
-
 /// The tabbed command screen (v7.7 ticket 150). Tab / → next tab, Shift+Tab / ← previous,
 /// 1–9 and 0 jump; ↑↓ move through the tab's rows and wrap. Switching tabs is not a
 /// transition: nothing is released or drained, and controls keep firing. Esc quits as before.
@@ -25376,7 +22126,7 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
         if ui.tab == 3 {
             ui.tick()?;
         }
-        let running = ui.wanted_run;
+        let running = ui.modes.wanted_run;
         let targets = (ui.tab_panes(ui.tab, 80, usize::MAX).into_iter())
             .flat_map(|(_, entries)| entries.into_iter().map(|(_, open)| open))
             .collect::<Vec<_>>();
@@ -25451,7 +22201,7 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
                 ui.menu = next_row(&opens, ui.menu, 1).unwrap_or(ui.menu);
                 continue;
             }
-            Some(Key::Enter) if ui.wanted_run == running => {
+            Some(Key::Enter) if ui.modes.wanted_run == running => {
                 match targets[ui.menu] {
                     Some(Open::Command(command)) => return Ok(Some(command)),
                     Some(Open::Agent(number)) => {
@@ -25471,14 +22221,18 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
                             ui.notice = format!("config: {error}; nothing saved");
                         }
                     }
-                    Some(Open::MapBank) => ui.map_bank_b = !ui.map_bank_b,
+                    Some(Open::MapBank) => ui.pages.map_bank_b = !ui.pages.map_bank_b,
                     // v7.9 ticket 11: Layer 1, 2, … up to the last layer with a button.
                     Some(Open::MapLayer) => {
-                        let last = ui.view.as_ref().map_or(2, |c| c.tuning.layers.len() + 1);
-                        ui.map_layer = if usize::from(ui.map_layer) >= last {
+                        let last = ui
+                            .pages
+                            .view
+                            .as_ref()
+                            .map_or(2, |c| c.tuning.layers.len() + 1);
+                        ui.pages.map_layer = if usize::from(ui.pages.map_layer) >= last {
                             1
                         } else {
-                            ui.map_layer + 1
+                            ui.pages.map_layer + 1
                         };
                     }
                     Some(Open::InstallSkills) => {
@@ -25511,13 +22265,13 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
                 }
                 continue;
             }
-            Some(Key::Escape) if ui.focus => {
-                ui.focus = false;
+            Some(Key::Escape) if ui.pages.focus => {
+                ui.pages.focus = false;
                 ui.menu = 0;
                 continue;
             }
             Some(Key::Character(b'z')) => {
-                ui.focus = !ui.focus;
+                ui.pages.focus = !ui.pages.focus;
                 ui.menu = 0;
                 continue;
             }
@@ -25599,7 +22353,7 @@ fn session_in(
     if initial == "configure" {
         return configure(ui, path, &mut current);
     }
-    ui.context_verified = false;
+    ui.modes.context_verified = false;
     ui.follow_programs = true;
     ui.use_device(&config, &current)?;
     ui.open_gamepad();
@@ -25694,27 +22448,24 @@ fn dispatch_menu(
     if matches!(command, 11 | 21) {
         return quit_command(ui, command == 21);
     }
-    let was_running = ui.wanted_run;
+    let was_running = ui.modes.wanted_run;
     // v7.7 ticket 243: this config's agents, for the labels (read-only peek).
     let agents = mappings::read_config(path).ok().map(|c| c.agents);
     let result = match command {
         0 => ui.configure(path, current),
         // v7.7 ticket 204: the key, the click, or Find's /pause that did it.
-        1 if ui.wanted_run => ui.pause_by(opened_by),
-        1 if !ui.context_verified
-            && !(ui.approved_buttons.is_empty() && ui.picked_keys.is_empty()) =>
-        {
-            ui.wants_run(ModeCause::Resumed);
-            Ok(())
+        1 if ui.modes.wanted_run => ui.pause_by(opened_by),
+        1 if !ui.modes.context_verified => {
+            let others = !(ui.approved_buttons.is_empty() && ui.picked_keys.is_empty());
+            match resume_refused(&ui.modes, others) {
+                Some(why) => choose(ui, why, &strings(&["Back"])).map(|_| ()),
+                None => {
+                    ui.wants_run(ModeCause::Resumed);
+                    Ok(())
+                }
+            }
         }
-        1 if !ui.context_verified => choose(
-            ui,
-            "Select /prog-select before running.\nChoose the matching hardware program, then select Run. No mapped actions are enabled yet.",
-            &strings(&["Back"]),
-        ).map(|_| ()),
-        1 => ui.run(
-            &ui.context_mappings(current),
-        ),
+        1 => ui.run(&ui.context_mappings(current)),
         2 => {
             let labels = current
                 .iter()
@@ -25759,15 +22510,15 @@ fn dispatch_menu(
             };
             // v7 ticket 144: the Xbox fires while the values are chosen; the save and
             // the controller write after it run with output suspended.
-            let Some(feedback) =
-                ui.menu_fires(Page::FeedbackIdle, true, |ui| feedback_menu(ui, initial, true, true))?
+            let Some(feedback) = ui.menu_fires(Page::FeedbackIdle, true, |ui| {
+                feedback_menu(ui, initial, true, true)
+            })?
             else {
                 return Ok(());
             };
             let idle = crate::feedback::Settings {
                 octave: feedback.octave.map(|o| match o {
-                    crate::feedback::Octave::Absolute(n)
-                    | crate::feedback::Octave::Offset(n) => n,
+                    crate::feedback::Octave::Absolute(n) | crate::feedback::Octave::Offset(n) => n,
                 }),
                 tempo: feedback.tempo,
                 arp: feedback.arp,
@@ -25818,13 +22569,15 @@ fn dispatch_menu(
             match note {
                 Ok(Some(note)) => ui.notice = note,
                 // An old message, or a control's pressed there, isn't this command's.
-                Ok(None) if was_running && ui.context_verified => ui.notice.clear(),
+                Ok(None) if was_running && ui.modes.context_verified => ui.notice.clear(),
                 Ok(None) => {}
                 Err(error) => ui.notice = stage(Stage::Validation)(error).to_string(),
             }
             Ok(())
-        },
-        20 => ui.menu_fires(Page::XboxProgramName, false, |ui| rename_xbox_program(ui, path)),
+        }
+        20 => ui.menu_fires(Page::XboxProgramName, false, |ui| {
+            rename_xbox_program(ui, path)
+        }),
         25 => ui.reload_config(path, current),
         15 => (|| {
             if !reset_confirmation(ui)? {
@@ -25855,12 +22608,21 @@ fn dispatch_menu(
         REMOVE_BUTTON_DEVICE => ui.remove_button_device(path),
         id @ DONE_PROMPT.. => ui.menu_fires(Page::DonePrompt, false, |ui| {
             let dir = crate::actions::prompts_dir_for(path)?;
-            let name = ui.done_names.get(id - DONE_PROMPT).ok_or("validation: Done prompt unavailable")?.clone();
+            let name = ui
+                .pages
+                .done_names
+                .get(id - DONE_PROMPT)
+                .ok_or("validation: Done prompt unavailable")?
+                .clone();
             done_action(ui, &dir, &name)
         }),
         // By the name shown: the folder may have changed since.
         id @ MY_SKILL..DELETED_SKILLS => ui.menu_fires(Page::Skill, false, |ui| {
-            let name = ui.my_skills.get(id - MY_SKILL).ok_or("validation: skill unavailable")?;
+            let name = ui
+                .pages
+                .my_skills
+                .get(id - MY_SKILL)
+                .ok_or("validation: skill unavailable")?;
             let name = name.0.clone();
             my_skill(ui, path, &name)
         }),
@@ -25886,7 +22648,7 @@ fn dispatch_menu(
     };
     let result = result.and(followed).and_then(|()| {
         // Paused in the command's screens (View + Menu): it stays paused.
-        if ui.context_verified && was_running && ui.wanted_run && resumes {
+        if ui.modes.context_verified && was_running && ui.modes.wanted_run && resumes {
             // Undo, History and Reload say what they did once their screens are closed, so it
             // stays through the resume. A message from another command's screens ends here.
             let said = ui.notice.clone();
@@ -25896,7 +22658,7 @@ fn dispatch_menu(
             }
         } else if command == SETTING + 18 && was_running {
             ui.reload_keyboard()?;
-        } else if refresh_idle_after_menu(command, was_running, ui.context_verified) {
+        } else if refresh_idle_after_menu(command, was_running, ui.modes.context_verified) {
             // Menus may restore the original hardware baseline; paused mode still owns its idle setup.
             ui.selected_idle()?;
         }
@@ -25913,7 +22675,7 @@ impl Terminal {
     /// Err only when the session is stopping.
     fn command_failed(&mut self, command: usize, error: Box<dyn std::error::Error>) -> Result<()> {
         if matches!(command, 8 | 9 | 10 | 14) {
-            self.context_verified = false;
+            self.modes.context_verified = false;
             self.feedback_allowed = false;
             self.program_snapshot = None;
         }

@@ -36,7 +36,7 @@ impl Screens {
         ui.read_view(None); // 7 Xbox's rows are read only while it's open
         let mut tabs = TABS.map(|(tab, _)| (tab, Vec::new())).to_vec();
         for running in [true, false] {
-            ui.wanted_run = running; // ❚❚ Pause, ▶ Resume
+            ui.modes.wanted_run = running; // ❚❚ Pause, ▶ Resume
             for (tab, (_, rows)) in tabs.iter_mut().enumerate() {
                 for (_, entries) in ui.tab_panes(tab, 80, usize::MAX) {
                     let drawn = entries.iter().filter_map(|(lines, _)| lines.first());

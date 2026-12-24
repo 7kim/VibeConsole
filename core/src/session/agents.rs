@@ -1,0 +1,989 @@
+//! The agents: what each is doing (v9 ticket 13), where it runs, its numbers and how long it has
+//! waited, as every page and light reads them. A state is what the agent's host says of it, else
+//! its own last report. A report older than the limit (`Config::stale_after_minutes`) counts
+//! only while the host confirms the agent is there; else the state is unknown, shown with the
+//! report's age.
+
+use super::lights::{Known, Lights};
+use crate::mappings;
+use crate::numbers::{self, Numbers};
+use crate::status::AgentState;
+use crate::system::clock::local;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub struct Agents {
+    /// (agent, tmux window, state), refreshed every `STATUS_EVERY`.
+    pub states: Vec<Known>,
+    /// v7.7 ticket 151: each agent's host and folder, in `states` order.
+    pub places: Vec<(mappings::Host, Option<String>)>,
+    pub orca_places: BTreeMap<String, OrcaPlace>,
+    /// v9 ticket 13: how old the last report of each agent or outside folder is whose state
+    /// is unknown because of it, and the limit (`Config::stale_after_minutes`).
+    pub report_ages: BTreeMap<String, Duration>,
+    pub stale_after: Duration,
+    /// v7.9 tickets 151, 153: each app-server agent's last turn (duration, thread tokens,
+    /// failed) as Live shows it, "cx: last turn 2.1 s · thread 9025 tokens"; refreshed with
+    /// the states.
+    pub turn_notes: Vec<String>,
+    /// v7.7 ticket 151: folder → project (its git top-level folder's name), found in the
+    /// status refresh, never while drawing.
+    pub projects: BTreeMap<String, String>,
+    /// v7.7 ticket 161: per agent (or outside session), its state and since when; seconds
+    /// busy (not idle) per 7½-minute slot, the last eight kept; in memory only.
+    pub since: BTreeMap<String, (AgentState, Instant)>,
+    pub busy: BTreeMap<String, std::collections::VecDeque<(u64, u32)>>,
+    pub tracked_at: Instant,
+    pub started: Instant,
+    /// v7.7 ticket 162: per agent, (percent used, window size, tokens so far) from its
+    /// context file and transcript; read in the status refresh; transcripts by bytes read.
+    /// v9 ticket 03: each row's numbers by its session ID (key: the agent's name, or a
+    /// folder row's folder), and when they were reported.
+    pub contexts: BTreeMap<String, (Numbers, std::time::SystemTime)>,
+    pub token_cache: BTreeMap<PathBuf, (u64, u64)>,
+    /// v9 ticket 03: Codex session files by session ID, how far each was read, and IDs with
+    /// no file yet (looked for again after a while).
+    pub codex_files: BTreeMap<String, PathBuf>,
+    pub codex_reads: BTreeMap<PathBuf, numbers::CodexRead>,
+    pub codex_missing: BTreeMap<String, Instant>,
+    /// v9 ticket 03: `<CODEX_HOME>/sessions` (tests set their own; none by default).
+    pub codex_sessions: Option<PathBuf>,
+    /// v9 ticket 03: each folder row's busy sessions (hook session ID, program).
+    pub folder_ids: BTreeMap<String, Vec<(String, &'static str)>>,
+    /// v9 ticket 03 review: whether each agent (as `places`) launches Codex.
+    pub codex: Vec<bool>,
+    /// A Codex session's own home is asked of its process; tests keep to `codex_sessions`.
+    pub ask_processes: bool,
+}
+
+impl Default for Agents {
+    fn default() -> Self {
+        Self {
+            states: Vec::new(),
+            places: Vec::new(),
+            orca_places: BTreeMap::new(),
+            report_ages: BTreeMap::new(),
+            stale_after: Duration::from_secs(30 * 60),
+            turn_notes: Vec::new(),
+            projects: BTreeMap::new(),
+            since: BTreeMap::new(),
+            busy: BTreeMap::new(),
+            tracked_at: Instant::now(),
+            started: Instant::now(),
+            contexts: BTreeMap::new(),
+            token_cache: BTreeMap::new(),
+            codex_files: BTreeMap::new(),
+            codex_reads: BTreeMap::new(),
+            codex_missing: BTreeMap::new(),
+            codex_sessions: None,
+            folder_ids: BTreeMap::new(),
+            codex: Vec::new(),
+            ask_processes: false,
+        }
+    }
+}
+
+/// What a host says of an agent just now.
+enum Heard {
+    State(AgentState),
+    /// Unknown, its last report this old.
+    Old(Duration),
+    /// It is there; its last report says what it does.
+    There,
+    /// Not asked yet: its last report counts.
+    NotAsked,
+    /// The host doesn't know it, or can't say.
+    Nothing,
+}
+
+impl Agents {
+    /// Who runs where, as `config`, Orca (`live`, asked only when it hosts an agent) and the
+    /// hooks' sessions say; the sessions outside go to the lights. Returns Orca agents' states
+    /// by their own hook sessions, for [`Self::settle`].
+    pub fn hear(
+        &mut self,
+        config: &mappings::Config,
+        live: impl FnOnce() -> Option<Vec<crate::status::OrcaSession>>,
+        lights: &mut Lights,
+    ) -> Vec<crate::status::Hosted> {
+        // v7 ticket 59: an Orca-hosted agent's sessions light its own octave light; the
+        // rest light by folder.
+        let has_orca = config.agents.iter().any(|a| a.host.backend().workspaces);
+        let mut sessions = if config.status_lights || has_orca {
+            crate::status::sessions(self.stale_after)
+        } else {
+            Vec::new()
+        };
+        let live = has_orca.then(live).flatten();
+        self.orca_places = orca_places(config, live.as_deref(), &sessions);
+        sessions.retain(|s| {
+            s.pane.as_ref().is_none_or(|pane| {
+                !self
+                    .orca_places
+                    .values()
+                    .filter_map(OrcaPlace::live)
+                    .any(|(live, _)| &live.pane == pane)
+            })
+        });
+        let (hosted, sessions) = if config.status_lights {
+            let orca = config
+                .agents
+                .iter()
+                .filter(|a| a.host.backend().workspaces)
+                .filter_map(|a| {
+                    let folder = config.agent_directory(a).ok()??;
+                    // v9 ticket 102: one that names its session takes no other's state.
+                    let name = match a.session {
+                        None => a.name.clone(),
+                        Some(_) => String::new(),
+                    };
+                    Some((name, a.launch.clone(), folder))
+                })
+                .collect::<Vec<_>>();
+            crate::status::hosted_states(sessions, &orca)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let other = config.light_other_on.then_some(config.light_other);
+        let (light_sessions, light_kinds) = if config.status_lights {
+            (
+                crate::status::source_states(&sessions, &config.light_folders, other),
+                crate::status::source_kinds(&sessions, &config.light_folders, other)
+                    .into_iter()
+                    .collect(),
+            )
+        } else {
+            Default::default()
+        };
+        (lights.sessions, lights.kinds) = (light_sessions, light_kinds);
+        // v9 ticket 03: which hook sessions each folder row stands for, to join numbers.
+        self.folder_ids = if config.status_lights {
+            crate::status::source_ids(&sessions, &config.light_folders, other)
+                .into_iter()
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        hosted
+    }
+    /// Each agent's place, project and last report.
+    pub fn read(&mut self, config: &mappings::Config, lights: &Lights) {
+        // Review: the program, past `env` and `NAME=value` words, by its file name.
+        // v9 ticket 61: only for a last-session file that names no program.
+        self.codex = (config.agents.iter())
+            .map(|a| {
+                let program = (a.launch.split_whitespace())
+                    .find(|word| *word != "env" && !word.contains('='));
+                program.and_then(|p| Path::new(p).file_name()) == Some("codex".as_ref())
+            })
+            .collect();
+        self.places = config
+            .agents
+            .iter()
+            .map(|a| {
+                let folder = if a.host.backend().workspaces {
+                    self.orca_places
+                        .get(&a.name)
+                        .and_then(OrcaPlace::live)
+                        .and_then(|(_, cwd)| cwd.cloned())
+                } else {
+                    config.agent_directory(a).ok().flatten()
+                };
+                (a.host, folder)
+            })
+            .collect();
+        let folders = self.places.iter().filter_map(|(_, f)| f.clone());
+        let outside = lights.sessions.iter().map(|(f, _, _)| f.clone());
+        for folder in folders.chain(outside).collect::<Vec<_>>() {
+            if let std::collections::btree_map::Entry::Vacant(entry) = self.projects.entry(folder) {
+                let project = project_of(entry.key());
+                entry.insert(project);
+            }
+        }
+        let state_dir = crate::status::state_dir().ok();
+        self.turn_notes = (config.agents.iter())
+            .filter(|a| a.host.backend().threads)
+            .flat_map(|a| {
+                let notes = (state_dir.as_deref())
+                    .map(|d| crate::app_server::turn_notes(d, &a.name))
+                    .unwrap_or_default();
+                notes.into_iter().map(|n| format!("{}: {n}", a.name))
+            })
+            .collect();
+        self.states = config
+            .agents
+            .iter()
+            .map(|a| {
+                let state = agent_state(a);
+                (a.name.clone(), a.window.clone(), state)
+            })
+            .collect();
+    }
+    /// v7.7 ticket 161: what was tracked, seen at `now`: the wait and the last hour.
+    pub fn rows_at(&self, now: Instant, lights: &Lights) -> Vec<AgentRow> {
+        // v9 ticket 03: the row's numbers and their age; how long it has been in its state.
+        let numbers_seen = |key: &str| {
+            let (numbers, at) = self.contexts.get(key)?;
+            Some((numbers.clone(), at.elapsed().unwrap_or_default()))
+        };
+        // CI's PTY check: whole minutes only, so an idle screen stays quiet; a row that
+        // isn't running has no time in it.
+        let in_state = |name: &str, state: AgentState| {
+            let running = !matches!(
+                state,
+                AgentState::NotRunning
+                    | AgentState::OtherFolder
+                    | AgentState::SessionEnded
+                    | AgentState::StatusUnknown
+            );
+            (self.since.get(name))
+                .filter(|(since, _)| running && *since == state)
+                .map(|(_, at)| now.saturating_duration_since(*at))
+                .filter(|lasted| *lasted >= Duration::from_secs(60))
+                .map(|lasted| Duration::from_secs(lasted.as_secs() / 60 * 60))
+        };
+        let waiting = |name: &str, state: AgentState| {
+            (state.asks() || state == AgentState::Finished)
+                .then(|| self.since.get(name))
+                .flatten()
+                .filter(|(since, _)| *since == state)
+                .map(|(_, at)| now.saturating_duration_since(*at))
+        };
+        let hour = |name: &str| {
+            let slot = now.saturating_duration_since(self.started).as_secs() / 450;
+            let busy = self.busy.get(name);
+            (slot.saturating_sub(7)..=slot)
+                .map(|s| {
+                    let secs = busy
+                        .and_then(|b| b.iter().find(|(at, _)| *at == s))
+                        .map_or(0, |(_, secs)| *secs);
+                    match secs {
+                        0 => ' ',
+                        1..=112 => '▁',
+                        113..=225 => '▃',
+                        226..=337 => '▅',
+                        _ => '█',
+                    }
+                })
+                .collect::<String>()
+        };
+        let project = |folder: &Option<String>| {
+            folder
+                .as_ref()
+                .and_then(|f| self.projects.get(f).cloned())
+                .unwrap_or_else(|| "—".into())
+        };
+        let mut rows = self
+            .states
+            .iter()
+            .enumerate()
+            .map(|(index, (name, window, state))| {
+                let (host, folder) = self
+                    .places
+                    .get(index)
+                    .cloned()
+                    .unwrap_or((mappings::Host::Tmux, None));
+                let orca = (self.orca_places.get(name).and_then(OrcaPlace::live))
+                    .map(|(session, _)| session);
+                let state = *state;
+                AgentRow {
+                    name: name.clone(),
+                    project: orca.map_or_else(|| project(&folder), |s| s.project.clone()),
+                    window: window.clone(),
+                    folder,
+                    workspace: orca.map(|s| s.workspace.clone()),
+                    state,
+                    host: Some(host),
+                    wait: waiting(name, state).or(self.report_ages.get(name).copied()),
+                    hour: hour(name),
+                    context: numbers_seen(name),
+                    in_state: in_state(name, state),
+                }
+            })
+            .chain(lights.sessions.iter().map(|(source, state, _)| {
+                let folder = Some(source.clone());
+                // Waits and hours stay keyed by the folder's name ([`Self::track`]).
+                let key = folder_name(source).to_owned();
+                // v7.9 ticket 47: the program that reported it, when the hook said; its
+                // project (or folder) shows beside it, so the row reads "codex · project".
+                let name = (lights.kinds.get(source).cloned()).unwrap_or_else(|| key.clone());
+                AgentRow {
+                    project: project(&folder),
+                    window: String::new(),
+                    folder,
+                    workspace: None,
+                    state: *state,
+                    host: None,
+                    wait: waiting(&key, *state).or(self.report_ages.get(source).copied()),
+                    hour: hour(&key),
+                    context: numbers_seen(source),
+                    in_state: in_state(&key, *state),
+                    name,
+                }
+            }))
+            .collect::<Vec<_>>();
+        // Most urgent first; within a state, the longest wait on top.
+        rows.sort_by_key(|row| {
+            // Every state is listed, so a new one won't compile until it has a rank.
+            let rank = match row.state {
+                AgentState::NeedsInput => 0,
+                AgentState::NeedsDecision => 1,
+                AgentState::Thinking => 2,
+                AgentState::Idle
+                | AgentState::NotRunning
+                | AgentState::OtherFolder
+                | AgentState::SessionEnded
+                | AgentState::StatusUnknown => 3,
+                AgentState::Finished => 4,
+            };
+            (rank, std::cmp::Reverse(row.wait))
+        });
+        rows
+    }
+    /// v7.7 ticket 162: each agent's context file and transcript tokens (new lines only).
+    /// v9 ticket 03: by session ID first, for every host: a tmux or herdr agent's last hook
+    /// session, an Orca agent's live pane's, a folder row's one busy session (several: whose
+    /// numbers is unknown, so none). Then a tmux agent's own context file.
+    pub fn read_contexts(&mut self) {
+        let Ok(dir) = crate::status::state_dir() else {
+            return;
+        };
+        // (row key, its session ID and whether Codex reported it, whether an agent's own
+        // context file may stand in)
+        let mut rows = Vec::new();
+        for (index, (name, _, _)) in self.states.iter().enumerate() {
+            let orca = self.places.get(index).map(|(host, _)| *host) == Some(mappings::Host::Orca);
+            let codex = self.codex.get(index).copied().unwrap_or(false);
+            // v9 ticket 61: a tmux agent's by the program its hook ran as; a file without one
+            // goes by the launch command.
+            let mut own = true;
+            let id = match self.orca_places.get(name).and_then(OrcaPlace::live) {
+                Some((session, _)) => {
+                    crate::status::orca_last_session_in(&dir, &session.pane, &session.kind)
+                        .map(|id| (id, session.kind == "codex"))
+                }
+                None if !orca => match crate::status::last_session_in(&dir, name) {
+                    Some((id, None)) => Some((id, codex)),
+                    // Both report through `vibeconsole statusline`.
+                    Some((id, Some("claude" | "omp"))) => Some((id, false)),
+                    Some((id, Some(program))) => {
+                        // Review: its own context file is an earlier program's.
+                        own = false;
+                        (program == "codex").then_some((id, true))
+                    }
+                    None => None,
+                },
+                None => None,
+            };
+            rows.push((name.clone(), id, own));
+        }
+        for (folder, ids) in &self.folder_ids {
+            let id = match &ids[..] {
+                [(id, kind)] if !id.is_empty() => Some((id.clone(), *kind == "codex")),
+                _ => None,
+            };
+            rows.push((folder.clone(), id, false));
+        }
+        self.contexts.clear();
+        for (key, id, agent) in rows {
+            let found = (id.and_then(|(id, codex)| self.session_numbers(&dir, &id, codex)))
+                .or_else(|| agent.then(|| self.agent_context(&dir, &key)).flatten());
+            if let Some(found) = found {
+                self.contexts.insert(key, found);
+            }
+        }
+    }
+    /// A transcript's tokens so far, new lines only.
+    fn transcript_tokens(&mut self, path: Option<PathBuf>) -> Option<u64> {
+        let path = path?;
+        let cache = self.token_cache.entry(path.clone()).or_default();
+        crate::status::transcript_tokens(&path, cache).ok()
+    }
+    /// v9 ticket 03: session `id`'s numbers: Claude's status line's, or (`codex`) its Codex
+    /// session file's, found under the Codex home that session's process runs with.
+    fn session_numbers(
+        &mut self,
+        dir: &Path,
+        id: &str,
+        codex: bool,
+    ) -> Option<(Numbers, std::time::SystemTime)> {
+        if !codex {
+            let (mut found, at) = numbers::read_claude(dir, id)?;
+            found.tokens = self.transcript_tokens(found.transcript.clone());
+            return Some((found, at));
+        }
+        let file = match self.codex_files.get(id) {
+            Some(file) => file.clone(),
+            None => {
+                // ponytail: a Codex session whose file isn't there yet is looked for again
+                // every 30 s, each time through every day folder of its Codex home.
+                if (self.codex_missing.get(id))
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+                {
+                    return None;
+                }
+                let sessions = self.codex_sessions.clone()?;
+                let sessions = match crate::status::session_pid_in(dir, id)
+                    .filter(|pid| *pid > 0 && self.ask_processes)
+                {
+                    Some(pid) => numbers::codex_home_of(pid, sessions.parent()?).join("sessions"),
+                    None => sessions,
+                };
+                let Some(file) = numbers::codex_file(&sessions, id) else {
+                    self.codex_missing.insert(id.to_owned(), Instant::now());
+                    return None;
+                };
+                self.codex_files.insert(id.to_owned(), file.clone());
+                file
+            }
+        };
+        let read = self.codex_reads.entry(file.clone()).or_default();
+        // Review: a failed read keeps what was read before.
+        let _ = numbers::read_codex(&file, read);
+        let found = read.numbers.clone();
+        let at = std::fs::metadata(&file).ok()?.modified().ok()?;
+        (found != Numbers::default()).then_some((found, at))
+    }
+    /// v7.7 ticket 162: a tmux agent's own context file (its status line with
+    /// `VIBECONSOLE_AGENT`), when no session's numbers are known.
+    fn agent_context(
+        &mut self,
+        dir: &Path,
+        name: &str,
+    ) -> Option<(Numbers, std::time::SystemTime)> {
+        let context = crate::status::read_context(dir, name)?;
+        let file = crate::status::context_file(dir, name);
+        let at = std::fs::metadata(file).ok()?.modified().ok()?;
+        let tokens = self.transcript_tokens(context.transcript.clone());
+        let found = Numbers {
+            used: context.used,
+            size: context.size,
+            tokens,
+            transcript: context.transcript,
+            ..Numbers::default()
+        };
+        Some((found, at))
+    }
+    /// v7.7 ticket 161: each agent's state change time and busy seconds, at `now` (the status
+    /// refresh calls it; tests pass a clock).
+    pub fn track(&mut self, now: Instant, lights: &Lights) -> Vec<Duration> {
+        let elapsed = now
+            .saturating_duration_since(self.tracked_at)
+            .min(Duration::from_secs(5));
+        self.tracked_at = now;
+        let slot = now.saturating_duration_since(self.started).as_secs() / 450;
+        let states = (self.states.iter().map(|(n, _, s)| (n.clone(), *s)))
+            .chain((lights.sessions.iter()).map(|(f, s, _)| (folder_name(f).to_owned(), *s)))
+            .collect::<Vec<_>>();
+        let mut answered = Vec::new();
+        for (name, state) in states {
+            let since = self.since.entry(name.clone()).or_insert((state, now));
+            if since.0 != state {
+                // v7.7 ticket 164: needs you → anything else is an answer.
+                if since.0.asks() && state != AgentState::StatusUnknown {
+                    answered.push(now.saturating_duration_since(since.1));
+                }
+                *since = (state, now);
+            }
+            if state.is_busy() {
+                let busy = self.busy.entry(name).or_default();
+                match busy.back_mut() {
+                    Some((at, secs)) if *at == slot => *secs += elapsed.as_secs() as u32,
+                    _ => busy.push_back((slot, elapsed.as_secs() as u32)),
+                }
+                while busy.front().is_some_and(|(at, _)| *at + 7 < slot) {
+                    busy.pop_front();
+                }
+            }
+        }
+        answered
+    }
+    /// Settles `states`, read from the agents' own reports just now. `hosted`: Orca
+    /// agents' states by their own hook sessions, whose process still runs.
+    pub fn settle(
+        &mut self,
+        hosted: &[crate::status::Hosted],
+        lights: &Lights,
+        tmux_there: impl Fn(&str) -> Option<bool>,
+    ) {
+        self.report_ages.clear();
+        for i in 0..self.states.len() {
+            let name = &self.states[i].0;
+            let age = crate::status::report_age(name);
+            let unknown = (AgentState::StatusUnknown, None);
+            let (state, old) = match self.heard(i, hosted, &tmux_there) {
+                Heard::State(state) => (state, None),
+                Heard::Old(age) => (AgentState::StatusUnknown, Some(age)),
+                Heard::Nothing if age.is_some_and(|age| age >= self.stale_after) => {
+                    (AgentState::StatusUnknown, age)
+                }
+                // Only Orca knows whether an agent of its that never reported runs.
+                _ if age.is_none() && self.orca_places.contains_key(name) => unknown,
+                _ => (self.states[i].2, None),
+            };
+            if let Some(age) = old {
+                self.report_ages.insert(name.clone(), age);
+            }
+            self.states[i].2 = state;
+        }
+        // Outside sessions: `status::sessions` already settled them.
+        let folders = (lights.sessions.iter())
+            .filter(|(_, state, _)| *state == AgentState::StatusUnknown)
+            .map(|(folder, ..)| folder.clone())
+            .collect::<Vec<_>>();
+        for folder in folders {
+            let ids = self.folder_ids.get(&folder).into_iter().flatten();
+            let age = (ids.filter_map(|(id, _)| crate::status::session_said(id)))
+                .map(|(_, age)| age)
+                .min()
+                .or_else(crate::status::orca_status_age);
+            if let Some(age) = age {
+                self.report_ages.insert(folder, age);
+            }
+        }
+    }
+    fn heard(
+        &self,
+        agent: usize,
+        hosted: &[crate::status::Hosted],
+        tmux_there: impl Fn(&str) -> Option<bool>,
+    ) -> Heard {
+        use mappings::Host;
+        let name = &self.states[agent].0;
+        match self.places.get(agent).map_or(Host::Tmux, |p| p.0) {
+            Host::Orca => match self.orca_places.get(name) {
+                Some(OrcaPlace::NotRunning) => Heard::State(AgentState::NotRunning),
+                Some(OrcaPlace::OtherFolder(_)) => Heard::State(AgentState::OtherFolder),
+                Some(OrcaPlace::Ended) => Heard::State(AgentState::SessionEnded),
+                Some(OrcaPlace::Live(live, _)) if live.state != AgentState::StatusUnknown => {
+                    Heard::State(live.state)
+                }
+                place => match hosted.iter().find(|(n, ..)| n == name) {
+                    // Too old for itself; Orca having it there still makes it count.
+                    Some((_, AgentState::StatusUnknown, id)) => {
+                        match (crate::status::session_said(id), place) {
+                            (Some((state, _)), Some(OrcaPlace::Live(..))) => Heard::State(state),
+                            (Some((_, age)), _) => Heard::Old(age),
+                            (None, _) => Heard::Nothing,
+                        }
+                    }
+                    Some((_, state, _)) => Heard::State(*state),
+                    None if matches!(place, Some(OrcaPlace::Live(..))) => Heard::There,
+                    None => Heard::Nothing,
+                },
+            },
+            Host::Tmux => match tmux_there(name) {
+                Some(true) => Heard::There,
+                Some(false) => Heard::Nothing,
+                None => Heard::NotAsked,
+            },
+            // A fresh report of ours wins over herdr's word, as for folders.
+            Host::Herdr => match crate::status::herdr_state(name) {
+                None => Heard::Nothing,
+                Some(AgentState::StatusUnknown) => Heard::There,
+                Some(_)
+                    if crate::status::report_age(name).is_some_and(|a| a < self.stale_after) =>
+                {
+                    Heard::There
+                }
+                Some(state) => Heard::State(state),
+            },
+            // Not running is already its state (`agent_state`).
+            Host::AppServer => match crate::app_server::running(name) {
+                Some(_) => Heard::There,
+                None => Heard::NotAsked,
+            },
+        }
+    }
+    /// ` · WORKING`-style words for a page: the state, and an old report's age.
+    pub fn state_text(&self, name: &str, state: AgentState) -> String {
+        match self.report_ages.get(name) {
+            Some(age) => format!("{}, last report {}", state.label(), age_text(*age)),
+            None => state.label().into(),
+        }
+    }
+}
+
+/// One row of the Live Agents pane (v7.7 ticket 151). `host` is None for a session found by
+/// Status light sources: VibeConsole can't go to it.
+#[derive(Clone, Debug)]
+pub struct AgentRow {
+    pub name: String,
+    pub project: String,
+    pub folder: Option<String>,
+    pub workspace: Option<String>,
+    pub window: String,
+    pub state: AgentState,
+    pub host: Option<mappings::Host>,
+    /// v7.7 ticket 161: how long it has waited for you (needs input, decision, finished).
+    pub wait: Option<Duration>,
+    /// v7.7 ticket 161: how busy it was in each 7½ minutes of the last hour (▁▃▅█).
+    pub hour: String,
+    /// v7.7 ticket 162: percent of the context used, tokens so far; `None`
+    /// for an agent that doesn't report them. v9 ticket 03: all its session's numbers, and
+    /// how old they are.
+    pub context: Option<(Numbers, Duration)>,
+    /// v9 ticket 03: how long it has been in its state.
+    pub in_state: Option<Duration>,
+}
+/// v9 ticket 03: `Opus 4.6 · $1.24 · 3 min ago`: the model, the cost so far, the numbers' age.
+pub fn numbers_text(numbers: &Numbers, age: Duration) -> String {
+    format!(
+        "{} · {} · {}",
+        numbers.model.as_deref().unwrap_or("—"),
+        numbers.cost.map_or("—".into(), |c| format!("${c:.2}")),
+        age_text(age)
+    )
+}
+/// v9 ticket 03: how old numbers are, in whole minutes (an idle screen redraws at most once
+/// a minute): `under a minute ago`, `3 min ago`, `2 h ago`.
+pub fn age_text(age: Duration) -> String {
+    if age < Duration::from_secs(60) {
+        return "under a minute ago".into();
+    }
+    format!("{} ago", wait_text(Some(age), false).trim_start())
+}
+/// v9 ticket 03: a reset time: `18:30` within a day, else `Fri 09:00`.
+pub fn reset_text(resets: u64, now: u64) -> String {
+    if resets <= now + 24 * 3600 {
+        return clock(resets);
+    }
+    let day = local(resets).map_or("", |at| {
+        ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][at.weekday]
+    });
+    format!("{day} {}", clock(resets))
+}
+/// v9 ticket 03: each account's limits once, from its newest report: `Claude · 5h 58% left,
+/// resets 18:30 · week 80% left, resets Fri 09:00 · 3 min ago`. A window past its reset is
+/// left out (what is left then isn't known); an account with none left says nothing.
+pub fn account_lines(
+    reports: &BTreeMap<String, (Numbers, std::time::SystemTime)>,
+    now: std::time::SystemTime,
+) -> Vec<String> {
+    let mut newest: BTreeMap<&str, (&Numbers, std::time::SystemTime)> = BTreeMap::new();
+    for (numbers, at) in reports.values() {
+        let Some(account) = numbers.account.as_deref() else {
+            continue;
+        };
+        if numbers.limits.is_empty() || newest.get(account).is_some_and(|(_, seen)| seen >= at) {
+            continue;
+        }
+        newest.insert(account, (numbers, *at));
+    }
+    let secs = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let codex_accounts = newest.keys().filter(|a| a.starts_with("codex")).count();
+    (newest.iter())
+        .filter_map(|(account, (numbers, at))| {
+            let label = match account.split_once(':') {
+                Some(("claude", dir)) if dir.ends_with("/.claude") => "Claude".to_owned(),
+                Some(("claude", dir)) => format!("Claude ({})", folder_name(dir)),
+                Some(("codex", home)) if codex_accounts > 1 && home.starts_with('/') => {
+                    format!("Codex ({})", folder_name(home))
+                }
+                Some(("codex", id)) if codex_accounts > 1 => {
+                    let tail: String = id
+                        .chars()
+                        .rev()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    format!("Codex …{tail}")
+                }
+                _ if account.starts_with("codex") => "Codex".to_owned(),
+                _ => return None,
+            };
+            let windows = (numbers.limits.iter())
+                .filter(|l| l.resets > secs)
+                .map(|l| {
+                    format!(
+                        "{} {}% left, resets {}",
+                        l.name,
+                        100 - l.used.min(100),
+                        reset_text(l.resets, secs)
+                    )
+                })
+                .collect::<Vec<_>>();
+            let age = now.duration_since(*at).unwrap_or_default();
+            (!windows.is_empty())
+                .then(|| format!("{label} · {} · {}", windows.join(" · "), age_text(age)))
+        })
+        .collect()
+}
+/// v7.7 ticket 162: `▰▰▰▱▱ 62%`, or `—`.
+pub fn context_text(used: Option<u8>) -> String {
+    match used {
+        Some(p) => {
+            let filled = usize::from(p.min(100) + 10) / 20;
+            format!("{}{} {p}%", "▰".repeat(filled), "▱".repeat(5 - filled))
+        }
+        None => "—".into(),
+    }
+}
+/// v7.7 ticket 162: `1.4M`, `240k`, `950`, or `—`.
+pub fn tokens_text(tokens: Option<u64>) -> String {
+    match tokens {
+        Some(t) if t >= 1_000_000 => format!("{:.1}M", t as f64 / 1e6),
+        Some(t) if t >= 1_000 => format!("{}k", t / 1000),
+        Some(t) => t.to_string(),
+        None => "—".into(),
+    }
+}
+/// v7.7 ticket 161: a wait as `40s`, `4m`, `1h` (short) or `40 s`, `4 min`, `1 h`.
+pub fn wait_text(wait: Option<Duration>, short: bool) -> String {
+    let Some(wait) = wait else {
+        return String::new();
+    };
+    let secs = wait.as_secs();
+    let (n, unit) = match secs {
+        0..60 => (secs, if short { "s" } else { " s" }),
+        60..3600 => (secs / 60, if short { "m" } else { " min" }),
+        _ => (secs / 3600, if short { "h" } else { " h" }),
+    };
+    format!(" {n}{unit}")
+}
+impl AgentRow {
+    /// The folder with the home folder as `~`, or `—` (a herdr agent without one).
+    pub fn place(&self) -> String {
+        let Some(folder) = self.folder.as_ref().or(self.workspace.as_ref()) else {
+            return "—".into();
+        };
+        match std::env::var("HOME") {
+            Ok(home)
+                if !home.is_empty()
+                    && folder
+                        .strip_prefix(&home)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) =>
+            {
+                format!("~{}", &folder[home.len()..])
+            }
+            _ => folder.clone(),
+        }
+    }
+    pub fn place_suffix(&self) -> &'static str {
+        if self.folder.is_none() && self.workspace.is_some() {
+            " (workspace)"
+        } else {
+            ""
+        }
+    }
+}
+/// v7.9 ticket 02: an agent's own state file. Only a tmux agent's hooks write it, so only
+/// there does no file mean not running; Orca and herdr places decide the rest.
+pub fn agent_state(agent: &mappings::Agent) -> AgentState {
+    // v7.9 ticket 149: an app-server agent runs only while this process holds its server;
+    // while a start or prompt is under way, what its turns last reported (no file: not-running).
+    if agent.host.backend().threads {
+        match crate::app_server::running(&agent.name) {
+            Some(false) => return AgentState::NotRunning,
+            None => return crate::status::read(&agent.name),
+            Some(true) => {}
+        }
+    }
+    match crate::status::read(&agent.name) {
+        AgentState::NotRunning if !agent.host.backend().windows => AgentState::Idle,
+        state => state,
+    }
+}
+pub fn folder_name(folder: &str) -> &str {
+    folder.rsplit('/').find(|p| !p.is_empty()).unwrap_or(folder)
+}
+/// A folder's project: the name of the nearest folder above it holding `.git` (a folder, or
+/// a file in a worktree), else the folder's own name. No git process is started.
+pub fn project_of(folder: &str) -> String {
+    let path = Path::new(folder);
+    path.ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .and_then(|dir| dir.file_name())
+        .map_or_else(
+            || folder_name(folder).into(),
+            |n| n.to_string_lossy().into(),
+        )
+}
+
+pub enum OrcaPlace {
+    Live(crate::status::OrcaSession, Option<String>),
+    NotRunning,
+    /// v7.8 ticket 70: live panes of its kind, all outside its folder (their workspaces).
+    OtherFolder(Vec<String>),
+    /// v7.8 ticket 71: more than one live pane matched (their workspaces); never a guess.
+    Several(Vec<String>),
+    /// v9 ticket 102: the session chosen for it isn't live; no other is taken.
+    Ended,
+    /// Orca didn't answer, or the agent's folder is invalid.
+    Unknown,
+}
+
+impl OrcaPlace {
+    pub fn live(&self) -> Option<(&crate::status::OrcaSession, Option<&String>)> {
+        match self {
+            Self::Live(session, cwd) => Some((session, cwd.as_ref())),
+            _ => None,
+        }
+    }
+}
+
+/// Resolve an Orca entry by agent kind and, if set explicitly, workspace.
+pub fn orca_places(
+    config: &mappings::Config,
+    live: Option<&[crate::status::OrcaSession]>,
+    hooks: &[crate::status::Session],
+) -> BTreeMap<String, OrcaPlace> {
+    config
+        .agents
+        .iter()
+        .filter(|a| a.host.backend().workspaces)
+        .map(|agent| (agent.name.clone(), orca_place(config, agent, live, hooks)))
+        .collect()
+}
+
+fn orca_place(
+    config: &mappings::Config,
+    agent: &mappings::Agent,
+    live: Option<&[crate::status::OrcaSession]>,
+    hooks: &[crate::status::Session],
+) -> OrcaPlace {
+    let folder = agent
+        .dir
+        .as_ref()
+        .map(|_| config.agent_directory(agent))
+        .transpose();
+    let (Some(live), Ok(folder)) = (live, folder) else {
+        return OrcaPlace::Unknown;
+    };
+    let chosen =
+        (agent.session.as_deref()).map(|id| crate::status::orca_session(live, &agent.launch, id));
+    let named = match chosen {
+        None => None,
+        Some(Ok(Some(named))) => Some(named),
+        Some(Ok(None)) => return OrcaPlace::Ended,
+        Some(Err(_)) => return OrcaPlace::Unknown,
+    };
+    let mut panes = live.iter().filter(|pane| {
+        if let Some(named) = named {
+            return pane.pane == named.pane;
+        }
+        pane.kind == agent.launch
+            && folder
+                .as_ref()
+                .and_then(Option::as_deref)
+                // v7.8 ticket 69: the folder or any folder inside it, by path component.
+                .is_none_or(|f| Path::new(&pane.workspace).starts_with(f))
+    });
+    let Some(pane) = panes.next() else {
+        // No folder matches every pane, so this is non-empty only for an agent with a folder.
+        let elsewhere = live
+            .iter()
+            .filter(|pane| pane.kind == agent.launch)
+            .map(|pane| pane.workspace.clone())
+            .collect::<Vec<_>>();
+        return if elsewhere.is_empty() {
+            OrcaPlace::NotRunning
+        } else {
+            OrcaPlace::OtherFolder(elsewhere)
+        };
+    };
+    let others = panes.map(|p| p.workspace.clone()).collect::<Vec<_>>();
+    if !others.is_empty() {
+        return OrcaPlace::Several([vec![pane.workspace.clone()], others].concat());
+    }
+    let mut folders = hooks.iter().filter_map(|hook| {
+        (hook.pane.as_deref() == Some(&pane.pane)
+            && hook.kind == pane.kind
+            && Path::new(&hook.cwd).is_absolute()
+            && !hook.cwd.chars().any(char::is_control))
+        .then_some(&hook.cwd)
+    });
+    let cwd = folders
+        .next()
+        .filter(|first| folders.all(|f| f == *first))
+        .cloned();
+    OrcaPlace::Live(pane.clone(), cwd)
+}
+
+/// The controller loop uses the latest result while Orca runs off-thread.
+pub fn orca_snapshot() -> Option<Vec<crate::status::OrcaSession>> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<(Option<Instant>, OrcaKnown)> = Mutex::new((
+        None,
+        OrcaKnown {
+            live: None,
+            missed: false,
+        },
+    ));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache
+        .0
+        .is_none_or(|last| last.elapsed() >= Duration::from_secs(4))
+    {
+        cache.0 = Some(Instant::now());
+        std::thread::spawn(|| {
+            let sessions = orca_live();
+            let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache.1.answered(sessions);
+        });
+    }
+    cache.1.live.clone()
+}
+/// v9 ticket 102: what Orca last said is live. One missed answer keeps it, so a slow moment
+/// doesn't put a waiting agent's light out and alert again; the second says nothing is known.
+#[derive(Default)]
+struct OrcaKnown {
+    live: Option<Vec<crate::status::OrcaSession>>,
+    missed: bool,
+}
+impl OrcaKnown {
+    fn answered(&mut self, answer: Option<Vec<crate::status::OrcaSession>>) {
+        let missed = answer.is_none();
+        if !missed || self.missed {
+            self.live = answer;
+        }
+        self.missed = missed;
+    }
+}
+
+/// Orca's live agent panes, or None when its CLI is missing, slow, fails or answers
+/// something invalid. Blocks up to 3 s.
+pub fn orca_live() -> Option<Vec<crate::status::OrcaSession>> {
+    let program = crate::actions::orca_program().ok()?;
+    let output = crate::program("timeout")
+        .args(["--kill-after=1", "2", &program, "worktree", "ps", "--json"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    crate::status::orca_live_sessions(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// `HH:MM` local time for seconds since 1970 (v7.7 ticket 163).
+pub fn clock(secs: u64) -> String {
+    local(secs).map_or("unknown".into(), |at| {
+        format!("{:02}:{:02}", at.hour, at.minute)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// v9 ticket 102: one missed answer from Orca keeps what was known, so a waiting agent's light
+    /// doesn't go out and alert again; a second says nothing is known.
+    #[test]
+    fn one_missed_answer_from_orca_changes_nothing() {
+        let live = Some(Vec::new());
+        let mut known = OrcaKnown::default();
+        let mut after = |answer: Option<Vec<crate::status::OrcaSession>>| {
+            known.answered(answer);
+            known.live.is_some()
+        };
+        assert!(!after(None));
+        assert!(after(live.clone()));
+        assert!(after(None));
+        assert!(after(live));
+        assert!(after(None));
+        assert!(!after(None));
+    }
+}
