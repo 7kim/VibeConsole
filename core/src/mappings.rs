@@ -3641,12 +3641,77 @@ pub struct HostFacts {
     pub named: bool,
     /// Its agents are threads VibeConsole sends turns to; a prompt is always submitted.
     pub threads: bool,
-    /// Dictated text and the Coding pack's prompts reach its agents.
-    pub takes_text: bool,
-    /// Answer mode reaches its agents.
-    pub answers: bool,
+    /// v9 ticket 19: what VibeConsole can't do with its agents, each with why; it can do the
+    /// rest of [`Ability::ALL`].
+    pub cannot: &'static [(Ability, &'static str)],
 }
+/// v9 ticket 19: what VibeConsole may do with an agent, where its host allows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ability {
+    Start,
+    Send,
+    SendWithoutEnter,
+    /// Takes dictated words, not only saved prompts.
+    Dictate,
+    /// Answer mode reaches it: the controller's keys go to its own pane.
+    Answer,
+    Read,
+    GoTo,
+    Close,
+    /// The host itself says what the agent does.
+    Status,
+}
+impl Ability {
+    pub const ALL: [Self; 9] = [
+        Self::Start,
+        Self::Send,
+        Self::SendWithoutEnter,
+        Self::Dictate,
+        Self::Answer,
+        Self::Read,
+        Self::GoTo,
+        Self::Close,
+        Self::Status,
+    ];
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Send => "send a prompt",
+            Self::SendWithoutEnter => "send without Enter",
+            Self::Dictate => "dictate to it",
+            Self::Answer => "answer from the controller",
+            Self::Read => "read its reply",
+            Self::GoTo => "go to it",
+            Self::Close => "close",
+            Self::Status => "state from the host",
+        }
+    }
+}
+/// Built for no host yet (v9 tickets 20 to 24).
+const NOT_YET: &str = "VibeConsole can't do this yet";
 impl Host {
+    /// Why `ability` is unavailable on this host; None when it works.
+    pub fn cannot(self, ability: Ability) -> Option<&'static str> {
+        (self.backend().cannot.iter())
+            .find(|(a, _)| *a == ability)
+            .map(|(_, why)| *why)
+    }
+    /// What works with its agents and what doesn't, with why, in two lines.
+    pub fn abilities(self) -> String {
+        let (can, cannot): (Vec<_>, Vec<_>) =
+            (Ability::ALL.into_iter()).partition(|a| self.cannot(*a).is_none());
+        let can = can.into_iter().map(Ability::text).collect::<Vec<_>>();
+        let cannot = (cannot.into_iter())
+            .filter_map(|a| Some(format!("{} ({})", a.text(), self.cannot(a)?)))
+            .collect::<Vec<_>>();
+        format!(
+            "Works on {}: {}\nUnavailable: {}",
+            self.text(),
+            can.join(", "),
+            cannot.join(", ")
+        )
+    }
+
     pub const ALL: [Self; 4] = [Self::Tmux, Self::Orca, Self::Herdr, Self::AppServer];
     /// The one place that tells hosts apart by name for what they are.
     pub const fn backend(self) -> &'static HostFacts {
@@ -3656,31 +3721,55 @@ impl Host {
             workspaces: false,
             named: false,
             threads: false,
-            takes_text: true,
-            answers: false,
+            cannot: &[(Ability::Read, NOT_YET), (Ability::Close, NOT_YET)],
         };
         match self {
             Self::Tmux => &HostFacts {
                 text: "tmux",
                 windows: true,
-                answers: true,
+                cannot: &[
+                    (Ability::Read, NOT_YET),
+                    (Ability::Close, NOT_YET),
+                    (
+                        Ability::Status,
+                        "tmux passes no status signal on; the agent's hooks report instead",
+                    ),
+                ],
                 ..NONE
             },
             Self::Orca => &HostFacts {
                 text: "orca",
                 workspaces: true,
-                answers: true,
                 ..NONE
             },
             Self::Herdr => &HostFacts {
                 text: "herdr",
                 named: true,
-                takes_text: false,
+                cannot: &[
+                    (Ability::Start, "start it in herdr"),
+                    (Ability::Dictate, "herdr takes only saved prompts"),
+                    (Ability::Answer, "answer in herdr"),
+                    (
+                        Ability::SendWithoutEnter,
+                        "herdr always submits a prompt; turn Enter on for this prompt",
+                    ),
+                    (Ability::Read, NOT_YET),
+                    (Ability::Close, NOT_YET),
+                ],
                 ..NONE
             },
             Self::AppServer => &HostFacts {
                 text: "app-server",
                 threads: true,
+                cannot: &[
+                    (Ability::Answer, "answer in Codex's own terminal"),
+                    (
+                        Ability::SendWithoutEnter,
+                        "app-server always submits a prompt; turn Enter on for this prompt",
+                    ),
+                    (Ability::Read, NOT_YET),
+                    (Ability::Close, NOT_YET),
+                ],
                 ..NONE
             },
         }

@@ -1238,6 +1238,7 @@ impl Pages {
                         hour: String::new(),
                         context: None,
                         in_state: None,
+                        said: None,
                     }
                     .place();
                     rows.push(one(
@@ -1936,13 +1937,16 @@ impl Pages {
             }
             let open = row.host.is_some().then_some(Open::Agent(number));
             let mark = if open.is_some() { "" } else { "  " };
-            let line = format!(
+            let mut line = format!(
                 "{mark}● {}   {}   {}{}",
                 row.name,
                 row.project,
                 row.state.label(),
                 wait_text(row.wait, false)
             );
+            if let Some(reason) = row.said.as_ref().and_then(|said| said.reason.as_ref()) {
+                line += &format!("   {reason}");
+            }
             entries.push(Row::from((vec![line], open)));
         }
         if entries.is_empty() {
@@ -2016,6 +2020,13 @@ impl Pages {
                     Some((numbers, age)) => numbers_text(numbers, *age),
                     None => "Model — · cost —".into(),
                 });
+                // v9 ticket 19: who said its state, and why.
+                if let Some(said) = &row.said {
+                    lines.extend(crate::screen::wrap(
+                        &format!("State {}", said.text()),
+                        width.saturating_sub(4),
+                    ));
+                }
                 agents.push(Row {
                     lines,
                     open,
@@ -2102,10 +2113,14 @@ impl Pages {
                 // v9 ticket 03: its model, cost and the numbers' age, under it (review: an
                 // entry of its own, so the row's selection mark stays on the row, and always
                 // there, so a refresh never moves the selection).
-                let numbers = match &row.context {
+                let mut numbers = match &row.context {
                     Some((numbers, age)) => numbers_text(numbers, *age),
                     None => "Model — · cost —".into(),
                 };
+                // v9 ticket 19: and who said its state, and why.
+                if let Some(said) = &row.said {
+                    numbers += &format!(" · {}", said.text());
+                }
                 agents.push(one(fit(&format!("    {numbers}"), width), None));
             }
         }

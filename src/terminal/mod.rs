@@ -2,6 +2,7 @@ mod change_input;
 mod crash;
 mod dictation;
 mod history;
+mod needs_me;
 mod passwords;
 mod practice;
 mod prompts;
@@ -696,6 +697,8 @@ struct StatusProbe {
 
 struct Terminal {
     context: mappings::Context,
+    /// v9 ticket 19: the waiting agent Answer last tried, and when: the next press goes on.
+    needs_me: Option<(String, Instant)>,
     /// v7.9 ticket 36: Answer the waiting agent's answer mode, while it lasts.
     answer: Option<Answering>,
     /// Another MIDI device by name (v7 ticket 06); None is the Akai. It never gets
@@ -2191,6 +2194,7 @@ impl Terminal {
             pad_key: false,
             terminal_focus: None,
             leave_hold: None,
+            needs_me: None,
             answer: None,
             profile: None,
             follow_apps: false,
@@ -6981,87 +6985,6 @@ impl Terminal {
             self.pointer = None;
         }
     }
-    /// v7.9 ticket 36: the tmux agents waiting on the user, a decision before input, the
-    /// longest wait first.
-    fn waiting_agents(&self) -> Vec<(String, String, AgentState, mappings::Host)> {
-        let now = Instant::now();
-        let mut waiting = self
-            .agents
-            .states
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (name, window, state))| {
-                let host = self
-                    .agents
-                    .places
-                    .get(i)
-                    .map_or(mappings::Host::Tmux, |p| p.0);
-                (state.asks() && host.backend().answers)
-                    .then(|| (name.clone(), window.clone(), *state, host))
-            })
-            .collect::<Vec<_>>();
-        waiting.sort_by_key(|(name, _, state, _)| {
-            let since = (self.agents.since.get(name))
-                .filter(|(s, _)| s == state)
-                .map_or(now, |(_, at)| *at);
-            (*state != AgentState::NeedsDecision, since)
-        });
-        waiting
-    }
-
-    /// v7.9 ticket 263: the agents waiting where answer mode can't reach them, by host, e.g.
-    /// "answering is unavailable on herdr (a, b) and app-server (c)"; None when none waits.
-    fn waiting_elsewhere(&self) -> Option<String> {
-        let elsewhere = mappings::Host::ALL
-            .into_iter()
-            .filter(|h| !h.backend().answers);
-        let hosts = elsewhere.map(|host| {
-            let names = (self.agents.states.iter().zip(&self.agents.places))
-                .filter(|((_, _, state), (h, _))| *h == host && state.asks())
-                .map(|((name, ..), _)| name.as_str())
-                .collect::<Vec<_>>();
-            (!names.is_empty()).then(|| format!("{} ({})", host.text(), names.join(", ")))
-        });
-        let hosts = hosts.flatten().collect::<Vec<_>>();
-        (!hosts.is_empty()).then(|| format!("answering is unavailable on {}", hosts.join(" and ")))
-    }
-    /// v7.9 ticket 36: Answer the waiting agent: the one that needs the user most, or while
-    /// answering, the next one waiting.
-    fn answer_next(&mut self) -> Result<()> {
-        let waiting = self.waiting_agents();
-        let now = self.answer.as_ref().map(|a| a.agent.clone());
-        let at = now
-            .as_ref()
-            .and_then(|now| waiting.iter().position(|(name, ..)| name == now));
-        let next = match at {
-            Some(at) if waiting.len() == 1 => {
-                self.notice = format!(
-                    "No other agent is waiting; still answering {}",
-                    waiting[at].0
-                );
-                return Ok(());
-            }
-            Some(at) => waiting[(at + 1) % waiting.len()].clone(),
-            None => match waiting.into_iter().next() {
-                Some(first) => first,
-                None => {
-                    self.notice = self.waiting_elsewhere().map_or_else(
-                        || "No agent is waiting".into(),
-                        |elsewhere| format!("No tmux or Orca agent is waiting; {elsewhere}"),
-                    );
-                    return Ok(());
-                }
-            },
-        };
-        // v9 ticket 116: it needs the worker to show session `vibe`; refused before it half
-        // starts.
-        if next.3 == mappings::Host::Tmux && self.actions.flow_reopening() && !self.tmux_attached()
-        {
-            return self.no_flow_reopening();
-        }
-        self.answer_agent(next)?;
-        Ok(())
-    }
     /// Switch by exact terminal address, then enter the answer layer.
     fn answer_agent(
         &mut self,
@@ -7293,7 +7216,8 @@ impl Terminal {
         let waits = (self.agents.states.iter())
             .any(|(name, _, state)| *name == answer.agent && state.asks());
         if !waits {
-            let waiting = self.waiting_agents();
+            let mut waiting = self.waiting_agents();
+            waiting.retain(|(.., host)| host.cannot(mappings::Ability::Answer).is_none());
             let none = waiting.is_empty();
             for next in waiting {
                 if self.answer_agent(next)? {
@@ -11520,7 +11444,11 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
         }
         let session = rows.len();
         rows.push("Back".into());
-        let picked = choose(ui, "Agent", &rows)?;
+        // v9 ticket 19: what works with it, and what doesn't, with why.
+        let title = (existing.as_ref()).map_or("Agent".into(), |a| {
+            format!("Agent {}\n{}", a.name, a.host.abilities())
+        });
+        let picked = choose(ui, &title, &rows)?;
         if session == 3 && picked == Some(2) {
             return choose_orca_session(ui, path, index, true);
         }
@@ -13092,7 +13020,7 @@ fn starter_packs(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let mut agent = String::new();
     if pack == 4 {
         let agents = (config.agents.iter())
-            .filter(|a| a.host.backend().takes_text)
+            .filter(|a| a.host.cannot(mappings::Ability::Dictate).is_none())
             .map(|a| a.name.clone())
             .collect::<Vec<_>>();
         if agents.is_empty() {
@@ -21013,7 +20941,7 @@ fn assignment_action(
                 let agents: Vec<_> = config
                     .agents
                     .into_iter()
-                    .filter(|a| a.host.backend().takes_text)
+                    .filter(|a| a.host.cannot(mappings::Ability::Dictate).is_none())
                     .map(|a| a.name)
                     .collect();
                 if agents.is_empty() {

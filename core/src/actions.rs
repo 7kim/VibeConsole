@@ -2975,13 +2975,21 @@ fn start_turn(cancelled: &dyn Fn() -> bool) -> Result<std::sync::MutexGuard<'sta
     }
 }
 /// Make sure the agent runs in its host and say where to send to.
-fn reach_agent(agent_name: &str, cancelled: &dyn Fn() -> bool) -> Result<Reached> {
+/// `to`: what for; a host that can't do that refuses here, before anything starts.
+fn reach_agent(
+    agent_name: &str,
+    to: crate::mappings::Ability,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Reached> {
     let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
     let agent = config
         .agents
         .iter()
         .find(|a| a.name == agent_name)
         .ok_or("target agent was removed; edit this mapping")?;
+    if let Some(why) = agent.host.cannot(to) {
+        return Err(format!("send prompt: {why}").into());
+    }
     match agent.host {
         crate::mappings::Host::Tmux => {
             let mut turn = Some(start_turn(cancelled)?);
@@ -3409,7 +3417,11 @@ fn deliver_prompt(
     if cancelled() {
         return Err("prompt cancelled".into());
     }
-    let (window, id) = match reach_agent(agent_name, cancelled)? {
+    let to = match enter {
+        true => crate::mappings::Ability::Send,
+        false => crate::mappings::Ability::SendWithoutEnter,
+    };
+    let (window, id) = match reach_agent(agent_name, to, cancelled)? {
         Reached::Tmux(window, id, _) => (window, id),
         Reached::Orca(handle) => {
             let text = hosted_text(std::str::from_utf8(text)?, enter)?;
@@ -3428,20 +3440,12 @@ fn deliver_prompt(
             if path.is_none() {
                 return Err("dictation is unavailable on herdr".into());
             }
-            if !enter {
-                return Err("herdr always submits a prompt; turn Enter on for this prompt".into());
-            }
             let text = hosted_text(std::str::from_utf8(text)?, true)?;
             herdr_prompt(&name, &text, |args| command("herdr", args, &cancelled))?;
             return Ok(format!("sent to {agent_name} in herdr"));
         }
         // v7.9 ticket 142: the prompt is a turn on the agent's thread.
         Reached::AppServer(..) => {
-            if !enter {
-                return Err(
-                    "send prompt: app-server always submits a prompt; turn Enter on for this prompt".into(),
-                );
-            }
             let text = hosted_text(std::str::from_utf8(text)?, true)?;
             if cancelled() {
                 return Err("prompt cancelled".into());
@@ -4050,7 +4054,7 @@ fn perform(
             // v7.9 ticket 04: each Ensure agent step says what it did, in the result.
             let mut ensured = Vec::new();
             run_sequence(steps, cancelled, |step| match step {
-                Step::Agent(name) => reach_agent(name, cancelled)
+                Step::Agent(name) => reach_agent(name, crate::mappings::Ability::Send, cancelled)
                     .map(|reached| ensured.push(ensure_report(name, &reached))),
                 Step::Wait(ms) => wait(Duration::from_millis(u64::from(*ms)), cancelled),
                 Step::Keys(keys) => tap(keys
@@ -4367,7 +4371,7 @@ pub const ACTION_FORMS: [(&str, &str); 30] = [
     ),
     (
         "answer",
-        "Answer the waiting agent: the Xbox controller answers the tmux agent that needs you most (arrows, A Enter, B Escape, X Shift+Tab, Y next), in its window only",
+        "Answer the waiting agent: the Xbox controller answers the tmux or Orca agent that needs you most (arrows, A Enter, B Escape, X Shift+Tab, Y next), in its window only; pressed again it goes on to the next, and one on herdr or the app server is opened there",
     ),
     (
         "open-vibeconsole",

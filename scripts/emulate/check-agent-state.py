@@ -9,6 +9,8 @@ Checks, in drive.py's sandbox (--emulated, bwrap; herdr and Orca are recorded, n
 herdr agent whose report is 4 minutes old (the limit set to 2), and that herdr does not list, reads
 STATUS UNKNOWN on 1 Live and 3 Agents, with the age on 3 Agents; a new report counts at once, and
 with none, herdr's own word does.
+An Orca agent's status signal (v9 ticket 19) shows its state, who said it and why under its row; an
+older one changes nothing.
 Then a pad sends a prompt to an Orca agent: the notice says "turn started" only when Orca's receipt
 does, and "turn start not confirmed" when it doesn't.
 """
@@ -81,6 +83,19 @@ def main():
             until(d, "1", "NEEDS INPUT")
         else:
             print("skipped: herdr's own state (herdr isn't installed)")
+        ask = next(c for c in map(json.loads, d.recorded("tools.log")) if c[-3:] == ["worktree", "ps", "--json"])
+        for age, word, why in [(5, "DECISION", "from its status signal: asks permission: Apply 3 to add?"),
+                               (90, "WORKING", "from Orca")]:
+            now = int(time.time() * 1000)
+            one = {"agentType": "claude", "paneKey": "tab1:pane1", "hasLivePty": True, "state": "working",
+                   "updatedAt": now - 30_000, "programStatus": {"state": "blocked", "kind": "permission",
+                   "message": "Apply 3 to add?", "observedAt": now - age * 1000}}
+            live = {"ok": True, "result": {"hostScope": {"hostIds": ["local"]}, "worktrees": [
+                {"hostId": "local", "path": "/srv/app", "repo": "app", "agents": [one]}]}}
+            (d.run.dir / "answers.tsv").write_text(f"{json.dumps(ask)}\t{json.dumps(live)}\n")
+            until(d, "1", word, "orc")
+            d.wait(why, 8)
+            print(f"ok: under it: {why}")
         prompts = d.run.dir / ".config/vibeconsole/prompts"
         prompts.mkdir(exist_ok=True)
         (prompts / "hello").write_text("Say hello\n")

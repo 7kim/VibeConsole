@@ -65,6 +65,7 @@ fn live_the_agents_page_and_the_lights_say_the_same_of_an_orca_agent() {
         id: None,
         title: None,
         updated: None,
+        signal: None,
     };
     for (place, state) in [
         (OrcaPlace::NotRunning, NotRunning),
@@ -204,6 +205,185 @@ fn the_limit_is_set_beside_the_light_patterns() {
     assert_eq!(
         mappings::load_config(&path).unwrap().stale_after_minutes,
         32
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 19: the newest of Orca's word, the agent's status signal and its own hook counts, and
+/// its row says who said it and why. A late old report never replaces a newer one.
+#[test]
+fn the_newest_report_wins_and_the_row_says_who_said_it() {
+    use crate::status::{OrcaSession, Report, Source};
+    let (dir, mut ui) = with_agents("newest", &[("newest-orca", Lives::Orca)]);
+    ui.refresh_agent_states();
+    let ago = |seconds| std::time::SystemTime::now() - Duration::from_secs(seconds);
+    let ms = |at: std::time::SystemTime| {
+        let since = at.duration_since(std::time::UNIX_EPOCH).unwrap();
+        u64::try_from(since.as_millis()).unwrap()
+    };
+    let file = crate::status::state_dir().unwrap().join("session-newest-1");
+    let mut look = |orca: (AgentState, u64), signal: Option<(AgentState, u64)>, hook: u64| {
+        std::fs::write(&file, "needs-input\t0\tclaude\t/work/app\tnewest:leaf\n").unwrap();
+        (std::fs::File::options().append(true).open(&file))
+            .and_then(|f| f.set_modified(ago(hook)))
+            .unwrap();
+        let session = OrcaSession {
+            kind: "claude".into(),
+            workspace: "/work/app".into(),
+            project: "app".into(),
+            pane: "newest:leaf".into(),
+            state: orca.0,
+            id: None,
+            title: None,
+            updated: Some(ms(ago(orca.1))),
+            signal: signal.map(|(state, at)| Report {
+                state,
+                reason: Some("asks permission: Apply?".into()),
+                at: ago(at),
+                from: Source::Signal,
+            }),
+        };
+        (ui.agents.orca_places).insert("newest-orca".into(), OrcaPlace::Live(session, None));
+        ui.agents
+            .settle(&[], &ui.lights, |name| ui.refresh.tmux_there(name));
+        let live = live_text(&ui).join("\n");
+        let row = ui.agent_rows().remove(0);
+        let said = row.said.unwrap().text();
+        assert!(live.contains(&said), "{said}: {live}");
+        (row.state, said)
+    };
+    let from = |state, said: &str| (state, said.to_owned());
+    let decision = AgentState::NeedsDecision;
+    // Orca's newer word wins over the hook, and a late old hook changes nothing.
+    assert_eq!(look((Thinking, 5), None, 60), from(Thinking, "from Orca"));
+    assert_eq!(
+        look((Thinking, 60), None, 5),
+        from(NeedsInput, "from its hook")
+    );
+    // The signal, when it is the newest; an old one is ignored.
+    let asks = "from its status signal: asks permission: Apply?";
+    assert_eq!(
+        look((Thinking, 60), Some((decision, 5)), 90),
+        from(decision, asks)
+    );
+    let late = look((Thinking, 5), Some((decision, 60)), 90);
+    assert_eq!(late, from(Thinking, "from Orca"));
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 19: the needs-me button (Answer the waiting agent) goes round every host: an agent the
+/// controller can't answer is opened where it runs, and the next press goes on.
+#[test]
+fn needs_me_walks_through_every_host() {
+    let (dir, mut ui, dispatched, _) = configure_session("needs-me");
+    ui.script = Some(Play {
+        tmux_windows: "@1\tw1\n",
+        tmux_panes: "%7\n",
+        tmux_clients: "/dev/pts/3\n",
+        ..Play::default()
+    });
+    ui.status_at = Instant::now() + Duration::from_secs(3600);
+    let states = [
+        ("on-herdr", "h", AgentState::NeedsDecision, Lives::Herdr),
+        (
+            "on-server",
+            "s",
+            AgentState::NeedsDecision,
+            Lives::AppServer,
+        ),
+        ("on-tmux", "w1", NeedsInput, Lives::Tmux),
+        ("busy", "b", Thinking, Lives::Herdr),
+    ];
+    ui.agents.states = (states.iter())
+        .map(|(name, window, state, _)| (name.to_string(), window.to_string(), *state))
+        .collect();
+    ui.agents.places = states.iter().map(|(.., host)| (*host, None)).collect();
+    let mut visited = Vec::new();
+    for _ in 0..4 {
+        ui.answer_next().unwrap();
+        let name = states.iter().find(|(name, ..)| ui.notice.contains(name));
+        visited.push((name.unwrap().0, ui.answer.is_some()));
+    }
+    assert_eq!(
+        visited,
+        [
+            ("on-herdr", false),
+            ("on-server", false),
+            ("on-tmux", true),
+            ("on-herdr", false), // answer mode left: the controller is back
+        ]
+    );
+    assert!(
+        ui.notice.contains("answering is unavailable on herdr"),
+        "{}",
+        ui.notice
+    );
+    // One that can't be reached (its window is gone) is passed by, not tried for ever.
+    (ui.answer, ui.needs_me) = (None, None);
+    ui.agents.states[0].1 = "gone".into();
+    ui.agents.places[0].0 = Lives::Tmux;
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        ui.answer_next().unwrap();
+        seen.push(ui.notice.clone());
+    }
+    assert!(seen[0].contains("on-herdr isn't running"), "{seen:?}");
+    assert!(seen[1].contains("on-server"), "{seen:?}");
+    assert_eq!(ui.answer.as_ref().unwrap().agent, "on-tmux", "{seen:?}");
+    // While that one is answered, too: the walk goes on past it.
+    ui.answer_next().unwrap();
+    assert!(
+        ui.notice.contains("on-herdr isn't running"),
+        "{}",
+        ui.notice
+    );
+    ui.answer_next().unwrap();
+    assert!(ui.notice.contains("on-server"), "{}", ui.notice);
+    drop(dispatched);
+    // Outside the Agents list: named, with why it can't be opened.
+    ui.agents.states.clear();
+    ui.agents.places.clear();
+    ui.lights.sessions = vec![("/work/app".into(), NeedsInput, 0)];
+    ui.answer_next().unwrap();
+    assert!(ui.notice.contains("app"), "{}", ui.notice);
+    assert!(ui.notice.contains("open it where it runs"), "{}", ui.notice);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 19: an agent's menu says what its host can't do, with why, and the same table refuses.
+#[test]
+fn an_agents_menu_says_what_its_host_cannot_do_and_why() {
+    use mappings::Ability;
+    for host in Lives::ALL {
+        let text = host.abilities();
+        for ability in Ability::ALL {
+            let why = host.cannot(ability);
+            let shown = why.map(|why| format!("{} ({why})", ability.text()));
+            assert!(shown.is_none_or(|s| text.contains(&s)), "{text}");
+        }
+    }
+    assert_eq!(
+        Lives::Herdr.cannot(Ability::Start),
+        Some("start it in herdr")
+    );
+    assert_eq!(Lives::Tmux.cannot(Ability::Start), None);
+    assert!(
+        Lives::Tmux
+            .cannot(Ability::Status)
+            .unwrap()
+            .contains("hooks report instead")
+    );
+    let (dir, ui) = with_agents("abilities", &[("abilities-h", Lives::Herdr)]);
+    let mut menu = Script {
+        keys: [Key::Escape].into(),
+        ..Script::default()
+    };
+    agent_choice(&mut menu, &ui.path, 0).unwrap();
+    let shown = menu.screens.join("\n");
+    assert!(
+        shown.contains("Unavailable: start (start it in herdr)"),
+        "{shown}"
     );
     std::fs::remove_dir_all(dir).unwrap();
 }

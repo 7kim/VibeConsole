@@ -731,6 +731,108 @@ pub struct Session {
     pub id: String,
 }
 
+/// v9 ticket 19: one report of an agent's state: who said it, when, and why if they did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Report {
+    pub state: AgentState,
+    /// One line, shown and never saved or logged.
+    pub reason: Option<String>,
+    pub at: std::time::SystemTime,
+    pub from: Source,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Hook,
+    Orca,
+    Herdr,
+    AppServer,
+    /// The agent's own status signal (OSC 7501), as the host it runs in passed it on.
+    Signal,
+}
+impl Source {
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::Hook => "its hook",
+            Self::Orca => "Orca",
+            Self::Herdr => "herdr",
+            // Its hook and the app server write the same report.
+            Self::AppServer => "Codex",
+            Self::Signal => "its status signal",
+        }
+    }
+}
+/// A host's time (ms since 1970). None when it is ahead of the clock: it would win until then.
+fn host_time(ms: u64) -> Option<std::time::SystemTime> {
+    let at = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms))?;
+    let now = std::time::SystemTime::now();
+    // Rounding and the reply's own way here, not a wrong clock.
+    (at <= now + std::time::Duration::from_secs(2)).then(|| at.min(now))
+}
+/// The status signal in a host's reply: `state`, `kind`, `message` and `observedAt` (ms), as
+/// OSC 7501 names them (superlogical.com/rex/docs/build/program-status). None without a time or
+/// with a state it adds later. `error` stops the agent with something to look at: finished, and
+/// the reason says it failed.
+pub fn signal(value: &serde_json::Value) -> Option<Report> {
+    let (state, what) = match (value["state"].as_str()?, value["kind"].as_str()) {
+        ("idle", _) => (AgentState::Idle, None),
+        ("working", _) => (AgentState::Thinking, None),
+        ("done", _) => (AgentState::Finished, None),
+        ("error", _) => (AgentState::Finished, Some("failed")),
+        ("blocked", Some("permission")) => (AgentState::NeedsDecision, Some("asks permission")),
+        ("blocked", Some("question")) => (AgentState::NeedsInput, Some("asks a question")),
+        ("blocked", Some("auth")) => (AgentState::NeedsInput, Some("needs a sign-in")),
+        ("blocked", _) => (AgentState::NeedsInput, None),
+        _ => return None,
+    };
+    let message = value["message"].as_str().map(one_line);
+    let reason = [what.map(str::to_owned), message]
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(": ");
+    Some(Report {
+        state,
+        reason: (!reason.is_empty()).then_some(reason),
+        at: host_time(value["observedAt"].as_u64()?)?,
+        from: Source::Signal,
+    })
+}
+/// A program's words, safe to show: no control or invisible formatting characters, 200 at most.
+fn one_line(text: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+    };
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = words.chars().filter(|c| !hidden(*c));
+    clean.take(200).collect::<String>().trim().to_owned()
+}
+/// The report that counts: the newest, and of two as old, the later in `reports`. A signal's idle
+/// (at rest) doesn't undo a finished turn. A signal the newest report repeats within 5 seconds
+/// counts instead: it knows a decision from input, and why; later it may be another question.
+pub fn newest(reports: impl IntoIterator<Item = Report>) -> Option<Report> {
+    let mut reports = reports.into_iter().collect::<Vec<_>>();
+    reports.sort_by_key(|r| r.at);
+    let mut best = reports.pop()?;
+    if (best.from, best.state) == (Source::Signal, AgentState::Idle)
+        && reports
+            .last()
+            .is_some_and(|r| r.state == AgentState::Finished)
+    {
+        best = reports.pop()?;
+    }
+    let same = |r: &Report| {
+        r.from == Source::Signal
+            && (r.state == best.state || (r.state.asks() && best.state.asks()))
+            && (best.at.duration_since(r.at)).is_ok_and(|gap| gap.as_secs() < 5)
+    };
+    if let Some(at) = reports.iter().rposition(same) {
+        best = reports.swap_remove(at);
+    }
+    Some(best)
+}
+
 #[derive(Clone, Debug)]
 pub struct OrcaSession {
     pub kind: String,
@@ -743,6 +845,19 @@ pub struct OrcaSession {
     pub id: Option<String>,
     pub title: Option<String>,
     pub updated: Option<u64>,
+    /// v9 ticket 19: the agent's own status signal, when it sends one.
+    pub signal: Option<Report>,
+}
+impl OrcaSession {
+    /// Orca's own word; None when it gave none VibeConsole knows. Without a time it is of now.
+    pub fn report(&self) -> Option<Report> {
+        (self.state != AgentState::StatusUnknown).then(|| Report {
+            state: self.state,
+            reason: None,
+            at: (self.updated.and_then(host_time)).unwrap_or_else(std::time::SystemTime::now),
+            from: Source::Orca,
+        })
+    }
 }
 
 /// v9 ticket 102: the live session an agent names; None when it ended. An error when a live
@@ -830,6 +945,7 @@ pub fn orca_live_sessions(text: &str) -> Option<Vec<OrcaSession>> {
                     .map(|t| t.chars().filter(|c| !c.is_control()).collect::<String>())
                     .filter(|t| !t.trim().is_empty()),
                 updated: agent["updatedAt"].as_u64(),
+                signal: signal(&agent["programStatus"]),
             });
         }
     }
@@ -3168,6 +3284,69 @@ mod tests {
     }
 
     use super::*;
+
+    /// v9 ticket 19: recorded status signals (idle, working, blocked, done, error), each with its
+    /// reason, against Orca's own word. An older one, or one it adds later, changes nothing.
+    #[test]
+    fn recorded_signals_give_the_state_and_the_reason_and_an_old_one_changes_nothing() {
+        use AgentState::*;
+        let live = orca_live_sessions(include_str!("../../testdata/orca-status-signals.json"));
+        let seen = (live.unwrap().iter())
+            .map(|s| {
+                let best = newest([s.report(), s.signal.clone()].into_iter().flatten()).unwrap();
+                (best.state, best.reason, best.from)
+            })
+            .collect::<Vec<_>>();
+        let said = |state, reason: &str, from| (state, Some(reason.to_owned()), from);
+        assert_eq!(
+            seen,
+            [
+                // At rest doesn't undo a finished turn nobody has looked at.
+                (Finished, None, Source::Orca),
+                said(Thinking, "Installing updates", Source::Signal),
+                said(
+                    NeedsDecision,
+                    "asks permission: Apply 3 to add, 1 to change?",
+                    Source::Signal
+                ),
+                said(NeedsInput, "asks a question", Source::Signal),
+                said(
+                    NeedsInput,
+                    "needs a sign-in: Password required",
+                    Source::Signal
+                ),
+                said(Finished, "Upgraded 12 packages", Source::Signal),
+                said(Finished, "failed: rsync failed", Source::Signal),
+                (Thinking, None, Source::Orca),
+                // Orca's word for the same wait, just after: the signal knows more.
+                said(NeedsDecision, "asks permission: Same wait", Source::Signal),
+                (Thinking, None, Source::Orca),
+                (Thinking, None, Source::Orca),
+                (Idle, None, Source::Signal),
+                // Much later: it may be another question.
+                (NeedsInput, None, Source::Orca),
+            ]
+        );
+    }
+
+    /// v9 ticket 19: a program's words are untrusted: nothing hidden in them, no endless line,
+    /// and one from ahead of the clock is ignored.
+    #[test]
+    fn a_signal_is_shown_as_one_safe_line_and_never_from_the_future() {
+        let value = |message: &str, at: u64| serde_json::json!({"state": "working", "message": message, "observedAt": at});
+        let hostile = format!("\u{1b}[31mred\u{202e}\n{}", "x".repeat(900));
+        let report = signal(&value(&hostile, 1)).unwrap();
+        let reason = report.reason.unwrap();
+        assert!(reason.starts_with("[31mred xxx"), "{reason}");
+        assert_eq!(reason.chars().count(), 200);
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() * 1000;
+        for ahead in [now + 3_600_000, u64::MAX] {
+            assert_eq!(signal(&value("later", ahead)), None);
+        }
+        assert_eq!(signal(&value(" ", 1)).unwrap().reason, None);
+        let undated = serde_json::json!({"state": "blocked"});
+        assert_eq!(signal(&undated), None, "it can't be compared");
+    }
 
     /// v7.9 ticket 02: an agent that never reported since boot is not running, never idle or
     /// busy from an old file or from another agent's session.

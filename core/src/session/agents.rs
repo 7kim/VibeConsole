@@ -1,13 +1,13 @@
 //! The agents: what each is doing (v9 ticket 13), where it runs, its numbers and how long it has
-//! waited, as every page and light reads them. A state is what the agent's host says of it, else
-//! its own last report. A report older than the limit (`Config::stale_after_minutes`) counts
+//! waited, as every page and light reads them. A state is the newest report: what the agent's host
+//! or its status signal says of it, or its own hook. A report older than the limit (`Config::stale_after_minutes`) counts
 //! only while the host confirms the agent is there; else the state is unknown, shown with the
 //! report's age.
 
 use super::lights::{Known, Lights};
 use crate::mappings;
 use crate::numbers::{self, Numbers};
-use crate::status::AgentState;
+use crate::status::{AgentState, Report, Source, newest};
 use crate::system::clock::local;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,8 @@ pub struct Agents {
     /// v9 ticket 13: how old the last report of each agent or outside folder is whose state
     /// is unknown because of it, and the limit (`Config::stale_after_minutes`).
     pub report_ages: BTreeMap<String, Duration>,
+    /// v9 ticket 19: who said each agent's or outside folder's state, and why.
+    pub said: BTreeMap<String, Said>,
     pub stale_after: Duration,
     /// v7.9 tickets 151, 153: each app-server agent's last turn (duration, thread tokens,
     /// failed) as Live shows it, "cx: last turn 2.1 s · thread 9025 tokens"; refreshed with
@@ -64,6 +66,7 @@ impl Default for Agents {
             places: Vec::new(),
             orca_places: BTreeMap::new(),
             report_ages: BTreeMap::new(),
+            said: BTreeMap::new(),
             stale_after: Duration::from_secs(30 * 60),
             turn_notes: Vec::new(),
             projects: BTreeMap::new(),
@@ -84,9 +87,24 @@ impl Default for Agents {
     }
 }
 
+/// v9 ticket 19: who said a state, and why.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Said {
+    pub from: Source,
+    pub reason: Option<String>,
+}
+impl Said {
+    /// `from its status signal: asks permission: Apply 3?`
+    pub fn text(&self) -> String {
+        match &self.reason {
+            Some(reason) => format!("from {}: {reason}", self.from.text()),
+            None => format!("from {}", self.from.text()),
+        }
+    }
+}
 /// What a host says of an agent just now.
 enum Heard {
-    State(AgentState),
+    State(AgentState, Said),
     /// Unknown, its last report this old.
     Old(Duration),
     /// It is there; its last report says what it does.
@@ -299,6 +317,7 @@ impl Agents {
                     hour: hour(name),
                     context: numbers_seen(name),
                     in_state: in_state(name, state),
+                    said: self.said.get(name).cloned(),
                 }
             })
             .chain(lights.sessions.iter().map(|(source, state, _)| {
@@ -319,6 +338,7 @@ impl Agents {
                     hour: hour(&key),
                     context: numbers_seen(source),
                     in_state: in_state(&key, *state),
+                    said: self.said.get(source).cloned(),
                     name,
                 }
             }))
@@ -508,12 +528,23 @@ impl Agents {
         tmux_there: impl Fn(&str) -> Option<bool>,
     ) {
         self.report_ages.clear();
+        self.said.clear();
         for i in 0..self.states.len() {
             let name = &self.states[i].0;
             let age = crate::status::report_age(name);
             let unknown = (AgentState::StatusUnknown, None);
+            let mut said = age.map(|_| Said {
+                from: match self.places.get(i) {
+                    Some((host, _)) if host.backend().threads => Source::AppServer,
+                    _ => Source::Hook,
+                },
+                reason: None,
+            });
             let (state, old) = match self.heard(i, hosted, &tmux_there) {
-                Heard::State(state) => (state, None),
+                Heard::State(state, by) => {
+                    said = Some(by);
+                    (state, None)
+                }
                 Heard::Old(age) => (AgentState::StatusUnknown, Some(age)),
                 Heard::Nothing if age.is_some_and(|age| age >= self.stale_after) => {
                     (AgentState::StatusUnknown, age)
@@ -525,7 +556,23 @@ impl Agents {
             if let Some(age) = old {
                 self.report_ages.insert(name.clone(), age);
             }
+            if let Some(said) = said.filter(|_| state != AgentState::StatusUnknown) {
+                self.said.insert(name.clone(), said);
+            }
             self.states[i].2 = state;
+        }
+        for (folder, ids) in &self.folder_ids {
+            // Orca's and herdr's own lists name no session: with one among them, who said the
+            // folder's state isn't known.
+            let known = (lights.sessions.iter())
+                .any(|(f, state, _)| f == folder && *state != AgentState::StatusUnknown);
+            if known && !ids.is_empty() && ids.iter().all(|(id, _)| !id.is_empty()) {
+                let said = Said {
+                    from: Source::Hook,
+                    reason: None,
+                };
+                self.said.insert(folder.clone(), said);
+            }
         }
         // Outside sessions: `status::sessions` already settled them.
         let folders = (lights.sessions.iter())
@@ -551,24 +598,41 @@ impl Agents {
     ) -> Heard {
         use mappings::Host;
         let name = &self.states[agent].0;
+        let by = |from, state| Heard::State(state, Said { from, reason: None });
+        let orca = |state| by(Source::Orca, state);
         match self.places.get(agent).map_or(Host::Tmux, |p| p.0) {
             Host::Orca => match self.orca_places.get(name) {
-                Some(OrcaPlace::NotRunning) => Heard::State(AgentState::NotRunning),
-                Some(OrcaPlace::OtherFolder(_)) => Heard::State(AgentState::OtherFolder),
-                Some(OrcaPlace::Ended) => Heard::State(AgentState::SessionEnded),
-                Some(OrcaPlace::Live(live, _)) if live.state != AgentState::StatusUnknown => {
-                    Heard::State(live.state)
+                Some(OrcaPlace::NotRunning) => orca(AgentState::NotRunning),
+                Some(OrcaPlace::OtherFolder(_)) => orca(AgentState::OtherFolder),
+                Some(OrcaPlace::Ended) => orca(AgentState::SessionEnded),
+                Some(OrcaPlace::Live(live, _))
+                    if live.report().is_some() || live.signal.is_some() =>
+                {
+                    // The host's word wins over our hook as old; its status signal is the
+                    // agent's own and wins over both.
+                    let reports = [hook_of(live), live.report(), live.signal.clone()];
+                    match newest(reports.into_iter().flatten()) {
+                        Some(Report {
+                            state,
+                            reason,
+                            from,
+                            ..
+                        }) => Heard::State(state, Said { from, reason }),
+                        None => Heard::There,
+                    }
                 }
                 place => match hosted.iter().find(|(n, ..)| n == name) {
                     // Too old for itself; Orca having it there still makes it count.
                     Some((_, AgentState::StatusUnknown, id)) => {
                         match (crate::status::session_said(id), place) {
-                            (Some((state, _)), Some(OrcaPlace::Live(..))) => Heard::State(state),
+                            (Some((state, _)), Some(OrcaPlace::Live(..))) => {
+                                by(Source::Hook, state)
+                            }
                             (Some((_, age)), _) => Heard::Old(age),
                             (None, _) => Heard::Nothing,
                         }
                     }
-                    Some((_, state, _)) => Heard::State(*state),
+                    Some((_, state, _)) => by(Source::Hook, *state),
                     None if matches!(place, Some(OrcaPlace::Live(..))) => Heard::There,
                     None => Heard::Nothing,
                 },
@@ -578,7 +642,7 @@ impl Agents {
                 Some(false) => Heard::Nothing,
                 None => Heard::NotAsked,
             },
-            // A fresh report of ours wins over herdr's word, as for folders.
+            // herdr's list gives no time, so a fresh report of ours is taken as the newer.
             Host::Herdr => match crate::status::herdr_state(name) {
                 None => Heard::Nothing,
                 Some(AgentState::StatusUnknown) => Heard::There,
@@ -587,7 +651,7 @@ impl Agents {
                 {
                     Heard::There
                 }
-                Some(state) => Heard::State(state),
+                Some(state) => by(Source::Herdr, state),
             },
             // Not running is already its state (`agent_state`).
             Host::AppServer => match crate::app_server::running(name) {
@@ -626,6 +690,20 @@ pub struct AgentRow {
     pub context: Option<(Numbers, Duration)>,
     /// v9 ticket 03: how long it has been in its state.
     pub in_state: Option<Duration>,
+    /// v9 ticket 19: who said its state, and why.
+    pub said: Option<Said>,
+}
+/// The last report of `live`'s own hook session, by its Orca pane.
+fn hook_of(live: &crate::status::OrcaSession) -> Option<Report> {
+    let dir = crate::status::state_dir().ok()?;
+    let id = crate::status::orca_last_session_in(&dir, &live.pane, &live.kind)?;
+    let (state, age) = crate::status::session_said(&id)?;
+    Some(Report {
+        state,
+        reason: None,
+        at: std::time::SystemTime::now().checked_sub(age)?,
+        from: Source::Hook,
+    })
 }
 /// v9 ticket 03: `Opus 4.6 · $1.24 · 3 min ago`: the model, the cost so far, the numbers' age.
 pub fn numbers_text(numbers: &Numbers, age: Duration) -> String {

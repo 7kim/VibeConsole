@@ -1,0 +1,299 @@
+{
+ "about": "The shape of `orca worktree ps --json` (Orca on Fedora 44, 25 Dec 2026) with names, prompts and unused fields left out. Its `working` signal was seen here; the other states follow Orca's own code and OSC 7501, revision 0.4.",
+ "ok": true,
+ "result": {
+  "hostScope": {
+   "hostIds": [
+    "local"
+   ]
+  },
+  "truncated": false,
+  "worktrees": [
+   {
+    "hostId": "local",
+    "path": "/work/app0",
+    "repo": "app0",
+    "unverifiableTerminalCount": 0,
+    "agents": [
+     {
+      "paneKey": "tab0:pane0",
+      "agentType": "claude",
+      "state": "done",
+      "hasLivePty": true,
+      "orcaSessionId": "session-0",
+      "updatedAt": 1798100000000,
+      "stateStartedAt": 1798100000000,
+      "programStatus": {
+       "state": "idle",
+       "observedAt": 1798100009000
+      }
+     }
+    ]
+   },
+   {
+    "hostId": "local",
+    "path": "/work/app1",
+    "repo": "app1",
+    "unverifiableTerminalCount": 0,
+    "agents": [
+     {
+      "paneKey": "tab1:pane1",
+      "agentType": "claude",
+      "state": "working",
+      "hasLivePty": true,
+      "orcaSessionId": "session-1",
+      "updatedAt": 1798100000000,
+      "stateStartedAt": 1798100000000,
+      "programStatus": {
+       "state": "working",
+       "progress": 40,
+       "message": "Installing updates",
+       "observedAt": 1798100009000
+      }
+     }
+    ]
+   },
+   {
+    "hostId": "local",
+    "path": "/work/app2",
+    "repo": "app2",
+    "unverifiableTerminalCount": 0,
+    "agents": [
+     {
+      "paneKey": "tab2:pane2",
+      "agentType": "claude",
+      "state": "working",
+      "hasLivePty": true,
+      "orcaSessionId": "session-2",
+      "updatedAt": 1798100000000,
+      "stateStartedAt": 1798100000000,
+      "programStatus": {
+       "state": "blocked",
+       "kind": "permission",
+       "message": "Apply 3 to add, 1 to change?",
+       "observedAt": 1798100009000
+      }
+     }
+    ]
+   },
+   {
+    "hostId": "local",
+    "path": "/work/app3",
+    "repo": "app3",
+    "unverifiableTerminalCount": 0,
+    "agents": [
+     {
+      "paneKey": "tab3:pane3",
+      "agentType": "claude",
+      "state": "working",
+      "hasLivePty": true,
+      "orcaSessionId": "session-3",
+      "updatedAt": 1798100000000,
+      "stateStartedAt": 1798100000000,
+      "programStatus": {
+       "state": "blocked",
+       "kind": "question",
+       "observedAt": 1798100009000
+      }
+     }
+    ]
+   },
+   {
+    "hostId": "local",
+    "path": "/work/app4",
+    "repo": "app4",
+    "unverifiableTerminalCount": 0,
+    "agents": [
+     {
+      "paneKey": "tab4:pane4",
+      "agentType": "claude",
+      "state": "working",
+      "hasLivePty": true,
+      "orcaSessionId": "session-4",
+      "updatedAt": 1798100000000,
+      "stateStartedAt": 1798100000000,
+      "programStatus": {
+       "state": "blocked",
+       "kind": "auth",
+       "message": "Password required",
+       "observedAt": 1798100009000
+      }
+     }
+    ]
+   },
+   {
+    "hostId": "local",
+    "path": "/work/app5",
+    "repo": "app5",
+    "unverifiableTerminalCount": 0,
+    "agents": [
+     {
+      "paneKey": "tab5:pane5",
+      "agentType": "claude",
+      "state": "working",
+      "hasLivePty": true,
+      "orcaSessionId": "session-5",
+      "updatedAt": 1798100000000,
+      "stateStartedAt": 1798100000000,
+      "programStatus": {
+       "state": "done",
+       "message": "Upgraded 12 packages",
+       "observedAt": 1798100009000
+      }
+     }
+    ]
+   },
+   {
+    "hostId": "local",
+    "path": "/work/app6",
+    "repo": "app6",
+    "unverifiableTerminalCount": 0,
+    "agents": [
+     {
+      "paneKey": "tab6:pane6",
+      "agentType": "claude",
+      "state": "working",
+      "hasLivePty": true,
+      "orcaSessionId": "session-6",
+      "updatedAt": 1798100000000,
+      "stateStartedAt": 1798100000000,
+      "programStatus": {
+       "state": "error",
+       "message": "rsync failed",
+       "observedAt": 1798100009000
+      }
+     }
+    ]
+   },
+   {
+    "hostId": "local",
+    "path": "/work/app7",
+    "repo": "app7",
+    "unverifiableTerminalCount": 0,
+    "agents": [
+     {
+      "paneKey": "tab7:pane7",
+      "agentType": "claude",
+      "state": "working",
+      "hasLivePty": true,
+      "orcaSessionId": "session-7",
+      "updatedAt": 1798100000000,
+      "stateStartedAt": 1798100000000,
+      "programStatus": {
+       "state": "blocked",
+       "kind": "permission",
+       "message": "An old question",
+       "observedAt": 1798099991000
+      }
+     }
+    ]
+   },
+   {
+    "hostId": "local",
+    "path": "/work/app8",
+    "repo": "app8",
+    "unverifiableTerminalCount": 0,
+    "agents": [
+     {
+      "paneKey": "tab8:pane8",
+      "agentType": "claude",
+      "state": "waiting",
+      "hasLivePty": true,
+      "orcaSessionId": "session-8",
+      "updatedAt": 1798100000000,
+      "stateStartedAt": 1798100000000,
+      "programStatus": {
+       "state": "blocked",
+       "kind": "permission",
+       "message": "Same wait",
+       "observedAt": 1798099999950
+      }
+     }
+    ]
+   },
+   {
+    "hostId": "local",
+    "path": "/work/app9",
+    "repo": "app9",
+    "unverifiableTerminalCount": 0,
+    "agents": [
+     {
+      "paneKey": "tab9:pane9",
+      "agentType": "claude",
+      "state": "working",
+      "hasLivePty": true,
+      "orcaSessionId": "session-9",
+      "updatedAt": 1798100000000,
+      "stateStartedAt": 1798100000000,
+      "programStatus": {
+       "state": "paused-someday",
+       "observedAt": 1798100009000
+      }
+     }
+    ]
+   },
+   {
+    "hostId": "local",
+    "path": "/work/app10",
+    "repo": "app10",
+    "unverifiableTerminalCount": 0,
+    "agents": [
+     {
+      "paneKey": "tab10:pane10",
+      "agentType": "claude",
+      "state": "working",
+      "hasLivePty": true,
+      "orcaSessionId": "session-10",
+      "updatedAt": 1798100000000,
+      "stateStartedAt": 1798100000000,
+      "programStatus": null
+     }
+    ]
+   },
+   {
+    "hostId": "local",
+    "path": "/work/app11",
+    "repo": "app11",
+    "unverifiableTerminalCount": 0,
+    "agents": [
+     {
+      "paneKey": "tab11:pane11",
+      "agentType": "claude",
+      "state": "working",
+      "hasLivePty": true,
+      "orcaSessionId": "session-11",
+      "updatedAt": 1798100000000,
+      "stateStartedAt": 1798100000000,
+      "programStatus": {
+       "state": "idle",
+       "observedAt": 1798100009000
+      }
+     }
+    ]
+   },
+   {
+    "hostId": "local",
+    "path": "/work/app12",
+    "repo": "app12",
+    "unverifiableTerminalCount": 0,
+    "agents": [
+     {
+      "paneKey": "tab12:pane12",
+      "agentType": "claude",
+      "state": "waiting",
+      "hasLivePty": true,
+      "orcaSessionId": "session-12",
+      "updatedAt": 1798100000000,
+      "stateStartedAt": 1798100000000,
+      "programStatus": {
+       "state": "blocked",
+       "kind": "permission",
+       "message": "An earlier question",
+       "observedAt": 1798099940000
+      }
+     }
+    ]
+   }
+  ]
+ }
+}

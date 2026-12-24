@@ -11192,6 +11192,7 @@ fn live_agents_sort_go_to_the_agent_and_switch_to_cards() {
                 id: None,
                 title: None,
                 updated: None,
+                signal: None,
             },
             Some(docs.clone()),
         ),
@@ -25959,11 +25960,16 @@ fn answer_mode_names_agents_waiting_where_it_cant_answer() {
         (mappings::Host::Herdr, None),
     ];
     ui.script = Some(Play::default());
-    ui.answer_next().unwrap();
+    // v9 ticket 19: it goes to them, one after another; when answer mode ends there, they are named.
     assert_eq!(
-        ui.notice,
-        "No tmux or Orca agent is waiting; answering is unavailable on herdr \
-             (herdr-claude, herdr-codex) and app-server (codex)"
+        ui.waiting_elsewhere().unwrap(),
+        "answering is unavailable on herdr (herdr-claude, herdr-codex) and app-server (codex)"
+    );
+    ui.answer_next().unwrap();
+    assert!(
+        ui.notice.contains("herdr-claude is waiting"),
+        "{}",
+        ui.notice
     );
     assert!(ui.answer.is_none());
     assert!(ui.script.as_ref().unwrap().ran.is_empty());
@@ -30513,6 +30519,7 @@ fn a_single_use_prompt_to_an_orca_agent_notes_its_session() {
         id: None,
         title: None,
         updated: None,
+        signal: None,
     };
     ui.agents
         .orca_places
@@ -34706,7 +34713,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 22711;
+    const TERMINAL_LINES: usize = 22639;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`.
     const HOST_USES: usize = 40;
