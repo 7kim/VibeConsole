@@ -1,4 +1,5 @@
 use crate::Result;
+use crate::cli::Setup;
 use crate::gamepad::ControllerConnection;
 use std::{
     fs::{self, File, OpenOptions},
@@ -1352,39 +1353,19 @@ fn checklist(
     out
 }
 
-/// Setup and login-service commands `main` hands to `command`.
-pub const COMMANDS: [&str; 9] = [
-    "install",
-    "install-skills",
-    "uninstall",
-    "doctor",
-    "startup-enable",
-    "startup-start",
-    "startup-stop",
-    "startup-status",
-    "startup-disable",
-];
-pub fn command(command: &str, flags: &[String]) -> Result<()> {
-    let doctor_all = command == "doctor" && flags == ["--all"]; // v7.8 ticket 08
-    if !doctor_all
-        && (flags
-            .iter()
-            .any(|s| s != "--feedback" && s != "--start-flow")
-            || (!flags.is_empty() && command != "startup-enable"))
-    {
-        return Err("flags: doctor --all; startup-enable --feedback, --start-flow".into());
-    }
+/// The setup and login-service commands.
+pub fn command(command: Setup) -> Result<()> {
     let binary = binary()?;
     match command {
         // mise ticket 10: what System → Install /skills does, for `scripts/install.sh`.
-        "install-skills" => {
+        Setup::InstallSkills => {
             let done = install_skills(&home()?).map_err(|e| match e.to_string() {
                 text if text.starts_with("install skills") => text,
                 text => format!("install skills: {text}"),
             })?;
             println!("{done}");
         }
-        "install" => {
+        Setup::Install => {
             let _owner = Owner::acquire("installer")?;
             fs::create_dir_all(binary.parent().unwrap())?;
             let source = std::env::current_exe()?;
@@ -1431,20 +1412,20 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 Err(error) => eprintln!("install: Xbox driver helper: {error}"),
             }
         }
-        "startup-enable" => {
+        Setup::StartupEnable(legacy) => {
             login(Login::Enable)?;
             println!(
                 "Login startup enabled. Start explicitly with vibeconsole startup-start; journalctl --user -u vibeconsole.service shows program, Flow, and output status."
             );
-            if !flags.is_empty() {
+            if legacy.any() {
                 println!(
                     "Legacy startup-enable flags ignored; saved Flow setting and verified program now control startup."
                 );
             }
         }
-        "startup-start" => systemctl(&["start", "vibeconsole.service"])?,
-        "startup-stop" => systemctl(&["stop", "vibeconsole.service"])?,
-        "startup-status" => {
+        Setup::StartupStart => systemctl(&["start", "vibeconsole.service"])?,
+        Setup::StartupStop => systemctl(&["stop", "vibeconsole.service"])?,
+        Setup::StartupStatus => {
             let status = service::services(&["status", UNIT, "--no-pager"])
                 .status()
                 .map_err(|e| format!("startup-status: systemctl unavailable: {e}"))?;
@@ -1457,13 +1438,13 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 startup_run_line(status.code(), file.as_deref().map_err(|e| e.to_string()))
             );
         }
-        "startup-disable" => {
+        Setup::StartupDisable => {
             systemctl(&["disable", "--now", "vibeconsole.service"])?;
             println!(
                 "Login startup disabled: VibeConsole won't start at login. Turn it back on with: vibeconsole startup-enable"
             );
         }
-        "uninstall" => {
+        Setup::Uninstall => {
             if unit()?.exists() {
                 managed(&unit()?)?;
                 systemctl(&["disable", "--now", "vibeconsole.service"])?;
@@ -1482,7 +1463,7 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 "Removed VibeConsole executable/service and window extension; saved mappings preserved."
             );
         }
-        "doctor" => {
+        Setup::Doctor { all } => {
             let mut out: Vec<String> = Vec::new();
             out.push(crate::version().to_string());
             out.push(format!(
@@ -1764,7 +1745,7 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
                 &usb,
             );
             // v7.8 ticket 08: a checklist by default; every line with --all.
-            if flags.is_empty() {
+            if !all {
                 out = checklist(
                     &out,
                     &here_commit(),
@@ -1780,7 +1761,6 @@ pub fn command(command: &str, flags: &[String]) -> Result<()> {
             }
             println!("{}", out.join("\n"));
         }
-        _ => return Err("unknown setup command".into()),
     }
     Ok(())
 }

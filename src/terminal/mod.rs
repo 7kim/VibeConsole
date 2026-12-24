@@ -17,6 +17,7 @@ mod show_lights;
 pub(crate) use screen_lock::LockSources;
 pub(crate) use screen_lock::{screen_lock_asking, screen_lock_line, screen_lock_now};
 mod speaker;
+mod typed;
 
 use crate::actions::strings;
 use crate::status::{AgentState, Spoken};
@@ -83,85 +84,6 @@ enum Key {
     /// v7.9 ticket 26: the terminal's focus report (`ESC [ I` in, `ESC [ O` out); `key` takes
     /// it, never a menu.
     Focus(bool),
-}
-
-fn csi_key(sequence: &[u8]) -> Key {
-    let (code, modifier) = match sequence {
-        [b'Z'] => return Key::BackTab,
-        [b'I'] => return Key::Focus(true),
-        [b'O'] => return Key::Focus(false),
-        [b'5', b'~'] => return Key::PageUp,
-        [b'6', b'~'] => return Key::PageDown,
-        // v7.7 ticket 159: `ESC [ < button ; column ; row M` (press) or `m` (release).
-        [b'<', rest @ ..] => {
-            let Some((&end, params)) = rest.split_last() else {
-                return Key::Other;
-            };
-            let fields = std::str::from_utf8(params)
-                .unwrap_or_default()
-                .split(';')
-                .map(|f| f.parse::<u16>().ok())
-                .collect::<Vec<_>>();
-            return match (end, fields.as_slice()) {
-                (b'M', [Some(0), Some(x), Some(y)]) => Key::Click(*x, *y),
-                (b'M', [Some(64), _, _]) => Key::Up, // wheel up
-                (b'M', [Some(65), _, _]) => Key::Down,
-                _ => Key::Other,
-            };
-        }
-        [code @ (b'A' | b'B' | b'C' | b'D')] => (*code, 1),
-        [
-            b'1',
-            b';',
-            modifier @ b'2'..=b'8',
-            code @ (b'A' | b'B' | b'C' | b'D'),
-        ] => (*code, *modifier - b'0'),
-        _ => {
-            let Some((&final_byte, params)) = sequence.split_last() else {
-                return Key::Other;
-            };
-            let Ok(params) = std::str::from_utf8(params) else {
-                return Key::Other;
-            };
-            let mut fields = params.split(';');
-            let (Some(code), Some(modifier)) = (fields.next(), fields.next()) else {
-                return Key::Other;
-            };
-            let Ok(code) = code.parse::<u8>() else {
-                return Key::Other;
-            };
-            let Ok(modifier) = modifier.parse::<u8>() else {
-                return Key::Other;
-            };
-            if !(2..=8).contains(&modifier) {
-                return Key::Other;
-            }
-            let code = match final_byte {
-                b'u' if fields.next().is_none() => code,
-                b'~' if code == 27 => match fields.next().and_then(|s| s.parse::<u8>().ok()) {
-                    Some(code) if fields.next().is_none() => code,
-                    _ => return Key::Other,
-                },
-                _ => return Key::Other,
-            };
-            return match code {
-                13 => Key::Enter,
-                27 => Key::Escape,
-                32 => Key::Space,
-                _ => Key::Other,
-            };
-        }
-    };
-    if !(1..=8).contains(&modifier) {
-        return Key::Other;
-    }
-    match code {
-        b'A' => Key::Up,
-        b'B' => Key::Down,
-        b'C' => Key::Right,
-        b'D' => Key::Left,
-        _ => Key::Other,
-    }
 }
 
 /// What a Learn page saw (v7 ticket 45): a press (a pad, a piano key, an Xbox button, or a
@@ -898,6 +820,7 @@ struct Terminal {
     program_names: Vec<String>,
     program_snapshot: Option<crate::feedback::Payload>,
     original: Option<tty::Settings>,
+    typed: typed::Typed,
     stop: Arc<AtomicBool>,
     signals: Vec<signal_hook::SigId>,
     /// v7.7 ticket 226: which signal set `stop` (0: none, or a stop from inside).
@@ -1307,12 +1230,10 @@ impl Terminal {
         // v7.7 ticket 213: what the shell left queued (the Enter that started VibeConsole, its
         // repeats, a CRLF) is not a key for the first screen. Dropped once, as queued MIDI is.
         if !self.drawn && self.original.is_some() {
-            for _ in 0..4096 {
-                match self.byte(0)? {
-                    Some(b'\r' | b'\n') => self.held_enter = Some(Instant::now()),
-                    Some(_) => {}
-                    None => break,
-                }
+            let mut left = [0; 4096];
+            let count = tty::read(&mut left).unwrap_or(0);
+            if left[..count].iter().any(|b| matches!(b, b'\r' | b'\n')) {
+                self.held_enter = Some(Instant::now());
             }
         }
         self.drawn = true;
@@ -2447,6 +2368,7 @@ impl Terminal {
             program_names: (1..=8).map(|n| format!("Program {n}")).collect(),
             program_snapshot: None,
             original,
+            typed: Default::default(),
             stop: Arc::new(AtomicBool::new(false)),
             stopped_by: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             stop_journaled: false,
@@ -8429,7 +8351,7 @@ impl Terminal {
         });
         // The same physical presses were also delivered by the desktop to this tty.
         if self.original.is_some() {
-            tty::drop_typed();
+            self.drop_typed();
         }
         if let Some(id) = selected? {
             let name = id.name.clone();
@@ -11548,40 +11470,35 @@ Changing musical settings while running is unsupported.",
         }
     }
 
-    fn byte(&self, timeout: i32) -> Result<Option<u8>> {
-        self.byte_or_wake(timeout, false)
-    }
-    /// v7.7 ticket 225: with `wake`, a MIDI or Xbox event (`vibeconsole_core::wake`) also ends
-    /// the wait, with no byte, so `tick` handles it at once. Only a key's first byte waits so:
-    /// an escape sequence's later bytes never end early.
-    fn byte_or_wake(&self, timeout: i32, wake: bool) -> Result<Option<u8>> {
+    /// The next key, click or focus report within `ms`. v7.7 ticket 225: a MIDI or Xbox event
+    /// (`vibeconsole_core::wake`) also ends the wait, with none, so `tick` handles it at once.
+    fn next_typed(&mut self, ms: i32) -> Result<Option<crossterm::event::Event>> {
         if self.stop.load(Ordering::Relaxed) {
             return Err(STOPPED.into());
         }
-        let woken = wake.then(crate::wake::fd).flatten();
-        // Nothing woken: a negative input is never ready.
-        let inputs = [tty::STDIN, woken.unwrap_or(-1)];
-        let interrupted = |e: &io::Error| e.kind() == io::ErrorKind::Interrupted;
-        let [key, event] = match tty::readable(inputs, timeout) {
-            Err(e) if interrupted(&e) => return Ok(None),
-            ready => ready.map_err(stage(Stage::FileIo))?,
-        };
-        if event.bytes {
-            crate::wake::drain();
+        if !self.typed.more {
+            // Nothing woken: a negative input is never ready.
+            let inputs = [tty::STDIN, crate::wake::fd().unwrap_or(-1)];
+            let [key, event] = match tty::readable(inputs, ms) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(None),
+                ready => ready.map_err(stage(Stage::FileIo))?,
+            };
+            if event.bytes {
+                crate::wake::drain();
+            }
+            if key.closed {
+                return Err("file I/O: terminal input ended".into());
+            }
+            if !key.any {
+                return Ok(None); // the time is over, or an event woke it
+            }
         }
-        if !key.any {
-            return Ok(None); // the time is over, or an event woke it
-        }
-        let mut byte = [0];
-        // Stdin's buffered reader would hide escape-sequence bytes from the wait.
-        let count = match tty::read(&mut byte) {
-            Err(e) if interrupted(&e) => return Ok(None),
-            count => count.map_err(stage(Stage::FileIo))?,
-        };
-        if count == 0 {
-            return Err("file I/O: terminal input ended".into());
-        }
-        Ok(Some(byte[0]))
+        self.typed.next().map_err(stage(Stage::FileIo))
+    }
+    /// Drops what was typed and not yet handled.
+    fn drop_typed(&mut self) {
+        tty::drop_typed();
+        self.typed.clear();
     }
 }
 
@@ -11690,48 +11607,7 @@ impl Screen for Terminal {
         // v7.7 ticket 225: an event ends the wait at once; a moving stick pointer ticks
         // about every 16 ms (the login service's loop is 20 ms), else 50 ms when idle.
         let wait = if self.pointer_moving { 16 } else { 50 };
-        let key = match self.byte_or_wake(wait, true)? {
-            Some(b'\n' | b'\r') => Some(Key::Enter),
-            Some(b' ') => Some(Key::Space),
-            Some(b'\t') => Some(Key::Tab),
-            Some(27) => Some(match self.byte(30)? {
-                Some(b'[') => {
-                    let mut sequence = Vec::new();
-                    for _ in 0..16 {
-                        let Some(byte) = self.byte(30)? else { break };
-                        sequence.push(byte);
-                        if byte.is_ascii_alphabetic() || byte == b'~' {
-                            break;
-                        }
-                    }
-                    csi_key(&sequence)
-                }
-                Some(b'\r' | b'\n') => Key::Enter,
-                Some(b' ') => Key::Space,
-                Some(27) | None => Key::Escape,
-                Some(_) => Key::Escape,
-            }),
-            Some(8 | 127) => Some(Key::Backspace),
-            Some(byte @ 33..=126) => Some(Key::Character(byte)),
-            Some(0x13) => Some(Key::CtrlS),
-            Some(0x05) => Some(Key::CtrlE),
-            Some(0x14) => Some(Key::CtrlT),
-            // v7.8 ticket 49: a UTF-8 lead byte and its continuation bytes are one character.
-            Some(lead @ 0xC2..=0xF4) => {
-                let mut bytes = vec![lead];
-                for _ in 0..[1, 2, 3][usize::from(lead >= 0xE0) + usize::from(lead >= 0xF0)] {
-                    bytes.extend(self.byte(30)?);
-                }
-                Some(
-                    match std::str::from_utf8(&bytes).map(|t| t.chars().next()) {
-                        Ok(Some(c)) => Key::Unicode(c),
-                        _ => Key::InvalidInput,
-                    },
-                )
-            }
-            Some(_) => Some(Key::InvalidInput),
-            None => None,
-        };
+        let key = self.next_typed(wait)?.and_then(typed::key);
         if let Some(Key::Focus(focused)) = key {
             self.focus_report(focused)?;
             return Ok(None);
@@ -11894,7 +11770,7 @@ impl Devices for Terminal {
         let picked = self.detecting(Page::Learn, Terminal::pick_keyboard_key);
         // The same presses were also delivered by the desktop to this tty.
         if self.original.is_some() {
-            tty::drop_typed();
+            self.drop_typed();
         }
         let Some(code) = picked? else {
             return Ok(None);
@@ -11932,11 +11808,11 @@ impl Devices for Terminal {
                         draw_recording(ui, preview)?;
                         shown = preview.len();
                     }
-                    ui.byte(20)?; // discard terminal text; physical events supply identities
+                    ui.next_typed(20)?; // discard terminal text; physical events supply identities
                 }
             })();
             // Discard pass-through bytes on success, cancellation, and capture failures.
-            tty::drop_typed();
+            ui.drop_typed();
             result
         })
     }
@@ -12083,11 +11959,18 @@ impl Host for Terminal {
                     let _ = send.send(result);
                 })
                 .map_err(stage(Stage::Pkexec))?;
+            // pkexec asks in the console as the shell left it: the session's reads don't wait.
+            let console = self.original.filter(|_| !desktop);
+            if let Some(original) = console {
+                let _ = original.apply();
+            }
             let result = self.wait_for_driver_switch(&receive, desktop);
             cancelled.store(true, Ordering::Relaxed);
             let released = self.release_all(ModeCause::XboxDriver);
             let _ = worker.join();
+            let again = console.map_or(Ok(()), |original| original.session().apply());
             released?;
+            again.map_err(stage(Stage::FileIo))?;
             result
         })
     }
@@ -12355,6 +12238,7 @@ impl Host for Terminal {
         let original = self
             .original
             .ok_or("validation: editor needs an interactive terminal")?;
+        self.typed.clear(); // not for the menu after it
         original.apply().map_err(stage(Stage::FileIo))?;
         write!(io::stdout(), "{REPORTS_OFF}\x1b[0m\x1b[?25h\x1b[?1049l")
             .map_err(stage(Stage::FileIo))?;

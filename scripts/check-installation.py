@@ -115,9 +115,11 @@ with tempfile.TemporaryDirectory(prefix="vibeconsole-install-") as directory:
     assert 'daemon\n' in unit.read_text()
     assert '--feedback' not in unit.read_text() and '--start-flow' not in unit.read_text()
     daemon = subprocess.Popen([binary, "daemon", "--feedback", "--start-flow"], env=env,
+                              stdin=subprocess.DEVNULL, start_new_session=True,  # as at login: no terminal
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         time.sleep(0.1)
+        assert daemon.poll() is None, daemon.communicate()
         daemon.send_signal(signal.SIGTERM)
         _, journal = daemon.communicate(timeout=3)
         assert b"Legacy daemon flags ignored" in journal

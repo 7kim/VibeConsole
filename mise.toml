@@ -30,6 +30,7 @@ run = [
   "uv run scripts/emulate/check-akai.py",
   "uv run scripts/emulate/check-xbox.py",
   "uv run scripts/emulate/check-crash.py",
+  "uv run scripts/emulate/check-typed-keys.py",
   "uv run scripts/emulate/check-dictation-health.py",
   "uv run scripts/emulate/check-config-upgrade.py",
   "uv run scripts/emulate/check-agent-state.py",

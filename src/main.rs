@@ -1,3 +1,4 @@
+mod cli;
 mod config_command;
 mod control_socket;
 mod keyboard_keys;
@@ -5,6 +6,7 @@ mod listening;
 mod runtime;
 mod skills;
 mod terminal;
+use cli::{Cli, Command, Refused, Word, Words};
 use mappings::{config_path, load};
 use vibeconsole_core::{
     Control, Detector, Event, Message, ReleaseType, actions, app_server, feedback, flow, gamepad,
@@ -28,17 +30,6 @@ fn version() -> String {
         None => format!("vibeconsole {}", env!("CARGO_PKG_VERSION")),
     }
 }
-
-/// Commands that open the session or read the controller (no command = the session).
-const SESSION: [&str; 7] = [
-    "--paused",
-    "configure",
-    "list",
-    "detect",
-    "get",
-    "run",
-    "feedback-read",
-];
 
 /// Colors only on a terminal, and never with NO_COLOR set (https://no-color.org).
 fn color() -> bool {
@@ -254,292 +245,270 @@ fn emulate(dir: &str) -> Result<()> {
     Ok(())
 }
 
-/// v7.9 ticket 280: an Xbox driver command given no word, or more than one, gets its own
-/// "choose …" error (the same text its one-word check gives) instead of "unknown command".
-fn choose_error(args: &[String]) -> Option<String> {
-    let (command, rest) = args.split_first()?;
-    let choose = match command.as_str() {
-        "xbox-driver" => "choose xpad or xone",
-        "xbox-driver-switch" => "choose xpad or xone; nothing changed",
-        "xbox-light-rule" | "xbox-driver-helper" => "choose install or remove",
-        "uinput-access" => "choose install",
-        "config" => config_command::CHOOSE,
-        _ => return None,
-    };
-    (rest.len() != 1).then(|| format!("{command}: {choose}"))
-}
 fn main() -> Result<()> {
-    let mut args: Vec<_> = std::env::args().skip(1).collect();
-    // v7.8 ticket 01: an emulated run's stand-in for every external program: records the
-    // call in <dir>/tools.log and runs nothing. v7.8 ticket 95: a call listed in
-    // <dir>/answers.tsv (`<the tools.log line>\t<output>`, written by a check) prints that
-    // fixed output, e.g. a tmux agent's pane as alive; nothing else answers.
-    if args.first().is_some_and(|a| a == "emulated-tool") {
-        let [_, dir, call @ ..] = &args[..] else {
-            return Err("emulated-tool <dir> <program> [args]".into());
-        };
-        if !std::path::Path::new(dir).is_absolute() {
-            return Err("emulated-tool: the folder must be absolute".into());
-        }
-        vibeconsole_core::set_emulated(dir.into());
-        let line = format!("{call:?}");
-        vibeconsole_core::emulated_log("tools.log", &line);
-        let answers = std::fs::read_to_string(std::path::Path::new(dir).join("answers.tsv"));
-        if let Some(answer) = (answers.unwrap_or_default().lines())
-            .find_map(|l| l.split_once('\t').filter(|(call, _)| *call == line))
-        {
-            println!("{}", answer.1);
-        }
-        return Ok(());
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let cli = match Cli::read(&args) {
+        Ok(cli) => cli,
+        Err(Refused::Own(line)) => return Err(line.into()),
+        Err(Refused::Unknown(typed)) => unknown(&typed),
+    };
+    // v7.8 ticket 01: an emulated run's stand-in for every external program, before anything
+    // else is read or made.
+    if let Some(Command::EmulatedTool(Words { words })) = &cli.command {
+        return emulated_tool(words);
     }
-    // v7.10 enhancement 18: hidden `--record FILE` writes the session's control events to a new
-    // FILE for the replay test (testdata/replay/).
-    if let Some(at) = args.iter().position(|a| a == "--record") {
-        let file = args.get(at + 1).ok_or("--record FILE: name the new file")?;
+    if let Some(file) = &cli.record {
+        if file.is_empty() {
+            return Err("--record FILE: name the new file".into());
+        }
         replay::start(std::path::Path::new(file))?;
-        args.drain(at..at + 2);
     }
-    let emulated = args.first().is_some_and(|a| a == "--emulated");
-    if emulated {
-        emulate(args.get(1).map_or("", String::as_str))?;
-        args.drain(..2);
-        if args.first().is_some_and(|a| !SESSION.contains(&a.as_str())) {
-            return Err(format!(
-                "Startup: --emulated runs only a session command, not '{}'",
-                args.join(" ")
-            )
-            .into());
+    if let Some(dir) = &cli.emulated {
+        emulate(dir)?;
+        if cli.session().is_none() {
+            return Err(cli::not_a_session(&args).into());
         }
     }
-    if let [arg] = &args[..]
-        && ["--version", "-V", "-v", "--v", "version"].contains(&arg.as_str())
-    {
-        plain_output();
-        println!("{}", version());
-        return Ok(());
+    if cli.version {
+        return show_version();
     }
-    if args == ["--help"] || args == ["-h"] || args == ["help"] {
-        plain_output();
-        print!("{}", help(color()));
-        return Ok(());
+    if cli.help {
+        return show_help();
     }
-    // v7.7 ticket 187: read-only; the service's environment through systemctl, nothing else.
-    if args == ["compare-modes"] {
-        plain_output();
-        let service = vibeconsole_core::system::service::login_environment();
-        let look = mappings::config_path()
-            .and_then(|path| mappings::read_config(&path))
-            .unwrap_or_default()
-            .look;
-        let binary = mappings::one_shot(&look, "")
-            .ok()
-            .and_then(|argv| argv.first().cloned())
-            .unwrap_or_else(|| "claude".into());
-        print!(
-            "{}",
-            runtime::compare_text(&runtime::compare_modes(
-                &runtime::ModeEnv::here(),
-                &runtime::ModeEnv::parse(&service),
-                (&look.agent_label(), &binary),
-            ))
-        );
-        return Ok(());
+    if let Some(word) = cli.session() {
+        return session(word, cli.emulated.is_some());
     }
-    // v7 ticket 141: read-only, no session, no owner lock, nothing opened for writing.
-    if args == ["describe"] {
-        plain_output();
-        let config = mappings::config_path()
-            .and_then(|path| mappings::read_config(&path))
-            .unwrap_or_default();
-        let xbox = vibeconsole_core::gamepad::Pad::open()
-            .map(|pad| pad.connections())
-            .unwrap_or_default();
-        print!(
-            "{}",
-            mappings::describe_text(&config, input_port().ok().as_deref(), &xbox)
-        );
-        return Ok(());
-    }
-    // Called from agent hooks while the session or service runs: no MIDI, keyboard, or owner lock.
-    if args.first().is_some_and(|s| s == "agent-status") {
-        return status::command(&args[1..]);
-    }
-    if args.first().is_some_and(|s| s == "agent-event") {
-        return status::event_command(&args[1..]);
-    }
-    // v9 ticket 97: the vibeconsole-create-skill skill runs it; no session, no owner lock.
-    if args.first().is_some_and(|s| s == "skill-add") {
-        plain_output();
-        return skills::command(&args[1..]);
-    }
-    // v7.7 ticket 162: Claude Code runs it for its status line; nothing else is opened.
-    if args.first().is_some_and(|s| s == "statusline") {
-        return runtime::statusline();
-    }
-    // v7.9 ticket 20: throwaway prototype, one Codex turn through `codex app-server`.
-    // v7.9 tickets 135, 136: `--limit` is checked first; a timeout also goes to the journal.
-    if args.first().is_some_and(|s| s == "codex-probe") {
-        let (limit, prompt) = vibeconsole_core::codex_probe::options(&args[1..])?;
-        plain_output();
-        let cwd = std::env::current_dir()?;
-        let cwd = cwd.to_str().ok_or("this folder's path isn't text")?;
-        let mut journal = |line: &str| {
-            runtime::journal(line);
-            Ok(())
-        };
-        println!(
-            "{}",
-            vibeconsole_core::codex_probe::run(prompt, cwd, limit, &mut journal)?
-        );
-        return Ok(());
-    }
-    // v7.9 ticket 24: throwaway prototype, the listening window's focus.
-    // v7.9 ticket 250: `--expect "<phrase>"` reports only whether the words matched it.
-    if args.first().is_some_and(|s| s == "listen-probe") {
-        let expect = match &args[1..] {
-            [] => None,
-            [flag, phrase] if flag == "--expect" => Some(phrase.as_str()),
-            _ => return Err("listen-probe: usage: listen-probe [--expect \"<phrase>\"]".into()),
-        };
-        plain_output();
-        println!("{}", vibeconsole_core::listen_probe::probe(expect)?);
-        return Ok(());
-    }
-    if let [command, title, result, expect @ ..] = &args[..]
-        && command == "listen-probe-window"
-        && expect.len() <= 1
-    {
-        let expect = expect.first().map(String::as_str);
-        return vibeconsole_core::listen_probe::window(title, result, expect);
-    }
-    if let [command, title, socket, agent, previous, mode] = &args[..]
-        && command == "listen"
-    {
-        return listening::window(title, socket, agent, previous, mode);
-    }
-    // v7.9 ticket 280: no word or more than one: the command's own "choose …", nothing runs.
-    if let Some(error) = choose_error(&args) {
-        return Err(error.into());
-    }
-    // v7 ticket 129: run as root by Settings -> Xbox tuning through pkexec.
-    if let [command, driver] = &args[..]
-        && command == "xbox-driver"
-    {
-        plain_output();
-        // v7.9 ticket 279: each stage is on disk before it runs.
-        let done = vibeconsole_core::gamepad::switch_driver_here(driver, &mut |line| {
-            runtime::journal(line);
-            vibeconsole_core::system::service::store_journal();
-        })?;
-        println!("{done}");
-        return Ok(());
-    }
-    if let [command, word] = &args[..]
-        && command == "config"
-    {
-        plain_output();
-        return config_command::command(word);
-    }
-    // v7.9 ticket 245: the 7 Xbox page's switch from the command line, after a terminal yes.
-    if let [command, driver] = &args[..]
-        && command == "xbox-driver-switch"
-    {
-        plain_output();
-        println!("{}", terminal::driver_switch_command(driver)?);
-        return Ok(());
-    }
-    // v7 ticket 130: run as root by Settings -> Xbox tuning through pkexec.
-    if let [command, action] = &args[..]
-        && command == "xbox-light-rule"
-    {
-        plain_output();
-        let done = vibeconsole_core::gamepad::light_rule(
-            action,
-            std::path::Path::new(vibeconsole_core::gamepad::RULES),
-            &mut vibeconsole_core::gamepad::run_program(),
-        )?;
-        println!("{done}");
-        return Ok(());
-    }
-    // wispr-flow ticket 01: run as root by 8 System › Problems through pkexec.
-    if let [command, action] = &args[..]
-        && command == "uinput-access"
-    {
-        plain_output();
-        if action != "install" {
-            return Err("uinput-access: choose install".into());
-        }
-        // Readable by every account's check, whatever umask sudo kept.
-        vibeconsole_core::system::files::new_files_are_readable();
-        // Who asked: the account the repair checks, never root's own access.
-        let user = ["PKEXEC_UID", "SUDO_UID"]
-            .iter()
-            .find_map(|name| std::env::var(name).ok()?.parse().ok())
-            .filter(|uid| *uid != 0)
-            .ok_or("uinput-access: run it from your own account with pkexec or sudo")?;
-        let done = vibeconsole_core::uinput::repair(
-            std::path::Path::new("/"),
-            user,
-            &mut vibeconsole_core::gamepad::run_program(),
-        )?;
-        println!("{done}");
-        return Ok(());
-    }
-    // v7.9 ticket 244: run as root by 7 Xbox › Xbox driver through pkexec.
-    if let [command, action] = &args[..]
-        && command == "xbox-driver-helper"
-    {
-        plain_output();
-        let done = vibeconsole_core::gamepad::driver_helper(
-            action,
-            &std::env::current_exe()?,
-            std::path::Path::new(vibeconsole_core::gamepad::HELPER_DIR),
-            std::path::Path::new(vibeconsole_core::gamepad::HELPER_POLICY),
-        )?;
-        println!("{done}");
-        return Ok(());
-    }
-    if let Some(command) = args
-        .first()
-        .filter(|s| runtime::COMMANDS.contains(&s.as_str()))
-    {
-        plain_output();
-        return runtime::command(command, &args[1..]);
-    }
-    if args.first().is_some_and(|s| s == "daemon") {
-        if args[1..]
-            .iter()
-            .any(|s| s != "--feedback" && s != "--start-flow")
-        {
-            return Err("daemon flags: --feedback, --start-flow".into());
-        }
-        if args.len() > 1 {
-            eprintln!(
-                "Legacy daemon flags ignored; saved Flow setting and verified program now control startup."
+    match cli.command.expect("no command is the session") {
+        Command::Version => show_version(),
+        Command::Help => show_help(),
+        // v7.7 ticket 187: read-only; the service's environment through systemctl, nothing else.
+        Command::CompareModes => {
+            plain_output();
+            let service = vibeconsole_core::system::service::login_environment();
+            let look = mappings::config_path()
+                .and_then(|path| mappings::read_config(&path))
+                .unwrap_or_default()
+                .look;
+            let binary = mappings::one_shot(&look, "")
+                .ok()
+                .and_then(|argv| argv.first().cloned())
+                .unwrap_or_else(|| "claude".into());
+            print!(
+                "{}",
+                runtime::compare_text(&runtime::compare_modes(
+                    &runtime::ModeEnv::here(),
+                    &runtime::ModeEnv::parse(&service),
+                    (&look.agent_label(), &binary),
+                ))
             );
+            Ok(())
         }
-        let _owner = runtime::Owner::acquire("login service")?;
-        let path = config_path()?;
-        recover(&path)?;
-        return terminal::daemon(&path, load(&path)?);
+        // v7 ticket 141: read-only, no session, no owner lock, nothing opened for writing.
+        Command::Describe => {
+            plain_output();
+            let config = mappings::config_path()
+                .and_then(|path| mappings::read_config(&path))
+                .unwrap_or_default();
+            let xbox = vibeconsole_core::gamepad::Pad::open()
+                .map(|pad| pad.connections())
+                .unwrap_or_default();
+            print!(
+                "{}",
+                mappings::describe_text(&config, input_port().ok().as_deref(), &xbox)
+            );
+            Ok(())
+        }
+        // Called from agent hooks while the session or service runs: no MIDI, keyboard, or owner
+        // lock.
+        Command::AgentStatus(Words { words }) => status::command(&words),
+        Command::AgentEvent(Words { words }) => status::event_command(&words),
+        // v9 ticket 97: the vibeconsole-create-skill skill runs it; no session, no owner lock.
+        Command::SkillAdd(Words { words }) => {
+            plain_output();
+            skills::command(&words)
+        }
+        // v7.7 ticket 162: Claude Code runs it for its status line; nothing else is opened.
+        Command::Statusline(_) => runtime::statusline(),
+        // v7.9 ticket 20: throwaway prototype, one Codex turn through `codex app-server`.
+        // v7.9 tickets 135, 136: `--limit` is checked first; a timeout also goes to the journal.
+        Command::CodexProbe(Words { words }) => {
+            let (limit, prompt) = vibeconsole_core::codex_probe::options(&words)?;
+            plain_output();
+            let cwd = std::env::current_dir()?;
+            let cwd = cwd.to_str().ok_or("this folder's path isn't text")?;
+            let mut journal = |line: &str| {
+                runtime::journal(line);
+                Ok(())
+            };
+            println!(
+                "{}",
+                vibeconsole_core::codex_probe::run(prompt, cwd, limit, &mut journal)?
+            );
+            Ok(())
+        }
+        // v7.9 ticket 24: throwaway prototype, the listening window's focus.
+        // v7.9 ticket 250: `--expect "<phrase>"` reports only whether the words matched it.
+        Command::ListenProbe(Words { words }) => {
+            let expect = match &words[..] {
+                [] => None,
+                [flag, phrase] if flag == "--expect" => Some(phrase.as_str()),
+                _ => return Err("listen-probe: usage: listen-probe [--expect \"<phrase>\"]".into()),
+            };
+            plain_output();
+            println!("{}", vibeconsole_core::listen_probe::probe(expect)?);
+            Ok(())
+        }
+        Command::ListenProbeWindow(Words { words }) => match &words[..] {
+            [title, result] => vibeconsole_core::listen_probe::window(title, result, None),
+            [title, result, expect] => {
+                vibeconsole_core::listen_probe::window(title, result, Some(expect))
+            }
+            _ => unknown(&args.join(" ")),
+        },
+        Command::Listen(Words { words }) => match &words[..] {
+            [title, socket, agent, previous, mode] => {
+                listening::window(title, socket, agent, previous, mode)
+            }
+            _ => unknown(&args.join(" ")),
+        },
+        // v7 ticket 129: run as root by Settings -> Xbox tuning through pkexec.
+        Command::XboxDriver(Word { word: driver }) => {
+            plain_output();
+            // v7.9 ticket 279: each stage is on disk before it runs.
+            let done = vibeconsole_core::gamepad::switch_driver_here(&driver, &mut |line| {
+                runtime::journal(line);
+                vibeconsole_core::system::service::store_journal();
+            })?;
+            println!("{done}");
+            Ok(())
+        }
+        Command::Config(Word { word }) => {
+            plain_output();
+            config_command::command(&word)
+        }
+        // v7.9 ticket 245: the 7 Xbox page's switch from the command line, after a terminal yes.
+        Command::XboxDriverSwitch(Word { word: driver }) => {
+            plain_output();
+            println!("{}", terminal::driver_switch_command(&driver)?);
+            Ok(())
+        }
+        // v7 ticket 130: run as root by Settings -> Xbox tuning through pkexec.
+        Command::XboxLightRule(Word { word: action }) => {
+            plain_output();
+            let done = vibeconsole_core::gamepad::light_rule(
+                &action,
+                std::path::Path::new(vibeconsole_core::gamepad::RULES),
+                &mut vibeconsole_core::gamepad::run_program(),
+            )?;
+            println!("{done}");
+            Ok(())
+        }
+        // wispr-flow ticket 01: run as root by 8 System › Problems through pkexec.
+        Command::UinputAccess(Word { word: action }) => {
+            plain_output();
+            if action != "install" {
+                return Err("uinput-access: choose install".into());
+            }
+            // Readable by every account's check, whatever umask sudo kept.
+            vibeconsole_core::system::files::new_files_are_readable();
+            // Who asked: the account the repair checks, never root's own access.
+            let user = ["PKEXEC_UID", "SUDO_UID"]
+                .iter()
+                .find_map(|name| std::env::var(name).ok()?.parse().ok())
+                .filter(|uid| *uid != 0)
+                .ok_or("uinput-access: run it from your own account with pkexec or sudo")?;
+            let done = vibeconsole_core::uinput::repair(
+                std::path::Path::new("/"),
+                user,
+                &mut vibeconsole_core::gamepad::run_program(),
+            )?;
+            println!("{done}");
+            Ok(())
+        }
+        // v7.9 ticket 244: run as root by 7 Xbox › Xbox driver through pkexec.
+        Command::XboxDriverHelper(Word { word: action }) => {
+            plain_output();
+            let done = vibeconsole_core::gamepad::driver_helper(
+                &action,
+                &std::env::current_exe()?,
+                std::path::Path::new(vibeconsole_core::gamepad::HELPER_DIR),
+                std::path::Path::new(vibeconsole_core::gamepad::HELPER_POLICY),
+            )?;
+            println!("{done}");
+            Ok(())
+        }
+        Command::Setup(setup) => {
+            plain_output();
+            runtime::command(setup)
+        }
+        Command::Daemon(legacy) => {
+            if legacy.any() {
+                eprintln!(
+                    "Legacy daemon flags ignored; saved Flow setting and verified program now control startup."
+                );
+            }
+            let _owner = runtime::Owner::acquire("login service")?;
+            let path = config_path()?;
+            recover(&path)?;
+            terminal::daemon(&path, load(&path)?)
+        }
+        Command::EmulatedTool(_)
+        | Command::Configure
+        | Command::List
+        | Command::Detect
+        | Command::Get
+        | Command::Run
+        | Command::FeedbackRead => unreachable!("handled above"),
     }
-    if args.len() > 1
-        || args
-            .first()
-            .is_some_and(|arg| !SESSION.contains(&arg.as_str()))
+}
+
+fn show_version() -> Result<()> {
+    plain_output();
+    println!("{}", version());
+    Ok(())
+}
+fn show_help() -> Result<()> {
+    plain_output();
+    print!("{}", help(color()));
+    Ok(())
+}
+fn unknown(typed: &str) -> ! {
+    eprintln!(
+        "unknown command '{typed}'\n\nUsage: vibeconsole [command] [flags]\nRun vibeconsole --help for the commands."
+    );
+    std::process::exit(2)
+}
+
+/// Records the call in <dir>/tools.log and runs nothing. v7.8 ticket 95: a call listed in
+/// <dir>/answers.tsv (`<the tools.log line>\t<output>`, written by a check) prints that fixed
+/// output, e.g. a tmux agent's pane as alive; nothing else answers.
+fn emulated_tool(words: &[String]) -> Result<()> {
+    let [dir, call @ ..] = words else {
+        return Err("emulated-tool <dir> <program> [args]".into());
+    };
+    if !std::path::Path::new(dir).is_absolute() {
+        return Err("emulated-tool: the folder must be absolute".into());
+    }
+    vibeconsole_core::set_emulated(dir.into());
+    let line = format!("{call:?}");
+    vibeconsole_core::emulated_log("tools.log", &line);
+    let answers = std::fs::read_to_string(std::path::Path::new(dir).join("answers.tsv"));
+    if let Some(answer) = (answers.unwrap_or_default().lines())
+        .find_map(|l| l.split_once('\t').filter(|(call, _)| *call == line))
     {
-        eprintln!(
-            "unknown command '{}'\n\nUsage: vibeconsole [command] [flags]\nRun vibeconsole --help for the commands.",
-            args.join(" ")
-        );
-        std::process::exit(2);
+        println!("{}", answer.1);
     }
+    Ok(())
+}
+
+/// The commands that open the session or read the controller (`Cli::session`'s word).
+fn session(word: &str, emulated: bool) -> Result<()> {
     let path = config_path()?;
     // Only read here: moving an old `mappings.tsv` waits for the owner lock.
     let mappings = mappings::read_config(&path)?.mappings;
     // A running login service is paused for the session and started on quit (ticket 20).
-    let _owner = if args == ["list"] || emulated {
-        if args == ["list"] {
+    let _owner = if word == "list" || emulated {
+        if word == "list" {
             plain_output();
         }
         if emulated {
@@ -551,12 +520,8 @@ fn main() -> Result<()> {
         recover(&path)?;
         Some(owner)
     };
-    if args.is_empty() || args == ["configure"] || args == ["--paused"] || args == ["detect"] {
-        return terminal::start(
-            &path,
-            mappings,
-            args.first().map(String::as_str).unwrap_or("session"),
-        );
+    if matches!(word, "session" | "configure" | "--paused" | "detect") {
+        return terminal::start(&path, mappings, word);
     }
     println!("Configuration: {}", path.display());
     if mappings.is_empty() {
@@ -584,7 +549,7 @@ fn main() -> Result<()> {
             println!("{default} | default");
         }
     }
-    match args.first().map(String::as_str).unwrap_or("detect") {
+    match word {
         "list" => Ok(()),
         "feedback-read" => feedback::read_only(),
         "detect" => unreachable!("handled by terminal session"),
@@ -700,61 +665,14 @@ mod tests {
         }
     }
 
-    /// v7.9 ticket 280: the Xbox driver commands with no word, or more than one, say their
-    /// own "choose …" (nothing runs); one word goes on to the command's own check.
-    #[test]
-    fn xbox_driver_commands_without_one_word_say_choose() {
-        let error = |args: &[&str]| {
-            super::choose_error(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
-        };
-        for extra in [&[][..], &["xone", "now"][..]] {
-            for (command, says) in [
-                ("xbox-driver", "xbox-driver: choose xpad or xone"),
-                (
-                    "xbox-driver-switch",
-                    "xbox-driver-switch: choose xpad or xone; nothing changed",
-                ),
-                (
-                    "xbox-light-rule",
-                    "xbox-light-rule: choose install or remove",
-                ),
-                ("uinput-access", "uinput-access: choose install"),
-                ("config", "config: choose check or restore"),
-                (
-                    "xbox-driver-helper",
-                    "xbox-driver-helper: choose install or remove",
-                ),
-            ] {
-                let args = [&[command][..], extra].concat();
-                assert_eq!(error(&args).as_deref(), Some(says), "{args:?}");
-            }
-        }
-        assert_eq!(error(&["xbox-driver-switch", "xone"]), None);
-        assert_eq!(error(&["list", "a", "b"]), None);
-        assert_eq!(error(&[]), None);
-    }
-
     /// Ticket 22/23: help lists every accepted command; piped help is plain; version has no I/O.
     #[test]
     fn help_lists_every_command_and_pipes_plain() {
         let plain = super::help(false);
-        let commands = super::SESSION
-            .iter()
-            .chain(crate::runtime::COMMANDS.iter())
-            .chain(&[
-                "agent-status",
-                "agent-event",
-                "statusline",
-                "skill-add",
-                "daemon",
-                "xbox-driver",
-                "xbox-driver-switch",
-                "xbox-driver-helper",
-                "config",
-                "--help",
-                "--version",
-            ]);
-        for command in commands {
+        let cli = <super::Cli as clap::CommandFactory>::command();
+        let commands = cli.get_subcommands().filter(|c| !c.is_hide_set());
+        let flags = ["--paused", "--emulated", "--help", "--version"];
+        for command in commands.map(|c| c.get_name()).chain(flags) {
             assert!(plain.contains(command), "{command} missing from help");
         }
         for state in crate::status::STATES {

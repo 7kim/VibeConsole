@@ -32,12 +32,13 @@ impl Settings {
         self
     }
     /// As [`Self::unechoed`], and Ctrl+S, Ctrl+Q, Enter and what is printed come through as
-    /// they are. Ctrl+C still ends the program.
+    /// they are. Ctrl+C still ends the program. A read never waits: with nothing typed it
+    /// returns 0 bytes, so only [`Ready::closed`] says the terminal is gone.
     pub fn session(self) -> Self {
         let mut raw = self.unechoed();
         raw.0.c_iflag &= !(libc::IXON | libc::ICRNL);
         raw.0.c_oflag &= !libc::OPOST;
-        raw.0.c_cc[libc::VMIN] = 1;
+        raw.0.c_cc[libc::VMIN] = 0;
         raw.0.c_cc[libc::VTIME] = 0;
         raw
     }
@@ -77,6 +78,7 @@ pub fn readable<const N: usize>(inputs: [RawFd; N], ms: i32) -> io::Result<[Read
     Ok(fds.map(|fd| Ready {
         any: fd.revents != 0,
         bytes: fd.revents & libc::POLLIN != 0,
+        closed: fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0,
     }))
 }
 /// What [`readable`] saw on one input.
@@ -85,6 +87,7 @@ pub struct Ready {
     /// Something: bytes, or it closed.
     pub any: bool,
     pub bytes: bool,
+    pub closed: bool,
 }
 /// What to give [`readable`] for an open socket or device.
 pub fn input(open: &impl AsRawFd) -> RawFd {

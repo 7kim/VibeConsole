@@ -9,4 +9,5 @@ description = "A userspace Xbox controller driver: GIP over the USB cable, a nor
 evdev = "0.13.2"
 libc = { version = "0.2", default-features = false }
 nusb = "0.2.9"
-signal-hook = { version = "0.4.4", default-features = false }
+# 0.3, the one crossterm uses, so the build has one (v7.10 enhancement 11).
+signal-hook = { version = "0.3.18", default-features = false }

@@ -218,29 +218,6 @@ fn service_follows_verified_programs_and_leaves_unmatched_or_piano_inactive() {
     assert!(ui.wanted_run && !ui.suspended && ui.context_verified);
     std::fs::remove_dir_all(dir).unwrap();
 }
-#[test]
-fn modified_navigation_keys_decode_without_changing_text_keys() {
-    for (sequence, key) in [
-        (&b"1;2A"[..], Key::Up),
-        (&b"1;5B"[..], Key::Down),
-        (&b"1;3C"[..], Key::Right),
-        (&b"13;5u"[..], Key::Enter),
-        (&b"32;3u"[..], Key::Space),
-        (&b"27;2u"[..], Key::Escape),
-        (&b"27;5;13~"[..], Key::Enter),
-        (&b"27;3;32~"[..], Key::Space),
-        (&b"27;2;27~"[..], Key::Escape),
-    ] {
-        assert_eq!(csi_key(sequence), key);
-    }
-    assert_eq!(csi_key(b"65;2u"), Key::Other); // printable text is not rewritten
-    assert_eq!(csi_key(b"1;9A"), Key::Other);
-    // v7.7 ticket 213: kitty keyboard protocol repeat (`:2`) and release (`:3`) reports
-    // are never an Enter press, nor is a bare `13u` or `13;1u`.
-    for sequence in [&b"13;1:2u"[..], b"13;1:3u", b"13;5:3u", b"13u", b"13;1u"] {
-        assert_eq!(csi_key(sequence), Key::Other, "{sequence:?}");
-    }
-}
 #[derive(Default)]
 struct Script {
     /// v7.8 ticket 48: the agent fails with this (missing CLI, an error) instead of replying.
@@ -8160,11 +8137,6 @@ fn controller_map_shows_the_held_layer() {
 /// what Enter does there; the wheel moves; a release or another button does nothing.
 #[test]
 fn a_click_switches_tabs_and_opens_rows() {
-    assert_eq!(csi_key(b"<0;12;1M"), Key::Click(12, 1));
-    assert_eq!(csi_key(b"<0;12;1m"), Key::Other, "a release");
-    assert_eq!(csi_key(b"<64;3;3M"), Key::Up);
-    assert_eq!(csi_key(b"<65;3;3M"), Key::Down);
-    assert_eq!(csi_key(b"<2;3;3M"), Key::Other, "the right button");
     let (dir, mut ui, _ran, _) = configure_session("mouse");
     ui.at_menu = true;
     let at = |frame: &str, text: &str| {
@@ -34679,7 +34651,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 26065;
+    const TERMINAL_LINES: usize = 25949;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`.
     const HOST_USES: usize = 40;
