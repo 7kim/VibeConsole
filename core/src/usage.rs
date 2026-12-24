@@ -7,7 +7,15 @@ use std::path::{Path, PathBuf};
 
 /// What is counted: presses per control, fired actions per family, keys typed for you,
 /// prompts sent per prompt name, agents answered (key: seconds they waited).
-pub const KINDS: [&str; 5] = ["press", "family", "keys", "prompt", "answered"];
+pub const KINDS: [&str; 7] = [
+    "press",
+    "family",
+    "keys",
+    "prompt",
+    "answered",
+    "project",
+    "project-prompt",
+];
 
 /// One day's counts by (kind, key).
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -287,6 +287,7 @@ struct Script {
     pasted: Option<[&'static str; 2]>,
     /// Every request sent to Claude (v7 ticket 141).
     asked: Vec<String>,
+    asking: Option<String>,
     /// v7.7 ticket 175: each ask's whole command, argument by argument.
     agent_argv: Vec<Vec<String>>,
     /// v7.7 ticket 182: a taller screen than the default 24 rows, when set.
@@ -491,6 +492,12 @@ impl Devices for Script {
     }
 }
 impl Host for Script {
+    fn asking(&self) -> Option<String> {
+        self.asking.clone()
+    }
+    fn set_asking(&mut self, project: Option<String>) {
+        self.asking = project;
+    }
     fn password_store(&self) -> std::sync::Arc<dyn vibeconsole_core::passwords::Store> {
         (self.store.clone()).unwrap_or_else(vibeconsole_core::passwords::system_store)
     }
@@ -3927,17 +3934,21 @@ fn program_select_lists_both_devices_by_name() {
         keys: [Down, Down, Enter].into(),
         ..Default::default()
     };
+    let none = crate::projects::Programs::default();
+    let mut programs = none.clone(); // v9 ticket 17: each program's project beside its name
+    programs[0][1] = Some("site".into());
     let picked = program_select(
         &mut ui,
         &akai,
         &xbox,
         Picked::Akai(mappings::Context::akai(0)),
+        &programs,
     )
     .unwrap();
     let screen = ui.screens.last().unwrap();
     for row in [
         "TradingView · Akai",
-        "Program 2 · Akai",
+        "Program 2 · Akai · project site",
         "Apps · Xbox",
         "Program 2 · Xbox",
     ] {
@@ -3949,7 +3960,7 @@ fn program_select_lists_both_devices_by_name() {
         keys: [Enter].into(),
         ..Default::default()
     };
-    let picked = program_select(&mut ui, &[], &xbox, Picked::Xbox(2)).unwrap();
+    let picked = program_select(&mut ui, &[], &xbox, Picked::Xbox(2), &none).unwrap();
     let screen = ui.screens.last().unwrap();
     assert!(screen.contains("Apps") && !screen.contains("· Xbox") && !screen.contains("· Akai"));
     assert_eq!(picked, Some(Picked::Xbox(2)));
@@ -3963,6 +3974,7 @@ fn program_select_lists_both_devices_by_name() {
         &akai,
         &[],
         Picked::Akai(mappings::Context::akai(0)),
+        &none,
     )
     .unwrap();
     assert!(!ui.screens.last().unwrap().contains("Apps"));
@@ -3989,6 +4001,7 @@ fn program_select_shows_late_akai_names_on_the_same_row() {
         &defaults,
         &xbox,
         Picked::Akai(mappings::Context::akai(2)),
+        &<_>::default(),
     )
     .unwrap();
     assert!(
@@ -4950,6 +4963,7 @@ fn a_walk_of_the_tabs_opens_every_old_command_and_settings_row() {
             PASSWORDS,
             DICTATION_HEALTH,
             PROMPT_CATEGORIES,
+            PROJECTS,
             PRACTICE,
         ])
         .chain(lists)
@@ -6223,6 +6237,10 @@ fn ask_for_mappings_fills_empty_buttons_and_asks_before_replacing() {
     };
     assert_eq!(on(pad).as_deref(), Some("Ctrl+A"));
     assert_eq!(on(Control::button(6)).as_deref(), Some("Ctrl+N"));
+    projects::recorded(
+        "declined-replacement",
+        serde_json::json!({"Bank A Pad 1": on(pad), "Xbox LT": on(Control::button(6))}),
+    );
     // Replace, then Save.
     mappings::save(&path, &[Mapping::new(pad, "Ctrl+A", "hold").unwrap()]).unwrap();
     let (_, screens, _) = run(&good, vec![Down, Enter, Down, Enter]);
@@ -6351,7 +6369,7 @@ fn ask_to_set_up_agents_sends_only_names_and_paths() {
     let config = mappings::load_config(&path).unwrap();
     let api = config.agents.iter().find(|a| a.name == "api").unwrap();
     assert_eq!(
-        (api.launch.as_str(), api.dir.as_deref(), api.octave),
+        (api.launch.as_str(), config.agent_folder(api), api.octave),
         ("claude", Some(proj.as_str()), 2)
     );
     assert_eq!(config.agent_dir.as_deref(), Some(proj.as_str()));
@@ -6451,16 +6469,11 @@ fn ask_to_set_up_agents_offers_replacements_and_saves_only_after_all_checks() {
     );
     let mut expected = config;
     expected.agent_dir = Some(refused.display().to_string());
-    expected
-        .light_folders
-        .push((refused.display().to_string(), 2));
+    expected.adopt_lights(vec![(refused.display().to_string(), 2)]);
     for (name, folder) in [("orca-first", first), ("orca-second", second)] {
-        expected
-            .agents
-            .iter_mut()
-            .find(|agent| agent.name == name)
-            .unwrap()
-            .dir = Some(folder.display().to_string());
+        let project = expected.adopt_folder(folder.to_str().unwrap());
+        let agent = expected.agents.iter_mut().find(|a| a.name == name);
+        agent.unwrap().project = Some(project);
     }
     assert_eq!(mappings::load_config(&path).unwrap(), expected);
     assert_eq!(mappings::history(&path).len(), history.len() + 1);
@@ -6479,7 +6492,7 @@ fn ask_to_map_agents_jumps_only_to_your_agents() {
     let mut config = mappings::Config::default();
     let mut orca = mappings::Agent::new("orca-claude", "claude", "orca-claude").unwrap();
     orca.host = mappings::Host::Orca;
-    orca.dir = Some("/work/api".into());
+    orca.project = Some(config.adopt_folder("/work/api"));
     config.agents.push(orca);
     mappings::save_config(&path, &config).unwrap();
     let reply = |folder: &str| {
@@ -6504,8 +6517,10 @@ fn ask_to_map_agents_jumps_only_to_your_agents() {
         )
     };
     let run = |claude: String| {
+        crate::projects::set_current(&path, Some("api")).unwrap();
         let mut ui = Script {
-            keys: vec![Enter, Down, Space, Enter, Down, Enter].into(), // Xbox only; Save
+            // No project (its folder is gone, so it is asked); Xbox only; Save.
+            keys: vec![Up, Enter, Enter, Down, Space, Enter, Down, Enter].into(),
             claude,
             ..Default::default()
         };
@@ -11048,7 +11063,7 @@ fn live_orca_uses_hook_folder_and_labels_workspace_fallback() {
     live.push(other);
     ui.agents.orca_places = orca_places(&config, Some(&live), &hooks);
     assert_eq!(omp_status(&mut ui), "STATUS UNKNOWN");
-    config.agents[1].dir = Some("/work/VibeConsole".into());
+    config.adopt_agents(vec![None, Some("/work/VibeConsole".into())]);
     assert_eq!(
         orca_places(&config, Some(&live), &hooks)["orca-omp"]
             .live()
@@ -11070,7 +11085,7 @@ fn orca_agent_folder_matches_workspaces_inside_it() {
     let mut config = mappings::Config::default();
     let mut agent = mappings::Agent::new("orca-claude", "claude", "orca-claude").unwrap();
     agent.host = mappings::Host::Orca;
-    agent.dir = Some("/x/Documents".into());
+    agent.project = Some(config.adopt_folder("/x/Documents"));
     config.agents = vec![agent];
     ui.agents.states = vec![("orca-claude".into(), "orca-claude".into(), AgentState::Idle)];
     ui.agents.places = vec![(mappings::Host::Orca, None)];
@@ -18693,7 +18708,7 @@ fn effort_knob_says_what_it_typed_and_never_starts_an_idle_agent() {
         name: name.into(),
         launch: "claude".into(),
         window: format!("w{name}"),
-        dir: None,
+        project: None,
         octave: 1,
         host,
         session: None,
@@ -22502,7 +22517,7 @@ fn agents_live_in_tmux_orca_or_herdr_and_t3_is_refused_by_name() {
         (
             agents[0].host,
             agents[0].launch.as_str(),
-            agents[0].dir.as_deref()
+            folder_of(&path, 0).as_deref()
         ),
         (mappings::Host::Orca, "claude", Some(app.as_str()))
     );
@@ -22571,7 +22586,7 @@ fn agents_offer_app_server_for_a_codex_launch() {
             agents[0].host,
             agents[0].launch.as_str(),
             agents[0].window.as_str(),
-            agents[0].dir.as_deref()
+            folder_of(&path, 0).as_deref()
         ),
         (
             mappings::Host::AppServer,
@@ -22630,11 +22645,12 @@ fn an_app_server_agent_with_no_server_shows_not_running() {
             name: "cx-149".into(),
             launch: "codex".into(),
             window: "cx-149".into(),
-            dir: Some(work.clone()),
+            project: Some("work".into()),
             octave: 1,
             host: mappings::Host::AppServer,
             session: None,
         }],
+        projects: vec![crate::projects::Project::new("work", &work)],
         ..mappings::Config::default()
     };
     mappings::save_config(&path, &config).unwrap();
@@ -22736,7 +22752,7 @@ fn saving_an_orca_agent_checks_its_folder_with_orca() {
     assert!(!screens.contains("not checked"), "{screens}");
     let agents = mappings::load_config(&path).unwrap().agents;
     assert_eq!(
-        (agents.len(), agents[0].host, agents[0].dir.as_deref()),
+        (agents.len(), agents[0].host, folder_of(&path, 0).as_deref()),
         (1, mappings::Host::Orca, None)
     );
     std::fs::remove_dir_all(dir).unwrap();
@@ -22905,7 +22921,7 @@ fn an_agent_without_a_folder_is_offered_every_session_and_a_new_default_drops_it
     assert!(save_changed_agent_folders(&mut ui, &path, &current, next).unwrap());
     let kept = mappings::load_config(&path).unwrap().agents[0].clone();
     assert_eq!(
-        (kept.dir, kept.session.as_deref()),
+        (folder_of(&path, 0), kept.session.as_deref()),
         (Some(same), Some("id-9"))
     );
     let mut next = current.clone();
@@ -22918,6 +22934,11 @@ fn an_agent_without_a_folder_is_offered_every_session_and_a_new_default_drops_it
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The folder of agent `index` as saved: its project's.
+fn folder_of(path: &Path, index: usize) -> Option<String> {
+    let config = mappings::load_config(path).unwrap();
+    config.agent_folder(&config.agents[index]).map(Into::into)
+}
 /// v9 ticket 102: Edit keeps the chosen session while the agent stays in its folder, and drops
 /// it when its folder changes.
 #[test]
@@ -22929,17 +22950,22 @@ fn editing_an_orca_agent_keeps_its_session_only_in_the_same_folder() {
     let path = dir.join("mappings.tsv");
     let mut agent = mappings::Agent::new("one", "claude", "one").unwrap();
     agent.host = mappings::Host::Orca;
-    agent.dir = Some(dir.to_str().unwrap().into());
+    agent.project = Some("own".into());
     agent.session = Some("id-1".into());
     let config = mappings::Config {
         agents: vec![agent],
+        projects: vec![crate::projects::Project::new("own", dir.to_str().unwrap())],
         ..mappings::Config::default()
     };
     mappings::save_config(&path, &config).unwrap();
     let edit = |folder: &str| {
         let mut keys = vec![Enter, Enter, Enter, Enter]; // Edit, name, host, kind
-        keys.extend(typed(folder));
-        keys.extend([Enter, Enter]); // folder, octave
+        if !folder.is_empty() {
+            keys.extend([Down, Enter]); // Another folder…
+            keys.extend(typed(dir.to_str().unwrap()));
+            keys.extend(typed(folder));
+        }
+        keys.extend([Enter, Enter]); // project or folder, octave
         let mut ui = Script {
             keys: keys.into(),
             ..Default::default()
@@ -22950,7 +22976,7 @@ fn editing_an_orca_agent_keeps_its_session_only_in_the_same_folder() {
     };
     assert_eq!(edit("").session.as_deref(), Some("id-1"));
     let moved = edit("/a");
-    assert!(moved.dir.unwrap().ends_with("/a"));
+    assert!(folder_of(&path, 0).unwrap().ends_with("/a"));
     assert_eq!(moved.session, None);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -22965,10 +22991,11 @@ fn a_pad_can_jump_to_an_agent_with_its_own_session() {
     let path = dir.join("mappings.tsv");
     let mut agent = mappings::Agent::new("two", "claude", "two").unwrap();
     agent.host = mappings::Host::Orca;
-    agent.dir = Some("/work/a".into());
+    agent.project = Some("a".into());
     agent.session = Some("id-2".into());
     let config = mappings::Config {
         agents: vec![agent],
+        projects: vec![crate::projects::Project::new("a", "/work/a")],
         ..mappings::Config::default()
     };
     mappings::save_config(&path, &config).unwrap();
@@ -22984,7 +23011,7 @@ fn a_pad_can_jump_to_an_agent_with_its_own_session() {
     assert_eq!(mapping.action.encode(), "orca-jump:@two:/work/a");
     // Without any folder it is still offered; `Map agents` accepts the jump it offers.
     let mut config = config;
-    config.agents[0].dir = None;
+    config.agents[0].project = None;
     mappings::save_config(&path, &config).unwrap();
     let mut ui = Script {
         keys: [Down, Enter, Enter].into(),
@@ -23015,7 +23042,7 @@ fn agents_tab_marks_orca_agents_whose_folder_orca_refuses() {
     ] {
         let mut agent = mappings::Agent::new(name, "claude", name).unwrap();
         agent.host = mappings::Host::Orca;
-        agent.dir = Some(folder.clone());
+        agent.project = Some(config.adopt_folder(folder));
         config.agents.push(agent);
     }
     mappings::save_config(&path, &config).unwrap();
@@ -23057,12 +23084,9 @@ fn agents_tab_marks_orca_agents_whose_folder_orca_refuses() {
     );
     // Fixing a folder asks again and clears the mark.
     let mut fixed = mappings::load_config(&path).unwrap();
-    fixed
-        .agents
-        .iter_mut()
-        .find(|a| a.name == "on-docs")
-        .unwrap()
-        .dir = Some(proj.clone());
+    let project = fixed.adopt_folder(&proj);
+    let agent = fixed.agents.iter_mut().find(|a| a.name == "on-docs");
+    agent.unwrap().project = Some(project);
     mappings::save_config(&path, &fixed).unwrap();
     let shown = rows(&mut ui);
     assert!(!row(&shown, "on-docs").contains(mark), "{shown:?}");
@@ -23101,7 +23125,7 @@ fn agents_tab_checks_slow_orca_folders_with_one_deadline() {
     for (name, folder) in ["first", "second", "third"].into_iter().zip(&folders) {
         let mut agent = mappings::Agent::new(name, "claude", name).unwrap();
         agent.host = mappings::Host::Orca;
-        agent.dir = Some(folder.clone());
+        agent.project = Some(config.adopt_folder(folder));
         config.agents.push(agent);
     }
     mappings::save_config(&path, &config).unwrap();
@@ -23178,7 +23202,7 @@ fn agents_sublist_marks_refused_orca_folders_and_rechecks_after_an_edit() {
     ] {
         let mut agent = mappings::Agent::new(name, "claude", name).unwrap();
         agent.host = mappings::Host::Orca;
-        agent.dir = folder.cloned();
+        agent.project = folder.map(|folder| config.adopt_folder(folder));
         config.agents.push(agent);
     }
     mappings::save_config(&path, &config).unwrap();
@@ -23220,9 +23244,15 @@ fn agents_sublist_marks_refused_orca_folders_and_rechecks_after_an_edit() {
     assert_unchanged(&config_folder(&path), &before, "the config folder");
 
     // Edit on-docs, confirm the existing name, host and kind, then save a valid folder.
-    ui.keys = [&[Enter; 5][..], &typed(&work), &[Enter, Enter, Escape]]
-        .concat()
-        .into();
+    let another = [Up, Enter]; // Another folder…
+    ui.keys = [
+        &[Enter; 5][..],
+        &another,
+        &typed(&work),
+        &[Enter, Enter, Escape],
+    ]
+    .concat()
+    .into();
     ui.run_error = None;
     ui.ran.clear();
     agents_menu(&mut ui, &path).unwrap();
@@ -23268,7 +23298,7 @@ fn a_refused_orca_folder_offers_orcas_workspace_folders() {
     config.vars.push(("ORCA_WORKSPACE".into(), other.clone()));
     let mut codex = mappings::Agent::new("orca-codex", "codex", "orca-codex").unwrap();
     codex.host = mappings::Host::Orca;
-    codex.dir = Some("${ORCA_WORKSPACE}".into());
+    codex.project = Some(config.adopt_folder("${ORCA_WORKSPACE}"));
     let local = mappings::Agent::new("local-codex", "codex", "local-codex").unwrap();
     config.agents = vec![codex, local];
     mappings::save_config(&path, &config).unwrap();
@@ -23290,7 +23320,7 @@ fn a_refused_orca_folder_offers_orcas_workspace_folders() {
     add.extend(typed("orca-claude"));
     add.extend([Enter, Down, Enter]); // name, Orca
     add.extend(typed("claude"));
-    add.push(Enter);
+    add.extend([Enter, Up, Enter]); // Another folder…
     let save = |start: &[Key], then: &[Key], list: Option<&str>| {
         let mut keys = start.to_vec();
         keys.extend(typed(&documents));
@@ -23350,8 +23380,9 @@ fn a_refused_orca_folder_offers_orcas_workspace_folders() {
     let agents = mappings::load_config(&path).unwrap().agents;
     assert_eq!(&agents[..2], &config.agents);
     assert_eq!(
-        (agents.len(), agents[2].host, agents[2].dir.as_deref()),
-        (3, mappings::Host::Orca, Some(other.as_str()))
+        (agents.len(), agents[2].host, folder_of(&path, 2).as_deref()),
+        // The project that has this folder already, as its folder is written.
+        (3, mappings::Host::Orca, Some("${ORCA_WORKSPACE}"))
     );
     mappings::save_config(&path, &config).unwrap();
     let before = config_folder(&path);
@@ -23360,7 +23391,7 @@ fn a_refused_orca_folder_offers_orcas_workspace_folders() {
     edit.extend(std::iter::repeat_n(Backspace, "orca-codex".len()));
     edit.extend(typed("renamed-codex"));
     edit.extend([Enter, Enter, Enter]); // name, current host, current launch
-    edit.extend(std::iter::repeat_n(Backspace, "${ORCA_WORKSPACE}".len()));
+    edit.extend([Down, Enter]); // Another folder…
     let (screens, _) = save(&edit, &[Escape], Some(&list));
     let offer = screens
         .split("\n----\n")
@@ -23481,7 +23512,7 @@ fn history_checks_an_orca_folder_before_restoring_a_setup() {
     let mut old = current.clone();
     let mut agent = mappings::Agent::new("orca-claude", "claude", "orca-claude").unwrap();
     agent.host = mappings::Host::Orca;
-    agent.dir = Some(documents.clone());
+    agent.project = Some(old.adopt_folder(&documents));
     old.agents.push(agent);
     mappings::save_config(&path, &old).unwrap();
     mappings::save_config(&path, &current).unwrap();
@@ -23698,8 +23729,8 @@ fn agents_take_a_directory_override_and_refuse_a_missing_one() {
             .any(|s| s.starts_with("Not saved:") && s.contains("missing"))
     );
     let config = mappings::load_config(&path).unwrap();
-    assert_eq!(config.agents[0].dir.as_deref(), Some(repo.as_str()));
-    assert_eq!(config.agents[1].dir, None);
+    assert_eq!(folder_of(&path, 0).as_deref(), Some(repo.as_str()));
+    assert_eq!(config.agents[1].project, None);
     // Ticket 14: the agent's status-light octave is edited and saved with it.
     assert_eq!(config.agents[0].octave, 4);
     assert_eq!(config.agents[1].octave, -1);
@@ -29650,16 +29681,16 @@ fn status_lights_need_a_running_interactive_non_piano_session_and_can_be_turned_
     assert_eq!((shown.octave, shown.tempo), (Some(-3), Some(240)));
     // Folders, Every other session and edited patterns survive a save in config v15.
     let mut config = mappings::load_config(&path).unwrap();
-    config.light_folders = vec![("/work/app".into(), folder)];
+    config.adopt_lights(vec![("/work/app".into(), folder)]);
     config.light_other_on = true;
     config.light_patterns.states[2].1 = crate::status::Octave::Steady;
     config.light_patterns.fast = 280;
     mappings::save_config(&path, &config).unwrap();
     let reloaded = mappings::load_config(&path).unwrap();
-    assert_eq!(reloaded.light_folders, config.light_folders);
+    assert_eq!(reloaded.projects, config.projects);
     assert_eq!(reloaded.light_patterns, config.light_patterns);
     assert!(reloaded.light_other_on && reloaded.light_other == 2);
-    config.light_folders.push(("relative".into(), folder));
+    config.adopt_lights(vec![("relative".into(), folder)]);
     assert!(mappings::save_config(&path, &config).is_err());
     // A v12 file loads with Status lights On and the spec's per-agent defaults.
     let mut old = String::from("vibeconsole-mappings-v12\nidle\t-\t-\t-\n");
@@ -30033,7 +30064,7 @@ fn a_single_use_prompt_sent_once_moves_to_done_with_its_note() {
             name: "claude".into(),
             launch: "claude".into(),
             window: "claude".into(),
-            dir: None,
+            project: None,
             octave: 1,
             host: mappings::Host::Tmux,
             session: None,
@@ -34439,7 +34470,7 @@ fn live_says_terminal_turns_are_not_seen_while_codex_hooks_are_missing() {
         name: "cx-319".into(),
         launch: "codex".into(),
         window: "cx-319".into(),
-        dir: Some(std::env::temp_dir().to_str().unwrap().into()),
+        project: Some(config.adopt_folder(std::env::temp_dir().to_str().unwrap())),
         octave: 1,
         host: mappings::Host::AppServer,
         session: None,
@@ -34713,7 +34744,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 22639;
+    const TERMINAL_LINES: usize = 22583;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`.
     const HOST_USES: usize = 40;
@@ -37433,6 +37464,7 @@ fn a_renamed_prompt_keeps_each_sequences_place() {
 }
 mod agent_state;
 mod held_keys;
+mod projects;
 mod refresh;
 mod remove_many;
 mod run_modes;

@@ -38,8 +38,9 @@ pub const SETTINGS_VERSION: u64 = 11;
 /// state; a version 1 file's single brightness loads into all four. Ticket 212: 3 holds
 /// `rgb_in_step`; older files load it on (the shipped default). Ticket 237: 4 holds
 /// `rgb_step_period` (ms); older files load 4000. v7.8 ticket 28: 5 holds `follows` (each
-/// device's agent, or "all"); older files load "all".
-pub const LIGHTS_VERSION: u64 = 5;
+/// device's agent, or "all"); older files load "all". v9 ticket 17: 6 has no `folders`: they
+/// are agents.json's projects.
+pub const LIGHTS_VERSION: u64 = 6;
 /// v7.8: mappings.json's own version: 2 holds v7.8's new action words (ticket 10: `media:…`);
 /// a version 1 file loads as it is (it has none of them). An older VibeConsole refuses a
 /// version 2 file by its version, not by an unknown word.
@@ -79,7 +80,10 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// `xbox.programs` with their layers, `midi`, `buttons`, `answer`, `legacy`), a profile's as
 /// `overrides` with their context as a word, and takes the programs' idle settings and the
 /// Xbox programs' names and mouse sticks from devices.json.
-pub const MAPPINGS_VERSION: u64 = 25;
+/// v26 (v9 ticket 17) adds each program's `project` and `prompt_projects`, the project a saved
+/// prompt was written for; older files have none. It may hold `project:<name>`,
+/// `needs-me:project`, `handoff:<name>` and `@project` as an agent.
+pub const MAPPINGS_VERSION: u64 = 26;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -102,8 +106,9 @@ pub const MAPPINGS_VERSION: u64 = 25;
 pub const DEVICES_VERSION: u64 = 15;
 /// agents.json: v2 (v7.8 ticket 47) adds `agent_installer`; v1 files load Auto. v3 (v7.9
 /// ticket 141) adds host `app-server`; v2 files load unchanged. v4 (v9 ticket 102) adds an Orca
-/// agent's `session`; older files load none.
-pub const AGENTS_VERSION: u64 = 4;
+/// agent's `session`; older files load none. v5 (v9 ticket 17) adds `projects`, and an agent names
+/// one as its `project`; an older file's folders (`dir`, and lights.json's) become projects.
+pub const AGENTS_VERSION: u64 = 5;
 /// The version this VibeConsole saves `file` as.
 fn newest(file: &str) -> u64 {
     match file {
@@ -468,6 +473,13 @@ pub fn before(entry: &Path, after: &Config) -> Result<Earlier> {
         simple_names(&from, &to).map_err(|e| format!("history: {e}"))?;
         renames.push((to, from));
     }
+    // v9 ticket 17: an agents.json with projects has them all; older ones only add to them.
+    let has_projects = |text: &String| {
+        serde_json::from_str::<Value>(text).is_ok_and(|v| v.get("projects").is_some())
+    };
+    if old.files.get("agents.json").is_some_and(has_projects) {
+        config.projects.clear();
+    }
     // In load order, so each file's references are in place.
     for file in FILES {
         let Some(text) = old.files.remove(file) else {
@@ -503,12 +515,30 @@ pub fn save_renaming(path: &Path, config: &Config, renames: &[Rename]) -> Result
     }
     let (presets, unreadable) = match renames {
         [] => Default::default(),
-        _ => renamed_presets(&folder(path)?.join("presets"), renames)?,
+        _ => renamed_presets(&folder(path)?.join("presets"), |preset| {
+            for (from, to) in renames {
+                preset.rename_prompt(from, to);
+            }
+        })?,
     };
     rename_files(&files, || {
         save_with(path, config, &presets, Some(renames))
             .map_err(crate::staged(crate::Stage::ConfigSave))
     })?;
+    Ok(unreadable)
+}
+/// v9 ticket 17: save `config`, whose project `from` is called `to` now, with the presets whose
+/// controls name it. Returns the presets that can't be read and so stay as they are.
+pub fn save_project_rename(
+    path: &Path,
+    config: &Config,
+    from: &str,
+    to: &str,
+) -> Result<Vec<String>> {
+    let dir = folder(path)?.join("presets");
+    let (presets, unreadable) = renamed_presets(&dir, |preset| preset.rename_project(from, to))?;
+    save_with(path, config, &presets, Some(&[]))
+        .map_err(crate::staged(crate::Stage::ConfigSave))?;
     Ok(unreadable)
 }
 /// v9 ticket 10: a prompt in Done (`done`, the prompts folder's) gets a new name, and its note
@@ -704,7 +734,7 @@ pub fn preset_files(dir: &Path) -> Vec<String> {
 type Texts = Vec<(PathBuf, String)>;
 /// v9 ticket 121: the presets in `dir` whose controls name a prompt in `renames`, with their text
 /// once it has its new name; and the ones that can't be read, which stay as they are.
-fn renamed_presets(dir: &Path, renames: &[Rename]) -> Result<(Texts, Vec<String>)> {
+fn renamed_presets(dir: &Path, rename: impl Fn(&mut Config)) -> Result<(Texts, Vec<String>)> {
     let (mut changed, mut unreadable) = (Vec::new(), Vec::new());
     for file in preset_files(dir) {
         let path = dir.join(&file);
@@ -713,9 +743,7 @@ fn renamed_presets(dir: &Path, renames: &[Rename]) -> Result<(Texts, Vec<String>
             continue;
         };
         let mut new = old.clone();
-        for (from, to) in renames {
-            new.rename_prompt(from, to);
-        }
+        rename(&mut new);
         // Only what loading a preset brings in counts as using the prompt (`apply_preset`).
         if new.mappings != old.mappings || new.profiles != old.profiles {
             let text = loadable_preset_text(&new).map_err(|e| format!("{e} (preset {file})"))?;
@@ -731,7 +759,8 @@ fn renamed_presets(dir: &Path, renames: &[Rename]) -> Result<(Texts, Vec<String>
 pub struct Lights {
     pub status_lights: bool,
     pub patterns: crate::status::Patterns,
-    pub folders: Vec<(String, i8)>,
+    /// None: a file of v6 or later, which has none.
+    pub folders: Option<Vec<(String, i8)>>,
     pub other: i8,
     pub other_on: bool,
     pub devices: crate::status::DevicePatterns,
@@ -1151,7 +1180,7 @@ mod tests {
         mappings::save_config(&path, &config).unwrap();
         let text = fs::read_to_string(dir.join("lights.json")).unwrap();
         let saved: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(saved["version"], 5);
+        assert_eq!(saved["version"], LIGHTS_VERSION);
         assert_eq!(saved["follows"]["keyboard_leds"], "claude");
         assert_eq!(saved["follows"]["speakers_rgb"], "orca-claude");
         assert_eq!(saved["follows"]["mpk"], "all");
@@ -1168,7 +1197,9 @@ mod tests {
             "kept"
         );
         let start = text.find(",\n  \"follows\"").unwrap();
-        let v4 = format!("{}\n}}\n", &text[..start]).replace("\"version\": 5", "\"version\": 4");
+        let v4 = format!("{}\n}}\n", &text[..start])
+            .replace("\"version\": 6", "\"version\": 4")
+            .replacen("{\n", "{\n  \"folders\": [],\n", 1);
         fs::write(dir.join("lights.json"), v4).unwrap();
         let older = mappings::load_config(&path).unwrap().device_lights.follows;
         assert!(older.iter().all(Option::is_none), "{older:?}");
@@ -2433,6 +2464,164 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `agents` (an agents.json) as before v5: each agent's folder instead of its project.
+    fn before_v5(agents: &mut Value) {
+        let map = agents.as_object_mut().unwrap();
+        let projects = map.remove("projects").unwrap();
+        for agent in map["agents"].as_array_mut().unwrap() {
+            let agent = agent.as_object_mut().unwrap();
+            let name = agent.remove("project").unwrap();
+            let project = (projects.as_array().unwrap().iter()).find(|p| p["name"] == name);
+            agent.insert(
+                "dir".into(),
+                project.map_or(json!(null), |p| p["folder"].clone()),
+            );
+        }
+    }
+
+    /// v9 ticket 17: an older setup's agent folders and light folders become one project per
+    /// folder, with nothing lost and nothing written until the next save.
+    #[test]
+    fn agent_and_light_folders_become_projects_with_nothing_lost() {
+        let dir = folder("projects");
+        let path = dir.join("mappings.tsv");
+        mappings::save_config(&path, &Config::default()).unwrap();
+        let (agents, lights) = (dir.join("agents.json"), dir.join("lights.json"));
+        let read = |file: &Path| -> Value {
+            serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap()
+        };
+        let mut old = read(&agents);
+        old["version"] = 4.into();
+        before_v5(&mut old);
+        old["agents"][0]["dir"] = "/work/site/".into();
+        old["agents"][1]["dir"] = "/home/site".into();
+        fs::write(&agents, old.to_string()).unwrap();
+        let mut lit = read(&lights);
+        lit["version"] = 5.into();
+        lit["folders"] = json!([
+            {"folder": "/work/site", "octave": -3},
+            {"folder": "/work/my notes", "octave": 2}
+        ]);
+        fs::write(&lights, lit.to_string()).unwrap();
+        super::forget(&agents);
+        super::forget(&lights);
+        let before = whole_folder(&dir);
+        let loaded = mappings::load_config(&path).unwrap();
+        assert_eq!(whole_folder(&dir), before, "written on the next save only");
+        let projects = (loaded.projects.iter())
+            .map(|p| (p.name.as_str(), p.folder.as_str(), p.light))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            projects,
+            [
+                ("site", "/work/site", Some(-3)),
+                ("my-notes", "/work/my notes", Some(2)),
+                ("site-2", "/home/site", None),
+            ]
+        );
+        let of = |i: usize| loaded.agents[i].project.as_deref();
+        assert_eq!((of(0), of(1)), (Some("site"), Some("site-2")));
+        mappings::save_config(&path, &loaded).unwrap();
+        super::forget(&agents);
+        super::forget(&lights);
+        assert_eq!(mappings::load_config(&path).unwrap(), loaded);
+        assert_eq!(read(&agents)["version"], AGENTS_VERSION);
+        assert!(read(&lights).get("folders").is_none());
+        // Undo reads back what each save replaced: the upgrade, then a change of a light only,
+        // then one of the projects only. None loses a project or keeps one that wasn't there.
+        let undone = |after: &Config| {
+            let steps = fs::read_dir(mappings::history_dir(&path)).unwrap();
+            let files = steps.map(|e| e.unwrap().path()).filter(|p| p.is_file());
+            super::before(&files.max().unwrap(), after).unwrap().config
+        };
+        assert_eq!(undone(&loaded).projects, loaded.projects);
+        let mut dimmer = loaded.clone();
+        dimmer.light_other_on = !dimmer.light_other_on;
+        mappings::save_config(&path, &dimmer).unwrap();
+        assert_eq!(undone(&dimmer), loaded);
+        let mut more = dimmer.clone();
+        more.projects[2].light = Some(1);
+        more.projects
+            .push(crate::projects::Project::new("api", "/work/api"));
+        more.projects[3].light = Some(4);
+        mappings::save_config(&path, &more).unwrap();
+        assert_eq!(undone(&more), dimmer);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 17: a renamed project's name changes in the saved presets that use it, too.
+    #[test]
+    fn a_project_rename_reaches_the_presets() {
+        let dir = folder("project-presets");
+        let path = dir.join("mappings.tsv");
+        let mut config = Config {
+            projects: vec![crate::projects::Project::new("site", "/work/site")],
+            ..Config::default()
+        };
+        let start = crate::actions::Action::parse("project:site").unwrap();
+        let pad = crate::Control::from_note(10, 36).unwrap();
+        config.mappings =
+            vec![mappings::Mapping::new_action(pad, mappings::Input::Pad, start).unwrap()];
+        mappings::save_config(&path, &config).unwrap();
+        let preset = dir.join("presets").join("mine.preset");
+        fs::create_dir_all(preset.parent().unwrap()).unwrap();
+        mappings::save_config(&preset, &config).unwrap();
+        config.rename_project("site", "shop");
+        assert!(
+            save_project_rename(&path, &config, "site", "shop")
+                .unwrap()
+                .is_empty()
+        );
+        let loaded = mappings::load_config(&preset).unwrap();
+        assert_eq!(loaded.mappings[0].action.projects(), ["shop"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 17: a project has one program per device; a rename follows it everywhere, and
+    /// a removal leaves no program or prompt naming it.
+    #[test]
+    fn a_projects_programs_prompts_and_controls_follow_it() {
+        use crate::actions::{Action, ProjectDo};
+        use crate::projects::{Device, Project};
+        let dir = folder("project-names");
+        let path = dir.join("mappings.tsv");
+        let mut config = Config {
+            projects: vec![Project::new("site", "/work/site")],
+            ..Config::default()
+        };
+        config.program_projects = Default::default();
+        config.program_projects[0][2] = Some("site".into());
+        config.program_projects[1][4] = Some("site".into());
+        config
+            .prompt_projects
+            .insert("review".into(), "site".into());
+        config.agents[0].project = Some("site".into());
+        let start = Action::Project(ProjectDo::Start("site".into()));
+        let pad = crate::Control::from_note(10, 36).unwrap();
+        let start = mappings::Mapping::new_action(pad, mappings::Input::Pad, start).unwrap();
+        config.mappings.push(start);
+        mappings::save_config(&path, &config).unwrap();
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+        let mut twice = config.clone();
+        twice.program_projects[1][0] = Some("site".into());
+        let error = mappings::save_config(&path, &twice)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Xbox Prog 1 and Prog 5 both belong to project site"),
+            "{error}"
+        );
+        config.rename_project("site", "shop");
+        assert!(!format!("{config:?}").contains("\"site\""), "{config:?}");
+        mappings::save_config(&path, &config).unwrap();
+        let of = |config: &Config| Device::ALL.map(|d| config.program_of(d, "shop"));
+        assert_eq!(of(&config), [Some(3), Some(5)]);
+        config.remove_project("shop");
+        assert_eq!(of(&config), [None, None]);
+        assert!(config.prompt_projects.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// v7.8 ticket 47: agents.json v2 keeps the agent installer; a v1 file (none saved)
     /// loads Auto; an unknown method is refused by name and the last valid file stays.
     #[test]
@@ -2450,6 +2639,7 @@ mod tests {
         let mut v1 = saved.clone();
         v1["version"] = 1.into();
         v1.as_object_mut().unwrap().remove("agent_installer");
+        before_v5(&mut v1);
         fs::write(&file, serde_json::to_string_pretty(&v1).unwrap()).unwrap();
         let loaded = mappings::load_config(&path).unwrap();
         assert_eq!(loaded.look.agent_installer, mappings::Installer::Auto);
@@ -2473,11 +2663,12 @@ mod tests {
         super::forget(&file);
         assert_eq!(mappings::load_config(&path).unwrap(), config);
         let mut v3: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(v3["version"], 4);
+        assert_eq!(v3["version"], AGENTS_VERSION);
         v3["version"] = 3.into();
         for agent in v3["agents"].as_array_mut().unwrap() {
             agent.as_object_mut().unwrap().remove("session");
         }
+        before_v5(&mut v3);
         fs::write(&file, serde_json::to_string_pretty(&v3).unwrap()).unwrap();
         super::forget(&file);
         let at = |config: &Config, name: &str| {
@@ -2518,14 +2709,17 @@ mod tests {
         for agent in v2["agents"].as_array_mut().unwrap() {
             agent.as_object_mut().unwrap().remove("session");
         }
+        before_v5(&mut v2);
         fs::write(&file, serde_json::to_string_pretty(&v2).unwrap()).unwrap();
         super::forget(&file);
         assert_eq!(mappings::load_config(&path).unwrap(), config);
 
         let mut cx = mappings::Agent::new("cx", "codex", "cx").unwrap();
         cx.host = mappings::Host::AppServer;
-        cx.dir = Some("/work".into());
+        cx.project = Some("work".into());
         let mut with = config.clone();
+        with.projects
+            .push(crate::projects::Project::new("work", "/work"));
         with.agents.push(cx.clone());
         mappings::save_config(&path, &with).unwrap();
         let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
@@ -2540,7 +2734,7 @@ mod tests {
         let mut not_codex = with.clone();
         not_codex.agents.last_mut().unwrap().launch = "claude".into();
         let mut no_folder = with.clone();
-        no_folder.agents.last_mut().unwrap().dir = None;
+        no_folder.agents.last_mut().unwrap().project = None;
         for (bad, says) in [
             (not_codex, "app-server agent cx: only a Codex launch"),
             (no_folder, "app-server agent cx needs a folder"),
@@ -2555,7 +2749,7 @@ mod tests {
             let mut text: Value = serde_json::from_str(&good).unwrap();
             let last = text["agents"].as_array_mut().unwrap().last_mut().unwrap();
             last["launch"] = bad.agents.last().unwrap().launch.clone().into();
-            last["dir"] = json!(bad.agents.last().unwrap().dir);
+            last["project"] = json!(bad.agents.last().unwrap().project);
             fs::write(&file, text.to_string()).unwrap();
             super::forget(&file);
             let load = mappings::load_config(&path).unwrap_err().to_string();
@@ -2971,7 +3165,10 @@ mod tests {
         use crate::status::{Light, Octave, Rgb, Rumble, Tempo};
         let mut config = Config {
             status_lights: false,
-            light_folders: vec![("/home/me/work".into(), -3)],
+            projects: vec![crate::projects::Project {
+                light: Some(-3),
+                ..crate::projects::Project::new("work", "/home/me/work")
+            }],
             light_other: 4,
             light_other_on: true,
             ..Config::default()
@@ -3047,7 +3244,6 @@ mod tests {
                 "keyboard_rgb.brightness.needs-decision",
             ),
             (good.replace("\"slow\": 33", "\"slow\": 0"), "mpk.tempos"),
-            (good.replace("\"octave\": -3", "\"octave\": 7"), "folders"),
             (good.replace("\"finished\"", "\"done\""), "mpk.states.done"),
             (
                 good.replace("\"tempo\": \"fast\"", "\"tempo\": \"quick\""),
@@ -3067,7 +3263,8 @@ mod tests {
         // v7.7 ticket 209: a version 1 file's one keyboard brightness loads into all four
         // states, and the next save writes version 2 with one per state.
         let v1 = good
-            .replace("\"version\": 5", "\"version\": 1")
+            .replace("\"version\": 6", "\"version\": 1")
+            .replacen("{\n", "{\n  \"folders\": [],\n", 1)
             .replace("  \"rgb_in_step\": false,\n", "")
             .replace("  \"rgb_step_period\": 6000,\n", "");
         let at = v1.find("\"brightness\": {").unwrap();
@@ -3080,7 +3277,7 @@ mod tests {
         mappings::save_config(&path, &old).unwrap();
         let saved = fs::read_to_string(&file).unwrap();
         assert!(
-            saved.contains("\"version\": 5") && saved.contains("\"thinking\": 77"),
+            saved.contains("\"version\": 6") && saved.contains("\"thinking\": 77"),
             "{saved}"
         );
         // v7.7 ticket 212: a version 2 file (no rgb_in_step) loads it on, and the next save
@@ -3090,7 +3287,8 @@ mod tests {
             "the test's own value"
         );
         let v2 = good
-            .replace("\"version\": 5", "\"version\": 2")
+            .replace("\"version\": 6", "\"version\": 2")
+            .replacen("{\n", "{\n  \"folders\": [],\n", 1)
             .replace("  \"rgb_in_step\": false,\n", "")
             .replace("  \"rgb_step_period\": 6000,\n", "");
         fs::write(&file, &v2).unwrap();
@@ -3100,14 +3298,15 @@ mod tests {
         mappings::save_config(&path, &old).unwrap();
         let saved = fs::read_to_string(&file).unwrap();
         assert!(
-            saved.contains("\"version\": 5") && saved.contains("\"rgb_in_step\": true"),
+            saved.contains("\"version\": 6") && saved.contains("\"rgb_in_step\": true"),
             "{saved}"
         );
         // v7.7 ticket 237: a version 3 file (no rgb_step_period) loads 4000; a version 4
         // file with 25000, or without it, is refused naming the field.
         assert!(good.contains("  \"rgb_step_period\": 6000,\n"), "{good}");
         let v3 = good
-            .replace("\"version\": 5", "\"version\": 3")
+            .replace("\"version\": 6", "\"version\": 3")
+            .replacen("{\n", "{\n  \"folders\": [],\n", 1)
             .replace("  \"rgb_step_period\": 6000,\n", "");
         fs::write(&file, &v3).unwrap();
         super::forget(&file);
@@ -3551,7 +3750,7 @@ mod tests {
         let mut config = controls();
         let mut orca = mappings::Agent::new("review", "claude", "review").unwrap();
         orca.host = mappings::Host::Orca;
-        orca.dir = Some("${PROJ}/api".into());
+        orca.project = Some(config.adopt_folder("${PROJ}/api"));
         orca.octave = 3;
         orca.session = Some("bd42e81a-e5ef".into());
         let mut herdr = mappings::Agent::new("helper", "codex", "helper").unwrap();
@@ -3615,7 +3814,8 @@ mod tests {
         all.agents[2].session = None; // the TSV has none (v9 ticket 102)
         let (lights, settings) = (lit(), changed());
         all.status_lights = lights.status_lights;
-        all.light_folders = lights.light_folders;
+        // The light folders are read before the agents, so their projects come first.
+        all.projects.splice(0..0, lights.projects);
         all.light_other = lights.light_other;
         all.light_other_on = lights.light_other_on;
         all.light_patterns = lights.light_patterns;
@@ -4017,7 +4217,9 @@ mod tests {
                 let mut value = good.clone();
                 let holder_is_levels = holder.last().is_some_and(|k| k == "hard_press");
                 // The only fields a row may do without.
-                let optional = ["saved_at_ms", "hard", "mode"].contains(&key.as_str());
+                // The keys of `prompt_projects` are the user's prompts.
+                let optional = ["saved_at_ms", "hard", "mode"].contains(&key.as_str())
+                    || holder == ["prompt_projects"];
                 if let Value::Object(map) = at(&mut value, holder)
                     && !holder_is_levels
                     && !optional

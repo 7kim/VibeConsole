@@ -873,6 +873,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         }
         validate_light_folders(&light_folders)?;
     }
+    let mut agent_folders = Vec::new();
     let agents = if version >= 8 {
         let count: usize = lines
             .next()
@@ -915,7 +916,9 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
             };
             let mut agent = Agent::new(name, launch, window)?;
             agent.host = host;
-            agent.dir = dir.filter(|dir| **dir != "-").map(|dir| dir.to_string());
+            let dir = dir.filter(|dir| **dir != "-").map(|dir| dir.to_string());
+            (dir.as_deref().map(crate::mappings::directory_syntax)).transpose()?;
+            agent_folders.push(dir);
             if let Some(octave) = lights {
                 agent.octave = octave.parse()?;
             }
@@ -1211,7 +1214,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
     }
     // v7.9 ticket 10: the old global mouse stick, in every program.
     let xbox_mouse = [std::mem::take(&mut tuning.mouse); XBOX_PROGRAMS as usize];
-    Ok(Config {
+    let mut config = Config {
         mappings,
         agents,
         idle,
@@ -1225,7 +1228,9 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         env,
         vars,
         status_lights,
-        light_folders,
+        projects: Vec::new(), // from the folders below
+        program_projects: Default::default(),
+        prompt_projects: Default::default(),
         light_other,
         light_other_on,
         light_patterns: light_patterns.validate()?,
@@ -1249,7 +1254,10 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         hard_levels: Vec::new(),  // nor hard-press levels (v7.9 ticket 32)
         passwords: Vec::new(),    // nor saved passwords (v9 ticket 01)
         varlock_dir: None,        // nor varlock's folder (v9 ticket 27)
-    })
+    };
+    config.adopt_lights(light_folders);
+    config.adopt_agents(agent_folders);
+    Ok(config)
 }
 
 /// One TSV config file (any v1–v34); a missing file is the defaults.
@@ -1340,9 +1348,9 @@ pub fn serialize_config(config: &Config) -> Result<String> {
         "light-other\t{}\t{}\nlight-folders\t{}\n",
         if config.light_other_on { "on" } else { "off" },
         config.light_other,
-        config.light_folders.len()
+        config.light_folders().len()
     ));
-    for (folder, octave) in &config.light_folders {
+    for (folder, octave) in config.light_folders() {
         contents.push_str(&format!("light-folder\t{folder}\t{octave}\n"));
     }
     contents.push_str(&format!("agents\t{}\n", config.agents.len()));
@@ -1352,7 +1360,7 @@ pub fn serialize_config(config: &Config) -> Result<String> {
             agent.name,
             agent.launch,
             agent.window,
-            agent.dir.as_deref().unwrap_or("-"),
+            config.agent_folder(agent).unwrap_or("-"),
             agent.octave,
             agent.host.text()
         ));

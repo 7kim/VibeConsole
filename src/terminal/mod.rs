@@ -5,6 +5,7 @@ mod history;
 mod needs_me;
 mod passwords;
 mod practice;
+mod projects;
 mod prompts;
 mod refresh;
 mod remove_many;
@@ -28,6 +29,7 @@ use change_input::change_input;
 use dictation::{Cancelled, Dictation};
 use history::*;
 use passwords::{Passwords, Varlock, password_action, passwords_menu};
+use projects::*;
 use prompts::*;
 use refresh::Refresh;
 use speaker::Speaker;
@@ -548,6 +550,11 @@ trait Host {
         #[cfg(not(test))]
         crate::actions::show_program(window, dir, argv)
     }
+    /// v9 ticket 17: the project the Ask under way is for, whatever becomes current meanwhile.
+    fn asking(&self) -> Option<String> {
+        None
+    }
+    fn set_asking(&mut self, _project: Option<String>) {}
     /// v7.7 ticket 175: the default agent's one-shot command (`mappings::one_shot`: its
     /// binary, fixed arguments, then the request as one argument), 3 minutes at most, through
     /// the injected runner: no shell. Tests answer with a fake reply.
@@ -555,7 +562,7 @@ trait Host {
         let mut args = vec!["timeout", "180"];
         args.extend(argv.iter().map(String::as_str));
         self.run(&args)
-            .map_err(|e| format!("{} (the default agent): {e}", argv[0]).into())
+            .map_err(|e| format!("{} (the default agent): {e}", one_shot_name(argv)).into())
     }
     /// v9 ticket 98: the same with the request on the agent's standard input.
     fn ask_agent_piped(&mut self, argv: &[String], request: &str) -> Result<String> {
@@ -699,6 +706,13 @@ struct Terminal {
     context: mappings::Context,
     /// v9 ticket 19: the waiting agent Answer last tried, and when: the next press goes on.
     needs_me: Option<(String, Instant)>,
+    /// v9 ticket 17: a press for the current project that waits for "which agent?".
+    project_ask: Option<ProjectAsk>,
+    asking: Option<String>,
+    /// When each agent last got a prompt sent "to the project": busy until it can say so itself.
+    project_sent: BTreeMap<String, Instant>,
+    /// The current project's name at the last look, for the usage counts.
+    project: Option<String>,
     /// v7.9 ticket 36: Answer the waiting agent's answer mode, while it lasts.
     answer: Option<Answering>,
     /// Another MIDI device by name (v7 ticket 06); None is the Akai. It never gets
@@ -1246,7 +1260,7 @@ impl Terminal {
             )
         };
         // v7.7 ticket 160: the app profile in use, as a chip.
-        let chip = self.profile_chip();
+        let chip = format!("{}{}", self.profile_chip(), self.also_in_use());
         let run = state_lines.next().unwrap_or_default();
         let line = |short| status_line(&self.controller_used(short), &chip, run);
         // v7.9 ticket 164 (in 163): Mappings names the hard-press level only when its row still
@@ -2195,6 +2209,10 @@ impl Terminal {
             terminal_focus: None,
             leave_hold: None,
             needs_me: None,
+            project_ask: None,
+            asking: None,
+            project_sent: BTreeMap::new(),
+            project: None,
             answer: None,
             profile: None,
             follow_apps: false,
@@ -2527,6 +2545,9 @@ impl Terminal {
         let name = self.name(control);
         let day = &mut self.usage_pending;
         day.add("press", &name, 1);
+        if let Some(project) = &self.project {
+            day.add("project", project, 1); // v9 ticket 17
+        }
         let Some(mapping) = fired else {
             return;
         };
@@ -2537,6 +2558,9 @@ impl Terminal {
         }
         for prompt in mapping.action.prompt_files() {
             day.add("prompt", prompt, 1);
+            if let Some(project) = &self.project {
+                day.add("project-prompt", project, 1);
+            }
         }
     }
     /// v7.7 ticket 164: write the counts gathered since the last write into today's file.
@@ -3092,9 +3116,13 @@ impl Terminal {
                                 && self.modes.wanted_run
                                 && !self.modes.suspended
                             {
-                                match self.actions.submit(action.clone(), None) {
-                                    Ok(()) => format!("Ran {label}"),
-                                    Err(error) => format!("find: {error}"),
+                                // v9 ticket 17: None: done or refused, and said.
+                                let sent = (self.for_project_or_say(action.clone()))
+                                    .map(|action| self.actions.submit(action, None));
+                                match sent {
+                                    Some(Ok(())) => format!("Ran {label}"),
+                                    Some(Err(error)) => format!("find: {error}"),
+                                    None => self.notice.clone(),
                                 }
                             } else {
                                 "Paused: nothing fires. Resume first.".into()
@@ -3446,6 +3474,8 @@ impl Terminal {
         self.speaker.set_switches(config.look.spoken.clone());
         self.lights.agents = config.status_lights.then(|| config.agents.clone());
         self.lights.devices = config.status_lights.then(|| config.device_lights.clone());
+        self.project = crate::projects::current(&self.path, &config).map(|p| p.name.clone());
+        self.lights.colours = config.project_colours();
         // v7.8 ticket 28: an unknown agent loads as every agent, said once.
         let unknown = (crate::status::FOLLOWERS
             .iter()
@@ -3800,6 +3830,9 @@ impl Terminal {
         match dialed {
             crate::motion::Dialed::Send(action, zone, count, control) => {
                 let choice = format!("Choice {}/{count}: {}", zone + 1, action.description());
+                let Some(action) = self.for_project_or_say(action) else {
+                    return;
+                };
                 let submitted = self.actions.submit(action, None);
                 if self.refused_by_flow(&submitted) {
                     return;
@@ -4598,6 +4631,15 @@ impl Terminal {
                         self.notice = "VibeConsole is already open in a terminal".into();
                         return Ok(());
                     }
+                    let places = || {
+                        let own = sequence.clone().map(|steps| (pad.into(), steps));
+                        let steps = advanced.iter().cloned();
+                        let steps = steps.map(|(n, s)| (crate::actions::Place::Step(pad, n), s));
+                        own.into_iter().chain(steps).collect()
+                    };
+                    let Some(action) = self.for_project(action, places)? else {
+                        return Ok(());
+                    };
                     let submitted = if action.flow() {
                         let started = self.start_flow();
                         if started.is_ok() && !self.dictation.pending() {
@@ -5832,7 +5874,9 @@ impl Terminal {
                 focused => (focused.description(), None),
             };
             let note = format!(
-                "Prompt: {file}\nSent to: {agent}\nSent at: {}\nSession: {}\n\nResult (yours to write):\n",
+                "Prompt: {file}\n{}Sent to: {agent}\nSent at: {}\nSession: {}\n\nResult (yours to write):\n",
+                (config.prompt_projects.get(file))
+                    .map_or(String::new(), |project| format!("Project: {project}\n")),
                 sent_at(),
                 session
                     .as_deref()
@@ -5868,6 +5912,7 @@ impl Terminal {
         for (_, prompts) in &mut config.prompt_categories {
             prompts.retain(|p| used.iter().all(|(u, _)| u != p));
         }
+        (config.prompt_projects).retain(|p, _| used.iter().all(|(u, _)| u != p));
         let saved = mappings::clear_uses(&mut config, &names)
             .map_err(stage(Stage::Validation))
             .and_then(|()| {
@@ -6847,6 +6892,7 @@ impl Terminal {
             self.xbox_program = program;
             self.reload_keyboard()?;
         }
+        self.program_chosen(crate::projects::Device::Xbox, usize::from(program - 1));
         let name = config
             .map(|c| mappings::xbox_program_name(&c, self.xbox_program))
             .unwrap_or_default();
@@ -6877,9 +6923,10 @@ impl Terminal {
     /// switches through [`Self::remember_xbox_program`] (a transition: held keys released).
     fn pick_xbox_program(&mut self) -> Result<()> {
         let config = mappings::load_config(&self.path)?;
-        let names = (1..=mappings::XBOX_PROGRAMS)
+        let mut names = (1..=mappings::XBOX_PROGRAMS)
             .map(|p| mappings::xbox_program_name(&config, p))
             .collect::<Vec<_>>();
+        crate::projects::name_projects(&config.program_projects[1], &mut names);
         let at = usize::from(self.xbox_program.saturating_sub(1));
         let picked = self.menu_fires(Page::XboxProgSelect, false, |ui| {
             choose_at(ui, "/prog-select (Xbox): which Xbox program?", &names, at)
@@ -7423,8 +7470,9 @@ impl Terminal {
         } else {
             Picked::Akai(self.context)
         };
+        let programs = mappings::load_config(&self.path)?.program_projects;
         let picked = self.menu_fires(Page::ProgSelect, true, |ui| {
-            program_select(ui, &akai, &xbox, at)
+            program_select(ui, &akai, &xbox, at, &programs)
         })?;
         let xbox_notice = match picked {
             Some(Picked::Xbox(program)) => {
@@ -7462,6 +7510,10 @@ impl Terminal {
                 self.modes.context_verified = true;
                 self.because(ModeCause::ProgramChosen(context));
                 self.notice.clear();
+                self.program_chosen(
+                    crate::projects::Device::Akai,
+                    context.slot().map_or(8, usize::from),
+                );
                 self.feedback_allowed = true;
                 self.idle = mappings::load_config(&self.path)?.idle_for(context);
                 self.run_mappings = self.context_mappings(current);
@@ -7869,6 +7921,12 @@ impl Terminal {
                     self.waiting = self.notice.clone();
                     return Ok(());
                 };
+                if self.context != context {
+                    self.program_chosen(
+                        crate::projects::Device::Akai,
+                        context.slot().map_or(8, usize::from),
+                    );
+                }
                 self.context = context;
                 self.program_snapshot = Some(payload);
                 self.modes.context_verified = true;
@@ -7990,7 +8048,7 @@ impl Terminal {
             // v7.9 ticket 156: Go to's own job is no pad's.
             let done = self
                 .status_mappings()
-                .filter(|m| !own && m.action == action)
+                .filter(|m| !own && m.action.sent_as(&action))
                 .map(|m| m.control)
                 .collect::<Vec<_>>();
             for control in done {
@@ -8036,6 +8094,12 @@ impl Terminal {
                 self.notice = notice;
             } else {
                 self.error = notice;
+            }
+            if let (true, crate::actions::Action::Project(crate::actions::ProjectDo::Start(name))) =
+                (ok, &action)
+                && let Err(error) = self.project_started(name)
+            {
+                self.error = error.to_string();
             }
             // v7.9 ticket 15: a single-use prompt is used up by its first successful send;
             // ticket 269: so is each one a step sequence sent (its run: and next-prompt: steps
@@ -9865,6 +9929,12 @@ impl Terminal {
 }
 
 impl Host for Terminal {
+    fn asking(&self) -> Option<String> {
+        self.asking.clone()
+    }
+    fn set_asking(&mut self, project: Option<String>) {
+        self.asking = project;
+    }
     fn agent_words(&self, agent: &mappings::Agent) -> String {
         match self.agents.states.iter().find(|(n, ..)| *n == agent.name) {
             Some((name, _, state)) => self.agents.state_text(name, *state),
@@ -10329,6 +10399,7 @@ fn program_select<U: Ui>(
     akai: &[String],
     xbox: &[String],
     at: Picked,
+    projects: &crate::projects::Programs,
 ) -> Result<Option<Picked>> {
     let both = !akai.is_empty() && !xbox.is_empty();
     let name = |name: &str, device: &str| match both {
@@ -10336,10 +10407,13 @@ fn program_select<U: Ui>(
         false => name.to_owned(),
     };
     let labels = |akai: &[String]| {
-        (akai.iter())
+        let mut akai = (akai.iter())
             .map(|t| name(named_program(t), "Akai"))
-            .chain(xbox.iter().map(|t| name(t, "Xbox")))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        let mut xbox = xbox.iter().map(|t| name(t, "Xbox")).collect::<Vec<_>>();
+        crate::projects::name_projects(&projects[0], &mut akai);
+        crate::projects::name_projects(&projects[1], &mut xbox);
+        [akai, xbox].concat()
     };
     let rows = (0..akai.len() as u8)
         .map(|slot| Picked::Akai(mappings::Context::akai(slot)))
@@ -11351,13 +11425,13 @@ fn agents_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
                     mappings::Host::Orca => format!(
                         "Orca {} in {}",
                         a.launch,
-                        a.dir.as_deref().unwrap_or("the default folder")
+                        config.agent_folder(a).unwrap_or("the default folder")
                     ),
                     mappings::Host::Herdr => "herdr".into(),
                     mappings::Host::AppServer => format!(
                         "app-server {} in {}",
                         a.launch,
-                        a.dir.as_deref().unwrap_or("the default folder")
+                        config.agent_folder(a).unwrap_or("the default folder")
                     ),
                 };
                 let mark = check.mark(a.host, config.agent_directory(a).ok().flatten().as_deref());
@@ -11541,8 +11615,9 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 };
                 window
             };
-            let Some(dir) = text_entry(
+            let Some(dir) = agent_folder_entry(
                 ui,
+                &config,
                 if orca {
                     "Orca workspace folder (absolute path or ${NAME}; empty uses the Settings default)"
                 } else if app_server {
@@ -11550,10 +11625,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 } else {
                     "Working directory (absolute path or ${NAME}; empty uses the Settings default)"
                 },
-                existing
-                    .as_ref()
-                    .and_then(|a| a.dir.as_deref())
-                    .unwrap_or(""),
+                existing.as_ref(),
             )?
             else {
                 return Ok(());
@@ -11578,12 +11650,14 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
         let mut unchecked = None;
         let mut refused = false;
         let saved = (|| -> Result<()> {
+            // A refused try leaves no project behind.
+            let mut config = config.clone();
             let mut agent = mappings::Agent::new(&name, &launch, &window)?;
             agent.octave = crate::status::valid_octave(octave.try_into()?)?;
             agent.host = host;
             if !dir.trim().is_empty() {
                 existing_directory(&dir, &config)?;
-                agent.dir = Some(dir.clone());
+                agent.project = Some(config.adopt_folder(&dir));
             }
             if host.backend().workspaces {
                 let folder = config.agent_directory(&agent)?;
@@ -11592,7 +11666,8 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 unchecked = checked?;
             }
             if let Some(old) = &existing
-                && (old.host, &old.launch, &old.dir) == (agent.host, &agent.launch, &agent.dir)
+                && (old.host, &old.launch, &old.project)
+                    == (agent.host, &agent.launch, &agent.project)
             {
                 agent.session = old.session.clone();
             }
@@ -11681,7 +11756,7 @@ fn choose_orca_session(ui: &mut impl Ui, path: &Path, index: usize, asked: bool)
         // Without a folder of its own it matches anywhere, as `orca_place` does.
         .filter(|s| {
             s.kind == agent.launch
-                && (agent.dir.is_none() || Path::new(&s.workspace).starts_with(&folder))
+                && (agent.project.is_none() || Path::new(&s.workspace).starts_with(&folder))
         })
         .filter_map(|s| Some((s.id.clone()?, s)))
         .collect::<Vec<_>>();
@@ -11883,7 +11958,15 @@ fn save_with_agent_folders(
                         return Ok(false);
                     };
                     existing_directory(&dir, &next).map_err(stage(Stage::Validation))?;
-                    next.agents[index].dir = Some(dir);
+                    next.agents[index].project = Some(next.adopt_folder(&dir));
+                    // The refused folder's project goes, unless it was there or lights something.
+                    let agents = &next.agents;
+                    next.projects.retain(|p| {
+                        let used = |a: &mappings::Agent| a.project.as_ref() == Some(&p.name);
+                        p.light.is_some()
+                            || current.project(&p.name).is_some()
+                            || agents.iter().any(used)
+                    });
                     picked.insert(index);
                     continue 'retry;
                 }
@@ -12074,7 +12157,7 @@ fn settings_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
             ),
             format!(
                 "Status light sources ({} folders; every other session {}): agents outside VibeConsole's tmux",
-                config.light_folders.len(),
+                config.light_folders().len(),
                 if config.light_other_on { "On" } else { "Off" }
             ),
             format!(
@@ -12196,6 +12279,7 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
         21 => passwords_menu(ui, path),
         22 => dictation_health(ui, path),
         23 => categories_menu(ui, path),
+        24 => projects_menu(ui, path),
         _ => presets_menu(ui, path),
     };
     if let Err(error) = result {
@@ -13265,6 +13349,9 @@ fn pick_devices(
     }
 }
 fn ask_for(ui: &mut impl Ui, path: &Path, kind: AskKind) -> Result<()> {
+    if kind != AskKind::Improve && !ask_where(ui, path)? {
+        return Ok(());
+    }
     match kind {
         AskKind::Profile => ai_profile(ui, path),
         AskKind::Mappings | AskKind::MapAgents | AskKind::Preset | AskKind::Setup => {
@@ -13297,9 +13384,12 @@ fn ask(ui: &mut impl Ui, path: &Path, kind: AskKind, request: &str) -> Result<St
         ui.context(),
         ui.xbox_program(),
     );
-    ui.ask_agent(&mappings::one_shot(
-        &config.look,
-        &with_skill(kind, named, &format!("{programs}\n{request}")),
+    let request = with_skill(kind, named, &format!("{programs}\n{request}"));
+    ui.ask_agent(&in_project(
+        ui.asking().as_deref(),
+        &config,
+        kind,
+        &request,
     )?)
     .map_err(stage(Stage::Process))
 }
@@ -14152,15 +14242,19 @@ fn ask_prompt(ui: &mut impl Ui, path: &Path) -> Result<()> {
             "Write the prompt. The user wants: {wish}\n{answers}\nReply with only the prompt text: no code fences, nothing before or after it."
         ),
     )?;
-    let body = prompt_from_reply(&reply);
-    if body.is_empty() {
+    let (body, words) = avoided(&prompt_from_reply(&reply));
+    if body.trim().is_empty() {
         return Err("the reply has no prompt; nothing saved".into());
     }
     if choose(
         ui,
         &format!(
-            "{} wrote this prompt:\n\n{body}\n\n{}",
+            "{} wrote this prompt:\n\n{body}\n\n{}{}",
             mappings::load_config(path)?.look.default_agent,
+            match words.is_empty() {
+                true => String::new(),
+                false => format!("The project avoids: {}\n", words.join(", ")),
+            },
             sent_skill(AskKind::Prompt)
         ),
         &strings(&["Cancel", "Name it, then edit it"]),
@@ -14175,7 +14269,10 @@ fn ask_prompt(ui: &mut impl Ui, path: &Path) -> Result<()> {
     if prompt_files(&dir)?.iter().any(|f| f == name.trim()) {
         return Err(format!("prompt {} already exists; nothing saved", name.trim()).into());
     }
-    edit_prompt_from(ui, &dir, name.trim(), Some(&body), None).map(|_| ())
+    if edit_prompt_from(ui, &dir, name.trim(), Some(&body), None)? {
+        set_prompt_project(path, name.trim(), ui.asking().as_deref())?;
+    }
+    Ok(())
 }
 /// v9 ticket 97: Create a skill: what it should do, up to three questions, then the skill and
 /// its prompt to read; each shell command in it needs its own yes, then Save. Esc or Cancel at
@@ -14471,78 +14568,21 @@ fn authoring(ui: &mut impl Ui, path: &Path, single: bool) -> Result<Option<(bool
     )?
     .map(|i| (i % 2 == 1, i >= 2)))
 }
-/// v7.8 ticket 48: Draft with AI. A rough idea or a draft goes in the prompt box; Ctrl+S
-/// sends it to the default agent (named in the title), Esc sends nothing. Its reply comes
-/// back in the box to edit; Ctrl+S there gives the text, Esc gives None. A missing or failing
-/// agent keeps the user's own draft in the box, to finish by hand. Nothing is saved here.
-fn draft_with_ai(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Result<Option<String>> {
-    let agent = mappings::load_config(path)?.look.agent_label();
-    let scratch = dir.join(format!(".{name}.draft"));
-    let result = (|| -> Result<Option<String>> {
-        let io = stage(Stage::FileIo);
-        std::fs::create_dir_all(dir).map_err(&io)?;
-        std::fs::write(&scratch, "").map_err(&io)?;
-        let title = format!("{name}: a rough idea or a draft · Ctrl+S sends it to {agent}");
-        if !prompt_box(ui, &title, &scratch, None)? {
-            return Ok(None); // nothing sent
-        }
-        let draft = std::fs::read_to_string(&scratch).map_err(&io)?;
-        if draft.trim().is_empty() {
-            return Err("validation: nothing to draft from; nothing sent".into());
-        }
-        ui.draw(&format!("Asking {agent}… this can take a minute."))?;
-        let request = format!(
-            "Draft with AI: turn this rough idea or draft into a clear prompt for a coding agent; VibeConsole sends it from a controller pad. Keep what the user asked for; add nothing they didn't.\n\n{draft}\n\nReply with only the prompt text: no code fences, nothing before or after it."
-        );
-        let (start, title) = match ask(ui, path, AskKind::Prompt, &request)
-            .map(|r| prompt_from_reply(&r))
-        {
-            Ok(body) if !body.is_empty() => (
-                body,
-                format!("{name}: {agent}'s draft · edit it, Ctrl+S keeps it, Esc saves nothing"),
-            ),
-            failed => {
-                let why = match failed {
-                    Err(error) => error.to_string(),
-                    Ok(_) => "the reply has no prompt".into(),
-                };
-                choose(
-                    ui,
-                    &format!("Draft with AI failed: {why}\nYour draft is kept: finish it by hand."),
-                    &strings(&["Back"]),
-                )?;
-                (
-                    draft,
-                    format!("{name}: your draft · Ctrl+S keeps it, Esc saves nothing"),
-                )
-            }
-        };
-        std::fs::write(&scratch, start).map_err(&io)?;
-        if !prompt_box(ui, &title, &scratch, None)? {
-            return Ok(None);
-        }
-        let text = std::fs::read_to_string(&scratch).map_err(&io)?;
-        if text.trim().is_empty() {
-            return Err("validation: the prompt is empty; nothing saved".into());
-        }
-        Ok(Some(text))
-    })();
-    let _ = std::fs::remove_file(&scratch);
-    result
-}
 /// v7.8 ticket 48: a new saved prompt `name` (checked by the caller): Write your own opens
 /// the prompt box; Draft with AI saves the reviewed draft. Esc anywhere saves nothing.
 fn write_new_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Result<bool> {
     let Some((ai, single)) = authoring(ui, path, true)? else {
         return Ok(false);
     };
+    let mut project = None;
     if ai {
         if !prompt_name(name) {
             return Err(PROMPT_NAME_RULE.into());
         }
-        let Some(text) = draft_with_ai(ui, path, dir, name)? else {
+        let Some((text, of)) = draft_with_ai(ui, path, dir, name)? else {
             return Ok(false);
         };
+        project = of;
         crate::actions::write_atomic(&dir.join(name), &text).map_err(stage(Stage::FileIo))?;
     } else if !edit_prompt_from(ui, dir, name, None, None)? {
         return Ok(false);
@@ -14551,9 +14591,11 @@ fn write_new_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Re
     if !dir.join(name).is_file() {
         return Ok(false);
     }
-    set_single_use(path, name, single).inspect_err(|_| {
-        let _ = std::fs::remove_file(dir.join(name));
-    })?;
+    (set_prompt_project(path, name, project.as_deref()))
+        .and_then(|()| set_single_use(path, name, single))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(dir.join(name));
+        })?;
     Ok(true)
 }
 /// v7.9 tickets 15, 271: prompt `name` single use or not, in one save of the config as it is
@@ -14625,6 +14667,11 @@ fn ask_sequence(ui: &mut impl Ui, path: &Path) -> Result<()> {
     );
     ui.draw("Asking your agent… this can take a minute.")?;
     let reply = ask(ui, path, AskKind::Sequence, &request)?;
+    let (reply, avoid) = avoided(&reply);
+    let avoid = match avoid.is_empty() {
+        true => String::new(),
+        false => format!("\nThe project avoids: {}", avoid.join(", ")),
+    };
     let (name, steps, new) = mappings::sequence_from_reply(&reply, &saved)
         .map_err(|e| format!("the reply: {e}; nothing saved"))?;
     let mut config = mappings::load_config(path)?;
@@ -14643,7 +14690,7 @@ fn ask_sequence(ui: &mut impl Ui, path: &Path) -> Result<()> {
     if question(
         ui,
         &format!(
-            "{} suggests sequence {name}:\n{words}\n\nSent: your skills' names and descriptions and your saved prompts' names with how often each was sent; never their text. {}",
+            "{} suggests sequence {name}:\n{words}{avoid}\n\nSent: your skills' names and descriptions and your saved prompts' names with how often each was sent; never their text. {}",
             config.look.default_agent,
             sent_skill(AskKind::Sequence)
         ),
@@ -14652,7 +14699,7 @@ fn ask_sequence(ui: &mut impl Ui, path: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    let Some((target, enter)) = prompt_target(ui, path, None)? else {
+    let Some((target, enter)) = prompt_target(ui, path, None, None)? else {
         return Ok(());
     };
     config.sequences.push((
@@ -14666,6 +14713,10 @@ fn ask_sequence(ui: &mut impl Ui, path: &Path) -> Result<()> {
             })
             .collect(),
     ));
+    if let Some(project) = ui.asking() {
+        let new = new.iter().map(|(name, _)| (name.clone(), project.clone()));
+        config.prompt_projects.extend(new);
+    }
     config.validate()?;
     // The new prompts first; if the config can't be saved they are taken back.
     let mut written = Vec::new();
@@ -17130,118 +17181,6 @@ fn light_patterns_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     }
 }
 
-/// Ticket 16: Settings -> Status light sources. Sessions VibeConsole did not start light the
-/// controller through the most specific folder that contains their working directory, or
-/// through Every other session when it is On.
-fn light_sources_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
-    loop {
-        let mut config = mappings::load_config(path)?;
-        // Octaves already taken, to warn about sources that would look the same.
-        let taken = config
-            .agents
-            .iter()
-            .map(|a| (a.name.clone(), a.octave))
-            .chain(config.light_folders.iter().cloned())
-            .chain(
-                config
-                    .light_other_on
-                    .then(|| ("every other session".to_owned(), config.light_other)),
-            )
-            .collect::<Vec<_>>();
-        let look = |octave: &i8| format!("octave {octave:+}");
-        let mut rows = vec![format!(
-            "Every other session: {} ({})",
-            if config.light_other_on { "On" } else { "Off" },
-            look(&config.light_other)
-        )];
-        rows.extend(
-            config
-                .light_folders
-                .iter()
-                .map(|(f, l)| format!("{f} | {}", look(l))),
-        );
-        rows.push("Add folder".into());
-        let shared = taken
-            .iter()
-            .filter(|(_, o)| taken.iter().filter(|(_, p)| p == o).count() > 1)
-            .map(|(n, o)| format!("{n} {o:+}"))
-            .collect::<Vec<_>>();
-        let title = if shared.is_empty() {
-            "Status light sources (octave = which source, tempo = state)".to_owned()
-        } else {
-            format!(
-                "Status light sources. Same octave, looks the same: {}",
-                shared.join(", ")
-            )
-        };
-        let Some(index) = choose(ui, &title, &rows)? else {
-            return Ok(());
-        };
-        let result = (|| -> Result<()> {
-            if index == 0 {
-                match choose(
-                    ui,
-                    "Every other session (no folder matches it, including this editor's agents)",
-                    &strings(&[
-                        if config.light_other_on {
-                            "Turn Off"
-                        } else {
-                            "Turn On"
-                        },
-                        "Edit octave",
-                        "Back",
-                    ]),
-                )? {
-                    Some(0) => config.light_other_on = !config.light_other_on,
-                    Some(1) => match edit_octave(ui, "Every other session", config.light_other)? {
-                        Some(octave) => config.light_other = octave,
-                        None => return Ok(()),
-                    },
-                    _ => return Ok(()),
-                }
-            } else if index == rows.len() - 1 {
-                let Some(folder) =
-                    text_entry(ui, "Folder (absolute; sessions in it or below)", "")?
-                else {
-                    return Ok(());
-                };
-                let folder = folder.trim().trim_end_matches('/').to_owned();
-                if !Path::new(&folder).is_dir() {
-                    return Err(format!(
-                        "validation: folder {folder:?} is missing or not absolute"
-                    )
-                    .into());
-                }
-                // First unused octave, so a new folder is told apart by default.
-                let free = [1, -1, 2, -2, 3, -3, 4, -4]
-                    .into_iter()
-                    .find(|o| !taken.iter().any(|(_, t)| t == o))
-                    .unwrap_or(1);
-                let Some(octave) = edit_octave(ui, &folder, free)? else {
-                    return Ok(());
-                };
-                config.light_folders.push((folder, octave));
-            } else {
-                let (folder, octave) = config.light_folders[index - 1].clone();
-                match choose(ui, &folder, &strings(&["Edit octave", "Remove", "Back"]))? {
-                    Some(0) => match edit_octave(ui, &folder, octave)? {
-                        Some(octave) => config.light_folders[index - 1].1 = octave,
-                        None => return Ok(()),
-                    },
-                    Some(1) => {
-                        config.light_folders.remove(index - 1);
-                    }
-                    _ => return Ok(()),
-                }
-            }
-            mappings::save_config(path, &config)
-        })();
-        if let Err(error) = result {
-            not_saved(ui, &error)?;
-        }
-    }
-}
-
 /// Add, edit or remove startup (`user` false) or user variables. Saving validates names,
 /// values and every `${NAME}` the configuration uses.
 fn variables_menu(ui: &mut impl Ui, path: &Path, user: bool) -> Result<()> {
@@ -17294,12 +17233,19 @@ fn variables_menu(ui: &mut impl Ui, path: &Path, user: bool) -> Result<()> {
         } else {
             &mut config.env
         };
+        let free = match list.iter().any(|(own, _)| *own == name) {
+            true => Ok(()), // an old one keeps its name
+            false => crate::projects::variable_free(&name),
+        };
         if index < count {
             list[index] = (name, value);
         } else {
             list.push((name, value));
         }
-        if let Err(error) = save_changed_agent_folders(ui, path, &previous, config) {
+        let saved = free.map_err(stage(Stage::Validation));
+        if let Err(error) =
+            saved.and_then(|()| save_changed_agent_folders(ui, path, &previous, config))
+        {
             not_saved(ui, &error)?;
         }
     }
@@ -17433,7 +17379,10 @@ fn prompt_action(
             Some(crate::actions::Action::Prompt { target, .. }) => Some(target),
             _ => None,
         };
-        if let Some((target, enter)) = prompt_target(ui, path, saved_target)? {
+        let project = (mappings::load_config(path).map_err(stage(Stage::FileIo))?)
+            .prompt_projects
+            .remove(&file);
+        if let Some((target, enter)) = prompt_target(ui, path, saved_target, project.as_deref())? {
             return Ok(Some(crate::actions::Action::Prompt {
                 file,
                 target,
@@ -17448,16 +17397,11 @@ fn prompt_target(
     ui: &mut impl Ui,
     path: &Path,
     saved: Option<&crate::actions::Target>,
+    project: Option<&str>,
 ) -> Result<Option<(crate::actions::Target, bool)>> {
     use crate::actions::Target;
     let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
-    let mut targets = config
-        .agents
-        .iter()
-        .map(|a| Target::Agent(a.name.clone()))
-        .collect::<Vec<_>>();
-    targets.push(Target::Focused { shift: false });
-    targets.push(Target::Focused { shift: true });
+    let mut targets = prompt_targets(path, &config, project);
     let saved_target = saved.and_then(|saved| targets.iter().position(|t| t == saved));
     loop {
         let Some(target_index) = choose_saved(
@@ -17469,22 +17413,20 @@ fn prompt_target(
         else {
             return Ok(None);
         };
+        let threads = (config.agents.iter()).find(|a| {
+            a.host.backend().threads && targets[target_index] == Target::Agent(a.name.clone())
+        });
         match choose(
             ui,
             "Submit prompt?",
             &strings(&["Paste only", "Paste and Enter", "Back"]),
         )? {
-            Some(0)
-                if config
-                    .agents
-                    .get(target_index)
-                    .is_some_and(|agent| agent.host.backend().threads) =>
-            {
+            Some(0) if let Some(agent) = threads => {
                 not_saved(
                     ui,
                     &format!(
                         "validation: {} uses Codex app-server and requires Paste and Enter",
-                        config.agents[target_index].name
+                        agent.name
                     ),
                 )?;
             }
@@ -19994,7 +19936,7 @@ fn new_step(
         )
         .into());
     }
-    let Some((target, enter)) = prompt_target(ui, path, None)? else {
+    let Some((target, enter)) = prompt_target(ui, path, None, None)? else {
         return Ok(None);
     };
     // v7.8 ticket 48: the step's text written here, or drafted with AI and reviewed; either
@@ -20003,7 +19945,7 @@ fn new_step(
         return Ok(None);
     };
     if ai {
-        let Some(text) = draft_with_ai(ui, path, &dir, &name)? else {
+        let Some((text, _)) = draft_with_ai(ui, path, &dir, &name)? else {
             return Ok(None);
         };
         let step = crate::actions::Action::PromptOwn {
@@ -20987,9 +20929,10 @@ fn assignment_action(
         };
         Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
     } else if family == 21 {
-        // v7.9 ticket 36: Answer the waiting agent, the one agents action so far.
-        Mapping::new_action(pad, input, crate::actions::Action::Answer)
-            .map_err(stage(Stage::Validation))?
+        let Some(action) = agents_action(ui, path, saved.map(|m| &m.action))? else {
+            return Ok(None);
+        };
+        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
     } else if family == 22 {
         let Some(action) = password_action(ui, path, saved.map(|m| &m.action))? else {
             return Ok(None);
@@ -22079,6 +22022,7 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
         if !opens[ui.menu] {
             ui.menu = next_row(&opens, ui.menu, 1).unwrap_or(ui.menu);
         }
+        ui.ask_project_agent()?; // v9 ticket 17
         let prompt_move = if ui.tab == 3 {
             let picked = ui.prompt_category_move(targets[ui.menu]);
             ui.prompt_move_hint = picked.is_some();

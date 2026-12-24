@@ -190,6 +190,7 @@ pub const REMOVE_BUTTON_DEVICE: usize = SETTING + 20;
 pub const PASSWORDS: usize = SETTING + 21; // v9 ticket 01
 pub const DICTATION_HEALTH: usize = SETTING + 22; // v9 ticket 05
 pub const PROMPT_CATEGORIES: usize = SETTING + 23; // v9 ticket 26
+pub const PROJECTS: usize = SETTING + 24; // v9 ticket 17
 /// v7.7 ticket 152: tab rows that open one row of an old list, `BASE + n` each; see
 /// the shell's tab row. A list shows at most `ROWS - 3` items as rows.
 pub const ROWS: usize = 1000;
@@ -948,6 +949,16 @@ pub fn insights(days: &[(i64, crate::usage::Day)], today: i64) -> Vec<(String, V
             ),
         ],
     ));
+    // v9 ticket 17: presses by the project that was current.
+    let mut projects = all.of("project").collect::<Vec<_>>();
+    projects.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    if !projects.is_empty() {
+        let rows = projects.iter().map(|(name, n)| {
+            let sent = all.of("project-prompt").find(|(p, _)| p == name);
+            format!("  {name} · {n} · prompts {}", sent.map_or(0, |(_, n)| n))
+        });
+        panes.push(("Presses by project".into(), rows.collect()));
+    }
     // Activity: 40 weeks × 7 days.
     const SHADES: [char; 5] = ['·', '░', '▒', '▓', '█'];
     let start = today - weekday(today) - 39 * 7;
@@ -1261,6 +1272,13 @@ impl Pages {
                     },
                     Some(AGENT + n),
                 ));
+                rows.push(one(
+                    format!(
+                        "Projects ({}) · a folder, its agents, prompts, programs and colour",
+                        config.projects.len()
+                    ),
+                    Some(PROJECTS),
+                ));
                 rows.extend([
                     head("Lights"),
                     one(
@@ -1270,7 +1288,7 @@ impl Pages {
                     one(
                         format!(
                             "Status light sources · {} folders · every other session {}",
-                            config.light_folders.len(),
+                            config.light_folders().len(),
                             on(config.light_other_on)
                         ),
                         Some(SETTING + 4),
@@ -1397,8 +1415,11 @@ impl Pages {
                 let n = cap(self.prompt_names.len());
                 let mut prompt_panes = std::iter::once("Saved prompts")
                     .chain(config.prompt_categories.iter().map(|(c, _)| c.as_str()))
-                    .chain(["Single use"])
-                    .map(|title| (title.to_owned(), Vec::new()))
+                    .map(str::to_owned)
+                    // v9 ticket 17: then a pane per project, for prompts in no category.
+                    .chain((config.projects.iter()).map(|p| format!("Project {}", p.name)))
+                    .chain(["Single use".into()])
+                    .map(|title| (title, Vec::new()))
                     .collect::<Vec<(String, Vec<Entry>)>>();
                 let single = prompt_panes.len() - 1;
                 for (index, name) in self.prompt_names.iter().take(n).enumerate() {
@@ -1407,12 +1428,30 @@ impl Pages {
                         true => single,
                         false => (config.prompt_categories.iter())
                             .position(|(_, prompts)| prompts.contains(name))
+                            .or_else(|| {
+                                let project = config.prompt_projects.get(name)?;
+                                let at = config.projects.iter().position(|p| p.name == *project)?;
+                                Some(config.prompt_categories.len() + at)
+                            })
                             .map_or(0, |i| i + 1),
                     };
-                    prompt_panes[pane]
-                        .1
-                        .push(one(format!("{name} · {used}"), Some(PROMPT + index)));
+                    // Its own pane says its project; the others' rows do.
+                    let project = (config.prompt_projects.get(name))
+                        .filter(|_| pane <= config.prompt_categories.len() || pane == single)
+                        .map_or(String::new(), |project| format!(" · project {project}"));
+                    prompt_panes[pane].1.push(one(
+                        format!("{name} · {used}{project}"),
+                        Some(PROMPT + index),
+                    ));
                 }
+                let mut at = 0..;
+                prompt_panes.retain(|(_, rows)| {
+                    // An empty project's pane says nothing.
+                    at.next().is_none_or(|i| {
+                        !rows.is_empty() || i <= config.prompt_categories.len() || i == single
+                    })
+                });
+                let single = prompt_panes.len() - 1;
                 for (i, (title, rows)) in prompt_panes.iter_mut().enumerate() {
                     *title = format!("{title} ({})", rows.len());
                     if !rows.is_empty() {
@@ -1422,7 +1461,7 @@ impl Pages {
                         0 if n == 0 => {
                             one("No prompts yet · Enter: New prompt".into(), Some(PROMPT))
                         }
-                        0 => one("Every prompt is in a category".into(), None),
+                        0 => one("Every prompt is in a category or a project".into(), None),
                         i if i == single => one("None · a prompt's menu › Single use".into(), None),
                         _ => one(
                             "Empty · a prompt's menu › Category puts one here".into(),

@@ -3,7 +3,7 @@
 # dependencies = ["pyte"]
 # ///
 """v9 ticket 11: the real binary on a config folder of the version before (mappings.json v24,
-devices.json v14), in a temporary folder.
+devices.json v14, agents.json v4 and lights.json v5), in a temporary folder.
 Run: uv run scripts/emulate/check-config-upgrade.py
 
 Checks: the start says the config's warning; `config check` names what the next save changes and
@@ -25,6 +25,7 @@ from akai import load_programs  # noqa: E402
 from drive import Drive  # noqa: E402
 from run import BINARY, mapping, saved_mappings  # noqa: E402
 
+ROOT = Path(__file__).resolve().parents[2]
 NAMES = ["", "Editor"] + [""] * 6
 
 
@@ -38,7 +39,14 @@ def main():
             for n, keys in enumerate(("F1", "F2", "F1"), 1)]
     old = {"version": 24, "vars": [], "mappings": pads, "profiles": [], "lock": None, "favourites": [],
            "single_use": [], "prompt_categories": [], "sequences": [], "step_sequences": []}
-    with Drive(akai=True, files={"mappings.json": old}, devices={"xbox_programs": NAMES}, size=(200, 40)) as d:
+    # v9 ticket 17: an agent's folder and a light's folder, of a time before projects.
+    agents = {"version": 4, "default_agent": "Claude Code", "agent_model": "", "agent_installer": "auto",
+              "agent_dir": None, "agents": [{"name": "claude", "launch": "claude", "window": "claude", "dir": "/tmp",
+                                             "octave": 1, "host": "tmux", "session": None}]}
+    lights = json.loads((ROOT / "core/defaults/lights.json").read_text())
+    lights |= {"version": 5, "folders": [{"folder": "/tmp", "octave": 2}, {"folder": "/usr", "octave": -1}]}
+    files = {"mappings.json": old, "agents.json": agents, "lights.json": lights}
+    with Drive(akai=True, files=files, devices={"xbox_programs": NAMES}, size=(200, 40)) as d:
         d.wait("send the same shortcut, F1", 15)
         print("ok: the start says two pads send F1")
         config = d.run.dir / ".config/vibeconsole"
@@ -62,7 +70,8 @@ def main():
         code, said = command("check")
         assert code == 0, said
         for line in ("devices.json: version 14; the next save makes it version 15",
-                     "mappings.json: version 24; the next save makes it version 25",
+                     "mappings.json: version 24; the next save makes it version 26",
+                     "each agent's own folder becomes a project", "each light folder becomes a project",
                      "3 assignments move under Program 1", "Warning: Program 1: Bank A Pad 1 and Bank A Pad 3"):
             assert line in said, (line, said)
         assert files_in(config) == before and not (config / "history").exists(), "config check changed something"
@@ -85,8 +94,14 @@ def main():
             time.sleep(0.05)
         time.sleep(0.5)
         saved = json.loads((config / "mappings.json").read_text())
-        assert saved["version"] == 25 and len(saved_mappings(config / "mappings.json")) == 1, saved
+        assert saved["version"] == 26 and len(saved_mappings(config / "mappings.json")) == 1, saved
         assert [p["name"] for p in saved["xbox"]["programs"]] == NAMES, "the Xbox names moved with it"
+        saved = json.loads((config / "agents.json").read_text())
+        projects = {p["folder"]: (p["name"], p["light"]) for p in saved["projects"]}
+        assert set(projects) == {"/tmp", "/usr"} and [light for _, light in projects.values()] == [2, -1], projects
+        assert saved["agents"][0]["project"] == projects["/tmp"][0], saved
+        assert "folders" not in json.loads((config / "lights.json").read_text())
+        print("ok: the agent's folder and the light folders became projects")
         copies = list((config / "history").glob("before-upgrade-*"))
         assert len(copies) == 1 and files_in(copies[0]) == before, copies
         print("ok: Remove several removed two pads in one save; the old files are kept as they were")

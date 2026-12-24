@@ -164,10 +164,11 @@ impl Agents {
             (Vec::new(), Vec::new())
         };
         let other = config.light_other_on.then_some(config.light_other);
+        let folders = config.light_folders();
         let (light_sessions, light_kinds) = if config.status_lights {
             (
-                crate::status::source_states(&sessions, &config.light_folders, other),
-                crate::status::source_kinds(&sessions, &config.light_folders, other)
+                crate::status::source_states(&sessions, &folders, other),
+                crate::status::source_kinds(&sessions, &folders, other)
                     .into_iter()
                     .collect(),
             )
@@ -177,7 +178,7 @@ impl Agents {
         (lights.sessions, lights.kinds) = (light_sessions, light_kinds);
         // v9 ticket 03: which hook sessions each folder row stands for, to join numbers.
         self.folder_ids = if config.status_lights {
-            crate::status::source_ids(&sessions, &config.light_folders, other)
+            crate::status::source_ids(&sessions, &folders, other)
                 .into_iter()
                 .collect()
         } else {
@@ -925,9 +926,7 @@ fn orca_place(
     live: Option<&[crate::status::OrcaSession]>,
     hooks: &[crate::status::Session],
 ) -> OrcaPlace {
-    let folder = agent
-        .dir
-        .as_ref()
+    let folder = (agent.project.as_ref())
         .map(|_| config.agent_directory(agent))
         .transpose();
     let (Some(live), Ok(folder)) = (live, folder) else {

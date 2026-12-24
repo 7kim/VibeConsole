@@ -10,8 +10,8 @@ use cli::{Cli, Command, Refused, Word, Words};
 use mappings::{config_path, load};
 use vibeconsole_core::{
     Control, Detector, Event, Message, ReleaseType, actions, app_server, feedback, flow, gamepad,
-    input_port, keyboard, mappings, midi, motion, recording, replay, screen, speed, status, usage,
-    wake,
+    input_port, keyboard, mappings, midi, motion, projects, recording, replay, screen, speed,
+    status, usage, wake,
 };
 
 pub use vibeconsole_core::{Result, note};

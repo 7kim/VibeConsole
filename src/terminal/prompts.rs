@@ -160,8 +160,10 @@ pub(super) fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Resu
                 false => (format!("Prompt {name}"), "Single use · off"),
             };
             let category = format!("Category · {category}");
+            let project = config.prompt_projects.get(name);
+            let project = format!("Project · {}", project.map_or("none", String::as_str));
             let rows = strings(&[
-                "Read", "Edit", "Delete", switch, &category, "Rename", "Back",
+                "Read", "Edit", "Delete", switch, &category, "Rename", &project, "Back",
             ]);
             match choose(ui, &title, &rows)? {
                 Some(0) => {
@@ -204,6 +206,11 @@ pub(super) fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Resu
                     Ok(false) => {}
                     done => break done.map(|_| ()),
                 },
+                Some(6) => {
+                    if let Err(error) = prompt_project_menu(ui, path, name) {
+                        not_saved(ui, &error)?;
+                    }
+                }
                 _ => break Ok(()),
             }
         }
@@ -579,7 +586,8 @@ pub(super) fn delete_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &st
     }
     let single = config.single_use.iter().any(|n| n == name);
     let categorized = (config.prompt_categories.iter()).any(|(_, ps)| ps.iter().any(|p| p == name));
-    if !users.is_empty() || single || categorized {
+    let project = config.prompt_projects.remove(name).is_some();
+    if !users.is_empty() || single || categorized || project {
         mappings::clear_uses(&mut config, &names).map_err(stage(Stage::Validation))?;
         config.single_use.retain(|n| n != name); // v7.9 ticket 15
         for (_, prompts) in &mut config.prompt_categories {
@@ -688,6 +696,15 @@ pub(super) fn run_skill(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()>
         true => format!("{sent}, with text from varlock"),
         false => sent.to_owned(),
     };
+    let config = mappings::load_config(path)?;
+    let (prompt, project) = match crate::projects::word_in(&prompt) {
+        Some(word) => {
+            let values = crate::projects::values(path, &config, word)?;
+            let project = format!(" · project {}", values[0].1);
+            (crate::projects::fill(&prompt, &values), project)
+        }
+        None => (prompt, String::new()),
+    };
     let (prompt, _) = {
         let (varlock, config) = (ui.varlock(), mappings::load_config(path)?);
         let ui = std::cell::RefCell::new(&mut *ui);
@@ -722,6 +739,78 @@ pub(super) fn run_skill(ui: &mut impl Ui, path: &Path, name: &str) -> Result<()>
     .map_err(stage(Stage::Process))?;
     let lines = reply.trim().lines().map(str::to_owned).collect::<Vec<_>>();
     let rows = [wrapped_rows(ui, &lines), strings(&["Back"])].concat();
-    let title = format!("{name}: {agent}'s reply · sent: {sent} · nothing was saved");
+    let title = format!("{name}: {agent}'s reply · sent: {sent}{project} · nothing was saved");
     choose(ui, &title, &rows).map(drop)
+}
+/// v7.8 ticket 48: Draft with AI. A rough idea or a draft goes in the prompt box; Ctrl+S
+/// sends it to the default agent (named in the title), Esc sends nothing. Its reply comes
+/// back in the box to edit; Ctrl+S there gives the text, Esc gives None. A missing or failing
+/// agent keeps the user's own draft in the box, to finish by hand. Nothing is saved here.
+pub(super) fn draft_with_ai(
+    ui: &mut impl Ui,
+    path: &Path,
+    dir: &Path,
+    name: &str,
+) -> Result<Option<(String, Option<String>)>> {
+    if !ask_where(ui, path)? {
+        return Ok(None);
+    }
+    let agent = mappings::load_config(path)?.look.agent_label();
+    let scratch = dir.join(format!(".{name}.draft"));
+    let result = (|| -> Result<Option<(String, Option<String>)>> {
+        let io = stage(Stage::FileIo);
+        std::fs::create_dir_all(dir).map_err(&io)?;
+        std::fs::write(&scratch, "").map_err(&io)?;
+        let title = format!("{name}: a rough idea or a draft · Ctrl+S sends it to {agent}");
+        if !prompt_box(ui, &title, &scratch, None)? {
+            return Ok(None); // nothing sent
+        }
+        let draft = std::fs::read_to_string(&scratch).map_err(&io)?;
+        if draft.trim().is_empty() {
+            return Err("validation: nothing to draft from; nothing sent".into());
+        }
+        ui.draw(&format!("Asking {agent}… this can take a minute."))?;
+        let request = format!(
+            "Draft with AI: turn this rough idea or draft into a clear prompt for a coding agent; VibeConsole sends it from a controller pad. Keep what the user asked for; add nothing they didn't.\n\n{draft}\n\nReply with only the prompt text: no code fences, nothing before or after it."
+        );
+        let reply = ask(ui, path, AskKind::Prompt, &request);
+        let (start, title) = match reply.map(|r| avoided(&prompt_from_reply(&r))) {
+            Ok((body, words)) if !body.trim().is_empty() => (
+                body,
+                format!(
+                    "{name}: {agent}'s draft{} · edit it, Ctrl+S keeps it, Esc saves nothing",
+                    match words.is_empty() {
+                        true => String::new(),
+                        false => format!(" · the project avoids: {}", words.join(", ")),
+                    }
+                ),
+            ),
+            failed => {
+                let why = match failed {
+                    Err(error) => error.to_string(),
+                    Ok(_) => "the reply has no prompt".into(),
+                };
+                choose(
+                    ui,
+                    &format!("Draft with AI failed: {why}\nYour draft is kept: finish it by hand."),
+                    &strings(&["Back"]),
+                )?;
+                (
+                    draft,
+                    format!("{name}: your draft · Ctrl+S keeps it, Esc saves nothing"),
+                )
+            }
+        };
+        std::fs::write(&scratch, start).map_err(&io)?;
+        if !prompt_box(ui, &title, &scratch, None)? {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(&scratch).map_err(&io)?;
+        if text.trim().is_empty() {
+            return Err("validation: the prompt is empty; nothing saved".into());
+        }
+        Ok(Some((text, ui.asking())))
+    })();
+    let _ = std::fs::remove_file(&scratch);
+    result
 }

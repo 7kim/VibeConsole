@@ -8,9 +8,11 @@ use super::*;
 use crate::actions::Action;
 use crate::feedback;
 use crate::mappings::{Context, Dictation, Host, Input, Installer, Mapping, MouseStick, StickMode};
+use crate::projects::Project;
 use crate::status::{self, BUSY, DevicePatterns, Rgb, RgbDevice, RgbSet, Spoken};
 use serde::de::{DeserializeOwned, Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::BTreeMap;
 
 type Object = Map<String, Value>;
 
@@ -881,6 +883,7 @@ pub(super) struct Mappings {
     favourites: Vec<String>,
     single_use: Vec<String>,
     prompt_categories: Vec<Category>,
+    prompt_projects: BTreeMap<String, String>,
     sequences: Vec<PromptSequence>,
     step_sequences: Vec<StepSequence>,
 }
@@ -919,6 +922,17 @@ fn upgrade_mappings(map: &mut Object, version: u64) -> Result<()> {
             map.insert(key.into(), json!([]));
         }
     }
+    if version < 26 {
+        map.insert("prompt_projects".into(), json!({}));
+        for device in ["akai", "xbox"] {
+            let programs = (map.get_mut(device))
+                .and_then(|d| d.get_mut("programs"))
+                .and_then(Value::as_array_mut);
+            for program in (programs.into_iter().flatten()).filter_map(Value::as_object_mut) {
+                program.insert("project".into(), Value::Null);
+            }
+        }
+    }
     Ok(())
 }
 impl Mappings {
@@ -945,6 +959,7 @@ impl Mappings {
             prompt_categories: (config.prompt_categories.iter().cloned())
                 .map(|(name, prompts)| Category { name, prompts })
                 .collect(),
+            prompt_projects: config.prompt_projects.clone(),
             sequences: (config.sequences.iter().cloned())
                 .map(|(name, steps)| PromptSequence {
                     name,
@@ -1080,6 +1095,16 @@ impl Mappings {
             "prompt_categories",
             mappings::validate_categories(&categories),
         )?;
+        for (prompt, project) in &self.prompt_projects {
+            let field = |what| field(&format!("prompt_projects.{prompt}"), what);
+            if !mappings::simple_name(prompt) {
+                return Err(field("isn't a prompt name"));
+            }
+            if !mappings::simple_name(project) {
+                return Err(field(crate::projects::NAME_RULE));
+            }
+        }
+        config.prompt_projects = self.prompt_projects;
         config.vars = vars;
         config.mappings = list;
         config.profiles = profiles;
@@ -1105,7 +1130,29 @@ pub(super) struct Agents {
     agent_installer: Installer,
     #[serde(deserialize_with = "nullable")]
     agent_dir: Option<String>,
+    projects: Vec<Project>,
     agents: Vec<mappings::Agent>,
+}
+/// Each agent's own folder, as files before v5 had it; the agents then name a project.
+fn old_folders(map: &mut Object) -> Result<Vec<Option<String>>> {
+    let agents = map.get_mut("agents").and_then(Value::as_array_mut);
+    (agents.into_iter().flatten().enumerate())
+        .map(|(i, agent)| {
+            let Some(agent) = agent.as_object_mut() else {
+                return Ok(None); // refused as an agent, by its place
+            };
+            let at = format!("agents[{i}].dir");
+            let dir = agent
+                .shift_remove("dir")
+                .ok_or_else(|| field(&at, "missing"))?;
+            let dir = read::<Option<String>>(&dir, &at)?;
+            if let Some(dir) = &dir {
+                check(&at, mappings::directory_syntax(dir))?;
+            }
+            agent.insert("project".into(), Value::Null);
+            Ok(dir)
+        })
+        .collect()
 }
 fn upgrade_agents(map: &mut Object, version: u64) -> Result<()> {
     if version < 2 {
@@ -1121,6 +1168,9 @@ fn upgrade_agents(map: &mut Object, version: u64) -> Result<()> {
             agent.insert("session".into(), Value::Null);
         }
     }
+    if version < 5 {
+        map.insert("projects".into(), json!([]));
+    }
     Ok(())
 }
 impl Agents {
@@ -1131,14 +1181,17 @@ impl Agents {
             agent_model: config.look.agent_model.clone(),
             agent_installer: config.look.agent_installer,
             agent_dir: config.agent_dir.clone(),
+            projects: config.projects.clone(),
             agents: config.agents.clone(),
         }
     }
-    fn apply(self, config: &mut Config) -> Result<()> {
+    /// `folders`: each agent's own, from a file before v5.
+    fn apply(self, folders: Vec<Option<String>>, config: &mut Config) -> Result<()> {
         use mappings::AgentKind;
         if let Some(dir) = &self.agent_dir {
             check("agent_dir", mappings::directory_syntax(dir))?;
         }
+        check("projects", crate::projects::validate(&self.projects))?;
         check("agents", mappings::validate_agents(&self.agents))?;
         // Lenient as in ticket 149: an agent this build doesn't know loads as the default and
         // says so; a model belongs to Ollama only.
@@ -1165,6 +1218,14 @@ impl Agents {
         }
         config.agent_dir = self.agent_dir;
         config.agents = self.agents;
+        // What `config` has so far came from a lights.json before v6: its folders join.
+        let lit = std::mem::replace(&mut config.projects, self.projects);
+        config.adopt_lights(
+            (lit.into_iter())
+                .filter_map(|p| Some((p.folder, p.light?)))
+                .collect(),
+        );
+        config.adopt_agents(folders);
         Ok(())
     }
 }
@@ -1177,7 +1238,6 @@ impl Agents {
 pub(super) struct LightsFile {
     version: u64,
     status_lights: bool,
-    folders: Vec<Folder>,
     other: Other,
     mpk: Mpk,
     xbox: Pad<XboxState>,
@@ -1193,6 +1253,7 @@ pub(super) struct LightsFile {
     #[serde(with = "follows")]
     follows: [Option<String>; 7],
 }
+/// A light folder, as files before v6 had them: a project's now.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Folder {
@@ -1300,9 +1361,6 @@ impl LightsFile {
         Self {
             version: LIGHTS_VERSION,
             status_lights: config.status_lights,
-            folders: (config.light_folders.iter().cloned())
-                .map(|(folder, octave)| Folder { folder, octave })
-                .collect(),
             other: Other {
                 on: config.light_other_on,
                 octave: config.light_other,
@@ -1353,11 +1411,7 @@ impl LightsFile {
             follows: d.follows.clone(),
         }
     }
-    fn lights(self) -> Result<Lights> {
-        let folders = (self.folders.into_iter())
-            .map(|f| (f.folder, f.octave))
-            .collect::<Vec<_>>();
-        check("folders", mappings::validate_light_folders(&folders))?;
+    fn lights(self, folders: Option<Vec<(String, i8)>>) -> Result<Lights> {
         check("other.octave", status::valid_octave(self.other.octave))?;
         let patterns = status::Patterns {
             slow: self.mpk.tempos.slow,
@@ -1430,7 +1484,18 @@ fn upgraded(
     Ok((map, version))
 }
 pub(super) fn lights(value: &Value) -> Result<Lights> {
-    (current::<LightsFile>(value, LIGHTS_VERSION, upgrade_lights)?.0).lights()
+    let (map, version) = upgraded(value, LIGHTS_VERSION, upgrade_lights)?;
+    let mut map = map.into_owned();
+    let mut folders = None;
+    if version < 6 {
+        let old = (map.shift_remove("folders")).ok_or_else(|| field("folders", "missing"))?;
+        let own: Vec<_> = (read::<Vec<Folder>>(&old, "folders")?.into_iter())
+            .map(|f| (f.folder, f.octave))
+            .collect();
+        check("folders", mappings::validate_light_folders(&own))?;
+        folders = Some(own);
+    }
+    read::<LightsFile>(&map.into(), "")?.lights(folders)
 }
 /// Apply one file's object onto `config`; where the file has its mappings, for
 /// `Config::validate`'s errors.
@@ -1455,12 +1520,21 @@ pub(super) fn apply(file: &str, value: &Value, config: &mut Config) -> Result<Ro
                 .transpose()?;
             return Mappings::apply(read(&map.into(), "")?, groups, config, version);
         }
-        "agents.json" => Agents::apply(current(value, AGENTS_VERSION, upgrade_agents)?.0, config),
+        "agents.json" => {
+            let (map, version) = upgraded(value, AGENTS_VERSION, upgrade_agents)?;
+            let mut map = map.into_owned();
+            let folders = (version < 5).then(|| old_folders(&mut map)).transpose()?;
+            Agents::apply(read(&map.into(), "")?, folders.unwrap_or_default(), config)
+        }
         "lights.json" => {
             let lights = lights(value)?;
             config.status_lights = lights.status_lights;
             config.light_patterns = lights.patterns;
-            config.light_folders = lights.folders;
+            // A file before v6 holds the light folders; a newer one says nothing of projects.
+            if let Some(folders) = lights.folders {
+                config.projects.iter_mut().for_each(|p| p.light = None);
+                config.adopt_lights(folders);
+            }
             config.light_other = lights.other;
             config.light_other_on = lights.other_on;
             config.device_lights = lights.devices;

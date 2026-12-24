@@ -54,7 +54,19 @@ impl Terminal {
     /// gone to instead, and one that can't be reached is passed by. A minute after the last
     /// press it starts over at the most urgent.
     pub(super) fn answer_next(&mut self) -> Result<()> {
-        let waiting = self.waiting_agents();
+        self.answer_among(None)
+    }
+    /// v9 ticket 17: the same, among the agents of `project` (its name and theirs) only.
+    pub(super) fn answer_among(&mut self, project: Option<(&str, &[String])>) -> Result<()> {
+        let mut waiting = self.waiting_agents();
+        if let Some((_, agents)) = project {
+            waiting.retain(|(name, ..)| agents.contains(name));
+            // The longest wait first, decision or input.
+            waiting.sort_by_key(|(name, _, state, _)| {
+                let since = self.agents.since.get(name).filter(|(s, _)| s == state);
+                since.map_or_else(Instant::now, |(_, at)| *at)
+            });
+        }
         let answering = self.answer.as_ref().map(|a| a.agent.clone());
         let tried = (self.needs_me.take()).filter(|(_, at)| at.elapsed().as_secs() < 60);
         let last = tried.map(|(name, _)| name).or_else(|| answering.clone());
@@ -70,6 +82,10 @@ impl Terminal {
             Some(at) => waiting[(at + 1) % waiting.len()].clone(),
             None => match waiting.into_iter().next() {
                 Some(first) => first,
+                None if let Some((name, _)) = project => {
+                    self.notice = format!("No agent of project {name} is waiting");
+                    return Ok(());
+                }
                 None => {
                     // One outside the Agents list can't be gone to; it is named.
                     let outside = (self.agent_rows().into_iter())

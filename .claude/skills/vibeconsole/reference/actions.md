@@ -32,3 +32,6 @@ Generated from the code (`UPDATE_SKILLS=1 cargo test vibeconsole_skills`). `<US>
 - `herdr-focus:claude`: Focus a herdr agent
 - `tmux-jump:claude`: Bring a tmux agent's window to the front
 - `password:login`: Type the password saved by that name into its allowed windows (`:enter` at the end presses Enter too); the password itself is never in the config
+- `project:name`: Start a project from the Projects list: its Orca workspace, its agents and its Xbox program, and make it the current project
+- `needs-me:project`: Answer the current project's agent that needs you most, as `answer` does for every agent
+- `handoff:name`: Ask a project's idle agent to write a dated handoff note into the project folder

@@ -1825,7 +1825,7 @@ fn orca_doctor(
                 Some(OrcaPlace::Several(workspaces)) => format!(
                     "status unknown: more than one live {kind} pane ({}); {} its folder or choose its session in 3 Agents",
                     workspaces.join(", "),
-                    if agent.dir.is_some() { "narrow" } else { "set" }
+                    if agent.project.is_some() { "narrow" } else { "set" }
                 ),
                 Some(OrcaPlace::Ended) => {
                     "the session chosen for it has ended; choose another in 3 Agents".to_owned()
@@ -2149,20 +2149,24 @@ mod tests {
     fn doctor_names_each_orca_agents_pane_or_why_none_matched() {
         let config = crate::mappings::Config {
             agents: [
-                ("orca-claude", "claude", Some("/x/Documents")),
+                ("orca-claude", "claude", Some("documents")),
                 ("orca-codex", "codex", None),
-                ("orca-omp", "omp", Some("/x/Elsewhere")),
+                ("orca-omp", "omp", Some("elsewhere")),
                 ("orca-opencode", "opencode", None),
                 ("orca-ended", "opencode", None),
             ]
             .map(|(name, kind, dir)| {
                 let mut agent = crate::mappings::Agent::new(name, kind, name).unwrap();
                 agent.host = crate::mappings::Host::Orca;
-                agent.dir = dir.map(Into::into);
+                agent.project = dir.map(Into::into);
                 agent.session = (name == "orca-ended").then(|| "gone".into());
                 agent
             })
             .to_vec(),
+            projects: vec![
+                vibeconsole_core::projects::Project::new("documents", "/x/Documents"),
+                vibeconsole_core::projects::Project::new("elsewhere", "/x/Elsewhere"),
+            ],
             ..crate::mappings::Config::default()
         };
         let reply = r#"{"result":{"hostScope":{"hostIds":["local"]},"worktrees":[

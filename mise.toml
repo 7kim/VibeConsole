@@ -35,6 +35,7 @@ run = [
   "uv run scripts/emulate/check-config-upgrade.py",
   "uv run scripts/emulate/check-agent-state.py",
   "uv run scripts/emulate/check-varlock.py",
+  "uv run scripts/emulate/check-projects.py",
 ]
 
 [tasks.gate]
@@ -53,11 +54,15 @@ cargo test --locked
 
 [tasks.check]
 description = "The gate (mise run gate), the built spec check, Ruff's undefined names, then the PTY checks"
-run = ["mise run gate", "mise run built-spec", "mise run python-names", "mise run pty"]
+run = ["mise run gate", "mise run built-spec", "mise run python-names", "mise run ask-answers", "mise run pty"]
 
 [tasks.built-spec]
 description = "v9 ticket 42: the built spec names every tab, tab row and action family, and each finished ticket once (skipped where the local docs aren't)"
 run = "python3 -I scripts/check-built-spec.py"
+
+[tasks.ask-answers]
+description = "v9 ticket 17: recorded Ask results scored against what was asked (runs no agent; --real-draft runs Claude Code once)"
+run = "uv run scripts/check-ask-answers.py"
 
 [tasks.python-names]
 description = "Ruff's undefined-name check on the emulator scripts (this repo only; not part of cargo-gate)"

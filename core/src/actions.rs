@@ -22,6 +22,9 @@ pub enum Target {
     Focused {
         shift: bool,
     },
+    /// v9 ticket 17: the current project's first agent with nothing to do. The session puts that
+    /// agent's name here before anything is sent.
+    Project,
 }
 impl Target {
     // `@` is never part of an agent's simple name, so focused targets cannot collide.
@@ -30,12 +33,14 @@ impl Target {
             Self::Agent(name) => name,
             Self::Focused { shift: false } => "@ctrl-v",
             Self::Focused { shift: true } => "@ctrl-shift-v",
+            Self::Project => "@project",
         }
     }
     fn parse(value: &str) -> Self {
         match value {
             "@ctrl-v" => Self::Focused { shift: false },
             "@ctrl-shift-v" => Self::Focused { shift: true },
+            "@project" => Self::Project,
             name => Self::Agent(name.into()),
         }
     }
@@ -44,6 +49,7 @@ impl Target {
             Self::Agent(name) => name.clone(),
             Self::Focused { shift: false } => "focused window (Ctrl+V)".into(),
             Self::Focused { shift: true } => "focused window (Ctrl+Shift+V)".into(),
+            Self::Project => "the current project (its first idle agent)".into(),
         }
     }
 }
@@ -123,6 +129,9 @@ impl Step {
             Self::Do(Action::TellAgent { .. }) => Err("Tell an agent must be held directly".into()),
             Self::Do(Action::Password { .. }) => {
                 Err("a saved password needs its own control, not a step".into())
+            }
+            Self::Do(Action::Project(_)) => {
+                Err("a project action needs its own control, not a step".into())
             }
             Self::Do(action) => action.validate(),
             _ => Ok(()),
@@ -284,7 +293,38 @@ pub enum Action {
         name: String,
         enter: bool,
     },
+    /// v9 ticket 17 (mappings v26).
+    Project(ProjectDo),
 }
+/// v9 ticket 17: what a control does with a project. The session does the parts that need its
+/// agents' states, the programs or an answer; the worker opens Orca and the agents.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProjectDo {
+    /// Its Orca workspace, its agents, its Xbox program; then it is the current project.
+    Start(String),
+    /// The current project's next agent waiting for the user.
+    NeedsMe,
+    /// Its agent is asked to write a dated handoff note into the project folder.
+    Handoff(String),
+}
+impl ProjectDo {
+    pub fn project(&self) -> Option<&str> {
+        match self {
+            Self::Start(name) | Self::Handoff(name) => Some(name),
+            Self::NeedsMe => None,
+        }
+    }
+    pub fn label(&self) -> String {
+        match self {
+            Self::Start(name) => format!("Start project {name}"),
+            Self::NeedsMe => "Answer the current project's waiting agent".into(),
+            Self::Handoff(name) => format!("Ask for a handoff note in project {name}"),
+        }
+    }
+}
+/// v9 ticket 17: the inline prompt's name, as notices say it, and its text.
+pub const HANDOFF: &str = "handoff-note";
+pub const HANDOFF_TEXT: &str = "Write a handoff note for whoever continues this project, as a new Markdown file in the project folder named handoff-YYYY-MM-DD.md with today's date (add -2, -3 if it exists; never overwrite one). Say what was done today, what is unfinished, the next step, and any command or file needed to continue. Never include a password, key or token. Then reply with only the file's name.";
 /// v7.8 ticket 10: the media keys a Music & Sound action taps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Media {
@@ -896,6 +936,82 @@ impl Action {
             _ => Vec::new(),
         }
     }
+    /// v9 ticket 17: whether it goes to a project's agent, which the session picks when it is pressed.
+    pub fn to_project(&self) -> bool {
+        match self {
+            Self::Project(ProjectDo::Handoff(_)) => true,
+            Self::Prompt { target, .. } | Self::PromptOwn { target, .. } => {
+                *target == Target::Project
+            }
+            Self::Sequence(steps) => {
+                (steps.iter()).any(|step| matches!(step, Step::Do(action) if action.to_project()))
+            }
+            _ => false,
+        }
+    }
+    /// The same, going to `agent`.
+    pub fn on_project(mut self, agent: &str) -> Self {
+        let to = || Target::Agent(agent.into());
+        match &mut self {
+            Self::Project(ProjectDo::Handoff(_)) => {
+                return Self::PromptOwn {
+                    file: HANDOFF.into(),
+                    target: to(),
+                    enter: true,
+                    text: HANDOFF_TEXT.into(),
+                };
+            }
+            Self::Prompt { target, .. } | Self::PromptOwn { target, .. }
+                if *target == Target::Project =>
+            {
+                *target = to();
+            }
+            Self::Sequence(steps) => {
+                for step in steps {
+                    if let Step::Do(action) = step {
+                        *action = action.clone().on_project(agent);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self
+    }
+    /// Whether a press of this one sent `sent`, whichever agent of the project it went to.
+    pub fn sent_as(&self, sent: &Self) -> bool {
+        self == sent
+            || self.to_project()
+                && (sent.agents().iter()).any(|a| self.clone().on_project(a) == *sent)
+    }
+    /// The projects it starts or asks for a handoff note, by name.
+    pub fn projects(&self) -> Vec<&str> {
+        match self {
+            Self::Project(action) => action.project().into_iter().collect(),
+            Self::Choice(choices) => choices.iter().flat_map(Self::projects).collect(),
+            Self::Sequence(steps) | Self::PressSequence(steps) => (steps.iter())
+                .filter_map(|step| match step {
+                    Step::Do(action) => Some(action.projects()),
+                    _ => None,
+                })
+                .flatten()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+    pub(crate) fn projects_mut(&mut self) -> Vec<&mut String> {
+        match self {
+            Self::Project(ProjectDo::Start(name) | ProjectDo::Handoff(name)) => vec![name],
+            Self::Choice(choices) => choices.iter_mut().flat_map(Self::projects_mut).collect(),
+            Self::Sequence(steps) | Self::PressSequence(steps) => (steps.iter_mut())
+                .filter_map(|step| match step {
+                    Step::Do(action) => Some(action.projects_mut()),
+                    _ => None,
+                })
+                .flatten()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
     /// v9 ticket 98: the texts sequence steps keep of their own ([`Self::PromptOwn`]).
     pub fn own_prompt_texts(&self) -> Vec<&str> {
         match self {
@@ -1042,6 +1158,11 @@ impl Action {
                 Err("a prompt sequence needs 1–999 prompt steps".into())
             }
             Self::PromptSequence(steps) => steps.iter().try_for_each(Self::validate),
+            Self::Project(what)
+                if (what.project()).is_some_and(|p| !crate::mappings::simple_name(p)) =>
+            {
+                Err(crate::projects::NAME_RULE.into())
+            }
             Self::Password { name, .. } if !crate::mappings::simple_name(name) => {
                 Err("a saved password's name is letters, digits, ., - and _".into())
             }
@@ -1210,6 +1331,9 @@ impl Action {
             Self::Password { name, enter } => {
                 format!("password:{name}{}", if *enter { ":enter" } else { "" })
             }
+            Self::Project(ProjectDo::Start(name)) => format!("project:{name}"),
+            Self::Project(ProjectDo::NeedsMe) => "needs-me:project".into(),
+            Self::Project(ProjectDo::Handoff(name)) => format!("handoff:{name}"),
         }
     }
     pub fn parse(value: &str) -> Result<Self> {
@@ -1358,6 +1482,13 @@ impl Action {
                     .ok_or("media action must be play-pause, next, previous or stop")?,
             ),
             "nothing" => Self::Nothing,
+            "needs-me:project" => Self::Project(ProjectDo::NeedsMe),
+            _ if value.starts_with("project:") => {
+                Self::Project(ProjectDo::Start(value["project:".len()..].into()))
+            }
+            _ if value.starts_with("handoff:") => {
+                Self::Project(ProjectDo::Handoff(value["handoff:".len()..].into()))
+            }
             _ if value.starts_with("password:") => {
                 let name = &value["password:".len()..];
                 let (name, enter) = match name.strip_suffix(":enter") {
@@ -1600,6 +1731,7 @@ impl Action {
                 "Type the saved password {name}{}",
                 if *enter { ", then Enter" } else { "" }
             ),
+            Self::Project(what) => what.label(),
             Self::Shortcut => "Keyboard shortcut".into(),
         }
     }
@@ -2331,7 +2463,7 @@ fn jump_target(
     });
     let session = match (here.next(), here.next()) {
         // One without a folder of its own may have chosen a session in another.
-        (Some(only), None) if only.dir.is_some() => only.session.clone(),
+        (Some(only), None) if only.project.is_some() => only.session.clone(),
         _ => None,
     };
     Ok((agent.into(), folder.into(), session))
@@ -2379,7 +2511,7 @@ fn orca_value(reply: &Result<String>) -> serde_json::Value {
     };
     serde_json::from_slice(stdout).unwrap_or_default()
 }
-fn orca_reply(reply: Result<String>) -> Result<String> {
+pub fn orca_reply(reply: Result<String>) -> Result<String> {
     let value = orca_value(&reply);
     if value["ok"] == serde_json::Value::Bool(false) {
         let message = value["error"]["message"]
@@ -2810,10 +2942,33 @@ fn startup_env(config: &crate::mappings::Config) -> Vec<String> {
         .collect()
 }
 
+/// v9 ticket 17: `${PROJECT}` and `${PROJECT_DIR}` are the current project's, for the shell too;
+/// with none, a command using either is refused before anything runs.
 fn run_command(window: &str, dir: &str, line: &str) -> Result<String> {
-    let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
-    let dir = crate::mappings::absolute_directory(dir, &config)?;
-    show_program(window, &dir, &["sh", "-c", line])
+    use crate::projects::{fill, values, word_in_command};
+    let path = crate::mappings::config_path()?;
+    let mut config = crate::mappings::read_config(&path)?;
+    let mut dir = dir.to_owned();
+    let mut project = String::new();
+    if let Some(word) = word_in_command(line, &config).or_else(|| word_in_command(&dir, &config)) {
+        let mut values = values(&path, &config, word)?.to_vec();
+        // The user's own variable of that name stays theirs.
+        values.retain(|(name, _)| !config.vars.iter().any(|(own, _)| own == name));
+        dir = fill(&dir, &values);
+        let name = crate::projects::current(&path, &config).map(|p| &p.name);
+        project = name.map_or(String::new(), |name| format!(" · project {name}"));
+        (config.vars).extend(values.into_iter().map(|(name, value)| (name.into(), value)));
+    }
+    let dir = crate::mappings::absolute_directory(&dir, &config)?;
+    show_command(
+        window,
+        &dir,
+        &["sh", "-c", line],
+        &startup_env(&config),
+        &mut tmux_status,
+        &mut open_terminal,
+    )
+    .map(|done| done + &project)
 }
 
 /// v7.7 ticket 170: run a program (each argument one argument, no shell) in a new tmux
@@ -3038,6 +3193,30 @@ fn reach_agent(
     }
 }
 
+/// v9 ticket 17: the worker's part of Start my project ([`crate::projects::start`]).
+fn start_project(name: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
+    let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
+    crate::projects::start(
+        &config,
+        name,
+        &mut |args| {
+            // `orca open` waits for Orca to be ready.
+            let limit = match args[0] == "open" {
+                true => Duration::from_secs(60),
+                false => DISPATCH_LIMIT,
+            };
+            let command = crate::program(&orca_program()?);
+            let data = dispatch_bytes(command, args, &cancelled, 65536, limit)?;
+            Ok(String::from_utf8_lossy(&data).trim().to_string())
+        },
+        &mut |agent| {
+            reach_agent(agent, crate::mappings::Ability::Start, cancelled)
+                .map(|reached| ensure_report(agent, &reached))
+        },
+        cancelled,
+    )
+}
+
 /// Start the agent's tmux window when missing (`tmux` runs one tmux call, each argument one
 /// argument; `started` waits for a new agent to start); returns its window name, its `@N` id
 /// and whether it was started now. v7.9 ticket 221: the id comes from this one listing, or
@@ -3165,7 +3344,7 @@ fn send_prompt(
     with_pasted(&prompts_dir()?.join(file), cancelled, |path| {
         send_prompt_at(path, file, agent_name, enter, cancelled)
     })
-    .map(|(done, _)| done)
+    .map(|(done, _, project)| done + &project)
 }
 
 /// Sends a sequence step's own text (v7 ticket 81) like a saved prompt, from a file of its
@@ -3202,22 +3381,35 @@ pub fn has_pasted_word(text: &str) -> bool {
     PASTED.iter().any(|(word, ..)| text.contains(word)) || text.contains(VARLOCK)
 }
 /// v7.9 ticket 34: `send`s the prompt at `path`, with its words filled in when it fires; also
-/// gives the clipboard text it read, if any.
+/// gives the clipboard text it read, if any, and (v9 ticket 17) ` · project <name>` when it used
+/// the current project's name or folder.
 fn with_pasted<T>(
     path: &Path,
     cancelled: &dyn Fn() -> bool,
     send: impl FnOnce(&Path) -> Result<T>,
-) -> Result<(T, Option<String>)> {
-    with_pasted_in(
-        crate::status::state_dir,
-        path,
-        |primary| wl_paste(primary, cancelled),
-        |item| {
-            let config = crate::mappings::load_config(&crate::mappings::config_path()?)?;
-            crate::varlock::Varlock::system().prompt_text(&config, item, cancelled)
-        },
-        send,
-    )
+) -> Result<(T, Option<String>, String)> {
+    use crate::projects::{fill, values, word_in};
+    let paste = |path: &Path| {
+        with_pasted_in(
+            crate::status::state_dir,
+            path,
+            |primary| wl_paste(primary, cancelled),
+            |item| {
+                let config = crate::mappings::load_config(&crate::mappings::config_path()?)?;
+                crate::varlock::Varlock::system().prompt_text(&config, item, cancelled)
+            },
+            send,
+        )
+    };
+    let text = String::from_utf8(read_prompt(path)?)?;
+    let Some(word) = word_in(&text) else {
+        return paste(path).map(|(sent, clipboard)| (sent, clipboard, String::new()));
+    };
+    let config_path = crate::mappings::config_path()?;
+    let config = crate::mappings::read_config(&config_path)?;
+    let values = values(&config_path, &config, word)?;
+    let (sent, clipboard) = with_own_text(&fill(&text, &values), paste)?;
+    Ok((sent, clipboard, format!(" · project {}", values[0].1)))
 }
 /// A prompt with none of the words is sent from its own file. Otherwise each word is read once
 /// through `read` (true: the primary selection) or `varlock` and replaced in one pass, so inserted text is
@@ -4053,6 +4245,7 @@ fn perform(
         Action::Sequence(steps) => {
             // v7.9 ticket 04: each Ensure agent step says what it did, in the result.
             let mut ensured = Vec::new();
+            let mut project = None;
             run_sequence(steps, cancelled, |step| match step {
                 Step::Agent(name) => reach_agent(name, crate::mappings::Ability::Send, cancelled)
                     .map(|reached| ensured.push(ensure_report(name, &reached))),
@@ -4065,13 +4258,22 @@ fn perform(
                 Step::Do(Action::T3(command)) => {
                     t3_press(command, tap)?.map(drop).map_err(Into::into)
                 }
-                Step::Do(action) => perform(action, None, cancelled, tap).map(drop),
+                Step::Do(action) => perform(action, None, cancelled, tap).map(|said| {
+                    // v9 ticket 17: a step that used the current project names it.
+                    let named = said
+                        .rsplit_once(" · project ")
+                        .map(|(_, name)| name.to_owned());
+                    project = named.or(project.take());
+                }),
                 // The session expands these before a sequence reaches the worker.
                 Step::Run(_) | Step::NextPrompt(_) => {
                     Err("a saved sequence step reached the worker unexpanded".into())
                 }
             })?;
             let mut done = format!("Sequence finished ({} steps)", steps.len());
+            if let Some(project) = project {
+                done += &format!(" · project {project}");
+            }
             if !ensured.is_empty() {
                 done = format!("{done}: {}", ensured.join("; "));
             }
@@ -4107,7 +4309,10 @@ fn perform(
                 send_prompt_at(path, file, agent, *enter, cancelled)
             })
         })
-        .map(|(done, _)| format!("{done} (Edited in this sequence)")),
+        .map(|(done, _, project)| match file == HANDOFF {
+            true => done,
+            false => format!("{done} (Edited in this sequence){project}"),
+        }),
         Action::PromptOwn {
             file,
             target: Target::Focused { shift },
@@ -4115,7 +4320,7 @@ fn perform(
             text,
         } => {
             // Read just before it is replaced, as for a saved prompt below.
-            let (earlier, clipboard) = with_own_text(text, |path| {
+            let (earlier, clipboard, project) = with_own_text(text, |path| {
                 with_pasted(path, cancelled, |path| {
                     let earlier = earlier_clipboard(cancelled);
                     copy_prompt(path, wl_copy(in_unit()))?;
@@ -4127,7 +4332,7 @@ fn perform(
                 wl_copy(in_unit())
             })?;
             Ok(format!(
-                "Prompt {file} (Edited in this sequence): paste keys sent to the focused window"
+                "Prompt {file} (Edited in this sequence): paste keys sent to the focused window{project}"
             ))
         }
         Action::Prompt {
@@ -4136,7 +4341,7 @@ fn perform(
             enter,
         } => {
             // Read just before it is replaced: varlock can take seconds.
-            let (earlier, clipboard) =
+            let (earlier, clipboard, project) =
                 with_pasted(&prompts_dir()?.join(file), cancelled, |path| {
                     let earlier = earlier_clipboard(cancelled);
                     copy_prompt(path, wl_copy(in_unit()))?;
@@ -4148,7 +4353,7 @@ fn perform(
                 wl_copy(in_unit())
             })?;
             Ok(format!(
-                "Prompt {file}: paste keys sent to the focused window"
+                "Prompt {file}: paste keys sent to the focused window{project}"
             ))
         }
         Action::Command { window, dir, line } => run_command(window, dir, line),
@@ -4245,6 +4450,11 @@ fn perform(
             Err("knob actions run in the session".into())
         }
         Action::Password { .. } => Err("a saved password is typed by the session".into()),
+        Action::Project(ProjectDo::Start(name)) => start_project(name, cancelled),
+        Action::Project(_) => Err("a project's agent is picked by the session".into()),
+        Action::Prompt { .. } | Action::PromptOwn { .. } => {
+            Err("the project's agent is picked by the session".into())
+        }
         _ => audio(action, |args| command(MIXER, args, &cancelled)),
     }
 }
@@ -4291,7 +4501,7 @@ pub const UPDATES: [(&str, &str); 2] = [
 /// v7 ticket 141: every action as it is saved, with one example and what it does, for
 /// `vibeconsole describe` and the VibeConsole skills. `<US>` stands for the unit separator
 /// that joins steps. A test parses every example and checks the skills list each family.
-pub const ACTION_FORMS: [(&str, &str); 30] = [
+pub const ACTION_FORMS: [(&str, &str); 33] = [
     (
         "shortcut",
         "Press the keys in the keys field (a pad's default)",
@@ -4394,6 +4604,18 @@ pub const ACTION_FORMS: [(&str, &str); 30] = [
         "password:login",
         "Type the password saved by that name into its allowed windows (`:enter` at the end presses Enter too); the password itself is never in the config",
     ),
+    (
+        "project:name",
+        "Start a project from the Projects list: its Orca workspace, its agents and its Xbox program, and make it the current project",
+    ),
+    (
+        "needs-me:project",
+        "Answer the current project's agent that needs you most, as `answer` does for every agent",
+    ),
+    (
+        "handoff:name",
+        "Ask a project's idle agent to write a dated handoff note into the project folder",
+    ),
 ];
 impl Action {
     /// The action's family name, as the skills and `describe` list it. The match has no
@@ -4426,6 +4648,9 @@ impl Action {
             Self::OpenWhisprAssistant => "openwhispr-assistant",
             Self::TellAgent { .. } => "tell-agent",
             Self::Password { .. } => "password",
+            Self::Project(ProjectDo::Start(_)) => "project",
+            Self::Project(ProjectDo::NeedsMe) => "needs-me",
+            Self::Project(ProjectDo::Handoff(_)) => "handoff",
             Self::DictatedPrompt { .. } => "dictated-prompt",
             Self::Answer => "answer",
             Self::OpenVibeConsole => "open-vibeconsole",
@@ -5284,13 +5509,14 @@ mod tests {
         let agent = |name: &str, session: Option<&str>| {
             let mut agent = crate::mappings::Agent::new(name, "claude", name).unwrap();
             agent.host = crate::mappings::Host::Orca;
-            agent.dir = Some("/work/app".into());
+            agent.project = Some("app".into());
             agent.session = session.map(Into::into);
             agent
         };
         let to = |agents: &[crate::mappings::Agent], jump: &str, folder: &str| {
             let config = crate::mappings::Config {
                 agents: agents.to_vec(),
+                projects: vec![crate::projects::Project::new("app", "/work/app")],
                 ..Default::default()
             };
             jump_target(&config, jump, folder).map_err(|e| e.to_string())
@@ -5313,7 +5539,7 @@ mod tests {
         );
         // One without a folder may have chosen a session anywhere: not this folder's kind.
         let mut anywhere = agent("one", Some("id-1"));
-        anywhere.dir = None;
+        anywhere.project = None;
         let config = crate::mappings::Config {
             agents: vec![anywhere],
             agent_dir: Some(app.into()),
@@ -7867,7 +8093,7 @@ mod forms_tests {
             assert_eq!(action.encode(), saved, "{example}");
             families.insert(action.family());
         }
-        assert_eq!(families.len(), 28, "{families:?}");
+        assert_eq!(families.len(), 31, "{families:?}");
     }
 }
 

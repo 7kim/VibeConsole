@@ -17,4 +17,22 @@ light off
 file agents.json: new
 file devices.json: "xbox_startup_program": 3,
 file lights.json: new
+file mappings.json: "version": 26,
+file mappings.json: "project": null,
+file mappings.json: "project": null,
+file mappings.json: "project": null,
+file mappings.json: "project": null,
+file mappings.json: "project": null,
+file mappings.json: "project": null,
+file mappings.json: "project": null,
+file mappings.json: "project": null,
+file mappings.json: "project": null,
+file mappings.json: "project": null,
+file mappings.json: "project": null,
+file mappings.json: "project": null,
+file mappings.json: "project": null,
+file mappings.json: "project": null,
+file mappings.json: "project": null,
+file mappings.json: "project": null,
+file mappings.json: "prompt_projects": {},
 file settings.json: new

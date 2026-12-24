@@ -90,6 +90,12 @@ fn moves(file: &str, version: u64, config: &Config) -> Vec<String> {
             lines.push(format!("  {n} {what} under {}", program_label(context)));
         }
     }
+    if file == "agents.json" && version < 5 {
+        lines.push("  each agent's own folder becomes a project (3 Agents › Projects)".into());
+    }
+    if file == "lights.json" && version < 6 {
+        lines.push("  each light folder becomes a project with a light, in agents.json".into());
+    }
     if file == "devices.json" && version < 15 {
         lines.push(
             "  each Akai program's idle octave, tempo and arpeggiator move to mappings.json".into(),
@@ -170,6 +176,47 @@ impl Config {
                     prompts.display(),
                     users.into_iter().collect::<Vec<_>>().join(", ")
                 ));
+            }
+        }
+        for project in &self.projects {
+            let name = &project.name;
+            match self.project_folder(name) {
+                Ok(folder) if Path::new(&folder).is_dir() => {}
+                Ok(folder) => out.push(format!("project {name}: folder {folder} is gone")),
+                Err(e) => out.push(format!("project {name}: {e}")),
+            }
+        }
+        let mut named = Vec::new();
+        named.extend(
+            (self.agents.iter())
+                .filter_map(|a| Some((format!("agent {}", a.name), a.project.as_deref()?))),
+        );
+        for device in crate::projects::Device::ALL {
+            let programs = self.program_projects[device as usize].iter().enumerate();
+            named.extend(programs.filter_map(|(i, project)| {
+                let owner = format!("{} Prog {}", device.name(), i + 1);
+                Some((owner, project.as_deref()?))
+            }));
+        }
+        let prompts = self.prompt_projects.iter();
+        named.extend(
+            prompts.map(|(prompt, project)| (format!("prompt {prompt}"), project.as_str())),
+        );
+        for (owner, list) in lists.clone() {
+            for m in list {
+                let projects = m.action.projects().into_iter();
+                named.extend(projects.map(|project| (format!("{owner}{}", place(m)), project)));
+            }
+        }
+        for (owner, project) in named {
+            if self.project(project).is_none() {
+                out.push(format!("{owner}: {}", crate::projects::missing(project)));
+            }
+        }
+        // From before v9 ticket 17: it still works, and wins over the project's in commands.
+        for (name, _) in self.env.iter().chain(&self.vars) {
+            if let Err(e) = crate::projects::variable_free(name) {
+                out.push(e.to_string());
             }
         }
         // Default's own folders are checked at every save.
@@ -291,7 +338,7 @@ mod tests {
         assert!(run().0.contains("No files yet"));
         mappings::save_config(&path, &two_setups()[0]).unwrap();
         let (said, read) = run();
-        assert!(read && said.contains("mappings.json: version 25, as this VibeConsole saves it"));
+        assert!(read && said.contains("mappings.json: version 26, as this VibeConsole saves it"));
         assert!(
             !said.contains("next save") && !said.contains(" under "),
             "{said}"
@@ -302,7 +349,7 @@ mod tests {
         for line in [
             "devices.json: version 14; the next save makes it version 15",
             "each Xbox program's name and mouse stick move to mappings.json",
-            "mappings.json: version 24; the next save makes it version 25",
+            "mappings.json: version 24; the next save makes it version 26",
             "  1 assignment moves under Program 2",
             "  2 assignments move under Program 1",
             "  1 assignment moves under Xbox Program 2",
@@ -441,6 +488,26 @@ mod tests {
         has(&["step sequence build", "${NOWHERE}"]);
         has(&["Bank A Pad 6 runs a command as soon as it is pressed"]);
         assert_eq!(warnings.len(), 4, "{warnings:#?}");
+        // v9 ticket 17: a project whose folder is gone, and a name no project has.
+        let gone = crate::projects::Project::new("site", "/nowhere/site");
+        config.projects.push(gone);
+        config.agents[0].project = Some("shop".into());
+        config.program_projects[1][2] = Some("shop".into());
+        config.mappings.push(act(43, "project:shop"));
+        config.vars.push(("PROJECT".into(), "mine".into()));
+        let warnings = config.warnings(&prompts);
+        for part in [
+            "project site: folder /nowhere/site is gone",
+            "agent claude: project shop isn't in",
+            "Xbox Prog 3: project shop isn't in",
+            "Bank A Pad 8: project shop isn't in",
+            "variable PROJECT: ",
+        ] {
+            assert!(
+                warnings.iter().any(|w| w.contains(part)),
+                "{part}: {warnings:#?}"
+            );
+        }
         // One Xbox program's layers count together.
         let button = |id, layer| {
             let mut m = Mapping::new(Control::button(id), "F8", "tap").unwrap();

@@ -924,9 +924,14 @@ pub struct Config {
     pub vars: Vec<(String, String)>,
     /// Status lights on the controller follow agent status (ticket 14); default On.
     pub status_lights: bool,
-    /// Ticket 16: sessions VibeConsole did not start light by folder (absolute, most specific
-    /// wins); others use `light_other` when `light_other_on`.
-    pub light_folders: Vec<(String, i8)>,
+    /// v9 ticket 17 (agents.json v5): the projects agents, prompts, programs and lights name.
+    pub projects: Vec<crate::projects::Project>,
+    /// v9 ticket 17 (mappings.json v26): the project each Akai and Xbox program belongs to.
+    pub program_projects: crate::projects::Programs,
+    /// v9 ticket 17 (mappings.json v26): the project a saved prompt was written for, by prompt.
+    pub prompt_projects: std::collections::BTreeMap<String, String>,
+    /// Ticket 16: sessions VibeConsole did not start light by project folder (the innermost
+    /// wins); others use this when `light_other_on`.
     pub light_other: i8,
     pub light_other_on: bool,
     /// Ticket 17: what each busy state shows on the tempo and octave lights.
@@ -1747,23 +1752,23 @@ impl Config {
     /// its category and its star. The file is [`crate::config::rename_prompt`]'s. A mark left
     /// by a prompt that was once called `to` goes, so this one doesn't take it over.
     pub fn rename_prompt(&mut self, from: &str, to: &str) {
-        use crate::actions::Step;
         self.single_use.retain(|name| name != to);
         for (_, prompts) in &mut self.prompt_categories {
             prompts.retain(|name| name != to);
         }
-        let profiled = self.profiles.iter_mut().flat_map(|p| &mut p.mappings);
-        let mapped = (self.mappings.iter_mut().chain(profiled)).map(|m| &mut m.action);
-        let saved = self.sequences.iter_mut().flat_map(|(_, steps)| steps);
-        let stepped = (self.step_sequences.iter_mut())
-            .flat_map(|(_, steps)| steps)
-            .filter_map(|step| match step {
-                Step::Do(action) => Some(action),
-                _ => None,
-            });
-        let named = (mapped.chain(saved).chain(stepped)).flat_map(|a| a.prompt_files_mut());
+        if from != to {
+            self.prompt_projects.remove(to);
+        }
+        if let Some(project) = self.prompt_projects.remove(from) {
+            self.prompt_projects.insert(to.into(), project);
+        }
+        for name in (self.actions_mut()).flat_map(|a| a.prompt_files_mut()) {
+            if name == from {
+                *name = to.to_owned();
+            }
+        }
         let listed = (self.prompt_categories.iter_mut()).flat_map(|(_, prompts)| prompts);
-        for name in named.chain(&mut self.single_use).chain(listed) {
+        for name in self.single_use.iter_mut().chain(listed) {
             if name == from {
                 *name = to.to_owned();
             }
@@ -1775,6 +1780,23 @@ impl Config {
                 *key = star(to);
             }
         }
+    }
+}
+impl Config {
+    /// Every action the config holds: the controls' (Default and profiles), the saved prompt
+    /// sequences' and the saved step sequences'.
+    pub(crate) fn actions_mut(&mut self) -> impl Iterator<Item = &mut crate::actions::Action> {
+        use crate::actions::Step;
+        let profiled = self.profiles.iter_mut().flat_map(|p| &mut p.mappings);
+        let mapped = (self.mappings.iter_mut().chain(profiled)).map(|m| &mut m.action);
+        let saved = self.sequences.iter_mut().flat_map(|(_, steps)| steps);
+        let stepped = (self.step_sequences.iter_mut())
+            .flat_map(|(_, steps)| steps)
+            .filter_map(|step| match step {
+                Step::Do(action) => Some(action),
+                _ => None,
+            });
+        mapped.chain(saved).chain(stepped)
     }
 }
 /// Every step that does `from` does `to`, wherever steps are kept. True when there was one.
@@ -2583,7 +2605,7 @@ pub fn agent_setup_from_reply(
                     .into());
                 }
                 let mut agent = Agent::new(name, launch, name)?;
-                agent.dir = Some(folder(dir)?);
+                agent.project = Some(new.adopt_folder(&folder(dir)?));
                 agent.octave = crate::status::valid_octave(octave.parse()?)?;
                 words.push(format!(
                     "Agent {name} runs {launch} in tmux in {dir}; octave light {octave}."
@@ -2596,7 +2618,10 @@ pub fn agent_setup_from_reply(
             }
             ["light-folder", dir, octave] => {
                 let octave = crate::status::valid_octave(octave.parse()?)?;
-                new.light_folders.push((folder(dir)?, octave));
+                let name = new.adopt_folder(&folder(dir)?);
+                for project in new.projects.iter_mut().filter(|p| p.name == name) {
+                    project.light = Some(octave);
+                }
                 words.push(format!("Sessions working in {dir} light octave {octave}."));
             }
             _ => {}
@@ -3473,7 +3498,9 @@ impl Config {
             env: Vec::new(),
             vars: Vec::new(),
             status_lights: lights.status_lights,
-            light_folders: lights.folders.clone(),
+            projects: Vec::new(),
+            program_projects: Default::default(),
+            prompt_projects: Default::default(),
             light_other: lights.other,
             light_other_on: lights.other_on,
             light_patterns: lights.patterns,
@@ -3605,9 +3632,9 @@ pub struct Agent {
     pub name: String,
     pub launch: String,
     pub window: String,
-    /// Working directory overriding the Settings default; `${NAME}` allowed.
+    /// v9 ticket 17: the project it works in, by name; None: the Settings default folder.
     #[serde(deserialize_with = "crate::config::files::nullable")]
-    pub dir: Option<String>,
+    pub project: Option<String>,
     /// Status lights: this agent's octave light (±1..±4), which says which agent it is.
     pub octave: i8,
     /// Where the agent lives (v7 ticket 49). Orca: `launch` is the Orca agent kind (e.g.
@@ -3815,7 +3842,7 @@ impl Agent {
             name: name.into(),
             launch: launch.into(),
             window: window.into(),
-            dir: None,
+            project: None,
             // Spec defaults: Claude +1, Codex −1.
             octave: if name == "codex" { -1 } else { 1 },
             host: Host::Tmux,
@@ -3923,8 +3950,9 @@ pub fn absolute_directory(dir: &str, config: &Config) -> Result<String> {
 /// file saved before keeps loading. Names allow neither already (`simple_name`).
 pub(crate) fn refuse_pasted_words(config: &Config) -> Result<()> {
     use crate::actions::{Step, has_pasted_word};
-    let agents = config.agents.iter();
-    let folders = agents.flat_map(|a| [Some(&a.launch), a.dir.as_ref()]);
+    let folders = (config.agents.iter().map(|a| &a.launch))
+        .chain(config.projects.iter().map(|p| &p.folder))
+        .chain(&config.agent_dir);
     let profiles = config.profiles.iter().flat_map(|p| &p.mappings);
     let actions = (config.mappings.iter().chain(profiles))
         .map(|m| &m.action)
@@ -3935,9 +3963,8 @@ pub(crate) fn refuse_pasted_words(config: &Config) -> Result<()> {
             })
         }));
     let commands: Vec<(&str, &str)> = actions.flat_map(|a| a.commands()).collect();
-    let fields = (folders.chain([config.agent_dir.as_ref()]).flatten())
-        .map(String::as_str)
-        .chain(commands.iter().flat_map(|(line, dir)| [*line, *dir]));
+    let fields =
+        (folders.map(String::as_str)).chain(commands.iter().flat_map(|(line, dir)| [*line, *dir]));
     for field in fields {
         if has_pasted_word(field) {
             return Err(crate::actions::PASTED_ONLY_IN_PROMPTS.into());
@@ -3951,8 +3978,9 @@ pub(crate) fn validate_agents(agents: &[Agent]) -> Result<()> {
     }
     for (i, agent) in agents.iter().enumerate() {
         Agent::new(&agent.name, &agent.launch, &agent.window).map_err(at(format!("[{i}]")))?;
-        (agent.dir.as_deref().map(directory_syntax).transpose())
-            .map_err(at(format!("[{i}].dir")))?;
+        if agent.project.as_ref().is_some_and(|p| !simple_name(p)) {
+            return Err(at(format!("[{i}].project"))(crate::projects::NAME_RULE));
+        }
         crate::status::valid_octave(agent.octave).map_err(at(format!("[{i}].octave")))?;
         if let Some(id) = &agent.session
             && (!agent.host.backend().workspaces || !crate::status::valid_id(id))
@@ -4002,15 +4030,17 @@ impl Config {
         self.validate_mappings()?;
         flow_shortcut_valid(&self.flow_shortcut).map_err(at("flow_shortcut"))?;
         flow_rules(&self.flow_shortcut).map_err(at("flow_shortcut"))?;
+        crate::projects::validate(&self.projects).map_err(at("projects"))?;
+        crate::projects::validate_programs(&self.program_projects)?;
         validate_agents(&self.agents).map_err(at("agents"))?;
         // v7.9 ticket 141: the app-server runs its thread in the agent's folder.
         for (i, agent) in self.agents.iter().enumerate() {
             if !agent.host.backend().threads {
                 continue;
             }
-            let field = match (&agent.dir, &self.agent_dir) {
+            let field = match (&agent.project, &self.agent_dir) {
                 (None, Some(_)) => "agent_dir".into(),
-                _ => format!("agents[{i}].dir"),
+                _ => format!("agents[{i}].project"),
             };
             if (self.agent_directory(agent).map_err(at(field.as_str()))?).is_none() {
                 return Err(at(field)(format!(
@@ -4027,7 +4057,6 @@ impl Config {
         }
         self.light_patterns.validate().map_err(at("mpk.tempos"))?;
         crate::status::valid_octave(self.light_other).map_err(at("other.octave"))?;
-        validate_light_folders(&self.light_folders).map_err(at("folders"))?;
         self.device_lights.validate()?;
         validate_favourites(&self.favourites).map_err(at("favourites"))?;
         validate_sequences(&self.sequences).map_err(at("sequences"))?;
@@ -4220,13 +4249,17 @@ impl Config {
         }
         Ok(())
     }
-    /// The agent's working directory: its override, else the Settings default, expanded and
-    /// absolute. None keeps the earlier behavior (tmux's own default).
+    /// The agent's working directory: its project's, else the Settings default, expanded and
+    /// absolute. None keeps the earlier behavior (tmux's own default). A project that is gone is
+    /// an error: the agent never starts somewhere else instead.
     pub fn agent_directory(&self, agent: &Agent) -> Result<Option<String>> {
-        agent
-            .dir
-            .as_ref()
-            .or(self.agent_dir.as_ref())
+        if let Some(name) = &agent.project {
+            let folder = self.project_folder(name);
+            return folder
+                .map(Some)
+                .map_err(|e| format!("agent {}: {e}", agent.name).into());
+        }
+        (self.agent_dir.as_ref())
             .map(|dir| absolute_directory(dir, self))
             .transpose()
     }
@@ -4234,8 +4267,8 @@ impl Config {
     /// their `${NAME}` is the shell's (user variables are exported to it), so not checked here.
     fn validate_references(&self) -> Result<()> {
         crate::passwords::validate(&self.passwords).map_err(at("passwords"))?;
-        let own = (self.agents.iter().enumerate())
-            .filter_map(|(i, a)| Some((format!("agents[{i}].dir"), a.dir.as_ref()?)));
+        let own = (self.projects.iter().enumerate())
+            .map(|(i, p)| (format!("projects[{i}].folder"), &p.folder));
         for (place, dir) in (self.agent_dir.iter())
             .map(|dir| ("agent_dir".to_owned(), dir))
             .chain(own)
@@ -4244,7 +4277,10 @@ impl Config {
         }
         for (i, mapping) in self.mappings.iter().enumerate() {
             for (_, dir) in mapping.action.commands() {
-                absolute_directory(dir, self).map_err(at(format!("mappings[{i}].action")))?;
+                // Which project is current is known only when it runs.
+                let any = crate::projects::WORDS.map(|word| (word, "/project".to_owned()));
+                absolute_directory(&crate::projects::fill(dir, &any), self)
+                    .map_err(at(format!("mappings[{i}].action")))?;
             }
         }
         // v7.8 ticket 25: a control's sound combo exists (so a used one can't be deleted).
@@ -4985,9 +5021,13 @@ mod tests {
         let path = folder.join("mappings.tsv");
         let mut agent = Agent::new("work", "codex", "work").unwrap();
         agent.host = Host::AppServer;
-        agent.dir = Some(folder.to_string_lossy().into_owned());
+        agent.project = Some("work".into());
         let mut config = Config {
             agents: vec![agent],
+            projects: vec![crate::projects::Project::new(
+                "work",
+                &folder.to_string_lossy(),
+            )],
             ..Config::default()
         };
         save_config(&path, &config).unwrap();
@@ -6905,7 +6945,7 @@ mod tests {
         assert_eq!(old.agents[0].host, Host::Tmux);
         let mut orca = Agent::new("orca-claude", "claude", "orca-claude").unwrap();
         orca.host = Host::Orca;
-        orca.dir = Some("/work/app".into());
+        orca.project = Some(config.adopt_folder("/work/app"));
         let mut herdr = Agent::new("api", "api", "api").unwrap();
         herdr.host = Host::Herdr;
         config.agents.extend([orca, herdr]);
@@ -7633,7 +7673,7 @@ mod tests {
                 Box::new(move |c| c.mappings[1].action = command("/tmp", &format!("echo {word}"))),
                 Box::new(move |c| c.mappings[1].action = command(&format!("/tmp/{word}"), "ls")),
                 Box::new(move |c| c.agent_dir = Some(format!("/tmp/{word}"))),
-                Box::new(move |c| c.agents[0].dir = Some(word.into())),
+                Box::new(move |c| c.projects = vec![crate::projects::Project::new("p", word)]),
                 Box::new(move |c| c.agents[0].launch = format!("claude {word}")),
                 Box::new(move |c| c.agents[0].name = word.into()),
                 Box::new(move |c| {
@@ -7675,7 +7715,7 @@ mod tests {
         let old = "vibeconsole-mappings-v11\nidle\t-\t-\t-\nprogram-idle\t1\t-\t-\t-\nprogram-idle\t2\t-\t-\t-\nprogram-idle\t3\t-\t-\t-\nprogram-idle\t4\t-\t-\t-\nprogram-idle\t5\t-\t-\t-\nprogram-idle\t6\t-\t-\t-\nprogram-idle\t7\t-\t-\t-\nstart-flow\ton\nagents\t1\nagent\tclaude\tclaude\tclaude\n";
         let mut config = parse_config(old).unwrap();
         assert_eq!(config.agent_dir, None);
-        assert_eq!(config.agents[0].dir, None);
+        assert_eq!(config.agents[0].project, None);
         assert!(config.env.is_empty() && config.vars.is_empty());
         let dir = std::env::temp_dir().join(format!("vibeconsole-settings-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -7685,7 +7725,8 @@ mod tests {
         config.vars.push(("WORK".into(), work.clone()));
         config.env.push(("ANTHROPIC_MODEL".into(), "opus".into()));
         config.agent_dir = Some("${WORK}".into());
-        config.agents[0].dir = Some(format!("{work}/../work"));
+        let own = config.adopt_folder(&format!("{work}/../work"));
+        config.agents[0].project = Some(own);
         config.mappings.push(
             Mapping::new_action(
                 Control::from_note(10, 36).unwrap(),
@@ -7719,7 +7760,7 @@ mod tests {
             Some(format!("{work}/../work"))
         );
         let mut plain = config.agents[0].clone();
-        plain.dir = None;
+        plain.project = None;
         assert_eq!(config.agent_directory(&plain).unwrap(), Some(work.clone()));
         // Invalid input is rejected before save; the file keeps its bytes.
         let before = config_bytes(&path);
@@ -7729,7 +7770,7 @@ mod tests {
             |c: &mut Config| c.vars.push(("WORK".into(), "dup".into())),
             |c: &mut Config| c.agent_dir = Some("relative/dir".into()),
             |c: &mut Config| c.agent_dir = Some(String::new()),
-            |c: &mut Config| c.agents[0].dir = Some("${MISSING_VARIABLE_X}".into()),
+            |c: &mut Config| c.projects[0].folder = "${MISSING_VARIABLE_X}".into(),
             |c: &mut Config| {
                 c.vars.clear(); // the command still says ${WORK}
             },

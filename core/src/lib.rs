@@ -18,6 +18,7 @@ pub mod midi;
 pub mod motion;
 pub mod numbers;
 pub mod passwords;
+pub mod projects;
 pub mod replay;
 pub mod screen;
 pub mod session;

@@ -1,7 +1,6 @@
 {
-  "version": 5,
+  "version": 6,
   "status_lights": true,
-  "folders": [],
   "other": {
     "on": false,
     "octave": 2

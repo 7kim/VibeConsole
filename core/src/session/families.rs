@@ -181,7 +181,7 @@ pub fn action_family(mapping: &Mapping) -> usize {
         Action::System(_) => 17,
         Action::Browser { .. } | Action::Playwright(_) => 18,
         Action::HoldToTalk | Action::OpenWhisprAssistant | Action::TellAgent { .. } => 20,
-        Action::Answer => 21,
+        Action::Answer | Action::Project(_) => 21,
         Action::Password { .. } => 22,
         action if action.audio() => 2,
         _ => 1, // launchers, hold to quit, Wispr Flow
@@ -210,6 +210,6 @@ pub const FAMILIES: [&str; 23] = [
     "Browser (Firefox, Google Chrome: tabs, open a URL)", // v7.8 ticket 14
     "Agent knob (/effort or /model per zone, typed while the agent waits)", // v7.9 ticket 107
     "Voice (Hold to talk and Tell an agent)",      // v7.9 ticket 33
-    "Agents (Answer the waiting agent: the controller becomes its answer pad)", // v7.9 ticket 36
+    "Agents and projects (answer the waiting agent, start my project)", // v7.9 ticket 36
     "Saved password (typed into its allowed windows, after your PIN)", // v9 ticket 01
 ];

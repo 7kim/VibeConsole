@@ -1,11 +1,12 @@
 //! mappings.json's own shape since v25 (v9 ticket 11): each mapping under what it belongs to.
 //! Reading gives the rows as older files listed them, each with its context and its place.
-use super::files::{FileRow, check, field, in_list, read, rows};
+use super::files::{FileRow, check, field, in_list, nullable, read, rows};
 use super::place::{Rows, at};
 use super::*;
 use crate::context::{Context, LayerNo, LegacyNo};
 use crate::feedback;
 use crate::mappings::MouseStick;
+use crate::projects::Device;
 use serde::{Deserialize, Serialize};
 
 type Object = Map<String, Value>;
@@ -41,6 +42,8 @@ struct Programs<T> {
 #[serde(deny_unknown_fields)]
 struct AkaiProgram {
     slot: u8,
+    #[serde(deserialize_with = "nullable")]
+    project: Option<String>,
     idle: feedback::Settings,
     mappings: Vec<Value>,
 }
@@ -49,6 +52,8 @@ struct AkaiProgram {
 struct XboxProgram {
     slot: u8,
     name: String,
+    #[serde(deserialize_with = "nullable")]
+    project: Option<String>,
     mouse: MouseStick,
     layers: Vec<Layer>,
 }
@@ -140,6 +145,7 @@ impl Groups {
             let context = Context::akai(i as u8);
             AkaiProgram {
                 slot: i as u8 + 1,
+                project: config.program_projects[Device::Akai as usize][i].clone(),
                 idle: config.idle_for(context),
                 mappings: take(context),
             }
@@ -147,6 +153,7 @@ impl Groups {
         let xbox = std::array::from_fn(|i| XboxProgram {
             slot: i as u8 + 1,
             name: config.xbox_names[i].clone(),
+            project: config.program_projects[Device::Xbox as usize][i].clone(),
             mouse: config.xbox_mouse[i],
             layers: (LayerNo::ALL)
                 .map(|layer| Layer {
@@ -241,6 +248,7 @@ impl Groups {
                 format!("must be {}: the programs are listed in order", i + 1),
             )),
         };
+        let mut programs = crate::projects::Programs::default();
         for (i, program) in self.akai.programs.into_iter().enumerate() {
             let at = format!("akai.programs[{i}]");
             slot(program.slot, i, &at)?;
@@ -254,6 +262,10 @@ impl Groups {
                 i => format!("program_idle.{i}"),
             };
             places.0.push((idle, format!("{at}.idle")));
+            places
+                .0
+                .push((format!("akai_projects[{i}]"), format!("{at}.project")));
+            programs[Device::Akai as usize][i] = program.project;
             put(context, program.mappings, &at, "slot")?;
         }
         for (i, device) in self.midi.into_iter().enumerate() {
@@ -270,7 +282,9 @@ impl Groups {
             places.0.extend([
                 (format!("xbox_programs[{i}]"), format!("{at}.name")),
                 (format!("xbox_mouse[{i}]"), format!("{at}.mouse")),
+                (format!("xbox_projects[{i}]"), format!("{at}.project")),
             ]);
+            programs[Device::Xbox as usize][i] = program.project;
             config.xbox_names[i] = program.name;
             mice[i] = program.mouse;
             for (l, layer) in program.layers.into_iter().enumerate() {
@@ -284,6 +298,8 @@ impl Groups {
         mappings::validate_xbox_names(&config.xbox_names)
             .map_err(|e| places.named(at("xbox_programs")(e)))?;
         config.xbox_mouse = mice;
+        (crate::projects::validate_programs(&programs)).map_err(|e| places.named(e))?;
+        config.program_projects = programs;
         for (i, legacy) in self.legacy.into_iter().enumerate() {
             let at = format!("legacy[{i}]");
             let number = LegacyNo::try_from(legacy.context);

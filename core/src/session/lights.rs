@@ -103,6 +103,8 @@ pub struct Lights {
     rgb_step: (Option<usize>, Instant),
     /// v9 ticket 13: the keys held now, each since when.
     held_since: BTreeMap<crate::key::Key, Instant>,
+    /// v9 ticket 17: each agent's project colour, for those that have one.
+    pub colours: BTreeMap<String, crate::status::Colour>,
 }
 
 impl Lights {
@@ -132,6 +134,7 @@ impl Lights {
             logirgb,
             rgb_step: (None, Instant::now()),
             held_since: BTreeMap::new(),
+            colours: BTreeMap::new(),
         }
     }
     /// The state Test the lights shows, while it runs.
@@ -253,6 +256,15 @@ impl Lights {
         (self.states_for(device, &self.sources(agents)).into_iter())
             .map(|(_, state)| state)
             .collect()
+    }
+    /// v9 ticket 17: the colour of the project whose agent device `device` shows waiting.
+    fn colour_for(&self, device: usize, agents: &[Known]) -> Option<crate::status::Colour> {
+        let shown = self.states_for(device, &self.sources(agents));
+        let states = shown.iter().map(|(_, s)| *s).collect::<Vec<_>>();
+        let state = crate::status::BUSY[crate::status::busy_index(&states)?];
+        (shown.iter())
+            .filter(|(_, s)| *s == state && s.asks())
+            .find_map(|(who, _)| self.colours.get(who).copied())
     }
     pub fn speakers_on(&self) -> bool {
         self.devices
@@ -433,6 +445,9 @@ impl Lights {
         let followed = (3..7)
             .map(|d| self.device_states(d, scene.agents))
             .collect::<Vec<_>>();
+        let colours = (3..7)
+            .map(|d| self.colour_for(d, scene.agents))
+            .collect::<Vec<_>>();
         let states = &followed[0];
         let frame = keyboard.is_some_and(|p| framed(crate::status::rgb_for(states, &p.rgb_set(0))));
         let (open, began) = (self.rgb.is_some(), Instant::now());
@@ -444,7 +459,8 @@ impl Lights {
                 let set = p.rgb_set(0);
                 // v7.7 ticket 209: the most urgent state's own brightness.
                 let level = crate::status::busy_index(states).map_or(0, |i| p.rgb_brightness[i]);
-                (step(crate::status::rgb_for(states, &set)), level, set.rest)
+                let effect = in_colour(crate::status::rgb_for(states, &set), colours[0]);
+                (step(effect), level, set.rest)
             }),
             keyboard.map(|p| p.rgb_set(0).rest),
             held_beside(states, keyboard.map(|p| p.rgb_set(0)), &held),
@@ -473,6 +489,7 @@ impl Lights {
                     .filter(|_| running && (i != 0 || open))
                     .map(|set| {
                         let effect = crate::status::rgb_for(states, &set);
+                        let effect = in_colour(effect, colours[1 + i]);
                         let held = held_instead(states, effect, !held.is_empty());
                         (held.or(step(effect)), 255, set.rest)
                     }),
@@ -488,7 +505,8 @@ impl Lights {
         }
         let cleared = !self.speakers_on() && self.speakers_unavailable.take().is_some();
         let speakers_changed = speaker_failed != self.accessories_failed[0] || cleared;
-        self.show_mouse(&followed[3], running, !held.is_empty(), notice);
+        let mouse = (followed[3].as_slice(), colours[3]);
+        self.show_mouse(mouse, running, !held.is_empty(), notice);
         speakers_changed
     }
     /// v7.7 ticket 190: while running, the G502 logo shows the most urgent state's effect as
@@ -497,7 +515,7 @@ impl Lights {
     /// Ticket 191: logirgb runs on the worker's thread; this only hands over the latest want.
     fn show_mouse(
         &mut self,
-        states: &[AgentState],
+        (states, colour): (&[AgentState], Option<crate::status::Colour>),
         running: bool,
         held: bool,
         notice: &mut String,
@@ -505,6 +523,7 @@ impl Lights {
         use crate::keyboard::MouseWant;
         let switched = self.devices.as_ref().filter(|p| p.rgb_devices[3].on);
         let effect = switched.and_then(|p| crate::status::rgb_for(states, &p.rgb_set(3)));
+        let effect = in_colour(effect, colour);
         let want = match switched {
             None => MouseWant::Off,
             Some(p) => (held_instead(states, effect, held))
@@ -526,6 +545,13 @@ impl Lights {
             }
         }
     }
+}
+/// v9 ticket 17: a state's effect in its project's colour, if it has one.
+fn in_colour(
+    effect: Option<crate::status::Rgb>,
+    colour: Option<crate::status::Colour>,
+) -> Option<crate::status::Rgb> {
+    effect.map(|e| colour.map_or(e, |colour| e.in_colour(colour)))
 }
 /// v7.7 ticket 228: the M light was chosen and what opening the keyboard lights said names it
 /// as unavailable (`LockLights`' own words).
@@ -608,6 +634,34 @@ pub fn drive_rgb(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v9 ticket 17: colour lights show the project of the agent that waits; one that only works
+    /// keeps the state's own colour.
+    #[test]
+    fn a_waiting_agents_project_colours_the_lights() {
+        use crate::status::Rgb;
+        let mut lights = Lights::new(|| Box::new(|_: &[&str]| Err("not run in tests".into())));
+        lights.colours = [("a", [1, 2, 3]), ("b", [4, 5, 6])]
+            .map(|(name, colour)| (name.to_owned(), colour))
+            .into();
+        let of = |b| {
+            let agents = [
+                ("a", AgentState::Thinking),
+                ("b", b),
+                ("c", AgentState::Idle),
+            ];
+            let agents = agents.map(|(name, state)| (name.into(), name.into(), state));
+            lights.colour_for(3, &agents)
+        };
+        assert_eq!(of(AgentState::NeedsInput), Some([4, 5, 6]));
+        assert_eq!(of(AgentState::Finished), None);
+        let pulse = Rgb::BreathTwo([9; 3], [0; 3]);
+        assert_eq!(
+            in_colour(Some(pulse), Some([4, 5, 6])),
+            Some(Rgb::BreathTwo([4, 5, 6], [0; 3]))
+        );
+        assert_eq!(in_colour(Some(Rgb::Off), Some([4, 5, 6])), Some(Rgb::Off));
+    }
 
     /// v7.7 ticket 211: a transition stops the test; the stopped screen shows no further
     /// step until it ends, and then a new test may run.

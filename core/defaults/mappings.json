@@ -1,10 +1,11 @@
 {
-  "version": 25,
+  "version": 26,
   "vars": [],
   "akai": {
     "programs": [
       {
         "slot": 1,
+        "project": null,
         "idle": {
           "octave": null,
           "tempo": null,
@@ -14,6 +15,7 @@
       },
       {
         "slot": 2,
+        "project": null,
         "idle": {
           "octave": null,
           "tempo": null,
@@ -23,6 +25,7 @@
       },
       {
         "slot": 3,
+        "project": null,
         "idle": {
           "octave": null,
           "tempo": null,
@@ -32,6 +35,7 @@
       },
       {
         "slot": 4,
+        "project": null,
         "idle": {
           "octave": null,
           "tempo": null,
@@ -41,6 +45,7 @@
       },
       {
         "slot": 5,
+        "project": null,
         "idle": {
           "octave": null,
           "tempo": null,
@@ -50,6 +55,7 @@
       },
       {
         "slot": 6,
+        "project": null,
         "idle": {
           "octave": null,
           "tempo": null,
@@ -59,6 +65,7 @@
       },
       {
         "slot": 7,
+        "project": null,
         "idle": {
           "octave": null,
           "tempo": null,
@@ -68,6 +75,7 @@
       },
       {
         "slot": 8,
+        "project": null,
         "idle": {
           "octave": null,
           "tempo": null,
@@ -83,48 +91,56 @@
       {
         "slot": 1,
         "name": "",
+        "project": null,
         "mouse": "off",
         "layers": []
       },
       {
         "slot": 2,
         "name": "",
+        "project": null,
         "mouse": "off",
         "layers": []
       },
       {
         "slot": 3,
         "name": "",
+        "project": null,
         "mouse": "off",
         "layers": []
       },
       {
         "slot": 4,
         "name": "",
+        "project": null,
         "mouse": "off",
         "layers": []
       },
       {
         "slot": 5,
         "name": "",
+        "project": null,
         "mouse": "off",
         "layers": []
       },
       {
         "slot": 6,
         "name": "",
+        "project": null,
         "mouse": "off",
         "layers": []
       },
       {
         "slot": 7,
         "name": "",
+        "project": null,
         "mouse": "off",
         "layers": []
       },
       {
         "slot": 8,
         "name": "",
+        "project": null,
         "mouse": "off",
         "layers": []
       }
@@ -138,6 +154,7 @@
   "favourites": [],
   "single_use": [],
   "prompt_categories": [],
+  "prompt_projects": {},
   "sequences": [],
   "step_sequences": []
 }

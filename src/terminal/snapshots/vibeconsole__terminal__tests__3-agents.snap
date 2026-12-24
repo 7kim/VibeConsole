@@ -4,13 +4,14 @@ expression: text
 ---
   1 Live │ 2 Mappings [3 Agents] 4 Prompts │ 5 Devices !  6 Apps & profiles  7 Xbox │ 8 System ›
 VibeConsole | MIDI 💡 OFF closed/disconnected | Input 💡 OFF
-Akai MPK mini · Program 1 (hardware/RAM verified) | Default | RUNNING
+Akai MPK mini · Program 1 (hardware/RAM verified) | Default | Xbox Prog 1 | RUNNING
 13 saved (/list shows keys/modes) | 0 await release
 ┌─▸ Agents · who runs where, what the lights show, how agents report ─────────────────────────────┐
 │ ── Agents · tmux attach -t vibe                                                                 │
 │ > claude · tmux claude · — · STATUS UNKNOWN                                                     │
 │   codex · tmux codex · — · STATUS UNKNOWN                                                       │
 │   Add agent                                                                                     │
+│   Projects (0) · a folder, its agents, prompts, programs and colour                             │
 │ ── Lights                                                                                       │
 │   Status lights · On                                                                            │
 │   Status light sources · 0 folders · every other session Off                                    │

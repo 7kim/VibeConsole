@@ -150,7 +150,7 @@ fn a_report_older_than_the_limit_is_unknown_with_its_age() {
 fn an_outside_session_nobody_can_confirm_goes_unknown_too() {
     let (dir, mut ui) = with_agents("old-session", &[]);
     let mut config = mappings::load_config(&ui.path).unwrap();
-    config.light_folders = vec![("/srv/old-session".into(), 1)];
+    config.adopt_lights(vec![("/srv/old-session".into(), 1)]);
     mappings::save_config(&ui.path, &config).unwrap();
     let file = crate::status::state_dir().unwrap().join("session-old-one");
     let look = |ui: &mut Terminal, pid: u32, minutes| {

@@ -1726,6 +1726,18 @@ impl Rgb {
         form: None,
         intensity: None,
     });
+    /// v9 ticket 17: the same effect in `colour`; one that has no colour of its own is steady.
+    pub const fn in_colour(self, colour: Colour) -> Rgb {
+        match self {
+            Self::Off => Self::Off,
+            Self::Breath(_, timing) => Self::Breath(colour, timing),
+            Self::BreathTwo(_, second) => Self::BreathTwo(colour, second),
+            Self::Reactive(_, speed) => Self::Reactive(colour, speed),
+            Self::Static(_) | Self::BreathRandom | Self::Wave(_) | Self::Spectrum(_) => {
+                Self::Static(colour)
+            }
+        }
+    }
     /// v9 ticket 13: the one colour it shows, if it has one.
     pub const fn colour(self) -> Option<Colour> {
         match self {
