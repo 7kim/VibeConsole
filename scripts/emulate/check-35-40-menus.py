@@ -18,6 +18,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from drive import Drive  # noqa: E402
+from run import saved_mappings  # noqa: E402
 
 
 def main():
@@ -45,7 +46,7 @@ def main():
             time.sleep(0.5)
 
         d.no_keys_during(tell_agent, what="configuring Tell an agent")
-        actions = [m["action"] for m in json.loads(saved.read_text())["mappings"]]
+        actions = [m["action"] for m in saved_mappings(saved)]
         told = [a for a in actions if "claude" in str(a) and ("tell" in str(a).lower() or "agent" in str(a).lower())]
         assert told, f"no Tell an agent saved: {actions}"
         print(f"ok: /configure saved Tell an agent for claude: {told[0]}")

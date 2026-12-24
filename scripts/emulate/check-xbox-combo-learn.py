@@ -18,6 +18,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from drive import Drive  # noqa: E402
+from run import saved_mappings  # noqa: E402
 
 
 def flat(d):
@@ -60,7 +61,7 @@ def main():
         d.pick("Pressed")
         d.pick("Save and finish")
         time.sleep(1)
-        saved = json.loads((d.run.dir / ".config/vibeconsole/mappings.json").read_text())["mappings"]
+        saved = saved_mappings(d.run.dir / ".config/vibeconsole/mappings.json")
         combos = [m for m in saved if "F9" in json.dumps(m)]
         assert combos, saved
         print("ok: saved:", json.dumps(combos[0])[:200])

@@ -8,6 +8,7 @@ mod pause;
 mod practice;
 mod prompts;
 mod refresh;
+mod remove_many;
 mod run_mode;
 mod screen_lock;
 #[cfg(test)]
@@ -12827,15 +12828,7 @@ Running/paused mode is retained; held keys and toggles start inactive.";
         true => Vec::new(),
         false => labels(&ui.program_names()),
     };
-    let picked = pick_inner(
-        ui,
-        title,
-        &labels(akai),
-        initial,
-        true,
-        false,
-        Some(&refresh),
-    )?;
+    let picked = pick_inner(ui, title, &labels(akai), initial, true, &[], Some(&refresh))?;
     Ok(picked.map(|(i, _)| rows[i]))
 }
 
@@ -20823,7 +20816,7 @@ fn pick(
     initial: usize,
     remembers: bool,
 ) -> Result<Option<usize>> {
-    Ok(pick_inner(ui, title, options, initial, remembers, false, None)?.map(|(row, _)| row))
+    Ok(pick_inner(ui, title, options, initial, remembers, &[], None)?.map(|(row, _)| row))
 }
 const DETAILS_CHROME_ROWS: usize = 8;
 
@@ -20904,7 +20897,9 @@ fn back_label(label: &str) -> bool {
     label == "Back" || label.starts_with("Back (")
 }
 
-/// [`pick`]; with `star`, F (or f) answers (row, true): star or unstar it (v7.8 ticket 18).
+/// Star or unstar a row (v7.8 ticket 18).
+const STAR: &[Key] = &[Key::Character(b'f'), Key::Character(b'F')];
+/// [`pick`]: the row picked, with Enter (None) or with one of `keys`.
 /// v7.8 ticket 52: `refresh` gives the rows' labels again each turn; used only when it gives
 /// as many rows, so the cursor stays on the same row.
 fn pick_inner<U: Screen>(
@@ -20913,9 +20908,9 @@ fn pick_inner<U: Screen>(
     options: &[String],
     initial: usize,
     remembers: bool,
-    star: bool,
+    keys: &[Key],
     refresh: Option<&dyn Fn(&U) -> Vec<String>>,
-) -> Result<Option<(usize, bool)>> {
+) -> Result<Option<(usize, Option<Key>)>> {
     if options.is_empty() {
         return Ok(None);
     }
@@ -21020,9 +21015,9 @@ fn pick_inner<U: Screen>(
                 {
                     rows.insert(name, (cursor, options[cursor].clone()));
                 }
-                return Ok(Some((cursor, false)));
+                return Ok(Some((cursor, None)));
             }
-            Some(Key::Character(b'f' | b'F')) if star => return Ok(Some((cursor, true))),
+            Some(key) if keys.contains(&key) => return Ok(Some((cursor, Some(key)))),
             Some(Key::Escape) => return Ok(None),
             _ => {}
         }
@@ -21081,10 +21076,10 @@ fn choose_starred(
         let saved_row = saved.and_then(|a| order.iter().position(|&i| i == a));
         let labels = mark_saved(labels, saved_row);
         let title = format!("{title}\nF: star or unstar a row; starred rows come first");
-        match pick_inner(ui, &title, &labels, initial, false, true, None)? {
+        match pick_inner(ui, &title, &labels, initial, false, STAR, None)? {
             None => return Ok(None),
-            Some((row, false)) => return Ok(Some(order[row])),
-            Some((row, true)) => {
+            Some((row, None)) => return Ok(Some(order[row])),
+            Some((row, Some(_))) => {
                 let key = &rows[order[row]].1;
                 if !key.is_empty() {
                     set_star(path, key, !starred(key))?;
@@ -21241,13 +21236,13 @@ fn favourites_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         } else {
             "Favourites: starred action families, then starred actions under their family\nF: unstar the selected row"
         };
-        match pick_inner(ui, title, &rows, cursor, false, true, None)? {
-            Some((row, true)) if row < actions.len() => {
+        match pick_inner(ui, title, &rows, cursor, false, STAR, None)? {
+            Some((row, Some(_))) if row < actions.len() => {
                 set_star(path, &actions[row].1, false)?;
                 cursor = row;
             }
-            Some((row, false)) if row < actions.len() => cursor = row,
-            Some((_, true)) => cursor = actions.len(),
+            Some((row, None)) if row < actions.len() => cursor = row,
+            Some((_, Some(_))) => cursor = actions.len(),
             _ => return Ok(()),
         }
     }
@@ -24940,29 +24935,38 @@ fn configure_steps(
                 Some(false) => "Saved assignments · MIDI keyboard".into(),
                 None => "Saved assignments".into(),
             };
-            let Some(index) = choose(
-                ui,
-                &title,
-                &list
-                    .iter()
-                    .map(|(m, star, default)| {
-                        format!(
-                            "{}{}{}",
-                            if *star { "★ " } else { "" },
-                            match (
-                                default,
-                                builtin_default(profile, m.context, m.control, &layer_buttons)
-                            ) {
-                                (true, _) => "(default) ",
-                                (false, Some(_)) => "(changed default) ", // v7.8 ticket 22
-                                (false, None) => "",
-                            },
-                            mapping_label(m, ui.program().as_ref(), agents.as_deref())
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )?
-            else {
+            let mut rows = list
+                .iter()
+                .map(|(m, star, default)| {
+                    format!(
+                        "{}{}{}",
+                        if *star { "★ " } else { "" },
+                        match (
+                            default,
+                            builtin_default(profile, m.context, m.control, &layer_buttons)
+                        ) {
+                            (true, _) => "(default) ",
+                            (false, Some(_)) => "(changed default) ", // v7.8 ticket 22
+                            (false, None) => "",
+                        },
+                        mapping_label(m, ui.program().as_ref(), agents.as_deref())
+                    )
+                })
+                .collect::<Vec<_>>();
+            // v9 ticket 11: only what is saved can be removed; a built-in default is silenced alone.
+            let saved = (list.iter().zip(&rows))
+                .filter(|((_, _, default), _)| !default)
+                .map(|((m, _, _), row)| ((*m).clone(), row.clone()))
+                .collect::<Vec<_>>();
+            let several = usize::from(action == 6 && saved.len() > 1);
+            if several == 1 {
+                rows.insert(0, remove_many::ROW.into());
+            }
+            let Some(index) = choose(ui, &title, &rows)? else {
+                continue;
+            };
+            let Some(index) = index.checked_sub(several) else {
+                remove_many::remove_many(ui, path, current, profile, saved)?;
                 continue;
             };
             let (chosen, _, default) = list[index];
@@ -26159,7 +26163,9 @@ fn session_in(
             "config: {error}; the Xbox lock notice shows next time"
         )),
     };
-    if let Some(lock) = lock {
+    // v9 ticket 11: and so are the config's warnings.
+    let warned = crate::config_command::start_notice(&config, path);
+    if let Some(lock) = (lock.into_iter().chain(warned)).reduce(|a, b| format!("{a} · {b}")) {
         ui.notice = match ui.notice.as_str() {
             "" => lock,
             ready => format!("{ready} · {lock}"),

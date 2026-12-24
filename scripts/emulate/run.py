@@ -73,6 +73,23 @@ def real_config():
     return real
 
 
+def saved_mappings(config):
+    """Every Default mapping in a saved mappings.json (its path or text): v25 (v9 ticket 11)
+    holds them by program, older files as one list."""
+    config = json.loads(config.read_text() if isinstance(config, Path) else config)
+    if "mappings" in config:
+        return config["mappings"]
+    programs = config["akai"]["programs"] + [layer for p in config["xbox"]["programs"] for layer in p["layers"]]
+    groups = [g["mappings"] for g in programs + config["midi"] + config["legacy"]]
+    return [m for group in [*groups, config["buttons"], config["answer"]] for m in group]
+
+
+# What devices.json held until v14 (v9 ticket 11 moved it to mappings.json).
+NO_IDLE = {"octave": None, "tempo": None, "arp": None}
+OLD_DEVICES = {"version": 14, "idle": NO_IDLE, "program_idle": {str(n): NO_IDLE for n in range(1, 8)},
+               "xbox_programs": [""] * 8, "xbox_mouse": ["off"] * 8}
+
+
 class Run:
     def __init__(self, directory, mappings, sandbox, command=(), tuning=None, devices=None, files=None,
                  real=None, size=(110, 30)):
@@ -93,7 +110,8 @@ class Run:
         if tuning or devices:  # the shipped devices.json with these values (v7.8 tickets 23, 51, 53)
             shipped = json.loads((ROOT / "core/defaults/devices.json").read_text())
             shipped["tuning"] |= tuning or {}
-            devices = shipped | (devices or {})
+            old = OLD_DEVICES if OLD_DEVICES.keys() & (devices or {}).keys() else {}
+            devices = shipped | old | (devices or {})
             (config / "devices.json").write_text(json.dumps(devices))
         for name, value in (files or {}).items():  # other config files, e.g. lights.json (ticket 94)
             (config / name).parent.mkdir(parents=True, exist_ok=True)  # e.g. presets/ (ticket 307)

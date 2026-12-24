@@ -1,0 +1,30 @@
+{
+  "version": 15,
+  "midi_devices": [],
+  "button_devices": [],
+  "midi_active": null,
+  "hard_press": {},
+  "xbox_startup_program": 6,
+  "sound_combos": [],
+  "tuning": {
+    "dead_zone": 15,
+    "trigger": 30,
+    "hard_point": 90,
+    "mouse_speed": 10,
+    "rumble": false,
+    "sticks": [
+      "linear",
+      "linear"
+    ],
+    "headset": false,
+    "layer_buttons": [
+      "LB"
+    ],
+    "rumble_strength": "medium",
+    "rumble_ms": 300,
+    "rumble_triggers": true,
+    "hold_ms": 400,
+    "double_ms": 300,
+    "combo_ms": 50
+  }
+}

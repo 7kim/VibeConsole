@@ -1,93 +1,225 @@
 {
-  "version": 24,
+  "version": 25,
   "vars": [],
-  "mappings": [
-    {
-      "context": 0,
-      "label": "Bank A Pad 1",
-      "input": "pad",
-      "message": "note",
-      "channel": 2,
-      "id": 5,
-      "direction": 0,
-      "behavior": "hold",
-      "keys": "F1",
-      "octave": null,
-      "tempo": null,
-      "arp": null,
-      "action": "shortcut",
-      "risky": false,
-      "status": false
-    },
-    {
-      "context": 0,
-      "label": "Bank A Pad 2",
-      "input": "pad",
-      "message": "note",
-      "channel": 2,
-      "id": 6,
-      "direction": 0,
-      "behavior": "hold",
-      "keys": "F9",
-      "octave": null,
-      "tempo": null,
-      "arp": null,
-      "action": "shortcut",
-      "risky": true,
-      "status": false
-    },
-    {
-      "context": 239,
-      "label": "Xbox B",
-      "input": "pad",
-      "message": "button",
-      "channel": 1,
-      "id": 1,
-      "direction": 0,
-      "behavior": "tap",
-      "keys": "F3",
-      "octave": null,
-      "tempo": null,
-      "arp": null,
-      "action": "shortcut",
-      "risky": false,
-      "status": false
-    },
-    {
-      "context": 239,
-      "label": "Xbox X",
-      "input": "pad",
-      "message": "button",
-      "channel": 1,
-      "id": 2,
-      "direction": 0,
-      "behavior": "hold",
-      "keys": "F2",
-      "octave": null,
-      "tempo": null,
-      "arp": null,
-      "action": "shortcut",
-      "risky": false,
-      "status": false
-    },
-    {
-      "context": 239,
-      "label": "Xbox Y",
-      "input": "pad",
-      "message": "button",
-      "channel": 1,
-      "id": 3,
-      "direction": 0,
-      "behavior": "toggle",
-      "keys": "F4",
-      "octave": null,
-      "tempo": null,
-      "arp": null,
-      "action": "shortcut",
-      "risky": false,
-      "status": false
-    }
-  ],
+  "akai": {
+    "programs": [
+      {
+        "slot": 1,
+        "idle": {
+          "octave": null,
+          "tempo": null,
+          "arp": null
+        },
+        "mappings": [
+          {
+            "label": "Bank A Pad 1",
+            "input": "pad",
+            "message": "note",
+            "channel": 2,
+            "id": 5,
+            "direction": 0,
+            "behavior": "hold",
+            "keys": "F1",
+            "octave": null,
+            "tempo": null,
+            "arp": null,
+            "action": "shortcut",
+            "risky": false,
+            "status": false
+          },
+          {
+            "label": "Bank A Pad 2",
+            "input": "pad",
+            "message": "note",
+            "channel": 2,
+            "id": 6,
+            "direction": 0,
+            "behavior": "hold",
+            "keys": "F9",
+            "octave": null,
+            "tempo": null,
+            "arp": null,
+            "action": "shortcut",
+            "risky": true,
+            "status": false
+          }
+        ]
+      },
+      {
+        "slot": 2,
+        "idle": {
+          "octave": null,
+          "tempo": null,
+          "arp": null
+        },
+        "mappings": []
+      },
+      {
+        "slot": 3,
+        "idle": {
+          "octave": null,
+          "tempo": null,
+          "arp": null
+        },
+        "mappings": []
+      },
+      {
+        "slot": 4,
+        "idle": {
+          "octave": null,
+          "tempo": null,
+          "arp": null
+        },
+        "mappings": []
+      },
+      {
+        "slot": 5,
+        "idle": {
+          "octave": null,
+          "tempo": null,
+          "arp": null
+        },
+        "mappings": []
+      },
+      {
+        "slot": 6,
+        "idle": {
+          "octave": null,
+          "tempo": null,
+          "arp": null
+        },
+        "mappings": []
+      },
+      {
+        "slot": 7,
+        "idle": {
+          "octave": null,
+          "tempo": null,
+          "arp": null
+        },
+        "mappings": []
+      },
+      {
+        "slot": 8,
+        "idle": {
+          "octave": null,
+          "tempo": null,
+          "arp": null
+        },
+        "mappings": []
+      }
+    ]
+  },
+  "midi": [],
+  "xbox": {
+    "programs": [
+      {
+        "slot": 1,
+        "name": "",
+        "mouse": "off",
+        "layers": [
+          {
+            "layer": 1,
+            "mappings": [
+              {
+                "label": "Xbox B",
+                "input": "pad",
+                "message": "button",
+                "channel": 1,
+                "id": 1,
+                "direction": 0,
+                "behavior": "tap",
+                "keys": "F3",
+                "octave": null,
+                "tempo": null,
+                "arp": null,
+                "action": "shortcut",
+                "risky": false,
+                "status": false
+              },
+              {
+                "label": "Xbox X",
+                "input": "pad",
+                "message": "button",
+                "channel": 1,
+                "id": 2,
+                "direction": 0,
+                "behavior": "hold",
+                "keys": "F2",
+                "octave": null,
+                "tempo": null,
+                "arp": null,
+                "action": "shortcut",
+                "risky": false,
+                "status": false
+              },
+              {
+                "label": "Xbox Y",
+                "input": "pad",
+                "message": "button",
+                "channel": 1,
+                "id": 3,
+                "direction": 0,
+                "behavior": "toggle",
+                "keys": "F4",
+                "octave": null,
+                "tempo": null,
+                "arp": null,
+                "action": "shortcut",
+                "risky": false,
+                "status": false
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "slot": 2,
+        "name": "",
+        "mouse": "off",
+        "layers": []
+      },
+      {
+        "slot": 3,
+        "name": "",
+        "mouse": "off",
+        "layers": []
+      },
+      {
+        "slot": 4,
+        "name": "",
+        "mouse": "off",
+        "layers": []
+      },
+      {
+        "slot": 5,
+        "name": "",
+        "mouse": "off",
+        "layers": []
+      },
+      {
+        "slot": 6,
+        "name": "",
+        "mouse": "off",
+        "layers": []
+      },
+      {
+        "slot": 7,
+        "name": "",
+        "mouse": "off",
+        "layers": []
+      },
+      {
+        "slot": 8,
+        "name": "",
+        "mouse": "off",
+        "layers": []
+      }
+    ]
+  },
+  "buttons": [],
+  "answer": [],
+  "legacy": [],
   "profiles": [],
   "lock": null,
   "favourites": [],

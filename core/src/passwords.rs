@@ -818,6 +818,9 @@ pub fn move_spelled(
     let name = entry.name.clone();
     config.passwords.push(entry);
     let dir = path.parent().ok_or("configuration path has no parent")?;
+    crate::config::recover(dir)?;
+    // The copy from before an upgrade is cleaned like the others.
+    crate::config::keep_older_files(path)?;
     let mut files = Vec::new();
     copies(dir, &mut files)?;
     let mut clean = Clean {

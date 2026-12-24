@@ -9,8 +9,15 @@ use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+mod check;
 pub(crate) mod files;
+mod groups;
 pub(crate) mod place;
+mod store;
+pub use check::check;
+pub(crate) use store::keep_older_files;
+use store::{Unfinished, saved_text, write_all};
+pub use store::{recover, restore_copy, upgrade_copy};
 
 /// Every file's format version.
 pub const VERSION: u64 = 1;
@@ -67,7 +74,11 @@ pub const LIGHTS_VERSION: u64 = 5;
 /// v23 (v9 ticket 01) adds `password:<name>`; older files have none.
 /// v24 (v9 ticket 26) adds `prompt_categories`; older files have none (every prompt in Saved
 /// prompts).
-pub const MAPPINGS_VERSION: u64 = 24;
+/// v25 (v9 ticket 11) holds the mappings under what they belong to (`akai.programs`,
+/// `xbox.programs` with their layers, `midi`, `buttons`, `answer`, `legacy`), a profile's as
+/// `overrides` with their context as a word, and takes the programs' idle settings and the
+/// Xbox programs' names and mouse sticks from devices.json.
+pub const MAPPINGS_VERSION: u64 = 25;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -85,11 +96,23 @@ pub const MAPPINGS_VERSION: u64 = 24;
 /// v12 (v7.9 ticket 40) adds locally authorized button devices.
 /// v13 (v7.9 ticket 301) saves the startup Xbox program; older files start at Program 1.
 /// v14 (v9 ticket 68) adds `rumble_triggers`; older files load it off.
-pub const DEVICES_VERSION: u64 = 14;
+/// v15 (v9 ticket 11) has no `idle`, `program_idle`, `xbox_programs` and `xbox_mouse`:
+/// mappings.json v25 has them.
+pub const DEVICES_VERSION: u64 = 15;
 /// agents.json: v2 (v7.8 ticket 47) adds `agent_installer`; v1 files load Auto. v3 (v7.9
 /// ticket 141) adds host `app-server`; v2 files load unchanged. v4 (v9 ticket 102) adds an Orca
 /// agent's `session`; older files load none.
 pub const AGENTS_VERSION: u64 = 4;
+/// The version this VibeConsole saves `file` as.
+fn newest(file: &str) -> u64 {
+    match file {
+        "settings.json" => SETTINGS_VERSION,
+        "devices.json" => DEVICES_VERSION,
+        "lights.json" => LIGHTS_VERSION,
+        "mappings.json" => MAPPINGS_VERSION,
+        _ => AGENTS_VERSION,
+    }
+}
 /// The files, in the order they are applied: each one's references (variables, MIDI
 /// devices, idle settings) are in place before it is checked.
 pub const FILES: [&str; 5] = [
@@ -111,7 +134,7 @@ fn folder(path: &Path) -> Result<&Path> {
 /// moved from (ticket 197): never read or written again.
 pub fn load(path: &Path) -> Result<Config> {
     let dir = folder(path)?;
-    if !FILES.iter().any(|f| dir.join(f).exists()) && path.exists() {
+    if on_disk(dir)?.iter().all(Option::is_none) && path.exists() {
         let config = exchange::load_tsv(path)?;
         move_from_tsv(dir, &config)?;
         // The move is this process's own write: what it wrote is what it knows.
@@ -148,7 +171,7 @@ pub fn reload(path: &Path) -> Result<Config> {
 /// for the session (which holds the owner lock) to move. For hooks and read-only commands.
 pub fn peek(path: &Path) -> Result<Config> {
     let dir = folder(path)?;
-    match FILES.iter().any(|f| dir.join(f).exists()) {
+    match on_disk(dir)?.iter().any(Option::is_some) {
         true => read_files(dir, Config::default()),
         false => exchange::load_tsv(path),
     }
@@ -156,18 +179,22 @@ pub fn peek(path: &Path) -> Result<Config> {
 
 /// Apply each file that exists onto `config`, checking the whole config after each.
 fn read_files(dir: &Path, mut config: Config) -> Result<Config> {
+    let unfinished = Unfinished::read(dir)?;
     for file in FILES {
-        read_file(dir, file, &mut config)?;
+        read_file(dir, file, unfinished.as_ref(), &mut config)?;
     }
     Ok(config)
 }
 /// Apply one file onto `config` and check the whole config; false when it doesn't exist.
-fn read_file(dir: &Path, file: &str, config: &mut Config) -> Result<bool> {
+fn read_file(
+    dir: &Path,
+    file: &str,
+    unfinished: Option<&Unfinished>,
+    config: &mut Config,
+) -> Result<bool> {
     let path = dir.join(file);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("file I/O: {}: {e}", path.display()).into()),
+    let Some(text) = saved_text(dir, file, unfinished)? else {
+        return Ok(false);
     };
     let value: Value =
         serde_json::from_str(&text).map_err(|e| format!("file I/O: {}: {e}", path.display()))?;
@@ -210,11 +237,15 @@ pub fn report(path: &Path) -> Vec<String> {
     let mut lines = Vec::new();
     let mut config = Config::default();
     let mut refused = false;
+    let unfinished = match Unfinished::read(dir) {
+        Ok(unfinished) => unfinished,
+        Err(e) => return vec![format!("Config: {e}")],
+    };
     for file in FILES {
         let state = if refused {
             "not checked (an earlier file was refused)".to_owned()
         } else {
-            match read_file(dir, file, &mut config) {
+            match read_file(dir, file, unfinished.as_ref(), &mut config) {
                 Ok(true) => "loaded".to_owned(),
                 Ok(false) => "missing: its shipped defaults are in use".to_owned(),
                 Err(e) => {
@@ -225,7 +256,13 @@ pub fn report(path: &Path) -> Vec<String> {
         };
         lines.push(format!("Config {file}: {state}"));
     }
-    if path.exists() {
+    lines.extend(check::unfinished_line(unfinished.as_ref()).map(|line| format!("Config: {line}")));
+    if let Some(line) = on_disk(dir)
+        .ok()
+        .and_then(|texts| check::half_moved(path, &texts))
+    {
+        lines.push(line);
+    } else if path.exists() {
         lines.push("Config mappings.tsv: the backup it was moved from; no longer read".into());
     }
     if !refused {
@@ -237,28 +274,28 @@ pub fn report(path: &Path) -> Vec<String> {
 /// The one-time move: write every file from the `mappings.tsv` config, load them back and
 /// compare; any failure removes what it wrote. `mappings.tsv` is never touched.
 fn move_from_tsv(dir: &Path, config: &Config) -> Result<()> {
-    let mut written = Vec::new();
     let result = (|| -> Result<()> {
+        let mut files = Vec::new();
         for file in FILES {
-            let path = dir.join(file);
-            write_new(&path, text(file, config)?.as_bytes())?;
-            written.push(path);
+            files.push((dir.join(file), Some(text(file, config)?)));
         }
-        let back = read_files(dir, Config::default())?;
-        for file in FILES {
-            if text(file, &back)? != text(file, config)? {
-                return Err(format!("{file} loads back different from mappings.tsv").into());
+        write_all(dir, &files, None)?;
+        let same = read_files(dir, Config::default()).and_then(|back| {
+            for file in FILES {
+                if text(file, &back)? != text(file, config)? {
+                    return Err(format!("{file} loads back different from mappings.tsv").into());
+                }
+            }
+            Ok(())
+        });
+        if same.is_err() {
+            for (path, _) in files {
+                let _ = fs::remove_file(path);
             }
         }
-        Ok(())
+        same
     })();
-    if let Err(e) = result {
-        for path in written {
-            let _ = fs::remove_file(path);
-        }
-        return Err(format!("config move from mappings.tsv: {e}; nothing was written").into());
-    }
-    Ok(())
+    result.map_err(|e| format!("config move from mappings.tsv: {e}; nothing was written").into())
 }
 
 /// Save the config: every file whose text changed, each atomically, all or none. The files
@@ -290,7 +327,7 @@ fn save_with(
     config.validate().map_err(|e| format!("validation: {e}"))?;
     let mut files = Vec::new();
     for file in FILES {
-        files.push((dir.join(file), text(file, config)?));
+        files.push((dir.join(file), Some(text(file, config)?)));
     }
     // v7.9 ticket 173: another process's change is never saved over, nor taken in by a save
     // that loaded it first.
@@ -305,15 +342,15 @@ fn save_with(
                 .into(),
         );
     }
-    let own = files.len();
-    files.extend_from_slice(copies);
+    let now = files.iter().map(|(_, text)| text.clone()).collect();
+    let copies = copies
+        .iter()
+        .map(|(file, text)| (file.clone(), Some(text.clone())));
+    files.extend(copies);
+    keep_older_files(path)?;
     let step = mappings::history_dir(path);
-    write_all(&files, history.map(|renamed| (&*step, renamed)))?;
-    files.truncate(own);
-    known.insert(
-        dir.to_path_buf(),
-        files.iter().map(|(_, t)| Some(t.clone())).collect(),
-    );
+    write_all(dir, &files, history.map(|renamed| (&*step, renamed)))?;
+    known.insert(dir.to_path_buf(), now);
     drop(known);
     // v7.9 ticket 52: counted only once every file is in place (a refused save isn't).
     if let Ok(mut saves) = SAVES.lock() {
@@ -326,16 +363,11 @@ fn save_with(
 /// (the first save of a process that never loaded) saves as before.
 static KNOWN: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Vec<Option<String>>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
-/// Each file's text, None when it doesn't exist; a file that exists but can't be read is an
-/// error, never taken for a missing one.
+/// Each file's text as the last whole save left it.
 fn on_disk(dir: &Path) -> Result<Vec<Option<String>>> {
-    FILES
-        .iter()
-        .map(|f| match fs::read_to_string(dir.join(f)) {
-            Ok(text) => Ok(Some(text)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("file I/O: {}: {e}", dir.join(f).display()).into()),
-        })
+    let unfinished = Unfinished::read(dir)?;
+    (FILES.iter())
+        .map(|file| saved_text(dir, file, unfinished.as_ref()))
         .collect()
 }
 /// Tests: a fresh process, which knows nothing of `path`'s folder yet (a file written by hand
@@ -373,89 +405,16 @@ pub fn saved_here(path: &Path) -> bool {
     KNOWN.lock().ok().is_some_and(|k| k.get(dir) == Some(&disk))
 }
 
-/// Write each changed file through a staging file, then rename them all; if a rename fails
-/// the files already renamed get their old text back, so nothing is saved partially.
-fn write_all(files: &[(PathBuf, String)], history: Option<(&Path, &[Rename])>) -> Result<()> {
-    let changed = files
-        .iter()
-        .filter(|(path, text)| fs::read(path).ok().as_deref() != Some(text.as_bytes()))
-        .collect::<Vec<_>>();
-    if let Some((first, _)) = changed.first() {
-        fs::create_dir_all(first.parent().ok_or("configuration path has no parent")?)?;
-    }
-    let mut staged: Vec<PathBuf> = Vec::new();
-    let unstage = |staged: &[PathBuf]| {
-        for temporary in staged {
-            let _ = fs::remove_file(temporary);
-        }
-    };
-    for (path, text) in &changed {
-        // `<its whole name>.tmp`, so `mappings.json` and `mappings.json.bak` never share one.
-        let mut temporary = path.clone().into_os_string();
-        temporary.push(".tmp");
-        let temporary = PathBuf::from(temporary);
-        // A save killed before its rename leaves this behind; only the owner-lock holder
-        // saves, so it's stale and would block every later save.
-        let _ = fs::remove_file(&temporary);
-        if let Err(e) = write_new(&temporary, text.as_bytes()) {
-            unstage(&staged);
-            return Err(format!(
-                "file I/O: cannot save {}: {e}; saved config unchanged",
-                path.display()
-            )
-            .into());
-        }
-        staged.push(temporary);
-    }
-    let mut done: Vec<(&PathBuf, Option<Vec<u8>>)> = Vec::new();
-    for ((path, _), temporary) in changed.iter().zip(&staged) {
-        let old = fs::read(path).ok();
-        if let Err(e) = fs::rename(temporary, path) {
-            unstage(&staged);
-            // Put each renamed file back the same atomic way: stage the old text, rename.
-            let mut unrestored = Vec::new();
-            for (path, old) in done.into_iter().rev() {
-                let restored = match old {
-                    Some(old) => {
-                        let back = path.with_extension("restore.tmp");
-                        let _ = fs::remove_file(&back);
-                        write_new(&back, &old).and_then(|()| Ok(fs::rename(&back, path)?))
-                    }
-                    None => fs::remove_file(path).map_err(Into::into),
-                };
-                if let Err(r) = restored {
-                    unrestored.push(format!("{} ({r})", path.display()));
-                }
-            }
-            let state = match unrestored.is_empty() {
-                true => "saved config unchanged".to_string(),
-                false => format!("could not put back {}", unrestored.join(", ")),
-            };
-            return Err(format!("file I/O: cannot save {}: {e}; {state}", path.display()).into());
-        }
-        done.push((path, old));
-    }
-    // v7.7 ticket 163: what this save replaced goes to history; best effort, never blocks.
-    if let Some((dir, renamed)) = history {
-        let _ = keep_history(dir, &done, renamed);
-    }
-    Ok(())
-}
-
 /// One history step: the text each changed file had before. A file that didn't exist yet
 /// has nothing to put back, so a first save leaves no step. Presets have no history. v9 ticket
 /// 130: a step also holds the prompts its save `renamed`, even when no config file named them.
-fn keep_history(
-    dir: &Path,
-    replaced: &[(&PathBuf, Option<Vec<u8>>)],
-    renamed: &[Rename],
-) -> Result<()> {
+fn keep_history(dir: &Path, replaced: &[(&Path, String)], renamed: &[Rename]) -> Result<()> {
     let files = replaced
         .iter()
         .filter_map(|(path, old)| {
             let name = path.file_name()?.to_string_lossy().into_owned();
             FILES.contains(&name.as_str()).then_some(())?;
-            Some((name, json!(String::from_utf8_lossy(old.as_ref()?))))
+            Some((name, json!(old)))
         })
         .collect::<Map<_, _>>();
     if files.is_empty() && renamed.is_empty() {
@@ -640,7 +599,7 @@ pub fn text(file: &str, config: &Config) -> Result<String> {
         "settings.json" => serde_json::to_string_pretty(&files::Settings::of(config)),
         "lights.json" => serde_json::to_string_pretty(&files::LightsFile::of(config)),
         "devices.json" => serde_json::to_string_pretty(&files::Devices::of(config)),
-        "mappings.json" => serde_json::to_string_pretty(&files::Mappings::of(config)?),
+        "mappings.json" => serde_json::to_string_pretty(&files::Mappings::grouped(config)?),
         "agents.json" => serde_json::to_string_pretty(&files::Agents::of(config)),
         _ => return Err(format!("unknown config file {file}").into()),
     }?;
@@ -711,7 +670,9 @@ pub fn from_preset(text: &str) -> Result<Config> {
 }
 /// Save a preset atomically (never into history: a preset isn't the config).
 pub fn save_preset(path: &Path, config: &Config) -> Result<()> {
-    write_all(&[(path.to_path_buf(), preset_text(config)?)], None)
+    let dir = folder(path)?;
+    let text = preset_text(config)?;
+    write_all(dir, &[(path.to_path_buf(), Some(text))], None)
 }
 /// A one-program preset's ending.
 pub const PROGRAM: &str = ".program-preset";
@@ -836,7 +797,133 @@ mod tests {
         devices.remove("xbox_startup_program");
     }
 
-    fn folder(name: &str) -> PathBuf {
+    /// Every file under `dir`, with its bytes.
+    pub(crate) fn whole_folder(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            match entry.file_type().unwrap().is_dir() {
+                true => files.append(&mut whole_folder(&entry.path())),
+                false => _ = files.insert(entry.path(), fs::read(entry.path()).unwrap()),
+            }
+        }
+        files
+    }
+    /// Two whole setups that differ in every file: a program with a mapping, its idle settings
+    /// and its Xbox names, the agent it reaches and that agent's light.
+    pub(crate) fn two_setups() -> [Config; 2] {
+        let first = agents_changed();
+        let mut second = lit();
+        second.look.theme = "Nord".into();
+        second.start_flow = !first.start_flow;
+        second.xbox_names[2] = "Second".into();
+        second.tuning.combo_ms = 90;
+        second.agents = vec![mappings::Agent::new("second", "codex", "second").unwrap()];
+        let pad = crate::Control::from_note(10, 40).unwrap();
+        second.mappings = vec![mappings::Mapping::new(pad, "F7", "tap").unwrap()];
+        [first, second]
+    }
+    /// v9 ticket 11: write a saved folder's two files as mappings.json v24 and devices.json v14
+    /// had them: one flat list of mappings, the programs' own settings in devices.json.
+    pub(crate) fn before_v25(dir: &Path) {
+        let read = |file: &str| -> Value {
+            serde_json::from_str(&fs::read_to_string(dir.join(file)).unwrap()).unwrap()
+        };
+        let (mut m, mut d) = (read("mappings.json"), read("devices.json"));
+        let mut list = Vec::new();
+        let mut put = |context: usize, rows: &Value| {
+            for row in rows.as_array().unwrap() {
+                list.push(with_context(context, row));
+            }
+        };
+        let (akai, xbox) = (m["akai"]["programs"].take(), m["xbox"]["programs"].take());
+        for i in 0..8 {
+            put(i, &akai[i]["mappings"]);
+        }
+        for group in m["legacy"].as_array().unwrap() {
+            put(
+                group["context"].as_u64().unwrap() as usize,
+                &group["mappings"],
+            );
+        }
+        put(174, &m["buttons"]);
+        put(175, &m["answer"]);
+        for i in (0..8).rev() {
+            for layer in xbox[i]["layers"].as_array().unwrap().iter().rev() {
+                put(
+                    xbox_context(i, layer["layer"].as_u64().unwrap() as usize),
+                    &layer["mappings"],
+                );
+            }
+        }
+        for group in m["midi"].as_array().unwrap() {
+            let devices = d["midi_devices"].as_array().unwrap();
+            let at = devices.iter().position(|d| *d == group["device"]).unwrap();
+            put(240 + at, &group["mappings"]);
+        }
+        list.sort_by_key(|row| {
+            let hard = row["hard"]["context"].as_u64();
+            row["context"].as_u64().or(hard)
+        });
+        let file = m.as_object_mut().unwrap();
+        for key in ["akai", "midi", "xbox", "buttons", "answer", "legacy"] {
+            file.remove(key).unwrap();
+        }
+        file.insert("mappings".into(), json!(list));
+        file.insert("version".into(), json!(24));
+        for profile in file["profiles"].as_array_mut().unwrap() {
+            let rows = (profile["overrides"].as_array().unwrap().iter())
+                .map(|o| {
+                    let word = o["context"].as_str().unwrap();
+                    let numbers = (word.split(':').skip(1))
+                        .map(|n| n.parse().unwrap())
+                        .collect::<Vec<usize>>();
+                    let context = match (word.split(':').next().unwrap(), &numbers[..]) {
+                        ("akai", [slot]) => slot - 1,
+                        ("xbox", [slot, layer]) => xbox_context(slot - 1, *layer),
+                        ("midi", [n]) => 239 + n,
+                        ("answer", []) => 175,
+                        ("legacy", [n]) => *n,
+                        _ => panic!("{word}"),
+                    };
+                    with_context(context, &o["mapping"])
+                })
+                .collect::<Vec<_>>();
+            profile.as_object_mut().unwrap().remove("overrides");
+            profile["mappings"] = json!(rows);
+        }
+        d["version"] = json!(14);
+        d["idle"] = akai[0]["idle"].clone();
+        for i in 1..8 {
+            d["program_idle"][i.to_string()] = akai[i]["idle"].clone();
+        }
+        let each = |key: &str| json!((0..8).map(|i| xbox[i][key].clone()).collect::<Vec<_>>());
+        d["xbox_programs"] = each("name");
+        d["xbox_mouse"] = each("mouse");
+        for (file, value) in [("mappings.json", m), ("devices.json", d)] {
+            fs::write(dir.join(file), format!("{value:#}\n")).unwrap();
+            super::forget(&dir.join(file));
+        }
+    }
+    fn xbox_context(program: usize, layer: usize) -> usize {
+        match layer {
+            1 | 2 => 239 - program * 2 - (layer - 1),
+            layer => 223 - program * 6 - (layer - 3),
+        }
+    }
+    fn with_context(context: usize, row: &Value) -> Value {
+        let mut row = row.clone();
+        let hard = row.get_mut("hard").and_then(Value::as_object_mut);
+        let alone = hard.is_some_and(|hard| {
+            hard.insert("context".into(), json!(context));
+            true
+        }) && row.as_object().unwrap().len() == 1;
+        if !alone {
+            row["context"] = json!(context);
+        }
+        row
+    }
+
+    pub(crate) fn folder(name: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("vibeconsole-config-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -864,11 +951,11 @@ mod tests {
         mappings::save_config(&path, &config).unwrap();
         let loaded = mappings::load_config(&path).unwrap();
         assert_eq!(mappings::picked_keys(&loaded), [67, 71]);
+        before_v25(&dir);
         let saved = fs::read_to_string(dir.join("mappings.json")).unwrap();
-        let newest = format!("\"version\": {MAPPINGS_VERSION}");
         fs::write(
             dir.join("mappings.json"),
-            saved.replace(&newest, "\"version\": 21"),
+            saved.replace("\"version\": 24", "\"version\": 21"),
         )
         .unwrap();
         let refused = mappings::load_config(&path).unwrap_err().to_string();
@@ -984,11 +1071,9 @@ mod tests {
         assert_eq!(loaded.mappings.len(), 4);
         assert!(loaded.mappings.iter().any(|m| m.control == combo));
 
+        before_v25(&dir);
         let saved = fs::read_to_string(dir.join("mappings.json")).unwrap();
-        let older = saved.replace(
-            &format!("\"version\": {MAPPINGS_VERSION}"),
-            "\"version\": 19",
-        );
+        let older = saved.replace("\"version\": 24", "\"version\": 19");
         fs::write(dir.join("mappings.json"), older).unwrap();
         let refused = mappings::load_config(&path).unwrap_err().to_string();
         assert!(refused.contains("needs version 20"), "{refused}");
@@ -1095,9 +1180,10 @@ mod tests {
         config.tuning.rumble_strength = mappings::RumbleStrength::Strong;
         config.tuning.rumble_ms = 1200;
         mappings::save_config(&path, &config).unwrap();
+        before_v25(&dir);
         let text = fs::read_to_string(dir.join("devices.json")).unwrap();
         let mut saved: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(saved["version"], DEVICES_VERSION);
+        assert_eq!(saved["version"], 14);
         assert_eq!(saved["tuning"]["rumble_strength"], "strong");
         assert_eq!(saved["tuning"]["rumble_ms"], 1200);
         assert_eq!(mappings::load_config(&path).unwrap().tuning, config.tuning);
@@ -1131,6 +1217,7 @@ mod tests {
         config.tuning.rumble_triggers = true;
         mappings::save_config(&path, &config).unwrap();
         assert!(mappings::load_config(&path).unwrap().tuning.rumble_triggers);
+        before_v25(&dir);
         let mut saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         saved["version"] = json!(13);
         fs::write(&file, saved.to_string()).unwrap();
@@ -1175,9 +1262,10 @@ mod tests {
             },
         ];
         mappings::save_config(&path, &config).unwrap();
+        before_v25(&dir);
         let text = fs::read_to_string(dir.join("devices.json")).unwrap();
         let mut saved: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(saved["version"], DEVICES_VERSION);
+        assert_eq!(saved["version"], 14);
         assert_eq!(
             saved["sound_combos"][0]["mode"]["card"]["name"],
             "alsa_card.hyperx"
@@ -1293,6 +1381,7 @@ mod tests {
         }
         // v7.9 ticket 11: a v6 devices.json (one `layer_button`) loads with it as the only
         // layer button.
+        before_v25(&dir);
         let file = dir.join("devices.json");
         let mut v6: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         v6["version"] = json!(6);
@@ -1368,7 +1457,7 @@ mod tests {
 
             // A file that says it isn't held is refused when it's read, never run unheld.
             let mut saved: Value = serde_json::from_str(&text).unwrap();
-            saved["mappings"][0]["risky"] = json!(false);
+            saved["akai"]["programs"][0]["mappings"][0]["risky"] = json!(false);
             fs::write(dir.join("mappings.json"), saved.to_string()).unwrap();
             let error = mappings::load_config(&path).unwrap_err().to_string();
             assert!(
@@ -1428,7 +1517,7 @@ mod tests {
                 assert_eq!(fs::read_to_string(dir.join("mappings.json")).unwrap(), text);
 
                 let mut saved: Value = serde_json::from_str(&text).unwrap();
-                saved["mappings"][0]["risky"] = json!(false);
+                saved["akai"]["programs"][0]["mappings"][0]["risky"] = json!(false);
                 fs::write(dir.join("mappings.json"), saved.to_string()).unwrap();
                 let error = mappings::load_config(&path).unwrap_err().to_string();
                 assert!(error.contains("held"), "{action:?}: {error}");
@@ -1472,6 +1561,7 @@ mod tests {
             };
             mappings::save_config(&path, &config).unwrap();
             assert!(mappings::load_config(&path).unwrap().mappings[0].risky);
+            before_v25(&dir);
             let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
             let mut saved: Value = serde_json::from_str(&text).unwrap();
             saved["mappings"][0]["risky"] = json!(false);
@@ -1537,6 +1627,7 @@ mod tests {
             refused.hard_levels = bad.clone();
             assert!(mappings::save_config(&path, &refused).is_err(), "{bad:?}");
         }
+        before_v25(&dir);
         let devices = fs::read_to_string(dir.join("devices.json")).unwrap();
         let mut old: Value = serde_json::from_str(&devices).unwrap();
         old["version"] = json!(8);
@@ -1619,7 +1710,9 @@ mod tests {
             "{no_prompts}"
         );
         // A v7 file can't hold them.
-        let mut v7 = saved.clone();
+        before_v25(&dir);
+        let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
+        let mut v7: Value = serde_json::from_str(&text).unwrap();
         v7["version"] = json!(7);
         v7.as_object_mut().unwrap().remove("step_sequences");
         fs::write(dir.join("mappings.json"), v7.to_string()).unwrap();
@@ -1667,9 +1760,12 @@ mod tests {
             ),
             (json!(550), json!(250))
         );
-        let directions = (saved["mappings"].as_array().unwrap().iter())
-            .map(|m| m["direction"].clone())
-            .collect::<Vec<_>>();
+        let directions = (saved["xbox"]["programs"][0]["layers"][0]["mappings"]
+            .as_array()
+            .unwrap()
+            .iter())
+        .map(|m| m["direction"].clone())
+        .collect::<Vec<_>>();
         assert_eq!(directions, [json!(0), json!(2), json!(3)]);
         // Refused, and the last valid files stay.
         let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
@@ -1703,7 +1799,8 @@ mod tests {
         let slow = refused(&|c| c.tuning.hold_ms = 1000);
         assert!(slow.contains("hold time must be 200–900 ms"), "{slow}");
         // A v6 mappings.json is presses only; a hold in one is refused by its version.
-        let mut v6 = saved.clone();
+        before_v25(&dir);
+        let (devices, mut v6) = (read("devices.json"), read("mappings.json"));
         v6["version"] = json!(6);
         fs::write(dir.join("mappings.json"), v6.to_string()).unwrap();
         let error = mappings::load_config(&path).unwrap_err().to_string();
@@ -1747,6 +1844,9 @@ mod tests {
             (json!(DEVICES_VERSION), json!(MAPPINGS_VERSION))
         );
         assert_eq!(devices["tuning"]["layer_buttons"], json!(["LB", "RB"]));
+        assert_eq!(saved["xbox"]["programs"][0]["layers"][0]["layer"], 3);
+        before_v25(&dir);
+        let (devices, saved) = (read("devices.json"), read("mappings.json"));
         assert_eq!(saved["mappings"][0]["context"], 223);
         // Older files: devices.json v5 (one layer_button, LB), mappings.json v4 (no layer 3).
         let mut old = devices;
@@ -1798,6 +1898,7 @@ mod tests {
         config.tuning.layers = vec![5, 6];
         config.mappings.clear();
         mappings::save_config(&path, &config).unwrap();
+        before_v25(&dir);
         let mut v9 = read();
         v9["version"] = json!(9);
         before_v12(&mut v9);
@@ -2002,6 +2103,7 @@ mod tests {
             ..Config::default()
         };
         mappings::save_config(&path, &config).unwrap();
+        before_v25(&dir);
         let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
         assert!(
             text.contains("\"single_use\": [\n    \"fix-bug\"\n  ]"),
@@ -2048,6 +2150,7 @@ mod tests {
             mappings::load_config(&path).unwrap().prompt_categories,
             categories
         );
+        before_v25(&dir);
         let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
         let load = |value: &Value| {
             fs::write(dir.join("mappings.json"), value.to_string()).unwrap();
@@ -2115,6 +2218,7 @@ mod tests {
             mappings::load_config(&path).unwrap().mappings,
             config.mappings
         );
+        before_v25(&dir);
         let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
         let mut old: Value = serde_json::from_str(&text).unwrap();
         old["version"] = json!(14);
@@ -2158,6 +2262,7 @@ mod tests {
             mappings::load_config(&path).unwrap().mappings,
             config.mappings
         );
+        before_v25(&dir);
         let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
         let mut old: Value = serde_json::from_str(&text).unwrap();
         old["version"] = json!(17);
@@ -2684,70 +2789,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// v7.9 ticket 259: a save whose rename fails after devices.json and mappings.json were
-    /// already replaced puts both back byte for byte (and every other file stays as it was),
-    /// names the stage and leaves no temporary file. `save`'s own check reads every file
-    /// first, so a folder in agents.json's place would stop it before any rename; the shared
-    /// writer every save goes through is driven with the save's own file list instead.
-    #[test]
-    fn a_rename_failing_after_the_first_files_keeps_every_files_last_bytes() {
-        let dir = folder("mid-rename");
-        let path = dir.join("mappings.tsv");
-        let mut good = changed();
-        good.agents = vec![mappings::Agent::new("claude", "claude", "claude").unwrap()];
-        mappings::save_config(&path, &good).unwrap();
-        let bytes = |dir: &Path| FILES.map(|f| (f, fs::read(dir.join(f)).ok()));
-        let before = bytes(&dir);
-        let mut next = good.clone();
-        next.tuning.combo_ms = 80; // devices.json
-        next.vars = vec![("PROJ".into(), "/tmp/project".into())]; // mappings.json
-        next.agents
-            .push(mappings::Agent::new("codex", "codex", "codex").unwrap()); // agents.json
-        let files = FILES
-            .iter()
-            .map(|f| (dir.join(f), text(f, &next).unwrap()))
-            .collect::<Vec<_>>();
-        // agents.json is renamed last; a folder holding a file there can't be replaced.
-        fs::remove_file(dir.join("agents.json")).unwrap();
-        fs::create_dir_all(dir.join("agents.json/kept")).unwrap();
-        let history = dir.join("history");
-        let error = write_all(&files, Some((&history, &[])))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.starts_with("file I/O: cannot save")
-                && error.contains("agents.json")
-                && error.ends_with("saved config unchanged"),
-            "{error}"
-        );
-        let after = bytes(&dir);
-        for ((file, was), (_, now)) in before.iter().zip(&after) {
-            if *file != "agents.json" {
-                assert_eq!(now, was, "{file} keeps its last bytes");
-            }
-        }
-        for file in ["devices.json", "mappings.json"] {
-            assert!(
-                text(file, &next).unwrap().as_bytes()
-                    != before
-                        .iter()
-                        .find(|(f, _)| *f == file)
-                        .unwrap()
-                        .1
-                        .as_deref()
-                        .unwrap(),
-                "{file} was part of the save"
-            );
-        }
-        let left = (fs::read_dir(&dir).unwrap())
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.ends_with(".tmp"))
-            .collect::<Vec<_>>();
-        assert!(left.is_empty(), "{left:?}");
-        assert!(!history.exists(), "a failed save keeps no history step");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
     /// Ticket 194: an invalid settings.json is refused naming the file and the field, and
     /// stays as it was; a failed save keeps the last valid files; a failed move writes
     /// nothing.
@@ -3069,8 +3110,9 @@ mod tests {
         let config = Config::default();
         exchange::serialize_config(&config).unwrap();
         for (file, shipped) in SHIPPED {
-            let mut blank = Config::blank();
-            files::apply(file, &serde_json::from_str(shipped).unwrap(), &mut blank).unwrap();
+            let mut from = Config::default();
+            files::apply(file, &serde_json::from_str(shipped).unwrap(), &mut from).unwrap();
+            assert_eq!(from, config, "{file}");
             assert_eq!(text(file, &config).unwrap(), shipped, "{file}");
         }
         let value: Value = serde_json::from_str(include_str!("../defaults/lights.json")).unwrap();
@@ -3174,10 +3216,12 @@ mod tests {
         .unwrap();
         config.mappings = vec![volume.clone()];
         mappings::save_config(&path, &config).unwrap();
-        let saved = fs::read_to_string(dir.join("mappings.json")).unwrap();
         let current = format!("\"version\": {MAPPINGS_VERSION}");
+        let saved = fs::read_to_string(dir.join("mappings.json")).unwrap();
         assert!(saved.contains(&current), "{saved}");
-        let old = saved.replace(&current, "\"version\": 1");
+        before_v25(&dir);
+        let saved = fs::read_to_string(dir.join("mappings.json")).unwrap();
+        let old = saved.replace("\"version\": 24", "\"version\": 1");
         fs::write(dir.join("mappings.json"), &old).unwrap();
         super::forget(&dir.join("mappings.json"));
         assert_eq!(
@@ -3225,9 +3269,12 @@ mod tests {
         assert_eq!(mappings::load_config(&path).unwrap(), config);
         let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
         let json: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(json["mappings"][0]["hard"]["context"], 238);
-        assert_eq!(json["mappings"][1]["keys"], "A");
-        assert_eq!(json["mappings"][1]["hard"]["keys"], "B");
+        let layers = &json["xbox"]["programs"][0]["layers"];
+        assert_eq!(layers[0]["layer"], 1);
+        assert_eq!(layers[0]["mappings"][0]["keys"], "A");
+        assert_eq!(layers[0]["mappings"][0]["hard"]["keys"], "B");
+        assert_eq!(layers[1]["layer"], 2);
+        assert_eq!(layers[1]["mappings"][0]["hard"]["keys"], "B");
         let exported = exchange::export_profile(&profile).unwrap();
         assert_eq!(
             exchange::import_profile(&exported, &Config::default()).unwrap(),
@@ -3242,7 +3289,7 @@ mod tests {
             Some(95)
         );
         let mut damaged = json;
-        damaged["mappings"][1]["hard"]["id"] = json!(6);
+        damaged["xbox"]["programs"][0]["layers"][0]["mappings"][0]["hard"]["id"] = json!(6);
         fs::write(dir.join("mappings.json"), damaged.to_string()).unwrap();
         let error = mappings::load_config(&path).unwrap_err().to_string();
         assert!(error.contains("same Xbox trigger and layer"), "{error}");
@@ -3264,9 +3311,19 @@ mod tests {
         );
         config.xbox_mouse[0] = Right;
         mappings::save_config(&path, &config).unwrap();
+        let text = fs::read_to_string(dir.join("mappings.json")).unwrap();
+        let mut today: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(today["xbox"]["programs"][0]["mouse"], "right");
+        assert_eq!(today["xbox"]["programs"][1]["mouse"], "off");
+        today["xbox"]["programs"][2]["mouse"] = json!("up");
+        fs::write(dir.join("mappings.json"), today.to_string()).unwrap();
+        let error = mappings::load_config(&path).unwrap_err().to_string();
+        assert!(error.contains("xbox.programs[2].mouse"), "{error}");
+        fs::write(dir.join("mappings.json"), text).unwrap();
+        before_v25(&dir);
         let file = dir.join("devices.json");
         let mut saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(saved["version"], DEVICES_VERSION);
+        assert_eq!(saved["version"], 14);
         assert_eq!(
             saved["xbox_mouse"],
             json!(["right", "off", "off", "off", "off", "off", "off", "off"])
@@ -3302,7 +3359,10 @@ mod tests {
     fn legacy_devices_keep_their_trigger_fire_point() {
         let dir = folder("legacy-trigger-point");
         let path = dir.join("mappings.tsv");
-        let mut legacy = serde_json::to_value(files::Devices::of(&Config::default())).unwrap();
+        mappings::save_config(&path, &Config::default()).unwrap();
+        before_v25(&dir);
+        let text = fs::read_to_string(dir.join("devices.json")).unwrap();
+        let mut legacy: Value = serde_json::from_str(&text).unwrap();
         legacy["version"] = json!(3);
         before_v6(&mut legacy);
         legacy["tuning"]
@@ -3311,6 +3371,8 @@ mod tests {
             .remove("hard_point");
         for (fire, hard) in [(30, Some(90)), (95, Some(96)), (100, None)] {
             legacy["tuning"]["trigger"] = json!(fire);
+            mappings::save_config(&path, &Config::default()).unwrap();
+            before_v25(&dir);
             fs::write(dir.join("devices.json"), legacy.to_string()).unwrap();
             super::forget(&dir.join("devices.json"));
             let config = mappings::load_config(&path).unwrap();
@@ -3333,12 +3395,12 @@ mod tests {
         let read = |file: &str| fs::read_to_string(dir.join(file)).unwrap();
         let (good_m, good_d) = (read("mappings.json"), read("devices.json"));
         assert!(good_m.contains("\"label\": \"Bank A Pad 1\""), "{good_m}");
-        assert!(good_d.contains("\"Browser\""), "{good_d}");
+        assert!(good_m.contains("\"Browser\""), "{good_m}");
         let cases = [
             (
                 "mappings.json",
                 good_m.replace("\"message\": \"note\"", "\"message\": \"drum\""),
-                "mappings[0]",
+                "akai.programs[0].mappings[",
             ),
             (
                 "mappings.json",
@@ -3361,9 +3423,9 @@ mod tests {
                 "${PROJ}/web",
             ),
             (
-                "devices.json",
-                good_d.replace("\"Browser\",", ""),
-                "xbox_programs",
+                "mappings.json",
+                good_m.replace("\"Browser\"", "\"-\""),
+                "xbox.programs[1].name",
             ),
             (
                 "devices.json",
@@ -3604,6 +3666,12 @@ mod tests {
             ("devices.json".into(), "devices-v11-full.json".into()),
             ("mappings.json".into(), "mappings-v17-full.json".into()),
         ]);
+        // v9 ticket 11: the same setup as v25 groups it (converted by a script, not by a save).
+        sets.push(vec![
+            ("devices.json".into(), "devices-v15-full.json".into()),
+            ("mappings.json".into(), "mappings-v25-full.json".into()),
+        ]);
+        let mut full = Vec::new();
         for (i, set) in sets.iter().enumerate() {
             let dir = folder(&format!("fixture-{i}"));
             let path = dir.join("mappings.tsv");
@@ -3631,7 +3699,10 @@ mod tests {
                 assert_eq!((loaded.mappings.len(), loaded.profiles.len()), (15, 2));
                 assert_eq!(loaded.midi_devices, ["Launchkey"]);
             }
-            if set.iter().any(|(_, f)| f == "mappings-v17-full.json") {
+            if set.iter().any(|(_, f)| {
+                f.ends_with("-full.json") && !f.contains("-v10-") && !f.contains("-v9-")
+            }) {
+                full.push(loaded.clone());
                 use crate::{actions::Action, gamepad, mappings::Input};
                 let controls = || loaded.mappings.iter().map(|m| m.control);
                 let has = |a: &Action| loaded.mappings.iter().any(|m| m.action == *a);
@@ -3691,6 +3762,8 @@ mod tests {
                 );
             }
         }
+        assert_eq!(full.len(), 2);
+        assert_eq!(full[0], full[1], "v17 and v25 hold the same setup");
     }
 
     /// Every value in `value` by its path, objects and lists included, the root left out.
@@ -3801,6 +3874,7 @@ mod tests {
             let devices = match name.as_str() {
                 "mappings-v10-full.json" => Some("devices-v9-full.json"),
                 "mappings-v17-full.json" => Some("devices-v11-full.json"),
+                "mappings-v25-full.json" => Some("devices-v15-full.json"),
                 _ => None,
             };
             if let Some(devices) = devices {
@@ -4089,7 +4163,8 @@ mod tests {
         ] {
             let base = Config::default();
             let mut value: Value =
-                serde_json::from_str(&text("mappings.json", &Config::default()).unwrap()).unwrap();
+                serde_json::from_str(include_str!("../../testdata/config/mappings-v24.json"))
+                    .unwrap();
             value[key] = entries.into();
             let error = load("mappings.json", &value, &base).unwrap_err();
             assert!(error.to_string().starts_with(fields), "{fields} {error}");
@@ -4142,10 +4217,13 @@ mod tests {
         // Written by hand: the rows in another order than VibeConsole saves them.
         let file = dir.join("mappings.json");
         let mut value: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        value["mappings"].as_array_mut().unwrap().reverse();
+        value["akai"]["programs"][0]["mappings"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
         fs::write(&file, value.to_string()).unwrap();
         mappings::load_config(&path).unwrap();
-        let label = value["mappings"][1]["label"].clone();
+        let label = value["akai"]["programs"][0]["mappings"][1]["label"].clone();
         for (file, at, wrong, fields) in [
             (
                 "lights.json",
@@ -4179,33 +4257,39 @@ mod tests {
             ),
             (
                 "mappings.json",
-                "/mappings/0/channel",
+                "/akai/programs/0/mappings/0/channel",
                 json!(99),
-                &["mappings[0].channel"],
+                &["akai.programs[0].mappings[0].channel"],
             ),
             (
                 "mappings.json",
-                "/mappings/0/risky",
+                "/akai/programs/0/mappings/0/risky",
                 json!("yes"),
-                &["mappings[0].risky"],
+                &["akai.programs[0].mappings[0].risky"],
             ),
             (
                 "mappings.json",
-                "/mappings/0/label",
+                "/akai/programs/0/mappings/0/label",
                 label,
-                &["mappings[0].label", "mappings[1].label"],
+                &[
+                    "akai.programs[0].mappings[0].label",
+                    "akai.programs[0].mappings[1].label",
+                ],
             ),
             (
                 "mappings.json",
-                "/mappings/0/id",
+                "/akai/programs/0/mappings/0/id",
                 json!(36),
-                &["mappings[0]", "mappings[1]"],
+                &[
+                    "akai.programs[0].mappings[0]",
+                    "akai.programs[0].mappings[1]",
+                ],
             ),
             (
                 "mappings.json",
-                "/profiles/0/mappings/0/input",
+                "/profiles/0/overrides/0/mapping/input",
                 json!("piano"),
-                &["profiles[0].mappings[0].input"],
+                &["profiles[0].overrides[0].mapping.input"],
             ),
             (
                 "agents.json",

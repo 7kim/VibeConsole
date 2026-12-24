@@ -18,7 +18,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from akai import load_programs  # noqa: E402
 from drive import Drive  # noqa: E402
-from run import mapping  # noqa: E402
+from run import mapping, saved_mappings  # noqa: E402
 
 
 def main():
@@ -72,9 +72,9 @@ def main():
         for name in ("Live.program-preset", "Stream.preset"):
             assert after[name] == before[name].replace(b"prompt:review:", b"prompt:review2:"), name
         # The run's own config was written by this script, so its first save also adds defaults.
-        old, new = (json.loads(c["config"])["mappings"] for c in (before, after))
+        old, new = (saved_mappings(c["config"]) for c in (before, after))
         assert [m["action"] for m in new] == ["prompt:review2:claude:paste"], new
-        assert old[0] | {"action": 0} == {k: new[0][k] for k in old[0]} | {"action": 0}, (old, new)
+        assert {k: v for k, v in old[0].items() if k != "context"} | {"action": 0} == {k: new[0][k] for k in old[0] if k != "context"} | {"action": 0}, (old, new)
         assert after["Broken.preset"] == before["Broken.preset"]
         assert (prompts / "review2").exists() and not (prompts / "review").exists()
         print("ok: the config and both presets name review2, nothing else changed")
@@ -94,7 +94,7 @@ def main():
         assert names == ["review"], names
         for name in ("Live.program-preset", "Stream.preset", "Broken.preset"):
             assert undone[name] == before[name], name
-        actions = lambda c: [m["action"] for m in json.loads(c["config"])["mappings"]]
+        actions = lambda c: [m["action"] for m in saved_mappings(c["config"])]
         assert actions(undone) == actions(before), undone["config"]
         redone, names = undo()
         assert (redone, names) == (after, ["review2"]), names

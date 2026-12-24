@@ -4359,7 +4359,8 @@ fn edit_and_remove_use_saved_recency_without_losing_their_target() {
     );
 
     let mut remove = Script {
-        keys: [Tab, Down, Enter, Down, Enter, Down, Enter, Escape].into(),
+        // Past "Remove several…" and the newest one.
+        keys: [Tab, Down, Enter, Down, Down, Enter, Down, Enter, Escape].into(),
         ..Default::default()
     };
     configure(&mut remove, &path, &mut current).unwrap();
@@ -17872,7 +17873,7 @@ fn menus_save_both_banks_cancel_edit_remove_and_preserve_failed_save() {
         keys.push(Enter);
     }
     keys.extend([Tab, Enter, Down, Enter, Escape]); // cancel edit after inspecting older A
-    keys.extend([Tab, Down, Enter, Enter, Down, Enter]); // remove newest B explicitly
+    keys.extend([Tab, Down, Enter, Down, Enter, Down, Enter]); // remove newest B explicitly
     keys.extend([Tab, Tab, Enter]); // finish
     let mut ui = Script {
         keys: keys.into(),
@@ -23403,10 +23404,10 @@ fn piano_with_idle_feedback_is_refused_at_every_config_entry() {
     mappings::save_config(&live, &good).unwrap();
 
     let mut preset: Value = serde_json::from_str(&config::preset_text(&good).unwrap()).unwrap();
-    let devices = &mut preset["files"]["devices.json"];
-    devices["idle"]["tempo"] = json!(90);
-    let devices = devices.to_string();
-    let snapshot = json!({"version": config::VERSION, "files": {"devices.json": devices}});
+    let programs = &mut preset["files"]["mappings.json"];
+    programs["akai"]["programs"][0]["idle"]["tempo"] = json!(90);
+    let programs = programs.to_string();
+    let snapshot = json!({"version": config::VERSION, "files": {"mappings.json": programs}});
     let history = mappings::history_dir(&live);
     fs::create_dir_all(&history).unwrap();
     fs::write(history.join("1.json"), snapshot.to_string()).unwrap();
@@ -37371,5 +37372,6 @@ fn a_renamed_prompt_keeps_each_sequences_place() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 mod refresh;
+mod remove_many;
 mod run_modes;
 mod skill_names;

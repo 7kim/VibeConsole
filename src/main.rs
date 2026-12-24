@@ -1,3 +1,4 @@
+mod config_command;
 mod control_socket;
 mod keyboard_keys;
 mod listening;
@@ -124,6 +125,10 @@ fn help(color: bool) -> String {
                 (
                     "doctor",
                     "Check MIDI, uinput, tools, hooks and the window extension".into(),
+                ),
+                (
+                    "config",
+                    "check  Say what an upgrade would change in your config files and what looks like a mistake (read-only); restore  Put back the files from before the last upgrade (asks first)".into(),
                 ),
                 (
                     "uinput-access",
@@ -263,6 +268,7 @@ fn choose_error(args: &[String]) -> Option<String> {
         "xbox-driver-switch" => "choose xpad or xone; nothing changed",
         "xbox-light-rule" | "xbox-driver-helper" => "choose install or remove",
         "uinput-access" => "choose install",
+        "config" => config_command::CHOOSE,
         _ => return None,
     };
     (rest.len() != 1).then(|| format!("{command}: {choose}"))
@@ -454,6 +460,12 @@ fn main() -> Result<()> {
         println!("{done}");
         return Ok(());
     }
+    if let [command, word] = &args[..]
+        && command == "config"
+    {
+        plain_output();
+        return config_command::command(word);
+    }
     // v7.9 ticket 245: the 7 Xbox page's switch from the command line, after a terminal yes.
     if let [command, driver] = &args[..]
         && command == "xbox-driver-switch"
@@ -535,6 +547,7 @@ fn main() -> Result<()> {
         }
         let _owner = runtime::Owner::acquire("login service")?;
         let path = config_path()?;
+        recover(&path)?;
         return terminal::daemon(&path, load(&path)?);
     }
     if args.len() > 1
@@ -549,15 +562,21 @@ fn main() -> Result<()> {
         std::process::exit(2);
     }
     let path = config_path()?;
-    let mappings = load(&path)?;
+    // Only read here: moving an old `mappings.tsv` waits for the owner lock.
+    let mappings = mappings::read_config(&path)?.mappings;
     // A running login service is paused for the session and started on quit (ticket 20).
     let _owner = if args == ["list"] || emulated {
         if args == ["list"] {
             plain_output();
         }
+        if emulated {
+            recover(&path)?;
+        }
         None // v7.8 ticket 01: an emulated run leaves the login service alone
     } else {
-        Some(runtime::session()?)
+        let owner = runtime::session()?;
+        recover(&path)?;
+        Some(owner)
     };
     if args.is_empty() || args == ["configure"] || args == ["--paused"] || args == ["detect"] {
         return terminal::start(
@@ -612,6 +631,13 @@ fn main() -> Result<()> {
         }
         _ => unreachable!("validated command"),
     }
+}
+
+/// v9 ticket 11: a save that stopped halfway is put back before this session, which holds the
+/// owner lock, uses the config.
+fn recover(path: &std::path::Path) -> Result<()> {
+    let dir = path.parent().ok_or("configuration path has no parent")?;
+    vibeconsole_core::config::recover(dir)
 }
 
 fn learn_pad() -> Result<Control> {
@@ -720,6 +746,7 @@ mod tests {
                     "xbox-light-rule: choose install or remove",
                 ),
                 ("uinput-access", "uinput-access: choose install"),
+                ("config", "config: choose check or restore"),
                 (
                     "xbox-driver-helper",
                     "xbox-driver-helper: choose install or remove",
@@ -750,6 +777,7 @@ mod tests {
                 "xbox-driver",
                 "xbox-driver-switch",
                 "xbox-driver-helper",
+                "config",
                 "--help",
                 "--version",
             ]);

@@ -102,7 +102,7 @@ def preserved(before, config):
     every old mapping is in mappings.json with its control and keys."""
     if (config / "mappings.tsv").read_bytes() != before:
         return False
-    saved = json.loads((config / "mappings.json").read_text())["mappings"]
+    saved = json.loads((config / "mappings.json").read_text())["akai"]["programs"][0]["mappings"]
     # An old line `device kind channel id behaviour keys …` keeps its control and its keys.
     lines = [line.split(b"\t") for line in before.splitlines()[1:] if line.startswith(b"09e8:1049\t")]
     kept = all(any(m["message"] == f[1].decode() and m["channel"] == int(f[2]) and m["id"] == int(f[3])
@@ -210,6 +210,9 @@ def seed_long_lists(config):
     (config / "prompts").mkdir()
     (config / "prompts/review").write_text("Review it.\n")
     devices = json.loads((root / "core/defaults/devices.json").read_text())
+    # As devices.json v14 had them (v9 ticket 11 moved the programs' own settings).
+    none = {"octave": None, "tempo": None, "arp": None}
+    devices |= {"version": 14, "idle": none, "program_idle": {str(n): none for n in range(1, 8)}}
     devices["xbox_mouse"] = ["right", "left", "left", "off", "left", "left", "left", "left"]
     devices["xbox_programs"] = ["", "", "", "", "Games", "", "Video editing", ""]
     devices["tuning"]["layer_buttons"] = ["LB", "RB"]
@@ -447,6 +450,10 @@ def quit_(r):
 
 
 def configuration_error(r):
+    # Every config file's staging file is taken, so a save fails (v7.7 ticket 197). A folder,
+    # since a save clears a stale staging file but can't remove a folder.
+    for name in ("settings", "devices", "lights", "mappings", "agents"):
+        (r.config / f"{name}.json.tmp").mkdir()
     go(r.master, "Run", "/configure")
     read_until(r.master, b"Configure controls")
     pick(r.master, "Remove saved assignment")
@@ -560,7 +567,7 @@ def current_settings(r):
     # Ticket 223: a different process edits a mapping before Save is confirmed.
     mappings_file = r.config / "mappings.json"
     external = json.loads(mappings_file.read_text())
-    external["mappings"][0]["label"] = "Renamed outside the session"
+    external["akai"]["programs"][0]["mappings"][0]["label"] = "Renamed outside the session"
     mappings_file.write_text(json.dumps(external))
     before = {f.name: f.read_bytes() for f in r.config.glob("*.json")}
     pick(master, "Save")
@@ -622,11 +629,6 @@ def run(ending, scenario):
         # The fake says no and logs every call.
         (bin_dir / "systemctl").write_text('#!/bin/sh\necho "$@" >> "$(dirname "$0")/systemctl.log"\nexit 1\n')
         (bin_dir / "systemctl").chmod(0o755)
-        if ending == "configuration_error":
-            # Every config file's staging file is taken, so a save fails (v7.7 ticket 197). A
-            # folder, since a save clears a stale staging file but can't remove a folder.
-            for name in ("settings", "devices", "lights", "mappings", "agents"):
-                (config / f"{name}.json.tmp").mkdir()
         master, slave = pty.openpty()
         original = termios.tcgetattr(slave)
         os.write(master, STARTUP.get(ending, b""))  # typed before the first frame

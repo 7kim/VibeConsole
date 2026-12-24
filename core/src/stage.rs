@@ -23,6 +23,8 @@ stages! {
     ControllerIo "controller I/O",
     FileIo "file I/O",
     ConfigSave "config save",
+    // v9 ticket 11: putting back the files a stopped save was replacing.
+    ConfigRecovery "config recovery",
     MidiInput "MIDI input",
     // v7.9 ticket 206: the virtual keyboard, not the controller.
     KeyboardOutput "keyboard output",

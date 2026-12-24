@@ -1,7 +1,138 @@
 {
-  "version": 24,
+  "version": 25,
   "vars": [],
-  "mappings": [],
+  "akai": {
+    "programs": [
+      {
+        "slot": 1,
+        "idle": {
+          "octave": null,
+          "tempo": null,
+          "arp": null
+        },
+        "mappings": []
+      },
+      {
+        "slot": 2,
+        "idle": {
+          "octave": null,
+          "tempo": null,
+          "arp": null
+        },
+        "mappings": []
+      },
+      {
+        "slot": 3,
+        "idle": {
+          "octave": null,
+          "tempo": null,
+          "arp": null
+        },
+        "mappings": []
+      },
+      {
+        "slot": 4,
+        "idle": {
+          "octave": null,
+          "tempo": null,
+          "arp": null
+        },
+        "mappings": []
+      },
+      {
+        "slot": 5,
+        "idle": {
+          "octave": null,
+          "tempo": null,
+          "arp": null
+        },
+        "mappings": []
+      },
+      {
+        "slot": 6,
+        "idle": {
+          "octave": null,
+          "tempo": null,
+          "arp": null
+        },
+        "mappings": []
+      },
+      {
+        "slot": 7,
+        "idle": {
+          "octave": null,
+          "tempo": null,
+          "arp": null
+        },
+        "mappings": []
+      },
+      {
+        "slot": 8,
+        "idle": {
+          "octave": null,
+          "tempo": null,
+          "arp": null
+        },
+        "mappings": []
+      }
+    ]
+  },
+  "midi": [],
+  "xbox": {
+    "programs": [
+      {
+        "slot": 1,
+        "name": "",
+        "mouse": "off",
+        "layers": []
+      },
+      {
+        "slot": 2,
+        "name": "",
+        "mouse": "off",
+        "layers": []
+      },
+      {
+        "slot": 3,
+        "name": "",
+        "mouse": "off",
+        "layers": []
+      },
+      {
+        "slot": 4,
+        "name": "",
+        "mouse": "off",
+        "layers": []
+      },
+      {
+        "slot": 5,
+        "name": "",
+        "mouse": "off",
+        "layers": []
+      },
+      {
+        "slot": 6,
+        "name": "",
+        "mouse": "off",
+        "layers": []
+      },
+      {
+        "slot": 7,
+        "name": "",
+        "mouse": "off",
+        "layers": []
+      },
+      {
+        "slot": 8,
+        "name": "",
+        "mouse": "off",
+        "layers": []
+      }
+    ]
+  },
+  "buttons": [],
+  "answer": [],
+  "legacy": [],
   "profiles": [],
   "lock": null,
   "favourites": [],

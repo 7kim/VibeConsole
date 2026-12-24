@@ -20,7 +20,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from drive import Drive  # noqa: E402
-from run import mapping  # noqa: E402
+from run import mapping, saved_mappings  # noqa: E402
 
 US = "\x1f"
 TEXT = "Test7pass!"
@@ -127,8 +127,8 @@ def check(d, run, record):
     on_screen("login is moved; ")
     on_screen("Now change that password")
     d.type("enter", "esc")
-    saved = json.loads((config / "mappings.json").read_text())
-    assert [m["action"] for m in saved["mappings"]] == ["password:login"], "the mapping holds the name"
+    saved = saved_mappings(config / "mappings.json")
+    assert [m["action"] for m in saved] == ["password:login"], "the mapping holds the name"
     print("ok: moved; the mapping holds password:login")
 
     time.sleep(0.5)

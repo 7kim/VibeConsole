@@ -354,6 +354,10 @@ pub fn pad_display_name(
     matches!(number.as_bytes(), [b'1'..=b'8']).then(|| format!("{label}{suffix}"))
 }
 
+/// A control's learned name, else its position.
+pub(crate) fn learned_or_position(m: &Mapping) -> String {
+    m.learned_name(None).unwrap_or_else(|| m.name(None))
+}
 impl Mapping {
     /// Joysticks keep their observed axis/side label; other controls are named by position.
     pub fn name(&self, program: Option<&(Context, crate::feedback::Payload)>) -> String {
@@ -820,6 +824,11 @@ pub(crate) fn config_base() -> Result<PathBuf> {
     }
     Ok(base)
 }
+/// Where the config is, copying nothing (for `config check`).
+#[cfg(not(test))]
+pub fn config_file() -> Result<PathBuf> {
+    Ok(config_base()?.join("vibeconsole/mappings.tsv"))
+}
 pub fn config_path() -> Result<PathBuf> {
     #[cfg(test)]
     {
@@ -831,7 +840,7 @@ pub fn config_path() -> Result<PathBuf> {
     #[cfg(not(test))]
     {
         let base = config_base()?;
-        let path = base.join("vibeconsole/mappings.tsv");
+        let path = config_file()?;
         // Copy a pre-rename KeyAI configuration once; the old file stays as a backup.
         let old = base.join("keyai/mappings.tsv");
         if !path.exists() && old.exists() {
@@ -5234,11 +5243,14 @@ mod tests {
             (saved, loaded)
         };
         let add_piano = |file: &mut Value, good: &Value| {
-            let piano = (good["mappings"].as_array().unwrap().iter())
-                .find(|m| m["input"] == "piano")
-                .unwrap()
-                .clone();
-            file["mappings"].as_array_mut().unwrap().push(piano);
+            for (i, program) in (good["akai"]["programs"].as_array().unwrap().iter()).enumerate() {
+                let rows = program["mappings"].as_array().unwrap().iter();
+                let piano = rows.filter(|m| m["input"] == "piano").cloned();
+                (file["akai"]["programs"][i]["mappings"]
+                    .as_array_mut()
+                    .unwrap())
+                .extend(piano);
+            }
         };
         for context in [0, 2].map(Context::akai) {
             let mut piano = Mapping::new(Control::note(1, 60).unwrap(), "Shift", "hold").unwrap();
@@ -5293,7 +5305,7 @@ mod tests {
         }
         // A preset holding both is refused when loaded (an older TSV config: the
         // per-program idle test below).
-        let piano = (read(&root.join("idle-0"))["mappings"]
+        let piano = (read(&root.join("idle-0"))["akai"]["programs"][0]["mappings"]
             .as_array()
             .unwrap()
             .iter())
@@ -5318,7 +5330,7 @@ mod tests {
         let preset = root.join("preset.json");
         save_config(&preset, &config).unwrap();
         let mut file: Value = serde_json::from_str(&fs::read_to_string(&preset).unwrap()).unwrap();
-        file["files"]["mappings.json"]["mappings"]
+        file["files"]["mappings.json"]["akai"]["programs"][0]["mappings"]
             .as_array_mut()
             .unwrap()
             .push(piano);
@@ -5342,7 +5354,7 @@ mod tests {
         let mut bad = good.clone();
         bad.profiles[0].mappings[0].input = Input::Piano;
         let to_piano = |file: &mut Value, _: &Value| {
-            file["profiles"][0]["mappings"][0]["input"] = "piano".into();
+            file["profiles"][0]["overrides"][0]["mapping"]["input"] = "piano".into();
         };
         let (saved, loaded) = refused("profile", &good, &bad, &good, &to_piano);
         let exported = export_profile(&good.profiles[0]).unwrap();

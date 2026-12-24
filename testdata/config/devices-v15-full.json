@@ -1,0 +1,49 @@
+{
+  "version": 15,
+  "midi_devices": [
+    "Launchkey"
+  ],
+  "button_devices": [],
+  "midi_active": "Launchkey",
+  "hard_press": {
+    "Akai": 90,
+    "Launchkey": 120
+  },
+  "xbox_startup_program": 1,
+  "sound_combos": [
+    {
+      "name": "desk",
+      "speaker": {
+        "name": "alsa_output.speakers",
+        "label": "Desk speakers"
+      },
+      "mic": {
+        "name": "alsa_input.webcam",
+        "label": "Webcam mic"
+      },
+      "mode": null
+    }
+  ],
+  "tuning": {
+    "dead_zone": 20,
+    "trigger": 30,
+    "hard_point": 95,
+    "mouse_speed": 10,
+    "rumble": false,
+    "sticks": [
+      "angle:50-80,330-30",
+      "linear"
+    ],
+    "headset": true,
+    "layer_buttons": [
+      "LB",
+      "RB"
+    ],
+    "rumble_strength": "medium",
+    "rumble_ms": 300,
+    "hold_ms": 550,
+    "double_ms": 250,
+    "combo_ms": 70,
+    "rumble_triggers": false
+  }
+}

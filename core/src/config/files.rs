@@ -1,11 +1,13 @@
 //! The five config files as types (v9 ticket 10). Each type is the file as it is written today;
 //! serde reads and writes it, and every error names the field. An older file is brought up to
-//! today's shape first (`upgrade_…`), so nothing else knows about versions.
+//! today's shape first (`upgrade_…`), so nothing else knows about versions. mappings.json's own
+//! grouping is in `groups`.
+use super::groups::Groups;
 use super::place::{Rows, at};
 use super::*;
 use crate::actions::Action;
 use crate::feedback;
-use crate::mappings::{Dictation, Host, Input, Installer, Mapping, MouseStick, StickMode};
+use crate::mappings::{Context, Dictation, Host, Input, Installer, Mapping, MouseStick, StickMode};
 use crate::status::{self, BUSY, DevicePatterns, Rgb, RgbDevice, RgbSet, Spoken};
 use serde::de::{DeserializeOwned, Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -13,11 +15,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 type Object = Map<String, Value>;
 
 /// An error about one field.
-fn field(name: &str, what: impl std::fmt::Display) -> Box<dyn std::error::Error> {
+pub(super) fn field(name: &str, what: impl std::fmt::Display) -> Box<dyn std::error::Error> {
     format!("field `{name}`: {what}").into()
 }
 /// Run a check whose error is about this field, or one it names in it ("" for the whole file).
-fn check<T>(name: &str, result: Result<T>) -> Result<T> {
+pub(super) fn check<T>(name: &str, result: Result<T>) -> Result<T> {
     result.map_err(|e| Rows::default().named(at(name)(e)))
 }
 /// Read a typed value; `at` is where it is in the file ("" for the whole file).
@@ -404,8 +406,7 @@ impl Settings {
     }
 }
 
-// ---- devices.json: MIDI and button devices, idle settings, the Xbox programs' names and
-// mouse sticks, sound combos and stick tuning.
+// ---- devices.json: MIDI and button devices, sound combos and stick tuning.
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -417,14 +418,59 @@ pub(super) struct Devices {
     midi_active: Option<String>,
     #[serde(with = "levels")]
     hard_press: Vec<(String, u8)>,
+    xbox_startup_program: u64,
+    sound_combos: Vec<crate::sound::Combo>,
+    tuning: mappings::Tuning,
+}
+/// What devices.json held of the programs before v15; mappings.json v25 has it.
+#[derive(Deserialize, Serialize)]
+struct OldPrograms {
+    /// Program 1's.
     idle: feedback::Settings,
     /// Programs 2–8's idle settings, by "1" to "7".
     program_idle: std::collections::BTreeMap<String, feedback::Settings>,
-    xbox_startup_program: u64,
     xbox_programs: [String; mappings::XBOX_PROGRAMS as usize],
     xbox_mouse: [MouseStick; mappings::XBOX_PROGRAMS as usize],
-    sound_combos: Vec<crate::sound::Combo>,
-    tuning: mappings::Tuning,
+}
+impl OldPrograms {
+    /// Take them out of an older file's object.
+    fn take(map: &mut Object) -> Result<Self> {
+        let own = ["idle", "program_idle", "xbox_programs", "xbox_mouse"];
+        let own = (own.into_iter())
+            .filter_map(|key| Some((key.to_owned(), map.shift_remove(key)?)))
+            .collect::<Object>();
+        read(&own.into(), "")
+    }
+    fn apply(mut self, config: &mut Config, old: &Rows) -> Result<()> {
+        config.idle = check("idle", self.idle.validate())?;
+        config.program_idle.clear();
+        for context in 1..8u8 {
+            let name = format!("program_idle.{context}");
+            let settings = (self.program_idle.remove(&context.to_string()))
+                .ok_or_else(|| field(&name, "missing"))?;
+            check(&name, config.set_idle(Context::akai(context), settings))?;
+        }
+        if let Some(key) = self.program_idle.keys().next() {
+            return Err(field(&format!("program_idle.{key}"), "unknown field"));
+        }
+        check(
+            "xbox_programs",
+            mappings::validate_xbox_names(&self.xbox_programs),
+        )?;
+        mice_fit(config, self.xbox_mouse).map_err(|e| old.named(e))?;
+        config.xbox_names = self.xbox_programs;
+        config.xbox_mouse = self.xbox_mouse;
+        Ok(())
+    }
+}
+/// Each Xbox program's mouse stick fits the tuning.
+fn mice_fit(config: &Config, mice: [MouseStick; mappings::XBOX_PROGRAMS as usize]) -> Result<()> {
+    for (i, mouse) in mice.into_iter().enumerate() {
+        let mut each = config.tuning.clone();
+        each.mouse = mouse;
+        mappings::validate_tuning_in(each, i)?;
+    }
+    Ok(())
 }
 /// What an older devices file calls the fields `upgrade_devices` makes of its own.
 fn old_names(version: u64) -> Rows {
@@ -509,18 +555,12 @@ impl Devices {
             button_devices: config.button_devices.clone(),
             midi_active: config.midi_active.clone(),
             hard_press: config.hard_levels.clone(),
-            idle: config.idle,
-            program_idle: (1..8)
-                .map(|c: u8| (c.to_string(), config.idle_for(mappings::Context::akai(c))))
-                .collect(),
             xbox_startup_program: config.xbox_startup_program.into(),
-            xbox_programs: config.xbox_names.clone(),
-            xbox_mouse: config.xbox_mouse,
             sound_combos: config.sound_combos.clone(),
             tuning: config.tuning.clone(),
         }
     }
-    fn apply(mut self, config: &mut Config, version: u64) -> Result<()> {
+    fn apply(self, programs: Option<OldPrograms>, config: &mut Config, version: u64) -> Result<()> {
         let old = old_names(version);
         check(
             "button_devices",
@@ -530,29 +570,9 @@ impl Devices {
             "",
             mappings::validate_devices(&self.midi_devices, self.midi_active.as_ref()),
         )?;
-        config.idle = check("idle", self.idle.validate())?;
-        config.program_idle.clear();
-        for context in 1..8u8 {
-            let name = format!("program_idle.{context}");
-            let settings = (self.program_idle.remove(&context.to_string()))
-                .ok_or_else(|| field(&name, "missing"))?;
-            // A program whose idle changes nothing follows the original idle.
-            if check(&name, settings.validate())?.enabled() {
-                config.program_idle.insert(context, settings);
-            }
-        }
-        if let Some(key) = self.program_idle.keys().next() {
-            return Err(field(&format!("program_idle.{key}"), "unknown field"));
-        }
-        check(
-            "xbox_programs",
-            mappings::validate_xbox_names(&self.xbox_programs),
-        )?;
         config.tuning = (self.tuning.validate()).map_err(|e| old.named(at("tuning")(e)))?;
-        for (i, mouse) in self.xbox_mouse.into_iter().enumerate() {
-            let mut each = config.tuning.clone();
-            each.mouse = mouse;
-            mappings::validate_tuning_in(each, i).map_err(|e| old.named(e))?;
+        if let Some(programs) = programs {
+            programs.apply(config, &old)?;
         }
         for (i, combo) in self.sound_combos.iter().enumerate() {
             check(&format!("sound_combos[{i}]"), combo.validate())?;
@@ -561,8 +581,6 @@ impl Devices {
         config.button_devices = self.button_devices;
         config.midi_active = self.midi_active;
         config.hard_levels = self.hard_press;
-        config.xbox_names = self.xbox_programs;
-        config.xbox_mouse = self.xbox_mouse;
         config.sound_combos = self.sound_combos;
         config.xbox_startup_program = u8::try_from(self.xbox_startup_program)
             .ok()
@@ -579,7 +597,7 @@ impl Devices {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Row {
-    context: mappings::Context,
+    context: Context,
     label: String,
     input: Input,
     message: crate::Message,
@@ -711,15 +729,14 @@ fn newer_than(m: &Mapping, version: u64) -> Option<(u64, &'static str, &'static 
             22,
             "channel",
             "a key on your keyboard",
-            m.context == mappings::Context::Buttons
-                && control.channel > crate::button_devices::KEYBOARD,
+            m.context == Context::Buttons && control.channel > crate::button_devices::KEYBOARD,
         ),
     ]
     .into_iter()
     .find(|(since, _, _, used)| *used && version < *since)
     .map(|(since, name, what, _)| (since, name, what))
 }
-fn rows(mappings: &[Mapping]) -> Result<Vec<Value>> {
+pub(super) fn rows(mappings: &[Mapping]) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     for m in mappings {
         let other = |direction| {
@@ -745,12 +762,7 @@ fn rows(mappings: &[Mapping]) -> Result<Vec<Value>> {
     }
     Ok(rows)
 }
-fn mappings_of(
-    list: Vec<Value>,
-    at: &str,
-    midi_devices: &[String],
-    version: u64,
-) -> Result<Vec<(String, Mapping)>> {
+fn mappings_of(list: Vec<FileRow>, midi_devices: &[String], version: u64) -> Result<Vec<Placed>> {
     let one = |value: &Value, at: &str| -> Result<Mapping> {
         if version < 21 && value.get("saved_at_ms").is_some() {
             return Err(field(&format!("{at}.saved_at_ms"), "unknown field"));
@@ -778,8 +790,8 @@ fn mappings_of(
         }
     };
     let mut out = Vec::new();
-    for (i, mut row) in list.into_iter().enumerate() {
-        let at = format!("{at}[{i}]");
+    for file_row in list {
+        let (at, mut row) = (file_row.place, file_row.value);
         let hard = match row.as_object_mut() {
             Some(map) if version >= 3 => map.shift_remove("hard"),
             _ => None,
@@ -803,12 +815,44 @@ fn mappings_of(
                 return Err(field(&format!("{at}.hard"), what));
             }
         }
-        out.extend(soft.map(|m| (at.clone(), m)));
-        out.extend(hard.map(|m| (format!("{at}.hard"), m)));
+        let hard = hard.map(|m| (format!("{at}.hard"), m));
+        for (place, mapping) in soft.map(|m| (at, m)).into_iter().chain(hard) {
+            out.push(Placed {
+                place,
+                context: file_row.context.clone(),
+                mapping,
+            });
+        }
     }
     Ok(out)
 }
 
+/// A mapping as the file holds it.
+pub(super) struct FileRow {
+    pub(super) place: String,
+    /// The field that gives it its context.
+    pub(super) context: String,
+    pub(super) value: Value,
+}
+/// The mapping a [`FileRow`] is, or its hard press.
+struct Placed {
+    place: String,
+    context: String,
+    mapping: Mapping,
+}
+pub(super) fn in_list(list: Vec<Value>, at: &str) -> impl Iterator<Item = FileRow> {
+    (list.into_iter().enumerate()).map(move |(i, value)| {
+        let place = format!("{at}[{i}]");
+        FileRow {
+            context: format!("{place}.context"),
+            place,
+            value,
+        }
+    })
+}
+
+/// The rest of the file, and the mappings as files before v25 held them: one list, each with
+/// its context.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Mappings {
@@ -867,13 +911,13 @@ impl Mappings {
         Ok(Self {
             version: MAPPINGS_VERSION,
             vars: variables(&config.vars),
-            mappings: rows(&config.mappings)?,
+            mappings: Vec::new(),
             profiles: (config.profiles.iter())
                 .map(|p| {
                     Ok(Profile {
                         name: p.name.clone(),
                         apps: p.apps.clone(),
-                        mappings: rows(&p.mappings)?,
+                        mappings: Vec::new(),
                     })
                 })
                 .collect::<Result<_>>()?,
@@ -900,30 +944,71 @@ impl Mappings {
                 .collect(),
         })
     }
-    fn apply(self, config: &mut Config, version: u64) -> Result<Rows> {
+    /// The file as v25 has it: [`Groups`] where the mappings were.
+    pub(super) fn grouped(config: &Config) -> Result<Object> {
+        let mut groups = Groups::of(config)?;
+        let mut overrides = std::mem::take(&mut groups.overrides).into_iter();
+        let mut file = Object::new();
+        let Value::Object(flat) = serde_json::to_value(Self::of(config)?)? else {
+            return Err("mappings.json isn't an object".into());
+        };
+        for (key, mut value) in flat {
+            match key.as_str() {
+                "mappings" => {
+                    if let Value::Object(groups) = serde_json::to_value(&groups)? {
+                        file.extend(groups);
+                    }
+                    continue;
+                }
+                "profiles" => {
+                    for profile in value.as_array_mut().into_iter().flatten() {
+                        let profile = profile.as_object_mut().ok_or("a profile is an object")?;
+                        profile.shift_remove("mappings");
+                        profile.insert("overrides".into(), json!(overrides.next()));
+                    }
+                }
+                _ => {}
+            }
+            file.insert(key, value);
+        }
+        Ok(file)
+    }
+    fn apply(self, groups: Option<Groups>, config: &mut Config, version: u64) -> Result<Rows> {
         use crate::actions::Step;
         let mut places = Rows::default();
-        let mut placed = |at: &str, list: Vec<(String, Mapping)>| {
+        let (list, mut overrides) = match groups {
+            Some(groups) => {
+                let taken = groups.apply(config, &mut places)?;
+                mice_fit(config, config.xbox_mouse).map_err(|e| places.named(e))?;
+                taken
+            }
+            None => (in_list(self.mappings, "mappings").collect(), Vec::new()),
+        };
+        overrides.resize_with(self.profiles.len(), Vec::new);
+        let mut placed = |at: &str, list: Vec<Placed>| {
             let each = list.into_iter().enumerate();
-            each.map(|(i, (place, mapping))| {
-                places.0.push((format!("{at}[{i}]"), place));
-                mapping
+            each.map(|(i, row)| {
+                let from = format!("{at}[{i}]");
+                places.0.push((format!("{from}.context"), row.context));
+                places.0.push((from, row.place));
+                row.mapping
             })
             .collect::<Vec<_>>()
         };
         let vars = pairs(self.vars);
         check("vars", mappings::validate_variables(&vars, "user"))?;
         let devices = &config.midi_devices;
-        let mut list = mappings_of(self.mappings, "mappings", devices, version)?;
-        list.sort_by_key(|(_, m)| (m.context, m.control));
+        let mut list = mappings_of(list, devices, version)?;
+        list.sort_by_key(|row| (row.mapping.context, row.mapping.control));
         let list = placed("mappings", list);
         let mut profiles = Vec::new();
-        for (i, p) in self.profiles.into_iter().enumerate() {
+        for (i, (p, own)) in self.profiles.into_iter().zip(overrides).enumerate() {
             let at = format!("profiles[{i}].mappings");
+            let list = in_list(p.mappings, &at).chain(own).collect();
             profiles.push(mappings::Profile {
                 name: p.name,
                 apps: p.apps,
-                mappings: placed(&at, mappings_of(p.mappings, &at, devices, version)?),
+                mappings: placed(&at, mappings_of(list, devices, version)?),
             });
         }
         (mappings::validate_profiles(&profiles)).map_err(|e| places.named(at("profiles")(e)))?;
@@ -1314,13 +1399,20 @@ fn current<T: DeserializeOwned + Serialize>(
     newest: u64,
     upgrade: fn(&mut Object, u64) -> Result<()>,
 ) -> Result<(T, u64)> {
+    let (map, version) = upgraded(value, newest, upgrade)?;
+    Ok((read(&map.into_owned().into(), "")?, version))
+}
+fn upgraded(
+    value: &Value,
+    newest: u64,
+    upgrade: fn(&mut Object, u64) -> Result<()>,
+) -> Result<(std::borrow::Cow<'_, Object>, u64)> {
     let (map, version) = versioned(value, newest)?;
-    if version == newest {
-        return Ok((read(value, "")?, version));
+    let mut map = std::borrow::Cow::Borrowed(map);
+    if version < newest {
+        upgrade(map.to_mut(), version)?;
     }
-    let mut map = map.clone();
-    upgrade(&mut map, version)?;
-    Ok((read(&map.into(), "")?, version))
+    Ok((map, version))
 }
 pub(super) fn lights(value: &Value) -> Result<Lights> {
     (current::<LightsFile>(value, LIGHTS_VERSION, upgrade_lights)?.0).lights()
@@ -1334,12 +1426,19 @@ pub(super) fn apply(file: &str, value: &Value, config: &mut Config) -> Result<Ro
             Settings::apply(settings, config, version)
         }
         "devices.json" => {
-            let (devices, version) = current(value, DEVICES_VERSION, upgrade_devices)?;
-            Devices::apply(devices, config, version)
+            let (map, version) = upgraded(value, DEVICES_VERSION, upgrade_devices)?;
+            let mut map = map.into_owned();
+            let programs = (version < 15).then(|| OldPrograms::take(&mut map));
+            let programs = programs.transpose()?;
+            Devices::apply(read(&map.into(), "")?, programs, config, version)
         }
         "mappings.json" => {
-            let (mappings, version) = current(value, MAPPINGS_VERSION, upgrade_mappings)?;
-            return Mappings::apply(mappings, config, version);
+            let (map, version) = upgraded(value, MAPPINGS_VERSION, upgrade_mappings)?;
+            let mut map = map.into_owned();
+            let groups = (version >= 25)
+                .then(|| Groups::take(&mut map))
+                .transpose()?;
+            return Mappings::apply(read(&map.into(), "")?, groups, config, version);
         }
         "agents.json" => Agents::apply(current(value, AGENTS_VERSION, upgrade_agents)?.0, config),
         "lights.json" => {

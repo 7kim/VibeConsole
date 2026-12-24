@@ -99,8 +99,9 @@ impl Rows {
     /// what doesn't fit.
     pub(super) fn named_in(&self, file: &Value, error: Error) -> Error {
         named(&error, |field| {
-            file.get(field.split(['.', '[']).next()?)?;
-            Some(self.place(field))
+            let place = self.place(field);
+            file.get(place.split(['.', '[']).next()?)?;
+            Some(place)
         })
         .into()
     }
