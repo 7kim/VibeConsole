@@ -42,7 +42,7 @@ impl Terminal {
     }
     pub(super) fn show_rgb_at(&mut self, now: Instant) {
         if (self.lights).show_rgb_at(now, &scene!(self), &mut self.notice) {
-            self.refresh_speaker_problem();
+            self.pages.refresh_speaker_problem(&self.lights);
         }
     }
 }

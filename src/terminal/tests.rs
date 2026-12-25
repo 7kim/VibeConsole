@@ -8028,7 +8028,7 @@ fn controller_map_labels_marks_places_and_profile_chip() {
     mappings::save_config(&path, &config).unwrap();
     ui.run_mappings = ui.context_mappings(&config.mappings);
     ui.read_view(Some(config.clone()));
-    let rows = ui.map_rows(&config, 120);
+    let rows = ui.controls().map_rows(&config, &ui.pages, 120);
     assert_eq!(rows[0], "── Akai MPK mini 3 · Bank A");
     assert!(
         rows[1].starts_with(" Pad 5 Toggle default output"),
@@ -8040,16 +8040,16 @@ fn controller_map_labels_marks_places_and_profile_chip() {
         "{rows:?}"
     );
     ui.pressed = Some((mute, Instant::now()));
-    assert!(ui.map_rows(&config, 120)[1].starts_with("◆Pad 5"));
+    assert!(ui.controls().map_rows(&config, &ui.pages, 120)[1].starts_with("◆Pad 5"));
     ui.pages.map_bank_b = true;
-    let bank_b = ui.map_rows(&config, 120);
+    let bank_b = ui.controls().map_rows(&config, &ui.pages, 120);
     assert!(
         bank_b[2].starts_with(" Pad 1 Down"),
         "Bank B's labels: {}",
         bank_b[2]
     );
     let xbox = |ui: &Terminal| {
-        let rows = ui.map_rows(&config, 120);
+        let rows = ui.controls().map_rows(&config, &ui.pages, 120);
         let at = rows.iter().position(|r| r.starts_with("── Xbox")).unwrap();
         rows[at + 1..].to_vec()
     };
@@ -8097,7 +8097,7 @@ fn controller_map_names_a_layer_buttons_layer() {
     ui.read_view(Some(config.clone()));
     for layer in 1..=3 {
         ui.pages.map_layer = layer;
-        let rows = ui.map_rows(&config, 120);
+        let rows = ui.controls().map_rows(&config, &ui.pages, 120);
         let grid = &rows[rows.iter().position(|r| r.starts_with("── Xbox")).unwrap()..];
         let cell = |name: &str| {
             let row = grid
@@ -8296,11 +8296,14 @@ fn system_counts_definite_flow_shortcut_clashes_and_only_shows_the_fix() {
     let settle = |ui: &mut Terminal| {
         ui.read_problems();
         let limit = Instant::now() + Duration::from_secs(3);
-        while ui.clash_probe.is_some() && Instant::now() < limit {
+        while ui.pages.clash_probe.is_some() && Instant::now() < limit {
             ui.tick().unwrap();
             std::thread::yield_now();
         }
-        assert!(ui.clash_probe.is_none(), "the Problems scan did not finish");
+        assert!(
+            ui.pages.clash_probe.is_none(),
+            "the Problems scan did not finish"
+        );
     };
     settle(&mut ui);
     assert_eq!(ui.screen("").tabs[7], format!("8 System !{}", count + 1));
@@ -8319,7 +8322,7 @@ fn system_counts_definite_flow_shortcut_clashes_and_only_shows_the_fix() {
     ui.menu = index;
     ui.at_menu = true;
     // Problems re-reads itself every 500 ms: not among what the keys ran, however slow this is.
-    ui.problems_at = Some(ui.status_at);
+    ui.pages.problems_at = Some(ui.status_at);
     ui.script = Some(Play {
         steps: VecDeque::from([
             Step::Key(Key::Enter),
@@ -8400,7 +8403,7 @@ fn doctor_problems_show_in_system_and_fix_through_the_runner() {
     let (dir, mut ui, _ran, _) = configure_session("problems");
     ui.status_at = Instant::now() + Duration::from_secs(3600);
     ui.pages.problems = found;
-    ui.problems_at = Some(Instant::now());
+    ui.pages.problems_at = Some(Instant::now());
     assert_eq!(ui.screen("").tabs[7], "8 System !2");
     ui.script = Some(Play {
         steps: VecDeque::from([Step::Key(Key::Down), Step::Key(Key::Enter)]),
@@ -20303,7 +20306,7 @@ fn xbox_status_lines_show_and_follow_the_layer() {
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     ui.actions = crate::actions::Dispatcher::with(|_, _, _| Ok("started".into()));
     ui.refresh_xbox_status();
-    let lines = ui.status_lines();
+    let lines = ui.controls().status_lines();
     assert_eq!(lines.len(), 1, "layer 1 only: {lines:?}");
     // v7.7 ticket 151: control, what it does and the state, in plain words.
     assert!(
@@ -20312,7 +20315,7 @@ fn xbox_status_lines_show_and_follow_the_layer() {
     );
     ui.act(x, true).unwrap();
     assert_eq!(
-        ui.status_lines(),
+        ui.controls().status_lines(),
         ["◆ Xbox X · Run `build` in /tmp (tmux window w) · sent  ← pressed"],
         "the pressed line is lit"
     );
@@ -20320,7 +20323,7 @@ fn xbox_status_lines_show_and_follow_the_layer() {
         .pressed
         .map(|(c, at)| (c, at - Duration::from_millis(1100)));
     assert!(
-        ui.status_lines()[0].starts_with("  Xbox X"),
+        ui.controls().status_lines()[0].starts_with("  Xbox X"),
         "after a second it isn't"
     );
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -20334,11 +20337,11 @@ fn xbox_status_lines_show_and_follow_the_layer() {
     }
     assert_eq!(ui.phases[&x], Phase::Done);
     ui.set_layer(2).unwrap(); // LB held
-    let lines = ui.status_lines();
+    let lines = ui.controls().status_lines();
     assert_eq!(lines.len(), 1, "layer 2 only: {lines:?}");
     assert!(lines[0].starts_with("  Xbox B · "), "{lines:?}");
     ui.set_layer(1).unwrap();
-    assert!(ui.status_lines()[0].starts_with("  Xbox X · "));
+    assert!(ui.controls().status_lines()[0].starts_with("  Xbox X · "));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -22127,7 +22130,7 @@ fn status_feedback_follows_sent_running_stopped_and_failed() {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(ui.phases[&on], if ok { Phase::Done } else { Phase::Failed });
-        let lines = ui.status_lines();
+        let lines = ui.controls().status_lines();
         assert_eq!(lines.len(), 1);
         assert!(
             lines[0].contains(if ok { "" } else { "failed" }),
@@ -22170,7 +22173,7 @@ fn a_layer_change_shows_checking_then_its_own_actions_state() {
         }
     });
     let row = |ui: &Terminal| {
-        let lines = ui.status_lines();
+        let lines = ui.controls().status_lines();
         assert_eq!(lines.len(), 1, "{lines:?}");
         lines[0].clone()
     };
@@ -34864,7 +34867,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 22388;
+    const TERMINAL_LINES: usize = 21831;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`. v9 ticket 21 counts T3 too, ticket 22 Rex
     /// (six more: starting, state, going to it, a knob's line, the default, its rows).

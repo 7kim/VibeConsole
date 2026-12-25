@@ -5,6 +5,8 @@
 use crate::{Result, mappings, runtime};
 use std::fs;
 use std::path::{Path, PathBuf};
+use vibeconsole_core::skills::{aside, deleted_name, folder, valid_name};
+pub use vibeconsole_core::skills::{deleted, mine};
 use vibeconsole_core::system::files;
 use vibeconsole_core::{Stage, staged as stage};
 
@@ -355,13 +357,6 @@ impl Skill {
         ))
     }
 }
-fn valid_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && !name.starts_with('-')
-        && !name.ends_with('-')
-        && !name.contains("--")
-        && (name.bytes()).all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
 /// Refuses a new skill's name that isn't one, is VibeConsole's own, or is in one of `places`.
 fn free_name(name: &str, places: &[PathBuf]) -> Result<()> {
     let refuse = |why: String| Err(format!("validation: {why}; nothing saved").into());
@@ -390,23 +385,7 @@ fn free_name(name: &str, places: &[PathBuf]) -> Result<()> {
 fn links(home: &Path, name: &str) -> [PathBuf; 2] {
     runtime::skill_roots(home).map(|root| root.join(name))
 }
-/// Where the skills made with VibeConsole are kept: `skills/` beside the config.
-fn folder(config: &Path) -> Result<PathBuf> {
-    let dir = config.parent().ok_or("configuration directory missing")?;
-    // A link needs a full path.
-    std::path::absolute(dir.join("skills")).map_err(stage(Stage::FileIo))
-}
 
-/// v9 ticket 98: where deleted skills wait to be restored.
-fn aside(config: &Path) -> Result<PathBuf> {
-    Ok(folder(config)?.with_file_name("skills-deleted"))
-}
-/// The skills made with VibeConsole: each name and its description. Never another skill.
-pub fn mine(config: &Path) -> Vec<(String, String)> {
-    let mut all = folder(config).map_or(Vec::new(), |dir| mappings::every_skill_in(&dir));
-    all.retain(|(name, _)| valid_name(name));
-    all
-}
 /// Skill `name`'s SKILL.md.
 pub fn file(config: &Path, name: &str) -> Result<PathBuf> {
     let file = folder(config)?.join(name).join("SKILL.md");
@@ -694,16 +673,6 @@ pub fn delete(config: &Path, home: &Path, name: &str) -> Result<()> {
         undo.rename(&from, &to)?;
         links.iter().try_for_each(|link| undo.unlink(link))
     })
-}
-/// The deleted skills, as they are kept aside (`name`, or `name.2` for a second one).
-pub fn deleted(config: &Path) -> Vec<String> {
-    let all = aside(config).map_or(Vec::new(), |dir| mappings::every_skill_in(&dir));
-    (all.into_iter().map(|(name, _)| name))
-        .filter(|name| valid_name(deleted_name(name)))
-        .collect()
-}
-fn deleted_name(kept: &str) -> &str {
-    kept.split_once('.').map_or(kept, |(name, _)| name)
 }
 /// Puts a deleted skill back under its name, for every agent; gives that name.
 pub fn restore(config: &Path, home: &Path, kept: &str) -> Result<String> {

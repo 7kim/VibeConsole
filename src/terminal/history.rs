@@ -2,31 +2,8 @@
 
 use super::*;
 use vibeconsole_core::config::{Earlier, before, save_renaming};
+use vibeconsole_core::session::gather::{change, last_change};
 
-/// What a save changed: `older` is the setup before it, `newer` the config after it.
-fn change(older: &Earlier, newer: &mappings::Config) -> String {
-    let renamed = (older.renames.iter().rev())
-        .map(|(new, old)| format!("prompt {old} renamed to {new}"))
-        .collect::<Vec<_>>();
-    let summary = mappings::change_summary(&older.config, newer);
-    match older.config.mappings == newer.mappings {
-        _ if renamed.is_empty() => summary,
-        true => renamed.join(", "),
-        false => format!("{}; {summary}", renamed.join(", ")),
-    }
-}
-/// v7.7 ticket 163: the newest history entry against `current`: `14:02 · <what changed>`.
-pub(super) fn last_change(
-    path: &Path,
-    current: &mappings::Config,
-) -> Result<Option<(Earlier, String)>> {
-    let Some((file, secs)) = mappings::history(path).into_iter().next() else {
-        return Ok(None);
-    };
-    let older = before(&file, current).map_err(stage(Stage::FileIo))?;
-    let change = format!("{} · {}", clock(secs), change(&older, current));
-    Ok(Some((older, change)))
-}
 /// Save the setup `next`, its prompt renames included (v9 ticket 130). Presets that couldn't
 /// follow them are named, until Back. False: Esc at a question, nothing saved.
 fn put_back(

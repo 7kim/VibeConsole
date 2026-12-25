@@ -1,23 +1,7 @@
 //! 4 Prompts' pages: the saved prompts, their categories, and Done.
 
 use super::*;
-
-/// Saved prompts beside the configuration, sorted; editor scratch files are hidden.
-/// The saved prompts in `dir`; none while it doesn't exist. A read: it creates nothing (v9
-/// ticket 51: the status refresh reads it, so Dictation health once made `prompts/`).
-pub(super) fn prompt_files(dir: &Path) -> Result<Vec<String>> {
-    let read = match std::fs::read_dir(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        read => read.map_err(stage(Stage::FileIo))?,
-    };
-    let mut files = read
-        .filter_map(|e| e.ok())
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| mappings::simple_name(name) && dir.join(name).is_file())
-        .collect::<Vec<_>>();
-    files.sort();
-    Ok(files)
-}
+use vibeconsole_core::session::gather::done_files;
 
 /// What a prompt name may be: it can't leave the prompts folder (v7.9 ticket 15: nor be
 /// the Done folder's name).
@@ -369,13 +353,6 @@ pub(super) fn category_name_entry(ui: &mut impl Ui, path: &Path, old: Option<&st
 /// v7.9 ticket 15: single-use prompts once sent, in the prompts folder's `done/`, each with
 /// a note in `done/notes/` (agent, time, session id) where the user writes the result.
 pub(super) use vibeconsole_core::config::DONE;
-/// The prompts in Done; none (and no folder made) before the first single-use prompt is sent.
-pub(super) fn done_files(dir: &Path) -> Result<Vec<String>> {
-    match dir.join(DONE).is_dir() {
-        true => prompt_files(&dir.join(DONE)),
-        false => Ok(Vec::new()),
-    }
-}
 /// Prompts › Done: each one can be read, its note opened for the result, or restored as a
 /// normal prompt (refused if that name is taken). VibeConsole never reads the agent's reply.
 pub(super) fn done_menu(ui: &mut impl Ui, dir: &Path) -> Result<()> {

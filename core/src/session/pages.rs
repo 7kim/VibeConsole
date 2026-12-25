@@ -33,6 +33,13 @@ pub struct Pages {
     pub tuning_rows: Vec<String>,
     /// v7.7 ticket 157: doctor's problems with a fix, read on 8 System and every 30 s.
     pub problems: Vec<Problem>,
+    /// When the problems were last read, and Insights.
+    pub problems_at: Option<Instant>,
+    pub insights_at: Option<Instant>,
+    /// The push-to-talk shortcut looked up for clashes, when, and the scan in flight.
+    pub clash_keys: Vec<String>,
+    pub clash_at: Option<Instant>,
+    pub clash_probe: Option<super::gather::ClashProbe>,
     /// v7.7 ticket 158: every VibeConsole skill is in `~/.claude/skills` (read on 3 Agents).
     pub skills_installed: bool,
     /// Install status of each agent on 3 Agents.
@@ -108,6 +115,11 @@ impl Default for Pages {
             prompt_sequence_use_counts: OnceCell::new(),
             tuning_rows: Vec::new(),
             problems: Vec::new(),
+            problems_at: None,
+            insights_at: None,
+            clash_keys: Vec::new(),
+            clash_at: None,
+            clash_probe: None,
             skills_installed: false,
             agents_found: Vec::new(),
             install_plans: Vec::new(),

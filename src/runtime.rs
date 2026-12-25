@@ -8,9 +8,10 @@ use std::{
 };
 pub use vibeconsole_core::system::desktop::EXTENSION_PROBE;
 use vibeconsole_core::system::{desktop, files, service};
-use vibeconsole_core::{Stage, staged as stage, uinput::Access};
+use vibeconsole_core::{Stage, staged as stage};
 
 pub use vibeconsole_core::owner::Owner;
+pub use vibeconsole_core::skills::{SKILLS, skill_roots, skills_installed};
 
 const UNIT: &str = "vibeconsole.service";
 const NO_XBOX_CONTROLLER: &str = "none connected (USB or Bluetooth)";
@@ -96,61 +97,10 @@ fn unit() -> Result<PathBuf> {
     }
     Ok(base.join(service::UNIT_FILE))
 }
-const EXTENSION_UUID: &str = "vibeconsole@vibeconsole.local";
 const EXTENSION_FILES: [(&str, &str); 2] = [
     ("metadata.json", include_str!("../extension/metadata.json")),
     ("extension.js", include_str!("../extension/extension.js")),
 ];
-/// v7.7 ticket 230: the window extension's version installed on disk (its metadata.json);
-/// None when it isn't installed or has no version.
-pub fn installed_extension_version() -> Option<u32> {
-    let text = fs::read_to_string(extension_dir().ok()?.join("metadata.json")).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
-    u32::try_from(json.get("version")?.as_u64()?).ok()
-}
-/// v7.7 ticket 230: doctor's line and System's problem when GNOME Shell runs an older copy
-/// of the window extension than the one installed (it loads the new one only at login).
-/// Equal, or not installed: nothing beyond today's lines. Not answering: unavailable.
-pub fn extension_age(
-    installed: Option<u32>,
-    running: Result<Option<u32>>,
-) -> Option<(String, Option<Problem>)> {
-    let installed = installed?;
-    let running = match running {
-        Ok(running) => running,
-        Err(e) => {
-            return Some((format!("Window extension version: unavailable ({e})"), None));
-        }
-    };
-    if running.is_some_and(|r| r >= installed) {
-        return None;
-    }
-    let which = running.map_or("an older copy without a version".to_owned(), |r| {
-        format!("version {r}")
-    });
-    let line = format!(
-        "Window extension: GNOME Shell runs {which}, older than the installed version {installed}; log out and log in once to load it"
-    );
-    let problem = Problem {
-        stage: "window extension",
-        message: format!(
-            "Window extension: the running copy is older than the installed version {installed}"
-        ),
-        fix: Fix::Show("Log out and log in once to load it.".into()),
-    };
-    Some((line, Some(problem)))
-}
-/// The window-control Shell extension that launcher pads use for minimize/close/restore.
-fn extension_dir() -> Result<PathBuf> {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or(home()?.join(".local/share"));
-    if !base.is_absolute() {
-        return Err("XDG_DATA_HOME must be absolute".into());
-    }
-    Ok(base.join(desktop::EXTENSIONS).join(EXTENSION_UUID))
-}
 /// v7.9 ticket 240: how long past quit's app-server stop at its longest the login service gets
 /// before systemd kills it (37 s + 16 s = `TimeoutStopSec=53`). v9 ticket 92: up to 8 s of it
 /// may go to reopening a Flow that a repair quit.
@@ -502,139 +452,6 @@ pub fn compare_text(rows: &[ModeRow]) -> String {
     text += &format!("\n{n} differences.\n");
     text
 }
-/// v7.7 ticket 158: the VibeConsole skills (the hub, the focused ones, one per Ask), embedded at build time: (path under
-/// `~/.claude/skills`, text). A test keeps this list equal to the repo's `.claude/skills`.
-pub const SKILLS: [(&str, &str); 32] = [
-    // v7.8 ticket 31: adding a new MIDI device or gamepad.
-    (
-        "vibeconsole-add-controller/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-add-controller/SKILL.md"),
-    ),
-    (
-        "vibeconsole-agents/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-agents/SKILL.md"),
-    ),
-    (
-        "vibeconsole-doctor/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-doctor/SKILL.md"),
-    ),
-    (
-        "vibeconsole-hardware-test/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-hardware-test/SKILL.md"),
-    ),
-    (
-        "vibeconsole-lights/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-lights/SKILL.md"),
-    ),
-    (
-        "vibeconsole-profiles/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-profiles/SKILL.md"),
-    ),
-    (
-        "vibeconsole-recipes/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-recipes/SKILL.md"),
-    ),
-    (
-        "vibeconsole-release/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-release/SKILL.md"),
-    ),
-    (
-        "vibeconsole-safety-review/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-safety-review/SKILL.md"),
-    ),
-    (
-        "vibeconsole-why-silent/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-why-silent/SKILL.md"),
-    ),
-    (
-        "vibeconsole/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole/SKILL.md"),
-    ),
-    (
-        "vibeconsole/examples/browser-tabs.profile",
-        include_str!("../.claude/skills/vibeconsole/examples/browser-tabs.profile"),
-    ),
-    (
-        "vibeconsole/examples/editor.profile",
-        include_str!("../.claude/skills/vibeconsole/examples/editor.profile"),
-    ),
-    (
-        "vibeconsole/examples/orca.profile",
-        include_str!("../.claude/skills/vibeconsole/examples/orca.profile"),
-    ),
-    (
-        "vibeconsole/reference/actions.md",
-        include_str!("../.claude/skills/vibeconsole/reference/actions.md"),
-    ),
-    (
-        "vibeconsole/reference/controls.md",
-        include_str!("../.claude/skills/vibeconsole/reference/controls.md"),
-    ),
-    (
-        "vibeconsole/reference/formats.md",
-        include_str!("../.claude/skills/vibeconsole/reference/formats.md"),
-    ),
-    (
-        "vibeconsole/reference/safety-rules.md",
-        include_str!("../.claude/skills/vibeconsole/reference/safety-rules.md"),
-    ), // v7.7 ticket 184: one skill for each Ask.
-    (
-        "vibeconsole-ask-about/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-ask-about/SKILL.md"),
-    ),
-    (
-        "vibeconsole-ask-family/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-ask-family/SKILL.md"),
-    ),
-    (
-        "vibeconsole-ask-improve/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-ask-improve/SKILL.md"),
-    ),
-    (
-        "vibeconsole-ask-map-agents/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-ask-map-agents/SKILL.md"),
-    ),
-    (
-        "vibeconsole-ask-mappings/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-ask-mappings/SKILL.md"),
-    ),
-    (
-        "vibeconsole-ask-preset/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-ask-preset/SKILL.md"),
-    ),
-    (
-        "vibeconsole-ask-profile/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-ask-profile/SKILL.md"),
-    ),
-    (
-        "vibeconsole-ask-prompt/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-ask-prompt/SKILL.md"),
-    ),
-    (
-        "vibeconsole-ask-recommendations/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-ask-recommendations/SKILL.md"),
-    ),
-    (
-        "vibeconsole-ask-report/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-ask-report/SKILL.md"),
-    ),
-    (
-        "vibeconsole-ask-sequence/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-ask-sequence/SKILL.md"),
-    ),
-    (
-        "vibeconsole-ask-setup/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-ask-setup/SKILL.md"),
-    ),
-    (
-        "vibeconsole-ask-setup-agents/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-ask-setup-agents/SKILL.md"),
-    ),
-    (
-        "vibeconsole-create-skill/SKILL.md",
-        include_str!("../.claude/skills/vibeconsole-create-skill/SKILL.md"),
-    ),
-];
 /// v7.7 ticket 158: Install /skills into `home`'s `.claude/skills`: missing files are
 /// written, a file that differs is backed up first (`<file>.bak-vibeconsole-<time>`) and
 /// replaced, an equal one is left; nothing is ever deleted. Each write is atomic. Returns
@@ -707,18 +524,6 @@ pub fn install_skills(home: &Path) -> Result<String> {
         false => format!("{note} Left as they are: {}", refused.join("; ")),
     })
 }
-/// v7.9 ticket 85: Claude Code's skills folder, then the one Codex and Oh My Pi read.
-pub fn skill_roots(home: &Path) -> [PathBuf; 2] {
-    [home.join(".claude/skills"), home.join(".agents/skills")]
-}
-/// v7.7 ticket 158: installed means every skill file is there and equal, in both folders.
-pub fn skills_installed(home: &Path) -> bool {
-    skill_roots(home).iter().all(|root| {
-        SKILLS
-            .iter()
-            .all(|(path, text)| fs::read(root.join(path)).is_ok_and(|old| old == text.as_bytes()))
-    })
-}
 
 /// v7.7 ticket 162: where the user's own status line command is kept once VibeConsole's
 /// wrapper takes `statusLine` over.
@@ -773,91 +578,7 @@ pub fn statusline() -> Result<()> {
 }
 
 pub use vibeconsole_core::session::pages::{Fix, Problem};
-/// v7.7 ticket 157: doctor's problems that have a fix, from what was probed: `/dev/uinput`
-/// (`None` when it opens), the prerequisites on PATH and the window extension answering.
-/// `exe`: this program, which the uinput repair runs as root.
-pub fn problems(
-    uinput: Option<Access>,
-    on_path: impl Fn(&str) -> bool,
-    extension: bool,
-    exe: Option<&str>,
-) -> Vec<Problem> {
-    let mut found = Vec::new();
-    if let Some(access) = uinput {
-        found.push(Problem {
-            stage: "uinput",
-            message: format!("VibeConsole can't send keys: {}", access.explain()),
-            fix: uinput_fix(&access, exe),
-        });
-    }
-    for (program, package) in desktop::PACKAGES {
-        if !on_path(program) {
-            found.push(Problem {
-                stage: "prerequisite",
-                message: format!("{program} missing"),
-                fix: Fix::Show(format!("Install it: sudo dnf install {package}")),
-            });
-        }
-    }
-    if !extension {
-        found.push(Problem {
-            stage: "window extension",
-            message: "Window extension off: launcher pads can't minimize or close windows".into(),
-            fix: Fix::Run {
-                args: desktop::enable_extension(EXTENSION_UUID),
-                ask: format!(
-                    "Turn on the window extension? (gnome-extensions enable {EXTENSION_UUID}; after vibeconsole install it needs one logout and login first)"
-                ),
-            },
-        });
-    }
-    found
-}
-/// wispr-flow ticket 01: the repair that lasts across reboots, saying what it writes; none
-/// where an administrator's setting decides.
-fn uinput_fix(access: &Access, exe: Option<&str>) -> Fix {
-    if let Some(file) = &access.kept {
-        return Fix::Show(format!(
-            "Ask whoever set {} to let the signed-in user open /dev/uinput (TAG+=\"uaccess\" in a udev rule named before 73-seat-late.rules) and to load the uinput module at boot.",
-            file.display()
-        ));
-    }
-    let Some(exe) = exe else {
-        return Fix::Show("Run sudo vibeconsole uinput-access install.".into());
-    };
-    let files = (access.missing().iter())
-        .map(|(file, _)| format!("/{file}"))
-        .collect::<Vec<_>>();
-    let writes = match files.is_empty() {
-        true => "It writes no files".into(),
-        false => format!("It writes {}", files.join(" and ")),
-    };
-    Fix::Run {
-        args: [desktop::AS_ADMIN, exe, "uinput-access", "install"]
-            .map(String::from)
-            .to_vec(),
-        ask: format!(
-            "Repair keyboard access, now and after each reboot? It asks for your password. {writes}, loads the uinput module if needed and gives only the user signed in at this computer access. No groups or other files change; a failed repair is undone."
-        ),
-    }
-}
-/// v7.7 ticket 192: the status lights doctor checks, by their doctor label, each with
-/// whether Status light patterns has it on (the master Status lights switch included).
-pub fn light_switches(
-    status_lights: bool,
-    p: &crate::status::DevicePatterns,
-) -> [(&'static str, bool); 7] {
-    [
-        ("Xbox button light", p.on[1]),
-        ("Keyboard light", p.keyboard_on),
-        ("Keyboard M light", p.keyboard_on && p.keyboard_leds[3]),
-        ("RGB keyboard", p.rgb_devices[0].on),
-        ("Speakers RGB", p.rgb_devices[1].on),
-        ("Mousepad RGB", p.rgb_devices[2].on),
-        ("Mouse light (Logitech G502)", p.rgb_devices[3].on),
-    ]
-    .map(|(label, on)| (label, on && status_lights))
-}
+pub use vibeconsole_core::session::problems::*;
 /// A light's doctor line (what its probe found) with its switch; switched on but
 /// unavailable is also a problem.
 pub fn light_check(
@@ -1045,16 +766,6 @@ pub fn dictation_state(
             false => Fix::Show("8 System › Dictation health says what to do.".into()),
         },
     })
-}
-/// v7.7 ticket 192: a light switched on in Status light patterns that isn't available.
-pub fn light_problem(label: &'static str, message: String) -> Problem {
-    Problem {
-        stage: label,
-        message,
-        fix: Fix::Show(format!(
-            "{label} is switched on in Status light patterns but isn't available. Fix the cause above, or switch it off there."
-        )),
-    }
 }
 /// v9 ticket 28: whether this session names a desktop other than GNOME: the window extension is
 /// GNOME Shell's, so turning it on is no repair there.

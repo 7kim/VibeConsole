@@ -255,9 +255,8 @@ impl Terminal {
     /// What `control` does in a run, on Xbox layer `layer`.
     fn answer_of(&self, config: &Config, control: Control, layer: u8) -> Option<Mapping> {
         match control.message {
-            crate::Message::Button => {
-                (self.xbox_layer_in(config, layer).into_iter()).find(|m| m.control == control)
-            }
+            crate::Message::Button => (self.controls().xbox_layer_in(config, layer).into_iter())
+                .find(|m| m.control == control),
             crate::Message::Key(_) => (config.mappings.iter())
                 .find(|m| m.context == mappings::Context::Buttons && m.control == control)
                 .cloned(),
@@ -402,7 +401,7 @@ impl Terminal {
             ));
         }
         if base.message == crate::Message::Button && combo_buttons(base).is_none() {
-            let combos = (self.xbox_layer_in(config, press.layer).iter())
+            let combos = (self.controls().xbox_layer_in(config, press.layer).iter())
                 .filter(|m| combo_buttons(m.control).is_some_and(|b| b.contains(&base)))
                 .map(|m| format!("{} does {}", m.control.label(), m.action_label()))
                 .collect::<Vec<_>>();

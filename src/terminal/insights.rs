@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::actions::Action;
-use crate::usage::{Day, RANGES, all_time, flush, load, today, word};
+use crate::usage::{Day, RANGES, flush, today, word};
 
 /// A knob's steps this close together are one turn.
 const TURN: Duration = Duration::from_secs(1);
@@ -90,23 +90,10 @@ impl Terminal {
             Err(error) => self.notice = format!("usage: {error}; counts kept for the next try"),
         }
     }
-    /// Insights' panes from the last 40 weeks of day files, or more for its range.
     pub(super) fn read_insights(&mut self) {
-        self.insights_at = Some(Instant::now());
-        let Some(dir) = self.usage_dir.clone() else {
-            return;
-        };
-        let today = today();
-        let range = match RANGES[self.pages.insights_range].1 {
-            0 => all_time(&dir, today),
-            days => days,
-        };
-        let (days, notices) = load(&dir, today, range.max(280));
-        if let Some(notice) = notices.first() {
-            self.notice = notice.clone();
+        if let Some(notice) = self.pages.read_insights(self.usage_dir.as_deref()) {
+            self.notice = notice;
         }
-        (self.pages.insights, self.pages.fired) =
-            insights(&days, today, range, self.pages.insights_range);
     }
     /// Enter on Insights' range row, or on a family: everything that fired in it.
     pub(super) fn open_insights(&mut self, family: Option<usize>) -> Result<()> {

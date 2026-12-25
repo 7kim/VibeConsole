@@ -6,6 +6,7 @@ mod dictation;
 mod history;
 mod insights;
 mod needs_me;
+mod page_data;
 mod passwords;
 mod practice;
 mod projects;
@@ -44,7 +45,6 @@ use prompts::*;
 use refresh::Refresh;
 use report::{Ran, ask_report};
 use speaker::Speaker;
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -58,11 +58,17 @@ use vibeconsole_core::session::agents::*;
 use vibeconsole_core::session::changes::{
     PromptMove, Switch, pick_theme, place_prompt, set_star, switch,
 };
+use vibeconsole_core::session::controls::*;
 use vibeconsole_core::session::families::*;
 use vibeconsole_core::session::features::Feature;
+use vibeconsole_core::session::gather::{
+    ORCA_NO_ANSWER, OrcaWorkspaceProbe, agent_install_status, installer_missing, orca_folder_check,
+    orca_workspace_answer, orca_workspace_args, prompt_files,
+};
 use vibeconsole_core::session::lights::Lights;
 use vibeconsole_core::session::pages::*;
 use vibeconsole_core::session::pause::{Opener, PauseCause};
+use vibeconsole_core::session::problems::flow_shortcut_advice;
 use vibeconsole_core::session::run_mode::{ModeCause, Modes, Page, Released, RunMode};
 use vibeconsole_core::system::clock::local;
 use vibeconsole_core::system::desktop::{AS_ADMIN, SETTINGS, SPEAK, on_bus};
@@ -288,8 +294,6 @@ struct Speed {
 const LINK_TEST: Duration = Duration::from_secs(3);
 const KNOB_WAITS: &str = "ready: turn one knob; the 3 s start with its first report";
 const AKAI_PRESSES: usize = 10;
-
-type OrcaWorkspaceProbe = Box<dyn FnOnce() -> Option<bool> + Send>;
 
 /// Drawing and reading keys: what most menus need.
 /// Split out of `Ui`, like `Devices` and `Host` (see `Ui` below).
@@ -557,7 +561,7 @@ trait Host {
     /// found there is run). v7.7 ticket 169: and the working folder (its `.claude/skills`).
     fn lookup_env(&self) -> (String, Option<PathBuf>, Option<PathBuf>) {
         (
-            std::env::var("PATH").unwrap_or_default(),
+            path_var(),
             std::env::var_os("HOME").map(PathBuf::from),
             std::env::current_dir().ok(),
         )
@@ -735,10 +739,6 @@ enum VoicePhase {
     Released,
 }
 
-/// v9 ticket 05: whether a status pad's action runs: `Ok(None)` can't be known, `Err` the
-/// probe failed, and why.
-type Sample = std::result::Result<Option<bool>, String>;
-type ClashProbe = (Vec<String>, std::sync::mpsc::Receiver<Vec<String>>);
 struct StatusProbe {
     /// Each with the action it was taken for: a layer change may have given the control another.
     mappings: BTreeMap<Control, (crate::actions::Action, Sample)>,
@@ -941,10 +941,6 @@ struct Terminal {
     hint_line: [String; 2],
     /// v7.9 ticket 52: the config's save count the hints were last built at.
     seen_saves: u64,
-    problems_at: Option<Instant>,
-    clash_keys: Vec<String>,
-    clash_at: Option<Instant>,
-    clash_probe: Option<ClashProbe>,
     lookup_path: Option<String>,
     #[cfg(test)]
     lookup_home: Option<PathBuf>,
@@ -958,7 +954,6 @@ struct Terminal {
     usage_at: Instant,
     /// v9 ticket 18: the last knob step counted.
     turned: Option<(Control, Instant)>,
-    insights_at: Option<Instant>,
     status_at: Instant,
     controller: Option<crate::feedback::Controller>,
     resolver: Option<crate::feedback::Resolver>,
@@ -1142,13 +1137,6 @@ impl Terminal {
         }
     }
 
-    fn name(&self, control: Control) -> String {
-        let program = self.program();
-        match self.run_mappings.iter().find(|m| m.control == control) {
-            Some(mapping) => mapping.name(program.as_ref()),
-            None => mappings::control_name(control, None, self.context, program.as_ref()),
-        }
-    }
     /// v7.9 ticket 93: an Akai control's name in the hints: its place in the verified
     /// program, else the label saved with its assignment ("Bank A Pad 2"), never the raw note
     /// with why it is unverified. Display only.
@@ -1456,7 +1444,7 @@ impl Terminal {
             }
         }
         let (width, height) = screen.live_size(size.0, size.1);
-        live.extend(self.status_lines());
+        live.extend(self.controls().status_lines());
         live.extend(self.toggle_preview(width, height.saturating_sub(live.len())));
         screen.live = live;
         screen
@@ -2256,10 +2244,6 @@ impl Terminal {
             xbox_seen: false,
             hint_line: Default::default(),
             seen_saves: 0,
-            problems_at: None,
-            clash_keys: Vec::new(),
-            clash_at: None,
-            clash_probe: None,
             lookup_path: None,
             #[cfg(test)]
             lookup_home: None,
@@ -2275,7 +2259,6 @@ impl Terminal {
             usage_pending: crate::usage::Day::default(),
             usage_at: Instant::now(),
             turned: None,
-            insights_at: None,
             status_at: Instant::now(),
             controller: None,
             resolver: None,
@@ -2390,7 +2373,7 @@ impl Terminal {
                             }
                         }
                         if !self.at_menu || self.tab != 7 {
-                            self.refresh_speaker_problem();
+                            self.pages.refresh_speaker_problem(&self.lights);
                         }
                     }
                 }
@@ -2401,6 +2384,7 @@ impl Terminal {
         }
         self.refresh_xbox_status();
         let pads = self
+            .controls()
             .status_mappings()
             .map(|m| (m.control, m.action.clone()))
             .collect::<Vec<_>>();
@@ -2454,45 +2438,12 @@ impl Terminal {
         });
         self.probe = Some(receiver);
     }
-    /// Status pads: the open program's, then the Xbox buttons' on the current layer (v7
-    /// ticket 54). A command an Xbox button started keeps its line if the controller goes.
-    fn status_mappings(&self) -> impl Iterator<Item = &Mapping> {
-        self.run_mappings
-            .iter()
-            .chain(&self.xbox_status)
-            .filter(|m| m.status)
-    }
-    /// v9 ticket 05: the last sample of `m`'s own action; None until one lands.
-    fn sample(&self, m: &Mapping) -> Option<&Sample> {
-        (self.probed.get(&m.control))
-            .filter(|(action, _)| *action == m.action)
-            .map(|(_, sample)| sample)
-    }
     fn refresh_xbox_status(&mut self) {
         let layout = self.xbox_layout().unwrap_or_default();
         if let Some(pad) = &mut self.gamepad {
             pad.set_hard_triggers(&layout);
         }
         self.xbox_status = layout.into_iter().filter(|m| m.status).collect();
-    }
-    /// v7.7 ticket 151: `<control> · <what it does> · <state>` per status pad, in plain
-    /// words; the one pressed in the last second starts `◆ ` and ends `← pressed`.
-    fn status_lines(&self) -> Vec<String> {
-        let now = Instant::now();
-        self.status_mappings()
-            .map(|m| {
-                let word = status_word(self.phases.get(&m.control).copied(), self.sample(m));
-                let line = format!("{} · {} · {word}", self.name(m.control), m.action_label());
-                let lit = self.pressed.is_some_and(|(control, at)| {
-                    control == m.control && now.duration_since(at) < Duration::from_secs(1)
-                });
-                if lit {
-                    format!("◆ {line}  ← pressed")
-                } else {
-                    format!("  {line}")
-                }
-            })
-            .collect()
     }
     /// v7.7 ticket 151: every agent and outside session, most urgent first: needs input,
     /// decision, working, idle, finished (stable within a state).
@@ -2688,183 +2639,6 @@ impl Terminal {
         self.actions.submit_own(ensure)?; // v7.9 ticket 156: no pad's
         self.notice = format!("Starting {name} in {host}.");
         Ok(())
-    }
-    fn refresh_speaker_problem(&mut self) {
-        let label = "Speakers RGB";
-        let message = if self.lights.accessories_failed[0] {
-            Some("Speakers RGB: a lighting effect could not be written")
-        } else {
-            self.lights.speakers_unavailable.as_deref()
-        };
-        let existing = self
-            .pages
-            .problems
-            .iter()
-            .position(|problem| problem.stage == label);
-        match (existing, message.filter(|_| self.lights.speakers_on())) {
-            (Some(index), Some(message)) => {
-                if self.pages.problems[index].message != message {
-                    self.pages.problems[index].message = message.into();
-                }
-            }
-            (Some(index), None) => {
-                self.pages.problems.remove(index);
-            }
-            (None, Some(message)) => {
-                self.pages
-                    .problems
-                    .push(crate::runtime::light_problem(label, message.into()));
-            }
-            (None, None) => {}
-        }
-    }
-    /// v7.7 ticket 157: doctor's problems, probed now (the extension through the runner).
-    fn read_problems(&mut self) {
-        let extension =
-            Host::run(self, &crate::runtime::EXTENSION_PROBE).is_ok_and(|out| out.contains("true"));
-        let exe = std::env::current_exe().ok();
-        let clashes = self
-            .pages
-            .problems
-            .extract_if(.., |p| p.stage == SHORTCUT_CLASH)
-            .collect::<Vec<_>>();
-        self.pages.problems = crate::runtime::problems(
-            vibeconsole_core::uinput::check(Path::new("/")),
-            crate::runtime::on_path,
-            extension || crate::runtime::other_desktop(),
-            exe.as_deref().and_then(Path::to_str),
-        );
-        // v7.7 ticket 192: a light switched on in Status light patterns that this run found
-        // unavailable (no probe here: the mouse's would take half a second). The Xbox button
-        // light and the M light keep no such record; doctor checks those.
-        if let Some(lights) = &self.lights.devices {
-            let mouse = self.lights.mouse.as_ref().is_some_and(|m| m.unavailable());
-            let failed = [
-                self.lights.button_light_failed,
-                self.lights.lock_failed,
-                self.lights.macro_missing,
-                self.lights.rgb_failed,
-                false, // The background speaker probe refreshes its own row.
-                self.lights.accessories_failed[1],
-                mouse,
-            ];
-            for ((label, on), failed) in crate::runtime::light_switches(true, lights)
-                .into_iter()
-                .zip(failed)
-            {
-                if on && failed {
-                    self.pages.problems.push(crate::runtime::light_problem(
-                        label,
-                        format!("{label}: unavailable when this run tried it; vibeconsole doctor says why"),
-                    ));
-                }
-            }
-        }
-        // v7.7 ticket 230: GNOME Shell still runs an older window extension than installed.
-        let running = crate::actions::running_extension_version(|args| {
-            let mut argv = vec![vibeconsole_core::system::desktop::BUS];
-            argv.extend(args.iter().map(String::as_str));
-            Host::run(self, &argv)
-        });
-        let installed = crate::runtime::installed_extension_version();
-        if let Some((_, Some(problem))) = crate::runtime::extension_age(installed, running) {
-            self.pages.problems.push(problem);
-        }
-        // v7.7 ticket 250: this run's Xbox watcher couldn't start: presses show within 50 ms.
-        if let Some(why) = crate::wake::watcher_error() {
-            self.pages.problems.push(crate::runtime::Problem {
-                stage: "Xbox wake",
-                message: crate::wake::line(Err(why.to_owned())),
-                fix: crate::runtime::Fix::Show(
-                    "vibeconsole doctor shows the Xbox controllers line and why".into(),
-                ),
-            });
-        }
-        // v7.7 ticket 242: the login service's note that Flow can't hear its keyboard, from
-        // the file doctor reads; no file, nothing listed.
-        // Another Dictation app selected: no repair to offer (wispr-flow ticket 11).
-        let config = mappings::load_config(&self.path).ok();
-        if let Some(note) = self.dictation.note()
-            && config.as_ref().is_none_or(|c| c.dictation.repairable())
-        {
-            self.pages.problems.push(crate::runtime::Problem {
-                stage: "Wispr Flow",
-                message: note,
-                fix: crate::runtime::Fix::Flow,
-            });
-        }
-        // wispr-flow tickets 03, 08: a saved shortcut Flow can't bind here, or not the one the
-        // desktop approved for it.
-        let keys = config
-            .filter(|c| c.dictation.repairable())
-            .map_or_else(Vec::new, |c| c.flow_shortcut);
-        if !keys.is_empty()
-            && let crate::flow::Verdict::Bad(why, approved) =
-                (self.dictation.desktop_shortcuts()).verdict(&keys)
-        {
-            self.pages.problems.push(crate::runtime::Problem {
-                stage: "Flow shortcut",
-                message: why,
-                fix: crate::runtime::Fix::Show(format!(
-                    "{}\nHold to talk keeps holding the saved one until you change it.",
-                    flow_shortcut_advice(approved.as_deref())
-                )),
-            });
-        }
-        self.refresh_speaker_problem();
-        if keys == self.clash_keys {
-            self.pages.problems.extend(clashes);
-        } else {
-            self.clash_keys = keys;
-            self.clash_at = None;
-        }
-        // System refreshes every status interval while open. Keep GNOME reads off the loop.
-        if !self.clash_keys.is_empty()
-            && self.clash_probe.is_none()
-            && self
-                .clash_at
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
-        {
-            let keys = self.clash_keys.clone();
-            let requested = keys.clone();
-            let scan = self.dictation.clashes;
-            let (sender, receiver) = std::sync::mpsc::channel();
-            std::thread::spawn(move || drop(sender.send(scan(&keys))));
-            self.clash_at = Some(Instant::now());
-            self.clash_probe = Some((requested, receiver));
-        }
-        self.problems_at = Some(Instant::now());
-    }
-    fn take_shortcut_clashes(&mut self) {
-        use std::sync::mpsc::TryRecvError;
-        let Some((requested, probe)) = &self.clash_probe else {
-            return;
-        };
-        let lines = match probe.try_recv() {
-            Ok(lines) => lines,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Vec::new(),
-        };
-        let current = *requested == self.clash_keys
-            && mappings::load_config(&self.path)
-                .is_ok_and(|c| c.dictation.repairable() && c.flow_shortcut == *requested);
-        self.clash_probe = None;
-        if !current {
-            return;
-        }
-        self.pages.problems.retain(|p| p.stage != SHORTCUT_CLASH);
-        self.pages
-            .problems
-            .extend(lines.into_iter().filter_map(|line| {
-                let shown = line.strip_prefix("Problem · ")?;
-                let (message, fix) = shown.rsplit_once("; ")?;
-                message.strip_prefix("Shortcut clash: ")?;
-                Some(crate::runtime::Problem {
-                    stage: SHORTCUT_CLASH,
-                    message: message.into(),
-                    fix: crate::runtime::Fix::Show(fix.into()),
-                })
-            }));
     }
     /// v7.7 ticket 159: what the click at (column, row) lands on in the frame on screen: a
     /// tab in the tab bar, or a row of the tab's panes (the longest row text it shows).
@@ -3063,88 +2837,6 @@ impl Terminal {
         }
         Ok(())
     }
-    /// v7.7 ticket 152: what the tabs list, from `config` (or the file). Xbox tuning's rows
-    /// read the driver and the light rule, so only while 7 Xbox is open.
-    fn read_view(&mut self, config: Option<mappings::Config>) {
-        let Some(config) = config.or_else(|| mappings::load_config(&self.path).ok()) else {
-            return;
-        };
-        if self.tab == 7 {
-            self.read_problems();
-        }
-        self.read_config_view(config);
-    }
-    fn read_config_view(&mut self, config: mappings::Config) {
-        self.pages.my_skills = crate::skills::mine(&self.path);
-        self.pages.deleted_skills = crate::skills::deleted(&self.path).len();
-        if let Ok(dir) = crate::actions::prompts_dir_for(&self.path) {
-            self.pages.prompt_names = prompt_files(&dir).unwrap_or_default();
-            self.pages.done_names = done_files(&dir).unwrap_or_default();
-        } else {
-            self.pages.prompt_names.clear();
-            self.pages.done_names.clear();
-        }
-        if self.tab == 6 {
-            self.pages.tuning_rows = tuning_items(self, &config);
-        }
-        if self.tab == 8
-            && self
-                .insights_at
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(10))
-        {
-            self.read_insights();
-        }
-        if self.tab == 1 {
-            self.pages.undo_row = match last_change(&self.path, &config) {
-                Ok(Some((_, change))) => change,
-                Ok(None) => "nothing to undo yet".into(),
-                Err(error) => error.to_string(),
-            };
-        }
-        if self.tab == 2 || self.tab == 9 {
-            self.pages.skills_installed =
-                home_dir().is_some_and(|h| crate::runtime::skills_installed(&h));
-            let (path_var, home, _) = self.lookup_env();
-            self.pages.agents_found = mappings::AgentKind::ALL
-                .iter()
-                .map(|agent| agent_install_status(&path_var, home.as_deref(), agent.binary()))
-                .collect();
-            let choice = mappings::load_config(&self.path)
-                .map(|c| c.look.agent_installer)
-                .unwrap_or_default();
-            self.pages.install_plans = mappings::AgentKind::ALL
-                .into_iter()
-                .map(|agent| {
-                    mappings::pick_installer(choice, agent, |m| {
-                        installer_missing(&path_var, home.as_deref(), m)
-                    })
-                })
-                .collect();
-            self.pages.installer_tools = ["curl", "bun", "npm", "pnpm", "mise"]
-                .into_iter()
-                .filter(|tool| mappings::executable_on_path(&path_var, tool))
-                .collect();
-            self.pages.reporting = self.reporting_rows();
-        }
-        if self.tab == 2 {
-            let previous = self.pages.orca_check.take();
-            self.pages.orca_check = Some(orca_folder_check(self, previous, &config));
-        } else {
-            self.pages.orca_check = None;
-        }
-        if self.tab == 7 {
-            // v7.7 ticket 179: asked each time, never a saved copy (ticket 21).
-            self.pages.login_on = self.login(crate::runtime::Login::Enabled).ok();
-        }
-        self.pages.agent_cards = config.look.agent_cards;
-        crate::screen::set_theme(&config.look.theme); // v7.7 ticket 154
-        if self.pages.prompt_sequence_use_counts.get().is_some()
-            && self.pages.view.as_ref() != Some(&config)
-        {
-            self.pages.prompt_sequence_use_counts = OnceCell::new();
-        }
-        self.pages.view = Some(config);
-    }
     /// v7.8 ticket 66: F on 6 Apps & profiles: star or unstar the profile row `command` opens
     /// (other rows: nothing); the cursor follows it.
     fn star_profile(&mut self, command: usize) {
@@ -3217,10 +2909,6 @@ impl Terminal {
         }
         crate::status::state_dir()
     }
-    fn reporting_rows(&self) -> [String; crate::status::TOOLS.len()] {
-        let hooks = |tool| self.hooks_file(tool);
-        reporting_rows(self.reports_dir().ok(), &self.pages.agents_found, hooks)
-    }
     /// A page's panes as this terminal draws them: entry `selected` (counted over every pane)
     /// gets `> `, or a double border when it is an agent card.
     fn tab_panes(&self, tab: usize, width: usize, selected: usize) -> Vec<(String, Vec<Entry>)> {
@@ -3260,59 +2948,6 @@ impl Terminal {
                 _ => Live::default(),
             },
         }
-    }
-    fn live(&self, width: usize) -> Live {
-        let toggles = (self.run_mappings.iter())
-            .filter(|m| m.behavior == mappings::Behavior::Toggle)
-            .map(|m| {
-                let on = (self.output.as_ref()).is_some_and(|o| o.keyboard.active(m.control));
-                (self.name(m.control), m.action_label(), on)
-            });
-        Live {
-            pads: self.status_lines(),
-            toggles: toggles.collect(),
-            map: (self.pages.view.as_ref())
-                .map(|config| self.map_rows(config, width))
-                .unwrap_or_default(),
-            // v7.9 ticket 60: the layer in use, from the session's own held layer button.
-            layer: match self.layer_key {
-                Some(key) => format!("Layer {} ({} held)", self.layer, layer_label(key.id)),
-                None => "Layer 1".into(),
-            },
-            focus_unknown: (self.original.is_some() || self.scripted()) && self.own_focus.is_none(),
-        }
-    }
-    /// The controller map's rows, as pressed, running and switched on now.
-    fn map_rows(&self, config: &mappings::Config, width: usize) -> Vec<String> {
-        let now = Instant::now();
-        let mark = |m: &Mapping| {
-            if self.pressed.is_some_and(|(control, at)| {
-                control == m.control && now.duration_since(at) < Duration::from_secs(1)
-            }) {
-                '◆'
-            } else if matches!(self.sample(m), Some(Ok(Some(true)))) {
-                '▶'
-            } else if m.behavior == mappings::Behavior::Toggle
-                && (self.output.as_ref()).is_some_and(|o| o.keyboard.active(m.control))
-            {
-                '●'
-            } else {
-                ' '
-            }
-        };
-        ControllerMap {
-            akai: &self.run_mappings,
-            pads: (self.program().as_ref())
-                .filter(|(slot, _)| *slot == self.context)
-                .map(|(_, payload)| mappings::pad_controls(payload)),
-            xbox: &self.xbox_layer_in(config, self.pages.map_layer),
-            bank_b: self.pages.map_bank_b,
-            shown_layer: self.pages.map_layer,
-            held_layer: self.layer_key,
-            last_xbox: self.last_xbox,
-            mark: &mark,
-        }
-        .rows(config, width)
     }
     fn refresh_agent_states(&mut self) {
         let Ok(config) = mappings::load_config(&self.path) else {
@@ -3405,6 +3040,7 @@ impl Terminal {
         if !(self.at_menu && self.tab == 7)
             && (self.tab == 7
                 || self
+                    .pages
                     .problems_at
                     .is_none_or(|at| at.elapsed() >= Duration::from_secs(30)))
         {
@@ -5212,22 +4848,7 @@ impl Terminal {
         if self.answer.is_some() {
             return crate::gamepad::answer_layer(&config.mappings);
         }
-        self.xbox_layer_in(config, self.layer)
-    }
-    fn xbox_layer_in(&self, config: &mappings::Config, layer_n: u8) -> Vec<Mapping> {
-        let mut layer = crate::gamepad::layer_in(&config.mappings, self.xbox_program, layer_n);
-        // Layer keys only tap when explicitly assigned, including if their button
-        // normally ships with a default action.
-        layer.retain(|m| {
-            !crate::gamepad::is_layer_key(m.control, &config.tuning.layers)
-                || mappings::default_on(config, m.context, m.control).is_some()
-        });
-        let profile = self
-            .profile
-            .as_deref()
-            .and_then(|name| config.profile(name));
-        let context = mappings::Context::xbox(self.xbox_program, layer_n);
-        mappings::overlay(&layer, profile, context)
+        self.controls().xbox_layer_in(config, self.layer)
     }
     /// v7.7 ticket 156: the tab menu's hints for the keyboard, or after an Akai press the
     /// pads its open program saves as each key (v7.9 ticket 06: else "no button for" it).
@@ -7898,6 +7519,7 @@ impl Terminal {
             }
             // v7.9 ticket 156: Go to's own job is no pad's.
             let done = self
+                .controls()
                 .status_mappings()
                 .filter(|m| !own && m.action.sent_as(&action))
                 .map(|m| m.control)
@@ -8407,7 +8029,7 @@ impl Terminal {
             return Err(STOPPED.into());
         }
         if !self.at_menu || self.tab != 7 {
-            self.take_shortcut_clashes();
+            self.pages.take_shortcut_clashes(&self.path);
         }
         if let Err(error) = self.follow_controller() {
             self.abandon_program(ModeCause::ProgramWatchFailed)?;
@@ -9934,9 +9556,7 @@ impl Host for Terminal {
         #[cfg(not(test))]
         let home = home_dir();
         (
-            self.lookup_path
-                .clone()
-                .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default()),
+            self.lookup_path.clone().unwrap_or_else(path_var),
             home,
             std::env::current_dir().ok(),
         )
@@ -11204,14 +10824,6 @@ const STATUS_EVERY: Duration = Duration::from_millis(500);
 /// v7.9 ticket 232: how long a run waits for a replugged Akai's MIDI port before pausing.
 const PORT_GRACE: Duration = Duration::from_secs(5);
 
-/// What a status pad's last press did: sent until the worker answers, then done or failed.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Phase {
-    Sent,
-    Done,
-    Failed,
-}
-
 /// v7.9 ticket 15: `YYYY-MM-DD HH:MM` local time now, for a single-use prompt's note.
 fn sent_at() -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
@@ -11220,6 +10832,11 @@ fn sent_at() -> String {
         "{y:04}-{m:02}-{d:02} {}",
         clock(now.map_or(0, |t| t.as_secs()))
     )
+}
+/// PATH as text: a folder that isn't UTF-8 is lost, never the others.
+fn path_var() -> String {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    path.to_string_lossy().into_owned()
 }
 /// The home folder, when HOME is an absolute path. In tests a temporary folder: no test may
 /// write into the real home (v7.7 ticket 158).
@@ -11271,26 +10888,14 @@ enum Clicked {
 }
 /// A tab entry: its lines (one row, or an agent card) and what Enter does.
 type Entry = (Vec<String>, Option<Open>);
-/// A failed press stays failed until the next press; otherwise the derived state wins, so a
-/// stopped process or killed server never shows a stale "running".
-/// v9 ticket 05: `sample` None is no sample yet (checking), never unavailable.
-fn status_word(phase: Option<Phase>, sample: Option<&Sample>) -> String {
-    match (phase, sample) {
-        (Some(Phase::Failed), _) => "failed".into(),
-        (_, Some(Ok(Some(true)))) => "running".into(),
-        (Some(Phase::Sent), _) => "sent".into(),
-        (_, None) => "checking".into(),
-        (_, Some(Err(why))) => format!("check failed: {why}"),
-        (_, Some(Ok(None))) => "unavailable".into(),
-        _ => "stopped".into(),
-    }
-}
 
 fn agents_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let mut previous = None;
     loop {
         let config = mappings::load_config(path)?;
-        let check = orca_folder_check(ui, previous, &config);
+        let check = orca_folder_check(previous, &config, orca_ui_program, |args| {
+            ui.orca_workspace_probe(args)
+        });
         let mut choices = config
             .agents
             .iter()
@@ -11881,87 +11486,6 @@ fn save_with_agent_folders(
     }
 }
 
-/// [`OrcaFolderCheck`] for `config`: `previous` while its folders are the same.
-fn orca_folder_check(
-    ui: &mut impl Ui,
-    previous: Option<OrcaFolderCheck>,
-    config: &mappings::Config,
-) -> OrcaFolderCheck {
-    let folders = config
-        .agents
-        .iter()
-        .filter(|agent| agent.host.backend().workspaces)
-        .filter_map(|agent| config.agent_directory(agent).ok().flatten())
-        .collect();
-    previous
-        .filter(|check| check.folders == folders)
-        .unwrap_or_else(|| {
-            let (refused, unchecked) = check_orca_folders(ui, &folders);
-            OrcaFolderCheck {
-                folders,
-                refused,
-                unchecked,
-            }
-        })
-}
-
-const ORCA_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
-const ORCA_NO_ANSWER: &str = "Orca didn't answer (is it running?)";
-
-/// One request per folder, with one deadline for the entire list.
-fn check_orca_folders(
-    ui: &mut impl Ui,
-    folders: &BTreeSet<String>,
-) -> (BTreeSet<String>, Option<String>) {
-    let mut refused = BTreeSet::new();
-    if folders.is_empty() {
-        return (refused, None);
-    }
-    let program = match orca_ui_program() {
-        Ok(program) => program,
-        Err(error) => return (refused, Some(error.to_string())),
-    };
-    let deadline = Instant::now() + ORCA_CHECK_TIMEOUT;
-    let (send, recv) = std::sync::mpsc::channel();
-    for folder in folders {
-        let worktree = format!("path:{folder}");
-        let probe =
-            ui.orca_workspace_probe(&orca_workspace_args(&program, &worktree, "--signal=KILL"));
-        let send = send.clone();
-        let folder = folder.clone();
-        // A failed spawn or an expired command contributes no answer.
-        let _ = std::thread::Builder::new().spawn(move || {
-            if Instant::now() < deadline
-                && let Some(has_workspace) = probe()
-                && Instant::now() < deadline
-            {
-                let _ = send.send((folder, has_workspace));
-            }
-        });
-    }
-    drop(send);
-    let mut answered = 0;
-    for _ in folders {
-        let Ok((folder, has_workspace)) =
-            recv.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        else {
-            break;
-        };
-        answered += 1;
-        if !has_workspace {
-            refused.insert(folder);
-        }
-    }
-    let unchecked = if answered == folders.len() {
-        None
-    } else if answered == 0 {
-        Some(ORCA_NO_ANSWER.to_owned())
-    } else {
-        Some("some workspace requests got no reply".into())
-    };
-    (refused, unchecked)
-}
-
 /// v7.9 ticket 67: whether Orca has `folder` as a workspace (`orca worktree show`, 3 s at
 /// most, through the injected runner; the folder is one argument). Ok(false): Orca refused
 /// it; Err: Orca couldn't be asked.
@@ -11977,37 +11501,6 @@ fn orca_ui_program() -> Result<String> {
     return Ok("orca".into()); // scripted runners never start it
     #[cfg(not(test))]
     crate::actions::orca_program()
-}
-
-fn orca_workspace_args<'a>(program: &'a str, worktree: &'a str, signal: &'a str) -> [&'a str; 9] {
-    [
-        "timeout",
-        signal,
-        "3",
-        program,
-        "worktree",
-        "show",
-        "--worktree",
-        worktree,
-        "--json",
-    ]
-}
-
-fn orca_workspace_answer(reply: Result<String>) -> Option<bool> {
-    let (output, succeeded) = match reply {
-        Ok(output) => (output, true),
-        Err(error) => (error.to_string(), false),
-    };
-    // The runner prefixes Orca's refusal JSON with the command name on exit 1.
-    let json = output.strip_prefix("timeout: ").unwrap_or(&output);
-    let reply: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
-    if reply["ok"] == false && reply["error"]["code"] == "selector_not_found" {
-        Some(false)
-    } else if succeeded && reply["ok"] == true {
-        Some(true)
-    } else {
-        None
-    }
 }
 
 /// A rejected Settings/Agents/Prompts entry: nothing changed, so a note, not a failure that pauses.
@@ -12252,19 +11745,6 @@ fn flow_shortcut_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         config.flow_shortcut = crate::actions::strings(keys);
     }
     mappings::save_config(path, &config).map_err(stage(Stage::FileIo))
-}
-/// wispr-flow tickets 03, 08: what to do about a saved shortcut Flow can't hear here:
-/// `approved` is the one the desktop gave it, when known.
-fn flow_shortcut_advice(approved: Option<&str>) -> String {
-    if let Some(approved) = approved {
-        return format!(
-            "Record {approved} in 8 System › Hold to talk › Push-to-talk shortcut, or change it in Flow (Flow › Settings › Shortcuts) and approve it in the desktop's dialog."
-        );
-    }
-    let [a, b] = crate::flow::COMPATIBLE.map(|keys| keys.join("+"));
-    format!(
-        "Set {a} or {b} in Flow (Flow › Settings › Shortcuts), then record the same one in 8 System › Hold to talk › Push-to-talk shortcut."
-    )
 }
 /// v9 ticket 05: 8 System › Hold to talk › Dictation health: doctor's dictation lines, read
 /// when it opens, on Refresh and after another Dictation app is picked. Read only: it starts,
@@ -13575,47 +13055,7 @@ fn review_recommendation(
     mappings::save_config(path, &config)?;
     Ok(true)
 }
-fn agent_install_status(path: &str, home: Option<&Path>, binary: &str) -> Option<String> {
-    let on_path = mappings::executable_path(path, binary);
-    if binary == "omp"
-        && let Some(bin) = home.map(|home| home.join(".bun/bin"))
-        && let Some(launcher) = mappings::executable_path(bin.to_str()?, binary)
-    {
-        let uses_bun = on_path.as_ref().is_some_and(|found| {
-            std::fs::canonicalize(found)
-                .ok()
-                .zip(std::fs::canonicalize(launcher).ok())
-                .is_some_and(|(found, launcher)| found == launcher)
-        });
-        if on_path.is_none() || (uses_bun && !mappings::executable_on_path(path, "bun")) {
-            return Some("installed · unavailable on this PATH".into());
-        }
-    }
-    on_path.map(|_| format!("installed ({binary} on PATH)"))
-}
 
-/// v7.8 ticket 47: why `method`'s tool can't install here (None: it can). Bun links what
-/// it installs into ~/.bun/bin, so that folder must be on PATH for the agent to be found.
-fn installer_missing(
-    path: &str,
-    home: Option<&Path>,
-    method: mappings::Installer,
-) -> Option<String> {
-    let tool = method.tool()?;
-    if !mappings::executable_on_path(path, tool) {
-        return Some(format!(
-            "{} needs {tool}, which isn't on PATH",
-            method.word()
-        ));
-    }
-    let bun_bin = home.map(|home| home.join(".bun/bin"));
-    if method == mappings::Installer::Bunx
-        && !bun_bin.is_some_and(|bin| std::env::split_paths(path).any(|p| p == bin))
-    {
-        return Some("bunx needs ~/.bun/bin on PATH, where Bun puts what it installs".into());
-    }
-    None
-}
 /// v7.8 ticket 47: 3 Agents › Agent installer. Each method with whether its tool is here
 /// (looked up, never run); picking one saves it (Auto or a method, kept until changed); the
 /// last rows install bun (with bunx), npm or pnpm with mise, only after a confirm.
@@ -21685,6 +21125,7 @@ fn daemon_in(ui: &mut Terminal, path: &Path, current: Vec<Mapping>) -> Result<()
             ui.notice,
             ui.error,
         ) + &ui
+            .controls()
             .status_lines()
             .iter()
             .map(|line| format!(" | {line}"))
@@ -21791,10 +21232,14 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
     loop {
         // Keep the displayed Problems rows stable until the key for this frame is handled.
         if ui.tab == 7 {
-            if ui.problems_at.is_none_or(|at| at.elapsed() >= STATUS_EVERY) {
+            if ui
+                .pages
+                .problems_at
+                .is_none_or(|at| at.elapsed() >= STATUS_EVERY)
+            {
                 ui.read_problems();
             }
-            ui.take_shortcut_clashes();
+            ui.pages.take_shortcut_clashes(&ui.path);
         }
         // Refresh Prompts before capturing the displayed row's name and category.
         if ui.tab == 3 {

@@ -27,6 +27,7 @@ pub mod report;
 pub mod rex;
 pub mod screen;
 pub mod session;
+pub mod skills;
 pub mod speed;
 pub mod status;
 pub mod system;
