@@ -5082,12 +5082,13 @@ pub fn config_before_history(
     from: &Path,
     current: &Config,
 ) -> Result<crate::config::Earlier> {
-    let (mut config, mut renames) = (current.clone(), Vec::new());
+    let (mut config, mut renames) = (current.clone(), crate::config::Renames::default());
     for (entry, _) in history(path) {
         let step =
             crate::config::before(&entry, &config).map_err(|e| format!("{e}; nothing restored"))?;
         config = step.config;
-        renames.extend(step.renames);
+        renames.prompts.extend(step.renames.prompts);
+        renames.projects.extend(step.renames.projects);
         if entry == from {
             return Ok(crate::config::Earlier { config, renames });
         }

@@ -215,8 +215,16 @@ pub fn orca_workspace_answer(reply: Result<String>) -> Option<bool> {
 pub type OrcaWorkspaceProbe = Box<dyn FnOnce() -> Option<bool> + Send>;
 /// What a save changed: `older` is the setup before it, `newer` the config after it.
 pub fn change(older: &Earlier, newer: &mappings::Config) -> String {
-    let renamed = (older.renames.iter().rev())
-        .map(|(new, old)| format!("prompt {old} renamed to {new}"))
+    let renames = &older.renames;
+    let renamed = (renames.prompts.iter().rev().map(|names| ("prompt", names)))
+        .chain(
+            renames
+                .projects
+                .iter()
+                .rev()
+                .map(|names| ("project", names)),
+        )
+        .map(|(kind, (new, old))| format!("{kind} {old} renamed to {new}"))
         .collect::<Vec<_>>();
     let summary = mappings::change_summary(&older.config, newer);
     match older.config.mappings == newer.mappings {

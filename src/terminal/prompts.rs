@@ -104,7 +104,7 @@ pub(super) fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Resu
     let dir = crate::actions::prompts_dir_for(path)?;
     let files = prompt_files(&dir)?;
     if index == files.len() + 2 {
-        return done_menu(ui, &dir);
+        return done_menu(ui, path, &dir);
     }
 
     if index == files.len() + 1 {
@@ -354,19 +354,55 @@ pub(super) fn category_name_entry(ui: &mut impl Ui, path: &Path, old: Option<&st
 /// a note in `done/notes/` (agent, time, session id) where the user writes the result.
 pub(super) use vibeconsole_core::config::DONE;
 /// Prompts › Done: each one can be read, its note opened for the result, or restored as a
-/// normal prompt (refused if that name is taken). VibeConsole never reads the agent's reply.
-pub(super) fn done_menu(ui: &mut impl Ui, dir: &Path) -> Result<()> {
+/// normal prompt, in the project its note names (refused if that name is taken). VibeConsole never reads the agent's reply.
+pub(super) fn done_menu(ui: &mut impl Ui, path: &Path, dir: &Path) -> Result<()> {
     loop {
         let files = done_files(dir)?;
         let title = format!("Done: single-use prompts once sent ({})", files.len());
         let Some(name) = choose(ui, &title, &files)?.and_then(|i| files.get(i)) else {
             return Ok(());
         };
-        done_action(ui, dir, name)?;
+        done_action(ui, path, dir, name)?;
     }
 }
 
-pub(super) fn done_action(ui: &mut impl Ui, dir: &Path, name: &str) -> Result<()> {
+/// v9 ticket 155: the project in the line VibeConsole writes in a Done note, its second; the rest
+/// is the user's.
+fn note_project(note: &str) -> Option<&str> {
+    let mut lines = note.lines();
+    lines.next()?.strip_prefix("Prompt: ")?;
+    lines.next()?.strip_prefix("Project: ")
+}
+/// Restore a Done prompt and, in the same step, its project; one that is gone is named.
+fn restore_done(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Result<()> {
+    let note = match std::fs::read(dir.join(DONE).join("notes").join(name)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        read => read.map_err(|e| {
+            format!("file I/O: the note of {name} can't be read: {e}; it stays in Done")
+        })?,
+    };
+    let note = String::from_utf8_lossy(&note);
+    let project = note_project(&note);
+    let known = match project {
+        Some(project) => {
+            let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
+            config.project(project).is_some()
+        }
+        None => false,
+    };
+    vibeconsole_core::config::restore_done_prompt(dir, name, || match known {
+        true => set_prompt_project(path, name, project),
+        false => Ok(()),
+    })?;
+    if let (Some(project), false) = (project, known) {
+        let title = format!(
+            "Restored {name} without a project: project {project} isn't in the Projects list (deleted or renamed since)."
+        );
+        choose(ui, &title, &strings(&["Back"]))?;
+    }
+    Ok(())
+}
+pub(super) fn done_action(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Result<()> {
     if !prompt_name(name) {
         return Err(format!("validation: {PROMPT_NAME_RULE}").into());
     }
@@ -405,7 +441,7 @@ pub(super) fn done_action(ui: &mut impl Ui, dir: &Path, name: &str) -> Result<()
             "validation: a prompt named {name} already exists; rename or delete it first"
         )
         .into()),
-        Some(2) => std::fs::rename(done.join(name), dir.join(name)).map_err(stage(Stage::FileIo)),
+        Some(2) => restore_done(ui, path, dir, name),
         Some(3)
             if question(
                 ui,

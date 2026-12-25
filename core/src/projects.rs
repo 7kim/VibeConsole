@@ -277,6 +277,20 @@ pub fn current<'a>(path: &Path, config: &'a Config) -> Option<&'a Project> {
         _ => None,
     }
 }
+/// v9 ticket 155: the current project's file and its text after `renames`, when one renames it. A
+/// save writes it with the config, all or none.
+pub(crate) fn renamed_current(
+    path: &Path,
+    renames: &[crate::config::Rename],
+) -> Option<(PathBuf, String)> {
+    let file = current_file(path);
+    let old = std::fs::read_to_string(&file).ok()?;
+    let new = (renames.iter()).fold(old.trim(), |name, (from, to)| match name == from {
+        true => to,
+        false => name,
+    });
+    (new != old.trim()).then(|| (file, format!("{new}\n")))
+}
 /// The last change wins: a program switch, a project started or one picked for an ask.
 pub fn set_current(path: &Path, name: Option<&str>) -> Result<()> {
     let file = current_file(path);

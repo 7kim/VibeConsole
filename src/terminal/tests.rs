@@ -31037,7 +31037,7 @@ fn deleting_a_done_prompt_asks_and_leaves_the_active_copy_alone() {
             keys: keys.into(),
             ..Default::default()
         };
-        done_menu(&mut ui, &prompts).unwrap();
+        done_menu(&mut ui, &dir.join("mappings.tsv"), &prompts).unwrap();
         assert!(
             ui.screens
                 .iter()
@@ -31080,7 +31080,7 @@ fn deleting_a_done_prompt_clears_a_leftover_pending_file() {
             keys: keys.into(),
             ..Default::default()
         };
-        done_menu(&mut ui, &prompts).unwrap();
+        done_menu(&mut ui, &dir.join("mappings.tsv"), &prompts).unwrap();
         assert_eq!(done.join("plan").exists(), link, "deleted unless refused");
         assert_eq!(done.join("notes/plan").exists(), link);
         if link {
@@ -31110,7 +31110,7 @@ fn a_done_notes_edit_page_has_no_single_use_switch() {
         keys: [Enter, Down, Enter, CtrlT, Character(b'!'), CtrlS, Escape].into(),
         ..Default::default()
     };
-    done_menu(&mut ui, &dir).unwrap();
+    done_menu(&mut ui, &dir.join("mappings.tsv"), &dir).unwrap();
     assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
     let note = (ui.screens.iter())
         .find(|s| s.starts_with("Prompt plan\n") && s.contains(PROMPT_KEYS))
@@ -37575,7 +37575,7 @@ fn renaming_a_done_prompt_takes_its_note_along() {
             keys: keys.concat().into(),
             ..Default::default()
         };
-        done_menu(&mut ui, &prompts).unwrap();
+        done_menu(&mut ui, &dir.join("mappings.tsv"), &prompts).unwrap();
         assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
         ui.screens
     };

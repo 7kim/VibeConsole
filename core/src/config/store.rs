@@ -4,7 +4,7 @@
 //! a newer VibeConsole first saves over older files, and putting one back.
 //!
 //! This covers a stopped process, not a power cut: the folder itself isn't synced.
-use super::{Config, FILES, Rename, keep_history, on_disk, read_files, write_new};
+use super::{Config, FILES, Renames, keep_history, on_disk, read_files, write_new};
 use crate::{Result, Stage, mappings, staged};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -179,7 +179,7 @@ pub(super) type NewText = (PathBuf, Option<String>);
 pub(super) fn write_all(
     dir: &Path,
     files: &[NewText],
-    history: Option<(&Path, &[Rename])>,
+    history: Option<(&Path, &Renames)>,
 ) -> Result<()> {
     recover(dir)?;
     let failed = |path: &Path, e: &dyn std::fmt::Display, state: &str| {
@@ -262,11 +262,11 @@ pub(super) fn write_all(
         .into());
     }
     // v7.7 ticket 163: what this save replaced goes to history; best effort, never blocks.
-    if let Some((dir, renamed)) = history {
+    if let Some((dir, renames)) = history {
         let replaced = (changed.into_iter())
             .filter_map(|(path, _, old)| Some((path.as_path(), old?)))
             .collect::<Vec<_>>();
-        let _ = keep_history(dir, &replaced, renamed);
+        let _ = keep_history(dir, &replaced, renames);
     }
     Ok(())
 }
@@ -353,7 +353,11 @@ pub fn restore_copy(path: &Path) -> Result<PathBuf> {
         .map(|(file, text)| (dir.join(file), text))
         .collect::<Vec<_>>();
     // Its history step keeps the older steps' chain whole, so Undo still works after it.
-    write_all(dir, &files, Some((&mappings::history_dir(path), &[])))?;
+    write_all(
+        dir,
+        &files,
+        Some((&mappings::history_dir(path), &Renames::default())),
+    )?;
     Ok(aside)
 }
 

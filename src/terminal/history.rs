@@ -4,7 +4,7 @@ use super::*;
 use vibeconsole_core::config::{Earlier, before, save_renaming};
 use vibeconsole_core::session::gather::{change, last_change};
 
-/// Save the setup `next`, its prompt renames included (v9 ticket 130). Presets that couldn't
+/// Save the setup `next`, its renames included (v9 tickets 130 and 155). Presets that couldn't
 /// follow them are named, until Back. False: Esc at a question, nothing saved.
 fn put_back(
     ui: &mut impl Ui,
@@ -22,17 +22,27 @@ fn put_back(
     if mappings::load_config(path).is_ok_and(|now| now != *current) {
         let mut renamed = current.clone();
         // One at a time: a later rename may use a name an earlier one freed.
-        for (from, to) in &renames {
+        for (from, to) in &renames.prompts {
             let old = renamed.clone();
             renamed.rename_prompt(from, to);
             ui.renamed_prompt(&old, &renamed);
         }
+        for (from, to) in &renames.projects {
+            let old = renamed.clone();
+            renamed.rename_project(from, to);
+            ui.renamed_prompt(&old, &renamed);
+        }
     }
     if !unreadable.is_empty() {
-        let title = format!(
-            "The prompt has its other name again. Presets that can't be read stay as they are: {}",
-            unreadable.join(", ")
-        );
+        let kept = unreadable.join(", ");
+        let title = match renames.projects.is_empty() {
+            true => format!(
+                "The prompt has its other name again. Presets that can't be read stay as they are: {kept}"
+            ),
+            false => format!(
+                "The other names are back. Presets that can't be changed stay as they are: {kept}"
+            ),
+        };
         choose(ui, &title, &strings(&["Back"]))?;
     }
     saved

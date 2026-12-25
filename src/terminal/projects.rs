@@ -235,13 +235,10 @@ fn project_menu(ui: &mut impl Ui, path: &Path, mut name: String) -> Result<()> {
             if let Some(new) = &renamed {
                 let unread =
                     vibeconsole_core::config::save_project_rename(path, &config, &name, new)?;
-                if is_current {
-                    set_current(path, Some(new))?;
-                }
                 if !unread.is_empty() {
                     let kept = unread.join(", ");
                     let title =
-                        format!("Renamed. These presets can't be read and keep {name}: {kept}");
+                        format!("Renamed. These presets can't be changed and keep {name}: {kept}");
                     choose(ui, &title, &strings(&["Back"]))?;
                 }
                 return Ok(());

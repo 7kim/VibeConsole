@@ -370,3 +370,325 @@ fn a_project_is_kept_while_something_uses_it() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// v9 ticket 155: projects `site` (current) and `api`, a pad and a preset that start `site`, a
+/// prompt of it, and a preset that can't be read.
+fn rename_folder(name: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("vibeconsole-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("presets")).unwrap();
+    let path = dir.join("mappings.tsv");
+    let mut config = mappings::Config {
+        projects: vec![
+            Project::new("site", "/work/site"),
+            Project::new("api", "/work/api"),
+        ],
+        ..mappings::Config::default()
+    };
+    let start = Action::Project(ProjectDo::Start("site".into()));
+    let pad = Control::from_note(10, 36).unwrap();
+    config.mappings = vec![Mapping::new_action(pad, mappings::Input::Pad, start).unwrap()];
+    (config.prompt_projects).insert("review".into(), "site".into());
+    config.agents[0].project = Some("site".into());
+    mappings::save_config(&path, &config).unwrap();
+    mappings::save_config(&dir.join("presets/Live.preset"), &config).unwrap();
+    std::fs::write(dir.join("presets/Broken.preset"), "{").unwrap();
+    set_current(&path, Some("site")).unwrap();
+    (dir, path)
+}
+/// 3 Agents › Projects › the first one › Rename, with `more` typed after its name.
+fn rename_first(path: &Path, more: &str) -> String {
+    use Key::*;
+    let mut keys = vec![Enter, Down, Enter];
+    keys.extend(typed(more));
+    keys.extend([Enter, Enter, Escape, Escape]); // Back from the preset that can't be read
+    let mut ui = Script {
+        keys: keys.into(),
+        ..Default::default()
+    };
+    projects_menu(&mut ui, path).unwrap();
+    assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+    ui.screens.join("\n")
+}
+/// The screens of one Undo, with Back from the preset that can't be read.
+fn undo(path: &Path) -> String {
+    let mut ui = Script {
+        keys: [Key::Enter].into(),
+        ..Default::default()
+    };
+    undo_last(&mut ui, path).unwrap().unwrap();
+    assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+    ui.screens.join("\n")
+}
+/// Undo is refused for `why`, and no file changes.
+fn undo_refused(dir: &Path, path: &Path, why: &str) {
+    let before = Folder::of(dir);
+    let error = undo_last(&mut Script::default(), path).unwrap_err();
+    assert!(error.to_string().contains(why), "{error}");
+    assert_unchanged(&Folder::of(dir), &before, why);
+}
+
+#[test]
+fn undo_takes_back_a_whole_project_rename_and_makes_it_again() {
+    let (dir, path) = rename_folder("project-undo");
+    let files = || Folder::of(&dir).without("history");
+    let before = files();
+    rename_first(&path, "2");
+    let after = files();
+    assert_eq!(now(&path).as_deref(), Some("site2"));
+    let preset = || std::fs::read_to_string(dir.join("presets/Live.preset")).unwrap();
+    assert!(preset().contains("project:site2"));
+    let said = undo(&path);
+    assert!(said.contains("stay as they are: Broken"), "{said}");
+    assert_unchanged(&files(), &before, "Undo");
+    undo(&path);
+    assert_unchanged(&files(), &after, "Undo again");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Back past two renames, the second one giving another project the first one's old name, and a
+/// prompt's rename between them; then forward again.
+#[test]
+fn history_takes_back_every_project_rename_on_its_way() {
+    use Key::*;
+    let (dir, path) = rename_folder("project-history");
+    std::fs::create_dir_all(dir.join("prompts")).unwrap();
+    std::fs::write(dir.join("prompts/review"), "Review.").unwrap();
+    let files = || Folder::of(&dir).without("history");
+    let before = files();
+    rename_first(&path, "2");
+    vibeconsole_core::config::rename_prompt(&path, "review", "check").unwrap();
+    let mut config = mappings::load_config(&path).unwrap();
+    config.rename_project("api", "site");
+    vibeconsole_core::config::save_project_rename(&path, &config, "api", "site").unwrap();
+    let after = files();
+    let mut ui = Script {
+        keys: [Down, Down, Enter, Enter].into(),
+        ..Default::default()
+    };
+    history_menu(&mut ui, &path).unwrap().unwrap();
+    let list = ui.screens.join("\n");
+    assert!(list.contains("project site renamed to site2"), "{list}");
+    assert!(list.contains("prompt review renamed to check"), "{list}");
+    assert_unchanged(&files(), &before, "before the first rename");
+    undo(&path);
+    assert_unchanged(&files(), &after, "one Undo goes forward again");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A jump past a project's making, its rename and another project of that name going goes forward
+/// again; presets follow by what their controls use, and one that uses both names is left.
+#[test]
+fn a_history_jump_past_projects_that_came_and_went_goes_forward_again() {
+    let (dir, path) = rename_folder("project-jump");
+    std::fs::remove_file(dir.join("presets/Broken.preset")).unwrap();
+    let change = |change: &dyn Fn(&mut mappings::Config)| {
+        let mut config = mappings::load_config(&path).unwrap();
+        change(&mut config);
+        mappings::save_config(&path, &config).unwrap();
+    };
+    let rename = |from: &str, to: &str| {
+        let mut config = mappings::load_config(&path).unwrap();
+        config.rename_project(from, to);
+        vibeconsole_core::config::save_project_rename(&path, &config, from, to).unwrap();
+    };
+    let files = || Folder::of(&dir).without("history");
+    let starts = |name: &str| {
+        let preset = dir.join("presets").join(name);
+        let config = mappings::load_config(&preset).unwrap();
+        let of = |m: &Mapping| m.action.projects()[0].to_owned();
+        config.mappings.iter().map(of).collect::<Vec<_>>()
+    };
+    let before = files();
+    change(&|c| c.projects.push(Project::new("new", "/work/new")));
+    rename("new", "made");
+    change(&|c| c.remove_project("api"));
+    rename("site", "api"); // a name another project had
+    change(&|c| c.projects.push(Project::new("site", "/work/later")));
+    let config = mappings::load_config(&path).unwrap();
+    mappings::save_config(&dir.join("presets/One.preset"), &config).unwrap();
+    let mut both = config.clone();
+    let start = Action::Project(ProjectDo::Start("site".into()));
+    let pad = Control::from_note(10, 37).unwrap();
+    both.mappings
+        .push(Mapping::new_action(pad, mappings::Input::Pad, start).unwrap());
+    mappings::save_config(&dir.join("presets/Two.preset"), &both).unwrap();
+    let after = files();
+    let mut ui = Script {
+        keys: [
+            Key::Down,
+            Key::Down,
+            Key::Down,
+            Key::Down,
+            Key::Enter,
+            Key::Enter,
+        ]
+        .into(),
+        ..Default::default()
+    };
+    history_menu(&mut ui, &path).unwrap().unwrap();
+    let said = ui.screens.join("\n");
+    assert!(
+        said.contains("stay as they are: Two (it uses another site)"),
+        "{said}"
+    );
+    assert_eq!(starts("One.preset"), ["site"]);
+    assert_eq!(starts("Two.preset"), ["api", "site"]);
+    assert_eq!(starts("Live.preset"), ["site"]);
+    // Changed presets are compared by their controls: a rename drops the entry a project of the
+    // new name left in them, which loading a preset doesn't read.
+    let ours =
+        |folder: Folder| (folder.without("presets/One.preset")).without("presets/Live.preset");
+    let mut was = ours(before);
+    was.0.extend(
+        files()
+            .0
+            .into_iter()
+            .filter(|(f, _)| f.ends_with("Two.preset")),
+    );
+    assert_unchanged(&ours(files()), &was, "before all of it");
+    let said = undo(&path);
+    assert!(said.contains("Two (it uses another api)"), "{said}");
+    assert_unchanged(&ours(files()), &ours(after), "forward again");
+    assert_eq!(starts("One.preset"), ["api"]);
+    assert_eq!(starts("Live.preset"), ["api"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A write that fails, or an old name in use by now, changes nothing; a step from before the
+/// ticket (no names in it) puts back the config alone, as it did.
+#[test]
+fn a_project_rename_undo_that_cant_be_done_changes_nothing() {
+    let (dir, path) = rename_folder("project-undo-refused");
+    let blocked = |file: &str, on: bool| {
+        let staging = dir.join(format!("{file}.tmp"));
+        match on {
+            true => std::fs::create_dir_all(staging.join("in-the-way")).unwrap(),
+            false => std::fs::remove_dir_all(staging).unwrap(),
+        }
+    };
+    let parts = ["agents.json", "presets/Live.preset", "current-project"];
+    for file in parts {
+        blocked(file, true);
+        let before = Folder::of(&dir);
+        let said = rename_first(&path, "2");
+        assert!(
+            said.contains("Not saved: file I/O: cannot save "),
+            "{file}: {said}"
+        );
+        assert_unchanged(&Folder::of(&dir), &before, file);
+        blocked(file, false);
+    }
+    rename_first(&path, "2");
+    for file in parts {
+        blocked(file, true);
+        undo_refused(&dir, &path, "saved config unchanged");
+        blocked(file, false);
+    }
+    let (step, _) = mappings::history(&path).remove(0);
+    let text = std::fs::read_to_string(&step).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(saved["version"], 3, "an older VibeConsole refuses it");
+    // The old name in use, without a step for it: another program wrote the file.
+    let mut config = mappings::load_config(&path).unwrap();
+    config.projects.push(Project::new("site", "/work/other"));
+    mappings::save_config(&path, &config).unwrap();
+    std::fs::remove_file(mappings::history(&path).remove(0).0).unwrap();
+    undo_refused(&dir, &path, "a project is called site already");
+    config.projects.pop();
+    mappings::save_config(&path, &config).unwrap();
+    std::fs::remove_file(mappings::history(&path).remove(0).0).unwrap();
+    let mut bad = saved.clone();
+    bad["renamed_projects"][0][0] = "../site".into();
+    std::fs::write(&step, bad.to_string()).unwrap();
+    undo_refused(&dir, &path, "isn't a project name");
+    let mut old = saved.clone();
+    old["version"] = 2.into();
+    std::fs::write(&step, old.to_string()).unwrap();
+    undo_refused(&dir, &path, "field `renamed_projects`: unknown field");
+    old["version"] = 1.into();
+    for field in ["renamed_projects", "projects"] {
+        old.as_object_mut().unwrap().remove(field);
+    }
+    std::fs::write(&step, old.to_string()).unwrap();
+    undo_last(&mut Script::default(), &path).unwrap().unwrap();
+    let config = mappings::load_config(&path).unwrap();
+    assert!(config.project("site").is_some() && config.project("site2").is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Prompts › Done › plan › Restore, then `more`.
+fn restore_plan(path: &Path, more: &[Key]) -> String {
+    use Key::*;
+    let keys = [&[Enter, Down, Down, Enter], more, &[Escape]].concat();
+    let mut ui = Script {
+        keys: keys.into(),
+        ..Default::default()
+    };
+    prompt_choice(&mut ui, path, 2).unwrap(); // no saved prompt: New, sequences, Done
+    assert!(ui.keys.is_empty(), "keys left: {:?}", ui.keys);
+    ui.screens.join("\n")
+}
+
+#[test]
+fn a_prompt_restored_from_done_is_in_its_project_again() {
+    use Key::*;
+    let (dir, path) = rename_folder("restore-project");
+    let prompts = dir.join("prompts");
+    let start = mappings::load_config(&path).unwrap();
+    let in_done = |note: Option<&str>| {
+        let _ = std::fs::remove_dir_all(&prompts);
+        std::fs::create_dir_all(prompts.join("done/notes")).unwrap();
+        for file in ["done/plan", "done/then"] {
+            std::fs::write(prompts.join(file), "Plan it.").unwrap();
+        }
+        if let Some(note) = note {
+            std::fs::write(prompts.join("done/notes/plan"), note).unwrap();
+        }
+        mappings::save_config(&path, &start).unwrap();
+    };
+    let restored = || {
+        assert_eq!(
+            std::fs::read_to_string(prompts.join("plan")).unwrap(),
+            "Plan it."
+        );
+        assert!(!prompts.join("done/plan").exists());
+        let config = mappings::load_config(&path).unwrap();
+        config.prompt_projects.get("plan").cloned()
+    };
+    let sent = "Sent to: claude\nSent at: now\nSession: s1\n\nResult (yours to write):\n";
+    let of = |project: &str| format!("Prompt: plan\nProject: {project}\n{sent}Project: site\n");
+    in_done(Some(&of("api")));
+    restore_plan(&path, &[]);
+    assert_eq!(restored().as_deref(), Some("api"));
+    // Renamed or deleted since: said, never guessed.
+    in_done(Some(&of("old")));
+    let said = restore_plan(&path, &[Enter]);
+    assert!(
+        said.contains("project old isn't in the Projects list"),
+        "{said}"
+    );
+    assert_eq!(restored(), None);
+    // Only the line VibeConsole wrote counts.
+    let own = format!("Prompt: plan\n{sent}\nProject: site\n");
+    for note in [Some(own.as_str()), Some("Done.\nProject: site\n"), None] {
+        in_done(note);
+        restore_plan(&path, &[]);
+        assert_eq!(restored(), None, "{note:?}");
+    }
+    // Together or not at all.
+    in_done(Some(&of("api")));
+    let refused = |why: &str| {
+        let before = config_folder(&path);
+        let said = restore_plan(&path, &[Enter]);
+        assert!(said.contains(why), "{said}");
+        assert_unchanged(&config_folder(&path), &before, why);
+    };
+    block_config_saves(&path);
+    refused("Not saved: file I/O: cannot save ");
+    unblock_config_saves(&path);
+    std::fs::remove_file(prompts.join("done/notes/plan")).unwrap();
+    std::fs::create_dir(prompts.join("done/notes/plan")).unwrap();
+    refused("the note of plan can't be read");
+    std::fs::remove_dir_all(dir).unwrap();
+}

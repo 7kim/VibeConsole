@@ -20,9 +20,10 @@ pub use store::{recover, restore_copy, upgrade_copy};
 
 /// Every file's format version.
 pub const VERSION: u64 = 1;
-/// A history step's version when it holds prompt renames (v9 ticket 130); any other step, and
-/// every preset, is [`VERSION`].
+/// A history step's version when it holds prompt renames (v9 ticket 130), and when it holds
+/// project renames (v9 ticket 155); any other step, and every preset, is [`VERSION`].
 const RENAMING_VERSION: u64 = 2;
+const PROJECT_RENAMING_VERSION: u64 = 3;
 /// settings.json's own version: v2 (v7.9 ticket 44) adds `spoken`, the spoken feedback
 /// switched on; a version 1 file has none (all off). v3 (v7.9 ticket 33) adds
 /// `flow_shortcut`, Wispr Flow's push-to-talk shortcut; older files have none recorded. v4
@@ -312,7 +313,7 @@ fn move_from_tsv(dir: &Path, config: &Config) -> Result<()> {
 /// Save the config: every file whose text changed, each atomically, all or none. The files
 /// it replaced go to history as one step (ticket 197).
 pub fn save(path: &Path, config: &Config) -> Result<()> {
-    save_with(path, config, &[], Some(&[]))
+    save_with(path, config, &[], Some(&Renames::default()))
 }
 /// v9 ticket 01: save the config and `copies` (other files' new text) together, all or none,
 /// keeping no history step: what they replace held a password.
@@ -323,12 +324,12 @@ pub(crate) fn save_everywhere(
 ) -> Result<()> {
     save_with(path, config, copies, None)
 }
-/// `history`: the prompt renames this save's step holds; None: no step.
+/// `history`: the renames this save's step holds; None: no step.
 fn save_with(
     path: &Path,
     config: &Config,
     copies: &[(PathBuf, String)],
-    history: Option<&[Rename]>,
+    history: Option<&Renames>,
 ) -> Result<()> {
     let dir = folder(path)?;
     // The whole config is checked with every rule before any file is written.
@@ -360,7 +361,7 @@ fn save_with(
     files.extend(copies);
     keep_older_files(path)?;
     let step = mappings::history_dir(path);
-    write_all(dir, &files, history.map(|renamed| (&*step, renamed)))?;
+    write_all(dir, &files, history.map(|renames| (&*step, renames)))?;
     known.insert(dir.to_path_buf(), now);
     drop(known);
     // v7.9 ticket 52: counted only once every file is in place (a refused save isn't).
@@ -418,8 +419,8 @@ pub fn saved_here(path: &Path) -> bool {
 
 /// One history step: the text each changed file had before. A file that didn't exist yet
 /// has nothing to put back, so a first save leaves no step. Presets have no history. v9 ticket
-/// 130: a step also holds the prompts its save `renamed`, even when no config file named them.
-fn keep_history(dir: &Path, replaced: &[(&Path, String)], renamed: &[Rename]) -> Result<()> {
+/// 130: a step also holds what its save renamed, even when no config file named it.
+fn keep_history(dir: &Path, replaced: &[(&Path, String)], renames: &Renames) -> Result<()> {
     let files = replaced
         .iter()
         .filter_map(|(path, old)| {
@@ -428,13 +429,18 @@ fn keep_history(dir: &Path, replaced: &[(&Path, String)], renamed: &[Rename]) ->
             Some((name, json!(old)))
         })
         .collect::<Map<_, _>>();
-    if files.is_empty() && renamed.is_empty() {
+    if files.is_empty() && *renames == Renames::default() {
         return Ok(());
     }
     let mut snapshot = json!({"version": VERSION, "files": files});
-    if !renamed.is_empty() {
+    if !renames.prompts.is_empty() {
         snapshot["version"] = json!(RENAMING_VERSION);
-        snapshot["renamed"] = json!(renamed);
+        snapshot["renamed"] = json!(renames.prompts);
+    }
+    if !renames.projects.is_empty() {
+        snapshot["version"] = json!(PROJECT_RENAMING_VERSION);
+        snapshot["renamed_projects"] = json!(renames.projects);
+        snapshot["projects"] = json!(renames.names);
     }
     fs::create_dir_all(dir)?;
     let stamp = std::time::SystemTime::now()
@@ -450,14 +456,24 @@ fn keep_history(dir: &Path, replaced: &[(&Path, String)], renamed: &[Rename]) ->
     Ok(())
 }
 
-/// A prompt's old name and its new one.
+/// An old name and the new one.
 pub type Rename = (String, String);
-/// The setup before one or more saves: its config, and the prompt renames that lead back to it,
+/// The prompts and projects a save renames, each kind in the order it is done. Neither changes
+/// what the other does.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Renames {
+    pub prompts: Vec<Rename>,
+    pub projects: Vec<Rename>,
+    /// Every project's name after the save, when it renames one ([`save_renaming`] fills it in):
+    /// Undo tells by it that a name came or went without a save of ours.
+    names: Vec<String>,
+}
+/// The setup before one or more saves: its config, and the renames that lead back to it,
 /// in the order they are made ([`save_renaming`] does both).
 #[derive(Clone, Debug)]
 pub struct Earlier {
     pub config: Config,
-    pub renames: Vec<Rename>,
+    pub renames: Renames,
 }
 
 /// The setup before the save that wrote this history entry, from the config after it: a
@@ -466,17 +482,30 @@ pub fn before(entry: &Path, after: &Config) -> Result<Earlier> {
     let raw = fs::read_to_string(entry).map_err(|e| format!("history: {e}"))?;
     if entry.extension().is_some_and(|e| e == "tsv") {
         let config = exchange::parse_config(&raw).map_err(|e| format!("history: {e}"))?;
-        let renames = Vec::new();
+        let renames = Renames::default();
         return Ok(Earlier { config, renames });
     }
     let mut config = after.clone();
     let snapshot: Value = serde_json::from_str(&raw).map_err(|e| format!("history: {e}"))?;
-    let mut old =
-        Bundle::<String>::read(&snapshot, RENAMING_VERSION).map_err(|e| format!("history: {e}"))?;
-    let mut renames = Vec::new();
+    let mut old = Bundle::<String>::read(&snapshot, PROJECT_RENAMING_VERSION)
+        .map_err(|e| format!("history: {e}"))?;
+    let mut renames = Renames::default();
     for (from, to) in old.renamed.into_iter().rev() {
         simple_names(&from, &to).map_err(|e| format!("history: {e}"))?;
-        renames.push((to, from));
+        renames.prompts.push((to, from));
+    }
+    for (from, to) in old.renamed_projects.into_iter().rev() {
+        if let Some(name) = [&from, &to].iter().find(|n| !mappings::simple_name(n)) {
+            return Err(format!("history: {name:?} isn't a project name").into());
+        }
+        // Every save of ours has a step, so these take a change made some other way.
+        if old.projects.contains(&to) && after.project(&to).is_none() {
+            return Err(format!("history: there is no project called {to} any more").into());
+        }
+        if !old.projects.contains(&from) && after.project(&from).is_some() {
+            return Err(format!("history: a project is called {from} already").into());
+        }
+        renames.projects.push((to, from));
     }
     // v9 ticket 17: an agents.json with projects has them all; older ones only add to them.
     let has_projects = |text: &String| {
@@ -506,45 +535,51 @@ pub fn rename_prompt(path: &Path, from: &str, to: &str) -> Result<()> {
     simple_names(from, to)?;
     let mut config = mappings::load_config(path)?;
     config.rename_prompt(from, to);
-    save_renaming(path, &config, &[(from.into(), to.into())]).map(|_| ())
+    let renames = Renames {
+        prompts: vec![(from.into(), to.into())],
+        ..Renames::default()
+    };
+    save_renaming(path, &config, &renames).map(|_| ())
 }
-/// Save `config`, which has the prompts' new names, with each rename's file and the presets
-/// that name it, all or none, as one history step (v9 ticket 130: so Undo takes back all of
-/// it). Returns the presets that can't be read and so stay as they are.
-pub fn save_renaming(path: &Path, config: &Config, renames: &[Rename]) -> Result<Vec<String>> {
+/// Save `config`, which has the new names, with each renamed prompt's file, the presets that use
+/// one of them and the current project's name, all or none, as one history step (v9 tickets 130
+/// and 155: so Undo takes back all of it). Returns the presets that stay as they are: they can't
+/// be read, or use both names of a project.
+pub fn save_renaming(path: &Path, config: &Config, renames: &Renames) -> Result<Vec<String>> {
     let mut files = Vec::new();
     let dir = crate::actions::prompts_dir_for(path)?;
-    for (from, to) in renames {
+    for (from, to) in &renames.prompts {
         simple_names(from, to)?;
         files.push((dir.join(from), dir.join(to)));
     }
-    let (presets, unreadable) = match renames {
-        [] => Default::default(),
-        _ => renamed_presets(&folder(path)?.join("presets"), |preset| {
-            for (from, to) in renames {
-                preset.rename_prompt(from, to);
-            }
-        })?,
+    let (mut copies, unreadable) = match *renames == Renames::default() {
+        true => Default::default(),
+        false => renamed_presets(&folder(path)?.join("presets"), renames)?,
     };
+    copies.extend(crate::projects::renamed_current(path, &renames.projects));
+    let mut renames = renames.clone();
+    if !renames.projects.is_empty() {
+        renames.names = (config.projects.iter()).map(|p| p.name.clone()).collect();
+    }
     rename_files(&files, || {
-        save_with(path, config, &presets, Some(renames))
+        save_with(path, config, &copies, Some(&renames))
             .map_err(crate::staged(crate::Stage::ConfigSave))
     })?;
     Ok(unreadable)
 }
 /// v9 ticket 17: save `config`, whose project `from` is called `to` now, with the presets whose
-/// controls name it. Returns the presets that can't be read and so stay as they are.
+/// controls name it and the current project ([`save_renaming`]).
 pub fn save_project_rename(
     path: &Path,
     config: &Config,
     from: &str,
     to: &str,
 ) -> Result<Vec<String>> {
-    let dir = folder(path)?.join("presets");
-    let (presets, unreadable) = renamed_presets(&dir, |preset| preset.rename_project(from, to))?;
-    save_with(path, config, &presets, Some(&[]))
-        .map_err(crate::staged(crate::Stage::ConfigSave))?;
-    Ok(unreadable)
+    let renames = Renames {
+        projects: vec![(from.into(), to.into())],
+        ..Renames::default()
+    };
+    save_renaming(path, config, &renames)
 }
 /// v9 ticket 10: a prompt in Done (`done`, the prompts folder's) gets a new name, and its note
 /// with it. No config names a prompt in Done.
@@ -559,6 +594,16 @@ pub fn rename_done_prompt(done: &Path, from: &str, to: &str) -> Result<()> {
         return Err(format!("validation: a note named {to} already exists").into());
     }
     rename_files(&files, || Ok(()))
+}
+/// v9 ticket 155: prompt `name` goes from Done back to the prompts folder `dir` once `save`, the
+/// config's part, is done; a name in use or a failed save leaves it in Done.
+pub fn restore_done_prompt(
+    dir: &Path,
+    name: &str,
+    save: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    simple_names(name, name)?;
+    rename_files(&[(dir.join(DONE).join(name), dir.join(name))], save)
 }
 /// The folder in the prompts folder that holds the used ones, so no prompt's name.
 pub const DONE: &str = "done";
@@ -614,7 +659,7 @@ fn rename_files(files: &[(PathBuf, PathBuf)], between: impl FnOnce() -> Result<(
     for (_, (from, _)) in (files.iter().enumerate()).filter(|(i, _)| !needed_later(*i)) {
         fs::remove_file(from).map_err(|e| {
             let from = from.display();
-            format!("file I/O: renamed, but the old copy {from} could not be removed: {e}")
+            format!("file I/O: saved, but the old copy {from} could not be removed: {e}")
         })?;
     }
     Ok(())
@@ -655,13 +700,25 @@ struct Bundle<T> {
     /// Only in a history step: the prompts its save renamed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     renamed: Vec<Rename>,
+    /// The same for projects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    renamed_projects: Vec<Rename>,
+    /// With those: every project's name after the save.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    projects: Vec<String>,
 }
 impl<T: serde::de::DeserializeOwned + serde::Serialize> Bundle<T> {
     fn read(value: &Value, newest: u64) -> Result<Self> {
         let (_, version) = files::versioned(value, newest)?;
         let bundle: Self = files::read(value, "")?;
-        if version < RENAMING_VERSION && value.get("renamed").is_some() {
-            return Err("field `renamed`: unknown field".into());
+        for (name, since) in [
+            ("renamed", RENAMING_VERSION),
+            ("renamed_projects", PROJECT_RENAMING_VERSION),
+            ("projects", PROJECT_RENAMING_VERSION),
+        ] {
+            if version < since && value.get(name).is_some() {
+                return Err(format!("field `{name}`: unknown field").into());
+            }
         }
         match (bundle.files.keys()).find(|k| !FILES.contains(&k.as_str())) {
             Some(k) => Err(format!("field `files.{k}`: unknown field").into()),
@@ -737,25 +794,54 @@ pub fn preset_files(dir: &Path) -> Vec<String> {
 }
 /// Files with their new text.
 type Texts = Vec<(PathBuf, String)>;
-/// v9 ticket 121: the presets in `dir` whose controls name a prompt in `renames`, with their text
-/// once it has its new name; and the ones that can't be read, which stay as they are.
-fn renamed_presets(dir: &Path, rename: impl Fn(&mut Config)) -> Result<(Texts, Vec<String>)> {
-    let (mut changed, mut unreadable) = (Vec::new(), Vec::new());
+/// v9 ticket 121: the presets in `dir` whose controls use a name in `renames`, with
+/// their text once it has the new one; and the ones that stay as they are ([`save_renaming`]).
+fn renamed_presets(dir: &Path, renames: &Renames) -> Result<(Texts, Vec<String>)> {
+    let (mut changed, mut kept) = (Vec::new(), Vec::new());
     for file in preset_files(dir) {
         let path = dir.join(&file);
         let Ok(old) = mappings::load_config(&path) else {
-            unreadable.push(preset_name(&file).into());
+            kept.push(preset_name(&file).into());
             continue;
         };
         let mut new = old.clone();
-        rename(&mut new);
-        // Only what loading a preset brings in counts as using the prompt (`apply_preset`).
-        if new.mappings != old.mappings || new.profiles != old.profiles {
+        // Only what loading a preset brings in counts as using a name (`apply_preset`): any other
+        // rename leaves it as it is, on the way back too.
+        let same = |a: &Config, b: &Config| a.mappings == b.mappings && a.profiles == b.profiles;
+        for (from, to) in &renames.prompts {
+            let mut next = new.clone();
+            next.rename_prompt(from, to);
+            if !same(&next, &new) {
+                new = next;
+            }
+        }
+        let mut both = None;
+        for (from, to) in &renames.projects {
+            let uses = |name: &String| {
+                (new.mappings.iter())
+                    .chain(new.profiles.iter().flat_map(|p| &p.mappings))
+                    .any(|m| m.action.projects().contains(&name.as_str()))
+            };
+            match (uses(from), uses(to)) {
+                (false, _) => {}
+                (true, true) => both = both.or(Some(to)),
+                (true, false) => {
+                    new.remove_project(to); // a leftover no control uses
+                    new.rename_project(from, to);
+                }
+            }
+        }
+        // One name for two projects could never be told apart again.
+        if let Some(to) = both {
+            kept.push(format!("{} (it uses another {to})", preset_name(&file)));
+            continue;
+        }
+        if !same(&new, &old) {
             let text = loadable_preset_text(&new).map_err(|e| format!("{e} (preset {file})"))?;
             changed.push((path, text));
         }
     }
-    Ok((changed, unreadable))
+    Ok((changed, kept))
 }
 
 // ---- the shipped defaults

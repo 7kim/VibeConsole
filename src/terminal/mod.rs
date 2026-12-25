@@ -21710,7 +21710,7 @@ fn dispatch_menu(
                 .get(id - DONE_PROMPT)
                 .ok_or("validation: Done prompt unavailable")?
                 .clone();
-            done_action(ui, &dir, &name)
+            done_action(ui, path, &dir, &name)
         }),
         // By the name shown: the folder may have changed since.
         id @ MY_SKILL..DELETED_SKILLS => ui.menu_fires(Page::Skill, false, |ui| {
