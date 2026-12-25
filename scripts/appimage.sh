@@ -78,7 +78,9 @@ if [ "$arch" = 0 ]; then echo "appimage (arch): skipped (--no-arch)"; exit 0; fi
 if ! command -v podman >/dev/null; then echo "appimage (arch): skipped (podman not installed)"; exit 0; fi
 podman run --rm --security-opt label=disable -v "$PWD/$out:/release:ro" -e "IMG=$img" \
     docker.io/library/archlinux:latest bash -ec '
-        pacman -Sy --noconfirm --needed --quiet alsa-lib systemd-libs >/dev/null
+        # -Syu: Arch supports only full upgrades; -Sy breaks when the image is older than the packages.
+        said=$(pacman -Syu --noconfirm --needed --quiet alsa-lib systemd-libs 2>&1) \
+            || { echo "$said" >&2; echo "arch (pacman): the upgrade or install failed" >&2; exit 1; }
         echo "arch: $(getconf GNU_LIBC_VERSION)"
         cd /release && sha256sum -c "$IMG.sha256"
         APPIMAGE_EXTRACT_AND_RUN=1 "./$IMG" --version
