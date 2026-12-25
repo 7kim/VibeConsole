@@ -22,10 +22,9 @@ import termios
 import time
 from types import SimpleNamespace
 
-binary = Path(__file__).resolve().parents[1] / "target/debug/vibeconsole"
-# v7.9 ticket 139: stamped like install.sh's build; its --version line prints first.
-if subprocess.run([binary.parents[2] / "scripts/build-debug.sh"]).returncode:
-    raise SystemExit("build: scripts/build-debug.sh failed (its error is above); nothing started")
+from program import program
+
+binary = program()  # v9 ticket 151: its own copy of the build; its --version line prints first
 # v7.7 ticket 150: each tab's rows that open something, by the tab's number key (headings
 # are skipped). v7.7 ticket 205: the session starts on 1 Live with the top agent selected
 # (claude, from the old config's default agents, once its row appears), else Release all;

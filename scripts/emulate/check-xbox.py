@@ -15,6 +15,7 @@ Bluetooth, Share's late "… Keyboard" device is found by the look-again and fir
 (v7.9 ticket 281; needs xbox.py's RULE installed, so the desktop never reads its F12). The run sees only the emulator's own event node (bwrap hides the rest).
 The emulator refuses to start while a VibeConsole older than ticket 01 runs (see xbox.py).
 """
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -23,13 +24,16 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from akai import Akai  # noqa: E402
-from drive import Drive, check_ended, clash  # noqa: E402
+from drive import Drive, check_ended  # noqa: E402
 from run import BINARY, Run, describe, expose, hide, mapping, screen, without_bus  # noqa: E402
-from xbox import NAME, Xbox  # noqa: E402
+import turns  # noqa: E402
+from turns import clash  # noqa: E402
+from xbox import NAME, Xbox, refuse_unless_safe  # noqa: E402
 
 if not shutil.which("bwrap"):
     raise SystemExit("bwrap not found: install it (sudo dnf install bubblewrap); nothing was run.")
@@ -38,7 +42,9 @@ GAMEPAD, RT, SHARE = 239, 7, 133  # mappings::GAMEPAD_CONTEXT, gamepad::BUTTONS'
 
 
 def main():
+    refuse_unless_safe()  # before any wait for another check's turn
     left_behind()
+    take_turns()
     with tempfile.TemporaryDirectory() as directory, Xbox() as xbox:
         sandbox = hide(xbox.node)
         share = mapping(GAMEPAD, "Xbox Share", "button", 1, SHARE, "F3")
@@ -144,11 +150,56 @@ def left_behind():
             assert not clash(akai=False), clash(akai=False)
             why = clash(akai=True)
             assert why and other in why, why
-        assert ends(other, 30, starts) is None
-        with Akai():
-            assert "Akai emulator" in (clash(akai=False) or "")
-        assert not clash(akai=False), clash(akai=False)
+        give_back = turns.take(akai=True)  # v9 ticket 151: no other check's run or Akai meanwhile
+        try:
+            assert ends(other, 30, starts) is None
+            with Akai():
+                assert "Akai emulator" in (clash(akai=False) or "")
+            assert not clash(akai=False), clash(akai=False)
+        finally:
+            give_back()
         print("ok: beside another emulated run only an Akai emulator's MIDI port, which both see, stops a start")
+
+
+def take_turns():
+    """v9 ticket 151: an Akai emulator waits for another check's, however that check ends; past the
+    limit it fails, naming the process. Runs without an Akai go side by side."""
+    @contextlib.contextmanager
+    def other(use):
+        """Another check that has its turn (it may wait for a real one first, and says so)."""
+        code = f"import time, turns, akai; held = {use}; print('has it', flush=True); time.sleep(600)"
+        with subprocess.Popen([sys.executable, "-c", code], cwd=Path(__file__).resolve().parent,
+                              stdout=subprocess.PIPE, text=True) as child:
+            try:
+                assert "has it\n" in iter(child.stdout.readline, ""), "the other check never had its turn"
+                yield child
+            finally:
+                child.kill()
+
+    def refused(start, child):
+        """`start` gives up after a second, naming `child`."""
+        limit, turns.LIMIT = turns.LIMIT, 1
+        try:
+            start()
+        except SystemExit as stop:
+            assert f"pid {child.pid} " in str(stop) and "waited 1 s" in str(stop), stop
+        else:
+            raise AssertionError("started out of turn")
+        finally:
+            turns.LIMIT = limit
+
+    with other("akai.Akai()") as child:
+        refused(Akai, child)
+        refused(lambda: turns.take(akai=False), child)
+        print("ok: past the limit a run fails, naming the process it waited for")
+        threading.Timer(1, child.kill).start()
+        with Akai():
+            assert child.wait(5) == -signal.SIGKILL
+        print("ok: a check killed in its turn doesn't block the next one")
+    with other("turns.take(akai=False)") as child:
+        turns.take(akai=False)()
+        refused(Akai, child)
+        print("ok: runs without an Akai go side by side; an Akai emulator waits for them")
 
 
 def combo_resumes_xbox_alone():

@@ -114,7 +114,13 @@ def running_builds():
         if folder is not None:
             continue
         replaced = exe.endswith(" (deleted)")
-        yield pid, exe, "" if replaced else subprocess.run([exe, "--version"], capture_output=True, text=True).stdout
+        try:
+            version = "" if replaced else subprocess.run([exe, "--version"], capture_output=True, text=True).stdout
+        except FileNotFoundError:  # v9 ticket 151: a check's own copy goes as its run ends
+            if not Path(f"/proc/{pid}").exists():
+                continue
+            exe, version = f"{exe} (deleted)", ""
+        yield pid, exe, version
 
 
 def refuse_unless_safe(running=None):

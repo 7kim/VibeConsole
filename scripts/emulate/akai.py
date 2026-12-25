@@ -31,7 +31,9 @@ from pathlib import Path
 import threading
 import time
 
-NAME = "VibeConsole emulator · MPK mini 3"
+import turns
+
+NAME = turns.AKAI
 PROGRAMS = Path(__file__).resolve().parents[2] / "testdata/mpk-mini3-programs.hex"
 KEYS_CHANNEL = 0  # channel 1, the factory default
 
@@ -51,6 +53,9 @@ def load_programs(path=PROGRAMS):
 class Akai:
     def __init__(self, programs=None):
         self.slots = programs or load_programs()
+        # v9 ticket 151: alone among the emulated runs, unless the caller renamed it (a MIDI port
+        # no run picks by itself).
+        self._give_back = turns.take(akai=True) if NAME == turns.AKAI else lambda: None
         self.received = []  # every SysEx frame VibeConsole sent, in order
         self._lib = lib = ctypes.CDLL("libasound.so.2")
         lib.snd_rawmidi_read.restype = ctypes.c_ssize_t
@@ -107,6 +112,7 @@ class Akai:
             if handle:
                 self._lib.snd_rawmidi_close(handle)
         self._in = self._out = None
+        self._give_back()
 
     # What the device sends.
     def send(self, *data):

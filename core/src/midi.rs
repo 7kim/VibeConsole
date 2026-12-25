@@ -441,6 +441,7 @@ pub fn akai_only(akai: bool) -> crate::Result<()> {
 /// v7.7 ticket 258: every real MIDI open and the Akai's USB check pass through here. A test
 /// build (core's own tests, or the cli's, which turn on `fakes`) never reaches the hardware:
 /// it reads as an Akai that isn't connected, so a run waits for MIDI as it would without one.
+/// `scripts/build-debug.sh` knows a test build by this text.
 pub fn real_midi() -> crate::Result<()> {
     if cfg!(any(test, feature = "fakes")) {
         return Err(Absent::new(

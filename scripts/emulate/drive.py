@@ -24,7 +24,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -32,9 +31,9 @@ import time
 import pyte
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from akai import NAME as AKAI  # noqa: E402
 from run import Run, hide, real_config as real_folder  # noqa: E402
-from xbox import vibeconsoles  # noqa: E402
+from turns import emulated_left  # noqa: E402
+from xbox import refuse_unless_safe  # noqa: E402
 
 KEYS = {"up": "\x1b[A", "down": "\x1b[B", "right": "\x1b[C", "left": "\x1b[D", "enter": "\r", "esc": "\x1b",
         "tab": "\t", "space": " ", "backspace": "\x7f"}
@@ -48,21 +47,6 @@ def row_of(rows, label):
     return next((i for i, r in enumerate(rows) if row.search(r)), None)
 
 
-def emulated_left(folder=None):
-    """The `vibeconsole --emulated` processes still running, each described; with `folder`, only
-    that run's (another check, an agent's say, may run its own beside it: v9 ticket 94)."""
-    left = []
-    for pid, _, of in vibeconsoles():
-        if of is None or folder not in (None, of):
-            continue
-        try:  # the fields after the name, which may hold spaces: state, parent, group, session
-            state, parent, group, session = Path(f"/proc/{pid}/stat").read_text().rpartition(") ")[2].split()[:4]
-        except (FileNotFoundError, ProcessLookupError):
-            continue  # ended meanwhile
-        left.append(f"pid {pid} (parent {parent}, group {group}, session {session}, state {state}) --emulated {of}")
-    return left
-
-
 def check_ended(folder, seconds=2):
     """Fail, naming it, when a process of the run in `folder` is still there after `seconds`."""
     deadline = time.monotonic() + seconds
@@ -71,27 +55,13 @@ def check_ended(folder, seconds=2):
     assert not left, f"emulated run left running: {'; '.join(left)}"
 
 
-def clash(akai):
-    """Why a run (with an Akai emulator of its own: `akai`) can't start beside what runs now;
-    None when it can. An Akai emulator is a MIDI port every emulated run sees, and two of them
-    leave none chosen; an Xbox emulator is seen only by its own run (`hide`)."""
-    if akai and (left := emulated_left()):
-        return f"another emulated run would see this one's Akai: {'; '.join(left)}"
-    clients = Path("/proc/asound/seq/clients")
-    if clients.exists() and AKAI in clients.read_text():
-        return f"another check's Akai emulator is running ({AKAI}): this run would read it"
-    return None
-
-
 class Drive:
     def __init__(self, akai=False, xbox=False, mappings=(), command=(), devices=None, tuning=None, files=None,
                  real_config=False, size=(110, 30)):
         """`size`: the PTY's (columns, rows), from the start (ticket 236)."""
         assert shutil.which("bwrap"), "bwrap not found: install it (sudo dnf install bubblewrap)"
-        deadline = time.monotonic() + 5  # one on its way out, or a short check, is waited for
-        while (why := clash(akai)) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert not why, why
+        if xbox:
+            refuse_unless_safe()  # at once, not after the wait for a turn (Akai() and Run())
         self.real = real_folder() if real_config else None  # ticket 91: before anything starts
         self.akai_on, self.xbox_on, self.mappings, self.command = akai, xbox, list(mappings), command
         self.devices, self.tuning, self.files, self.size = devices, tuning, files, size

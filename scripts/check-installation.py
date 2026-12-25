@@ -14,24 +14,27 @@ import sys
 import tempfile
 import time
 
+from program import program
+
 # v7.7 ticket 265: the whole check runs under bwrap, like scripts/check-terminal.py: /dev/input
 # hidden (its daemon must not meet a connected controller), no journal, and its own network
 # namespace, so its copies don't meet the running login service's per-user lock.
-# v7.9 ticket 140: build first, once, before the re-exec (bwrap has no network), so the check
-# never runs a stale binary.
+# v7.9 ticket 140: build first, once, before bwrap (it has no network), so the check never runs a
+# stale binary. v9 ticket 151: its own copy, which this outer process removes at the end.
 if os.environ.get("VIBECONSOLE_CHECK_IN_BWRAP") != "1":
-    if subprocess.run(["cargo", "build", "--locked"], cwd=Path(__file__).resolve().parents[1]).returncode:
-        raise SystemExit("build: cargo build --locked failed (its error is above); nothing started")
+    binary = program()
     if shutil.which("bwrap"):
-        os.environ["VIBECONSOLE_CHECK_IN_BWRAP"] = "1"
-        os.execvp("bwrap", ["bwrap", "--dev-bind", "/", "/", "--unshare-net", "--tmpfs", "/dev/input",
-                            "--tmpfs", "/run/systemd/journal", sys.executable, *sys.argv])
+        raise SystemExit(subprocess.run(
+            ["bwrap", "--dev-bind", "/", "/", "--unshare-net", "--tmpfs", "/dev/input",
+             "--tmpfs", "/run/systemd/journal", sys.executable, *sys.argv],
+            env=os.environ | {"VIBECONSOLE_CHECK_IN_BWRAP": "1", "VIBECONSOLE_BINARY": str(binary)}).returncode)
     if os.environ.get("VIBECONSOLE_PTY_NO_BWRAP") != "1":
         raise SystemExit("bwrap not found: a connected controller could reach this check's daemon, so "
                          "nothing was run. Install it: sudo dnf install bubblewrap (or set "
                          "VIBECONSOLE_PTY_NO_BWRAP=1 on a machine with no input devices).")
 
-binary = Path(__file__).resolve().parents[1] / "target/debug/vibeconsole"
+else:
+    binary = Path(os.environ["VIBECONSOLE_BINARY"])
 
 # v7.8 ticket 63: install.sh's ticket lookup reads every subject style the repo uses.
 lookup = Path(__file__).resolve().parent / "build-ticket.sh"
@@ -52,6 +55,46 @@ with tempfile.TemporaryDirectory() as clone:
     found = subprocess.run([Path(clone) / "scripts/build-ticket.sh"], input="v7.8 ticket 38: x\n",
                            capture_output=True, text=True, check=True).stdout
     assert found.strip() == "v7.8 ticket 38", found
+
+# v9 ticket 151: a check's own copy of the build (scripts/program.py). The stand-in `cargo` makes
+# a test-only build the first `bad` times, as a `cargo test` ending between build and copy would.
+CHECK = "import program, sys; p = program.program(); print(p); sys.stdout.flush(); "
+with tempfile.TemporaryDirectory(prefix="vibeconsole-program-") as directory:
+    root = Path(directory)
+    (root / "cargo").write_text(
+        '#!/bin/sh\necho built >> "$CARGO_TARGET_DIR/builds"\nmkdir -p "$CARGO_TARGET_DIR/debug"\n'
+        'out="$CARGO_TARGET_DIR/debug/vibeconsole"\nprintf \'#!/bin/sh\\necho version of $0\\n\' > "$out"\nchmod +x "$out"\n'
+        'if [ "$(wc -l < "$CARGO_TARGET_DIR/builds")" -le "$BAD" ]; then echo "# real MIDI is not opened in tests" >> "$out"; fi\n')
+    (root / "cargo").chmod(0o755)
+
+    def check(bad, then="", **extra):
+        """A check that gets its program, then runs `then`: (exit status, output, errors, builds)."""
+        target = Path(tempfile.mkdtemp(dir=root))
+        env = {k: v for k, v in os.environ.items() if k != "VIBECONSOLE_BINARY"}
+        env |= {"PATH": f"{root}:{env['PATH']}", "CARGO_TARGET_DIR": str(target), "BAD": str(bad),
+                "PYTHONDONTWRITEBYTECODE": "1"} | extra
+        done = subprocess.run([sys.executable, "-c", CHECK + then], cwd=Path(__file__).resolve().parent, env=env,
+                              capture_output=True, text=True, timeout=30)
+        assert not list(target.glob("vibeconsole-check-*")), "a copy was left"
+        builds = target / "builds"
+        return done.returncode, done.stdout.splitlines(), done.stderr, len(builds.read_text().split()) if builds.exists() else 0
+
+    swap = "import os; from pathlib import Path; Path(os.environ['CARGO_TARGET_DIR'], 'debug/vibeconsole').write_text('swapped'); assert 'swapped' not in p.read_text(); assert p.name == 'vibeconsole'"
+    status, said, errors, builds = check(0, swap)
+    assert status == 0 and builds == 1 and said == [f"version of {said[-1]}", said[-1]], (status, said, errors, builds)
+    status, said, errors, builds = check(1)
+    assert status == 0 and builds == 2 and len(said) == 2, (status, said, errors, builds)
+    status, said, errors, builds = check(9)
+    assert status != 0 and builds == 2 and said == [] and "build: " in errors and "test-only" in errors, (status, said, errors, builds)
+    assert check(0, "raise AssertionError('failed')")[0] == 1
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):  # Ctrl+C, `timeout`, a closed terminal
+        assert check(0, f"import os, signal, time; os.kill(os.getpid(), signal.{name}); time.sleep(9)")[0] != 0
+    chosen = root / "chosen"
+    chosen.write_text("#!/bin/sh\necho chosen build\n")
+    chosen.chmod(0o755)
+    assert check(9, VIBECONSOLE_BINARY=str(chosen))[1] == ["chosen build", str(chosen)]
+    print("program: PASS (own copy, a test-only build refused, no copy left)")
+
 with tempfile.TemporaryDirectory(prefix="vibeconsole-install-") as directory:
     root = Path(directory)
     fake = root / "tools"

@@ -1,6 +1,7 @@
 """The emulated run, for the emulator checks (v7.8 tickets 01, 02): start the real binary in a
 PTY with `--emulated <dir>`, read its screen, read what it recorded, stop it. Importing it
-builds the binary first (once per script run), so a run never tests stale code (v7.9 ticket 137)."""
+builds the binary first (once per script run), so a run never tests stale code (v7.9 ticket 137),
+and takes this check's own copy of it (v9 ticket 151)."""
 import fcntl
 import json
 import os
@@ -11,16 +12,17 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
 import termios
 import threading
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from program import program  # noqa: E402
+import turns  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
-# v7.9 ticket 307: VIBECONSOLE_BINARY runs a check on another build, e.g. the installed one.
-BINARY = Path(os.environ.get("VIBECONSOLE_BINARY") or ROOT / "target/debug/vibeconsole")
-# v7.9 ticket 139: stamped like install.sh's build; its --version line prints first.
-if subprocess.run([ROOT / "scripts/build-debug.sh"]).returncode:
-    raise SystemExit("build: scripts/build-debug.sh failed (its error is above); nothing started")
+BINARY = program()  # VIBECONSOLE_BINARY picks another build, e.g. the installed one
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][A-Z0-9]")
 
 
@@ -119,6 +121,7 @@ class Run:
         self.master, self.slave = pty.openpty()
         columns, rows = size  # ticket 236: set before start, so the first screen has it too
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+        self._give_back = turns.take(akai=False)  # v9 ticket 151: not beside another check's Akai
         self.child = subprocess.Popen([*sandbox, BINARY, "--emulated", directory, *command], stdin=self.slave,
                                       stdout=self.slave, stderr=self.slave,
                                       env=without_bus(TERM="xterm-256color"), start_new_session=True)
@@ -162,6 +165,7 @@ class Run:
             os.close(self.slave)
             time.sleep(0.1)
             os.close(self.master)
+            self._give_back()
 
     def mark(self):
         """Where the screen is now, for `read_until(since=…)`."""
