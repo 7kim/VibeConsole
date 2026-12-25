@@ -19,6 +19,7 @@ mod show_lights;
 pub(crate) use screen_lock::LockSources;
 pub(crate) use screen_lock::{screen_lock_asking, screen_lock_line, screen_lock_now};
 mod speaker;
+mod t3;
 mod typed;
 
 use crate::actions::strings;
@@ -344,8 +345,12 @@ trait Devices {
     fn program(&self) -> Option<(crate::mappings::Context, crate::feedback::Payload)> {
         None
     }
-    fn label(&mut self, control: Control, _current: &[Mapping]) -> Result<Option<String>> {
-        Ok(Some(control.label()))
+    fn label(&mut self, control: Control, current: &[Mapping]) -> Result<Option<String>> {
+        Ok(self.known_label(control, current))
+    }
+    /// The control's label when nobody has to be asked for it.
+    fn known_label(&self, control: Control, _current: &[Mapping]) -> Option<String> {
+        Some(control.label())
     }
     /// An assignment was saved or removed inside `/configure` (v7 ticket 112): the session
     /// uses it from the next press.
@@ -589,6 +594,10 @@ trait Host {
             crate::gamepad::run_with_input(&args, Some(request))
                 .map_err(|e| format!("{} (the default agent): {e}", argv[0]).into())
         }
+    }
+    /// Its text from before a save that failed, over the key just added; the backup stays.
+    fn restore_t3_key_file(&mut self, text: &str) -> Result<()> {
+        crate::actions::write_atomic(&crate::actions::t3_key_file()?, text)
     }
     /// The free-key helper's write (v7 ticket 19): backup first, then an atomic write.
     fn write_t3_key_file(&mut self, text: &str) -> Result<String> {
@@ -2514,6 +2523,13 @@ impl Terminal {
                 self.notice = format!("Opening {} in Codex's terminal.", row.name);
                 return Ok(());
             }
+            Some(mappings::Host::T3) => {
+                self.actions
+                    .submit(Action::T3Thread(row.name.clone()), None)?;
+                self.clear_finished(std::slice::from_ref(&row.name));
+                self.notice = format!("Opening {}'s thread in T3 Code.", row.name);
+                return Ok(());
+            }
             None => return Err("a session VibeConsole didn't start; open it where it runs".into()),
         }
         self.clear_finished(std::slice::from_ref(&row.name));
@@ -3752,6 +3768,11 @@ impl Terminal {
                         Some("isn't running")
                     }
                     _ => Some("has no known state"),
+                };
+                // v9 ticket 21: T3 Code has its own; the line would only be a prompt there.
+                let why = match self.agents.in_t3(&agent) {
+                    true => Some("takes its model and effort in T3 Code"),
+                    false => why,
                 };
                 if let Some(why) = why {
                     self.notice = format!("{what} not sent: {agent} {why}");
@@ -9735,16 +9756,21 @@ impl Devices for Terminal {
             .filter(|_| self.modes.context_verified)
             .map(|payload| (self.context, payload))
     }
-    fn label(&mut self, control: Control, current: &[Mapping]) -> Result<Option<String>> {
+    fn known_label(&self, control: Control, current: &[Mapping]) -> Option<String> {
         let program = self.program();
-        if let Ok(name) = mappings::physical_name(
-            control,
-            Some(mappings::Input::Pad),
-            self.context,
-            program.as_ref(),
-        ) && !current.iter().any(|mapping| {
-            mapping.context == self.context && mapping.control != control && mapping.label == name
-        }) {
+        let pad = Some(mappings::Input::Pad);
+        mappings::physical_name(control, pad, self.context, program.as_ref())
+            .ok()
+            .filter(|name| {
+                !current.iter().any(|mapping| {
+                    mapping.context == self.context
+                        && mapping.control != control
+                        && mapping.label == *name
+                })
+            })
+    }
+    fn label(&mut self, control: Control, current: &[Mapping]) -> Result<Option<String>> {
+        if let Some(name) = self.known_label(control, current) {
             return Ok(Some(name));
         }
         let labels = pad_labels(control, current, self.context);
@@ -10906,7 +10932,7 @@ fn step_editor(
                         orca_mapping(ui, path, any, mappings::Input::Pad, None)?
                             .map(|m| Step::Do(m.action))
                     }
-                    11 => t3_action(ui, None)?.map(Step::Do),
+                    11 => t3::t3_action(ui, None)?.map(Step::Do),
                     12 => {
                         let agents = ui.herdr_agents()?;
                         choose(ui, "Focus which herdr agent?", &agents)?
@@ -11075,7 +11101,10 @@ fn store_step_sequence(
         }
     }
     config.validate().map_err(stage(Stage::Validation))?;
-    mappings::save_config(path, &config).map_err(stage(Stage::FileIo))?;
+    let written = t3::write_step_keys(ui, steps)?;
+    mappings::save_config(path, &config)
+        .map_err(stage(Stage::FileIo))
+        .map_err(|e| t3::put_back(ui, written, e))?;
     ui.applied().map_err(stage(Stage::ControllerIo))?;
     if ask {
         choose(
@@ -11304,17 +11333,12 @@ fn agents_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
             .agents
             .iter()
             .map(|a| {
-                let host = match a.host {
-                    mappings::Host::Tmux => format!("{} | tmux {}", a.launch, a.window),
-                    mappings::Host::Orca => format!(
-                        "Orca {} in {}",
-                        a.launch,
-                        config.agent_folder(a).unwrap_or("the default folder")
-                    ),
-                    mappings::Host::Herdr => "herdr".into(),
-                    mappings::Host::AppServer => format!(
-                        "app-server {} in {}",
-                        a.launch,
+                let host = match a.host.backend() {
+                    facts if facts.windows => format!("{} | tmux {}", a.launch, a.window),
+                    facts if facts.named => a.runs(),
+                    _ => format!(
+                        "{} in {}",
+                        a.runs(),
                         config.agent_folder(a).unwrap_or("the default folder")
                     ),
                 };
@@ -11397,20 +11421,26 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
     let existing = config.agents.get(index).cloned();
     let operation = if existing.is_some() {
         let mut rows = strings(&["Edit", "Remove"]);
-        if existing.as_ref().map(|a| a.host) == Some(mappings::Host::Orca) {
+        let host = existing.as_ref().map(|a| a.host);
+        if host.is_some_and(|h| h.backend().workspaces) {
             rows.push("Choose session".into());
         }
-        let session = rows.len();
+        let t3 = existing.as_ref().filter(|a| a.host == mappings::Host::T3);
+        if t3.is_some() {
+            rows.extend(strings(&t3::ROWS));
+        }
+        let back = rows.len();
         rows.push("Back".into());
         // v9 ticket 19: what works with it, and what doesn't, with why.
         let title = (existing.as_ref()).map_or("Agent".into(), |a| {
             format!("Agent {}\n{}", a.name, a.host.abilities())
         });
         let picked = choose(ui, &title, &rows)?;
-        if session == 3 && picked == Some(2) {
-            return choose_orca_session(ui, path, index, true);
+        match (picked.filter(|row| (2..back).contains(row)), t3) {
+            (Some(row), Some(agent)) => return t3::agent_row(ui, &agent.name, row - 2),
+            (Some(_), None) => return choose_orca_session(ui, path, index, true),
+            _ => picked,
         }
-        picked
     } else {
         Some(0)
     };
@@ -11428,8 +11458,9 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                     *follows = None;
                 }
             }
-            if let Err(error) = mappings::save_config(path, &config) {
-                not_saved(ui, &error)?;
+            match mappings::save_config(path, &config) {
+                Err(error) => not_saved(ui, &error)?,
+                Ok(()) => t3::keep_thread(ui, &removed, None)?,
             }
         }
         return Ok(());
@@ -11441,7 +11472,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
     else {
         return Ok(());
     };
-    // v7 ticket 49: where the agent lives. T3 Code has no supported way to send a prompt.
+    // v7 ticket 49: where the agent lives.
     let hosts = mappings::Host::ALL;
     let Some(host) = choose_saved(
         ui,
@@ -11451,7 +11482,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
             "Orca (a terminal in an Orca workspace; started with orca agent launch)",
             "herdr (an agent herdr runs, by its herdr name; start it in herdr)",
             "app-server (Codex only: VibeConsole runs it with codex app-server in its folder)",
-            "T3 Code",
+            "T3 Code (a thread its first prompt starts, in a folder T3 Code has as a project)",
         ]),
         existing
             .as_ref()
@@ -11460,33 +11491,34 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
     else {
         return Ok(());
     };
-    let Some(&host) = hosts.get(host) else {
-        not_saved(
-            ui,
-            &"validation: T3 Code can't host an agent: it has no supported way to send a prompt (no CLI); use tmux, Orca or herdr",
-        )?;
-        return Ok(());
-    };
+    let host = hosts[host];
     let (launch, window, dir) = match host {
         mappings::Host::Herdr => (name.clone(), name.clone(), String::new()),
         _ => {
             let orca = host.backend().workspaces;
             let app_server = host.backend().threads;
+            let t3 = host == mappings::Host::T3;
             let Some(launch) = text_entry(
                 ui,
                 if orca {
                     "Orca agent kind (e.g. claude, codex)"
                 } else if app_server {
                     "Launch command (codex)"
+                } else if t3 {
+                    "Model, as provider/model in T3 Code (t3: the project's own default)"
                 } else {
                     "Launch command"
                 },
-                existing.as_ref().map_or("", |a| &a.launch),
+                match &existing {
+                    Some(old) if !t3 || old.host == host => &old.launch,
+                    _ if t3 => vibeconsole_core::t3::DEFAULT_MODEL,
+                    _ => "",
+                },
             )?
             else {
                 return Ok(());
             };
-            let window = if orca || app_server {
+            let window = if !host.backend().windows {
                 name.clone()
             } else {
                 let Some(window) = text_entry(
@@ -11506,6 +11538,8 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                     "Orca workspace folder (absolute path or ${NAME}; empty uses the Settings default)"
                 } else if app_server {
                     "Codex's folder (absolute path or ${NAME}; empty uses the Settings default)"
+                } else if t3 {
+                    "T3 Code project folder (absolute path or ${NAME}; empty uses the Settings default)"
                 } else {
                     "Working directory (absolute path or ${NAME}; empty uses the Settings default)"
                 },
@@ -11568,6 +11602,9 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
             }
             mappings::save_config(path, &config)
         })();
+        if let (Ok(()), Some(old)) = (&saved, &existing) {
+            t3::keep_thread(ui, old, Some((&name, host)))?;
+        }
         match (saved, unchecked) {
             (Err(error), _) => {
                 // v7.9 ticket 127: a folder Orca refused offers the ones it has; a pick goes
@@ -17299,7 +17336,7 @@ fn prompt_target(
             return Ok(None);
         };
         let threads = (config.agents.iter()).find(|a| {
-            a.host.backend().threads && targets[target_index] == Target::Agent(a.name.clone())
+            a.host.backend().turns && targets[target_index] == Target::Agent(a.name.clone())
         });
         match choose(
             ui,
@@ -17310,7 +17347,7 @@ fn prompt_target(
                 not_saved(
                     ui,
                     &format!(
-                        "validation: {} uses Codex app-server and requires Paste and Enter",
+                        "validation: {} takes a prompt only as a whole turn and requires Paste and Enter",
                         agent.name
                     ),
                 )?;
@@ -17802,7 +17839,10 @@ fn available_favourite_rows(
             .and_then(|dir| prompt_files(&dir).ok())
             .unwrap_or_default(),
         8 => orca_rows(),
-        9 if ui.t3_key_file().is_ok() => t3_commands().into_iter().map(|(name, _)| name).collect(),
+        9 if ui.t3_key_file().is_ok() => t3::t3_commands()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect(),
         10 => ui.herdr_agents().unwrap_or_default(),
         11 => config
             .sequences
@@ -20007,79 +20047,6 @@ fn edit_step(
     Ok(edited)
 }
 
-/// The T3 Code family (v7 ticket 17): each command shows the key T3's own file binds it
-/// to now; the action reads the file again at every press.
-fn t3_commands() -> Vec<(String, String)> {
-    let mut commands = vec![
-        ("New chat".to_owned(), "chat.new".to_owned()),
-        ("Previous thread".into(), "thread.previous".into()),
-        ("Next thread".into(), "thread.next".into()),
-    ];
-    commands.extend((1..=9).map(|n| (format!("Thread {n}"), format!("thread.jump.{n}"))));
-    commands.extend(
-        [
-            ("Dictation", "composer.dictation"),
-            ("Model picker", "modelPicker.toggle"),
-            ("Effort", "composer.effort"),
-            ("Mode", "composer.mode"),
-            ("Terminal", "terminal.toggle"),
-            ("Command palette", "commandPalette.toggle"),
-        ]
-        .map(|(name, command)| (name.to_owned(), command.to_owned())),
-    );
-    commands
-}
-
-fn t3_action(ui: &mut impl Ui, stars: Option<&Path>) -> Result<Option<crate::actions::Action>> {
-    let commands = t3_commands();
-    let file = ui.t3_key_file()?;
-    let items = commands
-        .iter()
-        .map(|(name, command)| {
-            let keys = crate::actions::t3_keys(&file, command)
-                .map(|k| k.join("+"))
-                .unwrap_or_else(|_| "not bound".into());
-            (format!("{name} ({keys})"), name.clone())
-        })
-        .collect::<Vec<_>>();
-    let Some(index) = family_rows(
-        ui,
-        stars,
-        9,
-        "T3 Code (keys from your T3 key file)",
-        items,
-        None,
-    )?
-    else {
-        return Ok(None);
-    };
-    let (name, command) = &commands[index];
-    if crate::actions::t3_keys(&file, command).is_err() {
-        // v7 ticket 19: the free-key helper. Nothing is written until confirmed.
-        let key = crate::actions::free_t3_key(&file)?;
-        let shown = crate::actions::t3_keys(&format!(r#"[{{"key":"{key}","command":"c"}}]"#), "c")?
-            .join("+");
-        if question(
-            ui,
-            &format!(
-                "T3 has no key for {name}. Add the free {shown} to T3's key file? A backup is made first; your own keys stay."
-            ),
-            &strings(&["Cancel", &format!("Add {shown} for {name}")]),
-        )? != Some(1)
-        {
-            return Ok(None);
-        }
-        let backup =
-            ui.write_t3_key_file(&crate::actions::add_t3_binding(&file, command, &key)?)?;
-        choose(
-            ui,
-            &format!("Added {shown} for {name}. Backup: {backup}"),
-            &strings(&["Continue"]),
-        )?;
-    }
-    Ok(Some(crate::actions::Action::T3(command.clone())))
-}
-
 /// Orca's "needs me": the jump palette, then its first row (the agent waiting on you). Built
 /// here only, so a saved one is recognised when it's edited (v7 ticket 55).
 fn orca_needs_me() -> Result<crate::actions::Action> {
@@ -20898,7 +20865,7 @@ fn assignment_action(
         )
         .map_err(stage(Stage::Validation))?
     } else if family == 9 {
-        let Some(action) = t3_action(ui, Some(path))? else {
+        let Some(action) = t3::t3_action(ui, Some(path))? else {
             return Ok(None);
         };
         Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
@@ -21030,6 +20997,9 @@ fn review_assignment(
     } else if mapping.input == mappings::Input::Piano {
         let pad = mapping.control;
         mapping.label = format!("Piano channel {} note {}", pad.channel, pad.id);
+    } else if let Some(name) = ui.known_label(mapping.control, current) {
+        // v9 ticket 21: not a step: going back to it came straight forward, so Esc never left.
+        mapping.label = name;
     } else {
         steps.push(Step::Label);
     }
@@ -21578,6 +21548,7 @@ fn configure_steps(
         let mut browsing_favourites = false;
         loop {
             JUMP.with(|j| j.borrow_mut().take()); // a jump never outlives its choice
+            t3::forget_accepted();
             // v7.8 ticket 18: families star with F (★ first); "★ Favourites" lists every starred
             // action this control can take, and opens its family on that row.
             let offered = families(input);
@@ -21703,8 +21674,17 @@ fn configure_steps(
             else {
                 continue;
             };
+            // v9 ticket 21: T3's file first; when it can't be written, nothing is saved.
+            let written = match t3::write_keys(ui, [&mapping.action]) {
+                Ok(written) => written,
+                Err(error) => {
+                    not_saved(ui, &error)?;
+                    continue;
+                }
+            };
             commit(path, current, pad, mapping.context, Some(mapping), profile)
-                .map_err(stage(Stage::FileIo))?;
+                .map_err(stage(Stage::FileIo))
+                .map_err(|e| t3::put_back(ui, written, e))?;
             ui.applied().map_err(stage(Stage::ControllerIo))?;
             if finish {
                 return Ok(());

@@ -81,6 +81,7 @@ pub fn word(mapping: &crate::mappings::Mapping) -> String {
         | Action::OpenWhisprAssistant
         | Action::Answer
         | Action::T3(_)
+        | Action::T3Thread(_)
         | Action::OpenVibeConsole
         | Action::Project(_)) => action.description(),
     }

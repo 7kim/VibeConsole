@@ -1260,12 +1260,7 @@ impl Pages {
                 let n = cap(config.agents.len());
                 let mut rows = vec![head("Agents · tmux attach -t vibe")];
                 for (index, agent) in config.agents.iter().take(n).enumerate() {
-                    let host = match agent.host {
-                        mappings::Host::Tmux => format!("tmux {}", agent.launch),
-                        mappings::Host::Orca => format!("Orca {}", agent.launch),
-                        mappings::Host::Herdr => "herdr".into(),
-                        mappings::Host::AppServer => format!("app-server {}", agent.launch),
-                    };
+                    let host = agent.runs();
                     let state = (run.agents.states.iter())
                         .find(|(name, _, _)| *name == agent.name)
                         .map_or(AgentState::StatusUnknown, |(_, _, state)| *state);

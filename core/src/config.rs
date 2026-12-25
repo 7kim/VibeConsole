@@ -107,8 +107,9 @@ pub const DEVICES_VERSION: u64 = 15;
 /// agents.json: v2 (v7.8 ticket 47) adds `agent_installer`; v1 files load Auto. v3 (v7.9
 /// ticket 141) adds host `app-server`; v2 files load unchanged. v4 (v9 ticket 102) adds an Orca
 /// agent's `session`; older files load none. v5 (v9 ticket 17) adds `projects`, and an agent names
-/// one as its `project`; an older file's folders (`dir`, and lights.json's) become projects.
-pub const AGENTS_VERSION: u64 = 5;
+/// one as its `project`; an older file's folders (`dir`, and lights.json's) become projects. v6 (v9
+/// ticket 21) adds host `t3-code`; v5 files load unchanged.
+pub const AGENTS_VERSION: u64 = 6;
 /// The version this VibeConsole saves `file` as.
 fn newest(file: &str) -> u64 {
     match file {
@@ -2696,6 +2697,51 @@ mod tests {
     /// v7.9 ticket 141: agents.json v3 saves host app-server; a v2 file loads unchanged.
     /// app-server with a non-Codex launch, or with no folder, is refused naming the agent,
     /// and the last valid file stays.
+    /// v9 ticket 21: a v5 file loads unchanged; host `t3-code` round-trips in v6, and a wrong
+    /// model or no folder is refused at save with the last valid file kept.
+    #[test]
+    fn agents_json_v6_has_t3_code_and_v5_loads_unchanged() {
+        let dir = folder("t3-code-host");
+        let path = dir.join("mappings.tsv");
+        let config = changed();
+        mappings::save_config(&path, &config).unwrap();
+        let file = dir.join("agents.json");
+        let mut v5: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        v5["version"] = 5.into();
+        fs::write(&file, serde_json::to_string_pretty(&v5).unwrap()).unwrap();
+        super::forget(&file);
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+
+        let mut t3 = mappings::Agent::new("t3", "codex/gpt-5.5", "t3").unwrap();
+        t3.host = mappings::Host::T3;
+        t3.project = Some("work".into());
+        let mut with = config;
+        with.projects
+            .push(crate::projects::Project::new("work", "/work"));
+        with.agents.push(t3);
+        mappings::save_config(&path, &with).unwrap();
+        let good = fs::read_to_string(&file).unwrap();
+        let saved: Value = serde_json::from_str(&good).unwrap();
+        assert_eq!(saved["version"], 6);
+        let last = saved["agents"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["host"], "t3-code");
+        assert_eq!(mappings::load_config(&path).unwrap(), with);
+
+        let mut model = with.clone();
+        model.agents.last_mut().unwrap().launch = "claude".into();
+        let mut no_folder = with.clone();
+        no_folder.agents.last_mut().unwrap().project = None;
+        for (bad, says) in [
+            (model, "T3 Code agent t3: its model must be provider/model"),
+            (no_folder, "t3-code agent t3 needs a folder"),
+        ] {
+            let error = mappings::save_config(&path, &bad).unwrap_err().to_string();
+            assert!(error.contains(says), "{error}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), good);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn agents_json_v3_has_app_server_and_v2_loads_unchanged() {
         let dir = folder("app-server-host");

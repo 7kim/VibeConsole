@@ -1,0 +1,180 @@
+{
+  "recorded": "t3 0.1.17 (npm, linux-x64), 25 Dec 2026, isolated home, a stand-in ACP agent: t3 thread start|send|show --json",
+  "start": {
+    "threadId": "mcp:d074dae6-9e04-45e0-8094-79862b5da68c",
+    "projectId": "9fe7a9ad-00b4-4491-8fd3-50a6ae05b417",
+    "runId": "run:thread:mcp%3Ad074dae6-9e04-45e0-8094-79862b5da68c:ordinal:1"
+  },
+  "send": {
+    "threadId": "mcp:d074dae6-9e04-45e0-8094-79862b5da68c",
+    "link": "https://app.t3.codes/threads/d7049842-2e71-4646-a8a6-57724a999416/mcp%3Ad074dae6-9e04-45e0-8094-79862b5da68c",
+    "messageId": "message:mcp:client%3Ae16b1cfa-9571-4690-9ad1-0b4acbe71ba9:thread-send:ae838d9b-1880-417f-81d8-022e7043cf7f",
+    "runId": "run:thread:mcp%3Ad074dae6-9e04-45e0-8094-79862b5da68c:ordinal:3",
+    "status": "starting",
+    "delivery": "started"
+  },
+  "done": {
+    "thread": {
+      "threadId": "mcp:d074dae6-9e04-45e0-8094-79862b5da68c",
+      "projectId": "9fe7a9ad-00b4-4491-8fd3-50a6ae05b417",
+      "title": "Say hello",
+      "link": "https://app.t3.codes/threads/d7049842-2e71-4646-a8a6-57724a999416/mcp%3Ad074dae6-9e04-45e0-8094-79862b5da68c",
+      "createdBy": "agent",
+      "creationSource": "mcp",
+      "status": "completed",
+      "latestRunId": "run:thread:mcp%3Ad074dae6-9e04-45e0-8094-79862b5da68c:ordinal:1",
+      "activeRunId": null,
+      "providerInstanceId": "fake",
+      "model": "m",
+      "runtimeMode": "approval-required",
+      "interactionMode": "default",
+      "linkedPullRequest": null,
+      "titleRegeneration": null,
+      "branch": "master",
+      "worktreePath": null,
+      "parentThreadId": null,
+      "relationshipToParent": null,
+      "runCount": 1,
+      "itemCount": 4,
+      "pendingRequestCount": 0,
+      "archived": false,
+      "settled": false,
+      "settledAt": null,
+      "snoozed": false,
+      "snoozedUntil": null,
+      "createdAt": "2026-12-24T22:20:35.323Z",
+      "updatedAt": "2026-12-24T22:20:35.781Z"
+    },
+    "messages": [
+      {
+        "role": "assistant",
+        "runId": "run:thread:mcp%3Ad074dae6-9e04-45e0-8094-79862b5da68c:ordinal:1",
+        "text": "Hello from the stand-in."
+      }
+    ],
+    "error": null
+  },
+  "running": {
+    "thread": {
+      "threadId": "mcp:7fe1ea01-7187-4665-a890-f399999c9d11",
+      "projectId": "9fe7a9ad-00b4-4491-8fd3-50a6ae05b417",
+      "title": "XSLOW please",
+      "link": "https://app.t3.codes/threads/d7049842-2e71-4646-a8a6-57724a999416/mcp%3A7fe1ea01-7187-4665-a890-f399999c9d11",
+      "createdBy": "agent",
+      "creationSource": "mcp",
+      "status": "running",
+      "latestRunId": "run:thread:mcp%3A7fe1ea01-7187-4665-a890-f399999c9d11:ordinal:1",
+      "activeRunId": "run:thread:mcp%3A7fe1ea01-7187-4665-a890-f399999c9d11:ordinal:1",
+      "providerInstanceId": "fake",
+      "model": "m",
+      "runtimeMode": "approval-required",
+      "interactionMode": "default",
+      "linkedPullRequest": null,
+      "titleRegeneration": null,
+      "branch": "master",
+      "worktreePath": null,
+      "parentThreadId": null,
+      "relationshipToParent": null,
+      "runCount": 1,
+      "itemCount": 2,
+      "pendingRequestCount": 0,
+      "archived": false,
+      "settled": false,
+      "settledAt": null,
+      "snoozed": false,
+      "snoozedUntil": null,
+      "createdAt": "2026-12-24T22:20:35.322Z",
+      "updatedAt": "2026-12-24T22:20:35.684Z"
+    },
+    "messages": [
+      {
+        "role": "user",
+        "runId": "run:thread:mcp%3A7fe1ea01-7187-4665-a890-f399999c9d11:ordinal:1",
+        "text": "XSLOW please"
+      }
+    ],
+    "error": null
+  },
+  "permission": {
+    "thread": {
+      "threadId": "mcp:80598848-752a-47f3-9ca9-d90ba67ef212",
+      "projectId": "9fe7a9ad-00b4-4491-8fd3-50a6ae05b417",
+      "title": "XASK please",
+      "link": "https://app.t3.codes/threads/d7049842-2e71-4646-a8a6-57724a999416/mcp%3A80598848-752a-47f3-9ca9-d90ba67ef212",
+      "createdBy": "agent",
+      "creationSource": "mcp",
+      "status": "running",
+      "latestRunId": "run:thread:mcp%3A80598848-752a-47f3-9ca9-d90ba67ef212:ordinal:1",
+      "activeRunId": "run:thread:mcp%3A80598848-752a-47f3-9ca9-d90ba67ef212:ordinal:1",
+      "providerInstanceId": "fake",
+      "model": "m",
+      "runtimeMode": "approval-required",
+      "interactionMode": "default",
+      "linkedPullRequest": null,
+      "titleRegeneration": null,
+      "branch": "master",
+      "worktreePath": null,
+      "parentThreadId": null,
+      "relationshipToParent": null,
+      "runCount": 1,
+      "itemCount": 4,
+      "pendingRequestCount": 1,
+      "archived": false,
+      "settled": false,
+      "settledAt": null,
+      "snoozed": false,
+      "snoozedUntil": null,
+      "createdAt": "2026-12-24T22:20:35.313Z",
+      "updatedAt": "2026-12-24T22:20:35.654Z"
+    },
+    "messages": [
+      {
+        "role": "user",
+        "runId": "run:thread:mcp%3A80598848-752a-47f3-9ca9-d90ba67ef212:ordinal:1",
+        "text": "XASK please"
+      }
+    ],
+    "error": null
+  },
+  "failed": {
+    "thread": {
+      "threadId": "mcp:099895a1-8bba-4792-8fc2-c9c0def1dfd0",
+      "projectId": "9fe7a9ad-00b4-4491-8fd3-50a6ae05b417",
+      "title": "XFAIL please",
+      "link": "https://app.t3.codes/threads/d7049842-2e71-4646-a8a6-57724a999416/mcp%3A099895a1-8bba-4792-8fc2-c9c0def1dfd0",
+      "createdBy": "agent",
+      "creationSource": "mcp",
+      "status": "failed",
+      "latestRunId": "run:thread:mcp%3A099895a1-8bba-4792-8fc2-c9c0def1dfd0:ordinal:1",
+      "activeRunId": null,
+      "providerInstanceId": "fake",
+      "model": "m",
+      "runtimeMode": "approval-required",
+      "interactionMode": "default",
+      "linkedPullRequest": null,
+      "titleRegeneration": null,
+      "branch": "master",
+      "worktreePath": null,
+      "parentThreadId": null,
+      "relationshipToParent": null,
+      "runCount": 1,
+      "itemCount": 4,
+      "pendingRequestCount": 0,
+      "archived": false,
+      "settled": false,
+      "settledAt": null,
+      "snoozed": false,
+      "snoozedUntil": null,
+      "createdAt": "2026-12-24T22:20:35.323Z",
+      "updatedAt": "2026-12-24T22:20:35.845Z"
+    },
+    "messages": [
+      {
+        "role": "user",
+        "runId": "run:thread:mcp%3A099895a1-8bba-4792-8fc2-c9c0def1dfd0:ordinal:1",
+        "text": "XFAIL please"
+      }
+    ],
+    "error": "the stand-in failed"
+  }
+}

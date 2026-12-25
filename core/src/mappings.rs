@@ -2178,7 +2178,8 @@ pub fn map_agents_request(
             // v7.7 ticket 182
             Host::Tmux => crate::actions::Action::TmuxJump(agent.window.clone()),
             // v7.9 ticket 141: no pad jump; Live › Go to opens Codex's terminal (ticket 143).
-            Host::AppServer => continue,
+            // v9 ticket 21: nor to T3 Code; Go to opens its thread.
+            _ => continue,
         };
         actions += &format!("- jump to {}: {}\n", agent.name, action.encode());
     }
@@ -3677,8 +3678,7 @@ pub struct Agent {
     #[serde(deserialize_with = "crate::config::files::nullable")]
     pub session: Option<String>,
 }
-/// Where an agent lives (v7 ticket 49). T3 Code has no supported way to send a prompt, so
-/// it can't host one.
+/// Where an agent lives (v7 ticket 49).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Host {
     #[default]
@@ -3687,6 +3687,8 @@ pub enum Host {
     Herdr,
     /// v7.9 ticket 141: a Codex session VibeConsole runs through `codex app-server`.
     AppServer,
+    /// v9 ticket 21: a thread in T3 Code, through its `t3` command.
+    T3,
 }
 /// v9 ticket 13: what a host is and can do; callers ask this instead of comparing hosts.
 pub struct HostFacts {
@@ -3698,8 +3700,10 @@ pub struct HostFacts {
     pub workspaces: bool,
     /// It knows its agents by their names.
     pub named: bool,
-    /// Its agents are threads VibeConsole sends turns to; a prompt is always submitted.
+    /// VibeConsole runs its agents' threads itself.
     pub threads: bool,
+    /// A prompt is a turn in the agent's folder: it needs one, and is always submitted.
+    pub turns: bool,
     /// v9 ticket 19: what VibeConsole can't do with its agents, each with why; it can do the
     /// rest of [`Ability::ALL`].
     pub cannot: &'static [(Ability, &'static str)],
@@ -3771,7 +3775,13 @@ impl Host {
         )
     }
 
-    pub const ALL: [Self; 4] = [Self::Tmux, Self::Orca, Self::Herdr, Self::AppServer];
+    pub const ALL: [Self; 5] = [
+        Self::Tmux,
+        Self::Orca,
+        Self::Herdr,
+        Self::AppServer,
+        Self::T3,
+    ];
     /// The one place that tells hosts apart by name for what they are.
     pub const fn backend(self) -> &'static HostFacts {
         const NONE: HostFacts = HostFacts {
@@ -3780,6 +3790,7 @@ impl Host {
             workspaces: false,
             named: false,
             threads: false,
+            turns: false,
             cannot: &[(Ability::Read, NOT_YET), (Ability::Close, NOT_YET)],
         };
         match self {
@@ -3820,6 +3831,7 @@ impl Host {
             Self::AppServer => &HostFacts {
                 text: "app-server",
                 threads: true,
+                turns: true,
                 cannot: &[
                     (Ability::Answer, "answer in Codex's own terminal"),
                     (
@@ -3828,6 +3840,23 @@ impl Host {
                     ),
                     (Ability::Read, NOT_YET),
                     (Ability::Close, NOT_YET),
+                ],
+                ..NONE
+            },
+            Self::T3 => &HostFacts {
+                text: "t3-code",
+                turns: true,
+                cannot: &[
+                    (
+                        Ability::Start,
+                        "its first prompt starts its thread; send it one",
+                    ),
+                    (
+                        Ability::SendWithoutEnter,
+                        "T3 Code always submits a prompt; turn Enter on for this prompt",
+                    ),
+                    (Ability::Answer, "answer in T3 Code"),
+                    (Ability::Close, "archive its thread in T3 Code"),
                 ],
                 ..NONE
             },
@@ -3841,8 +3870,10 @@ impl Host {
             .into_iter()
             .find(|h| h.text() == text)
             .ok_or_else(|| {
-                format!("unknown agent host {text:?}; expected tmux, orca, herdr or app-server")
-                    .into()
+                format!(
+                    "unknown agent host {text:?}; expected tmux, orca, herdr, app-server or t3-code"
+                )
+                .into()
             })
     }
 }
@@ -3855,6 +3886,18 @@ pub fn herdr_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 impl Agent {
+    /// What it runs and where, as the pages name it: `tmux claude`, `T3 Code codex/gpt-5.5`.
+    pub fn runs(&self) -> String {
+        match self.host {
+            Host::Herdr => "herdr".into(),
+            Host::Orca => format!("Orca {}", self.launch),
+            Host::T3 => match self.launch.as_str() {
+                crate::t3::DEFAULT_MODEL => "T3 Code".into(),
+                model => format!("T3 Code {model}"),
+            },
+            host => format!("{} {}", host.text(), self.launch),
+        }
+    }
     pub fn new(name: &str, launch: &str, window: &str) -> Result<Self> {
         let line = !launch.trim().is_empty()
             && launch.len() <= 4096
@@ -4042,6 +4085,13 @@ pub(crate) fn validate_agents(agents: &[Agent]) -> Result<()> {
                     agent.name
                 )));
             }
+            Host::T3 if !crate::t3::valid_launch(&agent.launch) => {
+                return Err(at(format!("[{i}].launch"))(format!(
+                    "T3 Code agent {}: {}",
+                    agent.name,
+                    crate::t3::MODEL_RULE
+                )));
+            }
             _ => {}
         }
         let same = |field: &str, text: fn(&Agent) -> &str| {
@@ -4065,9 +4115,9 @@ impl Config {
         crate::projects::validate(&self.projects).map_err(at("projects"))?;
         crate::projects::validate_programs(&self.program_projects)?;
         validate_agents(&self.agents).map_err(at("agents"))?;
-        // v7.9 ticket 141: the app-server runs its thread in the agent's folder.
+        // v7.9 ticket 141: app-server and T3 Code run the agent's thread in its folder.
         for (i, agent) in self.agents.iter().enumerate() {
-            if !agent.host.backend().threads {
+            if !agent.host.backend().turns {
                 continue;
             }
             let field = match (&agent.project, &self.agent_dir) {
@@ -4076,7 +4126,8 @@ impl Config {
             };
             if (self.agent_directory(agent).map_err(at(field.as_str()))?).is_none() {
                 return Err(at(field)(format!(
-                    "app-server agent {} needs a folder; set one in Settings or Agents",
+                    "{} agent {} needs a folder; set one in Settings or Agents",
+                    agent.host.text(),
                     agent.name
                 )));
             }
@@ -4831,7 +4882,7 @@ fn app_server_pastes(config: &Config) -> Vec<(&str, &str)> {
                 ..
             } if agents
                 .iter()
-                .any(|agent| agent.host.backend().threads && agent.name == *name) =>
+                .any(|agent| agent.host.backend().turns && agent.name == *name) =>
             {
                 found.push((file, name));
             }
@@ -4891,7 +4942,7 @@ pub(crate) fn refuse_app_server_paste(config: &Config, existing: Option<&Path>) 
     }
     if let Some((file, name)) = invalid.first() {
         return Err(format!(
-            "prompt {file}: {name} uses Codex app-server and requires Paste and Enter"
+            "prompt {file}: {name} takes a prompt only as a whole turn and requires Paste and Enter"
         )
         .into());
     }
@@ -5075,7 +5126,8 @@ mod tests {
             .push(Mapping::new_action(control, Input::Pad, prompt(false)).unwrap());
         let error = save_config(&path, &config).unwrap_err().to_string();
         assert!(
-            error.contains("work uses Codex app-server") && error.contains("Paste and Enter"),
+            error.contains("work takes a prompt only as a whole turn")
+                && error.contains("Paste and Enter"),
             "{error}"
         );
         assert_eq!(config_bytes(&path), before);

@@ -544,6 +544,10 @@ pub(crate) fn launch(path: &str, cancelled: &impl Fn() -> bool) -> Result<String
         dispatch_unpiped(launcher(in_unit()), args, cancelled).map(|()| String::new())
     })
 }
+/// v9 ticket 21: opens `link` with the app that registered its scheme, as one argument.
+pub(crate) fn open_link(link: &str, cancelled: &impl Fn() -> bool) -> Result<()> {
+    dispatch_unpiped(launcher(in_unit()), &strings(&["open", link]), cancelled)
+}
 /// `gio`, scoped inside the login service: stopping it must not half-kill Flow or apps (ticket 18).
 /// Its own process group: Ctrl+C in VibeConsole's terminal must not reach the launched app.
 pub(crate) fn launcher(in_unit: bool) -> Command {

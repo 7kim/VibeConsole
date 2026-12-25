@@ -746,6 +746,7 @@ pub enum Source {
     Orca,
     Herdr,
     AppServer,
+    T3,
     /// The agent's own status signal (OSC 7501), as the host it runs in passed it on.
     Signal,
 }
@@ -757,6 +758,7 @@ impl Source {
             Self::Herdr => "herdr",
             // Its hook and the app server write the same report.
             Self::AppServer => "Codex",
+            Self::T3 => "T3 Code",
             Self::Signal => "its status signal",
         }
     }
@@ -799,7 +801,7 @@ pub fn signal(value: &serde_json::Value) -> Option<Report> {
     })
 }
 /// A program's words, safe to show: no control or invisible formatting characters, 200 at most.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let hidden = |c: char| {
         c.is_control()
             || matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')

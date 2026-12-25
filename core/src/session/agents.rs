@@ -116,6 +116,11 @@ enum Heard {
 }
 
 impl Agents {
+    /// v9 ticket 21: whether `agent` is a T3 Code thread.
+    pub fn in_t3(&self, agent: &str) -> bool {
+        (self.states.iter().zip(&self.places))
+            .any(|((name, ..), (host, _))| name == agent && *host == mappings::Host::T3)
+    }
     /// Who runs where, as `config`, Orca (`live`, asked only when it hosts an agent) and the
     /// hooks' sessions say; the sessions outside go to the lights. Returns Orca agents' states
     /// by their own hook sessions, for [`Self::settle`].
@@ -653,6 +658,41 @@ impl Agents {
                     Heard::There
                 }
                 Some(state) => by(Source::Herdr, state),
+            },
+            Host::T3 => match crate::t3::seen(name) {
+                None => Heard::NotAsked,
+                Some(crate::t3::Seen::NotRunning) => by(Source::T3, AgentState::NotRunning),
+                Some(crate::t3::Seen::Unknown) => by(Source::T3, AgentState::StatusUnknown),
+                Some(crate::t3::Seen::Thread(thread)) => {
+                    let Report {
+                        state, reason, at, ..
+                    } = thread.report;
+                    // Going to a finished agent attends to it (`to_idle` writes that down); T3
+                    // keeps saying finished until its next turn.
+                    let attended = crate::status::read(name) == AgentState::Idle
+                        && (crate::status::report_age(name))
+                            .is_some_and(|age| at.elapsed().is_ok_and(|said| age < said));
+                    let attended = state == AgentState::Finished
+                        && if attended {
+                            // Kept past a reboot; not kept, this session's own mark still counts.
+                            if !crate::t3::attended(name, &thread.run) {
+                                let _ = crate::t3::attend(name, &thread.run);
+                            }
+                            true
+                        } else {
+                            crate::t3::attended(name, &thread.run)
+                        };
+                    match state {
+                        AgentState::Finished if attended => by(Source::T3, AgentState::Idle),
+                        _ => Heard::State(
+                            state,
+                            Said {
+                                from: Source::T3,
+                                reason,
+                            },
+                        ),
+                    }
+                }
             },
             // Not running is already its state (`agent_state`).
             Host::AppServer => match crate::app_server::running(name) {

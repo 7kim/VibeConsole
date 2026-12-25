@@ -1,0 +1,523 @@
+//! v9 ticket 21: agents in T3 Code. Each agent is one T3 Code thread, driven by T3's own command
+//! on this computer (`t3 thread start|send|show --json`, recorded from 0.1.17 in
+//! `testdata/t3-threads.json`). Its first prompt starts the thread; the thread's id is kept, so
+//! later prompts, its state, its reply and "go to" are that same thread, also after a restart.
+use crate::Result;
+use crate::actions::strings;
+use crate::status::{AgentState, Report, Source};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{
+    Mutex, PoisonError,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant, SystemTime};
+
+/// `launch` of an agent that takes T3 Code's own model for the project.
+pub const DEFAULT_MODEL: &str = "t3";
+pub const MODEL_RULE: &str = "its model must be provider/model as T3 Code names them (e.g. codex/gpt-5.5), or t3 for T3's own default";
+/// One `t3` call; it starts in under half a second, a new thread's worktree takes longer.
+pub(crate) const LIMIT: Duration = Duration::from_secs(20);
+/// Asking about a thread, also from a screen that waits for it.
+const SHOW_LIMIT: Duration = Duration::from_secs(5);
+/// How often a thread's state is asked: each ask is a whole `t3` process (0.4 s).
+const EVERY: Duration = Duration::from_secs(5);
+/// After T3 Code didn't answer.
+const RETRY: Duration = Duration::from_secs(30);
+
+/// `t3`, or `provider/model`: words T3 gets as single arguments.
+pub fn valid_launch(launch: &str) -> bool {
+    let word =
+        |w: &str| !w.is_empty() && !w.starts_with('-') && !w.contains(|c: char| c.is_whitespace());
+    launch == DEFAULT_MODEL
+        || (launch.split_once('/')).is_some_and(|(provider, model)| word(provider) && word(model))
+}
+/// A thread id T3 gave (`mcp:<uuid>`), safe as an argument and in a line of a file.
+fn valid_thread(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && !id.starts_with('-')
+        && (id.bytes()).all(|b| b.is_ascii_alphanumeric() || b":-_.%".contains(&b))
+}
+/// Beside the usage counts, so a thread outlives a reboot; tests keep to their own state folder.
+fn file(kind: &str, agent: &str) -> Result<PathBuf> {
+    if !crate::mappings::simple_name(agent) {
+        return Err("invalid agent name".into());
+    }
+    #[cfg(any(test, feature = "fakes"))]
+    let dir = crate::status::state_dir()?;
+    #[cfg(not(any(test, feature = "fakes")))]
+    let dir = crate::usage::dir()?.with_file_name("t3");
+    Ok(dir.join(format!("t3-{kind}-{agent}")))
+}
+/// The agent's saved line: its thread, then the model and folder it was started with.
+fn line(agent: &str) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(file("thread", agent).ok()?).ok()?;
+    let (id, with) = text.trim_end_matches('\n').split_once('\t')?;
+    valid_thread(id).then(|| (id.into(), with.into()))
+}
+pub fn saved_thread(agent: &str) -> Option<String> {
+    Some(line(agent)?.0)
+}
+/// The agent's next prompt starts a new thread; the old one stays in T3 Code.
+pub fn forget(agent: &str) -> Result<()> {
+    for kind in ["thread", "seen"] {
+        match std::fs::remove_file(file(kind, agent)?) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("T3 thread file: {e}").into());
+            }
+            _ => {}
+        }
+    }
+    lock().remove(agent);
+    Ok(())
+}
+/// A renamed agent keeps its thread.
+pub fn rename(old: &str, new: &str) -> Result<()> {
+    forget(new)?;
+    for kind in ["thread", "seen"] {
+        match std::fs::rename(file(kind, old)?, file(kind, new)?) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("T3 thread file: {e}").into());
+            }
+            _ => {}
+        }
+    }
+    lock().remove(old);
+    Ok(())
+}
+/// Whether the user went to the agent since `run` finished: T3 goes on saying "completed", also
+/// after a reboot, so the run is written down.
+pub fn attended(agent: &str, run: &str) -> bool {
+    file("seen", agent)
+        .and_then(|file| Ok(std::fs::read_to_string(file)?))
+        .is_ok_and(|seen| seen == run)
+}
+pub fn attend(agent: &str, run: &str) -> Result<()> {
+    crate::actions::write_atomic(&file("seen", agent)?, run)
+}
+/// T3's command: on PATH, or where its installer puts it (the login service's PATH is short).
+fn program() -> Result<Command> {
+    #[cfg(test)]
+    if crate::stand_in().is_some() {
+        return Ok(crate::program("t3"));
+    }
+    if crate::emulated().is_some() {
+        return Ok(crate::program("t3"));
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let home = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin"));
+    (std::env::split_paths(&path).chain(home))
+        .map(|dir| dir.join("t3"))
+        .find(|p| p.is_file())
+        .map(crate::program)
+        .ok_or_else(|| {
+            "T3 Code's t3 command isn't installed; its docs (t3.codes/docs/install) say how".into()
+        })
+}
+/// One `t3` call, each argument one argument; its error is T3's own line.
+pub(crate) fn run(
+    args: &[String],
+    limit: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String> {
+    let data = crate::actions::dispatch_bytes(program()?, args, &cancelled, 4 << 20, limit)?;
+    Ok(String::from_utf8_lossy(&data).trim().to_owned())
+}
+fn json(stage: &str, text: &str) -> Result<Value> {
+    serde_json::from_str(text).map_err(|e| format!("{stage}: not JSON: {e}").into())
+}
+/// Sends `text` to the agent's thread, or starts it with `text` in `folder` when it has none, or
+/// has one started with another folder or model, or T3 no longer has it. Returns what T3 said
+/// became of it.
+pub fn prompt(
+    agent: &str,
+    folder: &str,
+    launch: &str,
+    text: &str,
+    run: &mut dyn FnMut(&[String]) -> Result<String>,
+) -> Result<&'static str> {
+    let with = format!("{launch}\t{folder}");
+    let mut gone = false;
+    if let Some((id, _)) = line(agent).filter(|(_, started)| *started == with) {
+        match run(&strings(&["thread", "send", "--json", "--", &id, text])) {
+            Ok(reply) => {
+                let reply = json("T3 Code thread send", &reply)?;
+                lock().remove(agent); // what it said before the prompt is old
+                return Ok(match reply["delivery"].as_str() {
+                    Some("started") => "turn started",
+                    Some("answered") => "answered its question",
+                    Some("queued") => "queued behind its current turn",
+                    _ => "turn start not confirmed",
+                });
+            }
+            Err(e) if e.to_string().contains("is no longer available") => gone = true,
+            Err(e) => return Err(format!("T3 Code thread send: {e}").into()),
+        }
+    }
+    let mut args = strings(&["thread", "start", "--json"]);
+    if let Some((provider, model)) = launch.split_once('/') {
+        args.extend(strings(&["--provider", provider, "--model", model]));
+    }
+    args.extend(strings(&["--", folder, text]));
+    let reply = run(&args).map_err(|e| {
+        let e = e.to_string();
+        let fix = if e.contains("No T3 Code project matches") {
+            "; add the folder as a project in T3 Code"
+        } else if e.contains("no default model") {
+            "; choose the project's model in T3 Code, or set this agent's in 3 Agents"
+        } else if e.contains("timed out") || e.contains("cancelled") {
+            "; the thread may have started: look in T3 Code before you send it again"
+        } else {
+            ""
+        };
+        format!("T3 Code thread start: {e}{fix}")
+    })?;
+    let reply = json("T3 Code thread start", &reply)?;
+    let id = (reply["threadId"].as_str())
+        .filter(|id| valid_thread(id))
+        .ok_or("T3 Code thread start: no valid thread id in the reply")?;
+    let file = file("thread", agent)?;
+    (std::fs::create_dir_all(file.parent().ok_or("no folder")?).map_err(Into::into))
+        .and_then(|()| crate::actions::write_atomic(&file, &format!("{id}\t{with}\n")))
+        .map_err(|e| {
+            format!("T3 Code thread start: it started, but keeping its id failed: {e}; the next prompt starts another")
+        })?;
+    lock().remove(agent);
+    Ok(match gone {
+        true => "new thread started; T3 Code no longer has the old one",
+        false => "new thread started",
+    })
+}
+
+/// What `t3 thread show --json` says of a thread.
+#[derive(Clone, Debug)]
+pub struct Thread {
+    pub report: Report,
+    /// Opens exactly this thread in the T3 Code app.
+    pub link: Option<String>,
+    /// Its latest run, by T3's id.
+    pub run: String,
+    /// Its last message, when that is the agent's.
+    pub reply: Option<String>,
+}
+pub fn thread(text: &str) -> Result<Thread> {
+    let shown = json("T3 Code thread show", text)?;
+    let thread = &shown["thread"];
+    let status = (thread["status"].as_str()).ok_or("T3 Code thread show: no status")?;
+    let waits = thread["pendingRequestCount"].as_u64().unwrap_or(0) > 0;
+    let asks = (thread["pendingQuestionRequestIds"].as_array()).is_some_and(|ids| !ids.is_empty());
+    let settled = thread["settled"] == true || thread["archived"] == true;
+    let (state, reason) = match status {
+        _ if waits && asks => (AgentState::NeedsInput, Some("asks a question".into())),
+        _ if waits => (AgentState::NeedsDecision, Some("asks permission".into())),
+        "preparing" | "queued" | "starting" | "running" | "waiting" => (AgentState::Thinking, None),
+        "completed" | "failed" if settled => (AgentState::Idle, None),
+        "completed" => (AgentState::Finished, None),
+        "failed" => {
+            let why = shown["error"].as_str().map(crate::status::one_line);
+            let why = why.filter(|w| !w.is_empty()).map(|w| format!(": {w}"));
+            (
+                AgentState::Finished,
+                Some(format!("failed{}", why.unwrap_or_default())),
+            )
+        }
+        "idle" | "interrupted" | "cancelled" | "rolled_back" => (AgentState::Idle, None),
+        // A state T3 adds later is never guessed.
+        _ => (AgentState::StatusUnknown, None),
+    };
+    let reply = (shown["messages"].as_array().and_then(|m| m.last()))
+        .filter(|m| m["role"] == "assistant")
+        .and_then(|m| m["text"].as_str());
+    Ok(Thread {
+        report: Report {
+            state,
+            reason,
+            at: (thread["updatedAt"].as_str().and_then(time)).unwrap_or_else(SystemTime::now),
+            from: Source::T3,
+        },
+        link: thread["link"].as_str().and_then(app_link),
+        run: (thread["latestRunId"].as_str().unwrap_or_default()).to_owned(),
+        reply: reply.map(str::to_owned),
+    })
+}
+/// T3's web link to a thread, as the one its app opens itself (`promptLinkAppPath`, 0.1.17); a
+/// link of another shape is not used.
+fn app_link(link: &str) -> Option<String> {
+    let path = link.strip_prefix("https://app.t3.codes/threads/")?;
+    let (environment, thread) = path.split_once('/')?;
+    (valid_thread(environment) && valid_thread(thread))
+        .then(|| format!("t3code://threads/{environment}/{thread}"))
+}
+/// `2026-12-24T22:20:35.781Z`, to the second.
+fn time(text: &str) -> Option<SystemTime> {
+    let (date, clock) = text.strip_suffix('Z')?.split_once('T')?;
+    let numbers = |text: &str, by| {
+        let parts = text.split(by).map(str::parse::<u32>);
+        parts.collect::<std::result::Result<Vec<_>, _>>().ok()
+    };
+    let [year, month, day] = numbers(date, '-')?[..] else {
+        return None;
+    };
+    let [hour, minute, second] = numbers(clock.split('.').next()?, ':')?[..] else {
+        return None;
+    };
+    let days = u64::try_from(crate::usage::days_from_civil(year.into(), month, day)).ok()?;
+    let seconds = u64::from(hour) * 3600 + u64::from(minute) * 60 + u64::from(second);
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(days * 86400 + seconds))
+}
+fn show(id: &str, messages: &str) -> Vec<String> {
+    strings(&["thread", "show", "--json", "--messages", messages, "--", id])
+}
+/// The agent's last reply, asked now. None: it hasn't replied to the last prompt.
+pub fn read(agent: &str) -> Result<Option<String>> {
+    let id = saved_thread(agent).ok_or(NO_THREAD)?;
+    Ok(thread(&run(&show(&id, "1"), SHOW_LIMIT, &|| false)?)?.reply)
+}
+/// Asked now: whether its thread waits on a question or a permission.
+pub fn asks(agent: &str) -> bool {
+    let shown = saved_thread(agent)
+        .and_then(|id| run(&show(&id, "0"), SHOW_LIMIT, &|| false).ok())
+        .and_then(|text| thread(&text).ok());
+    shown.is_some_and(|t| {
+        matches!(
+            t.report.state,
+            AgentState::NeedsInput | AgentState::NeedsDecision
+        )
+    })
+}
+const NO_THREAD: &str = "no T3 Code thread yet; its first prompt starts one";
+
+/// What T3 Code last said of an agent's thread.
+#[derive(Clone, Debug)]
+pub enum Seen {
+    /// It has no thread, or T3 Code isn't running.
+    NotRunning,
+    /// T3 Code couldn't be asked.
+    Unknown,
+    Thread(Box<Thread>),
+}
+type Last = BTreeMap<String, (Instant, Option<Seen>)>;
+fn lock() -> std::sync::MutexGuard<'static, Last> {
+    static LAST: Mutex<Last> = Mutex::new(BTreeMap::new());
+    LAST.lock().unwrap_or_else(PoisonError::into_inner)
+}
+/// T3 Code's last answer for `agent`, asked again on a background thread when old, one agent at a
+/// time, so a slow T3 never stalls the session. None: not answered yet.
+pub fn seen(agent: &str) -> Option<Seen> {
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    let Some(id) = saved_thread(agent) else {
+        return Some(Seen::NotRunning);
+    };
+    let last = lock().get(agent).cloned();
+    let every = match &last {
+        Some((_, Some(Seen::Thread(_)))) => EVERY,
+        _ => RETRY,
+    };
+    if last.as_ref().is_none_or(|(at, _)| at.elapsed() >= every)
+        && !ASKING.swap(true, Ordering::AcqRel)
+    {
+        let agent = agent.to_owned();
+        std::thread::spawn(move || {
+            let seen = match run(&show(&id, "0"), SHOW_LIMIT, &|| false)
+                .and_then(|text| thread(&text))
+            {
+                Ok(thread) => Seen::Thread(Box::new(thread)),
+                Err(e) if e.to_string().contains("No running T3 Code server") => Seen::NotRunning,
+                Err(_) => Seen::Unknown,
+            };
+            // A prompt may have started another thread meanwhile.
+            if saved_thread(&agent).as_deref() == Some(&id) {
+                lock().insert(agent, (Instant::now(), Some(seen)));
+            }
+            ASKING.store(false, Ordering::Release);
+        });
+    }
+    last?.1
+}
+/// Asks T3 Code's app to open the agent's own thread, by the link T3 gives for it now. On a
+/// worker: it waits for `t3` and `gio`.
+pub(crate) fn go_to(agent: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
+    let id = saved_thread(agent).ok_or(NO_THREAD)?;
+    let shown = run(&show(&id, "0"), SHOW_LIMIT, cancelled)?;
+    let link =
+        (thread(&shown)?.link).ok_or("T3 Code gave no link to its thread; update T3 Code")?;
+    crate::system::desktop::open_link(&link, &cancelled)
+        .map_err(|e| format!("open T3 Code: {e}"))?;
+    // Never claimed as seen: T3 Code doesn't say what it shows.
+    Ok(format!("Asked T3 Code to open {agent}'s thread."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recorded(part: &str) -> String {
+        let all: Value =
+            serde_json::from_str(include_str!("../../testdata/t3-threads.json")).unwrap();
+        all[part].to_string()
+    }
+
+    #[test]
+    fn a_recorded_thread_gives_its_state_reason_reply_and_exact_link() {
+        let said = |part: &str| thread(&recorded(part)).unwrap();
+        let state = |part: &str| {
+            let report = said(part).report;
+            (report.state, report.reason)
+        };
+        assert_eq!(state("running"), (AgentState::Thinking, None));
+        assert_eq!(
+            state("permission"),
+            (AgentState::NeedsDecision, Some("asks permission".into()))
+        );
+        assert_eq!(
+            state("failed"),
+            (
+                AgentState::Finished,
+                Some("failed: the stand-in failed".into())
+            )
+        );
+        assert_eq!(state("done"), (AgentState::Finished, None));
+        let done = said("done");
+        assert_eq!(done.reply.as_deref(), Some("Hello from the stand-in."));
+        assert_eq!(
+            said("running").reply,
+            None,
+            "its last message is the user's"
+        );
+        let link = done.link.unwrap();
+        assert!(
+            link.starts_with("t3code://threads/d7049842-") && link.contains("/mcp%3A"),
+            "{link}"
+        );
+        let mut value: Value = serde_json::from_str(&recorded("done")).unwrap();
+        value["thread"]["settled"] = true.into();
+        let settled = thread(&value.to_string()).unwrap().report.state;
+        assert_eq!(settled, AgentState::Idle);
+        value["thread"]["status"] = "a later word".into();
+        value["thread"]["link"] = "https://elsewhere.example/threads/a/b".into();
+        let later = thread(&value.to_string()).unwrap();
+        assert_eq!(later.report.state, AgentState::StatusUnknown);
+        assert_eq!(later.link, None);
+        // As the field T3 adds for a question (`pendingQuestionRequestIds`, its contracts).
+        let mut value: Value = serde_json::from_str(&recorded("permission")).unwrap();
+        value["thread"]["pendingQuestionRequestIds"] = serde_json::json!(["r1"]);
+        let asks = thread(&value.to_string()).unwrap().report;
+        assert_eq!(asks.state, AgentState::NeedsInput);
+        assert!(thread("{}").is_err() && thread("not json").is_err());
+        let at = time("2026-12-24T22:20:35.781Z").unwrap();
+        let since = at.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        assert_eq!(since.as_secs(), 1_798_150_835);
+        assert_eq!(time("yesterday"), None);
+    }
+
+    #[test]
+    fn the_first_prompt_starts_the_thread_and_the_next_go_to_it() {
+        let agent = "t3-prompts";
+        forget(agent).unwrap();
+        let mut calls = Vec::new();
+        let mut send = |folder: &str, launch: &str, text: &str, answer: Result<String>| {
+            let mut answers = vec![Ok(recorded("start")), answer];
+            prompt(agent, folder, launch, text, &mut |args| {
+                calls.push(args.to_vec());
+                match args[1] == "send" {
+                    true => answers.pop().unwrap(),
+                    false => Ok(recorded("start")),
+                }
+            })
+            .map_err(|e| e.to_string())
+        };
+        let ok = || Ok(recorded("send"));
+        assert_eq!(
+            send("/w", "t3", "--wait; $(x)", ok()).unwrap(),
+            "new thread started"
+        );
+        assert_eq!(send("/w", "t3", "next", ok()).unwrap(), "turn started");
+        let queued = Ok(recorded("send").replace("\"started\"", "\"queued\""));
+        assert_eq!(
+            send("/w", "t3", "more", queued).unwrap(),
+            "queued behind its current turn"
+        );
+        let down = Err("t3: exit status: 1: No running T3 Code server uses /x".into());
+        let error = send("/w", "t3", "lost", down).unwrap_err();
+        assert!(error.starts_with("T3 Code thread send: "), "{error}");
+        // Another model or folder, and a thread T3 no longer has, start a new one.
+        assert_eq!(
+            send("/w", "codex/m", "other", ok()).unwrap(),
+            "new thread started"
+        );
+        let gone = Err("t3: exit status: 1: Thread x is no longer available.".into());
+        assert!(
+            send("/w", "codex/m", "gone", gone)
+                .unwrap()
+                .contains("no longer has")
+        );
+        let id = saved_thread(agent).unwrap();
+        let words = calls.iter().map(|c| c.join(" ")).collect::<Vec<_>>();
+        assert_eq!(
+            words,
+            [
+                "thread start --json -- /w --wait; $(x)".to_owned(),
+                format!("thread send --json -- {id} next"),
+                format!("thread send --json -- {id} more"),
+                format!("thread send --json -- {id} lost"),
+                "thread start --json --provider codex --model m -- /w other".into(),
+                format!("thread send --json -- {id} gone"),
+                "thread start --json --provider codex --model m -- /w gone".into(),
+            ]
+        );
+        assert_eq!(calls[0].len(), 6, "the prompt is one argument");
+        forget(agent).unwrap();
+        // A failed start keeps nothing, names its stage and says what to do.
+        let refused = |why: &'static str| {
+            prompt(agent, "/w", "t3", "x", &mut |_| Err(why.into()))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(refused("No T3 Code project matches '/w'.").ends_with("as a project in T3 Code"));
+        assert!(refused("the project has no default model.").contains("3 Agents"));
+        let odd = prompt(agent, "/w", "t3", "x", &mut |_| {
+            Ok(r#"{"threadId":"a\tb"}"#.into())
+        });
+        assert!(odd.is_err());
+        assert_eq!(saved_thread(agent), None);
+        assert!(matches!(seen(agent), Some(Seen::NotRunning)));
+        assert!(
+            go_to(agent, &|| false)
+                .unwrap_err()
+                .to_string()
+                .contains("first prompt")
+        );
+    }
+
+    #[test]
+    fn a_rename_keeps_the_thread_and_forget_drops_it_with_what_was_seen() {
+        let (old, new) = ("t3-old-name", "t3-new-name");
+        prompt(old, "/w", "t3", "x", &mut |_| Ok(recorded("start"))).unwrap();
+        let id = saved_thread(old);
+        assert!(id.is_some());
+        attend(old, "run:1").unwrap();
+        rename(old, new).unwrap();
+        assert_eq!((saved_thread(old), saved_thread(new)), (None, id));
+        assert!(attended(new, "run:1") && !attended(new, "run:2") && !attended(old, "run:1"));
+        forget(new).unwrap();
+        assert!(saved_thread(new).is_none() && !attended(new, "run:1"));
+        rename(old, new).unwrap(); // no thread: nothing to move
+        let late = prompt(old, "/w", "t3", "x", &mut |_| {
+            Err("t3: dispatch timed out".into())
+        });
+        assert!(late.unwrap_err().to_string().contains("may have started"));
+    }
+
+    #[test]
+    fn a_model_is_two_plain_words() {
+        for good in ["t3", "codex/gpt-5.5", "opencode/openai/gpt"] {
+            assert!(valid_launch(good), "{good}");
+        }
+        for bad in ["claude", "codex/", "/m", "--x/m", "codex/-m", "codex/a b"] {
+            assert!(!valid_launch(bad), "{bad}");
+        }
+    }
+}

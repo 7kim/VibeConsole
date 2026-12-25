@@ -172,7 +172,19 @@ pub(super) fn change_input(
             (from, from_context, emptied()?),
             (to, to_context, Some(mapping)),
         ];
-        commit_all(path, current, changes, profile).map_err(stage(Stage::FileIo))?;
+        let actions = changes
+            .iter()
+            .filter_map(|(_, _, m)| Some(&m.as_ref()?.action));
+        let written = match t3::write_keys(ui, actions) {
+            Ok(written) => written,
+            Err(error) => {
+                not_saved(ui, &error)?;
+                return Ok(false);
+            }
+        };
+        commit_all(path, current, changes, profile)
+            .map_err(stage(Stage::FileIo))
+            .map_err(|e| t3::put_back(ui, written, e))?;
         ui.applied().map_err(stage(Stage::ControllerIo))?;
         return Ok(finish);
     }
@@ -259,6 +271,7 @@ fn another_action(
     let mut at = None;
     loop {
         JUMP.with(|j| j.borrow_mut().take()); // a jump never outlives its choice
+        t3::forget_accepted();
         let title = format!("Action family for {name}");
         at = choose_starred(ui, path, &title, &rows, at, None)?;
         let Some(family) = at.map(|row| offered[row]) else {

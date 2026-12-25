@@ -26,6 +26,7 @@ pub mod session;
 pub mod speed;
 pub mod status;
 pub mod system;
+pub mod t3;
 pub mod usage;
 pub mod varlock;
 

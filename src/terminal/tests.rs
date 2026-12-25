@@ -282,6 +282,8 @@ struct Script {
     orca_ps: Option<String>,
     /// T3 Code's key file (v7 ticket 17).
     t3: String,
+    /// v9 ticket 21: writing it fails.
+    t3_fails: bool,
     /// herdr's agents (v7 ticket 18).
     herdr: Vec<String>,
     /// Claude's reply (v7 ticket 26).
@@ -644,7 +646,14 @@ impl Host for Script {
         let texts = self.pasted.ok_or("no text")?;
         Ok(texts[usize::from(!primary)].into())
     }
+    fn restore_t3_key_file(&mut self, text: &str) -> Result<()> {
+        self.t3 = text.to_owned();
+        Ok(())
+    }
     fn write_t3_key_file(&mut self, text: &str) -> Result<String> {
+        if self.t3_fails {
+            return Err("no space left on device".into());
+        }
         self.t3 = text.to_owned();
         Ok("/fake/keybindings.json.vibeconsole-backup".into())
     }
@@ -14905,7 +14914,7 @@ fn free_key_helper_binds_an_unbound_t3_command_after_confirming() {
     let mut keys = vec![Enter];
     keys.extend(vec![Down; 6]); // T3 Code
     keys.extend([Enter, Enter]); // New chat (not bound)
-    keys.extend([Down, Enter, Enter]); // add the free key, continue
+    keys.extend([Down, Enter]); // add the free key
     keys.extend([Enter, Enter, Tab, Tab, Enter]);
     let mut ui = Script {
         keys: keys.into(),
@@ -22446,10 +22455,10 @@ fn dictation_health_replaces_old_lines_while_checking_and_can_leave_early() {
 }
 
 /// v7 ticket 49: Settings → Agents asks where an agent lives. tmux keeps today's fields;
-/// Orca asks its kind and workspace folder; herdr uses the agent's herdr name; T3 Code is
-/// refused by name; an Orca agent without a folder is refused. Nothing partial is saved.
+/// Orca asks its kind and workspace folder; herdr uses the agent's herdr name; a T3 Code
+/// or an Orca agent without a folder is refused. Nothing partial is saved.
 #[test]
-fn agents_live_in_tmux_orca_or_herdr_and_t3_is_refused_by_name() {
+fn agents_live_in_tmux_orca_herdr_or_t3_code() {
     use Key::*;
     let dir = std::env::temp_dir().join(format!("vibeconsole-hosts-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -22475,8 +22484,8 @@ fn agents_live_in_tmux_orca_or_herdr_and_t3_is_refused_by_name() {
     keys.extend([Enter, Enter]); // octave
     keys.extend(add(1, "api", 2)); // herdr: no more fields but the octave
     keys.push(Enter);
-    keys.extend(add(2, "t3", 4)); // T3 Code: refused by name
-    keys.push(Enter); // Back
+    keys.extend(add(2, "t3", 4)); // T3 Code: its own default model, without a folder
+    keys.extend([Enter, Enter, Enter, Enter]); // model, empty folder, octave, refused -> Back
     keys.extend(add(2, "o2", 1)); // Orca without a folder
     keys.extend(typed("claude"));
     keys.extend([Enter, Enter, Enter, Enter]); // kind, empty folder, octave, refused -> Back
@@ -22489,7 +22498,7 @@ fn agents_live_in_tmux_orca_or_herdr_and_t3_is_refused_by_name() {
     let screens = ui.screens.join("\n----\n");
     assert!(ui.keys.is_empty(), "{screens}");
     assert!(
-        screens.contains("Not saved: validation: T3 Code can't host an agent"),
+        screens.contains("t3-code agent t3 needs a folder"),
         "{screens}"
     );
     assert!(
@@ -34731,8 +34740,8 @@ fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
     const TERMINAL_LINES: usize = 22486;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
-    /// (step 9) brings them all into `Host::backend`.
-    const HOST_USES: usize = 40;
+    /// (step 9) brings them all into `Host::backend`. v9 ticket 21 counts T3 too.
+    const HOST_USES: usize = 39;
     fn sources(folder: &Path, found: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
@@ -34752,7 +34761,7 @@ fn the_design_only_gets_simpler() {
         sources(&root.join(folder), &mut files);
     }
     let read = |path: &Path| std::fs::read_to_string(path).unwrap();
-    let hosts = ["Tmux", "Orca", "Herdr", "AppServer"].map(|host| format!("Host::{host}"));
+    let hosts = ["Tmux", "Orca", "Herdr", "AppServer", "T3"].map(|host| format!("Host::{host}"));
     let host_uses = (files.iter())
         .map(|path| {
             let text = read(path);
@@ -37457,5 +37466,6 @@ mod remove_many;
 mod report;
 mod run_modes;
 mod skill_names;
+mod t3_code;
 mod transitions;
 mod varlock;

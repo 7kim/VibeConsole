@@ -278,6 +278,8 @@ pub enum Action {
     },
     /// v7 ticket 18: bring herdr's agent `name` to the front (`herdr agent focus`).
     HerdrFocus(String),
+    /// v9 ticket 21: Go to a T3 Code agent's own thread; run by Live, never saved.
+    T3Thread(String),
     /// v7.7 ticket 182: bring tmux agent window `0` of session `vibe` to the front, and show
     /// the session when no terminal is attached.
     TmuxJump(String),
@@ -1312,6 +1314,7 @@ impl Action {
                     .join(&STEP_SEPARATOR.to_string())
             ),
             Self::HerdrFocus(name) => format!("herdr-focus:{name}"),
+            Self::T3Thread(name) => format!("t3-thread:{name}"),
             Self::TmuxJump(window) => format!("tmux-jump:{window}"),
             Self::Flow => "flow".into(),
             Self::HoldToTalk => "hold-to-talk".into(),
@@ -1721,6 +1724,7 @@ impl Action {
                 steps.first().map(Action::description).unwrap_or_default()
             ),
             Self::HerdrFocus(name) => format!("herdr: focus agent {name}"),
+            Self::T3Thread(name) => format!("T3 Code: open {name}'s thread"),
             Self::TmuxJump(window) => format!("tmux: go to agent {window}"),
             Self::Flow => "Start or repair Wispr Flow".into(),
             Self::HoldToTalk => "Hold to talk (dictation app)".into(),
@@ -2243,6 +2247,14 @@ pub fn free_t3_key(json: &str) -> Result<String> {
         .map(|c| format!("mod+alt+{c}"))
         .find(|key| !used.contains(key))
         .ok_or_else(|| "no free Ctrl+Alt key left in T3".into())
+}
+/// Whether T3's key file binds `key` (its notation) to anything.
+pub fn t3_key_taken(json: &str, key: &str) -> Result<bool> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("T3 key file is not valid JSON: {e}"))?;
+    Ok((value.as_array().into_iter().flatten())
+        .filter_map(|b| b["key"].as_str())
+        .any(|k| k.to_ascii_lowercase().replace("ctrl+", "mod+") == key))
 }
 /// T3's key file with `key` bound to `command` added at the end; the user's own bindings
 /// stay as they are. An unparseable file is refused, never rewritten.
@@ -3116,6 +3128,8 @@ enum Reached {
     Herdr(String),
     /// v7.9 ticket 141: its app-server thread id, and whether this call started it.
     AppServer(String, bool),
+    /// v9 ticket 21: its T3 Code thread, in this folder with this model.
+    T3 { folder: String, launch: String },
 }
 /// 15 Dec 2026: tmux and Orca agents are checked and started one at a time (two of the
 /// Dispatcher's lanes could both find no `vibe` session and both make it); the caller drops
@@ -3183,12 +3197,15 @@ fn reach_agent(
             herdr_running(&agent.name, &mut |args| command("herdr", args, &cancelled))?;
             Ok(Reached::Herdr(agent.name.clone()))
         }
-        crate::mappings::Host::AppServer => {
+        host => {
             let folder = config.agent_directory(agent)?.ok_or_else(|| {
-                format!(
-                    "app-server agent {agent_name} needs a folder; set one in Settings or Agents"
-                )
+                let host = host.text();
+                format!("{host} agent {agent_name} needs a folder; set one in Settings or Agents")
             })?;
+            if !host.backend().threads {
+                let launch = agent.launch.clone();
+                return Ok(Reached::T3 { folder, launch });
+            }
             crate::app_server::ensure(&agent.name, &folder, cancelled)
                 .map(|(thread, started)| Reached::AppServer(thread, started))
         }
@@ -3304,6 +3321,10 @@ fn ensure_report(name: &str, reached: &Reached) -> String {
         Reached::AppServer(thread, false) => {
             format!("{name} already running (app-server, thread {thread})")
         }
+        Reached::T3 { .. } => match crate::t3::saved_thread(name) {
+            Some(_) => format!("{name} has its thread in T3 Code"),
+            None => format!("{name}: its first prompt starts its thread in T3 Code"),
+        },
     }
 }
 
@@ -3646,6 +3667,16 @@ fn deliver_prompt(
             }
             crate::app_server::send_turn(agent_name, &text)?;
             return Ok(format!("sent to {agent_name} as a turn (app-server)"));
+        }
+        Reached::T3 { folder, launch } => {
+            let text = hosted_text(std::str::from_utf8(text)?, true)?;
+            if cancelled() {
+                return Err("prompt cancelled".into());
+            }
+            let went = crate::t3::prompt(agent_name, &folder, &launch, &text, &mut |args| {
+                crate::t3::run(args, crate::t3::LIMIT, cancelled)
+            })?;
+            return Ok(format!("sent to {agent_name} in T3 Code · {went}"));
         }
     };
     if cancelled() {
@@ -4293,6 +4324,10 @@ fn perform(
             ) {
                 return Err("agent is waiting; use Answer mode".into());
             }
+            // v9 ticket 21: T3 Code alone knows, and may take the words as the answer.
+            if crate::t3::asks(agent) {
+                return Err("agent is waiting; answer in T3 Code".into());
+            }
             deliver_prompt(None, text.as_bytes(), agent, true, cancelled)
                 .map(|went| {
                     let went = went.trim_end_matches("; tmux attach -t vibe");
@@ -4381,6 +4416,7 @@ fn perform(
         ),
         Action::AppQuit(path) => app_quit(path, |args| command(BUS, args, &cancelled)),
         Action::T3(command) => t3_press(command, tap).map(|sent| sent.unwrap_or_else(|why| why)),
+        Action::T3Thread(name) => crate::t3::go_to(name, cancelled),
         Action::HerdrFocus(name) => {
             command(
                 "herdr",
@@ -4664,6 +4700,7 @@ impl Action {
             Self::PromptSequence(_) => "prompts",
             Self::PromptOwn { .. } => "prompt-own",
             Self::HerdrFocus(_) => "herdr-focus",
+            Self::T3Thread(_) => "t3-thread",
             Self::TmuxJump(_) => "tmux-jump",
             Self::T3(_) => "t3",
         }
