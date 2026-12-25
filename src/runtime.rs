@@ -748,6 +748,11 @@ pub fn statusline() -> Result<()> {
     {
         let _ = vibeconsole_core::numbers::write_claude(&input, account, &dir);
     }
+    // v9 ticket 25: OpenCode's plugin has nowhere to show a line, so theirs isn't run for it.
+    let json = serde_json::from_str::<serde_json::Value>(&input);
+    if json.is_ok_and(|json| json["show_nothing"] == true) {
+        return Ok(());
+    }
     let Ok(theirs) = fs::read_to_string(statusline_saved()?) else {
         return Ok(());
     };

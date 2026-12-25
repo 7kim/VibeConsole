@@ -7,7 +7,8 @@ Run: uv run scripts/emulate/check-rex-agent.py (VIBECONSOLE_BINARY=… for the i
 
 Checks, in drive.py's sandbox (--emulated, bwrap; `rex` and the terminal are recorded, never run; the
 answers are the real `rex` 1.0.1's, from testdata/rex-agent.json, with the id of a process that carries
-the agent's mark). A pad's prompt starts the agent once, then goes to it; a terminal
+the agent's mark). The agent is one with no hook of ours (`aider`, v9 ticket 25): it starts, and its
+state comes from Rex. A pad's prompt starts the agent once, then goes to it; a terminal
 that isn't the agent's gets no prompt (the shell of a restart: check-rex-real.py). 1 Live shows each state the event stream
 gives; Enter there opens exactly its terminal with zrex. 3 Agents reads its screen and closes it.
 """
@@ -30,7 +31,7 @@ PAD = {"context": 0, "label": "Bank A Pad 1", "input": "pad", "message": "note",
 FILES = {"mappings.json": {"version": 11, "vars": [], "mappings": [PAD], "profiles": [], "lock": None,
                            "favourites": [], "sequences": [], "step_sequences": []},
          "agents.json": {"version": 3, "default_agent": "Claude Code", "agent_model": "", "agent_installer": "auto",
-                         "agent_dir": None, "agents": [{"name": "tee", "launch": "claude --model opus", "window": "tee",
+                         "agent_dir": None, "agents": [{"name": "tee", "launch": "aider --model opus", "window": "tee",
                                                         "dir": "/usr", "octave": 1, "host": "rex"}]}}
 REX = json.loads((ROOT / "testdata/rex-agent.json").read_text())
 SESSION = REX["ls"]["sessions"][0]["session_id"]
@@ -39,7 +40,7 @@ OFF = "--autostart=false"
 LS, EVENTS = ["rex", "ls", OFF, "--json"], ["rex", "events", OFF, "--all", "--json"]
 SEND = ["rex", "send", OFF, "-b", BLOCK, "--", "\x1b[200~Say hello\x1b[201~\r"]
 NEW = ["rex", "new", "--json", "--cwd", "/usr", "vibe-tee", "--", "env", "VIBECONSOLE_AGENT=tee", "VIBECONSOLE_REX=tee",
-       "/bin/sh", "-c", "claude --model opus"]
+       "/bin/sh", "-c", "aider --model opus"]
 CAPTURE = ["rex", "capture", OFF, "-b", BLOCK, "--trim", "--unwrap"]
 KILL = ["rex", "kill", OFF, SESSION]
 
@@ -100,7 +101,7 @@ def check(d, pid):
     answer(other)
     mark = d.mark()
     d.akai.pad(1)
-    d.wait("claude --model opus ended at once", 12, since=mark)
+    d.wait("aider --model opus ended at once", 12, since=mark)
     assert did(NEW) and not did(SEND), d.recorded("tools.log")
     print("ok: a terminal that isn't the agent's got no prompt; the agent was started")
     answer(ours)

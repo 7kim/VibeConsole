@@ -579,7 +579,7 @@ fn read_bounded(input: impl std::io::Read, events: &Events, limit: u64) -> Resul
     })
 }
 
-/// v7.9 ticket 03: `agent-event <claude|codex|omp>`, the command every agent's hooks run with the
+/// v7.9 ticket 03: `agent-event <claude|codex|omp|pi|opencode>`, the command every agent's hooks run with the
 /// event's JSON on stdin. Its state comes from the event name; in an agent's own VibeConsole
 /// window it reports for that agent, elsewhere for its session. Prints nothing.
 pub fn event_command(args: &[String]) -> Result<()> {
@@ -587,7 +587,7 @@ pub fn event_command(args: &[String]) -> Result<()> {
         [kind] => TOOLS.iter().find(|tool| tool.program == kind),
         _ => None,
     }
-    .ok_or("usage: vibeconsole agent-event <claude|codex|omp>, run by an agent's hook with its JSON on stdin")?;
+    .ok_or("usage: vibeconsole agent-event <claude|codex|omp|pi|opencode>, run by an agent's hook with its JSON on stdin")?;
     if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         return Err("agent-event: reading the hook input: stdin is a terminal, not a hook".into());
     }
@@ -2361,6 +2361,38 @@ const OMP: &Events = &[
 ];
 /// The extension VibeConsole installs for Oh My Pi: its hooks and its status line.
 pub const OMP_EXTENSION: &str = include_str!("../agents/omp.ts");
+/// v9 ticket 25: Pi's events, sent by [`PI_EXTENSION`]
+/// (https://docs.pi.dev/latest/extensions). `agent_end` isn't its end: a retry or a queued
+/// message can follow. Pi asks nothing itself; its extensions' dialogs do.
+const PI: &Events = &[
+    ("session_start", None, AgentState::Idle),
+    ("agent_start", None, AgentState::Thinking),
+    ("ui_prompt_start", None, AgentState::NeedsInput),
+    ("ui_prompt_end", None, AgentState::Thinking),
+    ("tool_result", None, AgentState::Thinking),
+    ("agent_settled", None, AgentState::Finished),
+    ("session_shutdown", None, AgentState::Idle),
+];
+pub const PI_EXTENSION: &str = include_str!("../agents/pi.ts");
+/// v9 ticket 25: OpenCode 2's events, sent by [`OPENCODE_PLUGIN`]
+/// (https://opencode.ai/docs/build/plugins/cli); `session.shown` (an idle one) and `tui.closed`
+/// (the window closed or left the session) are the plugin's own. A form is OpenCode's question to the user.
+const OPENCODE: &Events = &[
+    ("session.shown", None, AgentState::Idle),
+    ("session.execution.started", None, AgentState::Thinking),
+    ("permission.asked", None, AgentState::NeedsInput),
+    ("permission.replied", None, AgentState::Thinking),
+    ("form.created", None, AgentState::NeedsDecision),
+    ("form.replied", None, AgentState::Thinking),
+    ("form.cancelled", None, AgentState::Thinking),
+    ("session.tool.success", None, AgentState::Thinking),
+    ("session.tool.failed", None, AgentState::Thinking),
+    ("session.execution.succeeded", None, AgentState::Finished),
+    ("session.execution.failed", None, AgentState::Finished),
+    ("session.execution.interrupted", None, AgentState::Finished),
+    ("tui.closed", None, AgentState::Idle),
+];
+pub const OPENCODE_PLUGIN: &str = include_str!("../agents/opencode.js");
 
 /// How an agent tool takes VibeConsole's hooks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2388,7 +2420,9 @@ pub struct Tool {
     /// Its status line reports context and tokens (v7.7 ticket 162).
     pub statusline: bool,
 }
-pub const TOOLS: [Tool; 3] = [
+/// Another agent that can report needs one entry here (and, to be installed or asked from
+/// VibeConsole, one in `mappings::AgentKind`).
+pub const TOOLS: [Tool; 5] = [
     Tool {
         name: "Claude Code",
         program: "claude",
@@ -2423,6 +2457,30 @@ pub const TOOLS: [Tool; 3] = [
         install_note: "",
         statusline: false,
     },
+    // Not Oh My Pi's file name: with PI_CODING_AGENT_DIR set the two share a folder.
+    Tool {
+        name: "Pi",
+        program: "pi",
+        folder_variable: "PI_CODING_AGENT_DIR",
+        folder: ".pi/agent",
+        file: "extensions/vibeconsole-pi.ts",
+        events: PI,
+        install: Install::File(PI_EXTENSION),
+        install_note: "",
+        statusline: false,
+    },
+    // OpenCode loads a folder's `tui` file as a terminal plugin.
+    Tool {
+        name: "OpenCode",
+        program: "opencode",
+        folder_variable: "OPENCODE_CONFIG_DIR",
+        folder: ".config/opencode",
+        file: "plugins/vibeconsole/tui.js",
+        events: OPENCODE,
+        install: Install::File(OPENCODE_PLUGIN),
+        install_note: ". It needs OpenCode 2",
+        statusline: false,
+    },
 ];
 /// The agent programs whose hooks report sessions.
 fn programs() -> impl Iterator<Item = &'static str> {
@@ -2445,7 +2503,7 @@ impl Tool {
                 "Install (merge, with backup)",
             ),
             Install::File(_) => (
-                "Install writes VibeConsole's extension: status lights, and `vibeconsole statusline` under the status bar. A changed copy is backed up first; `vibeconsole` must be on PATH. Copy puts the extension on the clipboard.",
+                "Install writes VibeConsole's extension, a file of its own: the agent's state and numbers. A changed copy is backed up first; `vibeconsole` must be on PATH. Copy puts the extension on the clipboard. Nothing else of the agent's is changed.",
                 "Install (with backup)",
             ),
         }
@@ -2459,10 +2517,22 @@ impl Tool {
         let dir = match std::env::var_os(self.folder_variable).filter(|v| !v.is_empty()) {
             Some(dir) => PathBuf::from(dir),
             None => {
-                PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?).join(self.folder)
+                let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+                match (self.folder.strip_prefix(".config/"), xdg) {
+                    (Some(folder), Some(xdg)) if xdg.is_absolute() => xdg.join(folder),
+                    _ => PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?)
+                        .join(self.folder),
+                }
             }
         };
         Ok(dir.join(self.file))
+    }
+    /// v9 ticket 25: whether Remove can take its hooks away: only a file of VibeConsole's own.
+    pub fn removable(self) -> bool {
+        matches!(self.install, Install::File(_))
+    }
+    pub fn remove_hooks(self) -> Result<String> {
+        remove_in(&self.hooks_file()?, self)
     }
     /// v7.8 ticket 50: Agents' words for its settings file at `path`: hooks installed, not
     /// set up, incomplete (how many missing) or unreadable.
@@ -2824,10 +2894,7 @@ pub fn install_statusline(settings: &Path, saved: &Path) -> Result<String> {
     object.insert("statusLine".into(), serde_json::Value::Object(line));
     let mut note = "Status line: installed".to_string();
     if text.is_some() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs();
-        let backup = PathBuf::from(format!("{}.bak-vibeconsole-{stamp}", settings.display()));
+        let backup = backup_of(settings)?;
         std::fs::copy(settings, &backup)?;
         note.push_str(&format!("; backup {}", backup.display()));
     }
@@ -2839,6 +2906,45 @@ pub fn install_statusline(settings: &Path, saved: &Path) -> Result<String> {
     }
     crate::actions::write_atomic(settings, &(serde_json::to_string_pretty(&json)? + "\n"))?;
     Ok(note)
+}
+
+/// `path`'s backup name now. Its last part isn't `.ts` or `.js`, so no agent loads it.
+fn backup_of(path: &Path) -> Result<PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let name = format!("{}.bak-vibeconsole-{stamp}", path.display());
+    Ok(PathBuf::from(name))
+}
+
+/// v9 ticket 25: takes VibeConsole's own extension file away, and the folder made for it. A
+/// copy that isn't exactly VibeConsole's is kept under a backup name.
+fn remove_in(path: &Path, tool: Tool) -> Result<String> {
+    let Install::File(ours) = tool.install else {
+        return Err(format!("{}'s hooks are in its own settings file", tool.name).into());
+    };
+    let text = match std::fs::read(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(format!("Nothing to remove (no {})", path.display()));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut note = format!("Removed {}", path.display());
+    if text == ours.as_bytes() {
+        std::fs::remove_file(path)?;
+    } else {
+        let backup = backup_of(path)?;
+        std::fs::rename(path, &backup)?;
+        note.push_str(&format!(
+            "; it had been changed, so it is kept as {}",
+            backup.display()
+        ));
+    }
+    if let Some(folder) = path.parent().filter(|f| f.ends_with("vibeconsole")) {
+        let _ = std::fs::remove_dir(folder); // only when empty
+    }
+    Ok(note + ". Restart running agents to unload it.")
 }
 
 fn install_in(path: &Path, tool: Tool) -> Result<String> {
@@ -2858,10 +2964,7 @@ fn install_in(path: &Path, tool: Tool) -> Result<String> {
     };
     let mut note = format!("Installed in {}", path.display());
     if text.is_some() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs();
-        let backup = PathBuf::from(format!("{}.bak-vibeconsole-{stamp}", path.display()));
+        let backup = backup_of(path)?;
         std::fs::copy(path, &backup)?;
         note.push_str(&format!("; backup {}", backup.display()));
     } else if let Some(dir) = path.parent() {
@@ -2932,7 +3035,7 @@ mod tests {
         assert_eq!(last_session_in(&dir, "claude"), None);
         // v9 ticket 61: with the program its hook ran as; older files have none.
         let id = "4f2a-b_9".to_owned();
-        for program in ["claude", "codex", "omp"] {
+        for program in ["claude", "codex", "omp", "pi", "opencode"] {
             keep_last_session(&dir, "claude", &id, program).unwrap();
             let kept = last_session_in(&dir, "claude");
             assert_eq!(kept, Some((id.clone(), Some(program))));
@@ -3610,6 +3713,128 @@ mod tests {
             "// my own edit\n"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 25: a real Pi and a real OpenCode session, recorded through VibeConsole's own
+    /// extension and plugin (`testdata/live-numbers-fixtures.md`): every call's state in order,
+    /// and the numbers the session ended with.
+    #[test]
+    fn a_recorded_pi_and_opencode_session_fills_state_and_numbers() {
+        let dir = std::env::temp_dir().join(format!("vibeconsole-recorded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (program, recorded, id, model, tokens, cost) in [
+            (
+                "pi",
+                include_str!("../../testdata/pi-session.jsonl"),
+                "01a2ae61-89bf-74b7-9f0d-548bd007d0ab",
+                "stand-in",
+                None, // from its session file, as Claude Code's
+                0.01233,
+            ),
+            (
+                "opencode",
+                include_str!("../../testdata/opencode-session.jsonl"),
+                "ses_d519e48aaffei8QIlZ7SwEmEsv",
+                "Stand In",
+                Some(4936),
+                0.0,
+            ),
+        ] {
+            let tool = *TOOLS.iter().find(|t| t.program == program).unwrap();
+            let mut states = Vec::new();
+            for line in recorded.lines() {
+                let call: serde_json::Value = serde_json::from_str(line).unwrap();
+                let input = call["input"].to_string();
+                if call["args"] == "statusline" {
+                    crate::numbers::write_claude(&input, "/home/me/.claude", &dir).unwrap();
+                    write_context(&input, program, &dir).unwrap();
+                    continue;
+                }
+                assert_eq!(call["args"], format!("agent-event {program}"));
+                let event = read_event(input.as_bytes(), tool.events).unwrap();
+                assert_eq!((&*event.session_id, &*event.cwd), (id, "/work/app"));
+                states.push(event.state);
+            }
+            states.dedup();
+            let asked = [
+                Idle, Thinking, Finished, Thinking, NeedsInput, Thinking, Finished, Idle,
+            ];
+            assert_eq!(states, asked, "{program}");
+            let (numbers, _) = crate::numbers::read_claude(&dir, id).unwrap();
+            assert_eq!((numbers.used, numbers.size), (Some(12), Some(10_000)));
+            assert_eq!(numbers.model.as_deref(), Some(model));
+            assert_eq!(numbers.tokens, tokens);
+            assert!((numbers.cost.unwrap() - cost).abs() < 1e-9, "{numbers:?}");
+            let context = read_context(&dir, program).unwrap();
+            assert_eq!((context.used, context.size), (Some(12), Some(10_000)));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 25: a tool that loads a file of ours (Pi, OpenCode, Oh My Pi): install and
+    /// remove leave every other file in its folder as it was; a changed copy is kept as a
+    /// backup, never deleted. Claude Code's and Codex's settings are never removed from.
+    #[test]
+    fn installing_and_removing_an_extension_leaves_the_users_files_alone() {
+        let root = std::env::temp_dir().join(format!("vibeconsole-remove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for program in ["pi", "opencode", "omp"] {
+            let tool = *TOOLS.iter().find(|t| t.program == program).unwrap();
+            let folder = root.join(tool.folder);
+            let path = folder.join(tool.file);
+            // What a user (and Orca, on this PC) already has there.
+            let theirs = [
+                "settings.json",
+                "tui.json",
+                "extensions/mine.ts",
+                "plugins/orca.js",
+            ];
+            for file in theirs {
+                std::fs::create_dir_all(folder.join(file).parent().unwrap()).unwrap();
+                std::fs::write(folder.join(file), format!("{{ \"their\":  \"{file}\" }}")).unwrap();
+            }
+            let files = || {
+                let mut found = Vec::new();
+                let mut folders = vec![folder.clone()];
+                while let Some(at) = folders.pop() {
+                    for entry in std::fs::read_dir(at).unwrap() {
+                        let at = entry.unwrap().path();
+                        found.push((at.clone(), std::fs::read(&at).unwrap_or_default()));
+                        folders.extend(at.is_dir().then_some(at));
+                    }
+                }
+                found.sort();
+                found
+            };
+            let before = files();
+            assert!(tool.removable() && !path.exists());
+            assert!(
+                remove_in(&path, tool)
+                    .unwrap()
+                    .starts_with("Nothing to remove")
+            );
+            install_in(&path, tool).unwrap();
+            assert_eq!(tool.hooks_summary(&path), "hooks installed");
+            let note = remove_in(&path, tool).unwrap();
+            assert!(note.starts_with("Removed "), "{note}");
+            assert_eq!(files(), before, "{program}: as if it had never been there");
+            install_in(&path, tool).unwrap();
+            std::fs::write(&path, "// my own edit\n").unwrap();
+            let note = remove_in(&path, tool).unwrap();
+            assert!(note.contains("kept as "), "{note}");
+            assert!(!path.exists());
+            let kept = (files().into_iter())
+                .filter(|(_, text)| text == b"// my own edit\n")
+                .collect::<Vec<_>>();
+            assert_eq!(kept.len(), 1);
+            let name = kept[0].0.to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".ts") && !name.ends_with(".js"),
+                "{name}: never loaded"
+            );
+        }
+        assert!(!TOOLS[0].removable() && !TOOLS[1].removable());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

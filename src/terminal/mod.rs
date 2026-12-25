@@ -11431,7 +11431,12 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
             String::new()
         };
         let text = format!("{}\n{words}{shown}", tool.hooks_status());
-        match question(ui, &text, &strings(&[install, "Copy with wl-copy", "Back"]))? {
+        let there = tool.removable() && tool.hooks_file().is_ok_and(|path| path.exists());
+        let mut rows = strings(&[install, "Copy with wl-copy", "Back"]);
+        if there {
+            rows.insert(2, "Remove".into());
+        }
+        match question(ui, &text, &rows)? {
             Some(0) => match tool.install_hooks().and_then(|note| {
                 if !tool.statusline {
                     return Ok(note);
@@ -11450,6 +11455,10 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 Err(error) => not_saved(ui, &error)?,
             },
             Some(1) => crate::actions::copy_text(&hooks)?,
+            Some(2) if there => {
+                let note = (tool.remove_hooks()).unwrap_or_else(|e| format!("Not removed: {e}"));
+                choose(ui, &note, &strings(&["Back"]))?;
+            }
             _ => {}
         }
         return Ok(());

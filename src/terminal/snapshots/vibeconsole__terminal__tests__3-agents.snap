@@ -20,6 +20,8 @@ Akai MPK mini · Program 1 (hardware/RAM verified) | Default | Xbox Prog 1 | RUN
 │   Claude Code · CLI not found · hooks not set up · no report received yet · Enter: install or … │
 │   Codex · CLI not found · hooks not set up · no report received yet · Enter: install or repair… │
 │   Oh My Pi · CLI not found · hooks not set up · no report received yet · Enter: install or rep… │
+│   Pi · CLI not found · hooks not set up · no report received yet · Enter: install or repair ho… │
+│   OpenCode · CLI not found · hooks not set up · no report received yet · Enter: install or rep… │
 │   Install /skills · 25 VibeConsole skills → ~/.claude/skills and ~/.agents/skills · not instal… │
 │   Default agent directory · not set (tmux default)                                              │
 │   tmux agents pop up · off (they stay in the background)                                        │
@@ -31,6 +33,7 @@ Akai MPK mini · Program 1 (hardware/RAM verified) | Default | Xbox Prog 1 | RUN
 │   + Claude Code · can't install: no installer can be used: curl needs curl, which isn't on PAT… │
 │   + Codex · can't install: no installer can be used: curl needs curl, which isn't on PATH; Cod… │
 │   + OpenCode · can't install: no installer can be used: curl needs curl, which isn't on PATH; … │
+│   + Pi · can't install: no installer can be used: curl needs curl, which isn't on PATH; Pi has… │
 │   + Oh My Pi · can't install: no installer can be used: curl needs curl, which isn't on PATH; … │
 │   + Ollama · can't install: no installer can be used: curl needs curl, which isn't on PATH; Ol… │
 │   + Gemini CLI · can't install: no installer can be used: Gemini CLI has no reviewed curl inst… │

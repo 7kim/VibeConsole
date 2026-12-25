@@ -20,7 +20,7 @@ from drive import Drive  # noqa: E402
 READS = ('"gsettings", "get"', '"gsettings", "list-recursively"', '"org.freedesktop.DBus.Properties.Get"',
          '"list", "source-outputs"', '"org.freedesktop.DBus.NameHasOwner"', '"org.vibeconsole.Windows.Version"',
          '"org.vibeconsole.Windows.Focused"', '"org.vibeconsole.Windows.FocusedTitle"',
-         '"org.gnome.ScreenSaver.GetActive"', '"is-enabled"')
+         '"org.gnome.ScreenSaver.GetActive"', '"is-enabled"', '"herdr-core", "events"')
 
 
 def main():

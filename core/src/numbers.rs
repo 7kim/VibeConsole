@@ -94,6 +94,8 @@ pub fn write_claude(input: &str, account: &str, dir: &Path) -> Result<()> {
         "size": window["context_window_size"].as_u64(),
         "cost": cost,
         "limits": limits,
+        // v9 ticket 25: ours, from an agent with no transcript to sum (OpenCode).
+        "tokens": json["total_tokens"].as_u64(),
         "transcript": json["transcript_path"].as_str().filter(|p| p.starts_with('/')),
     });
     std::fs::create_dir_all(dir)?;
@@ -128,7 +130,7 @@ pub fn read_claude(dir: &Path, id: &str) -> Option<(Numbers, std::time::SystemTi
             .and_then(|u| u8::try_from(u).ok())
             .filter(|u| *u <= 100),
         size: json["size"].as_u64(),
-        tokens: None,
+        tokens: json["tokens"].as_u64(),
         cost: json["cost"].as_f64().filter(|c| c.is_finite() && *c >= 0.0),
         account: json["account"].as_str().map(str::to_owned),
         limits,

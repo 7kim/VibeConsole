@@ -52,7 +52,7 @@ function docsFolder(cwd: string): string | undefined {
 export default function vibeconsoleExtension(pi: ExtensionAPI) {
 	let reports: Promise<unknown> = Promise.resolve();
 	const report = (event: string, ctx: ExtensionContext) => {
-		if (ctx.agent.kind !== "main") return reports;
+		if (ctx.agent?.kind !== "main") return reports;
 		const input = JSON.stringify({
 			hook_event_name: event,
 			session_id: ctx.sessionManager.getSessionId(),
@@ -97,7 +97,7 @@ export default function vibeconsoleExtension(pi: ExtensionAPI) {
 		}
 	};
 	const schedule = (ctx: ExtensionContext) => {
-		if (ctx.agent.kind !== "main" || !ctx.hasUI) return;
+		if (ctx.agent?.kind !== "main" || !ctx.hasUI) return;
 		latest = ctx;
 		clearTimeout(timer);
 		timer = setTimeout(() => void refresh(), DEBOUNCE_MS);
@@ -105,7 +105,7 @@ export default function vibeconsoleExtension(pi: ExtensionAPI) {
 
 	pi.on("session_start", (_event, ctx) => {
 		schedule(ctx);
-		if (ctx.agent.kind !== "main" || !ctx.hasUI || watcher) return;
+		if (ctx.agent?.kind !== "main" || !ctx.hasUI || watcher) return;
 		const docs = docsFolder(ctx.cwd);
 		if (!docs) return;
 		try {
@@ -138,7 +138,7 @@ export default function vibeconsoleExtension(pi: ExtensionAPI) {
 		schedule(ctx);
 	});
 	pi.on("session_shutdown", async (_event, ctx) => {
-		if (ctx.agent.kind === "main") {
+		if (ctx.agent?.kind === "main") {
 			clearTimeout(timer);
 			watcher?.close();
 			watcher = undefined;

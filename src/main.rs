@@ -138,7 +138,7 @@ fn help(color: bool) -> String {
             vec![
                 (
                     "agent-event",
-                    "<claude|codex|omp>  Report a hook's event from its JSON on stdin (for hooks)".into(),
+                    "<claude|codex|omp|pi|opencode>  Report a hook's event from its JSON on stdin (for hooks)".into(),
                 ),
                 (
                     "agent-status",
@@ -236,6 +236,8 @@ fn emulate(dir: &str) -> Result<()> {
             "XDG_CACHE_HOME",
             "CODEX_HOME",
             "CLAUDE_CONFIG_DIR",
+            "PI_CODING_AGENT_DIR",
+            "OPENCODE_CONFIG_DIR",
             "INVOCATION_ID",
         ] {
             std::env::remove_var(name);

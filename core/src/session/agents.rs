@@ -407,13 +407,13 @@ impl Agents {
                 }
                 None if !orca => match crate::status::last_session_in(&dir, name) {
                     Some((id, None)) => Some((id, codex)),
-                    // Both report through `vibeconsole statusline`.
-                    Some((id, Some("claude" | "omp"))) => Some((id, false)),
-                    Some((id, Some(program))) => {
-                        // Review: its own context file is an earlier program's.
+                    // Review: its own context file is an earlier program's.
+                    Some((id, Some(program @ ("codex" | "")))) => {
                         own = false;
                         (program == "codex").then_some((id, true))
                     }
+                    // Every other one reports through `vibeconsole statusline`.
+                    Some((id, Some(_))) => Some((id, false)),
                     None => None,
                 },
                 None => None,
@@ -452,7 +452,9 @@ impl Agents {
     ) -> Option<(Numbers, std::time::SystemTime)> {
         if !codex {
             let (mut found, at) = numbers::read_claude(dir, id)?;
-            found.tokens = self.transcript_tokens(found.transcript.clone());
+            if found.transcript.is_some() {
+                found.tokens = self.transcript_tokens(found.transcript.clone());
+            }
             return Some((found, at));
         }
         let file = match self.codex_files.get(id) {

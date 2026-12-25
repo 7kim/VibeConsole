@@ -5450,7 +5450,7 @@ fn default_agent_cycles_installed_agents_and_asks_through_its_command() {
     assert_eq!(
         switch(keys),
         "Ollama llama3.2",
-        "OpenCode and Oh My Pi skipped"
+        "OpenCode, Pi and Oh My Pi skipped"
     );
     assert_eq!(switch(vec![]), "Claude Code", "back round to Claude Code");
     // Esc at Ollama's model keeps the agent.
@@ -5953,9 +5953,13 @@ fn agents_rows_show_cli_hooks_and_last_report_per_tool() {
         (n + 1, "Claude Code"),
         (n + 2, "Codex"),
         (n + 3, "Oh My Pi"),
+        (n + 4, "Pi"),
+        (n + 5, "OpenCode"),
     ] {
         let mut script = Script {
-            keys: [Down, Down, Enter].into(), // Back
+            // Never a row: these are this user's real files, and an installed one offers Remove
+            // (`scripts/emulate/check-pi-opencode.py` presses it).
+            keys: [Escape].into(),
             ..Default::default()
         };
         agent_choice(&mut script, &path, index).unwrap();
@@ -6107,6 +6111,10 @@ fn install_agents_marks_found_ones_and_installs_after_the_confirm() {
     );
     assert_eq!(
         row("+ Oh My Pi · curl · curl -fsSL https://omp.sh/install | sh"),
+        Some(Open::Command(INSTALL_AGENT + 4))
+    );
+    assert_eq!(
+        row("+ Pi · curl · curl -fsSL https://pi.dev/install.sh | sh"),
         Some(Open::Command(INSTALL_AGENT + 3))
     );
     assert!(row("+ Gemini CLI · can't install: no installer can be used: Gemini CLI has no reviewed curl install;").is_some());
@@ -6158,13 +6166,13 @@ fn install_agents_marks_found_ones_and_installs_after_the_confirm() {
         .unwrap();
     assert!(omp.0[0].contains("installed · unavailable on this PATH"));
     assert_eq!(omp.1, None);
-    let (shown, screens) = install(vec![Enter], 3);
+    let (shown, screens) = install(vec![Enter], 4);
     assert!(shown.is_empty() && screens[0].contains("Oh My Pi is installed"));
 
     ui.lookup_path = Some(bun_bin.display().to_string());
     ui.read_view(None);
     assert_eq!(
-        ui.pages.agents_found[3].as_deref(),
+        ui.pages.agents_found[4].as_deref(),
         Some("installed · unavailable on this PATH")
     );
     let bun = bun_bin.join("bun");
@@ -6172,7 +6180,7 @@ fn install_agents_marks_found_ones_and_installs_after_the_confirm() {
     std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).unwrap();
     ui.read_view(None);
     assert_eq!(
-        ui.pages.agents_found[3].as_deref(),
+        ui.pages.agents_found[4].as_deref(),
         Some("installed (omp on PATH)")
     );
     std::fs::remove_dir_all(dir).unwrap();
@@ -7817,6 +7825,8 @@ fn a_tmux_agents_numbers_follow_the_program_its_hook_ran_as() {
         ("k61-claude", "codex", "\tclaude", "44%"),
         ("k61-unknown", "codex", "\tother", "—"),
         ("k61-omp", "codex", "\tomp", "44%"),
+        ("k61-pi", "codex", "\tpi", "44%"),
+        ("k61-opencode", "codex", "\topencode", "44%"),
     ];
     let mut config = mappings::load_config(&ui.path).unwrap();
     let mut files = Vec::new();

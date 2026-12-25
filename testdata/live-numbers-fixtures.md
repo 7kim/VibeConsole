@@ -15,3 +15,11 @@ fill (SESSION, MODEL, COST, USED, FIVE, WEEK and RESET); the other values are as
 The session's first input had no `rate_limits`. Its `used_percentage` was 15
 at 60,290 input tokens of a 1,000,000 `context_window_size`, so it isn't their ratio.
 Its docs: https://code.claude.com/docs/en/statusline.
+
+# pi-session.jsonl, pi-transcript.jsonl, opencode-session.jsonl
+
+v9 ticket 25. Real runs, recorded 25 Dec 2026 on Fedora 44 with Pi 1.11.0 and OpenCode 2.6.7, in
+a sandbox with no network and a stand-in model: one plain prompt, then one whose command had to be
+allowed. Each `-session` line is one call VibeConsole's extension (`core/agents/`) made: `args` after
+`vibeconsole`, and `input` on stdin. `pi-transcript.jsonl` is that Pi session's own file without its
+system prompt. Only the paths are replaced.

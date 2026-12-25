@@ -294,11 +294,14 @@ fn add_to_orca(ui: &mut impl Ui, config: &mappings::Config, name: &str) -> Resul
 
 /// Whether `agent`'s one-shot run reads files in its folder without asking. From each one's docs:
 /// code.claude.com/docs/en/permissions, developers.openai.com/codex/noninteractive,
-/// geminicli.com/docs, opencode.ai/docs/permissions, and Qwen Code's approval-mode page. Copilot's
+/// geminicli.com/docs, opencode.ai/docs/permissions, Qwen Code's approval-mode page and `pi --help`. Copilot's
 /// don't say it; Ollama's and Oh My Pi's one-shot runs have no file tools here.
 fn reads_files(agent: mappings::AgentKind) -> bool {
     use mappings::AgentKind::*;
-    matches!(agent, ClaudeCode | Codex | GeminiCli | OpenCode | QwenCode)
+    matches!(
+        agent,
+        ClaudeCode | Codex | GeminiCli | OpenCode | Pi | QwenCode
+    )
 }
 /// The project an Ask runs in: the current one, for an agent that can read it.
 /// "Where will this prompt be used?": the choice becomes the current project, so it is remembered.

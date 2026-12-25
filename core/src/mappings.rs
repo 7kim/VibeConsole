@@ -1099,6 +1099,7 @@ pub enum AgentKind {
     ClaudeCode,
     Codex,
     OpenCode,
+    Pi,
     OhMyPi,
     Ollama,
     GeminiCli,
@@ -1106,10 +1107,11 @@ pub enum AgentKind {
     CopilotCli,
 }
 impl AgentKind {
-    pub const ALL: [AgentKind; 8] = [
+    pub const ALL: [AgentKind; 9] = [
         AgentKind::ClaudeCode,
         AgentKind::Codex,
         AgentKind::OpenCode,
+        AgentKind::Pi,
         AgentKind::OhMyPi,
         AgentKind::Ollama,
         AgentKind::GeminiCli,
@@ -1122,6 +1124,7 @@ impl AgentKind {
             AgentKind::ClaudeCode => "Claude Code",
             AgentKind::Codex => "Codex",
             AgentKind::OpenCode => "OpenCode",
+            AgentKind::Pi => "Pi",
             AgentKind::OhMyPi => "Oh My Pi",
             AgentKind::Ollama => "Ollama",
             AgentKind::GeminiCli => "Gemini CLI",
@@ -1138,6 +1141,7 @@ impl AgentKind {
             AgentKind::ClaudeCode => "claude",
             AgentKind::Codex => "codex",
             AgentKind::OpenCode => "opencode",
+            AgentKind::Pi => "pi",
             AgentKind::OhMyPi => "omp",
             AgentKind::Ollama => "ollama",
             AgentKind::GeminiCli => "gemini",
@@ -1154,6 +1158,9 @@ impl AgentKind {
             | AgentKind::QwenCode
             | AgentKind::CopilotCli => Some(&["-p"]),
             AgentKind::Codex => Some(&["exec"]),
+            // v9 ticket 25: Pi asks before nothing, so an Ask gets its read-only mode
+            // (`pi --help`, 1.11.0; MCP tools aren't in the list and stay without --no-mcp).
+            AgentKind::Pi => Some(&["--tools", "read,grep,find,ls", "--no-mcp", "-p"]),
             AgentKind::OpenCode | AgentKind::Ollama => Some(&["run"]),
             AgentKind::OhMyPi => None,
         }
@@ -1231,6 +1238,13 @@ impl AgentKind {
                 Some("bun install -g --trust @opencode/cli"),
                 Some("npm install -g @opencode/cli"),
                 Some("pnpm add -g --allow-build=@opencode/cli @opencode/cli"),
+            ],
+            // v9 ticket 25: docs.pi.dev/latest (quickstart), 25 Dec 2026.
+            AgentKind::Pi => [
+                Some("curl -fsSL https://pi.dev/install.sh | sh"),
+                None,
+                Some("npm install -g --ignore-scripts @earendil-works/pi-coding-agent"),
+                None,
             ],
             AgentKind::OhMyPi => [
                 Some("curl -fsSL https://omp.sh/install | sh"),
@@ -2521,8 +2535,9 @@ pub fn programs_summary(
     text + "Put a change in the program whose name fits it; when the program in use has no free control, suggest another program by its name.\n"
 }
 /// v7.7 ticket 168: the agent CLIs Set up agents looks for on PATH (looked up, never run).
-pub const AGENT_CLIS: [&str; 10] = [
+pub const AGENT_CLIS: [&str; 11] = [
     "claude", "codex", "opencode", "ollama", "gemini", "aider", "goose", "qwen", "copilot", "omp",
+    "pi",
 ];
 /// v7.7 ticket 168: which of [`AGENT_CLIS`] are executable files in a `PATH` directory.
 pub fn clis_on_path(path_var: &str) -> Vec<String> {
@@ -7398,6 +7413,13 @@ mod tests {
         let mut look = Look::default();
         let request = "a; rm -rf ~ \"quoted\"";
         assert_eq!(one_shot(&look, request).unwrap(), ["claude", "-p", request]);
+        // v9 ticket 25: Pi runs its tools without asking, so an Ask gets only the reading ones.
+        look.default_agent = AgentKind::Pi;
+        assert_eq!(
+            one_shot(&look, request).unwrap().join(" "),
+            format!("pi --tools read,grep,find,ls --no-mcp -p {request}")
+        );
+        look.default_agent = AgentKind::ClaudeCode;
         look.default_agent = AgentKind::Codex;
         assert_eq!(
             one_shot(&look, request).unwrap(),
