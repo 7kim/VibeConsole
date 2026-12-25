@@ -87,12 +87,42 @@ impl Terminal {
             if let Some(event) = self.note_event(message)
                 && let Some(output) = &mut self.output
             {
-                // Paused, it only tracks what is down; running, a dropped press is never seen.
-                if self.modes.suspended {
+                // Paused, it only tracks what is down. Running, a dropped press is never
+                // seen, but a queued note-off still clears `down` so the next press fires.
+                let release = matches!(
+                    event,
+                    crate::Event::Release(..) | crate::Event::UnmatchedRelease(_)
+                );
+                if self.modes.suspended || release {
                     let _ = output.observe(event);
                 }
             }
         }
+    }
+    /// Detection's drain: queued MIDI is dropped, and a note-off is still observed so a pad
+    /// let go after a kept Program Change is not left down. Uses `next_midi` so that kept
+    /// Program Change is read too, then the messages that followed it.
+    pub(super) fn discard_detection_midi(&mut self) -> Result<()> {
+        if self.input.is_none() {
+            return Ok(());
+        }
+        for _ in 0..1024 {
+            let Some(message) = self.next_midi()? else {
+                return Ok(());
+            };
+            if let Some(event) = self.note_event(message)
+                && let Some(output) = &mut self.output
+            {
+                let _ = output.observe(event);
+            }
+        }
+        if self.next_midi()?.is_some() {
+            return Err(
+                "validation: continuous MIDI input during detection; stop controls and retry"
+                    .into(),
+            );
+        }
+        Ok(())
     }
     /// The next MIDI message, one a transition kept first.
     pub(super) fn next_midi(&mut self) -> Result<Option<[u8; 3]>> {
@@ -142,7 +172,7 @@ impl Terminal {
         self.holds.clear();
         if let Some(pad) = &mut self.gamepad {
             pad.stop_rumble();
-            pad.cancel_pulls_and_gestures();
+            pad.drop_queued();
         }
         self.motion.pause(); // v7.9 ticket 329: Resume keeps each knob's sent level
         // Every step runs even after one fails, so owned feedback is always restored; the
@@ -381,6 +411,7 @@ impl Terminal {
         if let Some(pad) = &mut self.gamepad {
             match cancel {
                 true => pad.drop_queued(), // as `drain_midi` below
+                // v9 ticket 128: a button pressed right after LB, read in one go, still fires.
                 false => pad.cancel_pulls_and_gestures(),
             }
         }
@@ -391,11 +422,12 @@ impl Terminal {
             .as_mut()
             .map(|output| output.clear())
             .transpose();
+        // Queued MIDI is drained on every transition, including a layer change.
         if cancel {
             // A program or profile change: the mode stays, the rest is the gate's.
             self.modes.released += before.saturating_sub(held(self));
-            self.drain_midi();
         }
+        self.drain_midi();
         self.cancel_dictation();
         released?;
         #[cfg(test)]

@@ -637,6 +637,8 @@ fn practice_pauses_and_leaves_the_run_as_it_was() {
             both(),
             tap(pads[1]),
             both(),
+            // Resume is applied on the next Practice read, before this tap.
+            Step::Key(Key::Other),
             tap(pads[2]),
             Step::Key(Key::Escape),
         ]
@@ -656,7 +658,7 @@ fn practice_pauses_and_leaves_the_run_as_it_was() {
         );
         let last = play.screens.last().unwrap();
         assert!(
-            last.contains("· Enter") && !last.contains("· Down"),
+            last.contains("Program 1 · Enter") && !last.contains("Program 1 · Down"),
             "{last}"
         );
         assert_eq!(keys(&ui).len(), before);
@@ -924,7 +926,13 @@ fn practice_tries_the_profile_chosen_there_and_gives_it_back() {
             Step::Key(Key::Left),  // Browser
         ];
         if pause {
-            steps.extend([both(), Step::Key(Key::Right)]); // chooses nothing while paused
+            // Pause, try to change profile, then View + Menu again so Esc leaves a run.
+            steps.extend([
+                both(),
+                Step::Key(Key::Right),
+                both(),
+                Step::Key(Key::Other), // the next read resumes Practice
+            ]);
         }
         steps.push(Step::Key(Key::Escape));
         scripted(&mut ui, steps);
