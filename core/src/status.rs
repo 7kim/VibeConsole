@@ -747,6 +747,7 @@ pub enum Source {
     Herdr,
     AppServer,
     T3,
+    Rex,
     /// The agent's own status signal (OSC 7501), as the host it runs in passed it on.
     Signal,
 }
@@ -759,23 +760,68 @@ impl Source {
             // Its hook and the app server write the same report.
             Self::AppServer => "Codex",
             Self::T3 => "T3 Code",
+            Self::Rex => "Rex",
             Self::Signal => "its status signal",
         }
     }
 }
 /// A host's time (ms since 1970). None when it is ahead of the clock: it would win until then.
 fn host_time(ms: u64) -> Option<std::time::SystemTime> {
-    let at = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms))?;
+    not_ahead(std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms))?)
+}
+fn not_ahead(at: std::time::SystemTime) -> Option<std::time::SystemTime> {
     let now = std::time::SystemTime::now();
     // Rounding and the reply's own way here, not a wrong clock.
     (at <= now + std::time::Duration::from_secs(2)).then(|| at.min(now))
+}
+/// `2026-12-24T22:20:35.781Z`, or with `+04:00` for the `Z`; None also when it is ahead of the
+/// clock.
+pub(crate) fn rfc3339(text: &str) -> Option<std::time::SystemTime> {
+    let (date, clock) = text.split_once('T')?;
+    let numbers = |text: &str, by| {
+        let parts = text.split(by).map(str::parse::<u32>);
+        parts.collect::<std::result::Result<Vec<_>, _>>().ok()
+    };
+    let zone = clock.find(['Z', '+', '-'])?;
+    let (clock, zone) = clock.split_at(zone);
+    let east = match zone.split_at(1) {
+        ("Z", "") => 0,
+        (sign, zone) => {
+            let [hours, minutes] = numbers(zone, ':')?[..] else {
+                return None;
+            };
+            let seconds = i64::from(hours) * 3600 + i64::from(minutes) * 60;
+            if sign == "-" { -seconds } else { seconds }
+        }
+    };
+    let [year, month, day] = numbers(date, '-')?[..] else {
+        return None;
+    };
+    let (clock, part) = clock.split_once('.').unwrap_or((clock, "0"));
+    let [hour, minute, second] = numbers(clock, ':')?[..] else {
+        return None;
+    };
+    let days = crate::usage::days_from_civil(year.into(), month, day);
+    let clock = i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
+    let seconds = u64::try_from(days.checked_mul(86400)? + clock - east).ok()?;
+    let part = std::time::Duration::try_from_secs_f64(format!("0.{part}").parse().ok()?).ok()?;
+    not_ahead(std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds) + part)?)
 }
 /// The status signal in a host's reply: `state`, `kind`, `message` and `observedAt` (ms), as
 /// OSC 7501 names them (superlogical.com/rex/docs/build/program-status). None without a time or
 /// with a state it adds later. `error` stops the agent with something to look at: finished, and
 /// the reason says it failed.
 pub fn signal(value: &serde_json::Value) -> Option<Report> {
-    let (state, what) = match (value["state"].as_str()?, value["kind"].as_str()) {
+    let at = host_time(value["observedAt"].as_u64()?)?;
+    signal_of(&value["state"], &value["kind"], &value["message"], at)
+}
+pub(crate) fn signal_of(
+    state: &serde_json::Value,
+    kind: &serde_json::Value,
+    message: &serde_json::Value,
+    at: std::time::SystemTime,
+) -> Option<Report> {
+    let (state, what) = match (state.as_str()?, kind.as_str()) {
         ("idle", _) => (AgentState::Idle, None),
         ("working", _) => (AgentState::Thinking, None),
         ("done", _) => (AgentState::Finished, None),
@@ -786,7 +832,7 @@ pub fn signal(value: &serde_json::Value) -> Option<Report> {
         ("blocked", _) => (AgentState::NeedsInput, None),
         _ => return None,
     };
-    let message = value["message"].as_str().map(one_line);
+    let message = message.as_str().map(one_line);
     let reason = [what.map(str::to_owned), message]
         .into_iter()
         .flatten()
@@ -796,7 +842,7 @@ pub fn signal(value: &serde_json::Value) -> Option<Report> {
     Some(Report {
         state,
         reason: (!reason.is_empty()).then_some(reason),
-        at: host_time(value["observedAt"].as_u64()?)?,
+        at,
         from: Source::Signal,
     })
 }

@@ -108,8 +108,9 @@ pub const DEVICES_VERSION: u64 = 15;
 /// ticket 141) adds host `app-server`; v2 files load unchanged. v4 (v9 ticket 102) adds an Orca
 /// agent's `session`; older files load none. v5 (v9 ticket 17) adds `projects`, and an agent names
 /// one as its `project`; an older file's folders (`dir`, and lights.json's) become projects. v6 (v9
-/// ticket 21) adds host `t3-code`; v5 files load unchanged.
-pub const AGENTS_VERSION: u64 = 6;
+/// ticket 21) adds host `t3-code`; v5 files load unchanged. v7 (v9 ticket 22) adds host `rex`; v6
+/// files load unchanged.
+pub const AGENTS_VERSION: u64 = 7;
 /// The version this VibeConsole saves `file` as.
 fn newest(file: &str) -> u64 {
     match file {
@@ -2722,7 +2723,7 @@ mod tests {
         mappings::save_config(&path, &with).unwrap();
         let good = fs::read_to_string(&file).unwrap();
         let saved: Value = serde_json::from_str(&good).unwrap();
-        assert_eq!(saved["version"], 6);
+        assert_eq!(saved["version"], AGENTS_VERSION);
         let last = saved["agents"].as_array().unwrap().last().unwrap();
         assert_eq!(last["host"], "t3-code");
         assert_eq!(mappings::load_config(&path).unwrap(), with);
@@ -2739,6 +2740,32 @@ mod tests {
             assert!(error.contains(says), "{error}");
             assert_eq!(fs::read_to_string(&file).unwrap(), good);
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 22: a v6 file loads unchanged; host `rex` round-trips in v7, without a folder too.
+    #[test]
+    fn agents_json_v7_has_rex_and_v6_loads_unchanged() {
+        let dir = folder("rex-host");
+        let path = dir.join("mappings.tsv");
+        let mut config = changed();
+        mappings::save_config(&path, &config).unwrap();
+        let file = dir.join("agents.json");
+        let mut v6: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        v6["version"] = 6.into();
+        fs::write(&file, serde_json::to_string_pretty(&v6).unwrap()).unwrap();
+        super::forget(&file);
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+
+        let mut rex = mappings::Agent::new("rx", "claude --model opus", "rx").unwrap();
+        rex.host = mappings::Host::Rex;
+        config.agents.push(rex);
+        mappings::save_config(&path, &config).unwrap();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["version"], 7);
+        let last = saved["agents"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["host"], "rex");
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
         fs::remove_dir_all(dir).unwrap();
     }
 

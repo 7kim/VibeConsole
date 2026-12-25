@@ -18,6 +18,7 @@ mod show_lights;
 #[cfg(test)]
 pub(crate) use screen_lock::LockSources;
 pub(crate) use screen_lock::{screen_lock_asking, screen_lock_line, screen_lock_now};
+mod rex;
 mod speaker;
 mod t3;
 mod typed;
@@ -479,6 +480,10 @@ trait Host {
     /// v9 ticket 13: `agent`'s state in words; the session answers with what it shows.
     fn agent_words(&self, agent: &mappings::Agent) -> String {
         agent_state(agent).label().into()
+    }
+    /// v9 ticket 22: new agents live in Rex when it is installed.
+    fn new_agent_host(&self) -> mappings::Host {
+        mappings::Host::default()
     }
     /// v7 ticket 130: whether VibeConsole's Xbox light rule is installed.
     fn light_rule(&self) -> bool {
@@ -2509,7 +2514,7 @@ impl Terminal {
                 let Some(id) = id.ok().flatten() else {
                     // v7.7 ticket 257: no tmux server, no `vibe` session or no window of its
                     // own: say so and offer its start (Ensure agent).
-                    return self.offer_agent_start(&row.name);
+                    return self.offer_agent_start(&row.name, "tmux");
                 };
                 Host::run(self, &["tmux", "select-window", "-t", &id])?;
             }
@@ -2530,6 +2535,7 @@ impl Terminal {
                 self.notice = format!("Opening {}'s thread in T3 Code.", row.name);
                 return Ok(());
             }
+            Some(mappings::Host::Rex) => return self.go_to_rex(row),
             None => return Err("a session VibeConsole didn't start; open it where it runs".into()),
         }
         self.clear_finished(std::slice::from_ref(&row.name));
@@ -2641,21 +2647,21 @@ impl Terminal {
     }
     /// v7.7 ticket 257: the agent isn't running in tmux: start it through its Ensure agent
     /// step (its own launch, identifiers only) once asked; Cancel and Esc start nothing.
-    fn offer_agent_start(&mut self, name: &str) -> Result<()> {
+    fn offer_agent_start(&mut self, name: &str, host: &str) -> Result<()> {
         use crate::actions::{Action, Step};
-        let asked = format!("{name} isn't running in tmux yet: start it?");
+        let asked = format!("{name} isn't running in {host} yet: start it?");
         let start = format!("Start {name}");
         // A dialog over the command list shows only with the list closed (as Problem rows).
         let at_menu = std::mem::replace(&mut self.at_menu, false);
         let picked = question(self, &asked, &["Cancel".into(), start]);
         self.at_menu = at_menu;
         if picked? != Some(1) {
-            self.notice = format!("{name} isn't running in tmux yet; nothing started.");
+            self.notice = format!("{name} isn't running in {host} yet; nothing started.");
             return Ok(());
         }
         let ensure = Action::Sequence(vec![Step::Agent(name.into())]);
         self.actions.submit_own(ensure)?; // v7.9 ticket 156: no pad's
-        self.notice = format!("Starting {name} in tmux.");
+        self.notice = format!("Starting {name} in {host}.");
         Ok(())
     }
     fn refresh_speaker_problem(&mut self) {
@@ -3852,6 +3858,7 @@ impl Terminal {
                 (!alive).then(|| format!("{agent} isn't running"))
             }
             Some((mappings::Host::Herdr, _)) => None,
+            Some((mappings::Host::Rex, window)) => rex::not_running(agent, &window),
             _ => Some(format!("whether {agent} runs can't be told")),
         }
     }
@@ -9855,6 +9862,9 @@ impl Host for Terminal {
     fn set_asking(&mut self, project: Option<String>) {
         self.asking = project;
     }
+    fn new_agent_host(&self) -> mappings::Host {
+        vibeconsole_core::rex::new_agents()
+    }
     fn agent_words(&self, agent: &mappings::Agent) -> String {
         match self.agents.states.iter().find(|(n, ..)| *n == agent.name) {
             Some((name, _, state)) => self.agents.state_text(name, *state),
@@ -11344,7 +11354,8 @@ fn agents_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
                 };
                 let mark = check.mark(a.host, config.agent_directory(a).ok().flatten().as_deref());
                 // Keep the warning visible when a narrow pane cuts the folder path.
-                format!("{}{mark} | {host} | {}", a.name, ui.agent_words(a))
+                let words = rex::words(a, ui.agent_words(a));
+                format!("{}{mark} | {host} | {words}", a.name)
             })
             .collect::<Vec<_>>();
         choices.push("Add agent".into());
@@ -11429,6 +11440,10 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
         if t3.is_some() {
             rows.extend(strings(&t3::ROWS));
         }
+        let rex = existing.as_ref().filter(|a| rex::is(a));
+        if rex.is_some() {
+            rows.extend(strings(&rex::ROWS));
+        }
         let back = rows.len();
         rows.push("Back".into());
         // v9 ticket 19: what works with it, and what doesn't, with why.
@@ -11438,6 +11453,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
         let picked = choose(ui, &title, &rows)?;
         match (picked.filter(|row| (2..back).contains(row)), t3) {
             (Some(row), Some(agent)) => return t3::agent_row(ui, &agent.name, row - 2),
+            (Some(row), None) if rex.is_some() => return rex::agent_row(ui, rex, row - 2),
             (Some(_), None) => return choose_orca_session(ui, path, index, true),
             _ => picked,
         }
@@ -11483,10 +11499,11 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
             "herdr (an agent herdr runs, by its herdr name; start it in herdr)",
             "app-server (Codex only: VibeConsole runs it with codex app-server in its folder)",
             "T3 Code (a thread its first prompt starts, in a folder T3 Code has as a project)",
+            "Rex (VibeConsole starts it in its own Rex session)",
         ]),
-        existing
-            .as_ref()
-            .and_then(|a| hosts.iter().position(|h| *h == a.host)),
+        hosts.iter().position(|h| {
+            *h == (existing.as_ref()).map_or_else(|| ui.new_agent_host(), |a| a.host)
+        }),
     )?
     else {
         return Ok(());
@@ -11519,7 +11536,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 return Ok(());
             };
             let window = if !host.backend().windows {
-                name.clone()
+                rex::window(&config.agents, existing.as_ref(), host, &name)
             } else {
                 let Some(window) = text_entry(
                     ui,

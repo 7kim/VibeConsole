@@ -280,6 +280,8 @@ pub enum Action {
     HerdrFocus(String),
     /// v9 ticket 21: Go to a T3 Code agent's own thread; run by Live, never saved.
     T3Thread(String),
+    /// v9 ticket 22: Go to an agent in Rex, in a terminal; run by Live, never saved.
+    RexAttach(String),
     /// v7.7 ticket 182: bring tmux agent window `0` of session `vibe` to the front, and show
     /// the session when no terminal is attached.
     TmuxJump(String),
@@ -1315,6 +1317,7 @@ impl Action {
             ),
             Self::HerdrFocus(name) => format!("herdr-focus:{name}"),
             Self::T3Thread(name) => format!("t3-thread:{name}"),
+            Self::RexAttach(name) => format!("rex-attach:{name}"),
             Self::TmuxJump(window) => format!("tmux-jump:{window}"),
             Self::Flow => "flow".into(),
             Self::HoldToTalk => "hold-to-talk".into(),
@@ -1725,6 +1728,7 @@ impl Action {
             ),
             Self::HerdrFocus(name) => format!("herdr: focus agent {name}"),
             Self::T3Thread(name) => format!("T3 Code: open {name}'s thread"),
+            Self::RexAttach(name) => format!("Rex: open {name} in a terminal"),
             Self::TmuxJump(window) => format!("tmux: go to agent {window}"),
             Self::Flow => "Start or repair Wispr Flow".into(),
             Self::HoldToTalk => "Hold to talk (dictation app)".into(),
@@ -3130,8 +3134,10 @@ enum Reached {
     AppServer(String, bool),
     /// v9 ticket 21: its T3 Code thread, in this folder with this model.
     T3 { folder: String, launch: String },
+    /// v9 ticket 22: its terminal in Rex, and whether this call started it.
+    Rex(crate::rex::Place, bool),
 }
-/// 15 Dec 2026: tmux and Orca agents are checked and started one at a time (two of the
+/// 15 Dec 2026: tmux, Orca and Rex agents are checked and started one at a time (two of the
 /// Dispatcher's lanes could both find no `vibe` session and both make it); the caller drops
 /// it before waiting for its agent to start. App-server and herdr ones don't take it.
 fn start_turn(cancelled: &dyn Fn() -> bool) -> Result<std::sync::MutexGuard<'static, ()>> {
@@ -3192,6 +3198,21 @@ fn reach_agent(
                 },
             )
             .map(Reached::Orca)
+        }
+        crate::mappings::Host::Rex => {
+            let mut turn = Some(start_turn(cancelled)?);
+            crate::rex::reach(
+                agent,
+                config.agent_directory(agent)?.as_deref(),
+                &startup_env(&config),
+                &mut |args| crate::rex::run(args, cancelled),
+                &crate::rex::ours,
+                &mut || {
+                    turn.take(); // started: the next agent may start while this one settles
+                    wait(AGENT_START, cancelled)
+                },
+            )
+            .map(|(place, started)| Reached::Rex(place, started))
         }
         crate::mappings::Host::Herdr => {
             herdr_running(&agent.name, &mut |args| command("herdr", args, &cancelled))?;
@@ -3317,6 +3338,8 @@ fn ensure_report(name: &str, reached: &Reached) -> String {
         }
         Reached::Orca(handle) => format!("{name} ready in Orca (terminal {handle})"),
         Reached::Herdr(_) => format!("{name} running in herdr"),
+        Reached::Rex(_, true) => format!("started {name} in Rex (Live › Go to shows it)"),
+        Reached::Rex(_, false) => format!("{name} already running in Rex"),
         Reached::AppServer(thread, true) => format!("started {name} (app-server, thread {thread})"),
         Reached::AppServer(thread, false) => {
             format!("{name} already running (app-server, thread {thread})")
@@ -3658,6 +3681,17 @@ fn deliver_prompt(
             let text = hosted_text(std::str::from_utf8(text)?, true)?;
             herdr_prompt(&name, &text, |args| command("herdr", args, &cancelled))?;
             return Ok(format!("sent to {agent_name} in herdr"));
+        }
+        Reached::Rex(place, _) => {
+            let text = hosted_text(std::str::from_utf8(text)?, true)?;
+            if cancelled() {
+                return Err("prompt cancelled".into());
+            }
+            crate::rex::send(&place, &text, enter, &mut |args| {
+                crate::rex::run(args, cancelled)
+            })
+            .map_err(|e| format!("send in Rex: {e}"))?;
+            return Ok(format!("sent to {agent_name} in Rex"));
         }
         // v7.9 ticket 142: the prompt is a turn on the agent's thread.
         Reached::AppServer(..) => {
@@ -4328,6 +4362,10 @@ fn perform(
             if crate::t3::asks(agent) {
                 return Err("agent is waiting; answer in T3 Code".into());
             }
+            // v9 ticket 22: Rex too, when the agent has no hooks.
+            if crate::rex::asks(agent, cancelled) {
+                return Err("agent is waiting; answer in Rex".into());
+            }
             deliver_prompt(None, text.as_bytes(), agent, true, cancelled)
                 .map(|went| {
                     let went = went.trim_end_matches("; tmux attach -t vibe");
@@ -4417,6 +4455,7 @@ fn perform(
         Action::AppQuit(path) => app_quit(path, |args| command(BUS, args, &cancelled)),
         Action::T3(command) => t3_press(command, tap).map(|sent| sent.unwrap_or_else(|why| why)),
         Action::T3Thread(name) => crate::t3::go_to(name, cancelled),
+        Action::RexAttach(name) => crate::rex::go_to(name, cancelled),
         Action::HerdrFocus(name) => {
             command(
                 "herdr",
@@ -4701,6 +4740,7 @@ impl Action {
             Self::PromptOwn { .. } => "prompt-own",
             Self::HerdrFocus(_) => "herdr-focus",
             Self::T3Thread(_) => "t3-thread",
+            Self::RexAttach(_) => "rex-attach",
             Self::TmuxJump(_) => "tmux-jump",
             Self::T3(_) => "t3",
         }

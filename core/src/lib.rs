@@ -21,6 +21,7 @@ pub mod passwords;
 pub mod projects;
 pub mod replay;
 pub mod report;
+pub mod rex;
 pub mod screen;
 pub mod session;
 pub mod speed;
@@ -100,6 +101,28 @@ pub fn program(name: impl AsRef<std::ffi::OsStr>) -> Command {
             command
         }
     }
+}
+/// `name` as a program to start: on PATH, or where installers put it for one user (the login
+/// service's PATH is short). None: it isn't installed.
+pub(crate) fn installed(name: &str) -> Option<String> {
+    #[cfg(test)]
+    if let Some(root) = stand_in() {
+        return (root.join("bin").join(name).is_file()).then(|| name.into());
+    }
+    if emulated().is_some() {
+        return Some(name.into());
+    }
+    // A test never finds, or starts, a program of the user's.
+    if cfg!(any(test, feature = "fakes")) {
+        return None;
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let home = (home.iter()).flat_map(|h| [h.join(".local/bin"), h.join(".cargo/bin")]);
+    (std::env::split_paths(&path).chain(home))
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_file())
+        .and_then(|p| p.into_os_string().into_string().ok())
 }
 /// One emulated-run output line appended to `<dir>/<file>`; outside an emulated run, nothing.
 pub fn emulated_log(file: &str, line: &str) {

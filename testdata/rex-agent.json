@@ -1,0 +1,523 @@
+{
+ "recorded": "rex 1.0.1 (api revision 31), its own server on Linux, 25 Dec 2026, with a stand-in agent that sends OSC 7501; user, host and paths replaced",
+ "ls": {
+  "sessions": [
+   {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+    "label": "vibe-tee"
+   }
+  ]
+ },
+ "blocks": {
+  "blocks": [
+   {
+    "block_id": "block:01a2add8-88ca-7e58-8959-403f84a1372a",
+    "label": "shell",
+    "creator_name": "com.superlogical.terminal",
+    "flavor": "com.superlogical.terminal.shell",
+    "host_id": "b3b50c33-1848-44e6-bb91-ba6c56b4ee35",
+    "placement": "placed",
+    "window_id": "window:01a2add8-88cc-7618-814c-4ff883fee0f3"
+   }
+  ]
+ },
+ "process": {
+  "last_exit": null,
+  "child": {
+   "pid": 369809,
+   "user_id": 1000,
+   "user": "user",
+   "name": "python3.14",
+   "path": "/usr/bin/python3.14",
+   "invoked_path": "/usr/bin/python3",
+   "argv0": "python3",
+   "script": "/srv/agent.py",
+   "cwd": "/srv/app"
+  },
+  "foreground": {
+   "pid": 369809,
+   "user_id": 1000,
+   "user": "user",
+   "name": "python3.14",
+   "path": "/usr/bin/python3.14",
+   "invoked_path": "/usr/bin/python3",
+   "argv0": "python3",
+   "script": "/srv/agent.py",
+   "cwd": "/srv/app"
+  },
+  "home": "/home/user"
+ },
+ "process_restored": {
+  "last_exit": null,
+  "child": {
+   "pid": 359870,
+   "user_id": 1000,
+   "user": "user",
+   "name": "bash",
+   "path": "/usr/bin/bash",
+   "invoked_path": "/bin/bash",
+   "argv0": "-bash",
+   "cwd": "/srv/app"
+  },
+  "foreground": {
+   "pid": 359870,
+   "user_id": 1000,
+   "user": "user",
+   "name": "bash",
+   "path": "/usr/bin/bash",
+   "invoked_path": "/bin/bash",
+   "argv0": "-bash",
+   "cwd": "/srv/app"
+  },
+  "home": "/home/user"
+ },
+ "modes": {
+  "screen": "primary",
+  "modes": [
+   {
+    "name": "cursor_keys",
+    "number": 1,
+    "set": false
+   },
+   {
+    "name": "bracketed_paste",
+    "number": 2004,
+    "set": true
+   }
+  ]
+ },
+ "new": {
+  "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+  "initial_windows": [
+   {
+    "window_id": "window:01a2add8-88cc-7618-814c-4ff883fee0f3",
+    "block_ids": [
+     "block:01a2add8-88ca-7e58-8959-403f84a1372a"
+    ],
+    "revision": 1
+   }
+  ]
+ },
+ "status": {
+  "records": [
+   {
+    "state": "idle",
+    "app": "standin",
+    "effective_app": "standin",
+    "updated_at": "2026-12-25T19:36:19.028506876+04:00",
+    "owner": {
+     "pid": 369809,
+     "name": "python3.14"
+    }
+   }
+  ]
+ },
+ "capture": "stand-in ready\ngot: b'\\x1b[200~Say hello\\x1b[201~\\n'\nHello from the stand-in.\ngot: b'\\x1b[200~ASKP\\x1b[201~\\n'\ngot: b'\\x1b[200~ASKQ\\x1b[201~\\n'\ngot: b'\\x1b[200~FAIL\\x1b[201~\\n'\n",
+ "no_server": "Error: no Rex server is running at /run/user/1000/rex/server.sock, and autostart is disabled",
+ "events": [
+  {
+   "type": "session_created",
+   "payload": {
+    "session": {
+     "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+     "label": "vibe-tee"
+    }
+   }
+  },
+  {
+   "type": "session_event",
+   "payload": {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+    "event": {
+     "type": "block_event",
+     "payload": {
+      "block_id": "block:01a2add8-88ca-7e58-8959-403f84a1372a",
+      "creator_name": "com.superlogical.terminal",
+      "name": "process_changed",
+      "payload": {
+       "generation": 1,
+       "foreground": {
+        "pid": 369809,
+        "user_id": 1000,
+        "user": "user",
+        "name": "bash",
+        "path": "/usr/bin/bash",
+        "invoked_path": "/bin/bash",
+        "argv0": "/bin/bash",
+        "cwd": "/srv/app"
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "session_event",
+   "payload": {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+    "event": {
+     "type": "block_event",
+     "payload": {
+      "block_id": "block:01a2add8-88ca-7e58-8959-403f84a1372a",
+      "creator_name": "com.superlogical.terminal",
+      "name": "program_status_changed",
+      "payload": {
+       "id": "",
+       "record": {
+        "state": "idle",
+        "app": "standin",
+        "effective_app": "standin",
+        "updated_at": "2026-12-25T19:36:19.028506876+04:00",
+        "owner": {
+         "pid": 369809,
+         "name": "python3.14"
+        }
+       },
+       "reason": "report"
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "session_event",
+   "payload": {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+    "event": {
+     "type": "block_event",
+     "payload": {
+      "block_id": "block:01a2add8-88ca-7e58-8959-403f84a1372a",
+      "creator_name": "com.superlogical.terminal",
+      "name": "process_changed",
+      "payload": {
+       "generation": 2,
+       "foreground": {
+        "pid": 369809,
+        "user_id": 1000,
+        "user": "user",
+        "name": "python3.14",
+        "path": "/usr/bin/python3.14",
+        "invoked_path": "/usr/bin/python3",
+        "argv0": "python3",
+        "script": "/srv/agent.py",
+        "cwd": "/srv/app"
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "session_event",
+   "payload": {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+    "event": {
+     "type": "block_event",
+     "payload": {
+      "block_id": "block:01a2add8-88ca-7e58-8959-403f84a1372a",
+      "creator_name": "com.superlogical.terminal",
+      "name": "program_status_changed",
+      "payload": {
+       "id": "",
+       "record": {
+        "state": "working",
+        "app": "standin",
+        "effective_app": "standin",
+        "msg": "Reading",
+        "updated_at": "2026-12-25T19:36:19.897289478+04:00",
+        "owner": {
+         "pid": 369809,
+         "name": "python3.14"
+        }
+       },
+       "reason": "report"
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "session_event",
+   "payload": {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+    "event": {
+     "type": "block_event",
+     "payload": {
+      "block_id": "block:01a2add8-88ca-7e58-8959-403f84a1372a",
+      "creator_name": "com.superlogical.terminal",
+      "name": "program_status_changed",
+      "payload": {
+       "id": "",
+       "record": {
+        "state": "done",
+        "app": "standin",
+        "effective_app": "standin",
+        "msg": "Said hello",
+        "updated_at": "2026-12-25T19:36:20.897436045+04:00",
+        "owner": {
+         "pid": 369809,
+         "name": "python3.14"
+        }
+       },
+       "reason": "report"
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "session_event",
+   "payload": {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+    "event": {
+     "type": "block_event",
+     "payload": {
+      "block_id": "block:01a2add8-88ca-7e58-8959-403f84a1372a",
+      "creator_name": "com.superlogical.terminal",
+      "name": "program_status_changed",
+      "payload": {
+       "id": "",
+       "record": {
+        "state": "working",
+        "app": "standin",
+        "effective_app": "standin",
+        "msg": "Reading",
+        "updated_at": "2026-12-25T19:36:21.181848217+04:00",
+        "owner": {
+         "pid": 369809,
+         "name": "python3.14"
+        }
+       },
+       "reason": "report"
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "session_event",
+   "payload": {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+    "event": {
+     "type": "block_event",
+     "payload": {
+      "block_id": "block:01a2add8-88ca-7e58-8959-403f84a1372a",
+      "creator_name": "com.superlogical.terminal",
+      "name": "program_status_changed",
+      "payload": {
+       "id": "",
+       "record": {
+        "state": "blocked",
+        "kind": "permission",
+        "app": "standin",
+        "effective_app": "standin",
+        "msg": "Apply 3 to add?",
+        "updated_at": "2026-12-25T19:36:22.181965759+04:00",
+        "owner": {
+         "pid": 369809,
+         "name": "python3.14"
+        }
+       },
+       "reason": "report"
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "session_event",
+   "payload": {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+    "event": {
+     "type": "block_event",
+     "payload": {
+      "block_id": "block:01a2add8-88ca-7e58-8959-403f84a1372a",
+      "creator_name": "com.superlogical.terminal",
+      "name": "program_status_changed",
+      "payload": {
+       "id": "",
+       "record": {
+        "state": "working",
+        "app": "standin",
+        "effective_app": "standin",
+        "msg": "Reading",
+        "updated_at": "2026-12-25T19:36:22.469970675+04:00",
+        "owner": {
+         "pid": 369809,
+         "name": "python3.14"
+        }
+       },
+       "reason": "report"
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "session_event",
+   "payload": {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+    "event": {
+     "type": "block_event",
+     "payload": {
+      "block_id": "block:01a2add8-88ca-7e58-8959-403f84a1372a",
+      "creator_name": "com.superlogical.terminal",
+      "name": "program_status_changed",
+      "payload": {
+       "id": "",
+       "record": {
+        "state": "blocked",
+        "kind": "question",
+        "app": "standin",
+        "effective_app": "standin",
+        "msg": "Which one?",
+        "updated_at": "2026-12-25T19:36:23.470122432+04:00",
+        "owner": {
+         "pid": 369809,
+         "name": "python3.14"
+        }
+       },
+       "reason": "report"
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "session_event",
+   "payload": {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+    "event": {
+     "type": "block_event",
+     "payload": {
+      "block_id": "block:01a2add8-88ca-7e58-8959-403f84a1372a",
+      "creator_name": "com.superlogical.terminal",
+      "name": "program_status_changed",
+      "payload": {
+       "id": "",
+       "record": {
+        "state": "working",
+        "app": "standin",
+        "effective_app": "standin",
+        "msg": "Reading",
+        "updated_at": "2026-12-25T19:36:23.758403871+04:00",
+        "owner": {
+         "pid": 369809,
+         "name": "python3.14"
+        }
+       },
+       "reason": "report"
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "session_event",
+   "payload": {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+    "event": {
+     "type": "block_event",
+     "payload": {
+      "block_id": "block:01a2add8-88ca-7e58-8959-403f84a1372a",
+      "creator_name": "com.superlogical.terminal",
+      "name": "program_status_changed",
+      "payload": {
+       "id": "",
+       "record": {
+        "state": "error",
+        "app": "standin",
+        "effective_app": "standin",
+        "msg": "the stand-in failed",
+        "updated_at": "2026-12-25T19:36:24.75840358+04:00",
+        "owner": {
+         "pid": 369809,
+         "name": "python3.14"
+        }
+       },
+       "reason": "report"
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "session_event",
+   "payload": {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+    "event": {
+     "type": "session_label_changed",
+     "payload": {
+      "label": "vibe-bee"
+     }
+    }
+   }
+  },
+  {
+   "type": "session_event",
+   "payload": {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+    "event": {
+     "type": "session_view_changed",
+     "payload": {
+      "revision": 2
+     }
+    }
+   }
+  },
+  {
+   "type": "session_event",
+   "payload": {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+    "event": {
+     "type": "session_label_changed",
+     "payload": {
+      "label": "vibe-tee"
+     }
+    }
+   }
+  },
+  {
+   "type": "session_event",
+   "payload": {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+    "event": {
+     "type": "session_view_changed",
+     "payload": {
+      "revision": 3
+     }
+    }
+   }
+  },
+  {
+   "type": "session_event",
+   "payload": {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+    "event": {
+     "type": "session_view_changed",
+     "payload": {
+      "revision": 4
+     }
+    }
+   }
+  },
+  {
+   "type": "session_event",
+   "payload": {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788",
+    "event": {
+     "type": "block_closed",
+     "payload": {
+      "block_id": "block:01a2add8-88ca-7e58-8959-403f84a1372a"
+     }
+    }
+   }
+  },
+  {
+   "type": "session_destroyed",
+   "payload": {
+    "session_id": "session:01a2add8-88ca-7d97-8c6b-be68ca18c788"
+   }
+  }
+ ]
+}

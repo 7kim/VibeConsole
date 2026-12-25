@@ -35,7 +35,7 @@ pub fn valid_launch(launch: &str) -> bool {
         || (launch.split_once('/')).is_some_and(|(provider, model)| word(provider) && word(model))
 }
 /// A thread id T3 gave (`mcp:<uuid>`), safe as an argument and in a line of a file.
-fn valid_thread(id: &str) -> bool {
+pub(crate) fn valid_thread(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 200
         && !id.starts_with('-')
@@ -98,24 +98,10 @@ pub fn attended(agent: &str, run: &str) -> bool {
 pub fn attend(agent: &str, run: &str) -> Result<()> {
     crate::actions::write_atomic(&file("seen", agent)?, run)
 }
-/// T3's command: on PATH, or where its installer puts it (the login service's PATH is short).
 fn program() -> Result<Command> {
-    #[cfg(test)]
-    if crate::stand_in().is_some() {
-        return Ok(crate::program("t3"));
-    }
-    if crate::emulated().is_some() {
-        return Ok(crate::program("t3"));
-    }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let home = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin"));
-    (std::env::split_paths(&path).chain(home))
-        .map(|dir| dir.join("t3"))
-        .find(|p| p.is_file())
-        .map(crate::program)
-        .ok_or_else(|| {
-            "T3 Code's t3 command isn't installed; its docs (t3.codes/docs/install) say how".into()
-        })
+    crate::installed("t3").map(crate::program).ok_or_else(|| {
+        "T3 Code's t3 command isn't installed; its docs (t3.codes/docs/install) say how".into()
+    })
 }
 /// One `t3` call, each argument one argument; its error is T3's own line.
 pub(crate) fn run(
@@ -235,7 +221,10 @@ pub fn thread(text: &str) -> Result<Thread> {
         report: Report {
             state,
             reason,
-            at: (thread["updatedAt"].as_str().and_then(time)).unwrap_or_else(SystemTime::now),
+            at: (thread["updatedAt"]
+                .as_str()
+                .and_then(crate::status::rfc3339))
+            .unwrap_or_else(SystemTime::now),
             from: Source::T3,
         },
         link: thread["link"].as_str().and_then(app_link),
@@ -250,23 +239,6 @@ fn app_link(link: &str) -> Option<String> {
     let (environment, thread) = path.split_once('/')?;
     (valid_thread(environment) && valid_thread(thread))
         .then(|| format!("t3code://threads/{environment}/{thread}"))
-}
-/// `2026-12-24T22:20:35.781Z`, to the second.
-fn time(text: &str) -> Option<SystemTime> {
-    let (date, clock) = text.strip_suffix('Z')?.split_once('T')?;
-    let numbers = |text: &str, by| {
-        let parts = text.split(by).map(str::parse::<u32>);
-        parts.collect::<std::result::Result<Vec<_>, _>>().ok()
-    };
-    let [year, month, day] = numbers(date, '-')?[..] else {
-        return None;
-    };
-    let [hour, minute, second] = numbers(clock.split('.').next()?, ':')?[..] else {
-        return None;
-    };
-    let days = u64::try_from(crate::usage::days_from_civil(year.into(), month, day)).ok()?;
-    let seconds = u64::from(hour) * 3600 + u64::from(minute) * 60 + u64::from(second);
-    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(days * 86400 + seconds))
 }
 fn show(id: &str, messages: &str) -> Vec<String> {
     strings(&["thread", "show", "--json", "--messages", messages, "--", id])
@@ -407,10 +379,10 @@ mod tests {
         let asks = thread(&value.to_string()).unwrap().report;
         assert_eq!(asks.state, AgentState::NeedsInput);
         assert!(thread("{}").is_err() && thread("not json").is_err());
-        let at = time("2026-12-24T22:20:35.781Z").unwrap();
+        let at = crate::status::rfc3339("2026-12-24T22:20:35.781Z").unwrap();
         let since = at.duration_since(SystemTime::UNIX_EPOCH).unwrap();
         assert_eq!(since.as_secs(), 1_798_150_835);
-        assert_eq!(time("yesterday"), None);
+        assert_eq!(crate::status::rfc3339("yesterday"), None);
     }
 
     #[test]

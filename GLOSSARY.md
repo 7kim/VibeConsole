@@ -89,7 +89,7 @@ A coding agent VibeConsole can prompt, jump to and show the status of.
 _Avoid_: Bot, assistant, session
 
 **Host**:
-Where an agent lives: tmux, Orca, herdr, a Codex app-server or T3 Code.
+Where an agent lives: tmux, Orca, herdr, a Codex app-server, T3 Code or Rex.
 _Avoid_: Backend, provider
 
 **Agent state**:

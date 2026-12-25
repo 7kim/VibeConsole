@@ -2178,7 +2178,7 @@ pub fn map_agents_request(
             // v7.7 ticket 182
             Host::Tmux => crate::actions::Action::TmuxJump(agent.window.clone()),
             // v7.9 ticket 141: no pad jump; Live › Go to opens Codex's terminal (ticket 143).
-            // v9 ticket 21: nor to T3 Code; Go to opens its thread.
+            // v9 tickets 21, 22: nor to T3 Code or Rex; Go to opens them.
             _ => continue,
         };
         actions += &format!("- jump to {}: {}\n", agent.name, action.encode());
@@ -2638,10 +2638,13 @@ pub fn agent_setup_from_reply(
                     .into());
                 }
                 let mut agent = Agent::new(name, launch, name)?;
+                // v9 ticket 22: new agents live in Rex when it is installed.
+                agent.host = crate::rex::new_agents();
                 agent.project = Some(new.adopt_folder(&folder(dir)?));
                 agent.octave = crate::status::valid_octave(octave.parse()?)?;
                 words.push(format!(
-                    "Agent {name} runs {launch} in tmux in {dir}; octave light {octave}."
+                    "Agent {name} runs {launch} in {} in {dir}; octave light {octave}.",
+                    agent.host.text()
                 ));
                 new.agents.push(agent);
             }
@@ -3689,6 +3692,8 @@ pub enum Host {
     AppServer,
     /// v9 ticket 21: a thread in T3 Code, through its `t3` command.
     T3,
+    /// v9 ticket 22: a session in Rex, through its `rex` command.
+    Rex,
 }
 /// v9 ticket 13: what a host is and can do; callers ask this instead of comparing hosts.
 pub struct HostFacts {
@@ -3775,12 +3780,13 @@ impl Host {
         )
     }
 
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Tmux,
         Self::Orca,
         Self::Herdr,
         Self::AppServer,
         Self::T3,
+        Self::Rex,
     ];
     /// The one place that tells hosts apart by name for what they are.
     pub const fn backend(self) -> &'static HostFacts {
@@ -3860,6 +3866,11 @@ impl Host {
                 ],
                 ..NONE
             },
+            Self::Rex => &HostFacts {
+                text: "rex",
+                cannot: &[(Ability::Answer, "answer in Rex; Go to opens it")],
+                ..NONE
+            },
         }
     }
     pub fn text(self) -> &'static str {
@@ -3871,7 +3882,7 @@ impl Host {
             .find(|h| h.text() == text)
             .ok_or_else(|| {
                 format!(
-                    "unknown agent host {text:?}; expected tmux, orca, herdr, app-server or t3-code"
+                    "unknown agent host {text:?}; expected tmux, orca, herdr, app-server, t3-code or rex"
                 )
                 .into()
             })
@@ -4099,7 +4110,11 @@ pub(crate) fn validate_agents(agents: &[Agent]) -> Result<()> {
             Some((format!("[{first}].{field}"), format!("[{i}].{field}")))
         };
         if let Some((a, b)) = same("name", |a| &a.name).or_else(|| same("window", |a| &a.window)) {
-            return Err(clash(a, b, "agent names and tmux windows must be unique"));
+            return Err(clash(
+                a,
+                b,
+                "agent names and tmux windows (Rex sessions) must be unique",
+            ));
         }
     }
     Ok(())

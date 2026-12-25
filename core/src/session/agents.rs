@@ -603,7 +603,7 @@ impl Agents {
         tmux_there: impl Fn(&str) -> Option<bool>,
     ) -> Heard {
         use mappings::Host;
-        let name = &self.states[agent].0;
+        let (name, window, _) = &self.states[agent];
         let by = |from, state| Heard::State(state, Said { from, reason: None });
         let orca = |state| by(Source::Orca, state);
         match self.places.get(agent).map_or(Host::Tmux, |p| p.0) {
@@ -694,6 +694,32 @@ impl Agents {
                     }
                 }
             },
+            Host::Rex => match crate::rex::seen(window) {
+                None => Heard::NotAsked,
+                Some(crate::rex::Seen::NotInstalled) => Heard::State(
+                    AgentState::NotRunning,
+                    Said {
+                        from: Source::Rex,
+                        reason: Some(crate::rex::NO_REX.into()),
+                    },
+                ),
+                Some(crate::rex::Seen::NotRunning) => by(Source::Rex, AgentState::NotRunning),
+                Some(crate::rex::Seen::Unknown) => by(Source::Rex, AgentState::StatusUnknown),
+                Some(crate::rex::Seen::Running(signal)) => {
+                    let hook = (crate::status::report_age(name))
+                        .map(|age| (age, crate::status::read(name)));
+                    match with_hook(signal, hook, self.stale_after) {
+                        None => Heard::There,
+                        Some(said) => Heard::State(
+                            said.state,
+                            Said {
+                                from: said.from,
+                                reason: said.reason,
+                            },
+                        ),
+                    }
+                }
+            },
             // Not running is already its state (`agent_state`).
             Host::AppServer => match crate::app_server::running(name) {
                 Some(_) => Heard::There,
@@ -733,6 +759,25 @@ pub struct AgentRow {
     pub in_state: Option<Duration>,
     /// v9 ticket 19: who said its state, and why.
     pub said: Option<Said>,
+}
+/// An agent's own signal beside its hook's last report, which may also be that the user went to
+/// it (`to_idle`): that counts however long ago, another old one only without a signal.
+fn with_hook(
+    signal: Option<Report>,
+    hook: Option<(Duration, AgentState)>,
+    stale_after: Duration,
+) -> Option<Report> {
+    let hook = hook
+        .filter(|(age, state)| signal.is_none() || *state == AgentState::Idle || *age < stale_after)
+        .and_then(|(age, state)| {
+            Some(Report {
+                state,
+                reason: None,
+                at: std::time::SystemTime::now().checked_sub(age)?,
+                from: Source::Hook,
+            })
+        });
+    newest(hook.into_iter().chain(signal))
 }
 /// The last report of `live`'s own hook session, by its Orca pane.
 fn hook_of(live: &crate::status::OrcaSession) -> Option<Report> {
@@ -1085,6 +1130,34 @@ pub fn clock(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v9 ticket 22: a finished agent the user went to never lights up again by itself.
+    #[test]
+    fn gone_to_stays_gone_to_and_an_old_hook_yields_to_the_signal() {
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        let said = |state, ago| Report {
+            state,
+            reason: None,
+            at: std::time::SystemTime::now() - minutes(ago),
+            from: Source::Signal,
+        };
+        let state = |signal, hook| with_hook(signal, hook, minutes(30)).map(|r| r.state);
+        let done = || Some(said(AgentState::Finished, 95));
+        assert_eq!(
+            state(done(), Some((minutes(90), AgentState::Idle))),
+            Some(AgentState::Idle)
+        );
+        assert_eq!(
+            state(done(), Some((minutes(90), AgentState::Thinking))),
+            Some(AgentState::Finished)
+        );
+        let again = Some(said(AgentState::Finished, 1));
+        assert_eq!(
+            state(again, Some((minutes(90), AgentState::Idle))),
+            Some(AgentState::Finished)
+        );
+        assert_eq!(state(None, None), None);
+    }
 
     /// v9 ticket 102: one missed answer from Orca keeps what was known, so a waiting agent's light
     /// doesn't go out and alert again; a second says nothing is known.

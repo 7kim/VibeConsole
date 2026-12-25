@@ -284,6 +284,8 @@ struct Script {
     t3: String,
     /// v9 ticket 21: writing it fails.
     t3_fails: bool,
+    /// v9 ticket 22: Rex is installed.
+    rex: bool,
     /// herdr's agents (v7 ticket 18).
     herdr: Vec<String>,
     /// Claude's reply (v7 ticket 26).
@@ -597,6 +599,12 @@ impl Host for Script {
     }
     fn t3_key_file(&mut self) -> Result<String> {
         Ok(self.t3.clone())
+    }
+    fn new_agent_host(&self) -> mappings::Host {
+        match self.rex {
+            true => mappings::Host::Rex,
+            false => mappings::Host::Tmux,
+        }
     }
     fn run_tool(&mut self, _: &str, args: &[&str]) -> Result<Option<super::report::Ran>> {
         self.tool_calls.push(crate::actions::strings(args));
@@ -34740,8 +34748,9 @@ fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
     const TERMINAL_LINES: usize = 22486;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
-    /// (step 9) brings them all into `Host::backend`. v9 ticket 21 counts T3 too.
-    const HOST_USES: usize = 39;
+    /// (step 9) brings them all into `Host::backend`. v9 ticket 21 counts T3 too, ticket 22 Rex
+    /// (six more: starting, state, going to it, a knob's line, the default, its rows).
+    const HOST_USES: usize = 45;
     fn sources(folder: &Path, found: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
@@ -34761,7 +34770,8 @@ fn the_design_only_gets_simpler() {
         sources(&root.join(folder), &mut files);
     }
     let read = |path: &Path| std::fs::read_to_string(path).unwrap();
-    let hosts = ["Tmux", "Orca", "Herdr", "AppServer", "T3"].map(|host| format!("Host::{host}"));
+    let hosts =
+        ["Tmux", "Orca", "Herdr", "AppServer", "T3", "Rex"].map(|host| format!("Host::{host}"));
     let host_uses = (files.iter())
         .map(|path| {
             let text = read(path);
@@ -37464,6 +37474,7 @@ mod projects;
 mod refresh;
 mod remove_many;
 mod report;
+mod rex;
 mod run_modes;
 mod skill_names;
 mod t3_code;
