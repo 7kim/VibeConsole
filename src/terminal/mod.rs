@@ -750,11 +750,9 @@ struct Terminal {
     context: mappings::Context,
     /// v9 ticket 19: the waiting agent Answer last tried, and when: the next press goes on.
     needs_me: Option<(String, Instant)>,
-    /// v9 ticket 17: a press for the current project that waits for "which agent?".
-    project_ask: Option<ProjectAsk>,
     asking: Option<String>,
-    /// When each agent last got a prompt sent "to the project": busy until it can say so itself.
-    project_sent: BTreeMap<String, Instant>,
+    /// v9 ticket 158: the prompts sent "to the project".
+    project_sends: projects::ProjectSends,
     /// The current project's name at the last look, for the usage counts.
     project: Option<String>,
     /// v7.9 ticket 36: Answer the waiting agent's answer mode, while it lasts.
@@ -2157,9 +2155,8 @@ impl Terminal {
             leave_hold: None,
             enter_hold: EnterHold::default(),
             needs_me: None,
-            project_ask: None,
             asking: None,
-            project_sent: BTreeMap::new(),
+            project_sends: Default::default(),
             project: None,
             answer: None,
             profile: None,
@@ -2768,7 +2765,7 @@ impl Terminal {
                             {
                                 // v9 ticket 17: None: done or refused, and said.
                                 let sent = (self.for_project_or_say(action.clone()))
-                                    .map(|action| self.actions.submit(action, None));
+                                    .map(|action| self.submit_picked(action));
                                 match sent {
                                     Some(Ok(())) => format!("Ran {label}"),
                                     Some(Err(error)) => format!("find: {error}"),
@@ -3040,6 +3037,7 @@ impl Terminal {
         self.follow_tmux_agents();
         self.agents
             .settle(&hosted, &self.lights, |name| self.refresh.tmux_there(name)); // v9 ticket 13: after the tmux checks
+        self.follow_project_sends();
         self.close_finished();
         // v7.7 tickets 161, 164: needs you → anything else is an answer, with its wait.
         for wait in self.agents.track(Instant::now(), &self.lights) {
@@ -3307,7 +3305,7 @@ impl Terminal {
                     return;
                 };
                 let sent = action.clone();
-                let submitted = self.actions.submit(action, None);
+                let submitted = self.submit_picked(action);
                 if self.refused_by_flow(&submitted) {
                     return;
                 }
@@ -4141,7 +4139,7 @@ impl Terminal {
                         }
                         started
                     } else {
-                        self.actions.submit(action, None)
+                        self.submit_picked(action)
                     };
                     if let (Some(steps), Ok(_)) = (sequence, &submitted) {
                         self.positions.sent(pad, &steps);

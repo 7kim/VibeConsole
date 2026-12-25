@@ -3826,7 +3826,22 @@ fn deliver_prompt(
         true => crate::mappings::Ability::Send,
         false => crate::mappings::Ability::SendWithoutEnter,
     };
-    let (window, id) = match reach_agent(agent_name, to, cancelled)? {
+    let reached = reach_agent(agent_name, to, cancelled)?;
+    // v9 ticket 158: from here, not from the press: an agent started for it reports its start.
+    let at = std::time::SystemTime::now();
+    let went = deliver_to(reached, path, text, agent_name, enter, cancelled)?;
+    DELIVERED.with_borrow_mut(|to| to.push((agent_name.to_owned(), at)));
+    Ok(went)
+}
+fn deliver_to(
+    reached: Reached,
+    path: Option<&Path>,
+    text: &[u8],
+    agent_name: &str,
+    enter: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String> {
+    let (window, id) = match reached {
         Reached::Tmux(window, id, _) => (window, id),
         Reached::Orca(handle) => {
             let text = hosted_text(std::str::from_utf8(text)?, enter)?;
@@ -4036,6 +4051,27 @@ pub const QUEUE_FULL: &str = "action queue full; request skipped";
 /// v9 ticket 116: `Dispatcher::submit` error while a cancelled Flow repair still runs.
 pub const FLOW_REOPENING: &str = "Flow is still being reopened; press again in a moment";
 
+/// v9 ticket 158: a job that ended, cancelled or never run too.
+pub struct Ended {
+    pub job: u64,
+    /// The agents a prompt really went to, and when it began to go there.
+    delivered: Vec<(String, std::time::SystemTime)>,
+    /// When a job that succeeded began to run.
+    done: Option<std::time::SystemTime>,
+}
+impl Ended {
+    /// When its prompt went to `agent`; None: it didn't.
+    pub fn sent_to(&self, agent: &str) -> Option<std::time::SystemTime> {
+        let to = self.delivered.iter().rev().find(|(name, _)| name == agent);
+        to.map(|(_, at)| *at).or(self.done)
+    }
+}
+thread_local! {
+    /// What the job this worker runs has delivered so far.
+    static DELIVERED: std::cell::RefCell<Vec<(String, std::time::SystemTime)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// What a worker reports once a job ends.
 struct ActionNotice {
     /// The job's epoch: one from before a cancel is not shown.
@@ -4052,6 +4088,7 @@ pub struct Dispatcher {
     /// Unbounded: with several workers, a burst of results must not drop one (a dropped one
     /// leaves its pad, knob line or single-use prompt unsettled).
     notices: mpsc::Receiver<ActionNotice>,
+    ends: mpsc::Receiver<Ended>,
     /// v7.9 ticket 327: own jobs a cancel overtook: their id and whether they succeeded.
     late: std::sync::Mutex<Vec<(u64, bool)>>,
     /// v7.9 ticket 320: the last own job's id.
@@ -4088,6 +4125,7 @@ type Runner =
 struct Worker {
     run: Runner,
     notices: mpsc::Sender<ActionNotice>,
+    ends: mpsc::Sender<Ended>,
     /// Jobs queued or running, by place: whether each runs on an agent's lane.
     order: Arc<(
         std::sync::Mutex<std::collections::BTreeMap<u64, bool>>,
@@ -4154,10 +4192,13 @@ impl Worker {
                     || w.stop.load(Ordering::Acquire) || w.overtook(&job.action, job.epoch);
                 // Dropped (ticket 298) or cancelled while waiting its turn: it never runs.
                 let dropped = || cancelled() || w.queued.load(Ordering::Acquire) != job.queued;
+                DELIVERED.take();
+                let mut began = None;
                 let result = if dropped() || !w.wait_turn(&job, lane, &dropped) {
                     None
                 } else {
                     w.busy.fetch_add(1, Ordering::AcqRel);
+                    began = Some(std::time::SystemTime::now());
                     if job.action.flow() {
                         *w.flow.lock().unwrap() = Some(job.epoch);
                     }
@@ -4179,6 +4220,11 @@ impl Worker {
                     w.busy.fetch_sub(1, Ordering::AcqRel);
                     Some(result)
                 };
+                let _ = w.ends.send(Ended {
+                    job: job.place,
+                    delivered: DELIVERED.take(),
+                    done: began.filter(|_| matches!(result, Some(Ok(_)))),
+                });
                 if let Some(key) = &job.key {
                     w.sequences.lock().unwrap().remove(key);
                 }
@@ -4265,9 +4311,11 @@ impl Dispatcher {
     ) -> Self {
         let (requests, receiver) = mpsc::sync_channel::<Job>(8);
         let (tx, notices) = mpsc::channel();
+        let (ended, ends) = mpsc::channel();
         let work = Worker {
             run: Arc::new(run),
             notices: tx,
+            ends: ended,
             order: Arc::default(),
             sequences: Arc::default(),
             epoch: epoch.clone(),
@@ -4281,6 +4329,7 @@ impl Dispatcher {
         Self {
             requests,
             notices,
+            ends,
             late: Default::default(),
             taps: None,
             sequences: work.sequences.clone(),
@@ -4328,12 +4377,21 @@ impl Dispatcher {
     pub fn submit(&self, action: Action, node: Option<PathBuf>) -> Result<()> {
         self.queue(action, node, false, false).map(|_| ())
     }
+    /// v9 ticket 158: `submit`, and the job [`Self::ended`] names once it ended (none for a
+    /// re-press ignored while the same sequence is queued or running).
+    pub fn submit_job(&self, action: Action) -> Result<Option<u64>> {
+        Ok((self.queue(action, None, false, false)?).map(|(job, _)| job))
+    }
+    /// The jobs that ended since the last call.
+    pub fn ended(&self) -> Vec<Ended> {
+        self.ends.try_iter().collect()
+    }
     /// v7.9 ticket 156: a job that is no pad's (Go to's Ensure agent step): its re-press key
     /// is its own, so a pad's same step queued or running doesn't swallow it, and its result
     /// says `own`, so no pad's status takes it. Ticket 320: the job's id, which its result
     /// carries (none for a re-press ignored while the same sequence is queued or running).
     pub fn submit_own(&self, action: Action) -> Result<Option<u64>> {
-        self.queue(action, None, true, false)
+        Ok((self.queue(action, None, true, false)?).and_then(|(_, own)| own))
     }
     pub fn submit_confirmed_flow(&self, node: Option<PathBuf>) -> Result<()> {
         self.queue(Action::Flow, node, false, true).map(|_| ())
@@ -4344,7 +4402,7 @@ impl Dispatcher {
         node: Option<PathBuf>,
         own: bool,
         confirmed_flow_repair: bool,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<(u64, Option<u64>)>> {
         if let Action::DictatedPrompt { agent, text } = &action {
             if !crate::mappings::simple_name(agent) {
                 return Err("dictation needs a simple agent name".into());
@@ -4404,7 +4462,7 @@ impl Dispatcher {
                 }
                 .into()
             })
-            .map(|()| id)
+            .map(|()| Some((place, id)))
     }
     /// Key taps the worker is waiting on; the session answers each on its keyboard.
     pub fn tap_requests(&self) -> Vec<TapRequest> {
@@ -8515,6 +8573,73 @@ mod ensure_tests {
         };
         assert_eq!(ended(false), "sent to codex");
         assert_eq!(ended(true), "sent to codex; not shown: no terminal");
+    }
+
+    /// v9 ticket 158: each job says how it ended, by its own number: what went out, also when a
+    /// later step failed or a cancel came after, and nothing for one that failed or never ran.
+    #[test]
+    fn an_ended_job_says_whether_its_prompt_went_out() {
+        let prompt = |file: &str| Action::Prompt {
+            file: file.into(),
+            target: Target::Agent("claude".into()),
+            enter: true,
+        };
+        let now = std::time::SystemTime::now;
+        let began = now();
+        let dispatcher = Dispatcher::with(|action, _, cancelled| {
+            let file = action.prompt_files()[0];
+            if file == "half" || file == "late" {
+                let to = ("claude".to_owned(), std::time::SystemTime::now());
+                DELIVERED.with_borrow_mut(|went| went.push(to));
+            }
+            if file == "late" {
+                while !cancelled() {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            match file {
+                "whole" => Ok("sent".into()),
+                _ => Err("no".into()),
+            }
+        });
+        let ended = |file: &str, cancel: bool| {
+            let job = dispatcher.submit_job(prompt(file)).unwrap().unwrap();
+            if cancel {
+                while !dispatcher.busy() {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                dispatcher.cancel();
+            }
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let [ended] = &dispatcher.ended()[..] {
+                    assert_eq!(ended.job, job);
+                    return ended.sent_to("claude").map(|at| at >= began && at <= now());
+                }
+                assert!(Instant::now() < until, "{file}: never ended");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        assert_eq!(ended("whole", false), Some(true));
+        assert_eq!(ended("half", false), Some(true));
+        assert_eq!(ended("failed", false), None);
+        assert_eq!(ended("late", true), Some(true));
+        // Queued behind another when it is cancelled: it never runs.
+        dispatcher.submit(prompt("late"), None).unwrap();
+        while !dispatcher.busy() {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let job = dispatcher.submit_job(prompt("whole")).unwrap().unwrap();
+        dispatcher.cancel();
+        let mut all = Vec::new();
+        let until = Instant::now() + Duration::from_secs(5);
+        while all.len() < 2 {
+            assert!(Instant::now() < until, "never ended");
+            all.extend(dispatcher.ended());
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(all[1].job, job);
+        assert_eq!(all[1].sent_to("claude"), None);
     }
 
     #[test]

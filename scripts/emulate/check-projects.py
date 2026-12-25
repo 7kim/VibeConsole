@@ -8,10 +8,15 @@ Run: uv run scripts/emulate/check-projects.py (VIBECONSOLE_BINARY=… for the in
 In drive.py's sandbox (--emulated, bwrap; Orca is recorded, never run). One pad starts a project:
 Orca is asked if it runs, then for the project's workspace, then for its agent; the project is on the status line and in 3 Agents › Projects. When Orca doesn't know the
 folder, the notice says which step failed.
+v9 ticket 158: another pad sends a prompt to the project, which has two tmux agents (recorded, never
+run). An agent sent one gets no second until its own newer report, is free at once when the send
+failed, and is asked about after 30 seconds without a report.
 """
 import json
+import os
 from pathlib import Path
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from akai import load_programs  # noqa: E402
@@ -22,6 +27,78 @@ ROOT = Path(__file__).resolve().parents[2]
 PAD = {"context": 0, "label": "Bank A Pad 1", "input": "pad", "message": "note", "channel": RAM[0x10] + 1,
        "id": RAM[0x24], "direction": 0, "behavior": "trigger", "keys": None, "octave": None, "tempo": None,
        "arp": None, "action": "project:site", "risky": False, "status": False}
+
+
+def waits_for_reports(defaults, site):
+    """v9 ticket 158, about 45 s: 30 of them are the longest wait itself."""
+    pad = PAD | {"action": "prompt:hello:@project:enter"}
+    mappings = {"version": 11, "vars": [], "mappings": [pad], "profiles": [], "lock": None, "favourites": [],
+                "sequences": [], "step_sequences": []}
+    names = {"tea": "@3", "tee": "@4"}  # their windows
+    agents = [{"name": name, "launch": "claude", "window": name, "project": "site", "octave": 2, "host": "tmux",
+               "session": None} for name in names]
+    files = {"mappings.json": mappings, "agents.json": defaults["agents"] | {"projects": [site], "agents": agents}}
+    with Drive(akai=True, files=files, size=(180, 45)) as d:
+        d.wait("RUNNING", 20)
+        prompt = d.run.dir / ".config/vibeconsole/prompts/hello"
+        prompt.parent.mkdir(exist_ok=True)
+        prompt.write_text("Say hello\n")
+        # An answer is one line, so tmux lists tea only: tee is started for each send (4 s).
+        panes = ["tmux", "list-panes", "-t", "@3", "-F"]
+        lines = [(["tmux", "list-windows", "-t", "=vibe", "-F", "#{window_id}\t#{window_name}"], "@3\ttea"),
+                 ([*panes, "#{pane_id}"], "%5"), ([*panes, "#{pane_dead}"], "0"),
+                 (["tmux", "new-window", "-t", "=vibe:", "-P", "-F", "#{window_id}", "-n", "tee", "-c", str(ROOT), "-e",
+                   "VIBECONSOLE_AGENT=tee", "claude"], "@4")]
+        (d.run.dir / "answers.tsv").write_text("".join(f"{json.dumps(c)}\t{out}\n" for c, out in lines))
+        reports = d.run.dir / "run/vibeconsole"
+        reports.mkdir(parents=True, exist_ok=True)
+
+        def says(name, state, ago=0):
+            staged = reports / f"staged-{name}"
+            staged.write_text(state + "\n")
+            os.utime(staged, (time.time() - ago,) * 2)
+            staged.rename(reports / f"agent-{name}")
+            time.sleep(1.2)  # two status refreshes
+
+        def went():
+            calls = [c for c in map(json.loads, d.recorded("tools.log")) if c[:2] == ["tmux", "paste-buffer"]]
+            return [name for c in calls for name, window in names.items() if window in c]
+
+        def press(says_then, now_went):
+            mark = d.mark()
+            d.akai.pad(1)
+            d.wait(says_then, 12, since=mark)
+            assert went() == now_went, (went(), d.screen())
+
+        for name in names:
+            says(name, "idle", 60)
+        prompt.rename(prompt.with_name("away"))
+        press("Action failed", [])
+        prompt.with_name("away").rename(prompt)
+        press("sent to tea", ["tea"])
+        began = time.monotonic()
+        print("ok: a send that failed left tea free for the next press")
+        press("sent to tee", ["tea", "tee"])
+        press("tea: just got a prompt", ["tea", "tee"])
+        says("tee", "idle", 60)
+        d.akai.pad(1)  # the same notice again: nothing new is drawn
+        time.sleep(1)
+        assert went() == ["tea", "tee"], (went(), d.screen())
+        print("ok: both were sent one: a third press is refused, after an older report too")
+        says("tee", "finished")
+        press("sent to tee", ["tea", "tee", "tee"])
+        print("ok: tee's newer report says finished: it gets the next one")
+        time.sleep(max(0, began + 31 - time.monotonic()))
+        press("send it to which?", ["tea", "tee", "tee"])
+        shown = "\n".join(d.screen())
+        assert "tea: no report since its prompt under a minute ago" in shown, shown
+        d.pick("tea")
+        d.wait("sent to tea", 8)
+        assert went() == ["tea", "tee", "tee", "tea"], went()
+        d.akai.pad(1)
+        time.sleep(1)
+        assert went() == ["tea", "tee", "tee", "tea"], (went(), d.screen())
+        print("ok: 30 s without a report: tea is asked about, never picked; the pick by hand counts as a send")
 
 
 def main():
@@ -65,6 +142,7 @@ def main():
         d.pick("Projects (1)")
         d.wait("site")
         print("ok: 3 Agents lists it")
+    waits_for_reports(defaults, site)
 
 
 if __name__ == "__main__":

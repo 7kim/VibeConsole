@@ -227,9 +227,13 @@ pub fn read(agent: &str) -> AgentState {
 
 /// v9 ticket 13: how long ago `agent` last reported; None: not since boot.
 pub fn report_age(agent: &str) -> Option<std::time::Duration> {
+    Some(reported_at(agent)?.elapsed().unwrap_or_default())
+}
+/// When `agent` last reported; None: not since boot.
+pub fn reported_at(agent: &str) -> Option<std::time::SystemTime> {
     let file = state_dir().ok()?.join(format!("agent-{agent}"));
     let at = std::fs::metadata(file).ok()?.modified().ok()?;
-    (boot_time().is_none_or(|boot| at >= boot)).then(|| at.elapsed().unwrap_or_default())
+    (boot_time().is_none_or(|boot| at >= boot)).then_some(at)
 }
 /// What hook session `id` last reported, and how long ago.
 pub fn session_said(id: &str) -> Option<(AgentState, std::time::Duration)> {
@@ -730,6 +734,8 @@ pub struct Report {
     /// One line, shown and never saved or logged.
     pub reason: Option<String>,
     pub at: std::time::SystemTime,
+    /// v9 ticket 158: whether `at` is the report's own time; else it is when it was read.
+    pub timed: bool,
     pub from: Source,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -860,6 +866,7 @@ pub(crate) fn signal_of(
         state,
         reason: (!reason.is_empty()).then_some(reason),
         at,
+        timed: true,
         from: Source::Signal,
     })
 }
@@ -922,10 +929,12 @@ impl OrcaSession {
     pub fn report(&self) -> Option<Report> {
         let idle = self.state == AgentState::Idle;
         let repeats = idle && self.signal.as_ref().is_some_and(|s| s.state == self.state);
+        let at = self.updated.and_then(host_time);
         (self.state != AgentState::StatusUnknown && !repeats).then(|| Report {
             state: self.state,
             reason: None,
-            at: (self.updated.and_then(host_time)).unwrap_or_else(std::time::SystemTime::now),
+            at: at.unwrap_or_else(std::time::SystemTime::now),
+            timed: at.is_some(),
             from: Source::Orca,
         })
     }
@@ -1220,6 +1229,7 @@ fn newest_in_folders(
             state,
             reason: None,
             at,
+            timed: true,
             from,
         };
         if word.reports.is_empty() {
@@ -4376,6 +4386,7 @@ mod tests {
                 state,
                 reason: None,
                 at: ago(secs),
+                timed: true,
                 from: Source::Orca,
             };
             Outside {
@@ -4434,6 +4445,7 @@ mod tests {
             state: Finished,
             reason: None,
             at: signal.at - std::time::Duration::from_secs(1),
+            timed: true,
             from: Source::Hook,
         };
         let best = newest(

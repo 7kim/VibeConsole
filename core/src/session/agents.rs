@@ -12,7 +12,7 @@ use crate::status::{AgentState, Report, Source, newest};
 use crate::system::clock::local;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub struct Agents {
     /// (agent, tmux window, state), refreshed every `STATUS_EVERY`.
@@ -23,6 +23,10 @@ pub struct Agents {
     /// v9 ticket 13: how old the last report of each agent or outside folder is whose state
     /// is unknown because of it, and the limit (`Config::stale_after_minutes`).
     pub report_ages: BTreeMap<String, Duration>,
+    /// v9 ticket 158: when the report behind each agent's state was made, by its own time.
+    /// None for a word without one (herdr's older list, a host that says only that the agent
+    /// isn't running, Orca or T3 Code leaving the time out): then nobody knows it is new.
+    pub report_times: BTreeMap<String, SystemTime>,
     /// v9 ticket 19: who said each agent's or outside folder's state, and why.
     pub said: BTreeMap<String, Said>,
     pub stale_after: Duration,
@@ -84,6 +88,7 @@ impl Default for Agents {
             places: Vec::new(),
             orca_places: BTreeMap::new(),
             report_ages: BTreeMap::new(),
+            report_times: BTreeMap::new(),
             said: BTreeMap::new(),
             stale_after: Duration::from_secs(30 * 60),
             turn_notes: Vec::new(),
@@ -111,7 +116,8 @@ impl Default for Agents {
 
 /// What a host says of an agent just now.
 enum Heard {
-    State(AgentState, Said),
+    /// With the report's own time, when it has one.
+    State(AgentState, Said, Option<SystemTime>),
     /// Unknown, its last report this old.
     Old(Duration),
     /// It is there; its last report says what it does.
@@ -120,6 +126,13 @@ enum Heard {
     NotAsked,
     /// The host doesn't know it, or can't say.
     Nothing,
+}
+
+impl From<Report> for Heard {
+    fn from(report: Report) -> Self {
+        let at = report.timed.then_some(report.at);
+        Self::State(report.state, report.into(), at)
+    }
 }
 
 impl Agents {
@@ -251,6 +264,10 @@ impl Agents {
                     .unwrap_or_default();
                 notes.into_iter().map(|n| format!("{}: {n}", a.name))
             })
+            .collect();
+        // Before the states: a report made in between is new at the next refresh, not now.
+        self.report_times = (config.agents.iter())
+            .filter_map(|a| Some((a.name.clone(), crate::status::reported_at(&a.name)?)))
             .collect();
         self.states = config
             .agents
@@ -570,8 +587,12 @@ impl Agents {
                 reason: None,
             });
             let (state, old) = match self.heard(i, hosted, &tmux_there) {
-                Heard::State(state, by) => {
+                Heard::State(state, by, at) => {
                     said = Some(by);
+                    match at {
+                        Some(at) => self.report_times.insert(name.clone(), at),
+                        None => self.report_times.remove(name),
+                    };
                     (state, None)
                 }
                 Heard::Old(age) => (AgentState::StatusUnknown, Some(age)),
@@ -613,7 +634,11 @@ impl Agents {
     ) -> Heard {
         use mappings::Host;
         let (name, window, _) = &self.states[agent];
-        let by = |from: Source, state| Heard::State(state, from.into());
+        let by = |from: Source, state| Heard::State(state, from.into(), None);
+        let hook = |state, age| {
+            let at = SystemTime::now().checked_sub(age);
+            Heard::State(state, Source::Hook.into(), at)
+        };
         let orca = |state| by(Source::Orca, state);
         match self.places.get(agent).map_or(Host::Tmux, |p| p.0) {
             Host::Orca => match self.orca_places.get(name) {
@@ -626,12 +651,7 @@ impl Agents {
                     // The host's word wins over our hook as old; its status signal is the
                     // agent's own and wins over both.
                     match orca_report(live, self.hook_ids.get(name).cloned().flatten()) {
-                        Some(Report {
-                            state,
-                            reason,
-                            from,
-                            ..
-                        }) => Heard::State(state, Said { from, reason }),
+                        Some(report) => report.into(),
                         None => Heard::There,
                     }
                 }
@@ -639,14 +659,16 @@ impl Agents {
                     // Too old for itself; Orca having it there still makes it count.
                     Some((_, AgentState::StatusUnknown, id)) => {
                         match (crate::status::session_said(id), place) {
-                            (Some((state, _)), Some(OrcaPlace::Live(..))) => {
-                                by(Source::Hook, state)
-                            }
+                            (Some((state, age)), Some(OrcaPlace::Live(..))) => hook(state, age),
                             (Some((_, age)), _) => Heard::Old(age),
                             (None, _) => Heard::Nothing,
                         }
                     }
-                    Some((_, state, _)) => by(Source::Hook, *state),
+                    // Its state and time read together.
+                    Some((_, state, id)) => match crate::status::session_said(id) {
+                        Some((state, age)) => hook(state, age),
+                        None => by(Source::Hook, *state),
+                    },
                     None if matches!(place, Some(OrcaPlace::Live(..))) => Heard::There,
                     None => Heard::Nothing,
                 },
@@ -675,9 +697,7 @@ impl Agents {
                 Some(crate::t3::Seen::NotRunning) => by(Source::T3, AgentState::NotRunning),
                 Some(crate::t3::Seen::Unknown) => by(Source::T3, AgentState::StatusUnknown),
                 Some(crate::t3::Seen::Thread(thread)) => {
-                    let Report {
-                        state, reason, at, ..
-                    } = thread.report;
+                    let Report { state, at, .. } = thread.report;
                     // Going to a finished agent attends to it (`to_idle` writes that down); T3
                     // keeps saying finished until its next turn.
                     let attended = crate::status::read(name) == AgentState::Idle
@@ -694,14 +714,13 @@ impl Agents {
                             crate::t3::attended(name, &thread.run)
                         };
                     match state {
-                        AgentState::Finished if attended => by(Source::T3, AgentState::Idle),
-                        _ => Heard::State(
-                            state,
-                            Said {
-                                from: Source::T3,
-                                reason,
-                            },
-                        ),
+                        AgentState::Finished if attended => Report {
+                            state: AgentState::Idle,
+                            reason: None,
+                            ..thread.report
+                        }
+                        .into(),
+                        _ => thread.report.into(),
                     }
                 }
             },
@@ -730,16 +749,11 @@ impl Agents {
             Some(Seen::Running(signal)) => {
                 return match with_own_hook(name, signal, self.stale_after) {
                     None => Heard::There,
-                    Some(Report {
-                        state,
-                        reason,
-                        from,
-                        ..
-                    }) => Heard::State(state, Said { from, reason }),
+                    Some(report) => report.into(),
                 };
             }
         };
-        Heard::State(state, Said { from, reason })
+        Heard::State(state, Said { from, reason }, None)
     }
     /// ` · WORKING`-style words for a page: the state, and an old report's age.
     pub fn state_text(&self, name: &str, state: AgentState) -> String {
@@ -790,6 +804,7 @@ fn with_hook(
                 state,
                 reason: None,
                 at: std::time::SystemTime::now().checked_sub(age)?,
+                timed: true,
                 from: Source::Hook,
             })
         });
@@ -823,6 +838,7 @@ fn hook_report(id: Option<String>) -> Option<Report> {
         state,
         reason: None,
         at: std::time::SystemTime::now().checked_sub(age)?,
+        timed: true,
         from: Source::Hook,
     })
 }
@@ -1174,6 +1190,7 @@ mod tests {
             state,
             reason: None,
             at: std::time::SystemTime::now() - minutes(ago),
+            timed: true,
             from: Source::Signal,
         };
         let state = |signal, hook| with_hook(signal, hook, minutes(30)).map(|r| r.state);

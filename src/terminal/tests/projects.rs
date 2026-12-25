@@ -201,13 +201,13 @@ fn a_prompt_to_the_project_goes_to_its_idle_agent_and_never_to_a_busy_one() {
         ui.notice
     );
     // A choice knob and Find go the same way.
-    ui.project_sent.clear();
+    ui.project_sends.sent.clear();
     let zone = Control::from_note(10, 40).unwrap();
     ui.dialed(crate::motion::Dialed::Send(prompt.clone(), 0, 2, zone));
     assert_eq!(sent(&ran), Some(prompt.clone().on_project("two")));
     ui.dialed(crate::motion::Dialed::Send(prompt.clone(), 0, 2, zone));
     assert_eq!(sent(&ran), None);
-    ui.project_sent.clear();
+    ui.project_sends.sent.clear();
     // Every agent busy: nothing is sent, and which one gets it is asked at the command list.
     ui.agents.states[1].2 = Thinking;
     ui.act(pad, true).unwrap();
@@ -229,6 +229,237 @@ fn a_prompt_to_the_project_goes_to_its_idle_agent_and_never_to_a_busy_one() {
     let screens = play.screens.join("\n---\n");
     assert!(screens.contains("one: "), "{}: {screens}", ui.notice);
     assert_eq!(sent(&ran), Some(prompt.on_project("one")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// [`session`] on a stopped clock, with project `site` current and its agents called `agents`,
+/// at rest since a minute ago. What the worker does with a send is `run`.
+fn at_rest(
+    name: &str,
+    agents: [&str; 2],
+    run: impl Fn(&dyn Fn() -> bool) -> vibeconsole_core::Result<String> + Send + Sync + 'static,
+) -> (
+    PathBuf,
+    Terminal,
+    std::sync::mpsc::Receiver<Action>,
+    Control,
+) {
+    let prompt = Action::PromptOwn {
+        file: "go".into(),
+        target: Target::Project,
+        enter: true,
+        text: "Go on.".into(),
+    };
+    let (dir, mut ui, _, pad) = session(name, prompt);
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    for (agent, name) in config.agents.iter_mut().zip(agents) {
+        (agent.name, agent.window) = (name.into(), name.into());
+    }
+    mappings::save_config(&ui.path, &config).unwrap();
+    set_current(&ui.path, Some("site")).unwrap();
+    let (to, ran) = std::sync::mpsc::channel();
+    ui.actions = crate::actions::Dispatcher::with(move |action, _, cancelled| {
+        to.send(action.clone()).unwrap();
+        run(cancelled)
+    });
+    stop_clock(&mut ui);
+    for agent in agents {
+        says(&mut ui, agent, AgentState::Idle, 60);
+    }
+    (dir, ui, ran, pad)
+}
+/// `agent`'s own report, made `ago` seconds ago, and the refresh that reads it.
+fn says(ui: &mut Terminal, agent: &str, state: AgentState, ago: u64) {
+    crate::status::write(agent, state).unwrap();
+    let file = crate::status::state_dir()
+        .unwrap()
+        .join(format!("agent-{agent}"));
+    let at = std::time::SystemTime::now() - Duration::from_secs(ago);
+    (std::fs::File::options().append(true).open(file))
+        .and_then(|f| f.set_modified(at))
+        .unwrap();
+    ui.refresh_agent_states();
+}
+/// A press, and the agent it went to once the worker is done with it.
+fn goes_to(
+    ui: &mut Terminal,
+    ran: &std::sync::mpsc::Receiver<Action>,
+    pad: Control,
+) -> Option<String> {
+    ui.act(pad, true).unwrap();
+    let to = sent(ran).map(|action| action.agents()[0].to_owned());
+    if to.is_some() {
+        settled(ui);
+    }
+    to
+}
+/// Waits for the worker's thread to say how its jobs ended.
+fn settled(ui: &mut Terminal) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while ui.project_sends.sent.values().any(|sent| sent.under_way()) {
+        assert!(Instant::now() < until, "the worker never ended its job");
+        std::thread::sleep(Duration::from_millis(2));
+        ui.follow_project_sends();
+    }
+}
+
+/// v9 ticket 158: the agent's own newer report frees it, however soon; an older one never does.
+#[test]
+fn a_prompted_agent_is_busy_until_its_own_newer_report() {
+    let (dir, mut ui, ran, pad) =
+        at_rest(
+            "newer-report",
+            ["newer-1", "newer-2"],
+            |_| Ok("sent".into()),
+        );
+    let one = Some("newer-1".to_owned());
+    let two = Some("newer-2".to_owned());
+    assert_eq!(goes_to(&mut ui, &ran, pad), one);
+    ui.refresh_agent_states();
+    assert_eq!(goes_to(&mut ui, &ran, pad), two);
+    ui.at_menu = true;
+    ui.terminal_run = true;
+    ui.clock.advance(Duration::from_secs(20)); // well past the 5 s it was once
+    assert_eq!(goes_to(&mut ui, &ran, pad), None);
+    assert!(
+        ui.notice.contains("newer-1: just got a prompt"),
+        "{}",
+        ui.notice
+    );
+    assert!(
+        ui.project_sends.ask.is_none(),
+        "refused, not asked about yet"
+    );
+    // What it said before the prompt, read only now.
+    says(&mut ui, "newer-1", Finished, 5);
+    assert_eq!(goes_to(&mut ui, &ran, pad), None);
+    says(&mut ui, "newer-1", Thinking, 0);
+    assert_eq!(goes_to(&mut ui, &ran, pad), None);
+    says(&mut ui, "newer-1", Finished, 0);
+    assert_eq!(goes_to(&mut ui, &ran, pad), one);
+    // At once: no time passes on the session's clock.
+    says(&mut ui, "newer-1", Finished, 0);
+    assert_eq!(goes_to(&mut ui, &ran, pad), one);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 158: a send that failed, or that a pause cancelled, frees its agent; nothing goes
+/// out later by itself.
+#[test]
+fn a_failed_or_cancelled_send_frees_the_agent() {
+    let one = Some("freed-1".to_owned());
+    let (dir, mut ui, ran, pad) = at_rest("failed-send", ["freed-1", "freed-2"], |_| {
+        Err("no window".into())
+    });
+    assert_eq!(goes_to(&mut ui, &ran, pad), one);
+    assert_eq!(goes_to(&mut ui, &ran, pad), one);
+    std::fs::remove_dir_all(dir).unwrap();
+
+    let one = Some("stopped-1".to_owned());
+    let (dir, mut ui, ran, pad) =
+        at_rest("cancelled-send", ["stopped-1", "stopped-2"], |cancelled| {
+            while !cancelled() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err("prompt cancelled".into())
+        });
+    for _ in 0..2 {
+        ui.act(pad, true).unwrap();
+        assert_eq!(sent(&ran).map(|a| a.agents()[0].to_owned()), one);
+        ui.cancel_actions();
+        settled(&mut ui);
+    }
+    assert_eq!(sent(&ran), None, "nothing replays");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 158: without a newer report it is asked about after the longest wait, never picked;
+/// the pick by hand is a send like any other, and one that fails leaves it asked about.
+#[test]
+fn an_agent_that_never_reports_is_asked_about_and_never_picked() {
+    let fails = Arc::new(AtomicBool::new(false));
+    let failing = fails.clone();
+    let (dir, mut ui, ran, pad) =
+        at_rest(
+            "never-reports",
+            ["mute-1", "mute-2"],
+            move |_| match failing.load(Ordering::Relaxed) {
+                true => Err("no window".into()),
+                false => Ok("sent".into()),
+            },
+        );
+    says(&mut ui, "mute-2", Thinking, 0);
+    let one = Some("mute-1".to_owned());
+    (ui.at_menu, ui.terminal_run) = (true, true);
+    assert_eq!(goes_to(&mut ui, &ran, pad), one);
+    // Picks "mute-1" at "send it to which?" when it is offered; what the question said.
+    let ask = |ui: &mut Terminal| {
+        assert_eq!(goes_to(ui, &ran, pad), None, "never picked silently");
+        ui.script = Some(Play {
+            steps: [Key::Down, Key::Enter].map(Step::Key).into(),
+            ..Play::default()
+        });
+        ui.ask_project_agent().unwrap();
+        let screens = ui.script.take().unwrap().screens.join("\n---\n");
+        let to = sent(&ran).map(|action| action.agents()[0].to_owned());
+        settled(ui);
+        (to, screens)
+    };
+    ui.clock
+        .advance(crate::terminal::projects::LONGEST_WAIT - Duration::from_millis(1));
+    let (to, screens) = ask(&mut ui);
+    assert_eq!(
+        to.as_deref(),
+        Some("mute-2"),
+        "only the working one is offered"
+    );
+    assert!(!screens.contains("  mute-1:"), "{screens}");
+    says(&mut ui, "mute-2", Thinking, 0);
+    ui.clock.advance(Duration::from_millis(1));
+    // The login service has no question to ask: it says where to.
+    ui.terminal_run = false;
+    assert_eq!(goes_to(&mut ui, &ran, pad), None);
+    assert!(ui.project_sends.ask.is_none());
+    assert!(
+        ui.notice.contains("open VibeConsole in a terminal"),
+        "{}",
+        ui.notice
+    );
+    ui.terminal_run = true;
+    fails.store(true, Ordering::Relaxed);
+    for _ in 0..2 {
+        let (to, screens) = ask(&mut ui);
+        assert_eq!(to, one);
+        assert!(
+            screens.contains("mute-1: no report since its prompt under a minute ago"),
+            "{screens}"
+        );
+        fails.store(false, Ordering::Relaxed); // the second one goes out
+    }
+    says(&mut ui, "mute-2", Thinking, 0);
+    let (_, screens) = ask(&mut ui);
+    assert!(
+        !screens.contains("  mute-1:"),
+        "it was just sent one: {screens}"
+    );
+    // Offered, but sent one by another press while the question was open: not a second.
+    says(&mut ui, "mute-2", Thinking, 0);
+    assert_eq!(goes_to(&mut ui, &ran, pad), None);
+    let question = ui.project_sends.ask.take();
+    says(&mut ui, "mute-2", Finished, 0);
+    assert_eq!(goes_to(&mut ui, &ran, pad).as_deref(), Some("mute-2"));
+    ui.project_sends.ask = question;
+    ui.script = Some(Play {
+        steps: [Key::Down, Key::Enter].map(Step::Key).into(),
+        ..Play::default()
+    });
+    ui.ask_project_agent().unwrap();
+    assert!(
+        ui.notice.contains("mute-2 just got a prompt"),
+        "{}",
+        ui.notice
+    );
+    assert_eq!(sent(&ran), None);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

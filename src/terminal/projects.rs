@@ -15,6 +15,46 @@ pub(super) struct ProjectAsk {
     places: Vec<(crate::actions::Place, Vec<Action>)>,
 }
 
+/// v9 ticket 158: how long an agent sent a prompt is waited for; without a newer report by
+/// then it is asked about, never picked. Not measured as a longest time: the only recorded ones
+/// are a real Codex's first report 40 ms after its prompt (app-server, 4 Dec 2026, v7.9 test
+/// 142) and a T3 Code thread running 0.36 s after it was made (testdata/t3-threads.json).
+/// Cautious, for other hooks that run first and a busy computer.
+pub(super) const LONGEST_WAIT: Duration = Duration::from_secs(30);
+
+const UNHEARD: &str = ": no report since its prompt ";
+
+/// v9 ticket 158: the prompts sent "to the project", or to an agent picked for one by hand.
+#[derive(Default)]
+pub(super) struct ProjectSends {
+    /// Each agent sent one: busy until its own newer report.
+    pub(super) sent: BTreeMap<String, ProjectSent>,
+    /// The agent of the project action about to be submitted.
+    pick: Option<String>,
+    /// v9 ticket 17: a press for the current project that waits for "which agent?".
+    pub(super) ask: Option<ProjectAsk>,
+}
+/// v9 ticket 158: a prompt an agent of a project was sent.
+#[derive(Default)]
+pub(super) struct ProjectSent {
+    /// Queued or going out.
+    job: Option<u64>,
+    /// The last one that went: when, as reports are timed, and when that was seen here.
+    went: Option<(std::time::SystemTime, Instant)>,
+}
+impl ProjectSent {
+    /// Tests: the worker hasn't said yet how it ended.
+    #[cfg(test)]
+    pub(super) fn under_way(&self) -> bool {
+        self.job.is_some()
+    }
+    /// Whether its agent may still report; after that, it is asked about.
+    fn waits(&self, now: Instant) -> bool {
+        let lately = |(_, seen)| now.saturating_duration_since(seen) < LONGEST_WAIT;
+        self.job.is_some() || self.went.is_some_and(lately)
+    }
+}
+
 /// One of the projects, `none` (its row's words) or a folder typed now, which becomes a project
 /// in `config` (not saved yet). The outer None: Esc.
 fn pick_project(
@@ -464,6 +504,37 @@ impl Terminal {
             })
             .collect()
     }
+    /// v9 ticket 158: what became of the prompts sent to projects' agents: one that didn't go
+    /// out frees its agent, and so does the agent's own report from after it went.
+    /// ponytail: a dropped sequence says so only when the running action ends; have the
+    /// Dispatcher name what it drops if that wait is ever felt.
+    pub(super) fn follow_project_sends(&mut self) {
+        for ended in self.actions.ended() {
+            let of = (self.project_sends.sent.iter_mut()).find(|(_, s)| s.job == Some(ended.job));
+            if let Some((agent, sent)) = of {
+                sent.job = None;
+                let went = ended.sent_to(agent).map(|at| (at, self.clock.now()));
+                sent.went = went.or(sent.went);
+            }
+        }
+        let times = &self.agents.report_times;
+        self.project_sends
+            .sent
+            .retain(|agent, sent| match sent.went {
+                _ if sent.job.is_some() => true,
+                Some((at, _)) => times.get(agent).is_none_or(|said| *said <= at),
+                None => false,
+            });
+    }
+    /// Submits what [`Self::for_project`] returned; its agent is busy from here.
+    pub(super) fn submit_picked(&mut self, action: Action) -> Result<()> {
+        let agent = self.project_sends.pick.take();
+        let job = self.actions.submit_job(action)?;
+        if let (Some(agent), Some(job)) = (agent, job) {
+            self.project_sends.sent.entry(agent).or_default().job = Some(job);
+        }
+        Ok(())
+    }
     /// A press whose action is for a project: with the agent it goes to in it, ready to send. None:
     /// done or refused here, and said.
     pub(super) fn for_project(
@@ -471,6 +542,7 @@ impl Terminal {
         action: Action,
         places: impl FnOnce() -> Vec<(crate::actions::Place, Vec<Action>)>,
     ) -> Result<Option<Action>> {
+        self.project_sends.pick = None;
         let needs_me = action == Action::Project(ProjectDo::NeedsMe);
         if !needs_me && !action.to_project() {
             return Ok(Some(action));
@@ -494,26 +566,34 @@ impl Terminal {
             self.answer_among(Some((&name, &names)))?;
             return Ok(None);
         }
-        // ponytail: 5 s for its own report to say it works; a slower agent may get a second one.
-        self.project_sent
-            .retain(|_, at| at.elapsed() < Duration::from_secs(5));
+        self.follow_project_sends();
+        let rests = |state| matches!(state, AgentState::Idle | AgentState::Finished);
         let idle = |(agent, state): &&(String, AgentState)| {
-            matches!(state, AgentState::Idle | AgentState::Finished)
-                && !self.project_sent.contains_key(agent)
+            rests(*state) && !self.project_sends.sent.contains_key(agent)
         };
         if let Some((agent, _)) = agents.iter().find(idle) {
             self.clear_finished(std::slice::from_ref(agent));
-            self.project_sent.insert(agent.clone(), Instant::now());
+            self.project_sends.pick = Some(agent.clone());
             return Ok(Some(action.on_project(agent)));
         }
-        let busy = (agents.iter())
-            .map(
-                |(agent, state)| match self.project_sent.contains_key(agent) {
-                    true => format!("{agent}: just got a prompt"),
-                    false => format!("{agent}: {state}"),
-                },
-            )
-            .collect::<Vec<_>>();
+        let now = self.clock.now();
+        // What each does; those that may still report their last prompt aren't offered.
+        let (mut busy, mut offered) = (Vec::new(), Vec::new());
+        for (agent, state) in &agents {
+            let sent = self.project_sends.sent.get(agent);
+            if sent.is_some_and(|sent| sent.waits(now)) {
+                busy.push(format!("{agent}: just got a prompt"));
+                continue;
+            }
+            busy.push(match sent.and_then(|sent| sent.went) {
+                Some((_, seen)) if rests(*state) => {
+                    let ago = age_text(now.saturating_duration_since(seen));
+                    format!("{agent}{UNHEARD}{ago}")
+                }
+                _ => format!("{agent}: {state}"),
+            });
+            offered.extend(busy.last().cloned());
+        }
         self.notice = match busy.is_empty() {
             true => format!("Nothing sent: project {name} has no agent"),
             false => format!(
@@ -521,17 +601,19 @@ impl Terminal {
                 busy.join(", ")
             ),
         };
-        if !busy.is_empty() && self.at_menu && !self.service() {
-            self.project_ask = Some(ProjectAsk {
+        if self.service() && busy.iter().any(|b| b.contains(UNHEARD)) {
+            self.notice += "; open VibeConsole in a terminal to send it one";
+        }
+        if !offered.is_empty() && self.at_menu && !self.service() {
+            self.project_sends.ask = Some(ProjectAsk {
                 action,
                 project: name,
-                agents: busy,
+                agents: offered,
                 places: places(),
             });
         }
         Ok(None)
     }
-    /// The command list's turn: which busy agent gets what a press couldn't send.
     /// The same for a choice knob or Find, which stand in no sequence.
     pub(super) fn for_project_or_say(&mut self, action: Action) -> Option<Action> {
         self.for_project(action, Vec::new).unwrap_or_else(|error| {
@@ -539,8 +621,9 @@ impl Terminal {
             None
         })
     }
+    /// The command list's turn: which busy agent gets what a press couldn't send.
     pub(super) fn ask_project_agent(&mut self) -> Result<()> {
-        let Some(ask) = self.project_ask.take() else {
+        let Some(ask) = self.project_sends.ask.take() else {
             return Ok(());
         };
         let title = format!(
@@ -555,7 +638,15 @@ impl Terminal {
             return Ok(());
         };
         let agent = ask.agents[row - 1].split(": ").next().unwrap_or_default();
-        self.actions.submit(ask.action.on_project(agent), None)?;
+        let now = self.clock.now();
+        if (self.project_sends.sent.get(agent)).is_some_and(|sent| sent.waits(now)) {
+            // Another press sent it one while the question was open.
+            self.notice = format!("Nothing sent: {agent} just got a prompt");
+            return Ok(());
+        }
+        self.clear_finished(&[agent.to_owned()]);
+        self.project_sends.pick = Some(agent.to_owned());
+        self.submit_picked(ask.action.on_project(agent))?;
         for (place, steps) in ask.places {
             self.positions.sent(place, &steps);
         }

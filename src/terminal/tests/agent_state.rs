@@ -245,6 +245,7 @@ fn the_newest_report_wins_and_the_row_says_who_said_it() {
                 state,
                 reason: Some("asks permission: Apply?".into()),
                 at: ago(at),
+                timed: true,
                 from: Source::Signal,
             }),
         };
@@ -274,6 +275,49 @@ fn the_newest_report_wins_and_the_row_says_who_said_it() {
     let late = look((Thinking, 5), Some((decision, 60)), 90);
     assert_eq!(late, from(Thinking, "from Orca"));
     std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 158: a report's own time is kept with the state; a word without one has none.
+#[test]
+fn a_state_keeps_its_reports_own_time_and_an_untimed_word_has_none() {
+    let (dir, mut ui) = with_agents(
+        "report-times",
+        &[("times-orca", Lives::Orca), ("times-tmux", Lives::Tmux)],
+    );
+    crate::status::write("times-tmux", Finished).unwrap();
+    aged("agent-times-tmux", 3);
+    ui.refresh_agent_states();
+    let ago = |at: std::time::SystemTime| at.elapsed().unwrap().as_secs();
+    assert_eq!(ago(ui.agents.report_times["times-tmux"]) / 60, 3);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let minute_ago = u64::try_from(now.as_millis()).unwrap() - 60_000;
+    // No time; a minute ago; ahead of the clock, which is no time either.
+    for (updated, there) in [
+        (None, false),
+        (Some(minute_ago), true),
+        (Some(minute_ago + 3_600_000), false),
+    ] {
+        let session = crate::status::OrcaSession {
+            kind: "claude".into(),
+            workspace: "/work/app".into(),
+            project: "app".into(),
+            pane: "times:leaf".into(),
+            state: Finished,
+            id: None,
+            title: None,
+            updated,
+            signal: None,
+        };
+        (ui.agents.orca_places).insert("times-orca".into(), OrcaPlace::Live(session, None));
+        ui.agents
+            .settle(&[], &ui.lights, |name| ui.refresh.tmux_there(name));
+        assert_eq!(ui.agents.states[0].2, Finished);
+        let at = ui.agents.report_times.get("times-orca").copied();
+        assert_eq!(at.map(ago), there.then_some(60), "{updated:?}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

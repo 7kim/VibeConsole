@@ -217,14 +217,13 @@ pub fn thread(text: &str) -> Result<Thread> {
     let reply = (shown["messages"].as_array().and_then(|m| m.last()))
         .filter(|m| m["role"] == "assistant")
         .and_then(|m| m["text"].as_str());
+    let at = (thread["updatedAt"].as_str()).and_then(crate::status::rfc3339);
     Ok(Thread {
         report: Report {
             state,
             reason,
-            at: (thread["updatedAt"]
-                .as_str()
-                .and_then(crate::status::rfc3339))
-            .unwrap_or_else(SystemTime::now),
+            at: at.unwrap_or_else(SystemTime::now),
+            timed: at.is_some(),
             from: Source::T3,
         },
         link: thread["link"].as_str().and_then(app_link),
