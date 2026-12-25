@@ -3717,6 +3717,8 @@ pub enum Host {
 pub struct HostFacts {
     /// Its word in agents.json and in messages.
     pub text: &'static str,
+    /// v9 ticket 28: what must be installed for it: any one of these.
+    pub programs: &'static [&'static str],
     /// Its agents run in tmux windows VibeConsole starts.
     pub windows: bool,
     /// Its agents run in its own workspaces, one per folder, with sessions to choose from.
@@ -3821,6 +3823,7 @@ impl Host {
     pub const fn backend(self) -> &'static HostFacts {
         const NONE: HostFacts = HostFacts {
             text: "",
+            programs: &[],
             windows: false,
             workspaces: false,
             named: false,
@@ -3831,6 +3834,7 @@ impl Host {
         match self {
             Self::Tmux => &HostFacts {
                 text: "tmux",
+                programs: &["tmux"],
                 windows: true,
                 cannot: &[
                     (Ability::Read, NOT_YET),
@@ -3843,11 +3847,13 @@ impl Host {
             },
             Self::Orca => &HostFacts {
                 text: "orca",
+                programs: &["orca"],
                 workspaces: true,
                 ..NONE
             },
             Self::Herdr => &HostFacts {
                 text: "herdr",
+                programs: &["herdr-core", "herdr"],
                 named: true,
                 cannot: &[
                     (Ability::Dictate, "herdr takes only saved prompts"),
@@ -3861,6 +3867,7 @@ impl Host {
             },
             Self::AppServer => &HostFacts {
                 text: "app-server",
+                programs: &["codex"],
                 threads: true,
                 turns: true,
                 cannot: &[
@@ -3875,6 +3882,7 @@ impl Host {
             },
             Self::T3 => &HostFacts {
                 text: "t3-code",
+                programs: &["t3"],
                 turns: true,
                 cannot: &[
                     (
@@ -3892,6 +3900,7 @@ impl Host {
             },
             Self::Rex => &HostFacts {
                 text: "rex",
+                programs: &["rex"],
                 cannot: &[(Ability::Answer, "answer in Rex; Go to opens it")],
                 ..NONE
             },

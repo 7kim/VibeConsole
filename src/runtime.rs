@@ -906,6 +906,146 @@ pub fn xbox_light_found(connected: bool, sys: &Path) -> std::result::Result<Stri
             }
         })
 }
+/// v7.7 ticket 192: each light's probe, in [`light_switches`]' order: opened only, nothing sent.
+/// `xbox`: a controller is connected, or that is unknown. `usb` learns the keyboards named.
+fn lights_found(
+    xbox: bool,
+    usb: &mut vibeconsole_core::usb::Known,
+) -> Vec<std::result::Result<String, String>> {
+    let mut found: Vec<std::result::Result<String, String>> = Vec::new();
+    found.push(xbox_light_found(
+        xbox,
+        Path::new(vibeconsole_core::system::SYS),
+    ));
+    // v7 ticket 113: the keyboard's lock-key LED (opened only, nothing sent) and RGB.
+    found.push(match crate::keyboard::LockLights::open() {
+        Ok(lights) => {
+            let names = lights.names();
+            usb.boards.extend(names.iter().map(ToString::to_string));
+            Ok(format!("Keyboard light: available ({})", names.join(", ")))
+        }
+        Err(e) => Err(format!("Keyboard light: {e}")),
+    });
+    // v7 ticket 128: a Razer keyboard's M and G lights, and RGB.
+    let razer = std::path::Path::new(crate::keyboard::RAZER);
+    found.push(match crate::keyboard::macro_leds(razer).as_slice() {
+        [] => Err(
+            "Keyboard M light: unavailable: OpenRazer's razerkbd driver isn't loaded, or its macro_led_state isn't writable (VibeConsole never installs it)".into()
+        ),
+        leds => {
+            let names = leds.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+            let line = format!("Keyboard M light: available ({})", names.join(", "));
+            usb.boards.extend(names);
+            Ok(line)
+        }
+    });
+    // v7 ticket 128: opened only (brightness read), nothing sent.
+    found.push(
+        crate::keyboard::RgbKeyboards::open(razer, crate::status::Rgb::SPECTRUM)
+            .map(|rgb| {
+                let names = rgb.names();
+                usb.boards.extend(names.iter().map(ToString::to_string));
+                format!(
+                    "RGB keyboard: available ({}; on pause and quit it goes back to the resting effect you pick in Status light patterns)",
+                    names.join(", ")
+                )
+            })
+            .map_err(|e| e.to_string()),
+    );
+    // v7.7 ticket 189: the Razer speakers and mousepad, opened only, nothing sent: each
+    // device and the effects it can show.
+    let accessory = std::path::Path::new(crate::keyboard::RAZER_ACCESSORY);
+    for (_, label, model) in crate::status::ACCESSORIES {
+        found.push(
+            crate::keyboard::RgbKeyboards::open_accessory(
+                accessory,
+                crate::status::Rgb::SPECTRUM,
+                label,
+                model,
+            )
+            .map(|rgb| {
+                format!(
+                    "{label}: available ({}; its brightness is left as it is)",
+                    rgb.abilities().join("; ")
+                )
+            })
+            .map_err(|e| e.to_string()),
+        );
+    }
+    // v7.7 ticket 190: the G502 logo through logirgb; only `logirgb profiles` runs.
+    found.push(
+        crate::keyboard::MouseLight::open(crate::keyboard::logirgb_runner())
+            .map(|_| "Mouse light (Logitech G502): available (logo: off, static, breathe, spectrum as cycle; a state is a logirgb preview, never stored in the mouse)".into())
+            .map_err(|e| e.to_string()),
+    );
+    found
+}
+/// v9 ticket 28: the controllers and lights by name, each with what its check found; `xbox`: the
+/// session's own answer.
+#[cfg_attr(test, allow(dead_code))] // tests fake it
+pub fn devices_found(
+    xbox: std::result::Result<String, String>,
+) -> Vec<(String, std::result::Result<String, String>)> {
+    let akai = crate::input_port()
+        .map(|_| "connected".to_owned())
+        .map_err(|e| e.to_string());
+    let connected = xbox.is_ok();
+    let mut out = vec![
+        ("Akai MPK mini".into(), akai),
+        ("Xbox controller".into(), xbox),
+    ];
+    let labels = light_switches(false, &Default::default()).map(|(label, _)| label);
+    let lights = lights_found(connected, &mut Default::default());
+    for (label, found) in labels.into_iter().zip(lights) {
+        let short = |text: String| {
+            let text = text.strip_prefix(label).unwrap_or(&text).trim_start();
+            let text = text.strip_prefix(": ").unwrap_or(text);
+            text.strip_prefix("unavailable: ")
+                .unwrap_or(text)
+                .to_owned()
+        };
+        let found = match found {
+            // Doctor's line for no controller isn't a light that works.
+            Ok(_) if label == "Xbox button light" && !connected => {
+                Err("no Xbox controller connected".into())
+            }
+            found => found.map(short).map_err(short),
+        };
+        out.push((label.into(), found));
+    }
+    out
+}
+/// v9 ticket 28: how the Dictation app is, with the repair there is.
+#[cfg_attr(test, allow(dead_code))] // tests fake it
+pub fn dictation_state(
+    config: &crate::mappings::Config,
+) -> vibeconsole_core::session::features::State {
+    use vibeconsole_core::session::features::State;
+    let app = config.dictation;
+    if app.repairable() && matches!(crate::flow::installed(), Ok(false)) {
+        return State::Unavailable(format!("{} isn't installed", app.name()));
+    }
+    let lines = dictation_lines(config);
+    let stops = lines.iter().find(|(_, stops)| *stops);
+    let line = stops.or(lines.first()).map_or("", |(line, _)| line);
+    let line = line.trim_start_matches("Problem · ");
+    let message = line.trim_start_matches("Dictation app: ").to_owned();
+    if stops.is_none() {
+        return match message.contains("is unknown") {
+            true => State::Unavailable(message),
+            false => State::Works(message),
+        };
+    }
+    let stopped = app.repairable() && matches!(crate::flow::running(), Ok(false));
+    State::Step(Problem {
+        stage: "Dictation app",
+        message,
+        fix: match stopped {
+            true => Fix::Flow,
+            false => Fix::Show("8 System › Dictation health says what to do.".into()),
+        },
+    })
+}
 /// v7.7 ticket 192: a light switched on in Status light patterns that isn't available.
 pub fn light_problem(label: &'static str, message: String) -> Problem {
     Problem {
@@ -915,6 +1055,12 @@ pub fn light_problem(label: &'static str, message: String) -> Problem {
             "{label} is switched on in Status light patterns but isn't available. Fix the cause above, or switch it off there."
         )),
     }
+}
+/// v9 ticket 28: whether this session names a desktop other than GNOME: the window extension is
+/// GNOME Shell's, so turning it on is no repair there.
+pub fn other_desktop() -> bool {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    !cfg!(test) && !desktop.is_empty() && !vibeconsole_core::session::features::gnome(&desktop)
 }
 /// Whether `program` is a file in a PATH folder (looked up, never run).
 pub fn on_path(program: &str) -> bool {
@@ -1506,75 +1652,9 @@ pub fn command(command: Setup) -> Result<()> {
             if let Ok(config) = config {
                 out.extend(dictation_lines(&config).into_iter().map(|(line, _)| line));
             }
-            // v7.7 ticket 192: each light's probe, then its switch in Status light patterns.
-            let mut found: Vec<std::result::Result<String, String>> = Vec::new();
-            found.push(xbox_light_found(
-                !matches!(controllers.as_deref(), Ok([])),
-                Path::new(vibeconsole_core::system::SYS),
-            ));
-            // v7 ticket 113: the keyboard's lock-key LED (opened only, nothing sent) and RGB.
-            // v9 ticket 67: the keyboards named here also get USB lines.
+            // v9 ticket 67: the keyboards named by the lights' checks also get USB lines.
             let mut usb = vibeconsole_core::usb::Known::default();
-            found.push(match crate::keyboard::LockLights::open() {
-                Ok(lights) => {
-                    let names = lights.names();
-                    usb.boards.extend(names.iter().map(ToString::to_string));
-                    Ok(format!("Keyboard light: available ({})", names.join(", ")))
-                }
-                Err(e) => Err(format!("Keyboard light: {e}")),
-            });
-            // v7 ticket 128: a Razer keyboard's M and G lights, and RGB.
-            let razer = std::path::Path::new(crate::keyboard::RAZER);
-            found.push(match crate::keyboard::macro_leds(razer).as_slice() {
-                [] => Err(
-                    "Keyboard M light: unavailable: OpenRazer's razerkbd driver isn't loaded, or its macro_led_state isn't writable (VibeConsole never installs it)".into()
-                ),
-                leds => {
-                    let names = leds.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
-                    let line = format!("Keyboard M light: available ({})", names.join(", "));
-                    usb.boards.extend(names);
-                    Ok(line)
-                }
-            });
-            // v7 ticket 128: opened only (brightness read), nothing sent.
-            found.push(
-                crate::keyboard::RgbKeyboards::open(razer, crate::status::Rgb::SPECTRUM)
-                    .map(|rgb| {
-                        let names = rgb.names();
-                        usb.boards.extend(names.iter().map(ToString::to_string));
-                        format!(
-                            "RGB keyboard: available ({}; on pause and quit it goes back to the resting effect you pick in Status light patterns)",
-                            names.join(", ")
-                        )
-                    })
-                    .map_err(|e| e.to_string()),
-            );
-            // v7.7 ticket 189: the Razer speakers and mousepad, opened only, nothing sent: each
-            // device and the effects it can show.
-            let accessory = std::path::Path::new(crate::keyboard::RAZER_ACCESSORY);
-            for (_, label, model) in crate::status::ACCESSORIES {
-                found.push(
-                    crate::keyboard::RgbKeyboards::open_accessory(
-                        accessory,
-                        crate::status::Rgb::SPECTRUM,
-                        label,
-                        model,
-                    )
-                    .map(|rgb| {
-                        format!(
-                            "{label}: available ({}; its brightness is left as it is)",
-                            rgb.abilities().join("; ")
-                        )
-                    })
-                    .map_err(|e| e.to_string()),
-                );
-            }
-            // v7.7 ticket 190: the G502 logo through logirgb; only `logirgb profiles` runs.
-            found.push(
-                crate::keyboard::MouseLight::open(crate::keyboard::logirgb_runner())
-                    .map(|_| "Mouse light (Logitech G502): available (logo: off, static, breathe, spectrum as cycle; a state is a logirgb preview, never stored in the mouse)".into())
-                    .map_err(|e| e.to_string()),
-            );
+            let found = lights_found(!matches!(controllers.as_deref(), Ok([])), &mut usb);
             let lights = crate::mappings::load_config(&crate::mappings::config_path()?)
                 .ok()
                 .map(|c| light_switches(c.status_lights, &c.device_lights));

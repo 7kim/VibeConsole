@@ -48,6 +48,11 @@ fn own_folder() -> Option<PathBuf> {
         false => home.join(".config/varlock"),
     })
 }
+/// Whether varlock is on PATH or in its own folder.
+pub fn installed() -> bool {
+    crate::installed("varlock").is_some()
+        || own_folder().is_some_and(|own| own.join("bin/varlock").is_file())
+}
 fn call(own: Option<&Path>, args: &[String], cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>> {
     // Its own installer puts it in a folder that isn't on PATH, least of all the login service's.
     let on_path =

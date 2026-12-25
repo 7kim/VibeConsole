@@ -4968,6 +4968,7 @@ fn a_walk_of_the_tabs_opens_every_old_command_and_settings_row() {
             PROMPT_CATEGORIES,
             PROJECTS,
             TMUX_POPUP,
+            WHAT_WORKS,
             PRACTICE,
         ])
         .chain(lists)
@@ -8246,7 +8247,7 @@ fn system_lists_the_flow_note_and_its_fix_starts_the_repair() {
         steps: VecDeque::from([Step::Key(Key::Down), Step::Key(Key::Enter)]),
         ..Play::default()
     });
-    ui.fix_problem(index).unwrap();
+    ui.fix_problem(&ui.pages.problems[index].clone()).unwrap();
     let play = ui.script.take().unwrap();
     assert!(
         play.screens
@@ -8405,7 +8406,7 @@ fn doctor_problems_show_in_system_and_fix_through_the_runner() {
         steps: VecDeque::from([Step::Key(Key::Down), Step::Key(Key::Enter)]),
         ..Play::default()
     });
-    ui.fix_problem(0).unwrap();
+    ui.fix_problem(&ui.pages.problems[0].clone()).unwrap();
     let play = ui.script.take().unwrap();
     assert!(
         play.ran
@@ -8438,7 +8439,7 @@ fn doctor_problems_show_in_system_and_fix_through_the_runner() {
         steps: VecDeque::from([Step::Key(Key::Down), Step::Key(Key::Enter)]),
         ..Play::default()
     });
-    ui.fix_problem(0).unwrap();
+    ui.fix_problem(&ui.pages.problems[0].clone()).unwrap();
     assert_eq!(
         ui.notice,
         "window extension: fix run, but it is still listed"
@@ -8471,7 +8472,7 @@ fn doctor_problems_show_in_system_and_fix_through_the_runner() {
             pkexec_fails: fails,
             ..Play::default()
         });
-        let result = ui.fix_problem(0);
+        let result = ui.fix_problem(&ui.pages.problems[0].clone());
         let play = ui.script.take().unwrap();
         assert_eq!(
             play.ran.iter().any(|r| r.starts_with("pkexec")),
@@ -22301,6 +22302,70 @@ fn dictation_health_waits_on_a_slow_check_and_changes_nothing() {
         ran.try_iter().next().is_none() && !ui.dictation.pending(),
         "nothing started"
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 28: 8 System › What works here: every group shows, narrow and wide; Enter on a feature that needs
+/// a step offers its repair and reads again; other rows and Back change nothing.
+#[test]
+fn the_page_lists_every_feature_and_offers_the_repair() {
+    use Key::*;
+    let (dir, mut ui, ran, _) = configure_session("what-works");
+    ui.status_at = Instant::now() + Duration::from_secs(3600);
+    let path = dir.join("mappings.tsv");
+    for (width, height) in [(60, 24), (120, 30)] {
+        let mut steps = vec![Down; 150];
+        steps.push(Escape);
+        ui.script = Some(Play {
+            size: Some((width, height)),
+            steps: steps.into_iter().map(Step::Key).collect(),
+            ..Default::default()
+        });
+        setting(&mut ui, &path, 26).unwrap();
+        let screens = ui.script.take().unwrap().screens;
+        let rows = (screens.iter())
+            .flat_map(|s| plain_rows(s))
+            .collect::<Vec<_>>();
+        assert!(rows.iter().all(|l| l.chars().count() <= width), "{width}");
+        let all = rows.join("\n");
+        for said in [
+            "What works here",
+            "need a step",
+            "── This desktop",
+            "── What a control can do",
+            "── Where agents live",
+            "✗ Xbox controller: none is connected",
+            "! App profiles follow the app in front",
+            "✓ rex",
+        ] {
+            assert!(
+                all.contains(said),
+                "{width}: {said}\n{}",
+                plain_rows(&screens[0]).join("\n")
+            );
+        }
+    }
+    // Down to App profiles (a heading and Typing keys are above it), then its question.
+    ui.script = Some(Play {
+        size: Some((120, 40)),
+        steps: [Enter, Down, Down, Enter, Down, Enter, Escape]
+            .map(Step::Key)
+            .into(),
+        ..Default::default()
+    });
+    setting(&mut ui, &path, 26).unwrap();
+    let play = ui.script.take().unwrap();
+    assert!(
+        play.screens
+            .iter()
+            .any(|s| s.contains("Turn on the window extension?"))
+    );
+    assert!(
+        (play.ran.iter()).any(|r| r.starts_with("gnome-extensions enable ")),
+        "{:?}",
+        play.ran
+    );
+    assert!(ran.try_iter().next().is_none(), "no action ran");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -3,6 +3,7 @@
 //! keys; the app will ask the same code.
 pub mod agents;
 pub mod families;
+pub mod features;
 pub mod lights;
 pub mod pages;
 pub mod pause;

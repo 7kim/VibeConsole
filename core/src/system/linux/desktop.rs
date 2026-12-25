@@ -23,6 +23,16 @@ pub const AS_ADMIN: &str = "pkexec";
 pub(crate) const MIXER: &str = "wpctl";
 /// Speaks a text through the desktop's own voice.
 pub const SPEAK: &str = "spd-say";
+/// v9 ticket 28: opens apps and links; keeps a text copied; prints the sound devices.
+pub const LAUNCHER: &str = "gio";
+pub const WRITE_CLIPBOARD: &str = "wl-copy";
+pub const SOUND_GRAPH: &str = "pw-dump";
+/// v9 ticket 28: any of these may start a browser ([`browser`]); which apps Flatpak has isn't
+/// known from here.
+pub const BROWSERS: [&str; 3] = ["firefox", "google-chrome", "flatpak"];
+/// Who shows notifications and who keeps passwords, on the session bus.
+pub const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
+pub const PASSWORD_STORE: &str = "org.freedesktop.secrets";
 /// Prints what was last copied (or highlighted).
 pub const READ_CLIPBOARD: &str = "wl-paste";
 /// What GNOME is asked for the keyboard layout.
@@ -47,6 +57,20 @@ pub const PROGRAMS: [(&str, &str); 4] = [
     ("wpctl", "volume and mute"),
     ("pw-dump", "the Xbox headset"),
 ];
+/// v9 ticket 28: the programs that ask GNOME or change its settings: installed on another
+/// desktop, they do nothing there.
+pub const GNOME_PROGRAMS: [&str; 3] = [SETTINGS, "gnome-session-quit", "gnome-control-center"];
+/// v9 ticket 28: the names that answer on the session bus, or are started when asked. Read only.
+pub fn bus_names(run: &mut dyn FnMut(&[&str]) -> Result<String>) -> Result<String> {
+    let mut names = String::new();
+    for list in ["ListNames", "ListActivatableNames"] {
+        let method = format!("org.freedesktop.DBus.{list}");
+        let mut call = EXTENSION_PROBE;
+        call[8] = &method;
+        names += &run(&call[..9])?;
+    }
+    Ok(names)
+}
 /// The call that asks whether the window extension answers (run through a runner).
 pub const EXTENSION_PROBE: [&str; 10] = [
     BUS,

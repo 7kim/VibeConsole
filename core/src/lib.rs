@@ -107,7 +107,7 @@ pub fn program(name: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 /// `name` as a program to start: on PATH, or where installers put it for one user (the login
 /// service's PATH is short). None: it isn't installed.
-pub(crate) fn installed(name: &str) -> Option<String> {
+pub fn installed(name: &str) -> Option<String> {
     #[cfg(test)]
     if let Some(root) = stand_in() {
         return (root.join("bin").join(name).is_file()).then(|| name.into());

@@ -200,6 +200,7 @@ pub const DICTATION_HEALTH: usize = SETTING + 22; // v9 ticket 05
 pub const PROMPT_CATEGORIES: usize = SETTING + 23; // v9 ticket 26
 pub const PROJECTS: usize = SETTING + 24; // v9 ticket 17
 pub const TMUX_POPUP: usize = SETTING + 25; // v9 ticket 24
+pub const WHAT_WORKS: usize = SETTING + 26; // v9 ticket 28
 const CLOSES: &str = "closes when finished";
 /// The tmux pop-up switch, in words.
 pub fn popup_text(config: &mappings::Config) -> &'static str {
@@ -461,6 +462,13 @@ pub const TABS: [(&str, TabRows); 10] = [
     (
         "8 System",
         &[
+            (
+                "What works here",
+                Some((
+                    WHAT_WORKS,
+                    "Every feature on this system: works, needs a step (Enter offers it) or unavailable, and why.",
+                )),
+            ),
             ("Login service", None),
             (
                 "Start at login",
@@ -1736,6 +1744,10 @@ impl Pages {
                     "System · VibeConsole itself: login, Wispr Flow, Hold to talk, variables"
                         .into(),
                     vec![
+                        one(
+                            "What works here · every feature on this system, and why not".into(),
+                            Some(WHAT_WORKS),
+                        ),
                         head("Login service"),
                         one(
                             format!(

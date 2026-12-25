@@ -25,6 +25,7 @@ mod rex;
 mod speaker;
 mod t3;
 mod typed;
+mod what_works;
 
 use crate::actions::strings;
 use crate::status::{AgentState, Spoken};
@@ -55,6 +56,7 @@ use std::time::{Duration, Instant};
 use vibeconsole_core::config::{PROGRAM, preset_files, preset_name};
 use vibeconsole_core::session::agents::*;
 use vibeconsole_core::session::families::*;
+use vibeconsole_core::session::features::Feature;
 use vibeconsole_core::session::lights::Lights;
 use vibeconsole_core::session::pages::*;
 use vibeconsole_core::session::pause::{Opener, PauseCause};
@@ -62,6 +64,7 @@ use vibeconsole_core::session::run_mode::{ModeCause, Modes, Page, RunMode};
 use vibeconsole_core::system::clock::local;
 use vibeconsole_core::system::desktop::{AS_ADMIN, SETTINGS, SPEAK, on_bus};
 use vibeconsole_core::system::terminal as tty;
+use what_works::what_works;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Key {
@@ -476,6 +479,14 @@ trait Host {
     /// What doctor says of dictation with `config`. None when the user leaves while checking.
     fn dictation_health(&mut self, _config: &mappings::Config) -> Result<Option<Vec<String>>> {
         Ok(Some(vec!["Dictation health: unavailable here".into()]))
+    }
+    /// v9 ticket 28: every feature here. None when the user leaves while checking.
+    fn what_works(&mut self, _config: &mappings::Config) -> Result<Option<Vec<Feature>>> {
+        Err("unavailable here".into())
+    }
+    /// The repair 8 System › Problems offers for `problem`.
+    fn fix(&mut self, _problem: &crate::runtime::Problem) -> Result<()> {
+        Err("unavailable here".into())
     }
     fn orca_workspace_probe(&mut self, args: &[&str; 9]) -> OrcaWorkspaceProbe {
         let answer = orca_workspace_answer(self.run(args));
@@ -2717,7 +2728,7 @@ impl Terminal {
         self.pages.problems = crate::runtime::problems(
             vibeconsole_core::uinput::check(Path::new("/")),
             crate::runtime::on_path,
-            extension,
+            extension || crate::runtime::other_desktop(),
             exe.as_deref().and_then(Path::to_str),
         );
         // v7.7 ticket 192: a light switched on in Status light patterns that this run found
@@ -2851,55 +2862,6 @@ impl Terminal {
                     fix: crate::runtime::Fix::Show(fix.into()),
                 })
             }));
-    }
-    /// v7.7 ticket 157: Enter on a problem: a fixed command asks first and runs through the
-    /// runner (one argument each, never a shell); a shown fix says what to run.
-    fn fix_problem(&mut self, index: usize) -> Result<()> {
-        use crate::runtime::Fix;
-        let Some(problem) = self.pages.problems.get(index).cloned() else {
-            return Ok(());
-        };
-        match &problem.fix {
-            Fix::Run { args, ask } => {
-                let text = format!("{}\n\n{ask}", problem.message);
-                if question(self, &text, &strings(&["Cancel", "Fix"]))? == Some(1) {
-                    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-                    let said = match Host::run(self, &args) {
-                        Err(e) if e.to_string().contains("dismissed") => {
-                            self.notice = format!(
-                                "{}: polkit: the password prompt was cancelled; nothing changed",
-                                problem.stage
-                            );
-                            return Ok(());
-                        }
-                        said => said.map_err(|e| format!("{}: {e}", problem.stage))?,
-                    };
-                    self.read_problems();
-                    // Probed again, never assumed (wispr-flow ticket 01).
-                    let said = match said.trim() {
-                        _ if self.pages.problems.iter().any(|p| p.stage == problem.stage) => {
-                            "fix run, but it is still listed"
-                        }
-                        "" => "fix run",
-                        said => said,
-                    };
-                    self.notice = format!("{}: {said}", problem.stage);
-                }
-            }
-            Fix::Show(text) => {
-                choose(
-                    self,
-                    &format!("{}\n\n{text}", problem.message),
-                    &strings(&["Back"]),
-                )?;
-            }
-            Fix::Flow => {
-                self.request_flow()
-                    .map_err(|e| format!("{}: {e}", problem.stage))?;
-                self.read_problems();
-            }
-        }
-        Ok(())
     }
     /// v7.7 ticket 159: what the click at (column, row) lands on in the frame on screen: a
     /// tab in the tab bar, or a row of the tab's panes (the longest row text it shows).
@@ -9960,32 +9922,19 @@ impl Host for Terminal {
         (self.dictation.shortcuts)(&mut |args| Host::run(self, args))
     }
     fn dictation_health(&mut self, config: &mappings::Config) -> Result<Option<Vec<String>>> {
-        use std::sync::mpsc::TryRecvError;
-        const CHECKING: &str = "Dictation health · Checking…\n> Back";
-        self.draw(CHECKING)?;
-        let receiver = self
-            .dictation
-            .health_probe(config)
-            .map_err(stage(Stage::DictationProbe))?;
-        let mut lines = loop {
-            match receiver.try_recv() {
-                Ok(lines) => break lines,
-                Err(TryRecvError::Disconnected) => {
-                    break vec!["Dictation health: unavailable (its check stopped)".into()];
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-            match self.key()? {
-                Some(Key::Escape | Key::Enter) => return Ok(None),
-                Some(Key::Click(column, row)) if self.details_row_at(column, row) == Some(1) => {
-                    return Ok(None);
-                }
-                _ => {}
-            }
-            self.draw_frame(CHECKING)?;
+        let probe = (self.dictation.health_probe(config)).map_err(stage(Stage::DictationProbe))?;
+        let lines = match self.wait_probe("Dictation health", &probe)? {
+            Some(Err(_)) => vec!["Dictation health: unavailable (its check stopped)".into()],
+            Some(Ok(lines)) => lines,
+            None => return Ok(None),
         };
-        lines.push(self.dictation.last_repair());
-        Ok(Some(lines))
+        Ok(Some([lines, vec![self.dictation.last_repair()]].concat()))
+    }
+    fn what_works(&mut self, config: &mappings::Config) -> Result<Option<Vec<Feature>>> {
+        self.probe_features(config)
+    }
+    fn fix(&mut self, problem: &crate::runtime::Problem) -> Result<()> {
+        self.fix_problem(problem)
     }
     fn usage_dir(&self) -> Option<PathBuf> {
         self.usage_dir.clone()
@@ -12255,6 +12204,7 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
         23 => categories_menu(ui, path),
         24 => projects_menu(ui, path),
         25 => tmux_popup_menu(ui, path),
+        26 => what_works(ui, path),
         _ => presets_menu(ui, path),
     };
     if let Err(error) = result {
@@ -22016,7 +21966,8 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
                     }
                     Some(Open::Problem(index)) => {
                         ui.at_menu = false;
-                        let fixed = ui.fix_problem(index);
+                        let problem = ui.pages.problems.get(index).cloned();
+                        let fixed = problem.map_or(Ok(()), |p| ui.fix_problem(&p));
                         ui.at_menu = true;
                         if let Err(error) = fixed {
                             ui.notice = error.to_string();
