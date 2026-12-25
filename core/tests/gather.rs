@@ -109,7 +109,7 @@ fn folder(name: &str) -> (Places, Fake) {
 fn root(places: &Places) -> &Path {
     places.config.parent().unwrap()
 }
-/// Page `tab`'s lines.
+/// What page `tab` says: its titles, lines and cells, each cell after its mark.
 fn lines(pages: &Pages, tab: usize, lights: &Lights, live: Live) -> Vec<String> {
     let agents = Agents::default();
     let run = Run {
@@ -121,11 +121,14 @@ fn lines(pages: &Pages, tab: usize, lights: &Lights, live: Live) -> Vec<String> 
         now: Instant::now(),
         live,
     };
-    (pages.rows(tab, 120, &run).into_iter())
+    (pages.rows(tab, &run).into_iter())
         .flat_map(|(title, rows)| {
-            [title]
-                .into_iter()
-                .chain(rows.into_iter().flat_map(|r| r.lines))
+            let rows = rows.into_iter().flat_map(|row| {
+                let cells = row.cells.into_iter().flat_map(|(_, cells)| cells);
+                let cells = cells.map(|c| c.mark.map(String::from).unwrap_or_default() + &c.text);
+                row.lines.into_iter().chain(cells)
+            });
+            std::iter::once(title).chain(rows)
         })
         .collect()
 }
@@ -198,11 +201,11 @@ fn live_shows_the_status_pads_the_toggles_and_the_controller_map() {
         view: Some(config),
         ..Pages::default()
     };
-    let live = controls.live(&pages, 120, false);
+    let live = controls.live(&pages, false);
+    assert!(live.pads[0].1, "pressed just now");
     let lights = Lights::new(|| Box::new(|_: &[&str]| Err("no logirgb here".into())));
     let shown = lines(&pages, 0, &lights, live);
-    let pressed = shown.iter().find(|l| l.contains("← pressed")).unwrap();
-    assert!(pressed.contains("failed"), "{pressed}");
+    has(&shown, " · failed");
     has(&shown, "Toggles · 1 of 1 on");
     // The map marks the pressed pad and the toggle that is on.
     has(&shown, "◆Pad 1");

@@ -14,9 +14,6 @@ use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-/// A row while its page is put together: its lines and what Enter does.
-type Entry = (Vec<String>, Option<Open>);
-
 /// What the pages list, read after each command and with the status refresh, never while
 /// drawing (v7.7 ticket 152).
 pub struct Pages {
@@ -92,12 +89,12 @@ impl Run<'_> {
 /// What only 1 Live shows.
 #[derive(Default)]
 pub struct Live {
-    /// The status pads' lines.
-    pub pads: Vec<String>,
+    /// The status pads' lines, each with whether it was pressed in the last second.
+    pub pads: Vec<(String, bool)>,
     /// Each toggle: its control, what it does, whether it is on.
     pub toggles: Vec<(String, String, bool)>,
     /// [`ControllerMap::rows`].
-    pub map: Vec<String>,
+    pub map: Vec<Row>,
     /// The layer in use, in words.
     pub layer: String,
     /// Whether this run can't tell its own window is in front.
@@ -180,20 +177,101 @@ pub enum Open {
     /// v9 ticket 18: Insights' next range, or everything that fired in its family `n`.
     Insights(Option<usize>),
 }
-/// One row of a page: its lines, and what Enter does; None: nothing to open there.
+/// What a row is, so a shell never reads it from the text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// Something the page lists.
+    Plain,
+    /// The name of the rows under it.
+    Heading,
+    /// The heading of what throws something away.
+    Danger,
+    /// A remark among the rows: an empty list, a notice, something already done.
+    Note,
+    /// More about the row above it.
+    Detail,
+    /// Can't be used as the rows like it can.
+    Unavailable,
+    /// The control pressed in the last second.
+    Pressed,
+    /// Room between two groups; says nothing.
+    Gap,
+}
+/// Which columns a row's cells are in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Table {
+    /// Name, project, folder, what the folder is when not its own, state, context, tokens,
+    /// last hour (a chart: a space is a time nothing was seen).
+    Agents,
+    /// Name, project, state, then why it waits and what will close it, when known.
+    Focus,
+    /// Name, its share in percent, how often.
+    Families,
+    /// The theme; the marked one is in use.
+    Themes,
+    /// The controller map: four pads or eight knobs.
+    Akai,
+    /// The controller map: a group's name, then its buttons.
+    Xbox,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cell {
+    pub mark: Option<char>,
+    pub text: String,
+}
+impl<T: Into<String>> From<T> for Cell {
+    fn from(text: T) -> Self {
+        Self {
+            mark: None,
+            text: text.into(),
+        }
+    }
+}
+/// What an agent's card says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Card {
+    pub name: String,
+    /// Its state and how long it has waited.
+    pub state: String,
+    pub hour: String,
+    /// Its project and folder.
+    pub place: String,
+    pub context: String,
+    /// The model, cost and the numbers' age.
+    pub numbers: String,
+    /// Who said its state, and why.
+    pub said: Option<String>,
+    pub closes: bool,
+}
+/// One row of a page: what it says, and what Enter does; None: nothing to open there. It says
+/// it in `lines`, in `cells` or on a `card`, never drawn: the shell adds indents, marks, heading
+/// lines and widths.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
+    pub kind: Kind,
     pub lines: Vec<String>,
+    pub cells: Option<(Table, Vec<Cell>)>,
+    pub card: Option<Card>,
     pub open: Option<Open>,
-    /// An agent card: its lines go in a box under this title.
-    pub card: Option<String>,
+    /// Each line is cut when there is no room for it, never wrapped.
+    pub cut: bool,
 }
-impl From<(Vec<String>, Option<Open>)> for Row {
-    fn from((lines, open): (Vec<String>, Option<Open>)) -> Self {
+impl Row {
+    fn new(kind: Kind, line: impl Into<String>, open: Option<Open>) -> Self {
         Self {
-            lines,
-            open,
+            kind,
+            lines: vec![line.into()],
+            cells: None,
             card: None,
+            open,
+            cut: false,
+        }
+    }
+    fn columns(kind: Kind, table: Table, cells: Vec<Cell>, open: Option<Open>) -> Self {
+        Self {
+            lines: Vec::new(),
+            cells: Some((table, cells)),
+            ..Self::new(kind, "", open)
         }
     }
 }
@@ -213,7 +291,7 @@ pub const PROMPT_CATEGORIES: usize = SETTING + 23; // v9 ticket 26
 pub const PROJECTS: usize = SETTING + 24; // v9 ticket 17
 pub const TMUX_POPUP: usize = SETTING + 25; // v9 ticket 24
 pub const WHAT_WORKS: usize = SETTING + 26; // v9 ticket 28
-const CLOSES: &str = "closes when finished";
+pub const CLOSES: &str = "closes when finished";
 /// The tmux pop-up switch, in words.
 pub fn popup_text(config: &mappings::Config) -> &'static str {
     match config.tmux_popup {
@@ -959,7 +1037,7 @@ pub fn insights(
         panes.push((
             "Weekly recap".into(),
             vec![format!(
-                "  Last week · {} – {} · {} presses · top control {pad} · {} prompts · longest streak {} days · {} agents answered",
+                "Last week · {} – {} · {} presses · top control {pad} · {} prompts · longest streak {} days · {} agents answered",
                 name(monday),
                 name(monday + 6),
                 week.total("press"),
@@ -993,17 +1071,17 @@ pub fn insights(
         ),
         vec![
             format!(
-                "  Presses {total} · today {today_presses} · Akai {}% · Xbox {}%",
+                "Presses {total} · today {today_presses} · Akai {}% · Xbox {}%",
                 percent(total - xbox),
                 percent(xbox)
             ),
-            format!("  Keys typed for you {}", all.total("keys")),
+            format!("Keys typed for you {}", all.total("keys")),
             format!(
-                "  Prompts sent to agents {} · top {prompt}",
+                "Prompts sent to agents {} · top {prompt}",
                 all.total("prompt")
             ),
             format!(
-                "  Agents answered {} · median wait {median}",
+                "Agents answered {} · median wait {median}",
                 all.total("answered")
             ),
         ],
@@ -1014,7 +1092,7 @@ pub fn insights(
     if !projects.is_empty() {
         let rows = projects.iter().map(|(name, n)| {
             let sent = all.of("project-prompt").find(|(p, _)| p == name);
-            format!("  {name} · {n} · prompts {}", sent.map_or(0, |(_, n)| n))
+            format!("{name} · {n} · prompts {}", sent.map_or(0, |(_, n)| n))
         });
         panes.push(("Presses by project".into(), rows.collect()));
     }
@@ -1035,17 +1113,12 @@ pub fn insights(
                 }
             })
             .collect::<String>();
-        grid.push(format!("  {label} {cells}"));
+        grid.push(format!("{label} {cells}"));
     }
     let (current, longest) = streaks(&presses);
-    grid.push(format!(
-        "  Today · {} · {today_presses} presses",
-        name(today)
-    ));
-    grid.push("  · 0  ░ 1–49  ▒ 50–149  ▓ 150–299  █ 300+ a day".into());
-    grid.push(format!(
-        "  Current streak {current} days · longest {longest}"
-    ));
+    grid.push(format!("Today · {} · {today_presses} presses", name(today)));
+    grid.push("· 0  ░ 1–49  ▒ 50–149  ▓ 150–299  █ 300+ a day".into());
+    grid.push(format!("Current streak {current} days · longest {longest}"));
     panes.push(("Activity · presses per day, last 40 weeks".into(), grid));
     // v9 ticket 18: what each control fired.
     let controls = (all.most("press").iter().take(8))
@@ -1056,26 +1129,26 @@ pub fn insights(
                 .collect::<Vec<_>>();
             let more = if fired.len() > 3 { ", …" } else { "" };
             match what.is_empty() {
-                true => format!("  {control} · {n}"),
-                false => format!("  {control} · {n} · {}{more}", what.join(", ")),
+                true => format!("{control} · {n}"),
+                false => format!("{control} · {n} · {}{more}", what.join(", ")),
             }
         })
         .collect::<Vec<_>>();
     panes.push((
         format!("Most-used controls · {named}"),
         match controls.is_empty() {
-            true => vec!["  No presses yet".into()],
+            true => vec!["No presses yet".into()],
             false => controls,
         },
     ));
     let mut panes = (panes.into_iter())
         .map(|(title, rows)| {
-            let rows = rows.into_iter().map(|row| Row::from((vec![row], None)));
+            let rows = rows.into_iter().map(|row| Row::new(Kind::Plain, row, None));
             (title, rows.collect())
         })
         .collect::<Vec<Pane>>();
     // First, so a short terminal shows what can be opened.
-    let one = |line: String, open| Row::from((vec![line], Some(open)));
+    let one = |line: String, open| Row::new(Kind::Plain, line, Some(open));
     let report = "What do you know about me? · a report of your use, in a folder you choose";
     let first = vec![
         one(
@@ -1089,15 +1162,22 @@ pub fn insights(
     let total = all.total("family").max(1);
     for (at, (family, n, rows)) in all.families().into_iter().enumerate() {
         let share = n * 100 / total;
-        let bar = "█".repeat((share as usize).div_ceil(10));
-        let line = format!("{family:<16}{bar:<11}{share}% · {n}");
-        families.push(one(line, Open::Insights(Some(at))));
+        families.push(Row::columns(
+            Kind::Plain,
+            Table::Families,
+            vec![
+                family.into(),
+                share.to_string().into(),
+                n.to_string().into(),
+            ],
+            Some(Open::Insights(Some(at))),
+        ));
         let rows = rows.iter().map(|(word, n)| format!("{word} · {n}"));
         fired.push((family.to_owned(), rows.collect()));
     }
     let title = "Actions by family · Enter: each one with its count";
     if families.is_empty() {
-        families.push(Row::from((vec!["  Nothing fired yet".into()], None)));
+        families.push(Row::new(Kind::Plain, "Nothing fired yet", None));
     }
     panes.splice(0..0, [("Insights".into(), first), (title.into(), families)]);
     (panes, fired)
@@ -1210,22 +1290,27 @@ impl Pages {
     }
     /// v7.7 ticket 155: Find's matches for `query`: every row that opens something on every
     /// tab, as `Tab › row`, and every old name, as `old → tab`; a match has every word of the
-    /// query (case ignored). Each is (label, tab, entry index in that tab).
-    pub fn find(&self, query: &str, run: &Run) -> Vec<(String, usize, usize)> {
+    /// query (case ignored). Each is (label, tab, entry index in that tab). `name`: a row as the
+    /// shell shows it, on one line.
+    pub fn find(
+        &self,
+        query: &str,
+        run: &Run,
+        name: impl Fn(&Row) -> String,
+    ) -> Vec<(String, usize, usize)> {
         let words = query.to_lowercase();
         let words = words.split_whitespace().collect::<Vec<_>>();
         let mut found = Vec::new();
         for (tab, (label, _)) in TABS.iter().enumerate() {
-            let name = label.split_once(' ').map_or(*label, |p| p.1);
-            let entries = (self.rows(tab, 80, run).into_iter())
+            let page = label.split_once(' ').map_or(*label, |p| p.1);
+            let entries = (self.rows(tab, run).into_iter())
                 .flat_map(|(_, entries)| entries)
                 .collect::<Vec<_>>();
             for (index, row) in entries.iter().enumerate() {
                 if row.open.is_none() {
                     continue;
                 }
-                let row = row.card.as_ref().unwrap_or(&row.lines[0]).trim();
-                found.push((format!("{name} › {row}"), tab, index));
+                found.push((format!("{page} › {}", name(row)), tab, index));
             }
             for (old, _, id) in MOVED.iter().filter(|(_, t, _)| *t == tab) {
                 let index = entries
@@ -1242,25 +1327,28 @@ impl Pages {
         });
         found
     }
-    /// Page `tab`'s panes, each row unmarked. `width` is the room a line has: Live's rows are cut
-    /// and leave columns out to fit it.
-    pub fn rows(&self, tab: usize, width: usize, run: &Run) -> Vec<Pane> {
+    /// Page `tab`'s panes.
+    pub fn rows(&self, tab: usize, run: &Run) -> Vec<Pane> {
         if self.focus {
             return self.focus_rows(run);
         }
         if tab == 0 {
-            return self.live_rows(width, run);
+            return self.live_rows(run);
         }
         let default = mappings::Config::default();
         let config = self.view.as_ref().unwrap_or(&default);
-        let one = |line: String, open: Option<usize>| (vec![line], open.map(Open::Command));
-        let head = |text: &str| (vec![format!("── {text}")], None);
+        let one = |line: String, open: Option<usize>| {
+            Row::new(Kind::Plain, line, open.map(Open::Command))
+        };
+        let head = |text: &str| Row::new(Kind::Heading, text, None);
+        let note = |text: &str| Row::new(Kind::Note, text, None);
+        let plain = |text: &str| Row::new(Kind::Plain, text, None);
         let on = |b: bool| if b { "On" } else { "Off" };
         let cap = |n: usize| n.min(ROWS - 3);
         if tab == 8 && !self.insights.is_empty() {
             return self.insights.clone();
         }
-        let panes: Vec<(String, Vec<Entry>)> = match tab {
+        match tab {
             1 => vec![(
                 "Mappings · Learn controls and keep what you assigned.".into(),
                 vec![
@@ -1284,9 +1372,10 @@ impl Pages {
                         "Reload from disk · take in a change made outside this session".into(),
                         Some(25),
                     ),
-                    (vec![String::new()], None),
-                    (
-                        vec!["━━ Start over (asks first, keeps a backup)".into()],
+                    Row::new(Kind::Gap, "", None),
+                    Row::new(
+                        Kind::Danger,
+                        "Start over (asks first, keeps a backup)",
                         None,
                     ),
                     one("⚠ Reset settings".into(), Some(15)),
@@ -1335,7 +1424,7 @@ impl Pages {
                     ));
                 }
                 if let Some(notice) = self.orca_check.as_ref().and_then(OrcaFolderCheck::notice) {
-                    rows.push((vec![notice], None));
+                    rows.push(note(&notice));
                 }
                 rows.push(one(
                     if n == 0 {
@@ -1380,8 +1469,9 @@ impl Pages {
                     rows.push(one(row.clone(), Some(AGENT + n + 1 + i)));
                 }
                 rows.extend([
-                    (
-                        vec![format!(
+                    Row::new(
+                        Kind::Plain,
+                        format!(
                             "Install /skills · {} VibeConsole skills → ~/.claude/skills and ~/.agents/skills · {}",
                             run.skills,
                             if self.skills_installed {
@@ -1389,7 +1479,7 @@ impl Pages {
                             } else {
                                 "not installed"
                             }
-                        )],
+                        ),
                         Some(Open::InstallSkills),
                     ),
                     one(
@@ -1455,20 +1545,23 @@ impl Pages {
                 // (v7.8 ticket 47: the method and command, or why it can't be).
                 for (i, name) in mappings::AgentKind::ALL.iter().enumerate() {
                     rows.push(if let Some(Some(status)) = self.agents_found.get(i) {
-                        (vec![format!("✓ {name} · {status}")], None)
+                        note(&format!("✓ {name} · {status}"))
                     } else {
-                        let plan = match self.install_plans.get(i) {
+                        let plan = self.install_plans.get(i);
+                        let kind = match plan {
+                            Some(Err(_)) => Kind::Unavailable,
+                            _ => Kind::Plain,
+                        };
+                        let plan = match plan {
                             Some(Ok((method, command))) => format!("{} · {command}", method.word()),
                             Some(Err(why)) => format!("can't install: {why}"),
                             None => "not checked yet".into(),
                         };
-                        one(format!("+ {name} · {plan}"), Some(INSTALL_AGENT + i))
+                        let open = Open::Command(INSTALL_AGENT + i);
+                        Row::new(kind, format!("+ {name} · {plan}"), Some(open))
                     });
                 }
-                rows.push((
-                    vec!["  Others… · added as plugins later (v7.9 note)".into()],
-                    None,
-                ));
+                rows.push(plain("Others… · added as plugins later (v7.9 note)"));
                 vec![(
                     "Agents · who runs where, what the lights show, how agents report".into(),
                     rows,
@@ -1497,7 +1590,7 @@ impl Pages {
                     .chain((config.projects.iter()).map(|p| format!("Project {}", p.name)))
                     .chain(["Single use".into()])
                     .map(|title| (title, Vec::new()))
-                    .collect::<Vec<(String, Vec<Entry>)>>();
+                    .collect::<Vec<Pane>>();
                 let single = prompt_panes.len() - 1;
                 for (index, name) in self.prompt_names.iter().take(n).enumerate() {
                     let used = users(&|a| a.prompt_files().contains(&name.as_str()));
@@ -1538,12 +1631,9 @@ impl Pages {
                         0 if n == 0 => {
                             one("No prompts yet · Enter: New prompt".into(), Some(PROMPT))
                         }
-                        0 => one("Every prompt is in a category or a project".into(), None),
-                        i if i == single => one("None · a prompt's menu › Single use".into(), None),
-                        _ => one(
-                            "Empty · a prompt's menu › Category puts one here".into(),
-                            None,
-                        ),
+                        0 => note("Every prompt is in a category or a project"),
+                        i if i == single => note("None · a prompt's menu › Single use"),
+                        _ => note("Empty · a prompt's menu › Category puts one here"),
                     });
                 }
                 let m = cap(config.sequences.len());
@@ -1588,7 +1678,7 @@ impl Pages {
                     .map(|(i, name)| one(name.clone(), Some(DONE_PROMPT + i)))
                     .collect::<Vec<_>>();
                 if done.is_empty() {
-                    done.push(one("No completed single-use prompts yet".into(), None));
+                    done.push(note("No completed single-use prompts yet"));
                 }
                 prompt_panes.extend([
                     (format!("Saved prompt sequences ({m})"), sequences),
@@ -1731,10 +1821,7 @@ impl Pages {
                 (
                     format!("Problems (from doctor) · {}", self.problems.len()),
                     if self.problems.is_empty() {
-                        vec![(
-                            vec!["  No problems: doctor found nothing to fix".into()],
-                            None,
-                        )]
+                        vec![plain("No problems: doctor found nothing to fix")]
                     } else {
                         (self.problems.iter().enumerate())
                             .map(|(index, problem)| {
@@ -1747,7 +1834,7 @@ impl Pages {
                                     Fix::Flow => "Enter: start or repair Wispr Flow (asks first)",
                                 };
                                 let line = format!("! {} · {fix}", problem.message);
-                                (vec![line], Some(Open::Problem(index)))
+                                Row::new(Kind::Plain, line, Some(Open::Problem(index)))
                             })
                             .collect()
                     },
@@ -1784,18 +1871,20 @@ impl Pages {
                             ),
                             Some(16),
                         ),
-                        one(
-                            match config.dictation.repairable() {
-                                true => {
-                                    "Start or repair Wispr Flow · output pauses meanwhile".into()
-                                }
-                                false => format!(
+                        match config.dictation.repairable() {
+                            true => one(
+                                "Start or repair Wispr Flow · output pauses meanwhile".into(),
+                                Some(12),
+                            ),
+                            false => Row::new(
+                                Kind::Unavailable,
+                                format!(
                                     "Start or repair Wispr Flow · unavailable: {} is the Dictation app",
                                     config.dictation.name()
                                 ),
-                            },
-                            Some(12),
-                        ),
+                                Some(Open::Command(12)),
+                            ),
+                        },
                         // v7.9 ticket 266: its own section, so Handy isn't picked under Flow.
                         head("Hold to talk"),
                         one(
@@ -1861,24 +1950,24 @@ impl Pages {
                         .unwrap_or(0);
                     let mut rows = (mappings::THEMES.iter().enumerate())
                         .map(|(index, name)| {
-                            let mark = if index == picked { "●" } else { " " };
-                            let line = format!("{mark} {} ■■■■■■", crate::screen::fit(name, 21));
-                            (vec![line], Some(Open::Theme(index)))
+                            let cell = Cell {
+                                mark: (index == picked).then_some('●'),
+                                text: (*name).into(),
+                            };
+                            let open = Some(Open::Theme(index));
+                            Row::columns(Kind::Plain, Table::Themes, vec![cell], open)
                         })
                         .collect::<Vec<_>>();
-                    let note = crate::screen::THEME_NOTES[picked];
+                    let about = crate::screen::THEME_NOTES[picked];
                     let name = mappings::THEMES[picked];
-                    rows.push((
-                        vec![if note.is_empty() {
-                            format!("  {name}")
-                        } else {
-                            format!("  {name}: {note}")
-                        }],
-                        None,
-                    ));
-                    rows.push((vec!["── About".into()], None));
-                    rows.push((
-                        vec!["What moved in 7.7 · where every old command went".into()],
+                    rows.push(match about.is_empty() {
+                        true => plain(name),
+                        false => plain(&format!("{name}: {about}")),
+                    });
+                    rows.push(head("About"));
+                    rows.push(Row::new(
+                        Kind::Plain,
+                        "What moved in 7.7 · where every old command went",
                         Some(Open::WhatMoved),
                     ));
                     ("Theme · 14 themes · Enter picks one".into(), rows)
@@ -1965,7 +2054,7 @@ impl Pages {
                     .map(|(i, (name, what))| one(format!("{name} · {what}"), Some(MY_SKILL + i)))
                     .collect::<Vec<_>>();
                 if skills.is_empty() {
-                    skills.push((vec!["  none yet".into()], None));
+                    skills.push(plain("none yet"));
                 }
                 if self.deleted_skills > 0 {
                     skills.push(one(
@@ -1973,23 +2062,23 @@ impl Pages {
                         Some(DELETED_SKILLS),
                     ));
                 }
-                let settings = vec![
-                    (
-                        vec![format!(
+                let mut settings = vec![
+                    one(
+                        format!(
                             "Share usage counts with {agent} · {} · asked once; counts only, never text",
                             on(config.look.share_usage)
-                        )],
-                        Some(Open::Command(SHARE_SWITCH)),
+                        ),
+                        Some(SHARE_SWITCH),
                     ),
-                    (
-                        vec![format!(
-                            "  Terminal commands from {agent} · never · add them yourself in /configure"
-                        )],
+                    one(
+                        format!(
+                            "Terminal commands from {agent} · never · add them yourself in /configure"
+                        ),
                         None,
                     ),
-                    (
-                        vec![format!(
-                            "  VibeConsole skills · {} · each Ask sends its own skill to {agent}{}",
+                    one(
+                        format!(
+                            "VibeConsole skills · {} · each Ask sends its own skill to {agent}{}",
                             if self.skills_installed {
                                 "installed"
                             } else {
@@ -2000,17 +2089,15 @@ impl Pages {
                             } else {
                                 " (only Claude Code reads installed skills)"
                             }
-                        )],
+                        ),
                         None,
                     ),
                 ];
                 // v7.7 ticket 185: each Ask and its own skill, from the table the asks use.
-                let mut settings = settings;
-                settings.extend(
-                    ASK_SKILL_ROWS.iter().map(|(ask, kind)| {
-                        (vec![format!("    {ask} · {}", skill_name(*kind))], None)
-                    }),
-                );
+                settings.extend(ASK_SKILL_ROWS.iter().map(|(ask, kind)| {
+                    let line = format!("{ask} · {}", skill_name(*kind));
+                    Row::new(Kind::Detail, line, None)
+                }));
                 vec![
                     (
                         format!(
@@ -2040,10 +2127,7 @@ impl Pages {
                 TABS[tab].0.split_once(' ').map_or("", |p| p.1).to_owned(),
                 TABS[tab].1.iter().map(|(name, _)| head(name)).collect(),
             )],
-        };
-        (panes.into_iter())
-            .map(|(title, rows)| (title, rows.into_iter().map(Row::from).collect()))
-            .collect()
+        }
     }
     /// v7.7 ticket 161: `z` Focus: only the agents that need input or a decision, longest
     /// wait first, then how many are doing what; Enter goes to one.
@@ -2055,34 +2139,31 @@ impl Pages {
                 continue;
             }
             let open = row.host.is_some().then_some(Open::Agent(number));
-            let mark = if open.is_some() { "" } else { "  " };
-            let mut line = format!(
-                "{mark}● {}   {}   {}{}",
-                row.name,
-                row.project,
-                row.state.label(),
-                wait_text(row.wait, false)
-            );
+            let mut cells = vec![
+                Cell::from(row.name.as_str()),
+                row.project.as_str().into(),
+                format!("{}{}", row.state.label(), wait_text(row.wait, false)).into(),
+            ];
             if let Some(reason) = row.said.as_ref().and_then(|said| said.reason.as_ref()) {
-                line += &format!("   {reason}");
+                cells.push(reason.as_str().into());
             }
             if row.closes {
-                line += &format!("   {CLOSES}");
+                cells.push(CLOSES.into());
             }
-            entries.push(Row::from((vec![line], open)));
+            entries.push(Row::columns(reach(open), Table::Focus, cells, open));
         }
         if entries.is_empty() {
-            entries.push((vec!["  Nobody needs you right now.".into()], None).into());
+            entries.push(Row::new(Kind::Plain, "Nobody needs you right now.", None));
         }
         let count = |state: AgentState| rows.iter().filter(|r| r.state == state).count();
         let rest = format!(
-            "  {} more working · {} idle · {} finished",
+            "{} more working · {} idle · {} finished",
             count(AgentState::Thinking),
             count(AgentState::Idle),
             count(AgentState::Finished)
         );
-        entries.push((vec![String::new()], None).into());
-        entries.push((vec![rest], None).into());
+        entries.push(Row::new(Kind::Gap, "", None));
+        entries.push(Row::new(Kind::Plain, rest, None));
         vec![(
             "Focus · the agents that need you, longest wait first · z or Esc leaves".into(),
             entries,
@@ -2090,9 +2171,8 @@ impl Pages {
     }
     /// v7.7 ticket 151: Live's panes: its buttons, Agents, the controller map, Pads and buttons,
     /// Toggles.
-    fn live_rows(&self, width: usize, run: &Run) -> Vec<Pane> {
-        use crate::screen::fit;
-        let one = |line: String, open: Option<Open>| Row::from((vec![line], open));
+    fn live_rows(&self, run: &Run) -> Vec<Pane> {
+        let one = |line: String, open: Option<Open>| Row::new(Kind::Plain, line, open);
         let buttons = tab_rows(0, run.running)
             .into_iter()
             .filter_map(|(name, target)| Some(one(name.into(), Some(Open::Command(target?.0)))))
@@ -2110,138 +2190,76 @@ impl Pages {
                 Some(Open::Command(AGENT)),
             ));
             agents.push(one(
-                "  Agents in other terminals appear once Status light sources lists their folder."
+                "Agents in other terminals appear once Status light sources lists their folder."
                     .into(),
                 None,
             ));
         } else if self.agent_cards {
             for (number, row) in rows.iter().enumerate() {
                 let open = row.host.is_some().then_some(Open::Agent(number));
-                let mut lines = vec![format!(
-                    "● {}{}  {}",
-                    row.state.label(),
-                    wait_text(row.wait, false),
-                    row.hour
-                )];
-                lines.extend(crate::screen::wrap(
-                    &format!("{} · {}{}", row.project, row.place(), row.place_suffix()),
-                    width.saturating_sub(4),
-                ));
                 let numbers = row.context.as_ref().map(|(numbers, _)| numbers);
-                // v9 ticket 90: no window size: the percentage may be of a smaller one.
-                lines.push(format!(
-                    "Context {} · {}",
-                    (numbers.and_then(|n| n.used)).map_or("—".into(), |u| format!("{u}% used")),
-                    match numbers.and_then(|n| n.tokens) {
-                        None => "tokens —".into(),
-                        tokens => format!("{} tokens", tokens_text(tokens)),
-                    }
-                ));
-                // v9 ticket 03: the model, cost and the numbers' age.
-                lines.push(match &row.context {
-                    Some((numbers, age)) => numbers_text(numbers, *age),
-                    None => "Model — · cost —".into(),
-                });
-                // v9 ticket 19: who said its state, and why.
-                if let Some(said) = &row.said {
-                    lines.extend(crate::screen::wrap(
-                        &format!("State {}", said.text()),
-                        width.saturating_sub(4),
-                    ));
-                }
-                if row.closes {
-                    lines.push(CLOSES.into());
-                }
+                let card = Card {
+                    name: row.name.clone(),
+                    state: format!("{}{}", row.state.label(), wait_text(row.wait, false)),
+                    hour: row.hour.clone(),
+                    place: format!("{} · {}{}", row.project, row.place(), row.place_suffix()),
+                    // v9 ticket 90: no window size: the percentage may be of a smaller one.
+                    context: format!(
+                        "Context {} · {}",
+                        (numbers.and_then(|n| n.used))
+                            .map_or("—".into(), |u| format!("{u}% used")),
+                        match numbers.and_then(|n| n.tokens) {
+                            None => "tokens —".into(),
+                            tokens => format!("{} tokens", tokens_text(tokens)),
+                        }
+                    ),
+                    // v9 ticket 03: the model, cost and the numbers' age.
+                    numbers: model_text(row),
+                    // v9 ticket 19: who said its state, and why.
+                    said: row.said.as_ref().map(|said| said.text()),
+                    closes: row.closes,
+                };
                 agents.push(Row {
-                    lines,
-                    open,
-                    card: Some(row.name.clone()),
+                    lines: Vec::new(),
+                    card: Some(card),
+                    ..Row::new(reach(open), "", open)
                 });
             }
         } else {
-            // Below 100 columns LAST HOUR goes, then FOLDER, then PROJECT (v7.7 spec, Sizes).
-            let (project, folder) = (width >= 55, width >= 100);
-            let (context, hour) = (width >= 75, width >= 118);
-            let mut head = format!("── {}", fit("AGENT", 18));
-            let line = |row: &AgentRow| {
-                let mut text = format!("● {}", fit(&row.name, 18));
-                if project {
-                    text += &fit(&row.project, 16);
-                }
-                if folder {
-                    // A folder keeps its end, the part that names it: `…/VibeConsole/docs`.
-                    let place = row.place();
-                    let count = place.chars().count();
-                    let suffix = row.place_suffix();
-                    let path_width = 27 - suffix.len();
-                    let place = if count <= path_width {
-                        place
-                    } else {
-                        format!(
-                            "…{}",
-                            place
-                                .chars()
-                                .skip(count + 1 - path_width)
-                                .collect::<String>()
-                        )
-                    };
-                    text += &fit(&format!("{place}{suffix}"), 28);
-                }
-                // v9 ticket 03: every state shows how long it has lasted.
-                let status = format!(
-                    "{}{}",
-                    row.state.label(),
-                    wait_text(row.wait.or(row.in_state), true)
-                );
-                let (used, tokens) =
-                    (row.context.as_ref()).map_or((None, None), |(n, _)| (n.used, n.tokens));
-                match (context, hour) {
-                    (false, _) => text + &status,
-                    (true, false) => {
-                        text + &fit(&status, 18)
-                            + &fit(&context_text(used), 11)
-                            + &tokens_text(tokens)
-                    }
-                    (true, true) => {
-                        text + &fit(&status, 18)
-                            + &fit(&context_text(used), 11)
-                            + &fit(&tokens_text(tokens), 7)
-                            + &row.hour
-                    }
-                }
-            };
-            if project {
-                head += &fit("PROJECT", 16);
-            }
-            if folder {
-                head += &fit("FOLDER", 28);
-            }
-            agents.push(one(
-                head + match (context, hour) {
-                    (false, _) => "STATUS",
-                    (true, false) => "STATUS            CONTEXT    TOKENS",
-                    (true, true) => "STATUS            CONTEXT    TOKENS LAST HOUR",
-                },
-                None,
-            ));
+            let names = [
+                "AGENT",
+                "PROJECT",
+                "FOLDER",
+                "",
+                "STATUS",
+                "CONTEXT",
+                "TOKENS",
+                "LAST HOUR",
+            ];
+            let names = names.map(Cell::from).into();
+            agents.push(Row::columns(Kind::Heading, Table::Agents, names, None));
             for (number, row) in rows.iter().enumerate() {
                 let open = row.host.is_some().then_some(Open::Agent(number));
-                let text = line(row);
-                agents.push(one(
-                    if open.is_some() {
-                        text
-                    } else {
-                        format!("  {text}")
-                    },
-                    open,
-                ));
+                let (used, tokens) =
+                    (row.context.as_ref()).map_or((None, None), |(n, _)| (n.used, n.tokens));
+                // v9 ticket 03: every state shows how long it has lasted.
+                let wait = wait_text(row.wait.or(row.in_state), true);
+                let cells = [
+                    row.name.clone(),
+                    row.project.clone(),
+                    row.place(),
+                    row.place_suffix().trim().into(),
+                    format!("{}{wait}", row.state.label()),
+                    context_text(used),
+                    tokens_text(tokens),
+                    row.hour.clone(),
+                ];
+                let cells = cells.map(Cell::from).into();
+                agents.push(Row::columns(reach(open), Table::Agents, cells, open));
                 // v9 ticket 03: its model, cost and the numbers' age, under it (review: an
                 // entry of its own, so the row's selection mark stays on the row, and always
                 // there, so a refresh never moves the selection).
-                let mut numbers = match &row.context {
-                    Some((numbers, age)) => numbers_text(numbers, *age),
-                    None => "Model — · cost —".into(),
-                };
+                let mut numbers = model_text(row);
                 // v9 ticket 19: and who said its state, and why.
                 if let Some(said) = &row.said {
                     numbers += &format!(" · {}", said.text());
@@ -2249,24 +2267,27 @@ impl Pages {
                 if row.closes {
                     numbers = format!("{CLOSES} · {numbers}"); // first: a narrow row keeps it
                 }
-                agents.push(one(fit(&format!("    {numbers}"), width), None));
+                agents.push(Row {
+                    cut: true,
+                    ..Row::new(Kind::Detail, numbers, None)
+                });
             }
         }
         // v7.9 tickets 151, 153: app-server agents' last turns, a failure naming its stage.
         for note in &run.agents.turn_notes {
-            agents.push(one(format!("  {note}"), None));
+            agents.push(one(note.clone(), None));
         }
         // v9 ticket 03: each account's limits, once, in one entry (review: always one, so
         // the panes after it keep their places).
         let limits = account_lines(&run.agents.contexts, std::time::SystemTime::now());
-        let limits = if limits.is_empty() {
-            vec!["  Limits —".into()]
-        } else {
-            (limits.iter())
-                .map(|line| fit(&format!("  {line}"), width))
-                .collect()
-        };
-        agents.push((limits, None).into());
+        agents.push(match limits.is_empty() {
+            true => one("Limits —".into(), None),
+            false => Row {
+                lines: limits,
+                cut: true,
+                ..one(String::new(), None)
+            },
+        });
         let mut panes = vec![
             ("Live".to_owned(), buttons),
             (
@@ -2307,7 +2328,7 @@ impl Pages {
                 one(bank.into(), Some(Open::MapBank)),
                 one(layer, Some(Open::MapLayer)),
             ];
-            map.extend(run.live.map.iter().map(|row| one(row.clone(), None)));
+            map.extend(run.live.map.iter().cloned());
             // v7.7 ticket 208: Live says when this run can't tell its own terminal is focused
             // (a title is cut to fit, never wrapped; doctor says why).
             let focus = if run.live.focus_unknown {
@@ -2326,7 +2347,12 @@ impl Pages {
         if !pads.is_empty() {
             panes.push((
                 "Pads and buttons · the one you just pressed lights up".into(),
-                (pads.iter().map(|line| one(line.clone(), None))).collect(),
+                (pads.iter())
+                    .map(|(line, pressed)| match pressed {
+                        true => Row::new(Kind::Pressed, line.as_str(), None),
+                        false => one(line.clone(), None),
+                    })
+                    .collect(),
             ));
         }
         let toggles = &run.live.toggles;
@@ -2337,12 +2363,26 @@ impl Pages {
                 .enumerate()
                 .map(|(number, (control, action, on))| {
                     let line = crate::screen::toggle_line(number + 1, control, action, *on);
-                    one(format!("  {line}"), None)
+                    one(line, None)
                 })
                 .collect();
             panes.push((format!("Toggles · {on} of {} on", toggles.len()), lines));
         }
         panes
+    }
+}
+/// An agent's row: only one VibeConsole runs can be gone to.
+fn reach(open: Option<Open>) -> Kind {
+    match open {
+        Some(_) => Kind::Plain,
+        None => Kind::Unavailable,
+    }
+}
+/// The model, cost and the numbers' age, or that none is known.
+fn model_text(row: &AgentRow) -> String {
+    match &row.context {
+        Some((numbers, age)) => numbers_text(numbers, *age),
+        None => "Model — · cost —".into(),
     }
 }
 /// The controller map (v7.7 ticket 160): what each pad, knob and button does, and what is
@@ -2357,10 +2397,10 @@ pub struct ControllerMap<'a> {
     pub shown_layer: u8,
     pub held_layer: Option<Control>,
     pub last_xbox: bool,
-    pub mark: &'a dyn Fn(&Mapping) -> char,
+    pub mark: &'a dyn Fn(&Mapping) -> Option<char>,
 }
 impl ControllerMap<'_> {
-    /// v7.7 ticket 160: one map cell `width` wide: a mark (◆ pressed in the last second or
+    /// v7.7 ticket 160: one map cell: a mark (◆ pressed in the last second or
     /// the layer button held now (v7.9 ticket 60),
     /// ▶ running, ● toggle on, · nothing mapped), the control's short name and its action's
     /// short label (shortcuts as ⌃⇧⌥⌘). v7.9 ticket 114: a layer button (from the saved
@@ -2371,17 +2411,16 @@ impl ControllerMap<'_> {
         control: Option<Control>,
         mapped: &[Mapping],
         layers: &[u8],
-        width: usize,
-    ) -> String {
+    ) -> Cell {
         let layer = control.and_then(|c| crate::gamepad::layer_of(c, layers));
         let mapping = control
             .filter(|_| layer.is_none())
             .and_then(|c| mapped.iter().find(|m| m.control == c));
         let mark = match (control, mapping) {
             // v7.9 ticket 60: the layer button held now (its press only switches layers).
-            (Some(c), _) if self.held_layer == Some(c) => '◆',
-            _ if layer.is_some() => ' ',
-            (_, None) => '·',
+            (Some(c), _) if self.held_layer == Some(c) => Some('◆'),
+            _ if layer.is_some() => None,
+            (_, None) => Some('·'),
             (_, Some(m)) => (self.mark)(m),
         };
         let label = match layer {
@@ -2394,70 +2433,51 @@ impl ControllerMap<'_> {
                     .replace("Super+", "⌘")
             }),
         };
-        crate::screen::fit(&format!("{mark}{name} {label}"), width.saturating_sub(1)) + " "
+        Cell {
+            mark,
+            text: format!("{name} {label}"),
+        }
     }
     /// v7.7 ticket 160: the controller map's rows: the Akai's shown bank (Pads 5–8 over 1–4,
-    /// then the knobs) and the Xbox's grouped pins. Below 90 columns only the device used last is shown. Labels come from the shown bank and layer.
-    pub fn rows(&self, config: &mappings::Config, width: usize) -> Vec<String> {
-        let mut rows = Vec::new();
-        let both = width >= 90;
-        if both || !self.last_xbox {
-            let bank = if self.bank_b { 'B' } else { 'A' };
-            let pad = |n: usize| -> Option<Control> {
-                let k = n - 1 + if self.bank_b { 8 } else { 0 };
-                match &self.pads {
-                    Some(pads) => pads[k],
-                    None => (self.akai.iter())
-                        .find(|m| m.label == format!("Bank {bank} Pad {n}"))
-                        .map(|m| m.control),
-                }
-            };
-            let cell = width / 4;
-            rows.push(format!("── Akai MPK mini 3 · Bank {bank}"));
-            for line in [[5, 6, 7, 8], [1, 2, 3, 4]] {
-                rows.push(
-                    line.iter()
-                        .map(|&n| self.cell(&format!("Pad {n}"), pad(n), self.akai, &[], cell))
-                        .collect(),
-                );
+    /// then the knobs) and the Xbox's grouped pins. Labels come from the shown bank and layer.
+    pub fn rows(&self, config: &mappings::Config) -> Vec<Row> {
+        let row = |kind, table, cells| Row::columns(kind, table, cells, None);
+        let bank = if self.bank_b { 'B' } else { 'A' };
+        let pad = |n: usize| -> Option<Control> {
+            let k = n - 1 + if self.bank_b { 8 } else { 0 };
+            match &self.pads {
+                Some(pads) => pads[k],
+                None => (self.akai.iter())
+                    .find(|m| m.label == format!("Bank {bank} Pad {n}"))
+                    .map(|m| m.control),
             }
-            let knob = |n: usize| {
-                (self.akai.iter())
-                    .find(|m| m.label.starts_with(&format!("Knob {n}")))
-                    .map(|m| m.control)
-            };
-            rows.push(
-                (1..=8)
-                    .map(|n| self.cell(&format!("K{n}"), knob(n), self.akai, &[], width / 8))
-                    .collect(),
-            );
+        };
+        let title = format!("Akai MPK mini 3 · Bank {bank}");
+        let mut rows = vec![row(Kind::Heading, Table::Akai, vec![title.into()])];
+        for line in [[5, 6, 7, 8], [1, 2, 3, 4]] {
+            let cells = line.map(|n| self.cell(&format!("Pad {n}"), pad(n), self.akai, &[]));
+            rows.push(row(Kind::Plain, Table::Akai, cells.into()));
         }
-        if both || self.last_xbox {
-            let layer = match config
-                .tuning
-                .layers
-                .get(usize::from(self.shown_layer).wrapping_sub(2))
-            {
-                Some(button) => format!("Layer {} ({})", self.shown_layer, layer_label(*button)),
-                None => "Layer 1".into(),
-            };
-            rows.push(format!("── Xbox · {layer}"));
-            for (group, buttons) in XBOX_PIN_GROUPS {
-                let cell = width.saturating_sub(10) / buttons.len();
-                let pins = buttons
-                    .iter()
-                    .map(|&(button, name)| {
-                        self.cell(
-                            name,
-                            Some(Control::button(button)),
-                            self.xbox,
-                            &config.tuning.layers,
-                            cell,
-                        )
-                    })
-                    .collect::<String>();
-                rows.push(crate::screen::fit(group, 10) + &pins);
-            }
+        let knob = |n: usize| {
+            (self.akai.iter())
+                .find(|m| m.label.starts_with(&format!("Knob {n}")))
+                .map(|m| m.control)
+        };
+        let knobs = (1..=8).map(|n| self.cell(&format!("K{n}"), knob(n), self.akai, &[]));
+        rows.push(row(Kind::Plain, Table::Akai, knobs.collect()));
+        let layers = &config.tuning.layers;
+        let layer = match layers.get(usize::from(self.shown_layer).wrapping_sub(2)) {
+            Some(button) => format!("Layer {} ({})", self.shown_layer, layer_label(*button)),
+            None => "Layer 1".into(),
+        };
+        let title = format!("Xbox · {layer}");
+        rows.push(row(Kind::Heading, Table::Xbox, vec![title.into()]));
+        for (group, buttons) in XBOX_PIN_GROUPS {
+            let pins = (buttons.iter()).map(|&(button, name)| {
+                self.cell(name, Some(Control::button(button)), self.xbox, layers)
+            });
+            let cells = std::iter::once(Cell::from(group)).chain(pins).collect();
+            rows.push(row(Kind::Plain, Table::Xbox, cells));
         }
         rows
     }

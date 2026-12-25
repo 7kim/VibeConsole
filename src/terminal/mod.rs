@@ -7,6 +7,7 @@ mod history;
 mod insights;
 mod needs_me;
 mod page_data;
+mod page_rows;
 mod passwords;
 mod practice;
 mod projects;
@@ -1444,7 +1445,7 @@ impl Terminal {
             }
         }
         let (width, height) = screen.live_size(size.0, size.1);
-        live.extend(self.controls().status_lines());
+        live.extend(self.status_lines());
         live.extend(self.toggle_preview(width, height.saturating_sub(live.len())));
         screen.live = live;
         screen
@@ -2791,7 +2792,7 @@ impl Terminal {
                 }
                 continue;
             }
-            let matches = self.pages.find(&query, &self.page_run(0, 80));
+            let matches = self.find_rows(&query);
             at = at.min(matches.len().saturating_sub(1));
             let mut tabs = matches.iter().map(|m| m.1).collect::<Vec<_>>();
             tabs.dedup();
@@ -2909,31 +2910,8 @@ impl Terminal {
         }
         crate::status::state_dir()
     }
-    /// A page's panes as this terminal draws them: entry `selected` (counted over every pane)
-    /// gets `> `, or a double border when it is an agent card.
-    fn tab_panes(&self, tab: usize, width: usize, selected: usize) -> Vec<(String, Vec<Entry>)> {
-        let mut number = 0;
-        (self
-            .pages
-            .rows(tab, width, &self.page_run(tab, width))
-            .into_iter())
-        .map(|(title, rows)| {
-            let entries = rows.into_iter().map(|row| {
-                let (mut lines, chosen) = (row.lines, number == selected);
-                number += 1;
-                if let Some(name) = &row.card {
-                    lines = crate::screen::card(name, &lines, width, chosen && row.open.is_some());
-                } else if row.open.is_some() && lines.len() == 1 {
-                    lines[0].insert_str(0, if chosen { "> " } else { "  " });
-                }
-                (lines, row.open)
-            });
-            (title, entries.collect())
-        })
-        .collect()
-    }
     /// The run as page `tab` shows it.
-    fn page_run(&self, tab: usize, width: usize) -> Run<'_> {
+    fn page_run(&self, tab: usize) -> Run<'_> {
         Run {
             running: self.modes.wanted_run(),
             start_flow: self.dictation.start_enabled(),
@@ -2944,7 +2922,7 @@ impl Terminal {
             lights: &self.lights,
             now: Instant::now(),
             live: match tab {
-                0 => self.live(width),
+                0 => self.live(),
                 _ => Live::default(),
             },
         }
@@ -21125,7 +21103,6 @@ fn daemon_in(ui: &mut Terminal, path: &Path, current: Vec<Mapping>) -> Result<()
             ui.notice,
             ui.error,
         ) + &ui
-            .controls()
             .status_lines()
             .iter()
             .map(|line| format!(" | {line}"))

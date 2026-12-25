@@ -2,7 +2,8 @@
 //! terminal, no controller and no login.
 
 use std::time::Instant;
-use vibeconsole_core::mappings::{Agent, Config, Profile};
+use vibeconsole_core::Control;
+use vibeconsole_core::mappings::{Agent, Config, Mapping, Profile};
 use vibeconsole_core::session::agents::Agents;
 use vibeconsole_core::session::lights::Lights;
 use vibeconsole_core::session::pages::*;
@@ -39,7 +40,24 @@ fn session() -> (Pages, Agents, Lights) {
     (pages, agents, lights)
 }
 
-/// Every page's rows as (page, first line, what Enter does).
+/// What a row says, every cell and line of it but the last hour: a chart, where a space is a
+/// time nothing was seen.
+fn said(row: &Row) -> Vec<String> {
+    let cells =
+        (row.cells.iter()).flat_map(|(_, cells)| cells.iter().take(7).map(|c| c.text.clone()));
+    let card = row.card.iter().flat_map(|card| {
+        let card = card.clone();
+        [card.name, card.state, card.place]
+            .into_iter()
+            .chain([card.context, card.numbers])
+            .chain(card.said)
+    });
+    (row.lines.iter().cloned())
+        .chain(cells)
+        .chain(card)
+        .collect()
+}
+/// Every page's rows as (page, the start of what it says, what Enter does).
 fn list(
     pages: &Pages,
     agents: &Agents,
@@ -56,9 +74,9 @@ fn list(
     };
     (TABS.iter().enumerate())
         .flat_map(|(tab, (page, _))| {
-            let rows = pages.rows(tab, 120, &run);
+            let rows = pages.rows(tab, &run);
             (rows.into_iter().flat_map(|(_, rows)| rows))
-                .map(|row| (*page, row.lines[0].clone(), row.open))
+                .map(|row| (*page, said(&row)[0].clone(), row.open))
         })
         .collect()
 }
@@ -69,14 +87,14 @@ fn every_page_lists_its_rows_without_a_terminal() {
     let rows = list(&pages, &agents, &lights);
     let opens = |page: &str, start: &str| {
         (rows.iter())
-            .find(|(p, line, _)| *p == page && line.trim_start().starts_with(start))
+            .find(|(p, line, _)| *p == page && line.starts_with(start))
             .unwrap_or_else(|| panic!("{page} has no row {start:?}: {rows:#?}"))
             .2
     };
     assert_eq!(opens("1 Live", "▶ Resume"), Some(Open::Command(1)));
     // The agent that asks is first and can be gone to; a session found outside can't.
-    assert_eq!(opens("1 Live", "● claude"), Some(Open::Agent(0)));
-    assert_eq!(opens("1 Live", "● app"), None);
+    assert_eq!(opens("1 Live", "claude"), Some(Open::Agent(0)));
+    assert_eq!(opens("1 Live", "app"), None);
     assert_eq!(opens("2 Mappings", "/configure"), Some(Open::Command(0)));
     assert_eq!(
         opens("3 Agents", "claude · tmux"),
@@ -103,6 +121,76 @@ fn every_page_lists_its_rows_without_a_terminal() {
         opens("0 AI", "Ask Claude Code about my setup"),
         Some(Open::Command(ASK_ABOUT))
     );
+}
+
+/// v9 ticket 150: a shell adds the indents, heading lines and columns; none is in the text.
+#[test]
+fn no_row_carries_a_terminals_drawing() {
+    let (mut pages, agents, lights) = session();
+    let config = pages.view.clone().unwrap();
+    let mut pad = Mapping::new(Control::note(10, 36).unwrap(), "a", "tap").unwrap();
+    pad.label = "Bank A Pad 1".into();
+    let map = ControllerMap {
+        akai: &[pad],
+        pads: None,
+        xbox: &[],
+        bank_b: false,
+        shown_layer: 1,
+        held_layer: None,
+        last_xbox: false,
+        mark: &|_| Some('●'),
+    }
+    .rows(&config);
+    let run = Run {
+        running: false,
+        start_flow: false,
+        skills: 3,
+        agents: &agents,
+        lights: &lights,
+        now: Instant::now(),
+        live: Live {
+            pads: vec![
+                ("Pad 1 · Copy · done".into(), true),
+                ("Pad 2 · Paste · done".into(), false),
+            ],
+            toggles: vec![("Pad 3".into(), "Shift".into(), true)],
+            map,
+            ..Live::default()
+        },
+    };
+    let mut kinds = Vec::new();
+    for (focus, cards) in [(false, false), (false, true), (true, false)] {
+        (pages.focus, pages.agent_cards) = (focus, cards);
+        for (tab, (page, _)) in TABS.iter().enumerate() {
+            for row in (pages.rows(tab, &run).into_iter()).flat_map(|(_, rows)| rows) {
+                for text in said(&row) {
+                    assert!(!text.starts_with(' '), "{page}: {text:?}");
+                    assert!(
+                        !text.contains("──") && !text.contains("━━"),
+                        "{page}: {text:?}"
+                    );
+                }
+                kinds.push((row.kind, said(&row)[0].clone(), row.cells));
+            }
+        }
+    }
+    // A field tells what each row is.
+    let kind = |start: &str| {
+        let found = kinds.iter().find(|(_, text, _)| text.starts_with(start));
+        found.unwrap_or_else(|| panic!("no {start:?}")).0
+    };
+    assert_eq!(kind("Assign"), Kind::Heading);
+    assert_eq!(kind("/configure"), Kind::Plain);
+    assert_eq!(kind("Start over"), Kind::Danger);
+    assert_eq!(kind("app"), Kind::Unavailable, "a session found outside");
+    assert_eq!(kind("Pad 1 · Copy"), Kind::Pressed);
+    // The map's cells: the mapped pad has its mark beside its text, not in it.
+    let pads = kinds
+        .iter()
+        .find(|(_, text, _)| text.starts_with("Pad 1 A"));
+    let (table, cells) = pads.unwrap().2.as_ref().unwrap();
+    assert_eq!((*table, cells.len()), (Table::Akai, 4));
+    assert_eq!((cells[0].mark, cells[1].mark), (Some('●'), Some('·')));
 }
 
 #[test]

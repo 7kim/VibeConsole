@@ -8004,6 +8004,13 @@ fn agent_waits_sort_and_focus_lists_only_who_needs_you() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The controller map as drawn.
+fn map_rows(ui: &Terminal, config: &mappings::Config, width: usize) -> Vec<String> {
+    (ui.controls().map_rows(config, &ui.pages).iter())
+        .filter(|row| page_rows::fits(row, width, ui.last_xbox))
+        .flat_map(|row| page_rows::draw(row, width, false))
+        .collect()
+}
 /// v7.7 ticket 160: the controller map: the Akai's first row is Pads 5–8 with the
 /// fixture's labels per bank, the pressed pad is marked ◆, unmapped cells ·; the Xbox
 /// pins stay in the same groups on every layer; the header's
@@ -8028,7 +8035,7 @@ fn controller_map_labels_marks_places_and_profile_chip() {
     mappings::save_config(&path, &config).unwrap();
     ui.run_mappings = ui.context_mappings(&config.mappings);
     ui.read_view(Some(config.clone()));
-    let rows = ui.controls().map_rows(&config, &ui.pages, 120);
+    let rows = map_rows(&ui, &config, 120);
     assert_eq!(rows[0], "── Akai MPK mini 3 · Bank A");
     assert!(
         rows[1].starts_with(" Pad 5 Toggle default output"),
@@ -8040,16 +8047,16 @@ fn controller_map_labels_marks_places_and_profile_chip() {
         "{rows:?}"
     );
     ui.pressed = Some((mute, Instant::now()));
-    assert!(ui.controls().map_rows(&config, &ui.pages, 120)[1].starts_with("◆Pad 5"));
+    assert!(map_rows(&ui, &config, 120)[1].starts_with("◆Pad 5"));
     ui.pages.map_bank_b = true;
-    let bank_b = ui.controls().map_rows(&config, &ui.pages, 120);
+    let bank_b = map_rows(&ui, &config, 120);
     assert!(
         bank_b[2].starts_with(" Pad 1 Down"),
         "Bank B's labels: {}",
         bank_b[2]
     );
     let xbox = |ui: &Terminal| {
-        let rows = ui.controls().map_rows(&config, &ui.pages, 120);
+        let rows = map_rows(ui, &config, 120);
         let at = rows.iter().position(|r| r.starts_with("── Xbox")).unwrap();
         rows[at + 1..].to_vec()
     };
@@ -8097,7 +8104,7 @@ fn controller_map_names_a_layer_buttons_layer() {
     ui.read_view(Some(config.clone()));
     for layer in 1..=3 {
         ui.pages.map_layer = layer;
-        let rows = ui.controls().map_rows(&config, &ui.pages, 120);
+        let rows = map_rows(&ui, &config, 120);
         let grid = &rows[rows.iter().position(|r| r.starts_with("── Xbox")).unwrap()..];
         let cell = |name: &str| {
             let row = grid
@@ -10801,16 +10808,14 @@ fn find_by_label_and_old_name_and_what_moved_once() {
     );
     assert_eq!(ui.tab, 6, "Enter went to 7 Xbox");
     // Ticket 153: the old login switch's name finds Start at login.
-    let login = ui
-        .pages
-        .find("when this session closes", &ui.page_run(0, 80));
+    let login = ui.find_rows("when this session closes");
     assert_eq!(login.len(), 1);
     assert_eq!(
         login[0].0,
         "Start the service when this session closes → 8 System"
     );
     // v7.8 ticket 74: the old Settings › App profiles is the 6 Apps & profiles tab.
-    let profiles = ui.pages.find("app profiles", &ui.page_run(0, 80));
+    let profiles = ui.find_rows("app profiles");
     assert!(
         profiles.iter().any(|(label, tab, _)| label
             == "Settings › App profiles → 6 Apps & profiles"
@@ -20306,7 +20311,7 @@ fn xbox_status_lines_show_and_follow_the_layer() {
     let mut ui = Terminal::open_mode(&path, true).unwrap();
     ui.actions = crate::actions::Dispatcher::with(|_, _, _| Ok("started".into()));
     ui.refresh_xbox_status();
-    let lines = ui.controls().status_lines();
+    let lines = ui.status_lines();
     assert_eq!(lines.len(), 1, "layer 1 only: {lines:?}");
     // v7.7 ticket 151: control, what it does and the state, in plain words.
     assert!(
@@ -20315,15 +20320,18 @@ fn xbox_status_lines_show_and_follow_the_layer() {
     );
     ui.act(x, true).unwrap();
     assert_eq!(
-        ui.controls().status_lines(),
+        ui.status_lines(),
         ["◆ Xbox X · Run `build` in /tmp (tmux window w) · sent  ← pressed"],
         "the pressed line is lit"
     );
+    let live = (ui.tab_panes(0, 120, usize::MAX).into_iter())
+        .flat_map(|(_, rows)| rows.into_iter().flat_map(|(lines, _)| lines));
+    assert!(live.into_iter().any(|line| line == ui.status_lines()[0]));
     ui.pressed = ui
         .pressed
         .map(|(c, at)| (c, at - Duration::from_millis(1100)));
     assert!(
-        ui.controls().status_lines()[0].starts_with("  Xbox X"),
+        ui.status_lines()[0].starts_with("  Xbox X"),
         "after a second it isn't"
     );
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -20337,11 +20345,11 @@ fn xbox_status_lines_show_and_follow_the_layer() {
     }
     assert_eq!(ui.phases[&x], Phase::Done);
     ui.set_layer(2).unwrap(); // LB held
-    let lines = ui.controls().status_lines();
+    let lines = ui.status_lines();
     assert_eq!(lines.len(), 1, "layer 2 only: {lines:?}");
     assert!(lines[0].starts_with("  Xbox B · "), "{lines:?}");
     ui.set_layer(1).unwrap();
-    assert!(ui.controls().status_lines()[0].starts_with("  Xbox X · "));
+    assert!(ui.status_lines()[0].starts_with("  Xbox X · "));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -22130,7 +22138,7 @@ fn status_feedback_follows_sent_running_stopped_and_failed() {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(ui.phases[&on], if ok { Phase::Done } else { Phase::Failed });
-        let lines = ui.controls().status_lines();
+        let lines = ui.status_lines();
         assert_eq!(lines.len(), 1);
         assert!(
             lines[0].contains(if ok { "" } else { "failed" }),
@@ -22173,7 +22181,7 @@ fn a_layer_change_shows_checking_then_its_own_actions_state() {
         }
     });
     let row = |ui: &Terminal| {
-        let lines = ui.controls().status_lines();
+        let lines = ui.status_lines();
         assert_eq!(lines.len(), 1, "{lines:?}");
         lines[0].clone()
     };
@@ -34867,7 +34875,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 21831;
+    const TERMINAL_LINES: usize = 21808;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`. v9 ticket 21 counts T3 too, ticket 22 Rex
     /// (six more: starting, state, going to it, a knob's line, the default, its rows).

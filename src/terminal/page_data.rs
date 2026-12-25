@@ -106,8 +106,8 @@ impl Terminal {
         self.controls().name(control)
     }
     /// 1 Live's rows; what only a terminal knows is whether its own window is focused.
-    pub(super) fn live(&self, width: usize) -> Live {
+    pub(super) fn live(&self) -> Live {
         let unknown = (self.original.is_some() || self.scripted()) && self.own_focus.is_none();
-        self.controls().live(&self.pages, width, unknown)
+        self.controls().live(&self.pages, unknown)
     }
 }

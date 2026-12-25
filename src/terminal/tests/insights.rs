@@ -244,6 +244,12 @@ fn insights_lists_every_shortcut_and_prompt_for_every_range() {
         } else {
             assert_eq!(of("prompt"), [format!("review · {n}")]);
         }
+        // v9 ticket 150: the terminal lays the families' cells out in columns.
+        let drawn = (ui.tab_panes(8, 100, usize::MAX).into_iter())
+            .flat_map(|(_, rows)| rows.into_iter().flat_map(|(lines, _)| lines))
+            .collect::<Vec<_>>();
+        let family = format!("  shortcut        █████      50% · {n}");
+        assert!(drawn.contains(&family), "no {family:?} in {drawn:#?}");
         ui.open_insights(None).unwrap();
     }
     assert_eq!(ui.pages.insights_range, start, "back at the first range");

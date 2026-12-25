@@ -1,6 +1,6 @@
 //! The controls as 1 Live shows them: the status pads, the toggles and the controller map.
 
-use super::pages::{ControllerMap, Live, Pages, layer_label};
+use super::pages::{ControllerMap, Live, Pages, Row, layer_label};
 use crate::Control;
 use crate::keyboard::Keyboard;
 use crate::mappings::{self, Mapping};
@@ -83,8 +83,8 @@ impl Controls<'_> {
             .map(|(_, sample)| sample)
     }
     /// v7.7 ticket 151: `<control> · <what it does> · <state>` per status pad, in plain
-    /// words; the one pressed in the last second starts `◆ ` and ends `← pressed`.
-    pub fn status_lines(&self) -> Vec<String> {
+    /// words, and whether it was pressed in the last second.
+    pub fn status_lines(&self) -> Vec<(String, bool)> {
         self.status_mappings()
             .map(|m| {
                 let word = status_word(self.phases.get(&m.control).copied(), self.sample(m));
@@ -92,11 +92,7 @@ impl Controls<'_> {
                 let lit = self.pressed.is_some_and(|(control, at)| {
                     control == m.control && self.now.duration_since(at) < Duration::from_secs(1)
                 });
-                if lit {
-                    format!("◆ {line}  ← pressed")
-                } else {
-                    format!("  {line}")
-                }
+                (line, lit)
             })
             .collect()
     }
@@ -114,18 +110,18 @@ impl Controls<'_> {
         mappings::overlay(&layer, profile, context)
     }
     /// The controller map's rows, as pressed, running and switched on now.
-    pub fn map_rows(&self, config: &mappings::Config, pages: &Pages, width: usize) -> Vec<String> {
+    pub fn map_rows(&self, config: &mappings::Config, pages: &Pages) -> Vec<Row> {
         let mark = |m: &Mapping| {
             if self.pressed.is_some_and(|(control, at)| {
                 control == m.control && self.now.duration_since(at) < Duration::from_secs(1)
             }) {
-                '◆'
+                Some('◆')
             } else if matches!(self.sample(m), Some(Ok(Some(true)))) {
-                '▶'
+                Some('▶')
             } else if m.behavior == mappings::Behavior::Toggle && self.on(m) {
-                '●'
+                Some('●')
             } else {
-                ' '
+                None
             }
         };
         ControllerMap {
@@ -140,10 +136,10 @@ impl Controls<'_> {
             last_xbox: self.last_xbox,
             mark: &mark,
         }
-        .rows(config, width)
+        .rows(config)
     }
     /// What 1 Live shows of them. `focus_unknown`: only a terminal can tell.
-    pub fn live(&self, pages: &Pages, width: usize, focus_unknown: bool) -> Live {
+    pub fn live(&self, pages: &Pages, focus_unknown: bool) -> Live {
         let toggles = (self.akai.iter())
             .filter(|m| m.behavior == mappings::Behavior::Toggle)
             .map(|m| {
@@ -154,7 +150,7 @@ impl Controls<'_> {
             pads: self.status_lines(),
             toggles: toggles.collect(),
             map: (pages.view.as_ref())
-                .map(|config| self.map_rows(config, pages, width))
+                .map(|config| self.map_rows(config, pages))
                 .unwrap_or_default(),
             // v7.9 ticket 60: the layer in use, from the session's own held layer button.
             layer: match self.held_layer {
