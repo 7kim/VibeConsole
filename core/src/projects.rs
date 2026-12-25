@@ -396,6 +396,17 @@ pub fn values(path: &Path, config: &Config, word: &str) -> Result<[(&'static str
     Ok([(WORDS[0], project.name.clone()), (WORDS[1], folder)])
 }
 
+/// [`values`] without a word the user has a variable of: that one stays theirs.
+pub fn values_beside_own(
+    path: &Path,
+    config: &Config,
+    word: &str,
+) -> Result<Vec<(&'static str, String)>> {
+    let mut values = values(path, config, word)?.to_vec();
+    values.retain(|(name, _)| !config.vars.iter().any(|(own, _)| own == name));
+    Ok(values)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

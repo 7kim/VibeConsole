@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod app_server;
 pub mod button_devices;
+pub mod chat_apps;
 pub mod codex_probe;
 pub mod config;
 pub mod context;

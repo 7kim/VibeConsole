@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub use crate::chat_apps::ChatApp;
 pub use crate::system::desktop::*;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -280,6 +281,15 @@ pub enum Action {
     HerdrFocus(String),
     /// v9 ticket 20: one of [`crate::herdr::WINDOW`]'s words, sent to herdr's open window.
     HerdrWindow(String),
+    /// v9 ticket 23: a new session in the Codex or Claude app, by its link, with the saved prompt
+    /// `file` filled in and working in `dir`. The user sends it.
+    NewChat {
+        app: ChatApp,
+        file: String,
+        dir: String,
+    },
+    /// v9 ticket 23: the Codex app at the chat with this ID.
+    CodexChat(String),
     /// v9 ticket 21: Go to a T3 Code agent's own thread; run by Live, never saved.
     T3Thread(String),
     /// v9 ticket 22: Go to an agent in Rex, in a terminal; run by Live, never saved.
@@ -914,7 +924,9 @@ impl Action {
     /// Saved prompt files this action sends, including choice zones and sequence steps.
     pub fn prompt_files(&self) -> Vec<&str> {
         match self {
-            Self::Prompt { file, .. } | Self::PromptOwn { file, .. } => vec![file],
+            Self::Prompt { file, .. }
+            | Self::PromptOwn { file, .. }
+            | Self::NewChat { file, .. } => vec![file],
             Self::Choice(choices) | Self::PromptSequence(choices) => {
                 choices.iter().flat_map(Self::prompt_files).collect()
             }
@@ -931,7 +943,9 @@ impl Action {
     /// The names [`Self::prompt_files`] lists, to rename them (v9 ticket 10).
     pub(crate) fn prompt_files_mut(&mut self) -> Vec<&mut String> {
         match self {
-            Self::Prompt { file, .. } | Self::PromptOwn { file, .. } => vec![file],
+            Self::Prompt { file, .. }
+            | Self::PromptOwn { file, .. }
+            | Self::NewChat { file, .. } => vec![file],
             Self::Choice(choices) | Self::PromptSequence(choices) => {
                 (choices.iter_mut().flat_map(Self::prompt_files_mut)).collect()
             }
@@ -1038,9 +1052,11 @@ impl Action {
         }
     }
     /// (command line, directory) of each tmux command this action runs, sequence steps included.
+    /// An app's new session has a directory and no line.
     pub fn commands(&self) -> Vec<(&str, &str)> {
         match self {
             Self::Command { line, dir, .. } => vec![(line, dir)],
+            Self::NewChat { dir, .. } => vec![("", dir)],
             Self::Sequence(steps) | Self::PressSequence(steps) => steps
                 .iter()
                 .flat_map(|step| match step {
@@ -1155,6 +1171,19 @@ impl Action {
                     || line.chars().any(char::is_control) =>
             {
                 Err("command must be one nonempty line without control characters, run in an absolute directory without ':'".into())
+            }
+            Self::NewChat { file, dir, .. } => {
+                if !crate::mappings::simple_name(file) {
+                    return Err("prompt file must be a simple name".into());
+                }
+                crate::mappings::directory_syntax(dir)?;
+                match Path::new(dir).is_absolute() || dir.starts_with("${") {
+                    true => Ok(()),
+                    false => Err("the session's folder must be an absolute path".into()),
+                }
+            }
+            Self::CodexChat(id) if !crate::chat_apps::valid_chat(id) => {
+                Err("a Codex chat is its ID, as in codex://threads/<ID>".into())
             }
             Self::PromptSequence(steps)
                 if steps.is_empty()
@@ -1324,6 +1353,8 @@ impl Action {
             ),
             Self::HerdrFocus(name) => format!("herdr-focus:{name}"),
             Self::HerdrWindow(word) => format!("herdr:{word}"),
+            Self::NewChat { app, file, dir } => format!("new-chat:{}:{file}:{dir}", app.word()),
+            Self::CodexChat(id) => format!("codex-chat:{id}"),
             Self::T3Thread(name) => format!("t3-thread:{name}"),
             Self::RexAttach(name) => format!("rex-attach:{name}"),
             Self::TmuxJump(window) => format!("tmux-jump:{window}"),
@@ -1583,6 +1614,24 @@ impl Action {
                 Self::HerdrFocus(value["herdr-focus:".len()..].into())
             }
             _ if value.starts_with("herdr:") => Self::HerdrWindow(value["herdr:".len()..].into()),
+            _ if value.starts_with("new-chat:") => {
+                let mut fields = value.splitn(4, ':').skip(1);
+                let (Some(app), Some(file), Some(dir)) = (
+                    fields.next().and_then(ChatApp::parse),
+                    fields.next(),
+                    fields.next(),
+                ) else {
+                    return Err("invalid new session in an app".into());
+                };
+                Self::NewChat {
+                    app,
+                    file: file.into(),
+                    dir: dir.into(),
+                }
+            }
+            _ if value.starts_with("codex-chat:") => {
+                Self::CodexChat(value["codex-chat:".len()..].into())
+            }
             _ if value.starts_with("tmux-jump:") => {
                 Self::TmuxJump(value["tmux-jump:".len()..].into())
             }
@@ -1739,6 +1788,10 @@ impl Action {
             Self::HerdrWindow(word) => (crate::herdr::WINDOW.iter())
                 .find(|(w, ..)| w == word)
                 .map_or_else(|| "herdr".into(), |(_, name, _)| format!("herdr: {name}")),
+            Self::NewChat { app, file, dir } => {
+                format!("{}: new session with prompt {file} in {dir}", app.name())
+            }
+            Self::CodexChat(id) => format!("Codex app: go back to chat {id}"),
             Self::T3Thread(name) => format!("T3 Code: open {name}'s thread"),
             Self::RexAttach(name) => format!("Rex: open {name} in a terminal"),
             Self::TmuxJump(window) => format!("tmux: go to agent {window}"),
@@ -1787,7 +1840,11 @@ impl std::fmt::Debug for DispatchFailure {
 
 impl std::error::Error for DispatchFailure {}
 
-fn dispatch(command: Command, args: &[String], cancelled: &impl Fn() -> bool) -> Result<String> {
+pub(crate) fn dispatch(
+    command: Command,
+    args: &[String],
+    cancelled: &impl Fn() -> bool,
+) -> Result<String> {
     let data = dispatch_bytes(command, args, cancelled, 65536, DISPATCH_LIMIT)?;
     Ok(String::from_utf8_lossy(&data).trim().to_string())
 }
@@ -2975,15 +3032,13 @@ fn startup_env(config: &crate::mappings::Config) -> Vec<String> {
 /// v9 ticket 17: `${PROJECT}` and `${PROJECT_DIR}` are the current project's, for the shell too;
 /// with none, a command using either is refused before anything runs.
 fn run_command(window: &str, dir: &str, line: &str) -> Result<String> {
-    use crate::projects::{fill, values, word_in_command};
+    use crate::projects::{fill, values_beside_own, word_in_command};
     let path = crate::mappings::config_path()?;
     let mut config = crate::mappings::read_config(&path)?;
     let mut dir = dir.to_owned();
     let mut project = String::new();
     if let Some(word) = word_in_command(line, &config).or_else(|| word_in_command(&dir, &config)) {
-        let mut values = values(&path, &config, word)?.to_vec();
-        // The user's own variable of that name stays theirs.
-        values.retain(|(name, _)| !config.vars.iter().any(|(own, _)| own == name));
+        let values = values_beside_own(&path, &config, word)?;
         dir = fill(&dir, &values);
         let name = crate::projects::current(&path, &config).map(|p| &p.name);
         project = name.map_or(String::new(), |name| format!(" · project {name}"));
@@ -3420,6 +3475,39 @@ fn send_prompt(
         send_prompt_at(path, file, agent_name, enter, cancelled)
     })
     .map(|(done, _, project)| done + &project)
+}
+
+/// v9 ticket 23: `link` opened by `app`, which is named when it isn't installed.
+fn open_in(app: ChatApp, link: &str, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    if !opens_links(app.word(), &cancelled)? {
+        return Err(app.missing().into());
+    }
+    open_link(link, &cancelled).map_err(|e| format!("open the {}: {e}", app.name()).into())
+}
+/// v9 ticket 23: a new session in `app` with the prompt filled in, for the user to send.
+fn new_chat(app: ChatApp, file: &str, dir: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
+    use crate::projects::{fill, values_beside_own, word_in_command};
+    if !crate::mappings::simple_name(file) {
+        return Err("invalid prompt file".into());
+    }
+    let path = crate::mappings::config_path()?;
+    let config = crate::mappings::read_config(&path)?;
+    let dir = match word_in_command(dir, &config) {
+        Some(word) => fill(dir, &values_beside_own(&path, &config, word)?),
+        None => dir.to_owned(),
+    };
+    let dir = crate::mappings::absolute_directory(&dir, &config)?;
+    if !Path::new(&dir).is_dir() {
+        return Err(format!("folder {dir} is missing; nothing was opened").into());
+    }
+    let ((), _, project) = with_pasted(&prompts_dir()?.join(file), cancelled, |path| {
+        let text = hosted_text(std::str::from_utf8(&read_prompt(path)?)?, true)?;
+        open_in(app, &app.new_session(&text, &dir)?, cancelled)
+    })?;
+    Ok(format!(
+        "Asked the {} for a new session in {dir} with prompt {file}; press send there{project}",
+        app.name()
+    ))
 }
 
 /// Sends a sequence step's own text (v7 ticket 81) like a saved prompt, from a file of its
@@ -4495,6 +4583,16 @@ fn perform(
         Action::T3Thread(name) => crate::t3::go_to(name, cancelled),
         Action::RexAttach(name) => crate::rex::go_to(name, cancelled),
         Action::HerdrWindow(word) => crate::herdr::window(word, cancelled),
+        Action::NewChat { app, file, dir } => new_chat(*app, file, dir, cancelled),
+        Action::CodexChat(id) => {
+            open_in(
+                ChatApp::Codex,
+                &crate::chat_apps::codex_chat_link(id),
+                cancelled,
+            )?;
+            // Never claimed as seen: the app doesn't say what it shows.
+            Ok("Asked the Codex app to open the chat".into())
+        }
         Action::HerdrFocus(name) if crate::herdr::core() => crate::herdr::go_to(name, cancelled),
         Action::HerdrFocus(name) => {
             command(
@@ -4620,7 +4718,7 @@ pub const UPDATES: [(&str, &str); 2] = [
 /// v7 ticket 141: every action as it is saved, with one example and what it does, for
 /// `vibeconsole describe` and the VibeConsole skills. `<US>` stands for the unit separator
 /// that joins steps. A test parses every example and checks the skills list each family.
-pub const ACTION_FORMS: [(&str, &str); 34] = [
+pub const ACTION_FORMS: [(&str, &str); 36] = [
     (
         "shortcut",
         "Press the keys in the keys field (a pad's default)",
@@ -4720,6 +4818,14 @@ pub const ACTION_FORMS: [(&str, &str); 34] = [
         "Show the next agent in herdr's open window (also `agent.prev`, `tab.new` and `sidebar`)",
     ),
     (
+        "new-chat:codex:review:${PROJECT_DIR}",
+        "Open a new session in the Codex app (or `claude`: the Claude app) with a saved prompt filled in, in a folder (here the current project's); the user presses send",
+    ),
+    (
+        "codex-chat:0199a213-81c0-7800-8aa1-bbab2a035a53",
+        "Open a chat of the Codex app again, by its ID",
+    ),
+    (
         "tmux-jump:claude",
         "Bring a tmux agent's window to the front",
     ),
@@ -4784,6 +4890,8 @@ impl Action {
             Self::PromptOwn { .. } => "prompt-own",
             Self::HerdrFocus(_) => "herdr-focus",
             Self::HerdrWindow(_) => "herdr",
+            Self::NewChat { .. } => "new-chat",
+            Self::CodexChat(_) => "codex-chat",
             Self::T3Thread(_) => "t3-thread",
             Self::RexAttach(_) => "rex-attach",
             Self::TmuxJump(_) => "tmux-jump",
@@ -7279,6 +7387,89 @@ mod tests {
         (root, stand_in)
     }
 
+    /// v9 ticket 23: fired as a pad fires them, through a stand-in `gio` that knows only Codex's
+    /// links: the link is one argument, and an app that isn't there is named and opens nothing.
+    #[test]
+    fn an_apps_new_session_opens_by_its_link_and_a_missing_app_is_named() {
+        let (root, _stand_in) = stand_in_desktop("chat-apps");
+        let r = root.display();
+        fs::write(
+            root.join("bin/gio"),
+            format!(
+                "[ -e '{r}/broken' ] && echo 'no session' >&2 && exit 3; \
+                 case \"$*\" in 'mime x-scheme-handler/codex') echo 'Default: chatgpt.desktop';; \
+                 mime*) echo 'No default applications';; *) printf '%s\\n' \"$#\" \"$@\" >> '{r}/opened';; esac"
+            ),
+        )
+        .unwrap();
+        let config = crate::mappings::Config {
+            vars: ["WORK", "PROJECT_DIR"]
+                .map(|name| (name.into(), root.to_str().unwrap().into()))
+                .into(),
+            ..crate::mappings::Config::default()
+        };
+        crate::mappings::save_config(&crate::mappings::config_path().unwrap(), &config).unwrap();
+        let prompts = prompts_dir().unwrap();
+        fs::create_dir_all(&prompts).unwrap();
+        fs::write(
+            prompts.join("review"),
+            "Look at \"${SELECTION}\"\n& fix it\n",
+        )
+        .unwrap();
+        fs::write(root.join("primary"), "a=b").unwrap();
+        let fire = |saved: &str| {
+            let action = Action::parse(saved).unwrap();
+            action.validate().unwrap();
+            assert_eq!(action.encode(), saved);
+            perform(&action, None, &|| false, &|_| panic!("no key is pressed"))
+        };
+        let said = fire("new-chat:codex:review:${WORK}").unwrap();
+        assert!(said.contains("press send there"), "{said}");
+        let opened = || fs::read_to_string(root.join("opened")).unwrap_or_default();
+        let link = format!(
+            "codex://new?prompt=Look%20at%20%22a%3Db%22%0A%26%20fix%20it&path={}",
+            r.to_string().replace('/', "%2F")
+        );
+        assert_eq!(opened(), format!("2\nopen\n{link}\n"));
+
+        let id = "0199a213-81c0-7800-8aa1-bbab2a035a53";
+        fs::remove_file(root.join("opened")).unwrap();
+        fire(&format!("codex-chat:{id}")).unwrap();
+        assert_eq!(opened(), format!("2\nopen\ncodex://threads/{id}\n"));
+
+        fs::remove_file(root.join("opened")).unwrap();
+        for (saved, why) in [
+            ("new-chat:claude:review:${WORK}", "not for Fedora"),
+            ("new-chat:codex:gone:${WORK}", "prompt"),
+            ("new-chat:codex:review:/no/such/folder", "/no/such/folder"),
+        ] {
+            let error = fire(saved).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+        }
+        assert_eq!(opened(), "");
+        // An app that can't be looked up isn't called missing.
+        fs::write(root.join("broken"), "").unwrap();
+        let error = fire(&format!("codex-chat:{id}")).unwrap_err().to_string();
+        assert!(error.contains("no session"), "{error}");
+        assert!(!error.contains("isn't installed"), "{error}");
+        fs::remove_file(root.join("broken")).unwrap();
+        // The user's own variable of a project word's name, from an older config, stays theirs.
+        fire("new-chat:codex:review:${PROJECT_DIR}").unwrap();
+        assert!(opened().contains(&format!("{link}\n")), "{}", opened());
+        for bad in [
+            "new-chat:codex:../x:/w",
+            "new-chat:codex:review:w",
+            "codex-chat:new",
+        ] {
+            assert!(
+                Action::parse(bad).and_then(|a| a.validate()).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(Action::parse("new-chat:other:review:/w").is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
     /// v7.9 ticket 255: each of the four prompt kinds (a saved prompt or a step's own text, to
     /// an agent or the focused window) is fired as a pad fires it, through stand-in `wl-paste`,
     /// `wl-copy`, `tmux` and `systemd-run`: `${SELECTION}` and `${CLIPBOARD}` are filled in
@@ -8219,7 +8410,7 @@ mod forms_tests {
             assert_eq!(action.encode(), saved, "{example}");
             families.insert(action.family());
         }
-        assert_eq!(families.len(), 32, "{families:?}");
+        assert_eq!(families.len(), 34, "{families:?}");
     }
 }
 

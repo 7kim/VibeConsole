@@ -84,7 +84,8 @@ pub const LIGHTS_VERSION: u64 = 6;
 /// prompt was written for; older files have none. It may hold `project:<name>`,
 /// `needs-me:project`, `handoff:<name>` and `@project` as an agent.
 /// v27 (v9 ticket 20) may hold `herdr:<command>`; older files have none.
-pub const MAPPINGS_VERSION: u64 = 27;
+/// v28 (v9 ticket 23) may hold `new-chat:` and `codex-chat:`; older files have none.
+pub const MAPPINGS_VERSION: u64 = 28;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -2789,7 +2790,7 @@ mod tests {
         config.mappings.push(row);
         mappings::save_config(&path, &config).unwrap();
         let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(saved["version"], 27);
+        assert_eq!(saved["version"], MAPPINGS_VERSION);
         super::forget(&file);
         assert_eq!(mappings::load_config(&path).unwrap(), config);
         assert!(
@@ -2797,6 +2798,44 @@ mod tests {
                 .and_then(|a| a.validate())
                 .is_err()
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mappings_json_v28_has_the_apps_sessions_and_v27_loads_unchanged() {
+        let dir = folder("chat-apps");
+        let path = dir.join("mappings.tsv");
+        let mut config = changed();
+        mappings::save_config(&path, &config).unwrap();
+        let file = dir.join("mappings.json");
+        let mut v27: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        v27["version"] = 27.into();
+        fs::write(&file, serde_json::to_string_pretty(&v27).unwrap()).unwrap();
+        super::forget(&file);
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+
+        let new = |note, saved: &str| {
+            let pad = crate::Control::from_note(10, note).unwrap();
+            let action = crate::actions::Action::parse(saved).unwrap();
+            mappings::Mapping::new_action(pad, mappings::Input::Pad, action).unwrap()
+        };
+        let session = "new-chat:claude:review:${PROJECT_DIR}/a:b";
+        let chat = "codex-chat:0199a213-81c0-7800-8aa1-bbab2a035a53";
+        config.mappings.extend([new(36, session), new(37, chat)]);
+        mappings::save_config(&path, &config).unwrap();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["version"], 28);
+        super::forget(&file);
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+
+        // A folder of an unknown variable is refused, and the saved file stays.
+        let before = fs::read(&file).unwrap();
+        config
+            .mappings
+            .push(new(38, "new-chat:codex:review:${NOWHERE}"));
+        let error = mappings::save_config(&path, &config).unwrap_err();
+        assert!(error.to_string().contains("NOWHERE"), "{error}");
+        assert_eq!(fs::read(&file).unwrap(), before);
         fs::remove_dir_all(dir).unwrap();
     }
 

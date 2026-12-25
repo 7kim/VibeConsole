@@ -70,7 +70,7 @@ def main():
         code, said = command("check")
         assert code == 0, said
         for line in ("devices.json: version 14; the next save makes it version 15",
-                     "mappings.json: version 24; the next save makes it version 27",
+                     "mappings.json: version 24; the next save makes it version 28",
                      "each agent's own folder becomes a project", "each light folder becomes a project",
                      "3 assignments move under Program 1", "Warning: Program 1: Bank A Pad 1 and Bank A Pad 3"):
             assert line in said, (line, said)
@@ -94,7 +94,7 @@ def main():
             time.sleep(0.05)
         time.sleep(0.5)
         saved = json.loads((config / "mappings.json").read_text())
-        assert saved["version"] == 27 and len(saved_mappings(config / "mappings.json")) == 1, saved
+        assert saved["version"] == 28 and len(saved_mappings(config / "mappings.json")) == 1, saved
         assert [p["name"] for p in saved["xbox"]["programs"]] == NAMES, "the Xbox names moved with it"
         saved = json.loads((config / "agents.json").read_text())
         projects = {p["folder"]: (p["name"], p["light"]) for p in saved["projects"]}

@@ -290,6 +290,8 @@ struct Script {
     herdr: Vec<String>,
     /// v9 ticket 20: herdr-core is installed, not the older terminal version.
     herdr_core: bool,
+    /// v9 ticket 23: the apps whose links open.
+    chat_apps: Vec<crate::actions::ChatApp>,
     /// Claude's reply (v7 ticket 26).
     claude: String,
     /// v7.7 ticket 169: replies for asks of more than one call, in order; then `claude`.
@@ -669,6 +671,9 @@ impl Host for Script {
     }
     fn herdr_core(&self) -> bool {
         self.herdr_core
+    }
+    fn chat_app_installed(&mut self, app: crate::actions::ChatApp) -> Result<bool> {
+        Ok(self.chat_apps.contains(&app))
     }
     fn herdr_agents(&mut self) -> Result<Vec<String>> {
         Ok(self.herdr.clone())
@@ -12172,6 +12177,7 @@ fn every_kind_saves_through_every_family_it_offers() {
             20 => vec![Enter, Enter], // Voice: Hold to talk, fire when
             21 => vec![Enter],    // v7.9 ticket 36: Answer the waiting agent, fire when
             22 => vec![Enter; 3], // v9 ticket 01: the password, how it ends, fire when
+            23 => vec![Enter; 4], // v9 ticket 23: Codex app, the prompt, the project's folder, fire when
             // v7.8 ticket 11: Left click, then what a shortcut asks after its behaviour.
             16 => match kind {
                 "pad" => vec![Enter; 3],  // click, hardware feedback, fire when
@@ -12204,7 +12210,7 @@ fn every_kind_saves_through_every_family_it_offers() {
     };
     // v7.9 ticket 83: no 4. Ticket 33: 20 (Voice). Ticket 36: 21 (Agents).
     let pressed = vec![
-        0, 1, 2, 3, 5, 8, 9, 10, 11, 12, 16, 14, 15, 17, 18, 20, 21, 22,
+        0, 1, 2, 3, 5, 8, 9, 10, 11, 12, 16, 14, 15, 17, 18, 20, 21, 22, 23,
     ];
     let pedal = Control { id: 64, ..knob };
     // (kind, learn page, control, motion, families offered)
@@ -37472,6 +37478,7 @@ fn a_renamed_prompt_keeps_each_sequences_place() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 mod agent_state;
+mod chat_apps;
 mod detect;
 mod held_keys;
 mod herdr;

@@ -222,7 +222,7 @@ impl Config {
         // Default's own folders are checked at every save.
         let folder = |owner: String, action: &Action| {
             (action.commands().into_iter())
-                .filter_map(|(_, dir)| mappings::expand(dir, self).err())
+                .filter_map(|(_, dir)| mappings::action_directory(dir, self).err())
                 .map(|e| format!("{owner}: {e}"))
                 .collect::<Vec<_>>()
         };
@@ -338,7 +338,7 @@ mod tests {
         assert!(run().0.contains("No files yet"));
         mappings::save_config(&path, &two_setups()[0]).unwrap();
         let (said, read) = run();
-        assert!(read && said.contains("mappings.json: version 27, as this VibeConsole saves it"));
+        assert!(read && said.contains("mappings.json: version 28, as this VibeConsole saves it"));
         assert!(
             !said.contains("next save") && !said.contains(" under "),
             "{said}"
@@ -349,7 +349,7 @@ mod tests {
         for line in [
             "devices.json: version 14; the next save makes it version 15",
             "each Xbox program's name and mouse stick move to mappings.json",
-            "mappings.json: version 24; the next save makes it version 27",
+            "mappings.json: version 24; the next save makes it version 28",
             "  1 assignment moves under Program 2",
             "  2 assignments move under Program 1",
             "  1 assignment moves under Xbox Program 2",

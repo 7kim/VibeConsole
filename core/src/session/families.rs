@@ -27,6 +27,7 @@ pub const FAMILY_WORDS: [&str; FAMILIES.len()] = [
     "voice",    // v7.9 ticket 33
     "agents",   // v7.9 ticket 36
     "password", // v9 ticket 01
+    "apps",     // v9 ticket 23
 ];
 pub fn family_star(family: usize) -> String {
     format!("family:{}", FAMILY_WORDS[family])
@@ -150,6 +151,7 @@ pub fn families(input: mappings::Input) -> Vec<usize> {
         offered.push(20); // v7.9 ticket 33: Voice
         offered.push(21); // v7.9 ticket 36: Agents
         offered.push(22); // v9 ticket 01: Saved password
+        offered.push(23); // v9 ticket 23: Codex and Claude apps
     }
     offered
 }
@@ -183,12 +185,13 @@ pub fn action_family(mapping: &Mapping) -> usize {
         Action::HoldToTalk | Action::OpenWhisprAssistant | Action::TellAgent { .. } => 20,
         Action::Answer | Action::Project(_) => 21,
         Action::Password { .. } => 22,
+        Action::NewChat { .. } | Action::CodexChat(_) => 23,
         action if action.audio() => 2,
         _ => 1, // launchers, hold to quit, Wispr Flow
     }
 }
 
-pub const FAMILIES: [&str; 23] = [
+pub const FAMILIES: [&str; 24] = [
     "Keyboard shortcut",
     "Launch application",
     "Music & Sound", // v7.8 ticket 10: was "Fedora system action" (volume and mute only)
@@ -212,4 +215,5 @@ pub const FAMILIES: [&str; 23] = [
     "Voice (Hold to talk and Tell an agent)",      // v7.9 ticket 33
     "Agents and projects (answer the waiting agent, start my project)", // v7.9 ticket 36
     "Saved password (typed into its allowed windows, after your PIN)", // v9 ticket 01
+    "Codex and Claude apps (new session with a prompt, back to a chat)", // v9 ticket 23
 ];

@@ -17,7 +17,7 @@ light off
 file agents.json: new
 file devices.json: "xbox_startup_program": 3,
 file lights.json: new
-file mappings.json: "version": 27,
+file mappings.json: "version": 28,
 file mappings.json: "project": null,
 file mappings.json: "project": null,
 file mappings.json: "project": null,

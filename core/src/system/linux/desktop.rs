@@ -548,6 +548,14 @@ pub(crate) fn launch(path: &str, cancelled: &impl Fn() -> bool) -> Result<String
 pub(crate) fn open_link(link: &str, cancelled: &impl Fn() -> bool) -> Result<()> {
     dispatch_unpiped(launcher(in_unit()), &strings(&["open", link]), cancelled)
 }
+/// v9 ticket 23: whether an app opens `scheme` links. gio's sentence is in the user's language,
+/// but an app is always named by its desktop file.
+pub fn opens_links(scheme: &str, cancelled: &impl Fn() -> bool) -> Result<bool> {
+    let args = strings(&["mime", &format!("x-scheme-handler/{scheme}")]);
+    dispatch(crate::program("gio"), &args, cancelled)
+        .map(|said| said.contains(".desktop"))
+        .map_err(|e| format!("ask which app opens {scheme} links: {e}").into())
+}
 /// `gio`, scoped inside the login service: stopping it must not half-kill Flow or apps (ticket 18).
 /// Its own process group: Ctrl+C in VibeConsole's terminal must not reach the launched app.
 pub(crate) fn launcher(in_unit: bool) -> Command {

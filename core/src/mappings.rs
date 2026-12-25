@@ -4040,6 +4040,12 @@ pub fn absolute_directory(dir: &str, config: &Config) -> Result<String> {
     }
     Ok(expanded)
 }
+/// An action's directory, which may be the current project's: which one that is, is known only
+/// when it runs.
+pub fn action_directory(dir: &str, config: &Config) -> Result<()> {
+    let any = crate::projects::WORDS.map(|word| (word, "/project".to_owned()));
+    absolute_directory(&crate::projects::fill(dir, &any), config).map(drop)
+}
 /// v7.9 ticket 34: `${SELECTION}`, `${CLIPBOARD}` and `${VARLOCK:NAME}` belong to prompt text only, so a save
 /// refuses each word in an agent's launch line or folder, the default folder, or a command
 /// or its folder (on any control, profile or step sequence). Checked at save, not at load: a
@@ -4385,10 +4391,7 @@ impl Config {
         }
         for (i, mapping) in self.mappings.iter().enumerate() {
             for (_, dir) in mapping.action.commands() {
-                // Which project is current is known only when it runs.
-                let any = crate::projects::WORDS.map(|word| (word, "/project".to_owned()));
-                absolute_directory(&crate::projects::fill(dir, &any), self)
-                    .map_err(at(format!("mappings[{i}].action")))?;
+                action_directory(dir, self).map_err(at(format!("mappings[{i}].action")))?;
             }
         }
         // v7.8 ticket 25: a control's sound combo exists (so a used one can't be deleted).

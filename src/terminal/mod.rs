@@ -18,6 +18,7 @@ mod show_lights;
 #[cfg(test)]
 pub(crate) use screen_lock::LockSources;
 pub(crate) use screen_lock::{screen_lock_asking, screen_lock_line, screen_lock_now};
+mod chat_apps;
 mod herdr;
 mod rex;
 mod speaker;
@@ -612,6 +613,10 @@ trait Host {
     /// herdr's agent names (v7 ticket 18).
     fn herdr_agents(&mut self) -> Result<Vec<String>> {
         herdr::agents()
+    }
+    /// v9 ticket 23: whether the app's links open; an error: that can't be told.
+    fn chat_app_installed(&mut self, app: crate::actions::ChatApp) -> Result<bool> {
+        crate::actions::opens_links(app.word(), &|| false)
     }
     /// v9 ticket 20: whether herdr agents live in herdr-core, not its older terminal version.
     fn herdr_core(&self) -> bool {
@@ -17871,6 +17876,7 @@ fn available_favourite_rows(
             .to_vec(),
         17 => fedora_rows().1,
         18 => browser_rows(),
+        23 => chat_apps::names(),
         _ => Vec::new(),
     }
 }
@@ -20811,6 +20817,11 @@ fn assignment_action(
             return Ok(None);
         };
         Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
+    } else if family == 23 {
+        let Some(action) = chat_apps::action(ui, path, saved.map(|m| &m.action))? else {
+            return Ok(None);
+        };
+        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
     } else if family == 18 {
         let Some(action) = browser_action(ui, path, saved.map(|m| &m.action))? else {
             return Ok(None);
@@ -21106,7 +21117,7 @@ fn review_assignment(
                 let config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
                 let valid = mapping.validate().and_then(|()| {
                     for (_, dir) in mapping.action.commands() {
-                        mappings::absolute_directory(dir, &config)?;
+                        mappings::action_directory(dir, &config)?;
                     }
                     Ok(())
                 });

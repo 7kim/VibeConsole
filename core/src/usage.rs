@@ -44,7 +44,9 @@ pub fn word(mapping: &crate::mappings::Mapping) -> String {
             true => "a step sequence".into(),
             false => format!("the step sequence on {}", mapping.label),
         },
-        Action::Prompt { file, .. } | Action::PromptOwn { file, .. } => file.clone(),
+        Action::Prompt { file, .. }
+        | Action::PromptOwn { file, .. }
+        | Action::NewChat { file, .. } => file.clone(),
         Action::PromptSequence(_) | Action::Choice(_) => "a prompt sequence".into(),
         Action::SavedSequence(name) | Action::SoundCombo(name) => name.clone(),
         Action::Application(path)
@@ -84,6 +86,7 @@ pub fn word(mapping: &crate::mappings::Mapping) -> String {
         | Action::T3Thread(_)
         | Action::RexAttach(_)
         | Action::HerdrWindow(_)
+        | Action::CodexChat(_)
         | Action::OpenVibeConsole
         | Action::Project(_)) => action.description(),
     }
