@@ -303,7 +303,7 @@ impl ModeRow {
 }
 /// v7.7 ticket 187: the variables VibeConsole needs, and what each serves.
 const MODE_VARS: [(&str, &str); 4] = [
-    ("HOME", "config, Orca's CLI and status file, skills"),
+    ("HOME", "config, Orca's CLI, skills"),
     ("XDG_RUNTIME_DIR", "agent status hooks"),
     ("WAYLAND_DISPLAY", "the focused app and window control"),
     (

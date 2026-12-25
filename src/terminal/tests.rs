@@ -11031,6 +11031,7 @@ fn live_orca_uses_hook_folder_and_labels_workspace_fallback() {
             kind: "codex",
             pane: Some("tab:codex".into()),
             id: String::new(),
+            said: crate::status::Source::Hook.into(),
         },
         Session {
             state: AgentState::Thinking,
@@ -11038,6 +11039,7 @@ fn live_orca_uses_hook_folder_and_labels_workspace_fallback() {
             kind: "codex",
             pane: Some("tab:unrelated".into()),
             id: String::new(),
+            said: crate::status::Source::Hook.into(),
         },
     ];
     ui.agents.orca_places = orca_places(&config, Some(&live), &hooks);

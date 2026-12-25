@@ -11,6 +11,8 @@ STATUS UNKNOWN on 1 Live and 3 Agents, with the age on 3 Agents; a new report co
 with none, herdr's own word does.
 An Orca agent's status signal (v9 ticket 19) shows its state, who said it and why under its row; an
 older one changes nothing.
+A folder outside the list that only Orca knows shows Orca's word (v9 ticket 152; no last-status.json
+there); beside a hook's report the newer of the two counts, and the row says whose it is.
 Then a pad sends a prompt to an Orca agent: the notice says "turn started" only when Orca's receipt
 does, and "turn start not confirmed" when it doesn't.
 """
@@ -41,7 +43,9 @@ FILES = {"mappings.json": {"version": 11, "vars": [], "mappings": [PAD], "profil
                          "agent_dir": None, "agents": [agent("solo", "herdr", 1), agent("orc", "orca", 2, "/srv/app")]},
          # Reports from before this computer started don't count, so a short limit: 2 minutes.
          "settings.json": json.loads((Path(__file__).resolve().parents[2] / "core/defaults/settings.json").read_text())
-         | {"stale_after_minutes": 2}}
+         | {"stale_after_minutes": 2},
+         "lights.json": json.loads((Path(__file__).resolve().parents[2] / "core/defaults/lights.json").read_text())
+         | {"other": {"on": True, "octave": 2}}}
 
 
 def line(d, name):
@@ -94,6 +98,28 @@ def main():
             until(d, "1", word, "orc")
             d.wait(why, 8)
             print(f"ok: under it: {why}")
+        assert not (d.run.dir / ".config/orca/agent-hooks/last-status.json").exists()
+        side = d.run.dir / "run/vibeconsole/session-side"
+        # Orca's word and the hook's report, seconds old; no hook at first.
+        for orca, hook, word, why in [(5, None, "WORKING", "from Orca"), (90, 20, "INPUT", "from its hook"),
+                                      (30, 60, "WORKING", "from Orca")]:
+            if hook:
+                staged = side.with_name("staged")
+                staged.write_text("needs-input\t0\tclaude\t/srv/side\ttab2:pane2\n")
+                os.utime(staged, (time.time() - hook,) * 2)
+                staged.rename(side)
+            one = {"agentType": "claude", "paneKey": "tab2:pane2", "hasLivePty": True, "state": "working",
+                   "updatedAt": int(time.time() * 1000) - orca * 1000}
+            live = {"ok": True, "result": {"hostScope": {"hostIds": ["local"]}, "worktrees": [
+                {"hostId": "local", "path": "/srv/side", "repo": "side", "agents": [one]}]}}
+            (d.run.dir / "answers.tsv").write_text(f"{json.dumps(ask)}\t{json.dumps(live)}\n")
+            until(d, "1", word, "claude")
+            deadline = time.monotonic() + 8
+            while not any(why in l for l in d.screen()):
+                assert time.monotonic() < deadline, "\n".join(d.screen())
+                time.sleep(0.2)
+            print(f"ok: the folder's row: {why}")
+        side.unlink()
         prompts = d.run.dir / ".config/vibeconsole/prompts"
         prompts.mkdir(exist_ok=True)
         (prompts / "hello").write_text("Say hello\n")

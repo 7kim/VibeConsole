@@ -7,6 +7,7 @@
 use super::lights::{Known, Lights};
 use crate::mappings;
 use crate::numbers::{self, Numbers};
+pub use crate::status::Said;
 use crate::status::{AgentState, Report, Source, newest};
 use crate::system::clock::local;
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,6 +54,11 @@ pub struct Agents {
     pub codex_sessions: Option<PathBuf>,
     /// v9 ticket 03: each folder row's busy sessions (hook session ID, program).
     pub folder_ids: BTreeMap<String, Vec<(String, &'static str)>>,
+    /// v9 ticket 152: who said each folder row's state, when that can be told.
+    pub folder_said: BTreeMap<String, Said>,
+    /// v9 ticket 152: each live Orca agent's hook session as [`Self::settle`] found it, for that
+    /// refresh's numbers only.
+    pub hook_ids: BTreeMap<String, Option<String>>,
     /// v9 ticket 03 review: whether each agent (as `places`) launches Codex.
     pub codex: Vec<bool>,
     /// A Codex session's own home is asked of its process; tests keep to `codex_sessions`.
@@ -93,6 +99,8 @@ impl Default for Agents {
             codex_missing: BTreeMap::new(),
             codex_sessions: None,
             folder_ids: BTreeMap::new(),
+            folder_said: BTreeMap::new(),
+            hook_ids: BTreeMap::new(),
             codex: Vec::new(),
             ask_processes: false,
             closing: BTreeMap::new(),
@@ -101,21 +109,6 @@ impl Default for Agents {
     }
 }
 
-/// v9 ticket 19: who said a state, and why.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Said {
-    pub from: Source,
-    pub reason: Option<String>,
-}
-impl Said {
-    /// `from its status signal: asks permission: Apply 3?`
-    pub fn text(&self) -> String {
-        match &self.reason {
-            Some(reason) => format!("from {}: {reason}", self.from.text()),
-            None => format!("from {}", self.from.text()),
-        }
-    }
-}
 /// What a host says of an agent just now.
 enum Heard {
     State(AgentState, Said),
@@ -135,9 +128,9 @@ impl Agents {
         (self.states.iter().zip(&self.places))
             .any(|((name, ..), (host, _))| name == agent && *host == mappings::Host::T3)
     }
-    /// Who runs where, as `config`, Orca (`live`, asked only when it hosts an agent) and the
-    /// hooks' sessions say; the sessions outside go to the lights. Returns Orca agents' states
-    /// by their own hook sessions, for [`Self::settle`].
+    /// Who runs where, as `config`, Orca (`live`, asked only when it hosts an agent or folders
+    /// have lights) and the hooks' sessions say; the sessions outside go to the lights. Returns
+    /// Orca agents' states by their own hook sessions, for [`Self::settle`].
     pub fn hear(
         &mut self,
         config: &mappings::Config,
@@ -148,22 +141,23 @@ impl Agents {
         // rest light by folder.
         let has_orca = config.agents.iter().any(|a| a.host.backend().workspaces);
         let mut sessions = if config.status_lights || has_orca {
-            crate::status::sessions(self.stale_after)
+            crate::status::hook_sessions(self.stale_after)
         } else {
             Vec::new()
         };
-        let live = has_orca.then(live).flatten();
+        let other = config.light_other_on.then_some(config.light_other);
+        let folders = config.light_folders();
+        let lit = config.status_lights && (other.is_some() || !folders.is_empty());
+        let live = (has_orca || lit).then(live).flatten();
         self.orca_places = orca_places(config, live.as_deref(), &sessions);
-        sessions.retain(|s| {
-            s.pane.as_ref().is_none_or(|pane| {
-                !self
-                    .orca_places
-                    .values()
-                    .filter_map(OrcaPlace::live)
-                    .any(|(live, _)| &live.pane == pane)
-            })
-        });
-        let (hosted, sessions) = if config.status_lights {
+        // The panes of listed agents' sessions, whose hooks or Orca's word are no folder's.
+        let mut listed = (self.orca_places.values())
+            .filter_map(OrcaPlace::live)
+            .map(|(live, _)| live.pane.clone())
+            .collect::<BTreeSet<_>>();
+        sessions.retain(|s| s.pane.as_ref().is_none_or(|pane| !listed.contains(pane)));
+        listed.extend(sessions.iter().filter_map(|s| s.pane.clone()));
+        let (hosted, mut sessions) = if config.status_lights {
             let orca = config
                 .agents
                 .iter()
@@ -182,8 +176,14 @@ impl Agents {
         } else {
             (Vec::new(), Vec::new())
         };
-        let other = config.light_other_on.then_some(config.light_other);
-        let folders = config.light_folders();
+        for pane in sessions.iter().filter_map(|s| s.pane.as_ref()) {
+            listed.remove(pane);
+        }
+        if lit {
+            let mut live = live.unwrap_or_default();
+            live.retain(|s| !listed.contains(&s.pane));
+            sessions = crate::status::with_outside(sessions, live, self.stale_after);
+        }
         let (light_sessions, light_kinds) = if config.status_lights {
             (
                 crate::status::source_states(&sessions, &folders, other),
@@ -203,6 +203,9 @@ impl Agents {
         } else {
             BTreeMap::new()
         };
+        self.folder_said = (crate::status::source_said(&sessions, &folders, other).into_iter())
+            .filter(|_| config.status_lights)
+            .collect();
         hosted
     }
     /// Each agent's place, project and last report.
@@ -388,6 +391,7 @@ impl Agents {
     /// session, an Orca agent's live pane's, a folder row's one busy session (several: whose
     /// numbers is unknown, so none). Then a tmux agent's own context file.
     pub fn read_contexts(&mut self) {
+        let mut found = std::mem::take(&mut self.hook_ids);
         let Ok(dir) = crate::status::state_dir() else {
             return;
         };
@@ -401,10 +405,8 @@ impl Agents {
             // goes by the launch command.
             let mut own = true;
             let id = match self.orca_places.get(name).and_then(OrcaPlace::live) {
-                Some((session, _)) => {
-                    crate::status::orca_last_session_in(&dir, &session.pane, &session.kind)
-                        .map(|id| (id, session.kind == "codex"))
-                }
+                Some((session, _)) => (found.remove(name).unwrap_or_else(|| hook_session(session)))
+                    .map(|id| (id, session.kind == "codex")),
                 None if !orca => match crate::status::last_session_in(&dir, name) {
                     Some((id, None)) => Some((id, codex)),
                     // Review: its own context file is an earlier program's.
@@ -552,7 +554,10 @@ impl Agents {
         tmux_there: impl Fn(&str) -> Option<bool>,
     ) {
         self.report_ages.clear();
-        self.said.clear();
+        self.hook_ids = (self.orca_places.iter())
+            .filter_map(|(name, place)| Some((name.clone(), hook_session(place.live()?.0))))
+            .collect();
+        self.said.clone_from(&self.folder_said);
         for i in 0..self.states.len() {
             let name = &self.states[i].0;
             let age = crate::status::report_age(name);
@@ -585,20 +590,7 @@ impl Agents {
             }
             self.states[i].2 = state;
         }
-        for (folder, ids) in &self.folder_ids {
-            // Orca's and herdr's own lists name no session: with one among them, who said the
-            // folder's state isn't known.
-            let known = (lights.sessions.iter())
-                .any(|(f, state, _)| f == folder && *state != AgentState::StatusUnknown);
-            if known && !ids.is_empty() && ids.iter().all(|(id, _)| !id.is_empty()) {
-                let said = Said {
-                    from: Source::Hook,
-                    reason: None,
-                };
-                self.said.insert(folder.clone(), said);
-            }
-        }
-        // Outside sessions: `status::sessions` already settled them.
+        // Outside sessions: `hear` already settled them; only a hook's goes unknown.
         let folders = (lights.sessions.iter())
             .filter(|(_, state, _)| *state == AgentState::StatusUnknown)
             .map(|(folder, ..)| folder.clone())
@@ -607,8 +599,7 @@ impl Agents {
             let ids = self.folder_ids.get(&folder).into_iter().flatten();
             let age = (ids.filter_map(|(id, _)| crate::status::session_said(id)))
                 .map(|(_, age)| age)
-                .min()
-                .or_else(crate::status::orca_status_age);
+                .min();
             if let Some(age) = age {
                 self.report_ages.insert(folder, age);
             }
@@ -622,7 +613,7 @@ impl Agents {
     ) -> Heard {
         use mappings::Host;
         let (name, window, _) = &self.states[agent];
-        let by = |from, state| Heard::State(state, Said { from, reason: None });
+        let by = |from: Source, state| Heard::State(state, from.into());
         let orca = |state| by(Source::Orca, state);
         match self.places.get(agent).map_or(Host::Tmux, |p| p.0) {
             Host::Orca => match self.orca_places.get(name) {
@@ -634,7 +625,7 @@ impl Agents {
                 {
                     // The host's word wins over our hook as old; its status signal is the
                     // agent's own and wins over both.
-                    match orca_report(live) {
+                    match orca_report(live, self.hook_ids.get(name).cloned().flatten()) {
                         Some(Report {
                             state,
                             reason,
@@ -813,16 +804,21 @@ pub(crate) fn with_own_hook(
     let hook = crate::status::report_age(name).map(|age| (age, crate::status::read(name)));
     with_hook(signal, hook, stale_after)
 }
-/// The newest of what `live`'s hook, Orca and its own status signal said.
-pub(crate) fn orca_report(live: &crate::status::OrcaSession) -> Option<Report> {
-    let reports = [hook_of(live), live.report(), live.signal.clone()];
+/// The newest of what `live`'s hook session (`hook`), Orca and its own status signal said.
+pub(crate) fn orca_report(
+    live: &crate::status::OrcaSession,
+    hook: Option<String>,
+) -> Option<Report> {
+    let reports = [hook_report(hook), live.report(), live.signal.clone()];
     newest(reports.into_iter().flatten())
 }
-/// The last report of `live`'s own hook session, by its Orca pane.
-fn hook_of(live: &crate::status::OrcaSession) -> Option<Report> {
+/// `live`'s own hook session, by its Orca pane. Reads every session file.
+pub(crate) fn hook_session(live: &crate::status::OrcaSession) -> Option<String> {
     let dir = crate::status::state_dir().ok()?;
-    let id = crate::status::orca_last_session_in(&dir, &live.pane, &live.kind)?;
-    let (state, age) = crate::status::session_said(&id)?;
+    crate::status::orca_last_session_in(&dir, &live.pane, &live.kind)
+}
+fn hook_report(id: Option<String>) -> Option<Report> {
+    let (state, age) = crate::status::session_said(&id?)?;
     Some(Report {
         state,
         reason: None,

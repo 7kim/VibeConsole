@@ -226,7 +226,9 @@ fn the_newest_report_wins_and_the_row_says_who_said_it() {
     };
     let file = crate::status::state_dir().unwrap().join("session-newest-1");
     let mut look = |orca: (AgentState, u64), signal: Option<(AgentState, u64)>, hook: u64| {
-        std::fs::write(&file, "needs-input\t0\tclaude\t/work/app\tnewest:leaf\n").unwrap();
+        // Whole at once, as a hook does: another test's refresh deletes a half-written one.
+        let said = "needs-input\t0\tclaude\t/work/app\tnewest:leaf\n";
+        crate::actions::write_atomic(&file, said).unwrap();
         (std::fs::File::options().append(true).open(&file))
             .and_then(|f| f.set_modified(ago(hook)))
             .unwrap();
@@ -386,5 +388,131 @@ fn an_agents_menu_says_what_its_host_cannot_do_and_why() {
     let shown = menu.screens.join("\n");
     let without = shown.contains("Unavailable: start (needs herdr-core");
     assert_eq!(without, !vibeconsole_core::herdr::core(), "{shown}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Orca's reply for one live Claude terminal in `folder`: its state, how old its word is in
+/// seconds (negative: ahead of the clock; None: no time) and its pane.
+fn orca_in(folder: &str, state: &str, age: Option<i64>, pane: &str) -> String {
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64;
+    let mut agent = serde_json::json!({"agentType": "claude", "paneKey": pane, "state": state,
+        "hasLivePty": true});
+    if let Some(age) = age {
+        agent["updatedAt"] = (now - age * 1000).into();
+    }
+    serde_json::json!({"ok": true, "result": {"hostScope": {"hostIds": ["local"]},
+        "worktrees": [{"hostId": "local", "path": folder, "repo": "app", "agents": [agent]}]}})
+    .to_string()
+}
+/// One refresh with Orca answering `reply`; what 1 Live and the lights say of `folder`, and who
+/// said it.
+fn folder_says(ui: &mut Terminal, folder: &str, reply: &str) -> Option<(AgentState, String)> {
+    let config = mappings::load_config(&ui.path).unwrap();
+    let live = || crate::status::orca_live_sessions(reply);
+    let hosted = ui.agents.hear(&config, live, &mut ui.lights);
+    ui.agents.read(&config, &ui.lights);
+    (ui.agents).settle(&hosted, &ui.lights, |name| ui.refresh.tmux_there(name));
+    ui.agents.read_contexts();
+    let lit = (ui.lights.sessions.iter())
+        .find(|(f, ..)| f == folder)
+        .map(|(_, state, _)| *state);
+    let row = (ui.agent_rows().into_iter()).find(|row| row.folder.as_deref() == Some(folder));
+    assert_eq!(row.as_ref().map(|row| row.state), lit);
+    let row = row?;
+    let said = row.said.map(|said| said.text()).unwrap_or_default();
+    assert!(live_text(ui).join("\n").contains(&said), "{said}");
+    Some((row.state, said))
+}
+
+/// v9 ticket 152: in a folder outside the Agents list the newest report counts, Orca's from its
+/// own list of live agents.
+#[test]
+fn the_newest_report_wins_in_a_folder_outside_the_list() {
+    let folder = "/srv/newest-folder";
+    let (dir, mut ui) = with_agents("newest-folder", &[]);
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    config.adopt_lights(vec![(folder.into(), 1)]);
+    mappings::save_config(&ui.path, &config).unwrap();
+    let file = crate::status::state_dir()
+        .unwrap()
+        .join("session-newest-folder");
+    let hook = |minutes, pane: &str| {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let pid = std::process::id();
+        let said = format!("needs-input\t{pid}\tclaude\t{folder}\t{pane}\n");
+        crate::actions::write_atomic(&file, &said).unwrap();
+        aged("session-newest-folder", minutes);
+    };
+    let says = |state, who: &str| Some((state, who.to_owned()));
+    let mut look =
+        |state, age, pane| folder_says(&mut ui, folder, &orca_in(folder, state, age, pane));
+    // Only Orca knows it, with a time or not; one from ahead of the clock says nothing.
+    let orca = says(Thinking, "from Orca");
+    assert_eq!(look("working", Some(5), "nf:one"), orca);
+    assert_eq!(look("working", None, "nf:one"), orca);
+    assert_eq!(look("working", Some(-3600), "nf:one"), None);
+    // The same session by its pane, and a hook that names no pane.
+    for pane in ["nf:one", ""] {
+        hook(5, pane);
+        assert_eq!(look("working", Some(60), "nf:one"), orca, "{pane}");
+        // Orca at rest, and newer: nothing to light.
+        assert_eq!(look("idle", Some(60), "nf:one"), None, "{pane}");
+        let own = says(NeedsInput, "from its hook");
+        for untold in [Some(600), None, Some(-3600)] {
+            assert_eq!(look("working", untold, "nf:one"), own, "{pane} {untold:?}");
+        }
+        // Past the limit (30 minutes) a report without a time counts.
+        hook(45, pane);
+        assert_eq!(look("working", None, "nf:one"), orca, "{pane}");
+    }
+    // Another terminal in the folder is another session: the one that waits still shows.
+    hook(5, "nf:other");
+    let own = says(NeedsInput, "from its hook");
+    assert_eq!(look("working", Some(60), "nf:one"), own);
+    assert_eq!(look("waiting", Some(60), "nf:one"), says(NeedsInput, ""));
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 152: a listed Orca agent's hook session is looked up once a refresh, for its state
+/// and its numbers; a new session in its pane shows at the next one.
+#[test]
+fn a_new_session_in_an_orca_pane_shows_whole_at_the_next_refresh() {
+    let (dir, mut ui) = with_agents("one-lookup", &[("one-lookup-orca", Lives::Orca)]);
+    let config = mappings::load_config(&ui.path).unwrap();
+    let folder = dir.to_str().unwrap();
+    let live = crate::status::orca_live_sessions(&orca_in(folder, "done", Some(600), "ol:leaf"));
+    let start = |id: &str, state: &str, model: &str| {
+        let file = crate::status::state_dir()
+            .unwrap()
+            .join(format!("session-{id}"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let said = format!("{state}\t0\tclaude\t{folder}\tol:leaf\n");
+        crate::actions::write_atomic(&file, &said).unwrap();
+        claude_line(id, "/home/u/.claude", model, "1.00", "10", "42");
+        file
+    };
+    let old = start("one-lookup-old", "thinking", "Opus 5.5");
+    aged("session-one-lookup-old", 1);
+    let settle = |ui: &mut Terminal| {
+        let hosted = (ui.agents).hear(&config, || live.clone(), &mut ui.lights);
+        ui.agents.read(&config, &ui.lights);
+        (ui.agents).settle(&hosted, &ui.lights, |name| ui.refresh.tmux_there(name));
+    };
+    let shown = |ui: &Terminal| {
+        let row = ui.agent_rows().remove(0);
+        (row.state, row.context.unwrap().0.model.unwrap())
+    };
+    settle(&mut ui);
+    // It starts between the state and the numbers: this refresh stays with the one it found.
+    let new = start("one-lookup-new", "needs-input", "Sonnet 5.5");
+    ui.agents.read_contexts();
+    assert_eq!(shown(&ui), (Thinking, "Opus 5.5".into()));
+    settle(&mut ui);
+    ui.agents.read_contexts();
+    assert_eq!(shown(&ui), (NeedsInput, "Sonnet 5.5".into()));
+    for file in [old, new] {
+        std::fs::remove_file(file).unwrap();
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

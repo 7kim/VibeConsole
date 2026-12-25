@@ -3,7 +3,7 @@ use crate::Result;
 use crate::actions::{Tmux, orca_reply, strings};
 use crate::mappings::{Ability, Agent, Config};
 use crate::rex::Seen;
-use crate::session::agents::{OrcaPlace, orca_place, orca_report};
+use crate::session::agents::{OrcaPlace, hook_session, orca_place, orca_report};
 use crate::status::{AgentState, OrcaSession};
 use std::time::Duration;
 
@@ -62,7 +62,9 @@ fn state_now(
     let host = agent.host.backend();
     if host.workspaces {
         let live = orca_live(config, agent, orca)?;
-        return Ok(orca_report(&live).map_or(live.state, |report| report.state));
+        return Ok(
+            orca_report(&live, hook_session(&live)).map_or(live.state, |report| report.state)
+        );
     }
     let seen = if host.named {
         crate::herdr::seen_now(&agent.window, cancelled)?

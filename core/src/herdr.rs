@@ -6,7 +6,7 @@
 use crate::Result;
 use crate::actions::strings;
 use crate::rex::Seen;
-use crate::status::{Report, Session, signal_of};
+use crate::status::{Outside, Report, Session, signal_of};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -287,18 +287,24 @@ impl Rows {
         }
     }
     /// What VibeConsole didn't start, for the folder lights.
-    fn sessions(&self) -> Vec<Session> {
+    fn sessions(&self) -> Vec<Outside> {
         (self.0.values())
             .filter(|t| t["state"] == "live" && t["labels"][LABEL].is_null() && reports(t))
             .filter_map(|t| {
-                Some(Session {
-                    state: report(t)?.state,
+                let report = report(t)?;
+                let session = Session {
+                    state: report.state,
                     cwd: (t["foreground"]["cwd"].as_str())
                         .or(t["cwd"].as_str())?
                         .into(),
                     kind: "",
                     pane: None,
                     id: String::new(),
+                    said: report.clone().into(),
+                };
+                Some(Outside {
+                    session,
+                    reports: vec![report],
                 })
             })
             .collect()
@@ -522,7 +528,7 @@ fn watched<T>(look: impl FnOnce(&std::result::Result<Rows, ()>) -> T) -> Option<
 pub fn seen(window: &str) -> Option<Seen> {
     watched(|rows| rows.as_ref().map_or(Seen::Unknown, |r| r.seen(window)))
 }
-pub(crate) fn sessions() -> Vec<Session> {
+pub(crate) fn sessions() -> Vec<Outside> {
     watched(|rows| rows.as_ref().map_or(Vec::new(), Rows::sessions)).unwrap_or_default()
 }
 fn follow() -> Result<()> {
@@ -790,8 +796,8 @@ mod tests {
         let mut rows = Rows::default();
         rows.hear(&serde_json::json!({"terminals": [theirs]}));
         let sessions = rows.sessions();
-        assert_eq!(sessions[0].cwd, "/home/user/site");
-        assert_eq!(sessions[0].state, AgentState::NeedsDecision);
+        assert_eq!(sessions[0].session.cwd, "/home/user/site");
+        assert_eq!(sessions[0].session.state, AgentState::NeedsDecision);
     }
 
     #[test]
