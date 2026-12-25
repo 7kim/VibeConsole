@@ -235,100 +235,22 @@ pub(super) fn set_prompt_category(
     if !dir.join(name).is_file() {
         return Err("file I/O: that prompt is gone; reopen Prompts".into());
     }
-    edit_categories(path, |list| place_prompt_in_category(list, name, category))
-}
-pub(super) fn place_prompt_in_category(
-    list: &mut [(String, Vec<String>)],
-    name: &str,
-    category: Option<&str>,
-) -> Result<()> {
-    let index = category
-        .map(|category| {
-            list.iter()
-                .position(|(c, _)| c == category)
-                .ok_or("file I/O: that category is gone; reopen Categories")
-        })
-        .transpose()?;
-    for (_, prompts) in list.iter_mut() {
-        prompts.retain(|p| p != name);
-    }
-    if let Some(index) = index {
-        list[index].1.push(name.to_owned());
-    }
-    Ok(())
-}
-
-pub(super) fn prompt_category_step<'a>(
-    config: &'a mappings::Config,
-    name: &str,
-) -> (Option<&'a str>, Option<&'a str>) {
-    let list = &config.prompt_categories;
-    let from = list
-        .iter()
-        .position(|(_, prompts)| prompts.iter().any(|p| p == name));
-    let to = list.get(from.map_or(0, |i| i + 1));
-    (
-        from.map(|i| list[i].0.as_str()),
-        to.map(|(name, _)| name.as_str()),
-    )
-}
-
-/// Identify the prompt and its next pane from the frame the user saw.
-pub(super) struct PromptCategoryMove {
-    name: String,
-    from: Option<String>,
-    to: Option<String>,
-    single_use: bool,
+    edit_categories(path, |list| place_prompt(list, name, category))
 }
 impl Terminal {
-    pub(super) fn prompt_category_move(&self, target: Option<Open>) -> Option<PromptCategoryMove> {
-        let name = self.pages.movable_prompt(target)?;
-        let config = self.pages.view.as_ref()?;
-        let (from, to) = prompt_category_step(config, name);
-        Some(PromptCategoryMove {
-            name: name.clone(),
-            from: from.map(str::to_owned),
-            to: to.map(str::to_owned),
-            single_use: config.single_use.contains(name),
-        })
-    }
-    pub(super) fn move_prompt_to_next_category(
-        &mut self,
-        picked: &PromptCategoryMove,
-    ) -> Result<String> {
-        let name = &picked.name;
-        let dir = crate::actions::prompts_dir_for(&self.path)?;
-        if !dir.join(name).is_file() {
-            return Err(format!("file I/O: prompt {name} is gone").into());
-        }
-        let mut config = mappings::load_config(&self.path)?;
-        if picked.single_use || config.single_use.contains(name) {
-            return Ok(format!("{name} stays in Single use."));
-        }
-        let (from, to) = (picked.from.as_deref(), picked.to.as_deref());
-        if [from, to].into_iter().flatten().any(|name| {
-            !config
-                .prompt_categories
-                .iter()
-                .any(|(category, _)| category == name)
-        }) {
-            return Err("file I/O: the prompt's previous or next category is gone".into());
-        }
-        if prompt_category_step(&config, name) != (from, to) {
-            return Err("file I/O: prompt categories changed; press M again".into());
-        }
-        if from.is_none() && to.is_none() {
-            return Ok("There are no prompt categories to move into.".into());
-        }
-        place_prompt_in_category(&mut config.prompt_categories, name, to)?;
-        mappings::save_config(&self.path, &config)?;
+    /// M on a prompt: moved as `picked` says; the cursor follows it.
+    pub(super) fn move_prompt_to_next_category(&mut self, picked: &PromptMove) -> Result<String> {
+        let (said, saved) = picked.save(&self.path)?;
+        let Some(config) = saved else {
+            return Ok(said);
+        };
         self.read_view(Some(config));
         if let Some(index) = self
             .pages
             .prompt_names
             .iter()
             .take(ROWS - 3)
-            .position(|item| item == name)
+            .position(|item| item == picked.name())
         {
             let target = Some(Open::Command(PROMPT + index));
             if let Some(row) = self
@@ -340,10 +262,7 @@ impl Terminal {
                 self.menu = row;
             }
         }
-        Ok(format!(
-            "Moved {name} to {}.",
-            to.unwrap_or("Saved prompts")
-        ))
+        Ok(said)
     }
 }
 /// v9 ticket 26: one change to the prompt categories, on the config as it is now, saved once.

@@ -55,6 +55,9 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use vibeconsole_core::config::{PROGRAM, preset_files, preset_name};
 use vibeconsole_core::session::agents::*;
+use vibeconsole_core::session::changes::{
+    PromptMove, Switch, pick_theme, place_prompt, set_star, switch,
+};
 use vibeconsole_core::session::families::*;
 use vibeconsole_core::session::features::Feature;
 use vibeconsole_core::session::lights::Lights;
@@ -3060,25 +3063,6 @@ impl Terminal {
         }
         Ok(())
     }
-    /// v7.7 ticket 154: theme `index`, saved (config v33 `theme`, an atomic save) and drawn at
-    /// once; it only changes the terminal's colours, never the controller's lights.
-    fn pick_theme(&mut self, index: usize) -> Result<()> {
-        let name = *mappings::THEMES.get(index).ok_or("no such theme")?;
-        let mut config = mappings::load_config(&self.path)?;
-        config.look.theme = name.into();
-        mappings::save_config(&self.path, &config)?;
-        self.read_view(Some(config));
-        Ok(())
-    }
-    /// v7.7 ticket 151: Table ↔ Gallery, saved as `agents-view` (an atomic save; a failure
-    /// keeps the file and the view).
-    fn switch_agents_view(&mut self) -> Result<()> {
-        let mut config = mappings::load_config(&self.path)?;
-        config.look.agent_cards = !self.pages.agent_cards;
-        mappings::save_config(&self.path, &config)?;
-        self.pages.agent_cards = config.look.agent_cards;
-        Ok(())
-    }
     /// v7.7 ticket 152: what the tabs list, from `config` (or the file). Xbox tuning's rows
     /// read the driver and the light rule, so only while 7 Xbox is open.
     fn read_view(&mut self, config: Option<mappings::Config>) {
@@ -3162,16 +3146,12 @@ impl Terminal {
         self.pages.view = Some(config);
     }
     /// v7.8 ticket 66: F on 6 Apps & profiles: star or unstar the profile row `command` opens
-    /// (other rows: nothing), saved atomically as `profile:<name>`; the cursor follows it.
+    /// (other rows: nothing); the cursor follows it.
     fn star_profile(&mut self, command: usize) {
-        let (Some(config), Some(profile)) = (&self.pages.view, self.pages.profile_at(command))
-        else {
-            return;
-        };
-        let key = mappings::profile_favourite_key(&profile.name);
-        let starred = config.favourites.contains(&key);
-        if let Err(error) = set_star(&self.path, &key, !starred) {
-            self.notice = format!("{error}; nothing saved");
+        match self.pages.star_profile(&self.path, command) {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(error) => self.notice = format!("{error}; nothing saved"),
         }
         self.read_view(None);
         if let Some(row) = (self.tab_panes(5, 80, usize::MAX).into_iter())
@@ -11361,11 +11341,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
         return Ok(());
     }
     if index == lights {
-        config.status_lights = !config.status_lights;
-        if let Err(error) = mappings::save_config(path, &config) {
-            not_saved(ui, &error)?;
-        }
-        return Ok(());
+        return switch_saved(ui, path, Switch::StatusLights);
     }
     // v7.8 ticket 74: one row per agent tool, after the agents.
     if let Some(tool) = (index.checked_sub(config.agents.len() + 1))
@@ -12043,6 +12019,13 @@ fn not_saved(ui: &mut impl Ui, error: &dyn std::fmt::Display) -> Result<()> {
     Ok(())
 }
 
+/// A switch's row: turned over and saved, or why not.
+fn switch_saved(ui: &mut impl Ui, path: &Path, which: Switch) -> Result<()> {
+    match switch(path, which) {
+        Ok(_) => Ok(()),
+        Err(error) => not_saved(ui, &error),
+    }
+}
 /// A directory field that must exist now (checked before saving).
 fn existing_directory(dir: &str, config: &mappings::Config) -> Result<String> {
     let expanded = mappings::absolute_directory(dir, config)?;
@@ -12159,7 +12142,7 @@ fn spoken_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
 /// Settings row `choice` (v7.7 ticket 150: also opened from its tab); a failure is shown as
 /// "Not saved" and leaves the file as it was.
 fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
-    let mut config = mappings::load_config(path)?;
+    let config = mappings::load_config(path)?;
     let result = match choice {
         0 => {
             let Some(dir) = text_entry(
@@ -12181,10 +12164,7 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
                 save_changed_agent_folders(ui, path, &config, next).map(|_| ())
             })()
         }
-        1 => {
-            config.start_flow = !config.start_flow;
-            mappings::save_config(path, &config)
-        }
+        1 => switch(path, Switch::StartFlow).map(|_| ()),
         2 | 3 => variables_menu(ui, path, choice == 3),
         4 => light_sources_menu(ui, path),
         5 => light_patterns_menu(ui, path),
@@ -13820,12 +13800,6 @@ fn next_agent(ui: &mut impl Ui, path: &Path) -> Result<()> {
     };
     config.look.default_agent = next;
     config.look.agent_model = model;
-    mappings::save_config(path, &config)
-}
-/// v7.7 ticket 146: the AI settings switch: sharing on or off (config v33 `ai-share-usage`).
-fn switch_share(path: &Path) -> Result<()> {
-    let mut config = mappings::load_config(path)?;
-    config.look.share_usage = !config.look.share_usage;
     mappings::save_config(path, &config)
 }
 /// v7.7 ticket 148: a free question about the setup ("Why didn't Pad 6 fire?"), answered in
@@ -15797,9 +15771,9 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
                     mappings::Tuning::default_hard_point(config.tuning.trigger);
             }
         }
-        Some(2) => config.tuning.rumble = !tuning.rumble,
+        Some(2) => return switch(path, Switch::Rumble).map(|_| ()),
         // v7 ticket 108: applied by the running session within a status refresh.
-        Some(7) => config.tuning.headset = !tuning.headset,
+        Some(7) => return switch(path, Switch::Headset).map(|_| ()),
         Some(8) => return driver_menu(ui),
         Some(choice @ (9 | 10)) => return audio_test(ui, choice == 10),
         Some(11) => return light_rule_menu(ui),
@@ -15960,7 +15934,7 @@ fn tuning_choice(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
             };
             config.tuning.combo_ms = u16::try_from(value)?;
         }
-        Some(21) => config.tuning.rumble_triggers = !tuning.rumble_triggers,
+        Some(21) => return switch(path, Switch::RumbleTriggers).map(|_| ()),
         // v7.9 ticket 19: clear every Xbox-button assignment, after a confirm, in one save.
         Some(17) => {
             let n = xbox_button_assignments(&config);
@@ -17649,21 +17623,6 @@ fn pick_inner<U: Screen>(
 thread_local! {
     /// The action key picked in ★ Favourites, consumed by the family's first action list.
     static JUMP: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-/// v7.8 ticket 18: set a favourite in the config (saved atomically).
-fn set_star(path: &Path, key: &str, starred: bool) -> Result<()> {
-    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
-    if let Some(stars) = migrated_stars(&config) {
-        config.favourites = stars;
-    }
-    match (config.favourites.iter().position(|k| k == key), starred) {
-        (Some(at), false) => {
-            config.favourites.remove(at);
-        }
-        (None, true) => config.favourites.push(key.to_owned()),
-        _ => return Ok(()),
-    }
-    mappings::save_config(path, &config).map_err(stage(Stage::FileIo))
 }
 /// v7.8 ticket 18: a list whose rows can be starred with F: (label, star key; "" can't be
 /// starred). Starred rows come first with ★; the answer is the row's own index. The cursor
@@ -21779,10 +21738,7 @@ fn tab_row(ui: &mut impl Ui, path: &Path, id: usize) -> Result<()> {
             Err(error) => not_saved(ui, &error),
             ok => ok,
         },
-        SHARE_SWITCH => match switch_share(path) {
-            Err(error) => not_saved(ui, &error),
-            ok => ok,
-        },
+        SHARE_SWITCH => switch_saved(ui, path, Switch::ShareUsage),
         _ => match tuning_choice(ui, path, row) {
             Err(error) => not_saved(ui, &error),
             ok => ok,
@@ -21873,7 +21829,7 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
         }
         ui.ask_project_agent()?; // v9 ticket 17
         let prompt_move = if ui.tab == 3 {
-            let picked = ui.prompt_category_move(targets[ui.menu]);
+            let picked = ui.pages.prompt_move(targets[ui.menu]);
             ui.prompt_move_hint = picked.is_some();
             ui.draw_frame("")?;
             picked
@@ -21933,15 +21889,14 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
                         }
                     }
                     Some(Open::AgentsView) => {
-                        if let Err(error) = ui.switch_agents_view() {
+                        if let Err(error) = ui.pages.switch_agents_view(&ui.path) {
                             ui.notice = format!("config: {error}; nothing saved");
                         }
                     }
-                    Some(Open::Theme(index)) => {
-                        if let Err(error) = ui.pick_theme(index) {
-                            ui.notice = format!("config: {error}; nothing saved");
-                        }
-                    }
+                    Some(Open::Theme(index)) => match pick_theme(&ui.path, index) {
+                        Ok(config) => ui.read_view(Some(config)),
+                        Err(error) => ui.notice = format!("config: {error}; nothing saved"),
+                    },
                     Some(Open::MapBank) => ui.pages.map_bank_b = !ui.pages.map_bank_b,
                     // v7.9 ticket 11: Layer 1, 2, … up to the last layer with a button.
                     Some(Open::MapLayer) => {
@@ -22312,9 +22267,7 @@ fn dispatch_menu(
             Ok(())
         })(),
         16 => (|| {
-            let mut config = mappings::load_config(path)?;
-            config.start_flow = !config.start_flow;
-            mappings::save_config(path, &config)?;
+            let config = switch(path, Switch::StartFlow)?;
             ui.dictation.set_start_enabled(config.start_flow);
             ui.notice = format!(
                 "Start Wispr Flow with VibeConsole: {} ({}).",

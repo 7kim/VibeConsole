@@ -5113,7 +5113,7 @@ fn recommendations_ask_before_sending_counts_only() {
     let mut again = script(vec![Character(b'r'), Escape]);
     ask_for(&mut again, &path, AskKind::Recommendations).unwrap();
     assert_eq!(again.asked.len(), 1, "straight through");
-    switch_share(&path).unwrap();
+    switch(&path, Switch::ShareUsage).unwrap();
     let mut off = script(vec![Enter]);
     ask_for(&mut off, &path, AskKind::Recommendations).unwrap();
     assert!(off.asked.is_empty(), "the switch Off asks again");
@@ -34853,7 +34853,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 22486;
+    const TERMINAL_LINES: usize = 22388;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`. v9 ticket 21 counts T3 too, ticket 22 Rex
     /// (six more: starting, state, going to it, a knob's line, the default, its rows).
@@ -36251,9 +36251,7 @@ fn category_move_refuses_when_a_prompt_or_its_next_category_disappears() {
     config.prompt_categories = vec![("First".into(), Vec::new()), ("Second".into(), Vec::new())];
     mappings::save_config(&ui.path, &config).unwrap();
     ui.read_view(None);
-    let picked = ui
-        .prompt_category_move(Some(Open::Command(PROMPT)))
-        .unwrap();
+    let picked = ui.pages.prompt_move(Some(Open::Command(PROMPT))).unwrap();
 
     config.prompt_categories.remove(0);
     mappings::save_config(&ui.path, &config).unwrap();
