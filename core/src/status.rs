@@ -313,11 +313,12 @@ fn report_named(
 ) -> Result<()> {
     // v7.7 ticket 197: a hook reads only; the session moves an old mappings.tsv.
     let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
-    let window = &named_agent(&config.agents, agent)?.window;
+    let named = named_agent(&config.agents, agent)?;
+    let window = &named.window;
     // A process that outlives its window keeps the variable: e.g. Codex's shared app-server
     // daemon, started from the agent's window and then used by other Codex clients. Only a
-    // live pane in the agent's own `vibe` window may report.
-    if hook && !own_window(pane_window().as_deref(), window) {
+    // live pane in the agent's own `vibe` window may report, or its own terminal in herdr or Rex.
+    if hook && !own_window(pane_window().as_deref(), window) && !own_terminal(named) {
         return outside();
     }
     write(agent, state)?;
@@ -766,7 +767,7 @@ impl Source {
     }
 }
 /// A host's time (ms since 1970). None when it is ahead of the clock: it would win until then.
-fn host_time(ms: u64) -> Option<std::time::SystemTime> {
+pub(crate) fn host_time(ms: u64) -> Option<std::time::SystemTime> {
     not_ahead(std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms))?)
 }
 fn not_ahead(at: std::time::SystemTime) -> Option<std::time::SystemTime> {
@@ -1024,7 +1025,10 @@ pub fn sessions(limit: std::time::Duration) -> Vec<Session> {
         .map(|(text, age)| unknown_when_old(orca_sessions(&text), age >= limit))
         .unwrap_or_default();
     let mut fallback = orca;
-    fallback.extend(herdr_sessions(&herdr_list()));
+    fallback.extend(match crate::herdr::core() {
+        true => crate::herdr::sessions(),
+        false => herdr_sessions(&herdr_list()),
+    });
     with_fallback(hooks, fallback)
 }
 /// v9 ticket 13: what a crashed Orca left behind says nothing of its agents now.
@@ -1398,6 +1402,19 @@ fn pane_window() -> Option<String> {
 
 fn own_window(pane: Option<&str>, window: &str) -> bool {
     pane == Some(format!("vibe\t{window}").as_str())
+}
+
+/// v9 ticket 20: this hook's agent program runs in its own terminal in herdr or Rex.
+fn own_terminal(agent: &crate::mappings::Agent) -> bool {
+    let Some(leader) = process::terminal_leader(agent_process().0) else {
+        return false;
+    };
+    // A tmux started in there hands its variables to every pane.
+    std::env::var_os("TMUX_PANE").is_none()
+        && match crate::rex::is(agent.host) {
+            true => crate::rex::ours(leader, &agent.window) == Some(true),
+            false => agent.host.backend().named && crate::herdr::hook_is_in(&agent.window),
+        }
 }
 
 /// Finished agents to clear: the attached `vibe` session shows that agent's window.

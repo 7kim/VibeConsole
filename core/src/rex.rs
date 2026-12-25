@@ -406,7 +406,7 @@ pub fn close(agent: &crate::mappings::Agent) -> Result<()> {
     Ok(())
 }
 /// What its hooks said was of a run that is over.
-fn forget_report(agent: &str) {
+pub(crate) fn forget_report(agent: &str) {
     if let Ok(dir) = crate::status::state_dir() {
         crate::status::forget_in(&dir, agent);
     }
@@ -500,9 +500,9 @@ fn ask_again() {
     }
 }
 /// After the stream ended or Rex had no server.
-const RETRY: Duration = Duration::from_secs(5);
+pub(crate) const RETRY: Duration = Duration::from_secs(5);
 /// Nobody asked for this long: the stream is closed.
-const UNASKED: Duration = Duration::from_secs(30);
+pub(crate) const UNASKED: Duration = Duration::from_secs(30);
 /// Everything is asked again, in case the stream left something out.
 const WHOLE: Duration = Duration::from_secs(60);
 pub fn seen(window: &str) -> Option<Seen> {
@@ -540,12 +540,30 @@ pub fn seen(window: &str) -> Option<Seen> {
         },
     })
 }
-struct Stream(Child);
+pub(crate) struct Stream(Child);
 impl Drop for Stream {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+/// What `command` prints, line by line, until the stream is dropped.
+pub(crate) fn lines(mut command: Command) -> Result<(Stream, mpsc::Receiver<String>)> {
+    (command.stdin(Stdio::null()))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    crate::system::process::ends_with_us(crate::system::process::on_its_own(&mut command));
+    let mut stream = Stream(command.spawn()?);
+    let out = stream.0.stdout.take().ok_or("events: no output")?;
+    let (sender, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(out).lines().map_while(|l| l.ok()) {
+            if sender.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    Ok((stream, lines))
 }
 fn follow() -> Result<()> {
     let run = &mut |args: &[String]| run(args, &|| false);
@@ -563,20 +581,8 @@ fn follow() -> Result<()> {
     }
     let args = strings(&["events", "--autostart=false", "--all", "--json"]);
     let mut command = command(&args)?;
-    (command.args(&args).stdin(Stdio::null()))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    crate::system::process::ends_with_us(crate::system::process::on_its_own(&mut command));
-    let mut stream = Stream(command.spawn()?);
-    let out = stream.0.stdout.take().ok_or("rex events: no output")?;
-    let (sender, lines) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(out).lines().map_while(|l| l.ok()) {
-            if sender.send(line).is_err() {
-                return;
-            }
-        }
-    });
+    command.args(&args);
+    let (_stream, lines) = lines(command)?;
     // Rex doesn't say when it starts to listen, but tells of our own next call; what happens
     // after that is in the stream, so nothing is lost between it and the first full answer.
     let mut heard = Vec::new();

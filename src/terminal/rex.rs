@@ -1,4 +1,5 @@
-//! v9 ticket 22: agents in Rex on the screens: going to one, and its rows in 3 Agents.
+//! v9 ticket 22: agents in Rex on the screens: going to one, and its rows in 3 Agents. Agents in
+//! herdr-core (ticket 20) share the rows.
 
 use super::*;
 use vibeconsole_core::rex::{self, Seen};
@@ -18,18 +19,27 @@ impl Terminal {
         Ok(())
     }
 }
+fn herdr(host: mappings::Host) -> bool {
+    host.backend().named && vibeconsole_core::herdr::core()
+}
 pub(super) fn is(agent: &mappings::Agent) -> bool {
-    rex::is(agent.host)
+    rex::is(agent.host) || herdr(agent.host)
 }
 /// A knob's line would start an agent that isn't there.
-pub(super) fn not_running(agent: &str, window: &str) -> Option<String> {
-    match rex::seen(window) {
+pub(super) fn not_running(agent: &str, host: mappings::Host, window: &str) -> Option<String> {
+    let seen = match host.backend().named {
+        // Its older terminal version refuses an agent that isn't there by itself.
+        true if !herdr(host) => return None,
+        true => vibeconsole_core::herdr::seen(window),
+        false => rex::seen(window),
+    };
+    match seen {
         Some(Seen::Running(_)) => None,
         Some(Seen::NotRunning | Seen::NotInstalled) => Some(format!("{agent} isn't running")),
         _ => Some(format!("whether {agent} runs can't be told")),
     }
 }
-/// The window of an agent that has none of its own to name. A renamed agent in Rex keeps its
+/// The window of an agent that has none of its own to name. A renamed one in Rex or herdr keeps its
 /// session, which goes by its window; so a later agent may find its own name taken.
 pub(super) fn window(
     agents: &[mappings::Agent],
@@ -70,7 +80,11 @@ pub(super) fn agent_row(
     };
     let mappings::Agent { name, window, .. } = agent;
     let said = if row == 0 {
-        match rex::read(window) {
+        let read = match herdr(agent.host) {
+            true => vibeconsole_core::herdr::read(window),
+            false => rex::read(window),
+        };
+        match read {
             Ok(text) => {
                 let plain = |line: &str| line.replace(char::is_control, " ");
                 let lines = text.lines().map(plain).collect::<Vec<_>>();
@@ -86,11 +100,15 @@ pub(super) fn agent_row(
             Err(error) => format!("Read its screen: {error}"),
         }
     } else {
-        let sure = format!("Close {name}? What it is doing ends, and it leaves Rex.");
+        let sure = format!("Close {name}? What it is doing ends.");
         if question(ui, &sure, &strings(&["Cancel", "Close it"]))? != Some(1) {
             return Ok(());
         }
-        match rex::close(agent) {
+        let closed = match herdr(agent.host) {
+            true => vibeconsole_core::herdr::close(agent),
+            false => rex::close(agent),
+        };
+        match closed {
             Ok(()) => format!("{name} is closed; a prompt starts it again."),
             Err(error) => format!("Not closed: {error}"),
         }

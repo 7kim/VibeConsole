@@ -83,7 +83,8 @@ pub const LIGHTS_VERSION: u64 = 6;
 /// v26 (v9 ticket 17) adds each program's `project` and `prompt_projects`, the project a saved
 /// prompt was written for; older files have none. It may hold `project:<name>`,
 /// `needs-me:project`, `handoff:<name>` and `@project` as an agent.
-pub const MAPPINGS_VERSION: u64 = 26;
+/// v27 (v9 ticket 20) may hold `herdr:<command>`; older files have none.
+pub const MAPPINGS_VERSION: u64 = 27;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -2766,6 +2767,36 @@ mod tests {
         let last = saved["agents"].as_array().unwrap().last().unwrap();
         assert_eq!(last["host"], "rex");
         assert_eq!(mappings::load_config(&path).unwrap(), config);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mappings_json_v27_has_herdrs_window_and_v26_loads_unchanged() {
+        let dir = folder("herdr-window");
+        let path = dir.join("mappings.tsv");
+        let mut config = changed();
+        mappings::save_config(&path, &config).unwrap();
+        let file = dir.join("mappings.json");
+        let mut v26: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        v26["version"] = 26.into();
+        fs::write(&file, serde_json::to_string_pretty(&v26).unwrap()).unwrap();
+        super::forget(&file);
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+
+        let pad = crate::Control::from_note(10, 36).unwrap();
+        let sidebar = crate::actions::Action::parse("herdr:sidebar").unwrap();
+        let row = mappings::Mapping::new_action(pad, mappings::Input::Pad, sidebar).unwrap();
+        config.mappings.push(row);
+        mappings::save_config(&path, &config).unwrap();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["version"], 27);
+        super::forget(&file);
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+        assert!(
+            crate::actions::Action::parse("herdr:app.reset")
+                .and_then(|a| a.validate())
+                .is_err()
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

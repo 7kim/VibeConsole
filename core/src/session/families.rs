@@ -174,7 +174,7 @@ pub fn action_family(mapping: &Mapping) -> usize {
         Action::AgentKnob { .. } => 19,
         Action::OrcaJump { .. } => 8,
         Action::T3(_) => 9,
-        Action::HerdrFocus(_) => 10,
+        Action::HerdrFocus(_) | Action::HerdrWindow(_) => 10,
         Action::TmuxJump(_) => 15,
         Action::PromptSequence(_) | Action::SavedSequence(_) => 11,
         Action::Media(_) | Action::SoundCombo(_) => 2,
@@ -199,7 +199,7 @@ pub const FAMILIES: [&str; 23] = [
     "Value knob (number written to a file)",
     "Orca (needs me, jump to an agent, its shortcuts)",
     "T3 Code (keys from its own key file)",
-    "herdr (focus an agent)",
+    "herdr (focus an agent, next agent, new tab, sidebar)",
     "Prompt sequence (tap 1 sends prompt 1, tap 2 prompt 2, …)",
     "Terminal command (runs in tmux, hold 1 second)", // v7.9 ticket 83: the one command family
     "Favourites (the same action as a starred assignment)",

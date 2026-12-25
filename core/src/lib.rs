@@ -10,6 +10,7 @@ pub mod exchange;
 pub mod feedback;
 pub mod flow;
 pub mod gamepad;
+pub mod herdr;
 pub mod key;
 pub mod keyboard;
 pub mod listen_probe;

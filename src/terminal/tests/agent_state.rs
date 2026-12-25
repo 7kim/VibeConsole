@@ -363,10 +363,10 @@ fn an_agents_menu_says_what_its_host_cannot_do_and_why() {
             assert!(shown.is_none_or(|s| text.contains(&s)), "{text}");
         }
     }
-    assert_eq!(
-        Lives::Herdr.cannot(Ability::Start),
-        Some("start it in herdr")
-    );
+    // herdr-core starts agents; without it (ticket 20) the older version needs a person.
+    let start = Lives::Herdr.cannot(Ability::Start);
+    assert_eq!(start.is_none(), vibeconsole_core::herdr::core());
+    assert!(start.is_none_or(|why| why.contains("herdr-core")));
     assert_eq!(Lives::Tmux.cannot(Ability::Start), None);
     assert!(
         Lives::Tmux
@@ -381,9 +381,7 @@ fn an_agents_menu_says_what_its_host_cannot_do_and_why() {
     };
     agent_choice(&mut menu, &ui.path, 0).unwrap();
     let shown = menu.screens.join("\n");
-    assert!(
-        shown.contains("Unavailable: start (start it in herdr)"),
-        "{shown}"
-    );
+    let without = shown.contains("Unavailable: start (needs herdr-core");
+    assert_eq!(without, !vibeconsole_core::herdr::core(), "{shown}");
     std::fs::remove_dir_all(dir).unwrap();
 }

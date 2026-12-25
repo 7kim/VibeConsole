@@ -17,7 +17,6 @@ does, and "turn start not confirmed" when it doesn't.
 import json
 import os
 from pathlib import Path
-import shutil
 import sys
 import time
 
@@ -74,15 +73,14 @@ def main():
             report(minutes)
             until(d, "3", aged)
             until(d, "1", word)
-        if shutil.which("herdr"):
-            state.unlink()  # no report of its own: herdr's word counts
-            listed = {"result": {"agents": [{"name": "solo", "agent_status": "blocked", "cwd": "/srv/solo"}]}}
-            (d.run.dir / "answers.tsv").write_text(
-                f'{json.dumps(["timeout", "2", "herdr", "agent", "list"])}\t{json.dumps(listed)}\n')
-            until(d, "3", "NEEDS INPUT")
-            until(d, "1", "NEEDS INPUT")
-        else:
-            print("skipped: herdr's own state (herdr isn't installed)")
+        state.unlink()  # no report of its own: herdr's word counts
+        there = {"address": "t1", "name": "solo", "state": "live", "pid": 1, "labels": {}, "argv": ["claude"],
+                 "foreground": {"name": "claude", "cwd": "/srv/solo"}, "status": {"state": "blocked"},
+                 "status_ms": int(time.time() * 1000)}
+        (d.run.dir / "answers.tsv").write_text(
+            f'{json.dumps(["herdr-core", "events", "--json"])}\t{json.dumps({"terminals": [there]})}\n')
+        until(d, "3", "NEEDS INPUT")
+        until(d, "1", "NEEDS INPUT")
         ask = next(c for c in map(json.loads, d.recorded("tools.log")) if c[-3:] == ["worktree", "ps", "--json"])
         for age, word, why in [(5, "DECISION", "from its status signal: asks permission: Apply 3 to add?"),
                                (90, "WORKING", "from Orca")]:

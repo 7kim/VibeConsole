@@ -134,7 +134,7 @@ mindmap
         n128["`Last tab (Ctrl+Tab)`"]
         n129["`New terminal tab (Ctrl+T)`"]
       n130["`T3 Code (keys from its own key file)`"]
-      n131["`herdr (focus an agent)`"]
+      n131["`herdr (focus an agent, next agent, new tab, sidebar)`"]
       n132["`Prompt sequence (tap 1 sends prompt 1, tap 2 prompt 2, …)`"]
       n133["`Terminal command (runs in tmux, hold 1 second)`"]
       n134["`Favourites (the same action as a starred assignment)`"]

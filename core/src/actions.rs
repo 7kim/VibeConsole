@@ -278,6 +278,8 @@ pub enum Action {
     },
     /// v7 ticket 18: bring herdr's agent `name` to the front (`herdr agent focus`).
     HerdrFocus(String),
+    /// v9 ticket 20: one of [`crate::herdr::WINDOW`]'s words, sent to herdr's open window.
+    HerdrWindow(String),
     /// v9 ticket 21: Go to a T3 Code agent's own thread; run by Live, never saved.
     T3Thread(String),
     /// v9 ticket 22: Go to an agent in Rex, in a terminal; run by Live, never saved.
@@ -1185,6 +1187,11 @@ impl Action {
             {
                 Err("herdr agent names are lowercase letters, digits, _ and -".into())
             }
+            Self::HerdrWindow(word)
+                if !crate::herdr::WINDOW.iter().any(|(w, ..)| w == word) =>
+            {
+                Err(format!("unknown herdr command {word:?}").into())
+            }
             Self::T3(command)
                 if command.is_empty()
                     || command.len() > 64
@@ -1316,6 +1323,7 @@ impl Action {
                     .join(&STEP_SEPARATOR.to_string())
             ),
             Self::HerdrFocus(name) => format!("herdr-focus:{name}"),
+            Self::HerdrWindow(word) => format!("herdr:{word}"),
             Self::T3Thread(name) => format!("t3-thread:{name}"),
             Self::RexAttach(name) => format!("rex-attach:{name}"),
             Self::TmuxJump(window) => format!("tmux-jump:{window}"),
@@ -1574,6 +1582,7 @@ impl Action {
             _ if value.starts_with("herdr-focus:") => {
                 Self::HerdrFocus(value["herdr-focus:".len()..].into())
             }
+            _ if value.starts_with("herdr:") => Self::HerdrWindow(value["herdr:".len()..].into()),
             _ if value.starts_with("tmux-jump:") => {
                 Self::TmuxJump(value["tmux-jump:".len()..].into())
             }
@@ -1727,6 +1736,9 @@ impl Action {
                 steps.first().map(Action::description).unwrap_or_default()
             ),
             Self::HerdrFocus(name) => format!("herdr: focus agent {name}"),
+            Self::HerdrWindow(word) => (crate::herdr::WINDOW.iter())
+                .find(|(w, ..)| w == word)
+                .map_or_else(|| "herdr".into(), |(_, name, _)| format!("herdr: {name}")),
             Self::T3Thread(name) => format!("T3 Code: open {name}'s thread"),
             Self::RexAttach(name) => format!("Rex: open {name} in a terminal"),
             Self::TmuxJump(window) => format!("tmux: go to agent {window}"),
@@ -3128,8 +3140,10 @@ enum Reached {
     Tmux(String, Option<String>, bool),
     /// Its Orca terminal handle.
     Orca(String),
-    /// Its herdr name; herdr checks it is running when prompted.
+    /// Its name in herdr's older terminal version, which checks it runs when prompted.
     Herdr(String),
+    /// v9 ticket 20: its terminal in herdr-core, and whether this call started it.
+    HerdrCore(String, bool),
     /// v7.9 ticket 141: its app-server thread id, and whether this call started it.
     AppServer(String, bool),
     /// v9 ticket 21: its T3 Code thread, in this folder with this model.
@@ -3213,6 +3227,20 @@ fn reach_agent(
                 },
             )
             .map(|(place, started)| Reached::Rex(place, started))
+        }
+        crate::mappings::Host::Herdr if crate::herdr::core() => {
+            let mut turn = Some(start_turn(cancelled)?);
+            crate::herdr::reach(
+                agent,
+                config.agent_directory(agent)?.as_deref(),
+                &startup_env(&config),
+                &mut |args| crate::herdr::run(args, cancelled),
+                &mut || {
+                    turn.take(); // started: the next agent may start while this one settles
+                    wait(AGENT_START, cancelled)
+                },
+            )
+            .map(|(at, started)| Reached::HerdrCore(at, started))
         }
         crate::mappings::Host::Herdr => {
             herdr_running(&agent.name, &mut |args| command("herdr", args, &cancelled))?;
@@ -3337,7 +3365,8 @@ fn ensure_report(name: &str, reached: &Reached) -> String {
             format!("{name} already running in tmux window vibe:{window}")
         }
         Reached::Orca(handle) => format!("{name} ready in Orca (terminal {handle})"),
-        Reached::Herdr(_) => format!("{name} running in herdr"),
+        Reached::HerdrCore(_, true) => format!("started {name} in herdr (Live › Go to shows it)"),
+        Reached::Herdr(_) | Reached::HerdrCore(..) => format!("{name} already running in herdr"),
         Reached::Rex(_, true) => format!("started {name} in Rex (Live › Go to shows it)"),
         Reached::Rex(_, false) => format!("{name} already running in Rex"),
         Reached::AppServer(thread, true) => format!("started {name} (app-server, thread {thread})"),
@@ -3680,6 +3709,15 @@ fn deliver_prompt(
             }
             let text = hosted_text(std::str::from_utf8(text)?, true)?;
             herdr_prompt(&name, &text, |args| command("herdr", args, &cancelled))?;
+            return Ok(format!("sent to {agent_name} in herdr"));
+        }
+        Reached::HerdrCore(at, _) => {
+            let text = hosted_text(std::str::from_utf8(text)?, true)?;
+            if cancelled() {
+                return Err("prompt cancelled".into());
+            }
+            crate::herdr::send(&at, &text, &mut |args| crate::herdr::run(args, cancelled))
+                .map_err(|e| format!("send in herdr: {e}"))?;
             return Ok(format!("sent to {agent_name} in herdr"));
         }
         Reached::Rex(place, _) => {
@@ -4456,6 +4494,8 @@ fn perform(
         Action::T3(command) => t3_press(command, tap).map(|sent| sent.unwrap_or_else(|why| why)),
         Action::T3Thread(name) => crate::t3::go_to(name, cancelled),
         Action::RexAttach(name) => crate::rex::go_to(name, cancelled),
+        Action::HerdrWindow(word) => crate::herdr::window(word, cancelled),
+        Action::HerdrFocus(name) if crate::herdr::core() => crate::herdr::go_to(name, cancelled),
         Action::HerdrFocus(name) => {
             command(
                 "herdr",
@@ -4580,7 +4620,7 @@ pub const UPDATES: [(&str, &str); 2] = [
 /// v7 ticket 141: every action as it is saved, with one example and what it does, for
 /// `vibeconsole describe` and the VibeConsole skills. `<US>` stands for the unit separator
 /// that joins steps. A test parses every example and checks the skills list each family.
-pub const ACTION_FORMS: [(&str, &str); 33] = [
+pub const ACTION_FORMS: [(&str, &str); 34] = [
     (
         "shortcut",
         "Press the keys in the keys field (a pad's default)",
@@ -4676,6 +4716,10 @@ pub const ACTION_FORMS: [(&str, &str); 33] = [
     ),
     ("herdr-focus:claude", "Focus a herdr agent"),
     (
+        "herdr:agent.next",
+        "Show the next agent in herdr's open window (also `agent.prev`, `tab.new` and `sidebar`)",
+    ),
+    (
         "tmux-jump:claude",
         "Bring a tmux agent's window to the front",
     ),
@@ -4739,6 +4783,7 @@ impl Action {
             Self::PromptSequence(_) => "prompts",
             Self::PromptOwn { .. } => "prompt-own",
             Self::HerdrFocus(_) => "herdr-focus",
+            Self::HerdrWindow(_) => "herdr",
             Self::T3Thread(_) => "t3-thread",
             Self::RexAttach(_) => "rex-attach",
             Self::TmuxJump(_) => "tmux-jump",
@@ -8174,7 +8219,7 @@ mod forms_tests {
             assert_eq!(action.encode(), saved, "{example}");
             families.insert(action.family());
         }
-        assert_eq!(families.len(), 31, "{families:?}");
+        assert_eq!(families.len(), 32, "{families:?}");
     }
 }
 

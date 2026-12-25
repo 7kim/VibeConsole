@@ -18,6 +18,7 @@ mod show_lights;
 #[cfg(test)]
 pub(crate) use screen_lock::LockSources;
 pub(crate) use screen_lock::{screen_lock_asking, screen_lock_line, screen_lock_now};
+mod herdr;
 mod rex;
 mod speaker;
 mod t3;
@@ -610,16 +611,11 @@ trait Host {
     }
     /// herdr's agent names (v7 ticket 18).
     fn herdr_agents(&mut self) -> Result<Vec<String>> {
-        let output = vibeconsole_core::program("herdr")
-            .args(["agent", "list"])
-            .output()
-            .map_err(|e| format!("herdr isn't available: {e}"))?;
-        Ok(
-            crate::status::herdr_agents(&String::from_utf8_lossy(&output.stdout))
-                .into_iter()
-                .map(|(name, _, _)| name)
-                .collect(),
-        )
+        herdr::agents()
+    }
+    /// v9 ticket 20: whether herdr agents live in herdr-core, not its older terminal version.
+    fn herdr_core(&self) -> bool {
+        vibeconsole_core::herdr::core()
     }
     /// T3 Code's key file (v7 ticket 17).
     fn t3_key_file(&mut self) -> Result<String> {
@@ -2501,9 +2497,7 @@ impl Terminal {
                     None,
                 )?;
             }
-            Some(mappings::Host::Herdr) => self
-                .actions
-                .submit(Action::HerdrFocus(row.name.clone()), None)?,
+            Some(mappings::Host::Herdr) => return self.go_to_herdr(row),
             Some(mappings::Host::Tmux) => {
                 // v7.9 ticket 154: by its id, looked up by exact name (`2` isn't index 2);
                 // ticket 220: through the shared lookup.
@@ -3857,8 +3851,9 @@ impl Terminal {
                 });
                 (!alive).then(|| format!("{agent} isn't running"))
             }
-            Some((mappings::Host::Herdr, _)) => None,
-            Some((mappings::Host::Rex, window)) => rex::not_running(agent, &window),
+            Some((host @ (mappings::Host::Herdr | mappings::Host::Rex), window)) => {
+                rex::not_running(agent, host, &window)
+            }
             _ => Some(format!("whether {agent} runs can't be told")),
         }
     }
@@ -10943,11 +10938,7 @@ fn step_editor(
                             .map(|m| Step::Do(m.action))
                     }
                     11 => t3::t3_action(ui, None)?.map(Step::Do),
-                    12 => {
-                        let agents = ui.herdr_agents()?;
-                        choose(ui, "Focus which herdr agent?", &agents)?
-                            .map(|i| Step::Do(Action::HerdrFocus(agents[i].clone())))
-                    }
+                    12 => herdr::action(ui, path, false)?.map(Step::Do),
                     13 => {
                         let windows = (mappings::load_config(path)?.agents.into_iter())
                             .filter(|a| a.host.backend().windows)
@@ -11496,7 +11487,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
         strings(&[
             "tmux (VibeConsole starts it in its own tmux window)",
             "Orca (a terminal in an Orca workspace; started with orca agent launch)",
-            "herdr (an agent herdr runs, by its herdr name; start it in herdr)",
+            "herdr (an agent herdr runs, by its herdr name; VibeConsole starts it in herdr-core)",
             "app-server (Codex only: VibeConsole runs it with codex app-server in its folder)",
             "T3 Code (a thread its first prompt starts, in a folder T3 Code has as a project)",
             "Rex (VibeConsole starts it in its own Rex session)",
@@ -11510,7 +11501,9 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
     };
     let host = hosts[host];
     let (launch, window, dir) = match host {
-        mappings::Host::Herdr => (name.clone(), name.clone(), String::new()),
+        host if host.backend().named && !ui.herdr_core() => {
+            (name.clone(), name.clone(), String::new())
+        }
         _ => {
             let orca = host.backend().workspaces;
             let app_server = host.backend().threads;
@@ -17353,7 +17346,7 @@ fn prompt_target(
             return Ok(None);
         };
         let threads = (config.agents.iter()).find(|a| {
-            a.host.backend().turns && targets[target_index] == Target::Agent(a.name.clone())
+            !a.host.leaves_enter_off() && targets[target_index] == Target::Agent(a.name.clone())
         });
         match choose(
             ui,
@@ -17860,7 +17853,9 @@ fn available_favourite_rows(
             .into_iter()
             .map(|(name, _)| name)
             .collect(),
-        10 => ui.herdr_agents().unwrap_or_default(),
+        10 => {
+            herdr::rows(ui, path).map_or(Vec::new(), |rows| rows.into_iter().map(|r| r.0).collect())
+        }
         11 => config
             .sequences
             .iter()
@@ -20860,27 +20855,10 @@ fn assignment_action(
         )
         .map_err(stage(Stage::Validation))?
     } else if family == 10 {
-        let agents = ui.herdr_agents()?;
-        if agents.is_empty() && JUMP.with(|jump| jump.borrow().is_none()) {
-            return Err("validation: herdr has no agents running; start one first".into());
-        }
-        let Some(index) = family_list(
-            ui,
-            Some(path),
-            10,
-            "Focus which herdr agent?",
-            agents.clone(),
-            None,
-        )?
-        else {
+        let Some(action) = herdr::action(ui, path, true)? else {
             return Ok(None);
         };
-        Mapping::new_action(
-            pad,
-            input,
-            crate::actions::Action::HerdrFocus(agents[index].clone()),
-        )
-        .map_err(stage(Stage::Validation))?
+        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
     } else if family == 9 {
         let Some(action) = t3::t3_action(ui, Some(path))? else {
             return Ok(None);

@@ -3760,9 +3760,20 @@ const NOT_YET: &str = "VibeConsole can't do this yet";
 impl Host {
     /// Why `ability` is unavailable on this host; None when it works.
     pub fn cannot(self, ability: Ability) -> Option<&'static str> {
+        // v9 ticket 20: herdr's older terminal version does less.
+        if matches!(ability, Ability::Start | Ability::Read | Ability::Close)
+            && self.backend().named
+            && !crate::herdr::core()
+        {
+            return Some("needs herdr-core (herdr.dev)");
+        }
         (self.backend().cannot.iter())
             .find(|(a, _)| *a == ability)
             .map(|(_, why)| *why)
+    }
+    /// Whether a prompt can be left in the agent's input without Enter.
+    pub fn leaves_enter_off(self) -> bool {
+        self.cannot(Ability::SendWithoutEnter).is_none()
     }
     /// What works with its agents and what doesn't, with why, in two lines.
     pub fn abilities(self) -> String {
@@ -3822,15 +3833,12 @@ impl Host {
                 text: "herdr",
                 named: true,
                 cannot: &[
-                    (Ability::Start, "start it in herdr"),
                     (Ability::Dictate, "herdr takes only saved prompts"),
                     (Ability::Answer, "answer in herdr"),
                     (
                         Ability::SendWithoutEnter,
                         "herdr always submits a prompt; turn Enter on for this prompt",
                     ),
-                    (Ability::Read, NOT_YET),
-                    (Ability::Close, NOT_YET),
                 ],
                 ..NONE
             },
@@ -3899,8 +3907,10 @@ pub fn herdr_name(name: &str) -> bool {
 impl Agent {
     /// What it runs and where, as the pages name it: `tmux claude`, `T3 Code codex/gpt-5.5`.
     pub fn runs(&self) -> String {
+        if self.host.backend().named && !crate::herdr::core() {
+            return self.host.text().into();
+        }
         match self.host {
-            Host::Herdr => "herdr".into(),
             Host::Orca => format!("Orca {}", self.launch),
             Host::T3 => match self.launch.as_str() {
                 crate::t3::DEFAULT_MODEL => "T3 Code".into(),
@@ -4897,7 +4907,7 @@ fn app_server_pastes(config: &Config) -> Vec<(&str, &str)> {
                 ..
             } if agents
                 .iter()
-                .any(|agent| agent.host.backend().turns && agent.name == *name) =>
+                .any(|agent| agent.name == *name && !agent.host.leaves_enter_off()) =>
             {
                 found.push((file, name));
             }

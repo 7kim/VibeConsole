@@ -288,6 +288,8 @@ struct Script {
     rex: bool,
     /// herdr's agents (v7 ticket 18).
     herdr: Vec<String>,
+    /// v9 ticket 20: herdr-core is installed, not the older terminal version.
+    herdr_core: bool,
     /// Claude's reply (v7 ticket 26).
     claude: String,
     /// v7.7 ticket 169: replies for asks of more than one call, in order; then `claude`.
@@ -664,6 +666,9 @@ impl Host for Script {
         }
         self.t3 = text.to_owned();
         Ok("/fake/keybindings.json.vibeconsole-backup".into())
+    }
+    fn herdr_core(&self) -> bool {
+        self.herdr_core
     }
     fn herdr_agents(&mut self) -> Result<Vec<String>> {
         Ok(self.herdr.clone())
@@ -37469,6 +37474,7 @@ fn a_renamed_prompt_keeps_each_sequences_place() {
 mod agent_state;
 mod detect;
 mod held_keys;
+mod herdr;
 mod insights;
 mod projects;
 mod refresh;

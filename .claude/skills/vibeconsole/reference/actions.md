@@ -30,6 +30,7 @@ Generated from the code (`UPDATE_SKILLS=1 cargo test vibeconsole_skills`). `<US>
 - `orca-jump:claude:/tmp`: Jump to an agent in Orca IDE for a folder
 - `t3:chat.new`: Run a T3 Code command only while T3 Code is focused
 - `herdr-focus:claude`: Focus a herdr agent
+- `herdr:agent.next`: Show the next agent in herdr's open window (also `agent.prev`, `tab.new` and `sidebar`)
 - `tmux-jump:claude`: Bring a tmux agent's window to the front
 - `password:login`: Type the password saved by that name into its allowed windows (`:enter` at the end presses Enter too); the password itself is never in the config
 - `project:name`: Start a project from the Projects list: its Orca workspace, its agents and its Xbox program, and make it the current project

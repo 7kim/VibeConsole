@@ -648,6 +648,9 @@ impl Agents {
                 Some(false) => Heard::Nothing,
                 None => Heard::NotAsked,
             },
+            Host::Herdr if crate::herdr::core() => {
+                self.seen(name, Source::Herdr, crate::herdr::seen(window))
+            }
             // herdr's list gives no time, so a fresh report of ours is taken as the newer.
             Host::Herdr => match crate::status::herdr_state(name) {
                 None => Heard::Nothing,
@@ -694,38 +697,43 @@ impl Agents {
                     }
                 }
             },
-            Host::Rex => match crate::rex::seen(window) {
-                None => Heard::NotAsked,
-                Some(crate::rex::Seen::NotInstalled) => Heard::State(
-                    AgentState::NotRunning,
-                    Said {
-                        from: Source::Rex,
-                        reason: Some(crate::rex::NO_REX.into()),
-                    },
-                ),
-                Some(crate::rex::Seen::NotRunning) => by(Source::Rex, AgentState::NotRunning),
-                Some(crate::rex::Seen::Unknown) => by(Source::Rex, AgentState::StatusUnknown),
-                Some(crate::rex::Seen::Running(signal)) => {
-                    let hook = (crate::status::report_age(name))
-                        .map(|age| (age, crate::status::read(name)));
-                    match with_hook(signal, hook, self.stale_after) {
-                        None => Heard::There,
-                        Some(said) => Heard::State(
-                            said.state,
-                            Said {
-                                from: said.from,
-                                reason: said.reason,
-                            },
-                        ),
-                    }
-                }
-            },
+            Host::Rex => self.seen(name, Source::Rex, crate::rex::seen(window)),
             // Not running is already its state (`agent_state`).
             Host::AppServer => match crate::app_server::running(name) {
                 Some(_) => Heard::There,
                 None => Heard::NotAsked,
             },
         }
+    }
+    /// What Rex or herdr-core last said of agent `name`, beside its own hook's report.
+    fn seen(&self, name: &str, from: Source, seen: Option<crate::rex::Seen>) -> Heard {
+        use crate::rex::Seen;
+        let (state, reason) = match seen {
+            None => return Heard::NotAsked,
+            Some(Seen::NotInstalled) => {
+                (AgentState::NotRunning, Some(crate::rex::NO_REX.to_owned()))
+            }
+            Some(Seen::NotRunning) => (AgentState::NotRunning, None),
+            // It couldn't be asked: the agent's own report, with its age, is what there is.
+            Some(Seen::Unknown) if crate::status::report_age(name).is_some() => {
+                return Heard::Nothing;
+            }
+            Some(Seen::Unknown) => (AgentState::StatusUnknown, None),
+            Some(Seen::Running(signal)) => {
+                let hook =
+                    (crate::status::report_age(name)).map(|age| (age, crate::status::read(name)));
+                return match with_hook(signal, hook, self.stale_after) {
+                    None => Heard::There,
+                    Some(Report {
+                        state,
+                        reason,
+                        from,
+                        ..
+                    }) => Heard::State(state, Said { from, reason }),
+                };
+            }
+        };
+        Heard::State(state, Said { from, reason })
     }
     /// ` · WORKING`-style words for a page: the state, and an old report's age.
     pub fn state_text(&self, name: &str, state: AgentState) -> String {

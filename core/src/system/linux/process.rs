@@ -12,6 +12,10 @@ pub fn user() -> u32 {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() }
 }
+/// Whether a program answers at this socket, without saying anything to it.
+pub fn listens(socket: &std::path::Path) -> bool {
+    std::os::unix::net::UnixStream::connect(socket).is_ok()
+}
 pub fn exists(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
@@ -30,6 +34,12 @@ pub fn named(pid: u32) -> Option<(String, Option<u32>)> {
 /// The process that started this one.
 pub fn parent() -> u32 {
     std::os::unix::process::parent_id()
+}
+/// The first process of the terminal a process runs in; None: it runs in none (a daemon).
+pub fn terminal_leader(pid: u32) -> Option<u32> {
+    let (_, after) = stat(pid)?;
+    after.get(4).filter(|tty| *tty != "0")?;
+    after.get(3)?.parse().ok()
 }
 /// When a process started, in the kernel's ticks: tells a reused id from the old process.
 pub fn started(pid: u32) -> Option<u64> {
