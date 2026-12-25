@@ -132,9 +132,10 @@ impl Keyboard {
         if let Event::Pulse(control) = event {
             // A pulse acquires/releases only keys not owned by another active mapping.
             // Key-up follows immediately; no timer can delay another control's release.
-            let transition = self.observe(Event::Press(control), emit)?;
-            self.observe(
+            let transition = self.observe_at(Event::Press(control), now, emit)?;
+            self.observe_at(
                 Event::Release(control, crate::ReleaseType::PulseComplete),
+                now,
                 emit,
             )?;
             return Ok(transition.filter(|_| {

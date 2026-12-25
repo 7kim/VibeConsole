@@ -171,13 +171,14 @@ fn only_what_fired_is_counted() {
     output.pause().unwrap();
     output.keyboard.replace(&ui.run_mappings).unwrap();
     output.keyboard.resume();
+    let clock = stop_clock(&mut ui);
     let let_go = Event::Release(risky, crate::ReleaseType::NoteOff);
     ui.handle_events(vec![Event::Press(risky), let_go.clone()])
         .unwrap();
     ui.tick().unwrap();
     assert_eq!(ui.usage_pending.of("fired").count(), 0, "let go early");
     ui.handle_events(vec![Event::Press(risky)]).unwrap();
-    std::thread::sleep(Duration::from_millis(1050));
+    clock.advance(Duration::from_millis(1050));
     ui.tick().unwrap();
     ui.handle_events(vec![let_go]).unwrap();
     ui.dialed(crate::motion::Dialed::Send(prompt, 0, 2, knob));

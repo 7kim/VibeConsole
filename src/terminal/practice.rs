@@ -9,7 +9,6 @@ use super::{
 use crate::mappings::{Config, Lock, Mapping};
 use crate::{Control, Event, Result};
 use std::collections::VecDeque;
-use std::time::Instant;
 
 /// How many presses the page keeps.
 const SHOWN: usize = 12;
@@ -238,14 +237,14 @@ impl Terminal {
                 };
                 let line = self.practice_line(*control, &mapping)?;
                 if mapping.risky {
-                    self.holds.press(*control, Instant::now());
+                    self.holds.press(*control, self.clock.now());
                     self.practised(format!("{line} · hold 1 s"));
                 } else {
                     self.practised(line);
                 }
             }
             Event::Release(control, _) | Event::UnmatchedRelease(control)
-                if self.holds.release(*control, Instant::now()) =>
+                if self.holds.release(*control, self.clock.now()) =>
             {
                 let name = match self.practice_mapping(*control)? {
                     Some(mapping) if !mapping.label.is_empty() => mapping.label,

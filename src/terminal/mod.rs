@@ -3988,7 +3988,7 @@ impl Terminal {
             }
         }
         if !finished.is_empty() {
-            self.holds.press(pad, Instant::now());
+            self.holds.press(pad, self.clock.now());
             self.notice = format!(
                 "Prompt sequence {} finished, so its step was skipped · hold this pad 1 s to start over",
                 finished.join(", ")
@@ -4092,7 +4092,7 @@ impl Terminal {
                             match self.positions.current(pad, &steps) {
                                 Some(at) => steps[at].clone(),
                                 None => {
-                                    self.holds.press(pad, Instant::now());
+                                    self.holds.press(pad, self.clock.now());
                                     self.notice = format!(
                                         "{}: sequence finished · hold 1 s to start over",
                                         self.name(pad)
@@ -4187,7 +4187,7 @@ impl Terminal {
                         | crate::actions::Action::SavedSequence(_)
                         | crate::actions::Action::PressSequence(_)
                 ) {
-                    self.holds.release(pad, Instant::now());
+                    self.holds.release(pad, self.clock.now());
                 }
                 return Ok(());
             }
@@ -4947,7 +4947,7 @@ impl Terminal {
         let pressed = matches!(event, Event::Press(_));
         if self.captures_presses() {
             match event {
-                Event::Press(_) if key == Key::Escape => self.leave_hold = Some(Instant::now()),
+                Event::Press(_) if key == Key::Escape => self.leave_hold = Some(self.clock.now()),
                 Event::Release(..) | Event::UnmatchedRelease(_) if key == Key::Escape => {
                     self.leave_hold = None
                 }
@@ -6159,7 +6159,7 @@ impl Terminal {
                     done.map_err(|e| format!("action: {e}"))?;
                 }
             }
-            self.holds.release(control, Instant::now());
+            self.holds.release(control, self.clock.now());
             Ok(())
         })();
         if let Err(error) = result {
@@ -6224,10 +6224,10 @@ impl Terminal {
             if self.answer.is_some() {
                 match &event {
                     Event::Press(pad) if *pad == ANSWER_LEAVE => {
-                        self.holds.press(*pad, Instant::now())
+                        self.holds.press(*pad, self.clock.now())
                     }
                     Event::Release(pad, _)
-                        if *pad == ANSWER_LEAVE && self.holds.release(*pad, Instant::now()) =>
+                        if *pad == ANSWER_LEAVE && self.holds.release(*pad, self.clock.now()) =>
                     {
                         if let Some(mapping) = self
                             .fired(*pad)?
@@ -6271,8 +6271,8 @@ impl Terminal {
                     let running =
                         self.output.is_some() && self.modes.wanted_run() && !self.modes.suspended();
                     match event {
-                        Event::Press(pad) if running => self.holds.press(pad, Instant::now()),
-                        Event::Release(pad, _) if self.holds.release(pad, Instant::now()) => {
+                        Event::Press(pad) if running => self.holds.press(pad, self.clock.now()),
+                        Event::Release(pad, _) if self.holds.release(pad, self.clock.now()) => {
                             self.submit_quiet(crate::actions::Action::AppToggleQuit(path))
                         }
                         _ => {}
@@ -6324,7 +6324,7 @@ impl Terminal {
                     )
                 });
                 if sequence {
-                    self.holds.release(*pad, Instant::now());
+                    self.holds.release(*pad, self.clock.now());
                 }
             }
             if let Some(output) = &mut self.output {
@@ -6800,7 +6800,7 @@ impl Terminal {
     /// Holds that reached one second: hold-to-quit pads quit (v7 ticket 21); a finished
     /// prompt sequence starts over at step 1, sending nothing (ticket 88).
     fn quit_holds(&mut self) {
-        for pad in self.holds.due(Instant::now()) {
+        for pad in self.holds.due(self.clock.now()) {
             if self.modes.practicing() {
                 if let Err(error) = self.practice_held(pad) {
                     self.error = error.to_string();
@@ -9088,7 +9088,7 @@ impl Screen for Terminal {
         self.resume_configure()?;
         self.tick()?;
         // v7.9 ticket 26: B held one second leaves Learn and Detect.
-        if self.leave_hold.is_some_and(|at| at.elapsed() >= LEAVE_HOLD) {
+        if (self.leave_hold).is_some_and(|at| self.clock.now() - at >= LEAVE_HOLD) {
             self.leave_hold = None;
             if self.captures_presses() {
                 return Ok(Some(Key::Escape));

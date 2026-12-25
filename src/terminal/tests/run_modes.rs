@@ -562,6 +562,7 @@ fn practice_lists_presses_and_sends_nothing() {
     let mut current = config.mappings;
     ui.modes.verify_context(true);
     ui.run_mappings = ui.context_mappings(&current);
+    stop_clock(&mut ui);
     let counts = format!("{:?}", ui.usage_pending);
     let press = |pad| Step::Events(vec![Event::Press(pad)]);
     let release = |pad| Step::Events(vec![Event::Release(pad, crate::ReleaseType::NoteOff)]);
@@ -574,7 +575,7 @@ fn practice_lists_presses_and_sends_nothing() {
             release(pads[3]),
             tap(held),
             press(held),
-            Step::Sleep(Duration::from_millis(1050)),
+            passes(1050),
             Step::Key(Key::Other),
             press(held), // still held as Practice closes
             Step::Key(Key::Escape),
@@ -598,7 +599,7 @@ fn practice_lists_presses_and_sends_nothing() {
         "nothing started: {:?}",
         play.ran
     );
-    std::thread::sleep(Duration::from_millis(1050));
+    ui.clock.advance(Duration::from_millis(1050));
     ui.tick().unwrap();
     assert_eq!(keys(&ui), [], "no key, also from the hold Practice left");
     assert_eq!(format!("{:?}", ui.usage_pending), counts, "nothing counted");
@@ -1006,8 +1007,9 @@ fn a_hold_begun_before_the_practice_profile_changes_never_runs() {
     }];
     mappings::save_config(&path, &config).unwrap();
     ui.modes.verify_context(true);
+    stop_clock(&mut ui);
     let press = || Step::Events(vec![Event::Press(pads[1])]);
-    let second = || Step::Sleep(Duration::from_millis(1050));
+    let second = || passes(1050);
     for (left, ran) in [(false, true), (true, false)] {
         let mut steps = vec![press()];
         steps.extend(left.then_some(Step::Key(Key::Left))); // Browser

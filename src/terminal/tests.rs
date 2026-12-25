@@ -9944,33 +9944,34 @@ fn a_pads_risky_hold_waits_one_second() {
     let (on, off) = ([0x99, 40, 60], [0x89, 40, 0]);
     let recorded =
         |ui: &Terminal, from: usize| ui.output.as_ref().unwrap().recorded[from..].to_vec();
+    // v9 ticket 145: on the session's stopped clock; on real sleeps a busy CI runner reached
+    // the risky second before the test looked.
+    let clock = stop_clock(&mut ui);
     let wait = |ui: &mut Terminal, ms: u64| {
-        std::thread::sleep(Duration::from_millis(ms));
+        clock.advance(Duration::from_millis(ms));
         ui.tick().unwrap();
     };
-    // Held: nothing at the hold time or half a second after; F6 one second after it.
+    // Held: nothing at the hold time nor just before its second is up; F6 once it is.
     let before = ui.output.as_ref().unwrap().recorded.len();
     ui.midi_message(on).unwrap();
-    wait(&mut ui, 450);
-    wait(&mut ui, 500);
+    wait(&mut ui, 400);
+    wait(&mut ui, 999);
     assert!(
         recorded(&ui, before).is_empty(),
         "{:?}",
         recorded(&ui, before)
     );
-    wait(&mut ui, 550);
+    wait(&mut ui, 1);
     let f6 = [(K::KEY_F6, true), (K::KEY_F6, false)]; // a tap shortcut: once
     assert_eq!(recorded(&ui, before), f6);
     ui.midi_message(off).unwrap();
     wait(&mut ui, 50);
     assert_eq!(recorded(&ui, before), f6, "letting go adds nothing");
     // Let go after the hold time but within the second: nothing (no tap either).
-    // v7.9 ticket 323: 50 ms past the hold, not 300: real sleeps on a busy CI runner reached
-    // the risky second before the pause (16 Dec, e2083b5); 900 ms to spare now.
     let before = ui.output.as_ref().unwrap().recorded.len();
     ui.midi_message(on).unwrap();
-    wait(&mut ui, 450);
-    wait(&mut ui, 50);
+    wait(&mut ui, 400);
+    wait(&mut ui, 999);
     ui.midi_message(off).unwrap();
     wait(&mut ui, 1200);
     assert!(
@@ -9981,8 +9982,8 @@ fn a_pads_risky_hold_waits_one_second() {
     // Paused within the second: nothing, also once resumed and let go.
     let before = ui.output.as_ref().unwrap().recorded.len();
     ui.midi_message(on).unwrap();
-    wait(&mut ui, 450);
-    wait(&mut ui, 50);
+    wait(&mut ui, 400);
+    wait(&mut ui, 999);
     ui.pause(PauseCause::PauseCommand).unwrap();
     resume(&mut ui);
     wait(&mut ui, 1200);
@@ -10335,16 +10336,16 @@ fn share_fires_its_mapping_and_detect_shows_it_on_the_xbox() {
 fn b_held_one_second_leaves_detect() {
     let (dir, mut ui, _ran, _) = configure_session("leave-detect");
     let b = Control::button(1);
-    let held = Duration::from_millis(1100);
+    stop_clock(&mut ui);
     ui.script = Some(Play {
         steps: [
             Step::Events(vec![
                 Event::Press(b),
                 Event::Release(b, crate::ReleaseType::ButtonUp),
             ]),
-            Step::Sleep(held),
+            passes(1100),
             Step::Events(vec![Event::Press(b)]),
-            Step::Sleep(held),
+            passes(1100),
         ]
         .into(),
         ..Play::default()
@@ -18914,6 +18915,7 @@ fn finished_sequence_waits_for_a_one_second_hold() {
     .unwrap();
     mappings::save(&path, &[seq]).unwrap();
     let mut ui = Terminal::open_mode(&path, true).unwrap();
+    let clock = stop_clock(&mut ui);
     let (sent, ran) = std::sync::mpsc::channel();
     ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
         sent.send(action.clone()).unwrap();
@@ -18943,21 +18945,24 @@ fn finished_sequence_waits_for_a_one_second_hold() {
         ui.notice
     );
     // That tap let go early: its hold is cancelled, even once a second has passed.
-    std::thread::sleep(Duration::from_millis(1100));
+    clock.advance(Duration::from_millis(1100));
     ui.quit_holds();
     tap(&mut ui);
     nothing(&ran);
     // A pause (it releases everything) cancels a hold in progress.
     ui.act(button, true).unwrap();
     ui.release_all(ModeCause::ReleaseAll).unwrap();
-    std::thread::sleep(Duration::from_millis(1100));
+    clock.advance(Duration::from_millis(1100));
     ui.quit_holds();
     ui.act(button, false).unwrap();
     tap(&mut ui);
     nothing(&ran);
     // A full hold starts it over and sends nothing; the next tap sends step 1.
     ui.act(button, true).unwrap();
-    std::thread::sleep(Duration::from_millis(1100));
+    clock.advance(Duration::from_millis(999));
+    ui.quit_holds();
+    assert!(ui.notice.contains("finished"), "{}", ui.notice);
+    clock.advance(Duration::from_millis(1));
     ui.quit_holds();
     ui.act(button, false).unwrap();
     nothing(&ran);
@@ -19852,6 +19857,7 @@ fn one_per_press_sequence_steps_once_per_press() {
     let mut output = crate::keyboard::Output::recording(&ui.run_mappings).unwrap();
     output.keyboard.resume();
     ui.output = Some(output);
+    let clock = stop_clock(&mut ui);
     ui.modes.want_run();
     ui.modes.fire();
     let press = |ui: &mut Terminal| ui.handle_events(vec![Event::Press(pad)]).unwrap();
@@ -19892,7 +19898,7 @@ fn one_per_press_sequence_steps_once_per_press() {
         ui.notice
     );
     press(&mut ui);
-    std::thread::sleep(Duration::from_millis(1100));
+    clock.advance(Duration::from_millis(1100));
     ui.quit_holds();
     release(&mut ui);
     assert!(
@@ -19940,6 +19946,7 @@ fn a_finished_sequence_restarts_only_after_a_full_hold() {
     let mut output = crate::keyboard::Output::recording(&ui.run_mappings).unwrap();
     output.keyboard.resume();
     ui.output = Some(output);
+    let clock = stop_clock(&mut ui);
     ui.modes.want_run();
     ui.modes.fire();
     let press = |ui: &mut Terminal| ui.handle_events(vec![Event::Press(pad)]).unwrap();
@@ -19948,7 +19955,7 @@ fn a_finished_sequence_restarts_only_after_a_full_hold() {
             .unwrap()
     };
     let wait = |ui: &mut Terminal, ms| {
-        std::thread::sleep(Duration::from_millis(ms));
+        clock.advance(Duration::from_millis(ms));
         ui.quit_holds();
     };
     let nothing = |ran: &std::sync::mpsc::Receiver<Action>| {
@@ -20041,6 +20048,7 @@ fn ending_the_session_is_asked_only_after_a_one_second_hold() {
     let mut output = crate::keyboard::Output::recording(&ui.run_mappings).unwrap();
     output.keyboard.resume();
     ui.output = Some(output);
+    let clock = stop_clock(&mut ui);
     ui.modes.want_run();
     ui.modes.fire();
     let nothing = |ran: &std::sync::mpsc::Receiver<Action>| {
@@ -20079,18 +20087,17 @@ fn ending_the_session_is_asked_only_after_a_one_second_hold() {
     }
     tick(&mut ui);
     nothing(&ran);
-    // Let go at 300 ms: nothing, even once a second has passed. (v7.9 ticket 323 follow-up:
-    // the keyboard times the hold on the real clock; 700 ms to spare on a busy CI runner.)
+    // Let go at 300 ms: nothing, even once a second has passed.
     press(&mut ui);
-    std::thread::sleep(Duration::from_millis(300));
+    clock.advance(Duration::from_millis(300));
     tick(&mut ui);
     release(&mut ui);
-    std::thread::sleep(Duration::from_millis(800));
+    clock.advance(Duration::from_millis(800));
     tick(&mut ui);
     nothing(&ran);
     // Held a full second: each asks once, and letting go asks nothing more.
     press(&mut ui);
-    std::thread::sleep(Duration::from_millis(1100));
+    clock.advance(Duration::from_millis(1100));
     tick(&mut ui);
     tick(&mut ui);
     release(&mut ui);
@@ -26148,6 +26155,7 @@ fn orca_answer_mode_targets_the_exact_local_pane_and_holds_when_focus_is_unknown
     config.mappings.extend([activate, unsupported]);
     mappings::save_config(&ui.path, &config).unwrap();
     stand_in(&mut ui);
+    let clock = stop_clock(&mut ui);
     ui.status_at = Instant::now() + Duration::from_secs(3600);
 
     let live = orca_live_sessions(r#"{"ok":true,"result":{"hostScope":{"hostIds":["local"]},
@@ -26216,7 +26224,7 @@ fn orca_answer_mode_targets_the_exact_local_pane_and_holds_when_focus_is_unknown
         ]
     );
     xbox(&mut ui, a, true);
-    std::thread::sleep(crate::keyboard::ARM);
+    clock.advance(crate::keyboard::ARM);
     ui.tick().unwrap();
     xbox(&mut ui, a, false);
     assert_eq!(
@@ -26288,6 +26296,7 @@ fn answer_mode_sends_keys_to_the_waiting_tmux_agent() {
     config.tmux_app = Some(app.into());
     mappings::save_config(&ui.path, &config).unwrap();
     stand_in(&mut ui);
+    let clock = stop_clock(&mut ui);
     ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agents
     let tap = |ui: &mut Terminal, button| {
         xbox(ui, button, true);
@@ -26365,7 +26374,7 @@ fn answer_mode_sends_keys_to_the_waiting_tmux_agent() {
         assert!(ui.notice.contains("hold 1 s to accept"), "{}", ui.notice);
     }
     xbox(&mut ui, a, true);
-    std::thread::sleep(crate::keyboard::ARM);
+    clock.advance(crate::keyboard::ARM);
     ui.tick().unwrap();
     assert_eq!(ran(&ui).last().unwrap(), "tmux send-keys -t %7 Enter");
     xbox(&mut ui, a, false);
@@ -26424,7 +26433,7 @@ fn answer_mode_sends_keys_to_the_waiting_tmux_agent() {
     );
     let sent = ran(&ui).len();
     xbox(&mut ui, b, true);
-    std::thread::sleep(crate::keyboard::ARM);
+    clock.advance(crate::keyboard::ARM);
     ui.tick().unwrap();
     assert_eq!(ui.notice, "Left answer mode (B held 1 s)");
     xbox(&mut ui, b, false);
@@ -32830,6 +32839,13 @@ fn stop_clock(ui: &mut Terminal) -> crate::gamepad::Clock {
     }
     ui.clock.clone()
 }
+/// v9 ticket 145: a script's step that moves a stopped session clock on by `ms`.
+fn passes(ms: u64) -> Step {
+    Step::With(Box::new(move |ui: &mut Terminal| {
+        ui.clock.advance(Duration::from_millis(ms));
+        Ok(())
+    }))
+}
 /// The stand-in's `button` goes down or up; the session's next tick reads it.
 fn xbox(ui: &mut Terminal, button: Control, down: bool) {
     ui.gamepad.as_mut().unwrap().stand_in_button(button, down);
@@ -33189,8 +33205,9 @@ fn configure_follows_a_held_save_it_made() {
         ran.recv_timeout(Duration::from_millis(300)).is_err(),
         "a tap ran nothing"
     );
+    let clock = stop_clock(&mut ui);
     ui.handle_events(vec![Event::Press(a)]).unwrap();
-    std::thread::sleep(Duration::from_millis(1100));
+    clock.advance(Duration::from_millis(1100));
     ui.tick().unwrap();
     ui.handle_events(vec![Event::Release(a, crate::ReleaseType::NoteOff)])
         .unwrap();
