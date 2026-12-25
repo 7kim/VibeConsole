@@ -29,7 +29,7 @@ fn session(name: &str) -> (PathBuf, Terminal, [Control; 4]) {
     let (context, payload) = stick_program();
     ui.context = context;
     ui.program_snapshot = Some(payload);
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     (dir, ui, pads)
 }
 
@@ -123,7 +123,7 @@ fn detect_shows_the_press_and_what_competes() {
     let (dir, mut ui, pads) = session("detect-press");
     stand_in(&mut ui);
     ui.context = mappings::Context::akai(0);
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     let clock = stop_clock(&mut ui);
     let (a, b, lb) = (Control::button(0), Control::button(1), Control::button(4));
     let mut config = mappings::load_config(&ui.path).unwrap();

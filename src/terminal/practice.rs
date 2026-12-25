@@ -55,7 +55,7 @@ impl Terminal {
     /// The Practice page until Back. It leaves the run as it found it: paused, or wanted,
     /// unless a pause came meanwhile.
     pub(super) fn practise(&mut self, candidate: Option<&Config>) -> Result<()> {
-        let paused = (!self.modes.wanted_run).then(|| self.modes.pause_cause.clone());
+        let paused = (!self.modes.wanted_run()).then(|| self.modes.pause_cause().cloned());
         let entered = self.transition(RunMode::Practicing, ModeCause::Opened(Page::Practice));
         // After the gate, which drops a turned knob's waiting send.
         let motion = std::mem::take(&mut self.motion);
@@ -84,8 +84,8 @@ impl Terminal {
         let paused = match paused {
             // Also after a lock met here: its unlock resumes only a run.
             Some(cause)
-                if self.modes.wanted_run
-                    || self.modes.pause_cause == Some(PauseCause::ScreenLocked) =>
+                if self.modes.wanted_run()
+                    || self.modes.pause_cause() == Some(&PauseCause::ScreenLocked) =>
             {
                 self.transition(RunMode::Paused { cause }, ModeCause::Closed(Page::Practice))
             }
@@ -165,7 +165,7 @@ impl Terminal {
         self.practice_ready()?;
         loop {
             // A pause ends the choice too: what goes on after it is the setup's own.
-            if !self.modes.wanted_run && self.chosen().is_some() {
+            if !self.modes.wanted_run() && self.chosen().is_some() {
                 self.choose_profile(None)?;
             }
             if std::mem::take(&mut self.combo_resume) && !self.held_by_lock()? {
@@ -173,7 +173,7 @@ impl Terminal {
                 self.practice_ready()?;
                 self.notice = "Practice again (View + Menu)".into();
             }
-            let state = match self.modes.wanted_run {
+            let state = match self.modes.wanted_run() {
                 true => "Press a pad or button: what it would do is listed. No key is sent and nothing starts.".into(),
                 false => format!("{}: presses show nothing. View + Menu goes on.", self.run_label()),
             };
@@ -195,7 +195,7 @@ impl Terminal {
             ))?;
             match self.key()? {
                 Some(Key::Escape | Key::Enter) => return Ok(()),
-                Some(key @ (Key::Left | Key::Right)) if self.modes.wanted_run => {
+                Some(key @ (Key::Left | Key::Right)) if self.modes.wanted_run() => {
                     self.next_profile(key == Key::Right)?;
                 }
                 _ => {}
@@ -222,7 +222,7 @@ impl Terminal {
         if let Some(output) = &mut self.output {
             let _ = output.observe(event.clone()); // paused: it only tracks what is down
         }
-        if !self.modes.wanted_run {
+        if !self.modes.wanted_run() {
             return Ok(());
         }
         match event {
@@ -230,7 +230,7 @@ impl Terminal {
                 let Some(mapping) = self.practice_mapping(*control)? else {
                     let line = match control.message {
                         crate::Message::Button | crate::Message::Key(_) => "nothing mapped",
-                        _ if self.modes.context_verified => "nothing mapped",
+                        _ if self.modes.context_verified() => "nothing mapped",
                         _ => "waits for the Akai's program to be detected",
                     };
                     self.practised(format!("{}: {line}", self.name(*control)));
@@ -270,7 +270,7 @@ impl Terminal {
             control.message,
             crate::Message::Button | crate::Message::Key(_)
         );
-        match midi && !self.modes.context_verified {
+        match midi && !self.modes.context_verified() {
             true => Ok(None),
             false => self.fired(control),
         }

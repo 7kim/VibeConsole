@@ -306,18 +306,20 @@ impl Terminal {
             && !self.actions.busy()
         {
             lock.resume = false;
-            if self.modes.pause_cause != Some(PauseCause::ScreenLocked) || self.modes.wanted_run {
+            if self.modes.pause_cause() != Some(&PauseCause::ScreenLocked)
+                || self.modes.wanted_run()
+            {
                 return Ok(()); // paused again since, or resumed some other way
             }
             // Review: a resume that didn't happen names its own cause, not the lock.
             match self.resume_from_tick(ModeCause::Unlocked, PauseCause::UnlockResumeFailed)? {
                 Ok(()) => self.notice = "Running again: the screen is unlocked".into(),
                 Err(Resume::Refused(why)) => {
-                    self.modes.pause_cause = Some(PauseCause::PianoNeedsRun);
+                    self.modes.name_pause(PauseCause::PianoNeedsRun);
                     self.notice = format!("Still paused: {why}.");
                 }
                 Err(Resume::Failed(error)) => {
-                    self.modes.pause_cause = Some(PauseCause::UnlockResumeFailed);
+                    self.modes.name_pause(PauseCause::UnlockResumeFailed);
                     self.error = format!("Unlocked: {error}; still paused");
                 }
             }
@@ -342,7 +344,7 @@ impl Terminal {
             // Every answer while locked: a run resumed behind it pauses again. Detect and the
             // speed test capture every press and send nothing: the answer after them pauses.
             Some(true)
-                if self.modes.wanted_run && !self.modes.detecting() && self.speed.is_none() =>
+                if self.modes.wanted_run() && !self.modes.detecting() && self.speed.is_none() =>
             {
                 self.pause(PauseCause::ScreenLocked)?;
                 self.screen_lock.resume = true;
@@ -350,7 +352,7 @@ impl Terminal {
             }
             Some(false)
                 if was == Some(true)
-                    && self.modes.pause_cause == Some(PauseCause::ScreenLocked) =>
+                    && self.modes.pause_cause() == Some(&PauseCause::ScreenLocked) =>
             {
                 self.screen_lock.resume = true;
             }

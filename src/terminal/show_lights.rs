@@ -7,7 +7,7 @@ use vibeconsole_core::session::lights::Scene;
 macro_rules! scene {
     ($ui:ident) => {
         Scene {
-            running: $ui.output.is_some() && !$ui.modes.suspended,
+            running: $ui.output.is_some() && !$ui.modes.suspended(),
             agents: &$ui.agents.states,
             now: $ui.clock.now(),
         }

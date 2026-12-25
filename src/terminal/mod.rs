@@ -63,7 +63,7 @@ use vibeconsole_core::session::features::Feature;
 use vibeconsole_core::session::lights::Lights;
 use vibeconsole_core::session::pages::*;
 use vibeconsole_core::session::pause::{Opener, PauseCause};
-use vibeconsole_core::session::run_mode::{ModeCause, Modes, Page, RunMode};
+use vibeconsole_core::session::run_mode::{ModeCause, Modes, Page, Released, RunMode};
 use vibeconsole_core::system::clock::local;
 use vibeconsole_core::system::desktop::{AS_ADMIN, SETTINGS, SPEAK, on_bus};
 use vibeconsole_core::system::terminal as tty;
@@ -1033,7 +1033,7 @@ impl Terminal {
         let program = format!(
             "{} {}",
             mappings::program_label(self.context),
-            if self.modes.context_verified {
+            if self.modes.context_verified() {
                 "verified"
             } else {
                 "unverified"
@@ -1045,7 +1045,7 @@ impl Terminal {
             // v7.7 ticket 253: unverified, the notice says why and how to recover.
             // v7.7 ticket 269: the kept reason first, whatever notice came after it.
             Some(more)
-                if !self.modes.context_verified
+                if !self.modes.context_verified()
                     && !(self.waiting.is_empty() && self.notice.is_empty()) =>
             {
                 format!(
@@ -1067,7 +1067,7 @@ impl Terminal {
                 // names its stage), else the notice.
                 let mut why = self
                     .modes
-                    .pause_cause
+                    .pause_cause()
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>();
@@ -1108,7 +1108,7 @@ impl Terminal {
         let program = format!(
             "{} {}",
             mappings::program_label(self.context),
-            if self.modes.context_verified {
+            if self.modes.context_verified() {
                 "verified"
             } else {
                 "unverified"
@@ -1251,7 +1251,7 @@ impl Terminal {
         };
         Used::Akai {
             program,
-            verified: self.modes.context_verified,
+            verified: self.modes.context_verified(),
             hard,
         }
     }
@@ -2988,8 +2988,8 @@ impl Terminal {
                     Some(Key::Enter) => {
                         if let Some((label, action)) = actions.get(at) {
                             self.notice = if self.output.is_some()
-                                && self.modes.wanted_run
-                                && !self.modes.suspended
+                                && self.modes.wanted_run()
+                                && !self.modes.suspended()
                             {
                                 // v9 ticket 17: None: done or refused, and said.
                                 let sent = (self.for_project_or_say(action.clone()))
@@ -3247,7 +3247,7 @@ impl Terminal {
     /// The run as page `tab` shows it.
     fn page_run(&self, tab: usize, width: usize) -> Run<'_> {
         Run {
-            running: self.modes.wanted_run,
+            running: self.modes.wanted_run(),
             start_flow: self.dictation.start_enabled(),
             skills: (crate::runtime::SKILLS.iter())
                 .filter(|(path, _)| path.ends_with("/SKILL.md"))
@@ -3458,7 +3458,7 @@ impl Terminal {
     /// v7.9 ticket 44: Paused or Running, a program or layer change, a new error's stage. The
     /// first reading only records.
     fn speak_changes(&mut self) {
-        self.speaker.run(self.modes.wanted_run);
+        self.speaker.run(self.modes.wanted_run());
         let programs = (self.context, self.xbox_program);
         match self.speaker.programs(programs) {
             Some((_, xbox)) if xbox != programs.1 => {
@@ -3472,7 +3472,7 @@ impl Terminal {
                 };
                 self.speaker.say(Spoken::Program, phrase);
             }
-            Some((akai, _)) if akai != programs.0 && self.modes.context_verified => {
+            Some((akai, _)) if akai != programs.0 && self.modes.context_verified() => {
                 self.speaker
                     .say(Spoken::Program, mappings::program_label(programs.0));
             }
@@ -3558,7 +3558,7 @@ impl Terminal {
             return vec!["Status lights are off, so no light shows the test.".into()];
         };
         let mut notes = Vec::new();
-        if !(self.output.is_some() && !self.modes.suspended) {
+        if !(self.output.is_some() && !self.modes.suspended()) {
             notes.push("Paused: the lights show states only while running.".into());
         }
         let piano = (self.run_mappings.iter()).any(|m| m.input == mappings::Input::Piano);
@@ -3567,7 +3567,7 @@ impl Terminal {
             match () {
                 _ if !d.on[0] => Some("MPK lights: off."),
                 _ if self.controller.is_none() => Some("MPK: not connected."),
-                _ if !(self.modes.context_verified && self.feedback_allowed) => {
+                _ if !(self.modes.context_verified() && self.feedback_allowed) => {
                     Some("MPK: no verified program, so nothing shows on it.")
                 }
                 _ if piano => Some("MPK: a piano program keeps its own lights."),
@@ -3636,9 +3636,9 @@ impl Terminal {
     fn wanted_lights(&self) -> Option<crate::feedback::Settings> {
         let agents = self.lights.agents.as_ref()?;
         if !self.lights.devices.as_ref().is_some_and(|p| p.on[0]) // the MPK's own switch
-            || !self.modes.wanted_run
-            || self.modes.suspended
-            || !self.modes.context_verified
+            || !self.modes.wanted_run()
+            || self.modes.suspended()
+            || !self.modes.context_verified()
             || !self.feedback_allowed
             || self
                 .run_mappings
@@ -3897,7 +3897,7 @@ impl Terminal {
         if self.modes.detecting() || self.speed.is_some() {
             return Ok(());
         }
-        if self.modes.wanted_run {
+        if self.modes.wanted_run() {
             self.pause(PauseCause::Combo)?;
             self.notice = "Paused (View + Menu): press both again to resume".into();
         } else if std::mem::take(&mut self.combo_resume) {
@@ -3954,7 +3954,7 @@ impl Terminal {
         if let Some(pad) = &mut self.gamepad {
             pad.drop_queued();
         }
-        if !self.modes.context_verified {
+        if !self.modes.context_verified() {
             self.wants_run(why);
             return Ok(Ok(()));
         }
@@ -3967,7 +3967,7 @@ impl Terminal {
         // Service: resume as program detection does; run_mode's interactive-only guards
         // would keep every program but Program 1 paused.
         self.wants_run(why);
-        self.modes.suspended = false;
+        self.modes.fire();
         self.connecting = true;
         if let Err(error) = self.prepare_connection() {
             self.pause(cause)?;
@@ -4126,7 +4126,7 @@ impl Terminal {
         self.reopening_said = false;
         // v7.7 ticket 241: a repair started by hand allows one automatic repair again.
         self.dictation.allow_auto_repair();
-        let resume = self.modes.wanted_run;
+        let resume = self.modes.wanted_run();
         self.pause(PauseCause::FlowRepair)?;
         self.retry = None;
         self.connecting = false;
@@ -5140,7 +5140,7 @@ impl Terminal {
     /// v7.9 ticket 33: Hold to talk becomes a held shortcut of Flow's recorded keys.
     fn with_gamepad(&self, mappings: &[Mapping]) -> Result<Vec<Mapping>> {
         // v7 ticket 40: until a program is verified, MIDI pads stay out of the keyboard.
-        let mut all = if self.modes.context_verified && !self.modes.akai_owned() {
+        let mut all = if self.modes.context_verified() && !self.modes.akai_owned() {
             mappings.to_vec()
         } else {
             Vec::new()
@@ -5326,7 +5326,7 @@ impl Terminal {
     }
     /// Mapped presses are decided (tap, hold, combo): output runs, or Practice lists them.
     fn decides_presses(&self) -> bool {
-        self.modes.wanted_run && (!self.modes.suspended || self.modes.practicing())
+        self.modes.wanted_run() && (!self.modes.suspended() || self.modes.practicing())
     }
     /// v7.9 ticket 26: an Xbox event for the menus. With the screen in focus, a press of the
     /// D-pad, A, B, LB or RB queues its menu key, and the event (press or release) goes no
@@ -5366,7 +5366,7 @@ impl Terminal {
             }
             return true;
         }
-        let firing = self.output.is_some() && self.modes.wanted_run && !self.modes.suspended;
+        let firing = self.output.is_some() && self.modes.wanted_run() && !self.modes.suspended();
         if pressed
             && self.terminal_focus.or(self.own_focus).is_none()
             && !firing
@@ -5553,7 +5553,7 @@ impl Terminal {
         }
         let all = self.with_gamepad(&self.run_mappings)?;
         // Unverified, `all` holds the Xbox layout only (ticket 40), so it may run.
-        let resume = self.modes.wanted_run && !self.modes.suspended;
+        let resume = self.modes.wanted_run() && !self.modes.suspended();
         let paused = self
             .output
             .as_mut()
@@ -5937,11 +5937,11 @@ impl Terminal {
     /// can't fire. A program verified later suspends first (held keys released) and Run takes
     /// over with the full set. Only on the command list, as every resume.
     fn gamepad_only(&mut self, connected: bool) -> Result<()> {
-        let idle = self.output.is_none() || self.modes.suspended;
+        let idle = self.output.is_none() || self.modes.suspended();
         // v7.9 ticket 41: taken-over button devices run on their own as well.
         let keys = !self.button_devices.is_empty() || !self.picked_keys.is_empty();
-        if !((connected || keys) && idle && self.modes.wanted_run && self.at_menu)
-            || self.modes.context_verified
+        if !((connected || keys) && idle && self.modes.wanted_run() && self.at_menu)
+            || self.modes.context_verified()
             || self.dictation.pending()
         {
             return Ok(());
@@ -5962,7 +5962,7 @@ impl Terminal {
             output.keyboard.resume();
         }
         self.modes.else_because(ModeCause::WithoutProgram);
-        self.modes.suspended = false;
+        self.modes.fire();
         // v7.7 ticket 265: keep why the pads wait (e.g. ticket 253's recovery hint), once.
         const ALONE: &str = "No verified MIDI program: the Xbox controller runs on its own; pads wait for their program.";
         const KEYS: &str = "No verified MIDI program: picked keys and button devices run on their own; pads wait for their program.";
@@ -5984,11 +5984,11 @@ impl Terminal {
     /// Whether button devices and picked keys are controls now. An unverified Akai keeps its
     /// mappings inactive, but other devices can run.
     fn keys_run(&self) -> bool {
-        self.modes.wanted_run
+        self.modes.wanted_run()
             && !self.dictation.pending()
             && !self.modes.detecting()
             && !self.modes.configuring()
-            && (self.decides_presses() || (self.at_menu && !self.modes.context_verified))
+            && (self.decides_presses() || (self.at_menu && !self.modes.context_verified()))
     }
 
     /// A transition drops whatever key was pressed before it.
@@ -6408,12 +6408,12 @@ impl Terminal {
             Some("session is stopping")
         } else if self.voice.is_some() {
             Some("listening window is active")
-        } else if self.modes.suspended
+        } else if self.modes.suspended()
             || self.modes.detecting()
-            || (!self.modes.wanted_run && self.modes.pause_cause.is_some())
+            || (!self.modes.wanted_run() && self.modes.pause_cause().is_some())
         {
             Some("session paused")
-        } else if !(self.modes.wanted_run
+        } else if !(self.modes.wanted_run()
             && self.output.as_ref().is_some_and(|o| o.keyboard.running()))
         {
             Some("session is not running")
@@ -6445,7 +6445,7 @@ impl Terminal {
             return Err("request contains control characters".into());
         }
         if line == "state" {
-            let midi = if self.modes.context_verified {
+            let midi = if self.modes.context_verified() {
                 mappings::program_label(self.context)
             } else {
                 "unverified".into()
@@ -6649,7 +6649,7 @@ impl Terminal {
             }
             if let Event::Pulse(knob) = &event {
                 let firing =
-                    self.output.is_some() && self.modes.wanted_run && !self.modes.suspended;
+                    self.output.is_some() && self.modes.wanted_run() && !self.modes.suspended();
                 let fired = self.fired(*knob)?.filter(|_| firing);
                 self.count_turn(*knob, fired.as_ref());
             }
@@ -6658,7 +6658,7 @@ impl Terminal {
                 let fired = self.fired(*pad)?;
                 if let (Event::Press(_), Some(mapping)) = (&event, &fired) {
                     let firing =
-                        self.output.is_some() && self.modes.wanted_run && !self.modes.suspended;
+                        self.output.is_some() && self.modes.wanted_run() && !self.modes.suspended();
                     // A risky one counts what it did once its second is up (`tick`).
                     self.count_press(*pad, Some(mapping).filter(|m| firing && !m.risky));
                 } else if matches!(event, Event::Press(_)) {
@@ -6670,7 +6670,7 @@ impl Terminal {
                 });
                 if let Some(path) = quit {
                     let running =
-                        self.output.is_some() && self.modes.wanted_run && !self.modes.suspended;
+                        self.output.is_some() && self.modes.wanted_run() && !self.modes.suspended();
                     match event {
                         Event::Press(pad) if running => self.holds.press(pad, Instant::now()),
                         Event::Release(pad, _) if self.holds.release(pad, Instant::now()) => {
@@ -6686,8 +6686,8 @@ impl Terminal {
             // next one the app selected now.
             if let Event::Press(pad) = &event
                 && self.output.is_some()
-                && self.modes.wanted_run
-                && !self.modes.suspended
+                && self.modes.wanted_run()
+                && !self.modes.suspended()
                 && (self.fired(*pad)?)
                     .is_some_and(|m| m.action == crate::actions::Action::HoldToTalk)
                 && self.talk_keys_stale(*pad)
@@ -6704,8 +6704,8 @@ impl Terminal {
             // one whose press wasn't seen) and Flow isn't started.
             if let Event::Press(pad) = &event
                 && self.output.is_some()
-                && self.modes.wanted_run
-                && !self.modes.suspended
+                && self.modes.wanted_run()
+                && !self.modes.suspended()
                 && (self.fired(*pad)?)
                     .is_some_and(|m| m.action == crate::actions::Action::HoldToTalk)
                 && let Some(why) = self.talk_refused()
@@ -6902,7 +6902,7 @@ impl Terminal {
             mappings::MouseStick::Left => pad.analog.left,
             mappings::MouseStick::Right => pad.analog.right,
         };
-        if !(self.output.is_some() && self.modes.wanted_run && !self.modes.suspended) {
+        if !(self.output.is_some() && self.modes.wanted_run() && !self.modes.suspended()) {
             self.pointer_carry = (0.0, 0.0);
             return;
         }
@@ -7265,7 +7265,7 @@ impl Terminal {
         self.device = Some(name);
         self.context = context;
         self.idle = config.idle_for(context); // not Program 1's, which the start set
-        self.modes.context_verified = true;
+        self.modes.verify_context(true);
         self.follow_programs = false;
         self.feedback_allowed = false;
         self.run_mappings = self.context_mappings(current);
@@ -7275,7 +7275,7 @@ impl Terminal {
     /// detection opens its input (found 15 Dec 2026: its pads stayed dead until Pause and
     /// Resume). A run it can't take pauses, naming its stage, as Flow's startup does.
     fn start_device(&mut self) -> Result<()> {
-        if !self.modes.wanted_run || self.device.is_none() {
+        if !self.modes.wanted_run() || self.device.is_none() {
             return Ok(());
         }
         let mappings = self.run_mappings.clone();
@@ -7316,7 +7316,7 @@ impl Terminal {
             let restored = controller.finish();
             self.input = None;
             if let Err(error) = restored {
-                self.modes.context_verified = false;
+                self.modes.verify_context(false);
                 self.feedback_allowed = false;
                 self.program_snapshot = None;
                 return Err(error);
@@ -7344,7 +7344,7 @@ impl Terminal {
     }
 
     fn select_program(&mut self, current: &[Mapping]) -> Result<()> {
-        let was_running = self.modes.wanted_run;
+        let was_running = self.modes.wanted_run();
         let akai = self.akai_program_names()?;
         let projects = mappings::load_config(&self.path)?.program_projects;
         let at = self.context;
@@ -7354,7 +7354,7 @@ impl Terminal {
         if let Some(context @ mappings::Context::Akai(slot)) = picked {
             let slot = slot.get();
             self.program_connection(ModeCause::Closed(Page::ProgSelect))?;
-            self.modes.context_verified = false;
+            self.modes.verify_context(false);
             self.feedback_allowed = false;
             let input = self
                 .input
@@ -7375,7 +7375,7 @@ impl Terminal {
             }
             self.program_snapshot = Some(snapshot);
             self.context = context;
-            self.modes.context_verified = true;
+            self.modes.verify_context(true);
             self.because(ModeCause::ProgramChosen(context));
             self.notice.clear();
             self.program_chosen(
@@ -7391,7 +7391,7 @@ impl Terminal {
             }
             self.reconnected = true;
         }
-        if self.modes.context_verified {
+        if self.modes.context_verified() {
             if was_running {
                 self.run_mode(&self.context_mappings(current), false)?;
             } else {
@@ -7409,7 +7409,7 @@ impl Terminal {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             self.tick()?;
-            if !self.modes.context_verified {
+            if !self.modes.context_verified() {
                 return Err(stage(Stage::ControllerIo)(&self.error));
             }
             if let Some(baseline) = self.controller.as_ref().and_then(|c| c.baseline) {
@@ -7679,7 +7679,7 @@ impl Terminal {
         self.waiting.clear(); // v7.7 ticket 269: a new detection gives its own reason
         self.modes.program_changing();
         self.suspend(why)?; // release keys before joining any controller work
-        self.modes.context_verified = false;
+        self.modes.verify_context(false);
         self.feedback_allowed = false;
         self.program_snapshot = None;
         if let Some(mut controller) = self.controller.take() {
@@ -7717,7 +7717,7 @@ impl Terminal {
             return Ok(());
         };
         if !here
-            && !self.modes.context_verified
+            && !self.modes.context_verified()
             && matches!(
                 observation,
                 crate::feedback::ProgramObservation::Detected { .. }
@@ -7756,7 +7756,7 @@ impl Terminal {
             } => {
                 let context = context.map(mappings::Context::akai);
                 self.program_names = names;
-                if self.modes.context_verified
+                if self.modes.context_verified()
                     && context == Some(self.context)
                     && self.program_snapshot == Some(payload)
                 {
@@ -7770,7 +7770,7 @@ impl Terminal {
                 self.suspend(ModeCause::ProgramDetected(context))?;
                 let Some(context) = context else {
                     self.modes.program_detected();
-                    self.modes.context_verified = false;
+                    self.modes.verify_context(false);
                     self.feedback_allowed = false;
                     self.program_snapshot = None;
                     // v7.7 ticket 253: say how to recover. A program picked on the Akai changes
@@ -7791,7 +7791,7 @@ impl Terminal {
                 }
                 self.context = context;
                 self.program_snapshot = Some(payload);
-                self.modes.context_verified = true;
+                self.modes.verify_context(true);
                 self.waiting.clear();
                 self.feedback_allowed = true;
                 self.error.clear();
@@ -7810,16 +7810,17 @@ impl Terminal {
                 let service_piano = piano && self.original.is_none();
                 // `/configure` and Practice only stay silent for one; Run asks after them.
                 if piano && !service_piano && !self.modes.follows_programs() {
-                    self.modes.wanted_run = false;
-                    // v7.7 ticket 204: this pause names its cause too (suspend follows).
-                    self.modes.pause_cause = Some(PauseCause::PianoNeedsRun);
+                    // v7.7 ticket 204: this pause names its cause too.
+                    self.modes.stay_paused(PauseCause::PianoNeedsRun);
                 }
                 // In a menu the next key read resumes output (`resume_configure`).
-                self.modes.suspended = !self.modes.wanted_run || service_piano || !self.at_menu;
+                if self.modes.wanted_run() && !service_piano && self.at_menu {
+                    self.modes.fire();
+                }
                 let all = self.with_gamepad(&self.run_mappings)?;
                 if self.output.is_none()
-                    && self.modes.wanted_run
-                    && !self.modes.suspended
+                    && self.modes.wanted_run()
+                    && !self.modes.suspended()
                     && !all.is_empty()
                 {
                     self.output = Some(crate::keyboard::Output::new(&all)?);
@@ -8267,7 +8268,7 @@ impl Terminal {
         }
         self.resolver = None; // no idle update under an unverified preset transition
         self.suspend(ModeCause::ProgramChanged)?;
-        self.modes.context_verified = false;
+        self.modes.verify_context(false);
         self.feedback_allowed = false;
         self.program_snapshot = None;
         self.retry = None;
@@ -8497,7 +8498,7 @@ impl Terminal {
         if self.dictation.repair_due()
             && self.service()
             && self.at_menu
-            && self.modes.wanted_run
+            && self.modes.wanted_run()
             && !self.dictation.pending()
             && !self.actions.busy()
             && (self.dictation).repair_ready(
@@ -8633,7 +8634,7 @@ impl Terminal {
         if let Some(controller) = &mut self.controller
             && let Err(error) = controller.poll()
         {
-            self.modes.context_verified = false;
+            self.modes.verify_context(false);
             self.feedback_allowed = false;
             self.program_snapshot = None;
             self.resolver = None;
@@ -8674,7 +8675,7 @@ impl Terminal {
     }
 
     fn feedback_enabled(&self) -> bool {
-        self.modes.context_verified
+        self.modes.context_verified()
             && self.feedback_allowed
             && (self.idle.enabled() || self.run_mappings.iter().any(|m| m.feedback.enabled()))
     }
@@ -8732,7 +8733,7 @@ impl Terminal {
                     .into(),
             );
         }
-        if !self.modes.context_verified {
+        if !self.modes.context_verified() {
             return Err(
                 "validation: unverified program transition; select /prog-select before resuming"
                     .into(),
@@ -8783,7 +8784,7 @@ Changing musical settings while running is unsupported.",
         self.run_mappings = mappings.to_vec();
         self.refuse_control_socket("session paused");
         self.wants_run(self.modes.why_or_resumed());
-        self.modes.suspended = false;
+        self.modes.fire();
         let all = self.with_gamepad(mappings)?;
         if all.is_empty() && !self.feedback_enabled() {
             self.motion = crate::motion::Motion::default();
@@ -8842,7 +8843,7 @@ Changing musical settings while running is unsupported.",
                 &self.detector.down,
                 &mut self.reconnected,
             )?;
-            if self.modes.wanted_run && !self.modes.suspended && self.modes.context_verified {
+            if self.modes.wanted_run() && !self.modes.suspended() && self.modes.context_verified() {
                 output.keyboard.resume();
             }
         }
@@ -8851,7 +8852,7 @@ Changing musical settings while running is unsupported.",
         self.motion.renew(&self.run_mappings)?;
         self.motion.resume();
         self.connecting = false;
-        self.error = if !self.modes.context_verified {
+        self.error = if !self.modes.context_verified() {
             "Reconnected but preset/input calibration is unverified; select /prog-select and confirm the matching preset before resuming.".into()
         } else {
             String::new()
@@ -8868,12 +8869,10 @@ Changing musical settings while running is unsupported.",
     /// program is re-confirmed and a reconnect is scheduled. v7.9 ticket 211: while one is
     /// pending (`retry`, or the program watch reopening it), `midi_lost` lets Learn say so.
     fn input_lost(&mut self, error: Box<dyn std::error::Error>) {
-        let resume = self.modes.wanted_run;
-        self.modes.context_verified = false;
+        self.modes.verify_context(false);
         self.feedback_allowed = false;
         self.program_snapshot = None;
-        let cleanup = self.suspend(ModeCause::DeviceLost);
-        self.modes.suspended = true;
+        let cleanup = self.suspend(ModeCause::DeviceLost); // the run stays wanted
         // v7.9 ticket 297: the device went away; whether the agent's level changed meanwhile
         // can't be known, so the knobs start fresh.
         self.motion = crate::motion::Motion::default();
@@ -8895,7 +8894,6 @@ Changing musical settings while running is unsupported.",
         self.reset_input_lights();
         self.last_press = None;
         if self.output.is_some() {
-            self.modes.wanted_run = resume;
             self.reconnected = true;
             self.connecting = false;
             self.retry = if self.follow_programs {
@@ -9143,7 +9141,7 @@ Changing musical settings while running is unsupported.",
             true,
         )
         .inspect_err(|_| {
-            self.modes.context_verified = false;
+            self.modes.verify_context(false);
             self.feedback_allowed = false;
             self.program_snapshot = None;
         })?;
@@ -9211,7 +9209,7 @@ Changing musical settings while running is unsupported.",
             match restored {
                 Ok(payload) => self.program_snapshot = Some(payload),
                 Err(error) => {
-                    self.modes.context_verified = false;
+                    self.modes.verify_context(false);
                     self.feedback_allowed = false;
                     self.program_snapshot = None;
                     return Err(format!(
@@ -9539,7 +9537,7 @@ impl Screen for Terminal {
 }
 impl Devices for Terminal {
     fn paused(&self) -> bool {
-        !self.modes.wanted_run
+        !self.modes.wanted_run()
     }
     fn run_now(&mut self) -> Result<()> {
         let saved = mappings::load_config(&self.path)?.mappings;
@@ -9598,7 +9596,7 @@ impl Devices for Terminal {
     fn prompt_page(&mut self, on: bool) -> Result<()> {
         // v7.9 ticket 92: only a menu (`/configure`, `menu_fires`) resumes output after the
         // page, so running output with none around it is refused before anything changes.
-        if on && self.modes.wanted_run && !self.modes.suspended && !self.modes.configuring() {
+        if on && self.modes.wanted_run() && !self.modes.suspended() && !self.modes.configuring() {
             return Err(
                 "prompt page: open it from a menu; output is running and nothing would resume it; nothing changed"
                     .into(),
@@ -9731,7 +9729,7 @@ impl Devices for Terminal {
     }
     fn program(&self) -> Option<(crate::mappings::Context, crate::feedback::Payload)> {
         self.program_snapshot
-            .filter(|_| self.modes.context_verified)
+            .filter(|_| self.modes.context_verified())
             .map(|payload| (self.context, payload))
     }
     fn known_label(&self, control: Control, current: &[Mapping]) -> Option<String> {
@@ -21642,7 +21640,7 @@ fn daemon_in(ui: &mut Terminal, path: &Path, current: Vec<Mapping>) -> Result<()
         .filter(|m| m.context == mappings::Context::FIRST)
         .cloned()
         .collect();
-    ui.modes.context_verified = false;
+    ui.modes.verify_context(false);
     ui.follow_programs = true;
     ui.use_device(&config, &current)?;
     ui.open_gamepad();
@@ -21675,7 +21673,7 @@ fn daemon_in(ui: &mut Terminal, path: &Path, current: Vec<Mapping>) -> Result<()
         let status = format!(
             "{} {} | {} | {} | {}",
             mappings::program_label(ui.context),
-            if ui.modes.context_verified {
+            if ui.modes.context_verified() {
                 "verified"
             } else {
                 "unverified"
@@ -21802,7 +21800,7 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
         if ui.tab == 3 {
             ui.tick()?;
         }
-        let running = ui.modes.wanted_run;
+        let running = ui.modes.wanted_run();
         let targets = (ui.tab_panes(ui.tab, 80, usize::MAX).into_iter())
             .flat_map(|(_, entries)| entries.into_iter().map(|(_, open)| open))
             .collect::<Vec<_>>();
@@ -21878,7 +21876,7 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
                 ui.menu = next_row(&opens, ui.menu, 1).unwrap_or(ui.menu);
                 continue;
             }
-            Some(Key::Enter) if ui.modes.wanted_run == running => {
+            Some(Key::Enter) if ui.modes.wanted_run() == running => {
                 match targets[ui.menu] {
                     Some(Open::Command(command)) => return Ok(Some(command)),
                     Some(Open::Agent(number)) => {
@@ -22031,7 +22029,7 @@ fn session_in(
     if initial == "configure" {
         return configure(ui, path, &mut current);
     }
-    ui.modes.context_verified = false;
+    ui.modes.verify_context(false);
     ui.follow_programs = true;
     ui.use_device(&config, &current)?;
     ui.open_gamepad();
@@ -22126,14 +22124,14 @@ fn dispatch_menu(
     if matches!(command, 11 | 21) {
         return quit_command(ui, command == 21);
     }
-    let was_running = ui.modes.wanted_run;
+    let was_running = ui.modes.wanted_run();
     // v7.7 ticket 243: this config's agents, for the labels (read-only peek).
     let agents = mappings::read_config(path).ok().map(|c| c.agents);
     let result = match command {
         0 => ui.configure(path, current),
         // v7.7 ticket 204: the key, the click, or Find's /pause that did it.
-        1 if ui.modes.wanted_run => ui.pause_by(opened_by),
-        1 if !ui.modes.context_verified => {
+        1 if ui.modes.wanted_run() => ui.pause_by(opened_by),
+        1 if !ui.modes.context_verified() => {
             let others = !(ui.approved_buttons.is_empty() && ui.picked_keys.is_empty());
             match resume_refused(&ui.modes, others) {
                 Some(why) => choose(ui, why, &strings(&["Back"])).map(|_| ()),
@@ -22247,7 +22245,7 @@ fn dispatch_menu(
             match note {
                 Ok(Some(note)) => ui.notice = note,
                 // An old message, or a control's pressed there, isn't this command's.
-                Ok(None) if was_running && ui.modes.context_verified => ui.notice.clear(),
+                Ok(None) if was_running && ui.modes.context_verified() => ui.notice.clear(),
                 Ok(None) => {}
                 Err(error) => ui.notice = stage(Stage::Validation)(error).to_string(),
             }
@@ -22325,7 +22323,7 @@ fn dispatch_menu(
     };
     let result = result.and(followed).and_then(|()| {
         // Paused in the command's screens (View + Menu): it stays paused.
-        if ui.modes.context_verified && was_running && ui.modes.wanted_run && resumes {
+        if ui.modes.context_verified() && was_running && ui.modes.wanted_run() && resumes {
             // Undo, History and Reload say what they did once their screens are closed, so it
             // stays through the resume. A message from another command's screens ends here.
             let said = ui.notice.clone();
@@ -22335,7 +22333,7 @@ fn dispatch_menu(
             }
         } else if command == SETTING + 18 && was_running {
             ui.reload_keyboard()?;
-        } else if refresh_idle_after_menu(command, was_running, ui.modes.context_verified) {
+        } else if refresh_idle_after_menu(command, was_running, ui.modes.context_verified()) {
             // Menus may restore the original hardware baseline; paused mode still owns its idle setup.
             ui.selected_idle()?;
         }
@@ -22352,7 +22350,7 @@ impl Terminal {
     /// Err only when the session is stopping.
     fn command_failed(&mut self, command: usize, error: Box<dyn std::error::Error>) -> Result<()> {
         if matches!(command, 8 | 9 | 10 | 14) {
-            self.modes.context_verified = false;
+            self.modes.verify_context(false);
             self.feedback_allowed = false;
             self.program_snapshot = None;
         }

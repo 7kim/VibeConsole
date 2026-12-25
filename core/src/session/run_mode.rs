@@ -3,7 +3,7 @@
 //! lights and ports a change lets go.
 
 use super::pause::PauseCause;
-use crate::mappings;
+use crate::{Result, keyboard::Output, mappings};
 use std::fmt;
 
 /// What the session is doing, as the journal and `doctor` name it.
@@ -185,17 +185,54 @@ impl fmt::Display for ModeCause {
 }
 
 /// What the session is doing and wants to do: what to resume to, whether output is let through,
-/// and the screens open over the run. Only [`Self::enter`], behind the terminal's one gate,
-/// opens and closes those screens.
+/// and the screens open over the run. What decides whether output runs is read here and changed
+/// only by the functions below (v9 ticket 148). A new mode needs the proof that the held keys
+/// were let go:
+///
+/// ```
+/// use vibeconsole_core::session::run_mode::{Modes, RunMode};
+/// let mut modes = Modes::started();
+/// let mut keyboard = None; // no output opened yet
+/// let (released, result) = modes.let_go(&mut keyboard);
+/// modes.enter(&RunMode::Quitting, released, result.is_ok());
+/// assert_eq!(modes.mode(false), RunMode::Quitting);
+/// ```
+/// Without it, or with one made up, it doesn't compile:
+/// ```compile_fail,E0061
+/// use vibeconsole_core::session::run_mode::{Modes, RunMode};
+/// let mut modes = Modes::started();
+/// modes.enter(&RunMode::Quitting, true);
+/// ```
+/// ```compile_fail,E0423
+/// use vibeconsole_core::session::run_mode::{Modes, Released, RunMode};
+/// let mut modes = Modes::started();
+/// modes.enter(&RunMode::Quitting, Released(()), true);
+/// ```
+/// Nor does one proof used twice, or a field set from outside:
+/// ```compile_fail,E0382
+/// use vibeconsole_core::session::run_mode::{Modes, RunMode};
+/// let mut modes = Modes::started();
+/// let (released, _) = modes.let_go(&mut None);
+/// modes.enter(&RunMode::Detecting, released, true);
+/// modes.enter(&RunMode::Quitting, released, true);
+/// ```
+/// ```compile_fail,E0616
+/// use vibeconsole_core::session::run_mode::Modes;
+/// Modes::started().suspended = false;
+/// ```
+/// ```compile_fail,E0616
+/// use vibeconsole_core::session::run_mode::Modes;
+/// Modes::started().wanted_run = false;
+/// ```
 pub struct Modes {
     /// Run is wanted: a pause ends it, a lost device doesn't.
-    pub wanted_run: bool,
+    wanted_run: bool,
     /// Nothing fires: a transition let everything go and nothing has resumed since.
-    pub suspended: bool,
+    suspended: bool,
     /// v7.7 ticket 204: why output was last paused (a key, a click, an event; never prompt text).
-    pub pause_cause: Option<PauseCause>,
+    pause_cause: Option<PauseCause>,
     /// The Akai's program is the one its mappings are for.
-    pub context_verified: bool,
+    context_verified: bool,
     /// v7.9 ticket 211: the MIDI input was lost and a reconnect is pending; cleared once open.
     pub midi_lost: bool,
     configuring: bool,
@@ -218,6 +255,9 @@ pub struct Modes {
     pub released: usize,
     pub drained: usize,
 }
+/// The held keys were let go: only [`Modes::let_go`] makes one, and one opens one mode.
+pub struct Released(());
+
 impl Modes {
     /// A session that just started.
     pub fn started() -> Self {
@@ -280,12 +320,24 @@ impl Modes {
             "RUNNING".into()
         }
     }
+    /// Nothing fires from here on, and every held key is let go; an output that can't is closed.
+    pub fn let_go(&mut self, output: &mut Option<Output>) -> (Released, Result<()>) {
+        self.suspended = true;
+        let result = output.as_mut().map_or(Ok(()), Output::pause);
+        if result.is_err() {
+            *output = None;
+        }
+        (Released(()), result)
+    }
     /// The gate let everything go (`clean`: with no error): `to`'s screen opens, or the screens
-    /// over the run close. True: the mode is settled, so its journal line is due. The shell calls
-    /// this only after it released every held key and drained the queued MIDI.
-    pub fn enter(&mut self, to: &RunMode, clean: bool) -> bool {
+    /// over the run close. True: the mode is settled, so its journal line is due. The shell also
+    /// cancelled what waited, restored its feedback and drained the queued MIDI.
+    pub fn enter(&mut self, to: &RunMode, _: Released, clean: bool) -> bool {
         match to {
-            RunMode::Paused { .. } => {}
+            RunMode::Paused { cause } => {
+                self.pause_cause.clone_from(cause);
+                self.wanted_run = false;
+            }
             RunMode::Quitting => self.quitting = true,
             // A screen opens only once everything was let go.
             RunMode::Configuring | RunMode::Detecting | RunMode::Practicing if !clean => {}
@@ -311,6 +363,42 @@ impl Modes {
         }
         true
     }
+    /// Run is wanted; nothing fires before [`Self::fire`].
+    pub fn want_run(&mut self) {
+        self.wanted_run = true;
+    }
+    pub fn wanted_run(&self) -> bool {
+        self.wanted_run
+    }
+    /// Output runs again: the keyboard has the mappings of now.
+    pub fn fire(&mut self) {
+        self.suspended = false;
+    }
+    pub fn suspended(&self) -> bool {
+        self.suspended
+    }
+    /// The run ends right after the gate, which kept its mode: only while nothing fires.
+    pub fn stay_paused(&mut self, cause: PauseCause) {
+        debug_assert!(self.suspended, "a pause while output runs is a transition");
+        if self.suspended {
+            self.wanted_run = false;
+            self.pause_cause = Some(cause);
+        }
+    }
+    /// Another cause for the pause it is in.
+    pub fn name_pause(&mut self, cause: PauseCause) {
+        self.pause_cause = Some(cause);
+    }
+    pub fn pause_cause(&self) -> Option<&PauseCause> {
+        self.pause_cause.as_ref()
+    }
+    /// Whether the Akai's program is the one its mappings are for.
+    pub fn verify_context(&mut self, verified: bool) {
+        self.context_verified = verified;
+    }
+    pub fn context_verified(&self) -> bool {
+        self.context_verified
+    }
     /// Mapped controls fire in a menu.
     pub fn configuring(&self) -> bool {
         self.configuring && !self.silent
@@ -328,8 +416,12 @@ impl Modes {
     pub fn akai_owned(&self) -> bool {
         self.akai_owned
     }
+    /// The screen just opened holds the Akai's port, or not: only while nothing fires.
     pub fn own_akai(&mut self, owned: bool) {
-        self.akai_owned = owned;
+        debug_assert!(self.suspended, "the Akai changes hands in a transition");
+        if self.suspended {
+            self.akai_owned = owned;
+        }
     }
     pub fn stay_silent(&mut self) {
         self.silent = true;
@@ -382,5 +474,21 @@ impl Modes {
         Some(format!(
             "{from} → {to}{why} | keys released: {released} | MIDI messages dropped: {drained}"
         ))
+    }
+}
+/// Scripted tests put a session in a mode without its shell.
+#[cfg(feature = "fakes")]
+impl Modes {
+    pub fn fake_enter(&mut self, to: &RunMode) {
+        self.enter(to, Released(()), true);
+    }
+    pub fn fake_wanted(&mut self, wanted: bool) {
+        self.wanted_run = wanted;
+    }
+    pub fn fake_suspended(&mut self, suspended: bool) {
+        self.suspended = suspended;
+    }
+    pub fn fake_pause_cause(&mut self, cause: Option<PauseCause>) {
+        self.pause_cause = cause;
     }
 }

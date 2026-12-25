@@ -36,7 +36,7 @@ fn session(
         ],
     });
     mappings::save_config(&ui.path, &config).unwrap();
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     let (input, midi) = midi::Input::fake();
     ui.input = Some(input);
     let clock = stop_clock(&mut ui);

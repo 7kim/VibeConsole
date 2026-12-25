@@ -78,7 +78,7 @@ impl Desk {
         let mut output = crate::keyboard::Output::recording(&[mapping]).unwrap();
         output.keyboard.resume();
         ui.output = Some(output);
-        ui.modes.suspended = false;
+        ui.modes.fire();
         let mut desk = Self {
             dir,
             ui,

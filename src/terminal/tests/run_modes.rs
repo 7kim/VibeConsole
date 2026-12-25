@@ -53,7 +53,7 @@ fn every_mode_is_entered_through_one_gate_and_journaled() {
         (Quitting, ModeCause::Quit, "quitting (quit)"),
     ] {
         let (dir, mut ui, _ran, _) = configure_session("one-gate");
-        ui.modes.context_verified = true;
+        ui.modes.verify_context(true);
         let (input, midi) = midi::Input::fake();
         ui.input = Some(input);
         scripted(&mut ui, []);
@@ -99,7 +99,7 @@ fn a_program_change_is_journaled_but_a_layer_or_profile_is_not() {
         mappings: Vec::new(),
     });
     mappings::save_config(&path, &config).unwrap();
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     ui.follow_programs = true;
     ui.at_menu = true;
     let (input, midi) = midi::Input::fake();
@@ -127,7 +127,7 @@ fn a_program_change_is_journaled_but_a_layer_or_profile_is_not() {
         journaled(&mut ui),
         ["running → running (Xbox program 3 chosen)"]
     );
-    ui.modes.enter(&RunMode::Configuring, true);
+    ui.modes.fake_enter(&RunMode::Configuring);
     ui.tick().unwrap();
     journaled(&mut ui);
     // Seen by the Akai's watch, without a "changed" first.
@@ -160,11 +160,11 @@ fn every_change_of_a_session_says_why() {
     let (dir, mut ui, _ran, _) = configure_session("cause-session");
     let path = dir.join("mappings.tsv");
     let mut current = mappings::load_config(&path).unwrap().mappings;
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     ui.follow_programs = true;
     ui.at_menu = true;
-    ui.modes.wanted_run = false;
-    ui.modes.suspended = true;
+    ui.modes.fake_wanted(false);
+    ui.modes.fake_suspended(true);
     let (first, _midi) = midi::Input::fake();
     let (second, _midi_again) = midi::Input::fake();
     ui.input = Some(first);
@@ -268,10 +268,10 @@ fn a_cause_is_never_hidden_or_wrong() {
     );
     // The device lost inside Configure, and a program that can't be read.
     let in_configure = |ui: &mut Terminal| {
-        ui.modes.wanted_run = true;
-        ui.modes.context_verified = true;
-        ui.modes.enter(&RunMode::Configuring, true);
-        ui.modes.suspended = false;
+        ui.modes.want_run();
+        ui.modes.verify_context(true);
+        ui.modes.fake_enter(&RunMode::Configuring);
+        ui.modes.fire();
         ui.journal_mode();
         journaled(ui);
     };
@@ -283,7 +283,7 @@ fn a_cause_is_never_hidden_or_wrong() {
         ["configuring → configuring (the MIDI device was lost)"]
     );
     in_configure(&mut ui);
-    ui.modes.enter(&RunMode::Running, true);
+    ui.modes.fake_enter(&RunMode::Running);
     ui.modes.midi_lost = false;
     ui.journal_mode();
     journaled(&mut ui);
@@ -301,7 +301,7 @@ fn a_cause_is_never_hidden_or_wrong() {
 #[test]
 fn a_drained_release_and_program_change_are_not_lost() {
     let (dir, mut ui, _ran, _) = configure_session("drained-release");
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     let (input, midi) = midi::Input::fake();
     ui.input = Some(input);
     midi.send(SHIFT_PAD);
@@ -314,9 +314,9 @@ fn a_drained_release_and_program_change_are_not_lost() {
     assert_eq!(keys(&ui)[2..], HELD, "the next press fires");
     midi.send([0xC0, 2, 0]);
     ui.pause(PauseCause::PauseCommand).unwrap();
-    assert!(ui.modes.context_verified);
+    assert!(ui.modes.context_verified());
     ui.tick().unwrap();
-    assert!(!ui.modes.context_verified, "the program is unknown now");
+    assert!(!ui.modes.context_verified(), "the program is unknown now");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -330,7 +330,7 @@ fn a_program_changed_on_the_akai_in_configure_keeps_configure_open() {
     config.mappings.push(third);
     mappings::save_config(&path, &config).unwrap();
     let mut current = config.mappings;
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     ui.follow_programs = true;
     let mut controller = crate::feedback::Controller::fake_for_reset(Default::default());
     controller.program = Some(program(2));
@@ -351,20 +351,20 @@ fn a_program_changed_on_the_akai_in_configure_keeps_configure_open() {
         "Configure stayed open for every step"
     );
     assert_eq!(ui.context, mappings::Context::akai(2));
-    assert!(ui.modes.wanted_run && ui.modes.context_verified);
+    assert!(ui.modes.wanted_run() && ui.modes.context_verified());
     assert_eq!(
         keys(&ui),
         [(K::KEY_F9, true), (K::KEY_F9, false)],
         "Program 3 fires there"
     );
     // Seen as a change first: Learn waits for the new program instead of using the old one.
-    ui.modes.enter(&RunMode::Configuring, true);
+    ui.modes.fake_enter(&RunMode::Configuring);
     ui.observe_program(Changed).unwrap();
-    assert!(ui.modes.program_pending() && !ui.modes.context_verified);
+    assert!(ui.modes.program_pending() && !ui.modes.context_verified());
     ui.observe_program(program(4)).unwrap();
-    assert!(!ui.modes.program_pending() && ui.modes.context_verified && ui.modes.suspended);
+    assert!(!ui.modes.program_pending() && ui.modes.context_verified() && ui.modes.suspended());
     // A screen that holds the Akai's own port still stops.
-    ui.modes.enter(&RunMode::Running, true);
+    ui.modes.fake_enter(&RunMode::Running);
     let stopped = ui.menu_fires(Page::Settings, true, |ui| ui.observe_program(Changed));
     assert!(
         stopped
@@ -379,9 +379,9 @@ fn a_program_changed_on_the_akai_in_configure_keeps_configure_open() {
 #[test]
 fn learn_waits_while_the_akais_program_is_detected_again() {
     let (dir, mut ui, _ran, pads) = configure_session("learn-program");
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     ui.follow_programs = true;
-    ui.modes.enter(&RunMode::Configuring, true);
+    ui.modes.fake_enter(&RunMode::Configuring);
     ui.observe_program(Changed).unwrap();
     scripted(
         &mut ui,
@@ -407,7 +407,7 @@ type Ram = Arc<std::sync::Mutex<[u8; 245]>>;
 /// A verified fake Akai in a running session: its RAM (with the session's octave on it, if
 /// `change`), its unplug switch and its MIDI.
 fn with_akai(ui: &mut Terminal, change: bool) -> (Ram, Arc<AtomicBool>, midi::FakeMidi) {
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     let (input, midi) = midi::Input::fake();
     ui.input = Some(input);
     let ram = Arc::new(std::sync::Mutex::new(ORIGINAL));
@@ -560,7 +560,7 @@ fn practice_lists_presses_and_sends_nothing() {
     config.mappings.push(risky);
     mappings::save_config(&path, &config).unwrap();
     let mut current = config.mappings;
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     ui.run_mappings = ui.context_mappings(&current);
     let counts = format!("{:?}", ui.usage_pending);
     let press = |pad| Step::Events(vec![Event::Press(pad)]);
@@ -603,7 +603,7 @@ fn practice_lists_presses_and_sends_nothing() {
     assert_eq!(keys(&ui), [], "no key, also from the hold Practice left");
     assert_eq!(format!("{:?}", ui.usage_pending), counts, "nothing counted");
     assert!(
-        ui.modes.wanted_run && !ui.modes.practicing(),
+        ui.modes.wanted_run() && !ui.modes.practicing(),
         "running again"
     );
     assert!(
@@ -622,7 +622,7 @@ fn practice_pauses_and_leaves_the_run_as_it_was() {
     let (dir, mut ui, _ran, pads) = configure_session("practice-pause");
     let path = dir.join("mappings.tsv");
     let mut current = mappings::load_config(&path).unwrap().mappings;
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     stand_in(&mut ui);
     stop_clock(&mut ui);
     let (view, menu) = (Control::button(8), Control::button(9));
@@ -662,9 +662,14 @@ fn practice_pauses_and_leaves_the_run_as_it_was() {
             "{last}"
         );
         assert_eq!(keys(&ui).len(), before);
-        assert_eq!(ui.modes.wanted_run, !paused, "{:?}", ui.modes.pause_cause);
+        assert_eq!(
+            ui.modes.wanted_run(),
+            !paused,
+            "{:?}",
+            ui.modes.pause_cause()
+        );
         if paused {
-            assert_eq!(ui.modes.pause_cause, Some(PauseCause::PauseCommand));
+            assert_eq!(ui.modes.pause_cause(), Some(&PauseCause::PauseCommand));
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -674,7 +679,7 @@ fn practice_pauses_and_leaves_the_run_as_it_was() {
 #[test]
 fn a_lock_in_practice_never_undoes_the_users_pause() {
     let (dir, mut ui, _ran, _) = configure_session("practice-lock");
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     ui.pause(PauseCause::PauseCommand).unwrap();
     let locks = |on| {
         Step::With(Box::new(move |ui: &mut Terminal| {
@@ -686,8 +691,8 @@ fn a_lock_in_practice_never_undoes_the_users_pause() {
     ui.at_menu = true;
     ui.tick().unwrap();
     ui.tick().unwrap();
-    assert!(!ui.modes.wanted_run && ui.modes.suspended);
-    assert_eq!(ui.modes.pause_cause, Some(PauseCause::PauseCommand));
+    assert!(!ui.modes.wanted_run() && ui.modes.suspended());
+    assert_eq!(ui.modes.pause_cause(), Some(&PauseCause::PauseCommand));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -698,7 +703,7 @@ fn a_pad_let_go_in_practice_fires_on_its_next_press() {
     let (dir, mut ui, _ran, pads) = configure_session("practice-held");
     let path = dir.join("mappings.tsv");
     let mut current = mappings::load_config(&path).unwrap().mappings;
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     let (input, midi) = midi::Input::fake();
     ui.input = Some(input);
     midi.send(DOWN_PAD);
@@ -732,13 +737,13 @@ fn a_piano_program_picked_in_configure_does_not_pause_there() {
     piano.context = mappings::Context::akai(2);
     config.mappings.push(piano);
     mappings::save_config(&path, &config).unwrap();
-    ui.modes.context_verified = true;
-    ui.modes.enter(&RunMode::Configuring, true);
+    ui.modes.verify_context(true);
+    ui.modes.fake_enter(&RunMode::Configuring);
     ui.observe_program(program(2)).unwrap();
-    assert!(ui.modes.wanted_run && ui.modes.pause_cause.is_none());
+    assert!(ui.modes.wanted_run() && ui.modes.pause_cause().is_none());
     assert_eq!(ui.mode(), RunMode::Configuring);
     assert!(
-        ui.modes.suspended,
+        ui.modes.suspended(),
         "silent: only Run confirms piano mappings"
     );
     std::fs::remove_dir_all(dir).unwrap();
@@ -750,7 +755,7 @@ fn a_workers_crash_in_configure_names_configure() {
     let (dir, mut ui, _ran, _) = configure_session("crash-configure");
     let path = dir.join("mappings.tsv");
     let mut current = mappings::load_config(&path).unwrap().mappings;
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     let crash = Step::With(Box::new(|ui: &mut Terminal| {
         crash::note(&ui.crash, "a worker's bug".into());
         ui.tick()
@@ -790,7 +795,7 @@ fn an_ai_setup_is_tried_in_practice_before_it_is_saved() {
         mappings: vec![Mapping::new(pads[1], "Ctrl+S", "tap").unwrap()],
     })
     .unwrap();
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     let counts = format!("{:?}", ui.usage_pending);
     let ask = |ui: &mut Terminal, profile: Option<&str>, last: &[Key]| {
         ui.profile = profile.map(Into::into);
@@ -894,7 +899,7 @@ fn practice_tries_the_profile_chosen_there_and_gives_it_back() {
         mappings::save_config(&path, &config).unwrap();
         let saved = config_folder(&path);
         let own = config.choice(None);
-        ui.modes.context_verified = true;
+        ui.modes.verify_context(true);
         stand_in(&mut ui);
         stop_clock(&mut ui);
         ui.set_profile(own.clone()).unwrap();
@@ -967,7 +972,7 @@ fn practice_tries_the_profile_chosen_there_and_gives_it_back() {
         assert_eq!(ui.config().unwrap().lock, lock);
         assert!(!ui.notice.contains("Browser"), "{}", ui.notice);
         if pause {
-            assert!(ui.modes.wanted_run, "Esc goes on with the run, as before");
+            assert!(ui.modes.wanted_run(), "Esc goes on with the run, as before");
         }
         // The next press fires the saved mapping.
         midi.send(DOWN_PAD);
@@ -1000,7 +1005,7 @@ fn a_hold_begun_before_the_practice_profile_changes_never_runs() {
         mappings: vec![risky("F7")],
     }];
     mappings::save_config(&path, &config).unwrap();
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     let press = || Step::Events(vec![Event::Press(pads[1])]);
     let second = || Step::Sleep(Duration::from_millis(1050));
     for (left, ran) in [(false, true), (true, false)] {
@@ -1032,7 +1037,7 @@ fn an_app_focused_during_practice_decides_the_profile_after_it() {
         })
         .into();
     mappings::save_config(&path, &config).unwrap();
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     let focus = |app: Option<&'static str>| {
         Step::With(Box::new(move |ui: &mut Terminal| {
             let config = ui.config()?;
@@ -1070,7 +1075,7 @@ fn practice_tries_a_suggested_profile_that_isnt_saved() {
     let path = dir.join("mappings.tsv");
     let mut candidate = mappings::load_config(&path).unwrap();
     let saved = config_folder(&path);
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     // Without profiles the page has no line for them, and the arrows do nothing.
     scripted(&mut ui, [Step::Key(Key::Right), Step::Key(Key::Escape)]);
     ui.practise(None).unwrap();
@@ -1126,7 +1131,7 @@ fn a_knob_turned_before_practice_sends_nothing_after_it() {
             crate::actions::Action::Choice(vec![prompt("one"), prompt("two")]),
         )
         .unwrap();
-        ui.modes.context_verified = true;
+        ui.modes.verify_context(true);
         ui.motion = crate::motion::Motion::new(&[mapping]).unwrap();
         let (input, midi) = midi::Input::fake();
         ui.input = Some(input);

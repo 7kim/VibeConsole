@@ -1150,7 +1150,7 @@ pub fn ask_kind(block: usize) -> Option<AskKind> {
 /// Why Resume is refused: no program of the Akai's is verified, and nothing else can fire
 /// (`others`: an added button device or a picked key).
 pub fn resume_refused(modes: &Modes, others: bool) -> Option<&'static str> {
-    (!modes.context_verified && !others).then_some(
+    (!modes.context_verified() && !others).then_some(
         "Select /prog-select before running.\nChoose the matching hardware program, then select Run. No mapped actions are enabled yet.",
     )
 }

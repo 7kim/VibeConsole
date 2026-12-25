@@ -570,7 +570,7 @@ impl Terminal {
     pub(super) fn also_in_use(&self) -> String {
         let xbox = self.last_xbox && self.gamepad.is_some();
         let other = match (xbox, self.context.slot()) {
-            (true, Some(slot)) if self.input.is_some() && self.modes.context_verified => {
+            (true, Some(slot)) if self.input.is_some() && self.modes.context_verified() => {
                 format!(" | Akai Prog {}", slot + 1)
             }
             (false, _) if (self.gamepad.iter()).any(|p| !p.connected().is_empty()) => {
@@ -615,7 +615,7 @@ impl Terminal {
         }
         if let Some(program) = config.program_of(Device::Akai, name)
             && (self.device.is_some()
-                || !self.modes.context_verified
+                || !self.modes.context_verified()
                 || self.context != mappings::Context::akai(program - 1))
         {
             said += &format!("; Akai: choose Prog {program}");

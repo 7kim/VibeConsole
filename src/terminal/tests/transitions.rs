@@ -43,7 +43,7 @@ fn map_xbox(ui: &mut Terminal, button: Control, key: &str, behavior: &str) {
 #[test]
 fn release_all_observes_a_queued_note_off_so_the_next_press_fires() {
     let (dir, mut ui, _ran, _) = configure_session("b1-release-note-off");
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     let (input, midi) = midi::Input::fake();
     ui.input = Some(input);
     midi.send(SHIFT_ON);
@@ -69,7 +69,7 @@ fn pause_drops_an_unread_xbox_press_before_resume() {
     let (dir, mut ui, _ran, _) = configure_session("b2-pause-xbox");
     let a = Control::button(0);
     map_xbox(&mut ui, a, "F5", "tap");
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     ui.at_menu = true;
     let clock = stop_clock(&mut ui);
     clock.advance(Duration::from_millis(1));
@@ -96,7 +96,7 @@ fn combo_resume_does_not_fire_a_press_made_while_paused() {
     let (dir, mut ui, _ran, _) = configure_session("b3-combo-resume");
     let a = Control::button(0);
     map_xbox(&mut ui, a, "F5", "tap");
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     ui.at_menu = true;
     let clock = stop_clock(&mut ui);
     ui.pause(PauseCause::PauseCommand).unwrap();
@@ -104,7 +104,7 @@ fn combo_resume_does_not_fire_a_press_made_while_paused() {
     ui.gamepad.as_mut().unwrap().stand_in_button(a, true);
     ui.combo_resume = true;
     ui.tick().unwrap();
-    assert!(!ui.modes.suspended, "resumed: {}", ui.error);
+    assert!(!ui.modes.suspended(), "resumed: {}", ui.error);
     assert_eq!(
         downs(&ui, K::KEY_F5),
         0,
@@ -124,7 +124,7 @@ fn release_all_drops_an_unread_layer_button_tap() {
     let (dir, mut ui, _ran, _) = configure_session("b4-lb-tap");
     let lb = Control::button(4);
     map_xbox(&mut ui, lb, "F5", "tap");
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     let clock = stop_clock(&mut ui);
     clock.advance(Duration::from_millis(1));
     let pad = ui.gamepad.as_mut().unwrap();
@@ -149,8 +149,8 @@ fn release_all_drops_an_unread_layer_button_tap() {
 #[test]
 fn configure_detection_observes_a_note_off_after_program_change() {
     let (dir, mut ui, _ran, _) = configure_session("b5-detect-note-off");
-    ui.modes.context_verified = true;
-    ui.modes.enter(&RunMode::Configuring, true);
+    ui.modes.verify_context(true);
+    ui.modes.fake_enter(&RunMode::Configuring);
     let (input, midi) = midi::Input::fake();
     ui.input = Some(input);
     // Down, not Shift: Configure holds a lone Shift back from the keyboard (ticket 112).
@@ -181,7 +181,7 @@ fn configure_detection_observes_a_note_off_after_program_change() {
 #[test]
 fn a_layer_change_drops_a_queued_pad_press() {
     let (dir, mut ui, _ran, _) = configure_session("b6-layer-queued");
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     stand_in(&mut ui);
     let (input, midi) = midi::Input::fake();
     ui.input = Some(input);
@@ -240,7 +240,7 @@ fn a_quick_layer_chord_read_in_one_go_still_fires() {
     config.mappings.push(mapped);
     mappings::save_config(&path, &config).unwrap();
     stand_in(&mut ui);
-    ui.modes.context_verified = true;
+    ui.modes.verify_context(true);
     let clock = stop_clock(&mut ui);
     clock.advance(Duration::from_millis(1));
     ui.gamepad.as_mut().unwrap().stand_in_button(lb, true);

@@ -261,7 +261,7 @@ impl Terminal {
             crate::Message::Key(_) => (config.mappings.iter())
                 .find(|m| m.context == mappings::Context::Buttons && m.control == control)
                 .cloned(),
-            _ if !self.modes.context_verified => None,
+            _ if !self.modes.context_verified() => None,
             _ => self
                 .run_mappings
                 .iter()
@@ -372,7 +372,7 @@ impl Terminal {
                 };
                 format!("Fires: {}{other}", self.answered(config, mapping))
             }
-            None if base.message == crate::Message::Note && !self.modes.context_verified => {
+            None if base.message == crate::Message::Note && !self.modes.context_verified() => {
                 "Fires: nothing until the Akai's program is detected".into()
             }
             None => "Fires: nothing (not mapped here)".into(),
@@ -443,7 +443,7 @@ impl Terminal {
             (false, from) => i32::from(moved.to) - i32::from(from.unwrap_or(moved.to)),
         };
         let on_it = (self.run_mappings.iter())
-            .filter(|_| self.modes.context_verified)
+            .filter(|_| self.modes.context_verified())
             .filter(|m| {
                 let own = moved.control;
                 (m.control.message, m.control.channel, m.control.id)
@@ -485,7 +485,7 @@ impl Terminal {
         }
         let mut lines = vec![line];
         if fires.is_empty() {
-            lines.push(match self.modes.context_verified {
+            lines.push(match self.modes.context_verified() {
                 true if on_it.is_empty() => "Fires: nothing (not mapped here)".into(),
                 true if side == Some(0) => "Fires: nothing (inside its neutral zone)".into(),
                 true if control.direction == 0 => {

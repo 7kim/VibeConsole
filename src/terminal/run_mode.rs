@@ -3,7 +3,9 @@
 //! MIDI dropped, owned feedback restored, then the new mode. What to resume to and why it's
 //! paused stay on [`Modes`]: a pause inside Configure leaves its menu open.
 
-use super::{Key, ModeCause, Page, PauseCause, RunMode, Screen, Terminal, configure, mappings};
+use super::{
+    Key, ModeCause, Page, PauseCause, Released, RunMode, Screen, Terminal, configure, mappings,
+};
 use crate::{Result, mappings::Mapping, runtime::MODE_LINE};
 use std::path::Path;
 
@@ -21,18 +23,14 @@ impl Terminal {
         let held = |ui: &Self| ui.output.as_ref().map_or(0, |o| o.keyboard.held());
         let before = held(self);
         let same = to == was;
-        if let RunMode::Paused { cause } = &to {
-            self.modes.pause_cause.clone_from(cause);
-            self.modes.wanted_run = false;
-        }
-        let result = self.halt();
+        let (gone, result) = self.halt();
         self.journal_waiting(was, waiting); // only once the held keys are up
         self.modes.released += before.saturating_sub(held(self));
         self.drain_midi();
         if same {
             return result; // the tick journals what it let go
         }
-        if self.modes.enter(&to, result.is_ok()) {
+        if self.modes.enter(&to, gone, result.is_ok()) {
             self.journal_mode();
         }
         result
@@ -55,7 +53,7 @@ impl Terminal {
     /// The run is wanted from here on.
     pub(super) fn wants_run(&mut self, why: ModeCause) {
         self.because(why);
-        self.modes.wanted_run = true;
+        self.modes.want_run();
     }
     /// v7.7 ticket 204: every pause names its cause, kept for the screen, the journal line
     /// (ticket 203) and the run state (ticket 224).
@@ -93,7 +91,7 @@ impl Terminal {
                     event,
                     crate::Event::Release(..) | crate::Event::UnmatchedRelease(_)
                 );
-                if self.modes.suspended || release {
+                if self.modes.suspended() || release {
                     let _ = output.observe(event);
                 }
             }
@@ -155,9 +153,8 @@ impl Terminal {
     }
 
     /// Everything a transition lets go or puts back.
-    fn halt(&mut self) -> Result<()> {
+    fn halt(&mut self) -> (Released, Result<()>) {
         self.enter_hold.cancel(); // v9 ticket 24
-        self.modes.suspended = true;
         self.password_cancelled();
         self.passwords.close(); // v9 ticket 01: the next one asks for the PIN again
         self.answer = None; // v7.9 ticket 36: a pause or any suspend leaves answer mode
@@ -178,13 +175,7 @@ impl Terminal {
         self.motion.pause(); // v7.9 ticket 329: Resume keeps each knob's sent level
         // Every step runs even after one fails, so owned feedback is always restored; the
         // first error is returned.
-        let mut first: Result<()> = Ok(());
-        if let Some(output) = &mut self.output
-            && let Err(error) = output.pause()
-        {
-            self.output = None;
-            first = Err(error);
-        }
+        let (gone, mut first) = self.modes.let_go(&mut self.output);
         self.cancel_dictation(); // v7.9 ticket 106: after the held keys are let go
         self.button_devices.clear();
         self.button_scan_at = None;
@@ -216,7 +207,7 @@ impl Terminal {
                 "keyboard output: test device disconnected during release".into(),
             ));
         }
-        first
+        (gone, first)
     }
     /// `/configure` from the command list. Entering and leaving are transitions: held keys
     /// are released and the keyboard takes the saved mappings afresh.
@@ -294,8 +285,8 @@ impl Terminal {
         if !(self.modes.configuring()
             && !self.modes.detecting()
             && !self.modes.practicing()
-            && self.modes.suspended)
-            || !self.modes.wanted_run
+            && self.modes.suspended())
+            || !self.modes.wanted_run()
             || self.dictation.pending()
         {
             return Ok(());
@@ -303,7 +294,7 @@ impl Terminal {
         // Still suspended: presses queued meanwhile (a Learn screen, the editor) are read
         // and dropped here, so none fires once output runs. No replay.
         self.tick()?;
-        if !(self.modes.suspended && self.modes.wanted_run) {
+        if !(self.modes.suspended() && self.modes.wanted_run()) {
             return Ok(()); // the tick paused
         }
         let config = mappings::load_config(&self.path)?;
@@ -327,8 +318,8 @@ impl Terminal {
             }
             self.output = Some(crate::keyboard::Output::new(&all)?);
         }
-        self.modes.suspended = false;
-        if self.modes.context_verified && !self.modes.akai_owned() {
+        self.modes.fire();
+        if self.modes.context_verified() && !self.modes.akai_owned() {
             self.connecting = true; // `tick` rebuilds feedback and resumes the keyboard
             Ok(())
         } else {
@@ -340,7 +331,7 @@ impl Terminal {
     /// 40) and the pads wait until their program is detected again. A chosen pause stays.
     pub(super) fn program_lost(&mut self) -> Result<()> {
         self.suspend(ModeCause::ProgramWatchFailed)?;
-        if self.modes.wanted_run {
+        if self.modes.wanted_run() {
             self.notice =
                 "Akai program lost: pads wait until it is detected again; the Xbox keeps running."
                     .into();

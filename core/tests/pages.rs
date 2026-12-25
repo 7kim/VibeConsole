@@ -119,7 +119,7 @@ fn a_page_says_what_it_refuses_and_what_a_key_may_change() {
 
     let mut modes = Modes::started();
     assert_eq!(resume_refused(&modes, false), None);
-    modes.context_verified = false;
+    modes.verify_context(false);
     assert!(
         resume_refused(&modes, false)
             .unwrap()
@@ -132,11 +132,13 @@ fn a_page_says_what_it_refuses_and_what_a_key_may_change() {
 #[test]
 fn a_screen_opens_only_after_a_clean_release() {
     let mut modes = Modes::started();
-    modes.wanted_run = true;
+    modes.want_run();
     modes.released = 2;
-    modes.enter(&RunMode::Detecting, false);
+    let (released, _) = modes.let_go(&mut None);
+    modes.enter(&RunMode::Detecting, released, false);
     assert_eq!(modes.mode(false), RunMode::Running);
-    modes.enter(&RunMode::Detecting, true);
+    let (released, _) = modes.let_go(&mut None);
+    modes.enter(&RunMode::Detecting, released, true);
     assert_eq!(modes.mode(false), RunMode::Detecting);
     let line = modes.change(modes.mode(false), Some(ModeCause::Started));
     assert_eq!(
