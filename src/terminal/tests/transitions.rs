@@ -227,3 +227,28 @@ fn a_failed_value_knob_write_names_its_stage() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// v9 ticket 128: LB and a button read in one go: the button fires on LB's layer.
+#[test]
+fn a_quick_layer_chord_read_in_one_go_still_fires() {
+    let (dir, mut ui, _ran, _) = configure_session("layer-chord");
+    let (lb, a) = (Control::button(4), Control::button(0));
+    let path = ui.path.clone();
+    let mut config = mappings::load_config(&path).unwrap();
+    let mut mapped = Mapping::new(a, "F5", "tap").unwrap();
+    mapped.context = mappings::Context::xbox(1, 2);
+    config.mappings.push(mapped);
+    mappings::save_config(&path, &config).unwrap();
+    stand_in(&mut ui);
+    ui.modes.context_verified = true;
+    let clock = stop_clock(&mut ui);
+    clock.advance(Duration::from_millis(1));
+    ui.gamepad.as_mut().unwrap().stand_in_button(lb, true);
+    clock.advance(Duration::from_millis(15));
+    ui.gamepad.as_mut().unwrap().stand_in_button(a, true);
+    ui.tick().unwrap();
+    ui.tick().unwrap();
+    assert_eq!(ui.layer, 2);
+    assert_eq!(downs(&ui, K::KEY_F5), 1, "{:?}", keys(&ui));
+    std::fs::remove_dir_all(dir).unwrap();
+}

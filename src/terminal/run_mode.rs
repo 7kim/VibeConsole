@@ -409,7 +409,11 @@ impl Terminal {
         self.discard_keys(); // v7.9 ticket 41: keys queued before this never fire
         self.layer_tap_press = None;
         if let Some(pad) = &mut self.gamepad {
-            pad.drop_queued(); // as `drain_midi` below; a layer change is a transition too
+            match cancel {
+                true => pad.drop_queued(), // as `drain_midi` below
+                // v9 ticket 128: a button pressed right after LB, read in one go, still fires.
+                false => pad.cancel_pulls_and_gestures(),
+            }
         }
         let held = |ui: &Self| ui.output.as_ref().map_or(0, |o| o.keyboard.held());
         let before = held(self);
