@@ -924,7 +924,13 @@ fn practice_tries_the_profile_chosen_there_and_gives_it_back() {
             Step::Key(Key::Left),  // Browser
         ];
         if pause {
-            steps.extend([both(), Step::Key(Key::Right)]); // chooses nothing while paused
+            // Pause, try to change profile, then View + Menu again so Esc leaves a run.
+            steps.extend([
+                both(),
+                Step::Key(Key::Right),
+                both(),
+                Step::Key(Key::Other), // the next read resumes Practice
+            ]);
         }
         steps.push(Step::Key(Key::Escape));
         scripted(&mut ui, steps);

@@ -1989,6 +1989,8 @@ pub(crate) struct Input {
     pub(crate) raw: Raw,
     pub(crate) time: std::time::SystemTime,
     pub(crate) name: String,
+    /// A stand-in report already queued when [`Pad::drop_queued`] ran.
+    pub(crate) dropped: bool,
 }
 pub(crate) enum Raw {
     Motion(Motion),
@@ -2121,6 +2123,8 @@ pub struct Pad {
     trigger_transition: std::time::Instant,
     /// v9 ticket 128: a press reported up to here is dropped when read ([`Pad::drop_queued`]).
     dropped_until: Option<std::time::Instant>,
+    /// The layer button whose unread press [`Pad::drop_queued`] marked old, until its event.
+    stale_layer: Option<Control>,
     /// v9 ticket 118: when a poll last found no report waiting; a later report is no older.
     /// Its kernel stamp can be: gilrs writes the rumble state every 50 ms, and the kernel may
     /// give the next report such a write's time (`input_event_dispose` keeps it until a SYN).
@@ -2178,6 +2182,7 @@ impl Pad {
             pulls: Default::default(),
             trigger_transition: std::time::Instant::now(),
             dropped_until: None,
+            stale_layer: None,
             nothing_waited: std::time::Instant::now(),
             buffered_event: None,
             pending: Vec::new().into_iter(),
@@ -2253,6 +2258,7 @@ impl Pad {
             raw,
             time: self.time.wall(),
             name: STAND_IN_NAME.into(),
+            dropped: false,
         };
         self.queued.as_mut().expect("a stand-in").push_back(input);
     }
@@ -2301,11 +2307,24 @@ impl Pad {
     /// A transition that changes what a press does: presses still unread fire nothing, as a
     /// pad's (`drain_midi`). Layer buttons still count, so the layer follows what is held, and
     /// so does what joins a held View or Menu, whose own mapping would fire without it.
-    /// ponytail: a layer button's whole tap left unread still fires its tap; mark its press old
-    /// for `layer_key_event` if that is ever seen.
+    /// An unread layer-button tap is marked old for `layer_key_event`, so it changes the
+    /// layer and fires nothing.
     pub fn drop_queued(&mut self) {
         self.cancel_pulls_and_gestures();
         self.dropped_until = Some(self.trigger_transition);
+        // A stand-in's clock may be stopped: only reports already queued are old, not a
+        // later press at the same frozen time.
+        #[cfg(any(test, feature = "fakes"))]
+        if let Some(queued) = &mut self.queued {
+            for input in queued.iter_mut() {
+                input.dropped = true;
+            }
+            self.dropped_until = None;
+        }
+    }
+    /// True when `control`'s last press was an unread layer press [`Self::drop_queued`] marked old.
+    pub fn dropped_report(&self, control: Control) -> bool {
+        self.stale_layer == Some(control)
     }
     /// gilrs's `next_event` with its default filters (dpad axes to buttons, jitter, dead
     /// zone) and state update, as gilrs does them; while a speed test runs, each right-stick
@@ -2437,6 +2456,7 @@ impl Pad {
                 raw,
                 time: event.time,
                 name: pad.os_name().to_owned(),
+                dropped: false,
             });
         }
     }
@@ -2475,7 +2495,7 @@ impl Pad {
                 };
                 crate::replay::xbox(control, value, read.saturating_duration_since(at));
             }
-            let old = self.dropped_until.is_some_and(|until| reported <= until);
+            let old = event.dropped || self.dropped_until.is_some_and(|until| reported <= until);
             let kind = match event.raw {
                 Raw::Kind(kind) => kind,
                 Raw::Motion(motion) => {
@@ -2552,6 +2572,11 @@ impl Pad {
                 self.press_serial = self.press_serial.wrapping_add(1);
                 self.down.remove(&control); // forgotten, as `drain` does: its release is unmatched
                 continue;
+            }
+            if let Some(Change::Event(Event::Press(control))) = made
+                && self.is_layer_key(control)
+            {
+                self.stale_layer = old.then_some(control);
             }
             changes.extend(made);
             if matches!(kind, Kind::Disconnected) {

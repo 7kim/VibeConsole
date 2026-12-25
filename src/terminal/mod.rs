@@ -3797,6 +3797,7 @@ impl Terminal {
                 if let Err(error) = allowed {
                     self.error = format!("Value not written to {path}: {error}");
                 } else if let Err(error) = crate::actions::write_atomic(Path::new(&path), &text) {
+                    let error = stage(Stage::FileIo)(error);
                     self.error = format!("Value not written to {path}: {error}");
                 } else {
                     self.notice = format!("Value {} → {path}", text.trim_end());
@@ -3960,6 +3961,9 @@ impl Terminal {
         // v7.9 ticket 89: no verified program: resume as startup does (v7 ticket 40). The
         // Xbox runs alone (`gamepad_only`, later in this tick); pads wait for their program.
         self.drain_midi(); // nothing queued before the resume fires
+        if let Some(pad) = &mut self.gamepad {
+            pad.drop_queued();
+        }
         if !self.modes.context_verified {
             self.wants_run(why);
             return Ok(Ok(()));
@@ -6875,10 +6879,11 @@ impl Terminal {
             && !self.prompt_page
             && self.answer.is_none();
         let tap = !held && was_holder && self.layer_tap_press.take() == Some(serial);
+        let stale = pad.dropped_report(control);
 
         self.layer_key = holder;
         self.set_layer(layer)?;
-        if arm {
+        if arm && !stale {
             self.layer_tap_press = Some(serial);
         }
         if tap && self.fired(control)?.is_some() {
@@ -7829,19 +7834,7 @@ impl Terminal {
                     output.keyboard.replace(&all)?;
                 }
                 // Drop queued input collected before identifying this preset. Never replay it into new mappings.
-                if let Some(input) = &self.input {
-                    for _ in 0..1024 {
-                        if input.next()?.is_none() {
-                            break;
-                        }
-                    }
-                    if input.next()?.is_some() {
-                        return Err(
-                            "validation: continuous MIDI input during detection; stop controls and retry"
-                                .into(),
-                        );
-                    }
-                }
+                self.discard_detection_midi()?;
                 self.reset_input_lights();
                 self.reconnected = true;
                 self.modes.program_detected();

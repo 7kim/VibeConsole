@@ -1180,6 +1180,7 @@ impl ShareKeys {
                                 raw: Raw::Kind(Kind::Share(e.value() == 1)),
                                 time: e.timestamp(),
                                 name: name.clone(),
+                                dropped: false,
                             }),
                     );
                     true
