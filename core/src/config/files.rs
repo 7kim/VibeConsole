@@ -315,6 +315,7 @@ pub(super) struct Settings {
     stale_after_minutes: u16,
     #[serde(deserialize_with = "nullable")]
     varlock_dir: Option<String>,
+    tmux_popup: bool,
 }
 fn upgrade_settings(map: &mut Object, version: u64) -> Result<()> {
     for (added, key, before) in [
@@ -327,6 +328,7 @@ fn upgrade_settings(map: &mut Object, version: u64) -> Result<()> {
         (9, "passwords", json!([])),
         (10, "stale_after_minutes", json!(30)),
         (11, "varlock_dir", Value::Null),
+        (12, "tmux_popup", json!(false)),
     ] {
         if version < added {
             map.insert(key.into(), before);
@@ -353,6 +355,7 @@ impl Settings {
             passwords: config.passwords.clone(),
             stale_after_minutes: config.stale_after_minutes,
             varlock_dir: config.varlock_dir.clone(),
+            tmux_popup: config.tmux_popup,
         }
     }
     fn apply(self, config: &mut Config, version: u64) -> Result<()> {
@@ -384,6 +387,7 @@ impl Settings {
             return Err(field("varlock_dir", "must be an absolute path"));
         }
         config.varlock_dir = self.varlock_dir;
+        config.tmux_popup = self.tmux_popup;
         let look = &mut config.look;
         // Lenient as in ticket 149: a theme or view this build doesn't know loads as its default
         // and says so, so a file from a newer build still opens.

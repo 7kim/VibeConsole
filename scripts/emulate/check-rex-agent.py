@@ -122,6 +122,7 @@ def check(d, pid):
         print("ok:", next(" ".join(line.split()) for line in d.screen() if "tee" in line and word in line))
     mark = d.mark()
     d.type("\r")
+    d.pick("Go to it")  # v9 ticket 24: Enter offers what to do
     d.wait("Opened tee in a terminal", 8, since=mark)
     opened = [c for c in calls(d) if "attach" in c]
     assert opened[-1][-7:] == ["zrex", "-S", "local", "attach", SESSION, "--block", BLOCK], opened

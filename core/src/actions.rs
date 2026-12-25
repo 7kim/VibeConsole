@@ -247,6 +247,11 @@ pub enum Action {
         agent: String,
         text: String,
     },
+    /// v9 ticket 24: a worker job like the one above: ends the agent; `finished`: only if it is.
+    CloseAgent {
+        agent: String,
+        finished: bool,
+    },
     /// v7.9 ticket 36: answer the tmux agent that needs the user most: the session selects its
     /// window and sets the answer layer, whose keys go to that window; pressed while
     /// answering, it goes to the next waiting agent. The worker never runs it.
@@ -1147,6 +1152,7 @@ impl Action {
                 Err("Tell an agent needs a simple agent name".into())
             }
             Self::DictatedPrompt { .. } => Err("dictated text cannot be saved".into()),
+            Self::CloseAgent { .. } => Err("closing an agent cannot be saved".into()),
             Self::PromptOwn { text, .. }
                 if text.trim().is_empty() || text.len() > MAX_STEP_TEXT =>
             {
@@ -1373,6 +1379,7 @@ impl Action {
                 )
             }
             Self::DictatedPrompt { .. } => "dictated-prompt".into(),
+            Self::CloseAgent { .. } => "close-agent".into(),
             Self::Answer => "answer".into(),
             Self::OpenVibeConsole => "open-vibeconsole".into(),
             Self::Password { name, enter } => {
@@ -1800,6 +1807,7 @@ impl Action {
             Self::OpenWhisprAssistant => "Tell an agent (OpenWhispr Voice Assistant)".into(),
             Self::TellAgent { agent, .. } => format!("Tell an agent ({agent})"),
             Self::DictatedPrompt { agent, .. } => format!("Dictation to {agent}"),
+            Self::CloseAgent { agent, .. } => format!("Close {agent}"),
             Self::Answer => "Answer the waiting agent".into(),
             Self::OpenVibeConsole => "Open VibeConsole".into(),
             Self::Password { name, enter } => format!(
@@ -2557,7 +2565,7 @@ fn jump_target(
 }
 /// v9 ticket 102: runs Orca's CLI. `worktree ps` carries every agent's last messages, so its
 /// reply passes the 64 KB other commands are held to.
-fn orca_command(args: &[String], cancelled: &impl Fn() -> bool) -> Result<String> {
+pub(crate) fn orca_command(args: &[String], cancelled: &impl Fn() -> bool) -> Result<String> {
     let command = crate::program(&orca_program()?);
     let data = dispatch_bytes(command, args, cancelled, 8 << 20, DISPATCH_LIMIT)?;
     Ok(String::from_utf8_lossy(&data).trim().to_string())
@@ -3110,6 +3118,47 @@ fn tmux_jump(
         "tmux: went to {window}; terminal opened on session vibe"
     ))
 }
+thread_local! {
+    /// The job this worker runs started a tmux agent.
+    static STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// v9 ticket 24: a job's result, once the tmux agent it started is shown. Only now: the new
+/// terminal takes the focus, a transition that cancels what still runs, such as its prompt.
+fn then_pop_up(said: Result<String>, show: impl FnOnce() -> Result<()>) -> Result<String> {
+    match STARTED.take().then(show) {
+        Some(Err(e)) => match said {
+            Ok(said) => Ok(format!("{said}; not shown: {e}")), // it runs all the same
+            Err(error) => Err(format!("{error}; not shown: {e}").into()),
+        },
+        _ => said,
+    }
+}
+/// The started agent's window is the current one, shown when the user wants them to pop up.
+fn pop_up(
+    config: &crate::mappings::Config,
+    tmux: Tmux,
+    open: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    if !config.tmux_popup {
+        return Ok(());
+    }
+    let (listed, clients) = tmux(&["list-clients", "-t", "=vibe", "-F", "#{client_name}"])?;
+    match listed && !clients.trim().is_empty() {
+        true => Ok(()),
+        false => open(),
+    }
+}
+/// Two agents started together get one terminal: tmux doesn't know of the first one yet.
+fn open_terminal_once() -> Result<()> {
+    static OPENED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+    if opened.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+        return Ok(());
+    }
+    open_terminal()?;
+    *opened = Some(Instant::now());
+    Ok(())
+}
 /// Send the command to tmux, then show the session: open a terminal attached to it unless a
 /// client already is. Only a successful open is reported as shown.
 fn show_command(
@@ -3240,6 +3289,7 @@ fn reach_agent(
         crate::mappings::Host::Tmux => {
             let mut turn = Some(start_turn(cancelled)?);
             ensure_agent(&config, agent, &mut |args| tmux(args), &mut || {
+                STARTED.set(true);
                 turn.take(); // started: the next agent may start while this one settles
                 wait(AGENT_START, cancelled)
             })
@@ -4171,7 +4221,8 @@ fn lane(action: &Action) -> Option<&str> {
             target: Target::Agent(agent),
             ..
         }
-        | Action::DictatedPrompt { agent, .. } => Some(agent),
+        | Action::DictatedPrompt { agent, .. }
+        | Action::CloseAgent { agent, .. } => Some(agent),
         Action::Sequence(steps) => match steps.as_slice() {
             [Step::Agent(agent)] => Some(agent),
             _ => None,
@@ -4261,7 +4312,15 @@ impl Dispatcher {
         let asked = epoch.clone();
         let mut dispatcher = Self::build(epoch, move |action, node, cancelled, confirmed| {
             let tap = |keys: Vec<crate::key::Key>| tap(&taps, &asked, keys, cancelled);
-            perform(action, node.map(|node| (node, confirmed)), cancelled, &tap)
+            STARTED.set(false);
+            let said = perform(action, node.map(|node| (node, confirmed)), cancelled, &tap);
+            then_pop_up(said, || {
+                if cancelled() {
+                    return Ok(());
+                }
+                let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
+                pop_up(&config, &mut tmux_status, &mut open_terminal_once)
+            })
         });
         dispatcher.taps = Some(tap_requests);
         dispatcher
@@ -4291,7 +4350,7 @@ impl Dispatcher {
                 return Err("dictation needs a simple agent name".into());
             }
             dictated_text(text.as_bytes().to_vec())?;
-        } else {
+        } else if !matches!(action, Action::CloseAgent { .. }) {
             action.validate()?;
         }
         if self.flow_reopening() {
@@ -4582,6 +4641,9 @@ fn perform(
         Action::T3(command) => t3_press(command, tap).map(|sent| sent.unwrap_or_else(|why| why)),
         Action::T3Thread(name) => crate::t3::go_to(name, cancelled),
         Action::RexAttach(name) => crate::rex::go_to(name, cancelled),
+        Action::CloseAgent { agent, finished } => {
+            crate::closing::close(agent, *finished, cancelled)
+        }
         Action::HerdrWindow(word) => crate::herdr::window(word, cancelled),
         Action::NewChat { app, file, dir } => new_chat(*app, file, dir, cancelled),
         Action::CodexChat(id) => {
@@ -4881,6 +4943,7 @@ impl Action {
             Self::Project(ProjectDo::NeedsMe) => "needs-me",
             Self::Project(ProjectDo::Handoff(_)) => "handoff",
             Self::DictatedPrompt { .. } => "dictated-prompt",
+            Self::CloseAgent { .. } => "close-agent",
             Self::Answer => "answer",
             Self::OpenVibeConsole => "open-vibeconsole",
             Self::OrcaJump { .. } => "orca-jump",
@@ -8422,6 +8485,38 @@ mod ensure_tests {
     /// starts it and says "started … in tmux window vibe:<window>" (after the start wait);
     /// an existing window says "already running"; a tmux failure names its stage. Each name
     /// is one argument; no shell.
+    /// v9 ticket 24: off, an agent starts without a window; on, session `vibe` is shown, once.
+    #[test]
+    fn a_started_tmux_agent_pops_up_only_when_the_switch_is_on() {
+        let run = |on: bool, clients: &str| {
+            let config = crate::mappings::Config {
+                tmux_popup: on,
+                ..Default::default()
+            };
+            let mut opened = 0;
+            let mut tmux = |args: &[&str]| {
+                assert_eq!(args[..3], ["list-clients", "-t", "=vibe"]);
+                Ok((true, clients.to_owned()))
+            };
+            pop_up(&config, &mut tmux, &mut || {
+                opened += 1;
+                Ok(())
+            })
+            .unwrap();
+            opened
+        };
+        assert_eq!(run(false, ""), 0);
+        assert_eq!(run(true, ""), 1);
+        assert_eq!(run(true, "/dev/pts/3"), 0, "a terminal shows it already");
+        // Shown after the job that started one, and only then; a failure is in its result.
+        let ended = |started: bool| {
+            STARTED.set(started);
+            then_pop_up(Ok("sent to codex".into()), || Err("no terminal".into())).unwrap()
+        };
+        assert_eq!(ended(false), "sent to codex");
+        assert_eq!(ended(true), "sent to codex; not shown: no terminal");
+    }
+
     #[test]
     fn ensure_agent_says_what_it_did_and_where() {
         let config = crate::mappings::Config::default();

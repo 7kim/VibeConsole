@@ -78,6 +78,7 @@ def main():
             print("ok:", next(" ".join(line.split()) for line in d.screen() if "tee" in line and word in line))
         mark = d.mark()
         d.type("\r")
+        d.pick("Go to it")  # v9 ticket 24: Enter offers what to do
         d.wait("Asked T3 Code to open tee's thread.", 8, since=mark)
         opened = [c for c in map(json.loads, d.recorded("tools.log")) if "open" in c]
         link = T3["done"]["thread"]["link"].replace("https://app.t3.codes/", "t3code://")

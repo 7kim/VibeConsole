@@ -12,7 +12,7 @@ RUNNING | 13 saved (/list shows keys/modes) | 0 await release
 │   Quit                                                                                          │
 │   Quit until next login                                                                         │
 └─────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌─ Agents · most urgent first · Enter: go to the agent · Lights: resting (every agent and sessio…─┐
+┌─ Agents · most urgent first · Enter: go to, prompt or close · Lights: resting (every agent and…─┐
 │   View: [Table]  Gallery                                                                        │
 │   No agents yet · Enter: Add agent                                                              │
 │   Agents in other terminals appear once Status light sources lists their folder.                │

@@ -783,6 +783,7 @@ fn start(
     }
 }
 
+const NOT_STOPPED: &str = "stop codex app-server";
 /// Ticket 144: how long a stopped server gets after SIGTERM before SIGKILL (once seen
 /// ignoring SIGTERM for 10 s).
 const KILL_AFTER: Duration = Duration::from_secs(30);
@@ -796,6 +797,26 @@ pub const STOP_WORST_CASE: Duration = INTERRUPT_WAIT
     .saturating_add(KILL_AFTER)
     .saturating_add(READER_WAIT);
 
+/// v9 ticket 24: ends `agent`'s server as at quit; its saved thread stays for the next start.
+/// Says what else went wrong; an error only when the server couldn't be stopped.
+pub fn close(agent: &str) -> Result<String> {
+    let slot = (SESSIONS.lock().unwrap_or_else(PoisonError::into_inner))
+        .get(agent)
+        .cloned();
+    let mut held = slot
+        .as_ref()
+        .map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner));
+    let session = (held.as_mut().and_then(|held| held.take()))
+        .ok_or("this VibeConsole isn't running it (app-server)")?;
+    let errors = stop(BTreeMap::from([(agent.to_owned(), session)]), KILL_AFTER);
+    match errors.into_iter().map(|(_, e)| e).collect::<Vec<_>>() {
+        errors if errors.is_empty() => Ok(String::new()),
+        errors if errors.iter().any(|e| e.starts_with(NOT_STOPPED)) => {
+            Err(errors.join("; ").into())
+        }
+        errors => Ok(format!(" (app-server: {})", errors.join("; "))),
+    }
+}
 /// Ticket 144: quit, or the owner lock's release: every server this process started gets its
 /// running turn interrupted and is stopped; the saved threads stay for the next start.
 pub fn stop_all() {
@@ -931,7 +952,7 @@ fn stop(sessions: BTreeMap<String, Session>, kill_after: Duration) -> Vec<(Strin
             }
         };
         if let Err(e) = stopped {
-            errors.push((agent.clone(), format!("stop codex app-server: {e}")));
+            errors.push((agent.clone(), format!("{NOT_STOPPED}: {e}")));
         }
     }
     // Ticket 218: one reader wait for all, after every child is stopped.

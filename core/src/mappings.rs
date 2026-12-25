@@ -1011,6 +1011,8 @@ pub struct Config {
     /// v9 ticket 27 (settings.json v11): the folder whose `.env` files varlock reads, for saved
     /// passwords and for `${VARLOCK:NAME}` in prompts.
     pub varlock_dir: Option<String>,
+    /// v9 ticket 24: a tmux agent that is started, or gone to, shows in a terminal.
+    pub tmux_popup: bool,
 }
 /// The 14 themes (v7.7 spec, Themes); the first is the default.
 pub const THEMES: [&str; 14] = [
@@ -3587,6 +3589,7 @@ impl Config {
             sound_combos: Vec::new(),
             passwords: Vec::new(),
             varlock_dir: None,
+            tmux_popup: false,
         }
     }
 }
@@ -3755,7 +3758,7 @@ impl Ability {
         }
     }
 }
-/// Built for no host yet (v9 tickets 20 to 24).
+/// Built for no such host yet.
 const NOT_YET: &str = "VibeConsole can't do this yet";
 impl Host {
     /// Why `ability` is unavailable on this host; None when it works.
@@ -3808,7 +3811,7 @@ impl Host {
             named: false,
             threads: false,
             turns: false,
-            cannot: &[(Ability::Read, NOT_YET), (Ability::Close, NOT_YET)],
+            cannot: &[(Ability::Read, NOT_YET)],
         };
         match self {
             Self::Tmux => &HostFacts {
@@ -3816,7 +3819,6 @@ impl Host {
                 windows: true,
                 cannot: &[
                     (Ability::Read, NOT_YET),
-                    (Ability::Close, NOT_YET),
                     (
                         Ability::Status,
                         "tmux passes no status signal on; the agent's hooks report instead",
@@ -3853,7 +3855,6 @@ impl Host {
                         "app-server always submits a prompt; turn Enter on for this prompt",
                     ),
                     (Ability::Read, NOT_YET),
-                    (Ability::Close, NOT_YET),
                 ],
                 ..NONE
             },

@@ -1,3 +1,4 @@
+mod agent_buttons;
 mod change_input;
 mod crash;
 mod detect;
@@ -32,6 +33,7 @@ use crate::{
     mappings::{self, Mapping},
     midi,
 };
+use agent_buttons::{EnterHold, tmux_app_menu, tmux_popup_menu};
 use change_input::change_input;
 use dictation::{Cancelled, Dictation};
 use history::*;
@@ -803,6 +805,8 @@ struct Terminal {
     /// that doesn't report focus), and since when B is down on Learn or Detect.
     terminal_focus: Option<bool>,
     leave_hold: Option<Instant>,
+    /// v9 ticket 24: Close now fires after a one-second hold.
+    enter_hold: EnterHold,
     /// The focused app's profile (v7 ticket 12); None is Default.
     profile: Option<String>,
     /// Real sessions follow the focused app; tests never call the desktop.
@@ -2148,6 +2152,7 @@ impl Terminal {
             pad_key: false,
             terminal_focus: None,
             leave_hold: None,
+            enter_hold: EnterHold::default(),
             needs_me: None,
             project_ask: None,
             asking: None,
@@ -2515,6 +2520,13 @@ impl Terminal {
                     // own: say so and offer its start (Ensure agent).
                     return self.offer_agent_start(&row.name, "tmux");
                 };
+                if mappings::load_config(&self.path)?.tmux_popup {
+                    let show = Action::TmuxJump(row.window.clone());
+                    self.actions.submit(show, None)?;
+                    self.clear_finished(std::slice::from_ref(&row.name));
+                    self.notice = format!("Showing {}.", row.name);
+                    return Ok(());
+                }
                 Host::run(self, &["tmux", "select-window", "-t", &id])?;
             }
             // v7.9 ticket 143: Ensure agent first (it starts the server when none runs); its
@@ -3472,6 +3484,7 @@ impl Terminal {
         self.follow_tmux_agents();
         self.agents
             .settle(&hosted, &self.lights, |name| self.refresh.tmux_there(name)); // v9 ticket 13: after the tmux checks
+        self.close_finished();
         // v7.7 tickets 161, 164: needs you → anything else is an answer, with its wait.
         for wait in self.agents.track(Instant::now(), &self.lights) {
             let secs = wait.as_secs().to_string();
@@ -3659,7 +3672,13 @@ impl Terminal {
     }
     /// The agents `which` names go to idle, in their state files too.
     fn to_idle(&mut self, which: impl Fn(&(String, String, AgentState)) -> bool) {
-        for agent in self.agents.states.iter_mut().filter(|a| which(a)) {
+        // v9 ticket 24: a finished one that is to be closed keeps saying so until it is.
+        let closing = &self.agents.closing;
+        let keeps = |a: &(String, String, AgentState)| {
+            closing.contains_key(&a.0)
+                && [a.2, crate::status::read(&a.0)].contains(&AgentState::Finished)
+        };
+        for agent in (self.agents.states.iter_mut()).filter(|a| which(a) && !keeps(a)) {
             match crate::status::write(&agent.0, AgentState::Idle) {
                 Ok(()) => agent.2 = AgentState::Idle,
                 Err(error) => self.error = format!("Agent status not cleared: {error}"),
@@ -3914,6 +3933,7 @@ impl Terminal {
         }
         // v7.9 ticket 143: their results are dropped; nothing opens later.
         self.codex_go_to.clear();
+        self.closes_dropped();
         // v7.7 ticket 214: the service has no Run: it resumes once the work has stopped.
         match self.dictation.cancel(self.service()) {
             // v7.7 ticket 224: said while it waits, not "Flow operation pending".
@@ -5395,6 +5415,10 @@ impl Terminal {
             return false;
         }
         if self.menu_pad_on() {
+            if key == Key::Enter {
+                let now = pressed.then(|| self.now());
+                self.enter_hold.pad(now);
+            }
             if pressed {
                 self.pad_keys.push_back(key);
             }
@@ -7962,6 +7986,11 @@ impl Terminal {
                 if !ok {
                     self.dictation.mark(Some(&notice));
                 }
+            }
+            if let crate::actions::Action::CloseAgent { agent, finished } = &action
+                && self.closed(agent, *finished, ok, &notice)
+            {
+                continue;
             }
             // v7.9 ticket 36: answer mode's own terminal on session vibe keeps "Answering …".
             if ok
@@ -12216,6 +12245,7 @@ fn setting(ui: &mut impl Ui, path: &Path, choice: usize) -> Result<()> {
         22 => dictation_health(ui, path),
         23 => categories_menu(ui, path),
         24 => projects_menu(ui, path),
+        25 => tmux_popup_menu(ui, path),
         _ => presets_menu(ui, path),
     };
     if let Err(error) = result {
@@ -12351,26 +12381,6 @@ fn dictation_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
         return Ok(());
     };
     config.dictation = picked;
-    mappings::save_config(path, &config).map_err(stage(Stage::FileIo))
-}
-/// v7.9 ticket 36: 3 Agents › My tmux agents are shown in: the app whose window shows tmux
-/// session `vibe`. Answer mode's A accepts with a tap only while it's focused; VibeConsole
-/// can't tell otherwise, so without one A needs the one-second hold.
-fn tmux_app_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
-    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
-    let now = config.tmux_app.as_deref().unwrap_or("not set").to_owned();
-    let title = format!(
-        "My tmux agents are shown in: {now}\nThe app (a terminal) whose window shows tmux session vibe. While answering an agent, A accepts with a tap only while this app is focused; otherwise A needs a one-second hold."
-    );
-    let rows = strings(&["Choose the app", "Clear", "Back"]);
-    config.tmux_app = match choose(ui, &title, &rows)? {
-        Some(0) => match pick_app(ui)? {
-            Some(id) => Some(id),
-            None => return Ok(()),
-        },
-        Some(1) => None,
-        _ => return Ok(()),
-    };
     mappings::save_config(path, &config).map_err(stage(Stage::FileIo))
 }
 /// v7.9 ticket 32: a level between the soft and the hard hits: the middle of the widest gap
@@ -21863,7 +21873,7 @@ fn xbox_lock_notice_once(path: &Path) -> Result<Option<&'static str>> {
 /// The tabbed command screen (v7.7 ticket 150). Tab / → next tab, Shift+Tab / ← previous,
 /// 1–9 and 0 jump; ↑↓ move through the tab's rows and wrap. Switching tabs is not a
 /// transition: nothing is released or drained, and controls keep firing. Esc quits as before.
-/// On Live (ticket 151) Enter on an agent goes to it and the view switch saves at once.
+/// On Live (ticket 151) Enter on an agent offers what to do with it (v9 ticket 24) and the view switch saves at once.
 fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
     loop {
         // Keep the displayed Problems rows stable until the key for this frame is handled.
@@ -21958,9 +21968,9 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
                     Some(Open::Command(command)) => return Ok(Some(command)),
                     Some(Open::Agent(number)) => {
                         if let Some(row) = agents.get(number)
-                            && let Err(error) = ui.go_to_agent(row)
+                            && let Err(error) = ui.agent_buttons(row)
                         {
-                            ui.notice = format!("go to agent {}: {error}", row.name);
+                            ui.notice = error.to_string();
                         }
                     }
                     Some(Open::AgentsView) => {

@@ -16,17 +16,22 @@ fn aged(file: &str, minutes: u64) {
         .unwrap();
 }
 /// A session whose Agents list holds one agent per (name, host), refreshed only by the test.
-fn with_agents(name: &str, agents: &[(&str, Lives)]) -> (PathBuf, Terminal) {
+pub(super) fn with_agents(name: &str, agents: &[(&str, Lives)]) -> (PathBuf, Terminal) {
     let (dir, mut ui, _ran, _) = configure_session(name);
     let mut config = mappings::load_config(&ui.path).unwrap();
     config.status_lights = true;
     config.agents = (agents.iter())
         .map(|(name, host)| {
-            let mut agent = mappings::Agent::new(name, "claude", name).unwrap();
+            let launch = match host {
+                Lives::T3 => "t3", // its launch is a model
+                _ => "claude",
+            };
+            let mut agent = mappings::Agent::new(name, launch, name).unwrap();
             agent.host = *host;
             agent
         })
         .collect();
+    config.agent_dir = Some(dir.to_str().unwrap().into());
     mappings::save_config(&ui.path, &config).unwrap();
     ui.status_at = Instant::now() + Duration::from_secs(3600);
     (dir, ui)
@@ -155,11 +160,9 @@ fn an_outside_session_nobody_can_confirm_goes_unknown_too() {
     let file = crate::status::state_dir().unwrap().join("session-old-one");
     let look = |ui: &mut Terminal, pid: u32, minutes| {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(
-            &file,
-            format!("thinking\t{pid}\tclaude\t/srv/old-session\n"),
-        )
-        .unwrap();
+        // Whole at once, as a hook does: another test's refresh deletes a half-written one.
+        let said = format!("thinking\t{pid}\tclaude\t/srv/old-session\n");
+        crate::actions::write_atomic(&file, &said).unwrap();
         aged("session-old-one", minutes);
         ui.refresh_agent_states();
         let row = (ui.agent_rows().into_iter())

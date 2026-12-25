@@ -183,7 +183,7 @@ pub(super) struct Refresh {
     /// The agents tmux last answered about and left as they were; None when it gave no answer.
     looked: Option<Vec<TmuxAgent>>,
     /// v9 ticket 13: whether tmux confirmed each agent it was last asked about.
-    there: BTreeMap<String, bool>,
+    pub(super) there: BTreeMap<String, bool>,
     /// Since when tmux hasn't answered: one slow answer changes nothing.
     silent_since: Option<Instant>,
     /// When agents that only have an old report were last asked about.

@@ -418,6 +418,15 @@ pub(crate) fn asks(name: &str, cancelled: &dyn Fn() -> bool) -> bool {
     (agents.iter().find(|a| a.name == name && is(a.host)))
         .is_some_and(|a| asks_with(&a.window, &mut |args| run(args, cancelled), &ours))
 }
+/// Asked now, not the state last heard.
+pub(crate) fn seen_now(window: &str, cancelled: &dyn Fn() -> bool) -> Result<Seen> {
+    let rows = Rows::ask(&mut |args| run(args, cancelled), &ours, Some(window))?;
+    Ok(match rows.state(window) {
+        Some(signal) => Seen::Running(signal),
+        None if rows.unsure(window).is_some() => Seen::Unknown,
+        None => Seen::NotRunning,
+    })
+}
 fn asks_with(window: &str, run: Run, ours: Ours) -> bool {
     let rows = Rows::ask(run, ours, Some(window));
     let said = rows.ok().and_then(|rows| rows.state(window)).flatten();

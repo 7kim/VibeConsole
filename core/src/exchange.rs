@@ -1254,6 +1254,7 @@ pub(crate) fn parse_config(contents: &str) -> Result<Config> {
         hard_levels: Vec::new(),  // nor hard-press levels (v7.9 ticket 32)
         passwords: Vec::new(),    // nor saved passwords (v9 ticket 01)
         varlock_dir: None,        // nor varlock's folder (v9 ticket 27)
+        tmux_popup: false,
     };
     config.adopt_lights(light_folders);
     config.adopt_agents(agent_folders);

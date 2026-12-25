@@ -32,8 +32,9 @@ const RENAMING_VERSION: u64 = 2;
 /// v9 (v9 ticket 01) adds `passwords`: saved passwords' names and allowed windows, never the
 /// passwords; older files have none. v10 (v9 ticket 13) adds `stale_after_minutes`, when an
 /// unconfirmed agent's report is too old to count; older files: 30. v11 (v9 ticket 27) adds
-/// `varlock_dir` and a saved password's `varlock`; older files have neither.
-pub const SETTINGS_VERSION: u64 = 11;
+/// `varlock_dir` and a saved password's `varlock`; older files have neither. v12 (v9 ticket 24)
+/// adds `tmux_popup`, whether tmux agents pop up; older files: off.
+pub const SETTINGS_VERSION: u64 = 12;
 /// v7.7 ticket 209: lights.json's own version: 2 holds the keyboard RGB brightness per
 /// state; a version 1 file's single brightness loads into all four. Ticket 212: 3 holds
 /// `rgb_in_step`; older files load it on (the shipped default). Ticket 237: 4 holds
@@ -3040,6 +3041,34 @@ mod tests {
         assert_eq!(saved["version"], SETTINGS_VERSION);
         assert_eq!(saved["tmux_app"], Value::Null);
         assert_eq!(mappings::load_config(&path).unwrap().tmux_app, None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 24: a settings.json at version 11 (before `tmux_popup`) loads with it off, and a
+    /// version 12 file without it is refused by name.
+    #[test]
+    fn a_v11_settings_file_loads_with_the_pop_up_off_and_v12_needs_it() {
+        let dir = folder("settings-v11");
+        let path = dir.join("mappings.tsv");
+        let mut config = changed();
+        config.tmux_popup = true;
+        mappings::save_config(&path, &config).unwrap();
+        assert!(mappings::load_config(&path).unwrap().tmux_popup);
+        let file = dir.join("settings.json");
+        let without = |version: u64| {
+            let mut value: Value =
+                serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+            let map = value.as_object_mut().unwrap();
+            map.insert("version".into(), version.into());
+            map.remove("tmux_popup");
+            serde_json::to_string_pretty(&value).unwrap()
+        };
+        let (v11, v12) = (without(11), without(12));
+        fs::write(&file, v12).unwrap();
+        let error = mappings::load_config(&path).unwrap_err().to_string();
+        assert!(error.contains("`tmux_popup`"), "{error}");
+        fs::write(&file, v11).unwrap();
+        assert!(!reload(&path).unwrap().tmux_popup);
         fs::remove_dir_all(dir).unwrap();
     }
 

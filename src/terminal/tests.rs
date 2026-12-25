@@ -4967,6 +4967,7 @@ fn a_walk_of_the_tabs_opens_every_old_command_and_settings_row() {
             DICTATION_HEALTH,
             PROMPT_CATEGORIES,
             PROJECTS,
+            TMUX_POPUP,
             PRACTICE,
         ])
         .chain(lists)
@@ -11287,11 +11288,11 @@ fn live_agents_sort_go_to_the_agent_and_switch_to_cards() {
     ui.at_menu = true; // as the session does around `command_menu`
     let down = |n| (0..n).map(|_| Step::Key(Key::Down)).collect::<Vec<_>>();
     let mut steps = down(5); // asker (the heading is skipped)
-    steps.push(Step::Key(Key::Enter));
+    steps.extend([Key::Enter, Key::Enter].map(Step::Key)); // Go to it
     steps.extend(down(1)); // orca-claude
-    steps.push(Step::Key(Key::Enter));
+    steps.extend([Key::Enter, Key::Enter].map(Step::Key)); // Go to it
     steps.extend(down(3)); // busy, (outside skipped), idler, herdr-one
-    steps.push(Step::Key(Key::Enter));
+    steps.extend([Key::Enter, Key::Enter].map(Step::Key)); // Go to it
     steps.extend((0..5).map(|_| Step::Key(Key::Up))); // idler, busy, orca, asker, View
     steps.push(Step::Key(Key::Enter));
     steps.push(Step::Key(Key::Escape));
@@ -24153,14 +24154,14 @@ fn live_opens_off_pause_so_a_stray_enter_never_pauses() {
     drop(ui);
     std::fs::remove_dir_all(dir).unwrap();
 
-    // One agent: Enter goes to it; then up to Pause, and Enter pauses.
+    // One agent: Enter, then Go to it; then up to Pause, and Enter pauses.
     let (dir, mut ui, _ran, _) = configure_session("live-start-agent");
     ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
     ui.agents.states = vec![("asker".into(), "w5".into(), AgentState::NeedsInput)];
     let folder = dir.to_string_lossy().into_owned();
     ui.agents.places = vec![(mappings::Host::Tmux, Some(folder))];
     ui.at_menu = true;
-    let (id, play) = enter_then(&mut ui, &[Key::Escape]);
+    let (id, play) = enter_then(&mut ui, &[Key::Enter, Key::Escape]);
     assert_eq!(id, None);
     assert_eq!(
         play.ran,
@@ -24195,7 +24196,7 @@ fn going_to_a_tmux_agent_selects_its_window_by_exact_name() {
     ui.agents.places = vec![(mappings::Host::Tmux, Some(folder))];
     ui.at_menu = true;
     ui.script = Some(Play {
-        steps: [Key::Enter, Key::Escape].map(Step::Key).into(),
+        steps: [Key::Enter, Key::Enter, Key::Escape].map(Step::Key).into(),
         tmux_windows: "@0\tfirst\n@7\t2\n@3\tx\n",
         ..Play::default()
     });
@@ -24231,7 +24232,7 @@ fn going_to_an_app_server_agent_selects_its_window_by_id() {
     ui.at_menu = true;
     ui.live_start = true;
     ui.script = Some(Play {
-        steps: [Key::Enter, Key::Escape].map(Step::Key).into(),
+        steps: [Key::Enter, Key::Enter, Key::Escape].map(Step::Key).into(),
         tmux_windows: windows,
         ..Play::default()
     });
@@ -24590,8 +24591,8 @@ fn going_to_an_agent_not_in_tmux_offers_to_start_it() {
         assert_eq!(command_menu(ui).unwrap(), None);
         ui.script.take().unwrap()
     };
-    // Enter on the agent, Enter on Cancel, Esc leaves Live.
-    let play = go(&mut ui, &[Key::Enter, Key::Enter, Key::Escape]);
+    // Enter on the agent, Go to it, Enter on Cancel, Esc leaves Live.
+    let play = go(&mut ui, &[Key::Enter, Key::Enter, Key::Enter, Key::Escape]);
     let question = (play.screens.iter())
         .map(|s| plain_rows(s).join("\n"))
         .find(|s| s.contains(asked))
@@ -24608,7 +24609,10 @@ fn going_to_an_agent_not_in_tmux_offers_to_start_it() {
         "Cancel runs nothing"
     );
     ui.live_start = true;
-    go(&mut ui, &[Key::Enter, Key::Down, Key::Enter, Key::Escape]);
+    go(
+        &mut ui,
+        &[Key::Enter, Key::Enter, Key::Down, Key::Enter, Key::Escape],
+    );
     assert_eq!(
         ran.recv_timeout(Duration::from_secs(2)).unwrap(),
         Action::Sequence(vec![crate::actions::Step::Agent("asker".into())])
@@ -24647,7 +24651,10 @@ fn going_to_an_app_server_agent_opens_codex_on_its_thread() {
     // `list-windows` reply; `more`: keys after Live closes (a question's answer).
     let go = |ui: &mut Terminal, started: Option<bool>, windows: &'static str, more: &[Key]| {
         ui.live_start = true;
-        let mut steps = vec![Step::Key(Key::Enter), Step::Key(Key::Escape)];
+        let mut steps = [Key::Enter, Key::Enter, Key::Escape]
+            .map(Step::Key)
+            .into_iter()
+            .collect::<Vec<_>>();
         steps.extend(more.iter().map(|k| Step::Key(*k)));
         ui.script = Some(Play {
             steps: steps.into(),
@@ -37477,6 +37484,7 @@ fn a_renamed_prompt_keeps_each_sequences_place() {
     assert_eq!(ui.positions.current(pad, &new.sequences[0].1), Some(1));
     std::fs::remove_dir_all(dir).unwrap();
 }
+mod agent_buttons;
 mod agent_state;
 mod chat_apps;
 mod detect;

@@ -1,5 +1,5 @@
 {
-  "version": 11,
+  "version": 12,
   "theme": "Tokyo Night",
   "agents_view": "table",
   "share_usage": false,
@@ -13,5 +13,6 @@
   "dictation": "wispr-flow",
   "passwords": [],
   "stale_after_minutes": 30,
-  "varlock_dir": null
+  "varlock_dir": null,
+  "tmux_popup": false
 }

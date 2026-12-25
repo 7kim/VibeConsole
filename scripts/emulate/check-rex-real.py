@@ -116,6 +116,7 @@ def main(root):
             time.sleep(0.3)
         assert any("> ● tee" in line for line in r.screen())
         r.type("enter")
+        real_codex.pick(r, "Go to it")  # v9 ticket 24: Enter offers what to do
         r.wait("Opened tee in a terminal", 10)
         real_codex.until("zrex to show the agent", lambda: log.exists() and b"stand-in ready" in log.read_bytes(), 10)
         assert rex("ls", "--json").count("vibe-tee") == 1, "zrex made a session"

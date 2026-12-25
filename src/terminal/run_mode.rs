@@ -156,6 +156,7 @@ impl Terminal {
 
     /// Everything a transition lets go or puts back.
     fn halt(&mut self) -> Result<()> {
+        self.enter_hold.cancel(); // v9 ticket 24
         self.modes.suspended = true;
         self.password_cancelled();
         self.passwords.close(); // v9 ticket 01: the next one asks for the PIN again
@@ -382,6 +383,7 @@ impl Terminal {
             self.actions.drop_queued(); // presses queued behind the running one never run
             // v7.9 ticket 320: only the running one still answers (a late success counts).
             self.unsend_knob_lines();
+            self.closes_dropped();
         }
         self.let_go(cancel)
     }
@@ -403,6 +405,7 @@ impl Terminal {
         }
         self.refuse_control_socket("session is transitioning");
         self.holds.clear();
+        self.enter_hold.cancel(); // v9 ticket 24
         self.guide.cancel();
         self.taps.cancel();
         self.button_combos.cancel_at(self.clock.now());

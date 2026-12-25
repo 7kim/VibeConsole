@@ -117,6 +117,7 @@ def main(root):
             time.sleep(0.3)
         mark = len(r.data)
         r.type("enter")
+        real_codex.pick(r, "Go to it")  # v9 ticket 24: Enter offers what to do
         r.wait(says, 12, since=mark)
 
     try:

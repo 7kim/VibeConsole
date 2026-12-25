@@ -199,6 +199,15 @@ pub const PASSWORDS: usize = SETTING + 21; // v9 ticket 01
 pub const DICTATION_HEALTH: usize = SETTING + 22; // v9 ticket 05
 pub const PROMPT_CATEGORIES: usize = SETTING + 23; // v9 ticket 26
 pub const PROJECTS: usize = SETTING + 24; // v9 ticket 17
+pub const TMUX_POPUP: usize = SETTING + 25; // v9 ticket 24
+const CLOSES: &str = "closes when finished";
+/// The tmux pop-up switch, in words.
+pub fn popup_text(config: &mappings::Config) -> &'static str {
+    match config.tmux_popup {
+        true => "on",
+        false => "off (they stay in the background)",
+    }
+}
 /// v7.7 ticket 152: tab rows that open one row of an old list, `BASE + n` each; see
 /// the shell's tab row. A list shows at most `ROWS - 3` items as rows.
 pub const ROWS: usize = 1000;
@@ -334,6 +343,13 @@ pub const TABS: [(&str, TabRows); 10] = [
                 Some((
                     SETTING,
                     "Where new agents start (absolute path or ${NAME}).",
+                )),
+            ),
+            (
+                "tmux agents pop up",
+                Some((
+                    TMUX_POPUP,
+                    "Whether a tmux agent you start or go to opens a terminal.",
                 )),
             ),
             // v7.9 ticket 36
@@ -1286,6 +1302,7 @@ impl Pages {
                         context: None,
                         in_state: None,
                         said: None,
+                        closes: false,
                     }
                     .place();
                     rows.push(one(
@@ -1364,6 +1381,10 @@ impl Pages {
                                 .unwrap_or("not set (tmux default)")
                         ),
                         Some(SETTING),
+                    ),
+                    one(
+                        format!("tmux agents pop up · {}", popup_text(config)),
+                        Some(TMUX_POPUP),
                     ),
                     // v7.9 ticket 36
                     one(
@@ -2021,6 +2042,9 @@ impl Pages {
             if let Some(reason) = row.said.as_ref().and_then(|said| said.reason.as_ref()) {
                 line += &format!("   {reason}");
             }
+            if row.closes {
+                line += &format!("   {CLOSES}");
+            }
             entries.push(Row::from((vec![line], open)));
         }
         if entries.is_empty() {
@@ -2100,6 +2124,9 @@ impl Pages {
                         &format!("State {}", said.text()),
                         width.saturating_sub(4),
                     ));
+                }
+                if row.closes {
+                    lines.push(CLOSES.into());
                 }
                 agents.push(Row {
                     lines,
@@ -2195,6 +2222,9 @@ impl Pages {
                 if let Some(said) = &row.said {
                     numbers += &format!(" · {}", said.text());
                 }
+                if row.closes {
+                    numbers = format!("{CLOSES} · {numbers}"); // first: a narrow row keeps it
+                }
                 agents.push(one(fit(&format!("    {numbers}"), width), None));
             }
         }
@@ -2219,7 +2249,7 @@ impl Pages {
                 // v7.7 ticket 231: what holds the lights, in the title (one line, cut when
                 // narrow; it adds no row, so the selection is unchanged).
                 format!(
-                    "Agents · most urgent first · Enter: go to the agent · {}",
+                    "Agents · most urgent first · Enter: go to, prompt or close · {}",
                     run.lights.holder(&run.agents.states)
                 ),
                 agents,

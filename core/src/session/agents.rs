@@ -9,7 +9,7 @@ use crate::mappings;
 use crate::numbers::{self, Numbers};
 use crate::status::{AgentState, Report, Source, newest};
 use crate::system::clock::local;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -57,6 +57,18 @@ pub struct Agents {
     pub codex: Vec<bool>,
     /// A Codex session's own home is asked of its process; tests keep to `codex_sessions`.
     pub ask_processes: bool,
+    /// v9 ticket 24: the agents to close once they have finished.
+    pub closing: BTreeMap<String, Closing>,
+    /// Being closed now, not yet answered.
+    pub closing_now: BTreeSet<String>,
+}
+/// Where a "close when finished" is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Closing {
+    Waiting,
+    Sent,
+    /// It wasn't closed; not tried again before then.
+    Again(Instant),
 }
 
 impl Default for Agents {
@@ -83,6 +95,8 @@ impl Default for Agents {
             folder_ids: BTreeMap::new(),
             codex: Vec::new(),
             ask_processes: false,
+            closing: BTreeMap::new(),
+            closing_now: BTreeSet::new(),
         }
     }
 }
@@ -324,6 +338,7 @@ impl Agents {
                     context: numbers_seen(name),
                     in_state: in_state(name, state),
                     said: self.said.get(name).cloned(),
+                    closes: self.closing.contains_key(name),
                 }
             })
             .chain(lights.sessions.iter().map(|(source, state, _)| {
@@ -345,6 +360,7 @@ impl Agents {
                     context: numbers_seen(source),
                     in_state: in_state(&key, *state),
                     said: self.said.get(source).cloned(),
+                    closes: false,
                     name,
                 }
             }))
@@ -616,8 +632,7 @@ impl Agents {
                 {
                     // The host's word wins over our hook as old; its status signal is the
                     // agent's own and wins over both.
-                    let reports = [hook_of(live), live.report(), live.signal.clone()];
-                    match newest(reports.into_iter().flatten()) {
+                    match orca_report(live) {
                         Some(Report {
                             state,
                             reason,
@@ -720,9 +735,7 @@ impl Agents {
             }
             Some(Seen::Unknown) => (AgentState::StatusUnknown, None),
             Some(Seen::Running(signal)) => {
-                let hook =
-                    (crate::status::report_age(name)).map(|age| (age, crate::status::read(name)));
-                return match with_hook(signal, hook, self.stale_after) {
+                return match with_own_hook(name, signal, self.stale_after) {
                     None => Heard::There,
                     Some(Report {
                         state,
@@ -767,6 +780,8 @@ pub struct AgentRow {
     pub in_state: Option<Duration>,
     /// v9 ticket 19: who said its state, and why.
     pub said: Option<Said>,
+    /// v9 ticket 24: it is closed once it has finished.
+    pub closes: bool,
 }
 /// An agent's own signal beside its hook's last report, which may also be that the user went to
 /// it (`to_idle`): that counts however long ago, another old one only without a signal.
@@ -786,6 +801,20 @@ fn with_hook(
             })
         });
     newest(hook.into_iter().chain(signal))
+}
+/// The newer of an agent's own signal and its hook's last report.
+pub(crate) fn with_own_hook(
+    name: &str,
+    signal: Option<Report>,
+    stale_after: Duration,
+) -> Option<Report> {
+    let hook = crate::status::report_age(name).map(|age| (age, crate::status::read(name)));
+    with_hook(signal, hook, stale_after)
+}
+/// The newest of what `live`'s hook, Orca and its own status signal said.
+pub(crate) fn orca_report(live: &crate::status::OrcaSession) -> Option<Report> {
+    let reports = [hook_of(live), live.report(), live.signal.clone()];
+    newest(reports.into_iter().flatten())
 }
 /// The last report of `live`'s own hook session, by its Orca pane.
 fn hook_of(live: &crate::status::OrcaSession) -> Option<Report> {
@@ -1013,7 +1042,7 @@ pub fn orca_places(
         .collect()
 }
 
-fn orca_place(
+pub(crate) fn orca_place(
     config: &mappings::Config,
     agent: &mappings::Agent,
     live: Option<&[crate::status::OrcaSession]>,

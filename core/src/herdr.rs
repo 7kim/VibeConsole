@@ -413,6 +413,10 @@ pub fn close(agent: &crate::mappings::Agent) -> Result<()> {
     crate::rex::forget_report(&agent.name);
     Ok(())
 }
+/// Asked now, not the state last heard.
+pub(crate) fn seen_now(window: &str, cancelled: &dyn Fn() -> bool) -> Result<Seen> {
+    Ok(Rows::ask(&mut |args| run(args, cancelled), window)?.seen(window))
+}
 fn close_with(window: &str, run: Run) -> Result<()> {
     let at = find(window, run)?;
     run(&strings(&["kill", "--json", &at])).map(drop)

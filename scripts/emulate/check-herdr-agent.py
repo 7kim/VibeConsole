@@ -104,6 +104,7 @@ def check(d):
         print("ok:", next(" ".join(line.split()) for line in d.screen() if "tee" in line and word in line))
     mark = d.mark()
     d.type("\r")
+    d.pick("Go to it")  # v9 ticket 24: Enter offers what to do
     d.wait("window shows tee", 8, since=mark)
     assert len(did(FOCUS)) == 1
     print("ok: Go to asked herdr's window for its terminal")

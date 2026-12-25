@@ -70,7 +70,9 @@ pub fn word(mapping: &crate::mappings::Mapping) -> String {
         Action::OrcaKeys(_) => "Orca's keys".into(),
         Action::Value { .. } => "a value in a file".into(),
         Action::AgentKnob { agent, slash, .. } => format!("/{slash} of {agent}"),
-        Action::TellAgent { agent, .. } | Action::DictatedPrompt { agent, .. } => agent.clone(),
+        Action::TellAgent { agent, .. }
+        | Action::DictatedPrompt { agent, .. }
+        | Action::CloseAgent { agent, .. } => agent.clone(),
         Action::OrcaJump { agent, .. } => agent.clone(),
         Action::HerdrFocus(name) | Action::TmuxJump(name) => name.clone(),
         action @ (Action::Nothing
