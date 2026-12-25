@@ -22345,12 +22345,26 @@ fn the_page_lists_every_feature_and_offers_the_repair() {
             );
         }
     }
-    // Down to App profiles (a heading and Typing keys are above it), then its question.
+    // Down to App profiles, then its question. How many lines are above it depends on what this
+    // machine lacks (no /dev/uinput in CI: Typing keys says so in several).
     ui.script = Some(Play {
         size: Some((120, 40)),
-        steps: [Enter, Down, Down, Enter, Down, Enter, Escape]
-            .map(Step::Key)
-            .into(),
+        steps: [Step::Key(Escape)].into(),
+        ..Default::default()
+    });
+    setting(&mut ui, &path, 26).unwrap();
+    let rows = plain_rows(&ui.script.take().unwrap().screens[0]);
+    let at = |text: &str| rows.iter().position(|r| r.contains(text)).unwrap();
+    let above = at("! App profiles follow") - at("── This desktop");
+    let steps = [
+        vec![Enter],
+        vec![Down; above],
+        vec![Enter, Down, Enter, Escape],
+    ]
+    .concat();
+    ui.script = Some(Play {
+        size: Some((120, 40)),
+        steps: steps.into_iter().map(Step::Key).collect(),
         ..Default::default()
     });
     setting(&mut ui, &path, 26).unwrap();
