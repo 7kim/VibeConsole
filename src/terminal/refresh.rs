@@ -196,6 +196,9 @@ pub(super) struct Refresh {
     /// Tests: the desktop asked instead of `gdbus`, `gsettings` and `tmux`.
     #[cfg(test)]
     pub(super) desktop: Option<Gdbus>,
+    /// Tests: what answers instead of `rex` and `herdr-core` (v9 ticket 164).
+    #[cfg(test)]
+    pub(super) commands: Option<vibeconsole_core::answer::Commands>,
 }
 impl Refresh {
     /// Whether tmux said `agent`'s window is there; None: it wasn't heard about it yet.

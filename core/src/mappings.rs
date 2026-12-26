@@ -3798,11 +3798,14 @@ impl Host {
     /// Why `ability` is unavailable on this host; None when it works.
     pub fn cannot(self, ability: Ability) -> Option<&'static str> {
         // v9 ticket 20: herdr's older terminal version does less.
-        if matches!(ability, Ability::Start | Ability::Read | Ability::Close)
-            && self.backend().named
-            && !crate::herdr::core()
-        {
-            return Some("needs herdr-core (herdr.dev)");
+        if self.backend().named && !crate::herdr::core() {
+            match ability {
+                Ability::Start | Ability::Read | Ability::Close => {
+                    return Some("needs herdr-core (herdr.dev)");
+                }
+                Ability::Answer => return Some("answer in herdr"),
+                _ => {}
+            }
         }
         (self.backend().cannot.iter())
             .find(|(a, _)| *a == ability)
@@ -3875,7 +3878,6 @@ impl Host {
                 named: true,
                 cannot: &[
                     (Ability::Dictate, "herdr takes only saved prompts"),
-                    (Ability::Answer, "answer in herdr"),
                     (
                         Ability::SendWithoutEnter,
                         "herdr always submits a prompt; turn Enter on for this prompt",
@@ -3921,7 +3923,7 @@ impl Host {
             Self::Rex => &HostFacts {
                 text: "rex",
                 programs: &["rex"],
-                cannot: &[(Ability::Answer, "answer in Rex; Go to opens it")],
+                cannot: &[],
                 ..NONE
             },
         }

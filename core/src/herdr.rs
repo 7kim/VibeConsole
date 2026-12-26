@@ -326,7 +326,7 @@ fn hook_in(at: &str, window: &str, run: Run) -> bool {
     let said = run(&strings(&["get", "--json", at])).and_then(|said| json(&said));
     said.is_ok_and(|terminal| kind(&terminal, window) == Kind::Agent)
 }
-fn find(window: &str, run: Run) -> Result<String> {
+pub(crate) fn find(window: &str, run: Run) -> Result<String> {
     Ok((Rows::ask(run, window)?.place(window)?).ok_or(NOT_RUNNING)?)
 }
 /// The agent's terminal, started in `folder` with `env` (`NAME=value`) when it isn't there, and
@@ -397,12 +397,26 @@ pub(crate) fn send(at: &str, text: &str, run: Run) -> Result<()> {
     match run(&strings(&["send", "--json", at, "--", text])) {
         Ok(_) => Ok(()),
         Err(e) if e.to_string().ends_with("(blocked)") => {
-            Err("the agent is waiting; answer in herdr".into())
+            Err("the agent is waiting; use Answer mode, or answer in herdr".into())
         }
         Err(e) if e.to_string().ends_with("timed out") => Err(
             "herdr didn't take it; unfinished words in the agent's input hold a prompt back".into(),
         ),
         Err(e) => Err(e),
+    }
+}
+/// Presses one key in the terminal `at`, only while it still holds the agent. Never `send --force`.
+pub(crate) fn press(at: &str, window: &str, key: &str, run: Run) -> Result<()> {
+    let terminal = match run(&strings(&["get", "--json", at])) {
+        Err(e) if e.to_string().ends_with("(not_found)") || e.to_string() == NOT_RUNNING => {
+            return Err(crate::rex::ENDED.into());
+        }
+        said => json(&said?)?,
+    };
+    match kind(&terminal, window) {
+        Kind::Agent => run(&strings(&["keys", "--json", at, key])).map(drop),
+        Kind::Other => Err(crate::rex::ENDED.into()),
+        Kind::Unsure(why) => Err(why.into()),
     }
 }
 /// The agent's screen and what scrolled off it.
@@ -748,7 +762,10 @@ mod tests {
     fn a_waiting_agent_gets_no_prompt() {
         let mut core = Core::new(Some("get_blocked"));
         let waits = send("t9", "yes", &mut |a| core.run(a)).unwrap_err();
-        assert_eq!(waits.to_string(), "the agent is waiting; answer in herdr");
+        assert_eq!(
+            waits.to_string(),
+            "the agent is waiting; use Answer mode, or answer in herdr"
+        );
         let late = send("t9", "x", &mut |_| {
             Err("herdr-core dispatch timed out".into())
         });

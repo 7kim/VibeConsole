@@ -4598,7 +4598,7 @@ fn perform(
             }
             // v9 ticket 22: Rex too, when the agent has no hooks.
             if crate::rex::asks(agent, cancelled) {
-                return Err("agent is waiting; answer in Rex".into());
+                return Err("agent is waiting; use Answer mode".into());
             }
             deliver_prompt(None, text.as_bytes(), agent, true, cancelled)
                 .map(|went| {
@@ -4909,7 +4909,7 @@ pub const ACTION_FORMS: [(&str, &str); 36] = [
     ),
     (
         "answer",
-        "Answer the waiting agent: the Xbox controller answers the tmux or Orca agent that needs you most (arrows, A Enter, B Escape, X Shift+Tab, Y next), in its window only; pressed again it goes on to the next, and one on herdr or the app server is opened there",
+        "Answer the waiting agent: the Xbox controller answers the tmux, Orca, Rex or herdr agent that needs you most (arrows, A Enter, B Escape, X Shift+Tab, Y next), in its window only; pressed again it goes on to the next, and one on the app server, T3 Code or the older herdr is opened there",
     ),
     (
         "open-vibeconsole",

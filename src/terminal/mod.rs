@@ -714,6 +714,8 @@ enum AnswerTarget {
         pane: crate::status::OrcaSession,
         navigated: bool,
     },
+    /// v9 ticket 164: an agent in Rex or herdr-core, reached by its host's command.
+    Command(mappings::Host, vibeconsole_core::answer::Answer),
 }
 
 /// v7.9 ticket 36: held this long, B leaves answer mode.
@@ -6624,6 +6626,9 @@ impl Terminal {
                     }
                 }
             }
+            host if host.cannot(mappings::Ability::Answer).is_none() => {
+                self.answer_by_command(window, host)?
+            }
             _ => {
                 self.notice = format!("Answering {agent} is unavailable on {}", host.text());
                 return Ok(false);
@@ -6644,13 +6649,14 @@ impl Terminal {
             AgentState::NeedsDecision => "needs a decision",
             _ => "needs input",
         };
-        let accept = match in_front {
-            true => "A accepts",
-            false => "A held 1 s accepts",
+        let (accept, allow) = match in_front {
+            true => ("A accepts", "X"),
+            false => ("A held 1 s accepts", "X held 1 s"),
         };
         self.notice = format!(
-            "Answering {agent} ({what}): D-pad moves, {accept}, B cancels, X allows for the session, Y next; hold B 1 s to leave"
+            "Answering {agent} ({what}): D-pad moves, {accept}, B cancels, {allow} allows for the session, Y next; hold B 1 s to leave"
         );
+        self.show_answered();
         Ok(true)
     }
     /// The window extension must prove the agent's app is in front.
@@ -6666,6 +6672,8 @@ impl Terminal {
                         && crate::actions::orca_in_front(Ok(self.last_focus.clone()))
                             .unwrap_or(false)
                 }
+                // Another window or client may show it: that can't be told.
+                AnswerTarget::Command(..) => false,
             })
     }
 
@@ -6717,6 +6725,15 @@ impl Terminal {
                     })
                     .map_err(|e| format!("Orca terminal send: {}", stage(Stage::Process)(e)))
             }
+            AnswerTarget::Command(host, to) => match vibeconsole_core::answer::key(keys) {
+                Some(key) => return to.press(key),
+                None => Err(format!(
+                    "{}: {} is unavailable on {}",
+                    self.name(pad),
+                    keys.join("+"),
+                    host.text()
+                )),
+            },
         };
         if let Err(error) = result {
             self.notice = error;
@@ -6733,49 +6750,6 @@ impl Terminal {
                     && current.kind == pane.kind
                     && current.workspace == pane.workspace
             })
-    }
-    /// v7.9 ticket 36: the answered agent moved on: the next one waiting, or back to normal.
-    /// Its app coming in front or leaving changes A (a transition).
-    fn follow_answer(&mut self) -> Result<()> {
-        let Some(answer) = &self.answer else {
-            return Ok(());
-        };
-        if let AnswerTarget::Orca { pane, .. } = &answer.target
-            && !self.orca_answer_pane_matches(&answer.agent, pane)
-        {
-            return self.end_answer("Answer mode ended: the Orca pane changed");
-        }
-        let waits = (self.agents.states.iter())
-            .any(|(name, _, state)| *name == answer.agent && state.asks());
-        if !waits {
-            let mut waiting = self.waiting_agents();
-            waiting.retain(|(.., host)| host.cannot(mappings::Ability::Answer).is_none());
-            let none = waiting.is_empty();
-            for next in waiting {
-                if self.answer_agent(next)? {
-                    return Ok(());
-                }
-            }
-            let ended = match (none, self.waiting_elsewhere()) {
-                (true, Some(elsewhere)) => format!("Answer mode ended: {elsewhere}"),
-                (true, None) => "No agent waits any more: the controller is back".into(),
-                (false, _) => {
-                    "Answer mode ended: no waiting agent's terminal can be reached".into()
-                }
-            };
-            self.end_answer(&ended)?;
-            return Ok(());
-        }
-        // v9 ticket 135: it would end a dictation; afterwards, what that sends isn't cancelled.
-        let in_front = self.answer_in_front();
-        if self.voice.is_none() && self.answer.as_ref().is_some_and(|a| a.in_front != in_front) {
-            self.release_but_dictated()?;
-            if let Some(answer) = &mut self.answer {
-                answer.in_front = in_front;
-            }
-            self.reload_keyboard()?;
-        }
-        Ok(())
     }
     /// v7.9 ticket 36: leave answer mode: a transition, then the layout it replaced.
     fn end_answer(&mut self, notice: &str) -> Result<()> {
@@ -7528,12 +7502,7 @@ impl Terminal {
             {
                 continue;
             }
-            // v7.9 ticket 36: answer mode's own terminal on session vibe keeps "Answering …".
-            if ok
-                && own
-                && self.answer.is_some()
-                && matches!(action, crate::actions::Action::TmuxJump(_))
-            {
+            if own && self.answer_shown(&action, ok, &notice) {
                 continue;
             }
             // v7 ticket 103: a result ("Restored …", "Launched …") is a notice and clears an

@@ -21,6 +21,8 @@ pub const NO_REX: &str =
     "Rex isn't installed; its docs (superlogical.com/rex/docs/installation) say how";
 pub const NO_ZREX: &str = "zrex isn't installed; Go to needs it (github.com/sirn/zrex)";
 const NO_SERVER: &str = "no Rex server is running";
+/// Its terminal is gone, or no longer the agent's.
+pub(crate) const ENDED: &str = "it ended, or another program is in its terminal now";
 const NOT_RUNNING: &str = "it isn't running in Rex; a prompt starts it";
 /// One call takes 0.03 s; starting Rex's server takes longer.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -382,6 +384,27 @@ pub(crate) fn send(place: &Place, text: &str, enter: bool, run: Run) -> Result<(
         &typed,
     ];
     run(&strings(&args)).map(drop)
+}
+/// Where the agent's answer keys go: its own terminal, by its block id.
+pub(crate) fn answers_at(window: &str, run: Run, ours: Ours) -> Result<String> {
+    find(window, run, ours).map(|place| place.block)
+}
+/// Presses one key in `block`, only while it still holds the agent.
+pub(crate) fn press(block: &str, window: &str, key: &str, run: Run, ours: Ours) -> Result<()> {
+    match is_agent(run, ours, block, window) {
+        Ok(true) => {}
+        Err(e) if e.to_string().contains(NO_SERVER) => return Err(NO_SERVER.into()),
+        Err(e) if !gone(&e) => return Err(e),
+        _ => return Err(ENDED.into()),
+    }
+    run(&strings(&[
+        "send-key",
+        "--autostart=false",
+        "-b",
+        block,
+        key,
+    ]))
+    .map(drop)
 }
 /// The agent's screen and what scrolled off it.
 pub fn read(window: &str) -> Result<String> {

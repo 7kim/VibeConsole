@@ -1,8 +1,8 @@
 //! The needs-me button (Answer the waiting agent): the agents waiting on the user, on every host,
 //! one after another.
 
-use super::{Terminal, mappings};
-use crate::{Result, status::AgentState};
+use super::{AnswerTarget, Terminal, mappings};
+use crate::{Result, actions::Action, status::AgentState};
 use std::time::Instant;
 
 impl Terminal {
@@ -134,5 +134,76 @@ impl Terminal {
             Err(error) => format!("{agent} is waiting on {}: {error}", host.text()),
         };
         Ok(())
+    }
+    /// v7.9 ticket 36: the answered agent moved on: the next one waiting, or back to normal.
+    /// Its app coming in front or leaving changes A (a transition).
+    pub(super) fn follow_answer(&mut self) -> Result<()> {
+        let Some(answer) = &self.answer else {
+            return Ok(());
+        };
+        if let AnswerTarget::Orca { pane, .. } = &answer.target
+            && !self.orca_answer_pane_matches(&answer.agent, pane)
+        {
+            return self.end_answer("Answer mode ended: the Orca pane changed");
+        }
+        if let AnswerTarget::Command(_, to) = &answer.target
+            && let Some(why) = to.ended()
+        {
+            let ended = format!("Answer mode ended: {}: {why}", answer.agent);
+            // The next press goes on to another one that waits.
+            self.needs_me = Some((answer.agent.clone(), Instant::now()));
+            return self.end_answer(&ended);
+        }
+        let waits = (self.agents.states.iter())
+            .any(|(name, _, state)| *name == answer.agent && state.asks());
+        if !waits {
+            let mut waiting = self.waiting_agents();
+            waiting.retain(|(.., host)| host.cannot(mappings::Ability::Answer).is_none());
+            let none = waiting.is_empty();
+            for next in waiting {
+                if self.answer_agent(next)? {
+                    return Ok(());
+                }
+            }
+            let ended = match (none, self.waiting_elsewhere()) {
+                (true, Some(elsewhere)) => format!("Answer mode ended: {elsewhere}"),
+                (true, None) => "No agent waits any more: the controller is back".into(),
+                (false, _) => {
+                    "Answer mode ended: no waiting agent's terminal can be reached".into()
+                }
+            };
+            self.end_answer(&ended)?;
+            return Ok(());
+        }
+        // v9 ticket 135: it would end a dictation; afterwards, what that sends isn't cancelled.
+        let in_front = self.answer_in_front();
+        if self.voice.is_none() && self.answer.as_ref().is_some_and(|a| a.in_front != in_front) {
+            self.release_but_dictated()?;
+            if let Some(answer) = &mut self.answer {
+                answer.in_front = in_front;
+            }
+            self.reload_keyboard()?;
+        }
+        Ok(())
+    }
+    /// What came of showing the agent being answered, which the notice "Answering …" outlives:
+    /// v7.9 ticket 36: a terminal on session vibe; v9 ticket 164: Rex's or herdr's window. Not
+    /// shown, the agent can still be answered.
+    pub(super) fn answer_shown(&mut self, action: &Action, ok: bool, notice: &str) -> bool {
+        let Some(answer) = &self.answer else {
+            return false;
+        };
+        // In the notice: an error would hide what Answer mode says next.
+        match action {
+            Action::TmuxJump(_) => ok,
+            Action::RexAttach(_) | Action::HerdrFocus(_) => {
+                if !ok {
+                    let why = notice.trim_start_matches("Action failed: ");
+                    self.notice = format!("{} isn't shown: {why} · {}", answer.agent, self.notice);
+                }
+                true
+            }
+            _ => false,
+        }
     }
 }

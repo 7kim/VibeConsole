@@ -9,8 +9,8 @@ Run: HERDR_CORE=/path/herdr-core [HERDR_APP=/path/herdr-app] uv run scripts/emul
 
 VibeConsole starts herdr-core's server itself, in the run's own HOME. The agent is a stand-in that sends the
 status signal (OSC 7501); a stand-in `ptyxis` runs what Go to opens in a terminal of the run's own. A pad
-starts the agent and gives it a prompt; Live shows its states; Go to shows its terminal; after the agent is
-killed, the shell herdr brought back gets no prompt; its hook reports for it, not for another session; 3 Agents reads its screen and closes it.
+starts the agent and gives it a prompt; Live shows its states; Go to shows its terminal; an Xbox controller answers its
+question (v9 ticket 164); after the agent is killed, the shell herdr brought back gets no prompt; its hook reports for it, not for another session; 3 Agents reads its screen and closes it.
 """
 import json
 import os
@@ -39,7 +39,12 @@ while True:
         print("got:", repr(typed), end="\r\n", flush=True)
         text, typed = typed, b""
         say("working"); time.sleep(2.5)
-        say("blocked", kind="permission") if b"ask" in text else say("done")
+        if b"ask" in text:
+            say("blocked", kind="permission")
+            key = b""
+            while key not in (b"\r", b"\n"):
+                key = os.read(0, 64); print("key:", repr(key), end="\r\n", flush=True)
+        say("done")
         if b"ask" not in text:  # as Claude's own hook does
             event = {"hook_event_name": "Stop", "session_id": "s1", "cwd": os.getcwd()}
             subprocess.run([sys.argv[1], "agent-event", "claude"], input=json.dumps(event).encode(), capture_output=True)
@@ -96,8 +101,10 @@ def main(root):
                "octave": 1, "host": "herdr"}]
     for name in ("INVOCATION_ID", "HC_TERMINAL_ID", "HC_SOCKET", "HC_SESSION"):
         os.environ.pop(name, None)
+    controller = real_codex.gamepad()
+    pads += real_codex.silent_buttons(Y="answer")
     r = real_codex.Real(home, agents, pads, {"hello": "Say hello\n$(touch x); second line\n", "ask": "ask me\n"},
-                        flag=False)
+                        flag=False, pad=controller)
     windows = []
 
     def row(word, seconds=10):
@@ -160,6 +167,10 @@ def main(root):
             print("ok: with herdr's window open, Go to and a pad's command reach it:",
                   [c for c in calls.read_text().splitlines() if c.startswith("do")][-2:])
 
+        real_codex.answer(r, controller, lambda: [line.strip() for line in hc("read", at).splitlines()
+                                                  if line.strip().startswith("key:")])
+        row("FINISHED")
+
         hc("keep", at)
         os.kill(json.loads(hc("get", "--json", at))["pid"], signal.SIGKILL)
         real_codex.until("the shell herdr brings back", lambda: json.loads(hc("get", "--json", at))["argv"][0] != "env"
@@ -171,6 +182,8 @@ def main(root):
         assert "second line" not in hc("read", at).split("$")[-1], "typed into the shell"
         print("ok: after a crash, the shell herdr brought back got nothing; a new agent did")
 
+        press(2, "sent to tee in herdr")
+        row("DECISION")  # a finished one's row "Close when finished" names Close now too
         r.type("3")
         real_codex.pick(r, "tee")
         real_codex.pick(r, "Read its screen")
@@ -189,6 +202,7 @@ def main(root):
         raise
     finally:
         r.close()
+        controller.close()
         for window in reversed(windows):
             window.terminate()
             window.wait(10)

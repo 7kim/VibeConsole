@@ -1,6 +1,7 @@
 //! VibeConsole core: devices, the keyboard state machine, mappings and config, actions,
 //! status sources and Akai feedback. Both editions (cli, app) call it.
 pub mod actions;
+pub mod answer;
 pub mod app_server;
 pub mod button_devices;
 pub mod chat_apps;
@@ -106,6 +107,27 @@ pub fn program(name: impl AsRef<std::ffi::OsStr>) -> Command {
         }
     }
 }
+/// Tests: the programs [`installed`] finds on this thread, until it is dropped.
+#[cfg(any(test, feature = "fakes"))]
+pub struct FakeInstalled;
+#[cfg(any(test, feature = "fakes"))]
+thread_local! {
+    static FAKE_INSTALLED: std::cell::RefCell<&'static [&'static str]> =
+        const { std::cell::RefCell::new(&[]) };
+}
+#[cfg(any(test, feature = "fakes"))]
+impl FakeInstalled {
+    pub fn set(names: &'static [&'static str]) -> Self {
+        FAKE_INSTALLED.with(|there| *there.borrow_mut() = names);
+        Self
+    }
+}
+#[cfg(any(test, feature = "fakes"))]
+impl Drop for FakeInstalled {
+    fn drop(&mut self) {
+        FAKE_INSTALLED.with(|there| *there.borrow_mut() = &[]);
+    }
+}
 /// `name` as a program to start: on PATH, or where installers put it for one user (the login
 /// service's PATH is short). None: it isn't installed.
 pub fn installed(name: &str) -> Option<String> {
@@ -117,8 +139,12 @@ pub fn installed(name: &str) -> Option<String> {
         return Some(name.into());
     }
     // A test never finds, or starts, a program of the user's.
+    #[cfg(any(test, feature = "fakes"))]
+    let faked = FAKE_INSTALLED.with(|names| names.borrow().contains(&name));
+    #[cfg(not(any(test, feature = "fakes")))]
+    let faked = false;
     if cfg!(any(test, feature = "fakes")) {
-        return None;
+        return faked.then(|| name.into());
     }
     if let Some(found) = mappings::executable_path(&mappings::path_var(), name) {
         // A folder that isn't UTF-8 can't be named here; its program starts by name.

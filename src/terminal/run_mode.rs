@@ -4,8 +4,8 @@
 //! paused stay on [`Modes`]: a pause inside Configure leaves its menu open.
 
 use super::{
-    Event, Key, ModeCause, Page, PauseCause, Released, RunMode, Screen, Terminal, configure,
-    mappings,
+    AnswerTarget, Event, Key, ModeCause, Page, PauseCause, Released, RunMode, Screen, Terminal,
+    configure, mappings,
 };
 use crate::{Result, mappings::Mapping, runtime::MODE_LINE};
 use std::path::Path;
@@ -426,6 +426,9 @@ impl Terminal {
             self.password_cancelled(); // v9 ticket 01: not on a layer change, which a PIN outlives
         }
         self.refuse_control_socket("session is transitioning");
+        if let Some(AnswerTarget::Command(_, to)) = self.answer.as_ref().map(|a| &a.target) {
+            to.drop_waiting(); // v9 ticket 164: an answer key not sent yet never is
+        }
         self.holds.clear();
         self.enter_hold.cancel(); // v9 ticket 24
         self.guide.cancel();

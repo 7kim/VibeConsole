@@ -2,6 +2,7 @@
 //! herdr-core (ticket 20) share them.
 
 use super::*;
+use vibeconsole_core::answer;
 use vibeconsole_core::rex::{self, Seen};
 
 impl Terminal {
@@ -17,6 +18,35 @@ impl Terminal {
         self.clear_finished(std::slice::from_ref(&row.name));
         self.notice = format!("Opening {} in a terminal.", row.name);
         Ok(())
+    }
+    /// v9 ticket 164: answers an agent in Rex or herdr-core. Every call is made elsewhere: whether its terminal is found is heard by `follow_answer`.
+    pub(super) fn answer_by_command(
+        &mut self,
+        window: String,
+        host: mappings::Host,
+    ) -> Result<AnswerTarget> {
+        self.release_all(ModeCause::AnswerMode)?;
+        self.error.clear(); // it would hide what Answer mode says
+        let commands = answer::Commands::of(host);
+        #[cfg(test)]
+        let commands = self.refresh.commands.clone().unwrap_or(commands);
+        let to = answer::Answer::to(host, window, commands, self.clock.clone());
+        Ok(AnswerTarget::Command(host, to))
+    }
+    /// Shows such an agent as Go to does; what came of it is heard by `answer_shown`.
+    pub(super) fn show_answered(&mut self) {
+        let Some((AnswerTarget::Command(host, _), agent)) =
+            (self.answer.as_ref()).map(|a| (&a.target, a.agent.clone()))
+        else {
+            return;
+        };
+        let show = match rex::is(*host) {
+            true => crate::actions::Action::RexAttach(agent),
+            false => crate::actions::Action::HerdrFocus(agent),
+        };
+        if let Err(error) = self.actions.submit_own(show.clone()) {
+            self.answer_shown(&show, false, &error.to_string());
+        }
     }
 }
 fn herdr(host: mappings::Host) -> bool {

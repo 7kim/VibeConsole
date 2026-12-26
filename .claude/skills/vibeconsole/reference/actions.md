@@ -25,7 +25,7 @@ Generated from the code (`UPDATE_SKILLS=1 cargo test vibeconsole_skills`). `<US>
 - `flow`: Start or repair Wispr Flow
 - `hold-to-talk`: Use the selected Dictation app (Wispr Flow, Handy, OpenWhispr or Vocalinux) while held
 - `openwhispr-assistant`: Tell an agent: use OpenWhispr's Voice Assistant while held
-- `answer`: Answer the waiting agent: the Xbox controller answers the tmux or Orca agent that needs you most (arrows, A Enter, B Escape, X Shift+Tab, Y next), in its window only; pressed again it goes on to the next, and one on herdr or the app server is opened there
+- `answer`: Answer the waiting agent: the Xbox controller answers the tmux, Orca, Rex or herdr agent that needs you most (arrows, A Enter, B Escape, X Shift+Tab, Y next), in its window only; pressed again it goes on to the next, and one on the app server, T3 Code or the older herdr is opened there
 - `open-vibeconsole`: Open VibeConsole: from the login service, the terminal session in a visible terminal
 - `orca-jump:claude:/tmp`: Jump to an agent in Orca IDE for a folder
 - `t3:chat.new`: Run a T3 Code command only while T3 Code is focused

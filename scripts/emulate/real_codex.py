@@ -10,7 +10,8 @@ import json, os, pty, re, shutil, signal, subprocess, sys, tempfile, threading, 
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import akai
-from run import BINARY, hide, screen, expose
+import xbox
+from run import BINARY, hide, screen, expose, mapping
 import pyte
 
 NAME = "Emulated other keyboard"
@@ -19,9 +20,11 @@ CODEX = shutil.which("codex")
 
 
 class Real:
-    def __init__(self, folder, agents, mappings, prompts, size=(160, 40), flag=True, slow=None, extra=None):
+    def __init__(self, folder, agents, mappings, prompts, size=(160, 40), flag=True, slow=None, extra=None,
+                 pad=None):
         """`folder`: the run's HOME, kept by the caller (a second run reuses its state). `extra`:
-        more mappings.json fields (e.g. a newer version and single_use)."""
+        more mappings.json fields (e.g. a newer version and single_use). `pad`: `gamepad()`'s, which
+        the run reads too; give it `silent_buttons()` as mappings."""
         self.size = size
         self.dir = Path(folder)
         cfg = self.dir / ".config/vibeconsole"
@@ -61,6 +64,8 @@ class Real:
         late.mkdir(exist_ok=True)
         for old in late.iterdir():
             old.unlink()
+        if pad:
+            expose(late, pad.node)
         self.exposed = []
         before = {p.name for p in Path("/dev/input").glob("event*")}
         def watch():
@@ -79,6 +84,8 @@ class Real:
                 time.sleep(0.01)
         threading.Thread(target=watch, daemon=True).start()
         sandbox = hide(late=late)
+        if pad:  # with a controller it may drive lights: the user's own real one gets none
+            sandbox += ["--ro-bind", "/sys", "/sys", "--tmpfs", "/dev/bus/usb"]
         env = {k: v for k, v in os.environ.items() if k != "DBUS_SESSION_BUS_ADDRESS"}
         env |= {"HOME": str(self.dir), "XDG_RUNTIME_DIR": str(run), "TERM": "xterm-256color",
                 "CODEX_HOME": str(Path.home() / ".codex"), "PATH": f"{bin_dir}:{os.environ['PATH']}"}
@@ -143,6 +150,52 @@ class Real:
             self.done = True
             self.midi.close()
             os.close(self.slave); time.sleep(0.1); os.close(self.master)
+
+
+def gamepad():
+    """v9 ticket 164: an emulated Xbox controller for a run that isn't --emulated, which reads no
+    device named as an emulator. So any other VibeConsole would read this one: none may run."""
+    if running := list(xbox.vibeconsoles()):
+        raise SystemExit(f"VibeConsole runs ({running}) and would read this controller; stop it first. "
+                         "Nothing was created.")
+    real, xbox.NAME = xbox.NAME, "Emulated other Xbox Controller"
+    try:
+        return xbox.Xbox()
+    finally:
+        xbox.NAME = real
+
+
+def silent_buttons(**actions):
+    """Every Xbox button of layer 1 does nothing (`actions`: A="answer" …): the run's keyboard is
+    real, and the built-in layout would type on the desktop."""
+    names = ["A", "B", "X", "Y", "LB", "RB", "LT", "RT", "View", "Menu", "Xbox", "LS", "RS",
+             "up", "down", "left", "right"]
+    return [mapping(239, name, "button", 1, i, None, "trigger", actions.get(name, "nothing"))
+            for i, name in enumerate(names) if name not in ("LB", "Xbox")]
+
+
+def answer(r, controller, keys, says="Answering tee (needs a decision)"):
+    """v9 ticket 164: Y starts Answer mode on `tee`, D-pad down moves, A accepts only held for one
+    second. `keys()`: what the stand-in read so far, as it prints it."""
+    before, mark = len(keys()), len(r.data)
+    controller.tap("Y")
+    r.wait(says, 8, since=mark)
+    controller.dpad("down")
+    controller.dpad(None)
+    until("the arrow", lambda: len(keys()) == before + 1, 8)
+    mark = len(r.data)
+    controller.tap("A")
+    r.wait("hold 1 s to accept", 5, since=mark)
+    assert len(keys()) == before + 1, keys()
+    mark = len(r.data)
+    controller.tap("A", hold=1.4)
+    until("Enter", lambda: len(keys()) == before + 2, 8)
+    r.wait("No agent waits any more", 10, since=mark)
+    controller.dpad("down")  # Answer mode is over
+    controller.dpad(None)
+    time.sleep(1)
+    print("ok: the Xbox controller answered it:", keys()[before:])
+    assert len(keys()) == before + 2 and "[B" in keys()[before], keys()
 
 
 def pad(ram, k=0):

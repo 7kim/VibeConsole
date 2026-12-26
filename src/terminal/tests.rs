@@ -34928,7 +34928,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 21762;
+    const TERMINAL_LINES: usize = 21731;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`. v9 ticket 21 counts T3 too, ticket 22 Rex
     /// (six more: starting, state, going to it, a knob's line, the default, its rows).
@@ -37658,6 +37658,7 @@ fn a_renamed_prompt_keeps_each_sequences_place() {
 }
 mod agent_buttons;
 mod agent_state;
+mod answer_by_command;
 mod chat_apps;
 mod detect;
 mod held_keys;

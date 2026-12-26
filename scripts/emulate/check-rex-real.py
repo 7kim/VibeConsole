@@ -9,7 +9,8 @@ Run: REX=/path/rex ZREX=/path/zrex uv run scripts/emulate/check-rex-real.py
 
 VibeConsole starts Rex's server itself, in the run's own HOME. The agent is a stand-in that sends the
 status signal (OSC 7501); a stand-in `ptyxis` runs what Go to opens in a terminal of the run's own. A
-pad starts the agent and gives it a prompt; Live shows its states; Go to shows its terminal; after the
+pad starts the agent and gives it a prompt; Live shows its states; Go to shows its terminal; an Xbox
+controller answers its question (v9 ticket 164); after the
 server restarts, the shell Rex brought back gets no prompt; 3 Agents reads its screen and closes it.
 """
 import os
@@ -38,8 +39,12 @@ while True:
         print("got:", repr(typed), flush=True)
         text, typed = typed, b""
         say("working", msg="Reading"); time.sleep(2.5)
-        if b"ask" in text: say("blocked", kind="permission", msg="Apply 3 to add?")
-        else: say("done", msg="Said hello")
+        if b"ask" in text:
+            say("blocked", kind="permission", msg="Apply 3 to add?")
+            key = b""
+            while key not in (b"\r", b"\n"):
+                key = os.read(0, 64); print("key:", repr(key), end="\r\n", flush=True)
+        say("done", msg="Said hello")
 '''
 PTYXIS = r'''#!/usr/bin/env python3
 import fcntl, os, pty, struct, sys, termios
@@ -84,8 +89,10 @@ def main(root):
                "octave": 1, "host": "rex"}]
     for name in ("INVOCATION_ID", "REX_SERVER"):
         os.environ.pop(name, None)
+    controller = real_codex.gamepad()
+    pads += real_codex.silent_buttons(Y="answer")
     r = real_codex.Real(home, agents, pads, {"hello": "Say hello\n$(touch x); second line\n", "ask": "ask me\n"},
-                        flag=False)
+                        flag=False, pad=controller)
 
     def row(word, seconds=10):
         real_codex.until(f"tee {word}\n" + "\n".join(r.screen()),
@@ -123,6 +130,20 @@ def main(root):
         assert rex("ls", "--json").count("vibe-tee") == 1, "zrex made a session"
         print("ok: Go to:", log.read_bytes().split(b"\n")[0].decode())
 
+        def keys():
+            said = rex("capture", "-s", "vibe-tee", "--trim", "--unwrap")
+            return [line for line in said.splitlines() if line.startswith("key:")]
+
+        real_codex.answer(r, controller, keys)
+        row("FINISHED")
+        press(2, "sent to tee in Rex")
+        row("DECISION")
+        (home / "bin/zrex").rename(home / "bin/zrex.off")
+        real_codex.answer(r, controller, keys, "tee isn't shown: zrex isn't installed")
+        print("ok: without zrex it was answered too, and the screen said why it isn't shown")
+        (home / "bin/zrex.off").rename(home / "bin/zrex")
+        row("FINISHED")
+
         rex("server", "stop")
         row("NOT RUNNING", 15)
         # The pad starts the server again, which brings the old session back with a shell.
@@ -154,6 +175,7 @@ def main(root):
         raise
     finally:
         r.close()
+        controller.close()
         rex("server", "stop")
         subprocess.run(["pkill", "-f", f"{home}/bin/ptyxis"])  # zrex would wait for the server
 
