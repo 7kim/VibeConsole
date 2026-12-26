@@ -201,9 +201,12 @@ fn probed(
         "orca" => crate::actions::orca_program().is_ok(),
         name => vibeconsole_core::installed(name).is_some(),
     };
-    let has = |name: &str| match name {
-        "varlock" => vibeconsole_core::varlock::installed(),
-        name => vibeconsole_core::emulated().is_some() || crate::actions::on_path(name),
+    let has = |name: &str| {
+        vibeconsole_core::emulated().is_some()
+            || match name {
+                "varlock" => vibeconsole_core::varlock::installed(),
+                name => crate::actions::on_path(name),
+            }
     };
     let label = |line: String, label: &str| line.trim_start_matches(label).to_owned();
     features(&Here {

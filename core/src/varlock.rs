@@ -54,9 +54,9 @@ pub fn own_folder_in(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> 
         false => home.join(".config/varlock"),
     })
 }
-/// Whether varlock is on PATH or in its own folder.
+/// Whether a press would find varlock.
 pub fn installed() -> bool {
-    crate::installed("varlock").is_some() || own_program(own_folder().as_deref()).is_some()
+    found(&crate::mappings::path_var(), own_folder().as_deref()).is_some()
 }
 /// Its own installer puts it in a folder that isn't on PATH, least of all the login service's.
 fn own_program(own: Option<&Path>) -> Option<PathBuf> {
