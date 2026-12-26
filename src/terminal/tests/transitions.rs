@@ -285,6 +285,59 @@ fn program_connection_keeps_a_drained_program_change() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A MIDI read error during `/prog-select` still fails the select, as before G1 kept a
+/// Program Change. The session must not go on to verify.
+#[test]
+fn prog_select_fails_when_midi_read_fails_during_select() {
+    let (dir, mut ui, _ran, _) = configure_session("g1-prog-select-read-error");
+    ui.modes.verify_context(true);
+    let (input, midi) = midi::Input::fake();
+    ui.input = Some(input);
+    drop(midi);
+    let (_, snapshot) = recorded_program();
+    ui.script = Some(Play {
+        steps: [Key::Enter].map(Step::Key).into(),
+        select_snapshot: Some(snapshot),
+        ..Play::default()
+    });
+    let current = mappings::load_config(&ui.path).unwrap().mappings;
+    let error = ui.select_program(&current).unwrap_err().to_string();
+    assert!(
+        error.contains("MIDI input"),
+        "the select names the failed read: {error}"
+    );
+    assert!(
+        !ui.modes.context_verified(),
+        "a failed read does not leave the program verified: {}",
+        ui.error
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `program_connection` restores a kept Program Change, and drops a kept read error so a
+/// successful reopen is not treated as a lost device on the next tick.
+#[test]
+fn program_connection_drops_a_kept_read_error() {
+    let (dir, mut ui, _ran, _) = configure_session("g1-program-connection-error");
+    ui.modes.verify_context(true);
+    let (input, _midi) = midi::Input::fake();
+    ui.input = Some(input);
+    ui.kept_midi = Some(Err("MIDI input: gone".into()));
+    ui.program_connection(ModeCause::Opened(Page::Learn))
+        .unwrap();
+    assert!(
+        ui.kept_midi.is_none(),
+        "a kept read error is not restored across reconnect"
+    );
+    ui.tick().unwrap();
+    assert!(
+        ui.modes.context_verified(),
+        "the reopen stays verified: {}",
+        ui.error
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// B5: Configure detection must observe a note-off queued after a kept Program Change.
 #[test]
 fn configure_detection_observes_a_note_off_after_program_change() {

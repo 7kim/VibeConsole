@@ -6875,10 +6875,10 @@ impl Terminal {
         }
         self.reconnected = true;
         // The transition drain kept a Program Change for the next tick; reconnecting must not
-        // drop it, or the session stays verified and a pad can fire.
+        // drop it, or the session stays verified and a pad can fire. A kept read error is not
+        // restored: the input may already have been closed and opened again.
         let kept = match &self.kept_midi {
             Some(Ok(message)) if message[0] & 0xf0 == 0xc0 => self.kept_midi.take(),
-            Some(Err(_)) => self.kept_midi.take(),
             _ => None,
         };
         self.reset_input_lights();
