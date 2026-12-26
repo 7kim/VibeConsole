@@ -6,6 +6,7 @@ use crate::passwords::Secret;
 use crate::system::files::is_program;
 use crate::{Result, Stage};
 use serde_json::Value as Json;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,7 +39,11 @@ pub fn valid_folder(folder: &str) -> bool {
 
 /// varlock's own folder, found as it finds it (`getUserVarlockDir`).
 fn own_folder() -> Option<PathBuf> {
-    let set = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    own_folder_in(|name| std::env::var_os(name))
+}
+/// The same with another environment's variables, such as the login service's.
+pub fn own_folder_in(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let set = |name| var(name).filter(|v| !v.is_empty());
     if let Some(config) = set("XDG_CONFIG_HOME") {
         return Some(PathBuf::from(config).join("varlock"));
     }
@@ -51,15 +56,20 @@ fn own_folder() -> Option<PathBuf> {
 }
 /// Whether varlock is on PATH or in its own folder.
 pub fn installed() -> bool {
-    crate::installed("varlock").is_some()
-        || own_folder().is_some_and(|own| is_program(&own.join("bin/varlock")))
+    crate::installed("varlock").is_some() || own_program(own_folder().as_deref()).is_some()
+}
+/// Its own installer puts it in a folder that isn't on PATH, least of all the login service's.
+fn own_program(own: Option<&Path>) -> Option<PathBuf> {
+    (own.map(|own| own.join("bin/varlock"))).filter(|file| is_program(file))
+}
+/// The varlock a press with this PATH and own folder starts.
+pub fn found(path: &OsStr, own: Option<&Path>) -> Option<PathBuf> {
+    crate::mappings::executable_path(path, "varlock").or_else(|| own_program(own))
 }
 fn call(own: Option<&Path>, args: &[String], cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>> {
-    // Its own installer puts it in a folder that isn't on PATH, least of all the login service's.
     let on_path = crate::actions::on_path("varlock");
-    let installed = own.map(|own| own.join("bin/varlock"));
-    let mut command = match installed {
-        Some(file) if !on_path && is_program(&file) => crate::program(file),
+    let mut command = match own_program(own) {
+        Some(file) if !on_path => crate::program(file),
         _ => crate::program("varlock"),
     };
     command.env("VARLOCK_TELEMETRY_DISABLED", "1");
@@ -89,31 +99,53 @@ impl Varlock {
     /// Refuses while a key of varlock's lies on the disk unprotected: any program that reads
     /// the user's files could then open everything it encrypts.
     fn keys_protected(&self) -> Result<()> {
-        let own = (self.own.as_ref()).ok_or_else(|| refused("HOME isn't set"))?;
-        let folder = own.join("local-encrypt/keys");
-        let unread = |e| format!("{STAGE}: {} can't be checked: {e}", folder.display());
-        let files = match std::fs::read_dir(&folder) {
-            Ok(files) => files,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(unread(e).into()),
-        };
-        for file in files {
-            let file = file.map_err(unread)?.path();
-            if file.extension().is_none_or(|e| e != "json") {
-                continue;
-            }
-            let text = std::fs::read(&file).map_err(unread)?;
-            let key = serde_json::from_slice::<Json>(&text).unwrap_or_default();
-            let word = key["protection"].as_str().unwrap_or_default();
-            if key.get("privateKey").is_some() || !PROTECTED.contains(&word) {
-                return Err(format!(
-                    "{STAGE}: refused: its key {} isn't protected by a TPM or your desktop's keyring, so any program can read it; see varlock's guide, Local encryption",
-                    file.display()
-                )
-                .into());
-            }
+        keys_protected_in((self.own.as_deref()).ok_or_else(|| refused("HOME isn't set"))?)
+    }
+    /// v9 ticket 142: doctor's line: the first thing that would stop a press, in a press's own
+    /// words. None: varlock isn't used. `service`: the login service's PATH and own folder, when
+    /// it is installed. Only looks: starting varlock can fetch secrets or ask to unlock.
+    pub fn doctor_line(
+        &self,
+        config: &crate::mappings::Config,
+        path: &OsStr,
+        service: Option<(&OsStr, Option<&Path>)>,
+    ) -> Option<String> {
+        if config.varlock_dir.is_none() && config.passwords.iter().all(|p| p.varlock.is_none()) {
+            return None;
         }
-        Ok(())
+        let service_own = service.and_then(|(_, own)| own);
+        let ready = || -> Result<String> {
+            let program = found(path, self.own.as_deref()).ok_or_else(|| refused(NOT_FOUND))?;
+            let service = match service {
+                None => "",
+                Some((path, _)) if path.is_empty() => " · the login service's PATH can't be read",
+                Some((path, own)) if found(path, own).is_some() => {
+                    " · the login service finds it too"
+                }
+                Some(_) => {
+                    return Err(refused(&format!(
+                        "{} is found here but not by the login service; put its folder on the service's PATH (`~/.config/environment.d/`), then restart the service",
+                        program.display()
+                    )));
+                }
+            };
+            let folder = set_folder(config.varlock_dir.as_deref())?;
+            if !Path::new(folder).join(".env.schema").is_file() {
+                return Err(refused(&format!(
+                    "its folder {folder} has no .env.schema; add one, or set another folder in 8 System › Saved passwords"
+                )));
+            }
+            self.keys_protected()?;
+            // The service's own folder can be another one (`XDG_CONFIG_HOME`).
+            if let Some(own) = service_own.filter(|own| Some(*own) != self.own.as_deref()) {
+                keys_protected_in(own)?;
+            }
+            Ok(format!(
+                "{STAGE}: ready: {}{service} · folder {folder} · no unprotected key · whether its source is locked shows only at a press",
+                program.display()
+            ))
+        };
+        Some(ready().unwrap_or_else(|e| e.to_string()))
     }
     /// The item's text, and whether varlock calls it a secret (also when it doesn't say).
     fn value(
@@ -122,13 +154,9 @@ impl Varlock {
         item: &str,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(String, bool)> {
-        let folder = folder
-            .ok_or_else(|| refused("no folder is set; set it in 8 System › Saved passwords"))?;
+        let folder = set_folder(folder)?;
         if !valid_item(item) {
             return Err(refused("an item's name is letters, digits and _"));
-        }
-        if !Path::new(folder).is_dir() {
-            return Err(refused(&format!("its folder {folder} is missing")));
         }
         self.keys_protected()?;
         let end = if folder.ends_with('/') { "" } else { "/" }; // a folder, for varlock
@@ -179,6 +207,50 @@ impl Varlock {
         }
     }
 }
+/// `Varlock::keys_protected` for one varlock folder.
+fn keys_protected_in(own: &Path) -> Result<()> {
+    let folder = own.join("local-encrypt/keys");
+    let unread = |e| {
+        format!(
+            "{STAGE}: {} can't be checked: {e}; make it readable for your user",
+            folder.display()
+        )
+    };
+    let files = match std::fs::read_dir(&folder) {
+        Ok(files) => files,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(unread(e).into()),
+    };
+    for file in files {
+        let file = file.map_err(unread)?.path();
+        if file.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let text = std::fs::read(&file).map_err(unread)?;
+        let key = serde_json::from_slice::<Json>(&text).unwrap_or_default();
+        let word = key["protection"].as_str().unwrap_or_default();
+        if key.get("privateKey").is_some() || !PROTECTED.contains(&word) {
+            return Err(format!(
+                "{STAGE}: refused: its key {} isn't protected by a TPM or your desktop's keyring, so any program can read it; see varlock's guide, Local encryption",
+                file.display()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+const NOT_FOUND: &str = "it isn't installed, or not where VibeConsole (or its login service) looks: PATH, then varlock's own bin folder; install it from https://varlock.dev";
+/// The folder varlock reads, once it is set and there.
+fn set_folder(folder: Option<&str>) -> Result<&str> {
+    let folder =
+        folder.ok_or_else(|| refused("no folder is set; set it in 8 System › Saved passwords"))?;
+    if !Path::new(folder).is_dir() {
+        return Err(refused(&format!(
+            "its folder {folder} is missing; set it in 8 System › Saved passwords"
+        )));
+    }
+    Ok(folder)
+}
 /// Every error here: the stage, then VibeConsole's own words.
 fn refused(why: &str) -> Box<dyn std::error::Error> {
     format!("{STAGE}: {why}").into()
@@ -192,9 +264,7 @@ fn failed(
     if (error.downcast_ref::<std::io::Error>())
         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     {
-        return refused(
-            "it isn't installed, or not where VibeConsole (or its login service) looks: PATH",
-        );
+        return refused(NOT_FOUND);
     }
     // The item's and the folder's own names say nothing about why (`LOGIN_PW`).
     let said = (error.to_string().replace(item, "").replace(folder, ""))
@@ -398,6 +468,84 @@ mod tests {
             good()
         });
         assert!(said.contains("isn't protected"), "{said}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 142: each state has its line, no name of an item is in one, and varlock is
+    /// never started.
+    #[test]
+    fn doctors_line_says_whether_a_press_would_get_that_far() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("doctor");
+        let (own, secrets, keys) = (
+            dir.join("own"),
+            dir.join("secrets"),
+            dir.join("own/local-encrypt/keys"),
+        );
+        let varlock = Varlock::new(Some(own.clone()), |_, _| panic!("varlock was started"));
+        let mut config = crate::mappings::Config::default();
+        let (none, empty) = (dir.join("none"), OsStr::new(""));
+        let none = none.as_os_str();
+        assert_eq!(varlock.doctor_line(&config, none, None), None);
+        config.passwords = vec![crate::passwords::SavedPassword {
+            name: "login".into(),
+            apps: vec!["a.desktop".into()],
+            varlock: Some("LOGIN_PW".into()),
+        }];
+        let own_at = Some(own.as_path());
+        let line = |config: &crate::mappings::Config, service| {
+            let line = varlock.doctor_line(config, none, service).unwrap();
+            assert!(line.starts_with("varlock: "), "{line}");
+            assert!(
+                !line.contains("LOGIN_PW") && !line.contains(SECRET),
+                "{line}"
+            );
+            line
+        };
+        assert!(line(&config, None).contains("isn't installed"));
+        // Only in its own bin folder: found, here and by the service.
+        let program = own.join("bin/varlock");
+        std::fs::create_dir_all(own.join("bin")).unwrap();
+        std::fs::write(&program, "").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(line(&config, None).contains("no folder is set; set it in 8 System"));
+        config.varlock_dir = Some(secrets.to_str().unwrap().into());
+        assert!(line(&config, None).contains("is missing; set it in 8 System"));
+        std::fs::create_dir(&secrets).unwrap();
+        assert!(line(&config, None).contains("has no .env.schema; add one"));
+        std::fs::write(secrets.join(".env.schema"), format!("LOGIN_PW={SECRET}")).unwrap();
+        let ready = line(&config, Some((none, own_at)));
+        assert!(
+            ready.starts_with(&format!("varlock: ready: {} · ", program.display())),
+            "{ready}"
+        );
+        assert!(ready.contains("the login service finds it too"), "{ready}");
+        assert!(ready.contains("locked shows only at a press"), "{ready}");
+        assert!(!line(&config, None).contains("service"));
+        assert!(line(&config, Some((empty, None))).contains("ready: "));
+        assert!(line(&config, Some((empty, None))).contains("PATH can't be read"));
+        assert!(line(&config, Some((none, None))).contains("not by the login service; put"));
+        std::fs::create_dir_all(&keys).unwrap();
+        let key = keys.join("varlock-default.json");
+        std::fs::write(&key, format!(r#"{{"privateKey":"{SECRET}"}}"#)).unwrap();
+        let open = line(&config, None);
+        assert!(
+            open.contains(key.to_str().unwrap()) && open.contains("see varlock's guide"),
+            "{open}"
+        );
+        // The same key in the service's own folder only.
+        let other = dir.join("other");
+        std::fs::create_dir_all(other.join("local-encrypt")).unwrap();
+        std::fs::rename(&keys, other.join("local-encrypt/keys")).unwrap();
+        let path = own.join("bin");
+        let open = line(&config, Some((path.as_os_str(), Some(other.as_path()))));
+        assert!(open.contains(other.to_str().unwrap()), "{open}");
+        assert!(line(&config, Some((none, own_at))).contains("ready: "));
+        std::fs::rename(other.join("local-encrypt/keys"), &keys).unwrap();
+        // A file where the folder should be: unreadable for root too.
+        std::fs::remove_dir_all(&keys).unwrap();
+        std::fs::write(&keys, "").unwrap();
+        assert!(line(&config, None).contains("make it readable for your user"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

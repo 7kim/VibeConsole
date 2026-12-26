@@ -269,7 +269,7 @@ impl ModeEnv {
         let vars = text
             .lines()
             .filter_map(|l| l.split_once('='))
-            .map(|(n, v)| (n.to_owned(), v.to_owned()))
+            .map(|(n, v)| (n.to_owned(), unquoted(v)))
             .collect::<Vec<_>>();
         let path = vars
             .iter()
@@ -290,6 +290,25 @@ impl ModeEnv {
     fn has(&self, name: &str) -> bool {
         self.vars.iter().any(|(n, v)| n == name && !v.is_empty())
     }
+    /// v9 ticket 142: varlock's own folder as a press in this environment finds it.
+    fn varlock_folder(&self) -> Option<PathBuf> {
+        vibeconsole_core::varlock::own_folder_in(|name| {
+            (self.vars.iter().find(|(n, _)| n == name)).map(|(_, v)| v.into())
+        })
+    }
+}
+/// A value as systemd prints it: `$'…'` once it holds a space or a character special to a shell.
+/// ponytail: an escaped control character (`\n`) loses only its backslash; no folder here has one.
+fn unquoted(value: &str) -> String {
+    let Some(inner) = (value.strip_prefix("$'")).and_then(|v| v.strip_suffix('\'')) else {
+        return value.to_owned();
+    };
+    let mut chars = inner.chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        out.extend(if c == '\\' { chars.next() } else { Some(c) });
+    }
+    out
 }
 /// v7.7 ticket 187: one feature as each mode has it, why they differ, and how it should be.
 #[derive(Clone, Debug, PartialEq)]
@@ -327,7 +346,7 @@ const MODE_TOOLS: [(&str, &str); 9] = [
     ("git", "Ask how to improve VibeConsole"),
     (
         "varlock",
-        "passwords and prompt words from varlock; its own bin folder works too",
+        "passwords and prompt words from varlock; also looked for in its own bin folder",
     ),
 ];
 /// v7.7 ticket 187: the same probe list for the terminal and the service: what differs by
@@ -386,7 +405,12 @@ pub fn compare_modes(terminal: &ModeEnv, service: &ModeEnv, agent: (&str, &str))
         ),
     ];
     let found = |env: &ModeEnv, tool: &str| {
-        if crate::mappings::executable_on_path(&env.path, tool) {
+        let own_bin = || {
+            let own = env.varlock_folder();
+            vibeconsole_core::varlock::found(&env.path, own.as_deref()).is_some()
+        };
+        if crate::mappings::executable_on_path(&env.path, tool) || (tool == "varlock" && own_bin())
+        {
             "found"
         } else {
             "not on PATH"
@@ -1196,6 +1220,11 @@ fn checklist(
             Some(first) => row("🟡", "Agent hooks", first),
         });
     }
+    // v9 ticket 142: varlock, once a saved password or its folder uses it.
+    for text in said("varlock") {
+        let mark = if ok(text) { "🟢" } else { "🔴" };
+        out.push(row(mark, "varlock", text.into()));
+    }
     // Problems the checks found (config, lights) stay visible.
     for problem in lines.iter().filter(|l| l.starts_with("Problem · ")) {
         out.push(row(
@@ -1366,6 +1395,17 @@ pub fn command(command: Setup) -> Result<()> {
             }
             if let Ok(config) = config {
                 out.extend(dictation_lines(&config).into_iter().map(|(line, _)| line));
+                // v9 ticket 142: looked for only; varlock itself is never started.
+                let service = (unit()?.is_file())
+                    .then(|| ModeEnv::parse(&service::login_environment()))
+                    .map(|env| (env.varlock_folder(), env.path));
+                let service =
+                    (service.as_ref()).map(|(own, path)| (path.as_os_str(), own.as_deref()));
+                out.extend(vibeconsole_core::varlock::Varlock::system().doctor_line(
+                    &config,
+                    &crate::mappings::path_var(),
+                    service,
+                ));
             }
             // v9 ticket 67: the keyboards named by the lights' checks also get USB lines.
             let mut usb = vibeconsole_core::usb::Known::default();
@@ -3050,7 +3090,48 @@ mod tests {
         assert!(!row("Akai agent status lights").differs());
         let text = compare_text(&rows);
         assert!(text.contains("≠ herdr (herdr agents and their lights)\n    terminal: found · service: not on PATH\n    why: "));
+        // v9 ticket 142: varlock in its own bin folder only is found, by each mode's own HOME.
+        let own = dir.join("home/.config/varlock/bin");
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("varlock"), "").unwrap();
+        fs::set_permissions(own.join("varlock"), fs::Permissions::from_mode(0o755)).unwrap();
+        let home = |home: &str| {
+            let home = dir.join(home);
+            ModeEnv::parse(&format!("HOME={}\nPATH=/nonexistent\n", home.display()))
+        };
+        let varlock = |terminal: &ModeEnv, service: &ModeEnv| {
+            let rows = compare_modes(terminal, service, ("Claude Code", "claude"));
+            let row = rows.into_iter().find(|r| r.feature.starts_with("varlock "));
+            let row = row.unwrap();
+            (row.terminal, row.service)
+        };
+        let quoted = ModeEnv::parse(r"PATH=$'/a b/bin:/it\'s/bin:/c'");
+        assert_eq!(quoted.path, "/a b/bin:/it's/bin:/c");
+        let is = |t: &str, s: &str| (t.to_owned(), s.to_owned());
+        assert_eq!(varlock(&home("home"), &home("home")), is("found", "found"));
+        assert_eq!(
+            varlock(&home("home"), &home("other")),
+            is("found", "not on PATH")
+        );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 142: varlock's line is a row: green when ready, red with a press's words.
+    #[test]
+    fn doctor_shows_varlock_only_when_its_check_spoke() {
+        let row = |line: &str| {
+            let rows = checklist(&[line.to_owned()], &None, Ok(&[]));
+            rows.into_iter().find(|r| r.contains(" varlock "))
+        };
+        assert_eq!(
+            row("varlock: ready: /b/varlock · folder /s").unwrap(),
+            "🟢 varlock               ready: /b/varlock · folder /s"
+        );
+        assert_eq!(
+            row("varlock: its folder /s is missing; set it").unwrap(),
+            "🔴 varlock               its folder /s is missing; set it"
+        );
+        assert_eq!(row("wpctl: available"), None);
     }
 
     /// v7.9 ticket 165: a broken link, to a skill file or a skill folder, in either folder,
