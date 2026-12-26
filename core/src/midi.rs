@@ -566,6 +566,7 @@ struct Real {
 
 /// v7.9 ticket 288: queues messages on a stand-in `Input`, read by the session's real loop.
 #[cfg(any(test, feature = "fakes"))]
+#[derive(Clone)]
 pub struct FakeMidi(std::sync::mpsc::SyncSender<TimedMessage>);
 #[cfg(any(test, feature = "fakes"))]
 impl FakeMidi {

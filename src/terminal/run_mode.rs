@@ -152,6 +152,55 @@ impl Terminal {
         }
         Ok(())
     }
+    /// Load stored program `slot` into RAM. Tests may stub this so `/prog-select` never writes.
+    pub(super) fn load_selected_program(&mut self, slot: u8) -> Result<crate::feedback::Payload> {
+        #[cfg(test)]
+        if let Some(snapshot) = self.script.as_ref().and_then(|play| play.select_snapshot) {
+            if let Some(play) = &self.script
+                && let Some(midi) = &play.select_midi
+            {
+                for &message in &play.select_during {
+                    midi.send(message);
+                }
+            }
+            return Ok(snapshot);
+        }
+        let input = self
+            .input
+            .as_mut()
+            .ok_or("MIDI input: disconnected during program selection")?;
+        crate::feedback::select(input, slot)
+    }
+    /// `/prog-select`'s drain: queued MIDI is dropped, and a note-off is still observed so a pad
+    /// let go while the stored program was loaded is not left down.
+    pub(super) fn discard_select_midi(&mut self) -> Result<()> {
+        if self.input.is_none() {
+            return Err("MIDI input: disconnected during program selection".into());
+        }
+        for _ in 0..1024 {
+            let Some(message) = self.next_midi()? else {
+                return Ok(());
+            };
+            if let Some(event) = self.note_event(message)
+                && let Some(output) = &mut self.output
+            {
+                let release = matches!(
+                    event,
+                    crate::Event::Release(..) | crate::Event::UnmatchedRelease(_)
+                );
+                if release {
+                    let _ = output.observe(event);
+                }
+            }
+        }
+        if self.next_midi()?.is_some() {
+            return Err(
+                "validation: continuous MIDI input during selection; stop input and select again"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
     /// The next MIDI message, one a transition kept first.
     pub(super) fn next_midi(&mut self) -> Result<Option<[u8; 3]>> {
         match (&self.input, self.kept_midi.take()) {
