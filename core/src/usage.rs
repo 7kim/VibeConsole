@@ -350,7 +350,12 @@ pub fn load(dir: &Path, today: i64, count: i64) -> (Vec<(i64, Day)>, Vec<String>
                     notices.push(format!("usage: {} skipped ({e})", path.display()));
                     Day::default()
                 }),
-                Err(_) => Day::default(),
+                Err(e) => {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        notices.push(format!("usage: {} skipped ({e})", path.display()));
+                    }
+                    Day::default()
+                }
             };
             (day, counts)
         })

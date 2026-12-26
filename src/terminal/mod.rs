@@ -10884,8 +10884,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
             Some(1) => crate::actions::copy_text(&hooks)?,
             Some(2) if there => {
                 let note = tool.remove_hooks(&saved);
-                let note =
-                    note.unwrap_or_else(|e| format!("Not removed: {}", stage(Stage::FileIo)(e)));
+                let note = note.unwrap_or_else(|e| format!("Not removed: {e}"));
                 choose(ui, &note, &strings(&["Back"]))?;
             }
             _ => {}
