@@ -4061,13 +4061,8 @@ impl Terminal {
             }
             if action != crate::actions::Action::Shortcut {
                 if active {
-                    let agents = action
-                        .agents()
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>();
                     if !self.actions.flow_reopening() {
-                        self.clear_finished(&agents); // a refused press attends to no one
+                        self.clear_attended(&action); // a refused press attends to no one
                     }
                     let status = fired.is_some_and(|m| m.status);
                     // v7 ticket 20: a prompt sequence sends its current step, and moves on
@@ -10314,7 +10309,7 @@ fn value_menu(
 
 /// Edit an ordered step list: add, move, remove. Returns None when cancelled.
 /// "Add step"'s kinds, in menu order (v7.9 ticket 77: `mind_map()` reads them too).
-const STEP_KINDS: [&str; 16] = [
+const STEP_KINDS: [&str; 17] = [
     "Ensure agent running",
     "Prompt",
     "Command",
@@ -10331,6 +10326,7 @@ const STEP_KINDS: [&str; 16] = [
     "tmux agent",
     "Saved step sequence (runs its steps here)",
     "Prompt sequence (sends its next prompt, as a tap on it does)",
+    "Rex agent",
 ];
 
 fn sequence_menu(
@@ -10464,13 +10460,11 @@ fn step_editor(
                     11 => t3::t3_action(ui, None)?.map(Step::Do),
                     12 => herdr::action(ui, path, false)?.map(Step::Do),
                     13 => {
-                        let windows = (mappings::load_config(path)?.agents.into_iter())
-                            .filter(|a| a.host.backend().windows)
-                            .map(|a| a.window)
-                            .collect::<Vec<_>>();
+                        let windows = tmux_rows(&mappings::load_config(path)?);
                         choose(ui, "Go to which tmux agent?", &windows)?
                             .map(|i| Step::Do(Action::TmuxJump(windows[i].clone())))
                     }
+                    16 => rex::action(ui, path, false)?.map(Step::Do),
                     // v7.9 ticket 13: by saved name; the saved config refuses a cycle.
                     14 => {
                         let names = (mappings::load_config(path)?.step_sequences.into_iter())
@@ -11090,6 +11084,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                         *follows = Some(agent.name.clone());
                     }
                 }
+                config.rename_rex_jumps(&old.name, &agent.name);
                 config.agents[index] = agent;
             } else {
                 config.agents.push(agent);
@@ -17140,6 +17135,7 @@ fn available_favourite_rows(
         17 => fedora_rows().1,
         18 => browser_rows(),
         23 => chat_apps::names(),
+        24 => rex::names(config),
         _ => Vec::new(),
     }
 }
@@ -20080,19 +20076,17 @@ fn assignment_action(
             return Ok(None);
         };
         Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
-    } else if family == 23 {
-        let Some(action) = chat_apps::action(ui, path, saved.map(|m| &m.action))? else {
-            return Ok(None);
+    } else if matches!(family, 9 | 10 | 17 | 18 | 23 | 24) {
+        let now = saved.map(|m| &m.action);
+        let action = match family {
+            9 => t3::t3_action(ui, Some(path))?,
+            10 => herdr::action(ui, path, true)?,
+            17 => fedora_system(ui, now, Some(path))?,
+            18 => browser_action(ui, path, now)?,
+            23 => chat_apps::action(ui, path, now)?,
+            _ => rex::action(ui, path, true)?,
         };
-        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
-    } else if family == 18 {
-        let Some(action) = browser_action(ui, path, saved.map(|m| &m.action))? else {
-            return Ok(None);
-        };
-        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
-    } else if family == 17 {
-        let saved_action = saved.map(|m| &m.action);
-        let Some(action) = fedora_system(ui, saved_action, Some(path))? else {
+        let Some(action) = action else {
             return Ok(None);
         };
         Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
@@ -20128,16 +20122,6 @@ fn assignment_action(
             crate::actions::Action::TmuxJump(windows[index].clone()),
         )
         .map_err(stage(Stage::Validation))?
-    } else if family == 10 {
-        let Some(action) = herdr::action(ui, path, true)? else {
-            return Ok(None);
-        };
-        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
-    } else if family == 9 {
-        let Some(action) = t3::t3_action(ui, Some(path))? else {
-            return Ok(None);
-        };
-        Mapping::new_action(pad, input, action).map_err(stage(Stage::Validation))?
     } else if family == 8 {
         let Some(mapping) = orca_mapping(ui, path, pad, input, Some(path))? else {
             return Ok(None);

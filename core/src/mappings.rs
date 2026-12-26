@@ -2207,8 +2207,9 @@ pub fn map_agents_request(
             Host::Herdr => crate::actions::Action::HerdrFocus(agent.name.clone()),
             // v7.7 ticket 182
             Host::Tmux => crate::actions::Action::TmuxJump(agent.window.clone()),
+            host if crate::rex::is(host) => crate::actions::Action::RexAttach(agent.name.clone()),
             // v7.9 ticket 141: no pad jump; Live › Go to opens Codex's terminal (ticket 143).
-            // v9 tickets 21, 22: nor to T3 Code or Rex; Go to opens them.
+            // v9 ticket 21: nor to T3 Code; Go to opens it.
             _ => continue,
         };
         actions += &format!("- jump to {}: {}\n", agent.name, action.encode());
@@ -2278,6 +2279,9 @@ pub fn check_agent_mappings(
                 .agents
                 .iter()
                 .any(|a| a.host.backend().named && &a.name == name),
+            crate::actions::Action::RexAttach(name) => {
+                (config.agents.iter()).any(|a| crate::rex::is(a.host) && &a.name == name)
+            }
             crate::actions::Action::TmuxJump(window) => config
                 .agents
                 .iter()
@@ -7436,6 +7440,33 @@ mod tests {
         };
         assert!(check_agent_mappings("", &jump("codex"), &config).is_ok());
         assert!(check_agent_mappings("", &jump("ghost"), &config).is_err());
+    }
+    /// v9 ticket 166: the same for an agent in Rex, by its name; one elsewhere, or not there,
+    /// is refused.
+    #[test]
+    fn map_agents_offers_and_checks_rex_jumps() {
+        let mut config = Config::default();
+        config.agents[0].host = Host::Rex;
+        let devices = profile_devices(&config, Context::akai(0), None);
+        let request = map_agents_request("", &devices, &config).unwrap();
+        assert!(
+            request.contains("- jump to claude: rex-attach:claude\n"),
+            "{request}"
+        );
+        assert!(!request.contains("rex-attach:codex"), "{request}");
+        let check = |name: &str| {
+            let jump = crate::actions::Action::RexAttach(name.into());
+            let jump = Mapping::new_action(Control::button(1), Input::Pad, jump).unwrap();
+            check_agent_mappings("", &[jump], &config)
+        };
+        assert!(check("claude").is_ok());
+        for refused in ["codex", "ghost"] {
+            let error = check(refused).unwrap_err().to_string();
+            assert!(
+                error.contains("isn't a jump to one of your agents"),
+                "{error}"
+            );
+        }
     }
     /// v7.7 ticket 175: the one-shot command is the binary, its fixed arguments (and
     /// Ollama's model), then the request as one argument; cycling skips agents that aren't

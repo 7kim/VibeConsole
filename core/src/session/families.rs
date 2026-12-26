@@ -28,6 +28,7 @@ pub const FAMILY_WORDS: [&str; FAMILIES.len()] = [
     "agents",   // v7.9 ticket 36
     "password", // v9 ticket 01
     "apps",     // v9 ticket 23
+    "rex",      // v9 ticket 166
 ];
 pub fn family_star(family: usize) -> String {
     format!("family:{}", FAMILY_WORDS[family])
@@ -152,6 +153,7 @@ pub fn families(input: mappings::Input) -> Vec<usize> {
         offered.push(21); // v7.9 ticket 36: Agents
         offered.push(22); // v9 ticket 01: Saved password
         offered.push(23); // v9 ticket 23: Codex and Claude apps
+        offered.push(24); // v9 ticket 166: Rex agent
     }
     offered
 }
@@ -178,6 +180,7 @@ pub fn action_family(mapping: &Mapping) -> usize {
         Action::T3(_) => 9,
         Action::HerdrFocus(_) | Action::HerdrWindow(_) => 10,
         Action::TmuxJump(_) => 15,
+        Action::RexAttach(_) => 24,
         Action::PromptSequence(_) | Action::SavedSequence(_) => 11,
         Action::Media(_) | Action::SoundCombo(_) => 2,
         Action::System(_) => 17,
@@ -191,7 +194,7 @@ pub fn action_family(mapping: &Mapping) -> usize {
     }
 }
 
-pub const FAMILIES: [&str; 24] = [
+pub const FAMILIES: [&str; 25] = [
     "Keyboard shortcut",
     "Launch application",
     "Music & Sound", // v7.8 ticket 10: was "Fedora system action" (volume and mute only)
@@ -216,4 +219,5 @@ pub const FAMILIES: [&str; 24] = [
     "Agents and projects (answer the waiting agent, start my project)", // v7.9 ticket 36
     "Saved password (typed into its allowed windows, after your PIN)", // v9 ticket 01
     "Codex and Claude apps (new session with a prompt, back to a chat)", // v9 ticket 23
+    "Rex agent (open it in a terminal)",           // v9 ticket 166
 ];

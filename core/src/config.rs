@@ -87,7 +87,8 @@ pub const LIGHTS_VERSION: u64 = 6;
 /// `needs-me:project`, `handoff:<name>` and `@project` as an agent.
 /// v27 (v9 ticket 20) may hold `herdr:<command>`; older files have none.
 /// v28 (v9 ticket 23) may hold `new-chat:` and `codex-chat:`; older files have none.
-pub const MAPPINGS_VERSION: u64 = 28;
+/// v29 (v9 ticket 166) may hold `rex-attach:<agent>`; older files have none.
+pub const MAPPINGS_VERSION: u64 = 29;
 /// devices.json: v2 (v7.8 ticket 23) adds the tuning's `layer_button`; v1 loads with LB.
 /// v3 (v7.8 ticket 24) adds `rumble_strength` and `rumble_ms`; older ones load medium, 300 ms.
 /// v4 adds the hard point. Older files keep their fire point and get a compatible default.
@@ -2911,7 +2912,7 @@ mod tests {
         config.mappings.extend([new(36, session), new(37, chat)]);
         mappings::save_config(&path, &config).unwrap();
         let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(saved["version"], 28);
+        assert_eq!(saved["version"], MAPPINGS_VERSION);
         super::forget(&file);
         assert_eq!(mappings::load_config(&path).unwrap(), config);
 
@@ -2923,6 +2924,51 @@ mod tests {
         let error = mappings::save_config(&path, &config).unwrap_err();
         assert!(error.to_string().contains("NOWHERE"), "{error}");
         assert_eq!(fs::read(&file).unwrap(), before);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 166: a button and a step with a jump to a Rex agent; a bad name keeps the last
+    /// valid file.
+    #[test]
+    fn mappings_json_v29_has_the_rex_jump_and_v28_loads_unchanged() {
+        let dir = folder("rex-jump");
+        let path = dir.join("mappings.tsv");
+        let mut config = changed();
+        mappings::save_config(&path, &config).unwrap();
+        let file = dir.join("mappings.json");
+        let mut v28: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        v28["version"] = 28.into();
+        fs::write(&file, serde_json::to_string_pretty(&v28).unwrap()).unwrap();
+        super::forget(&file);
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+
+        let jump = crate::actions::Action::RexAttach("tee".into());
+        let step = crate::actions::Step::Do(jump.clone());
+        for (note, action) in [
+            (36, jump),
+            (37, crate::actions::Action::Sequence(vec![step])),
+        ] {
+            let pad = crate::Control::from_note(10, note).unwrap();
+            (config.mappings)
+                .push(mappings::Mapping::new_action(pad, mappings::Input::Pad, action).unwrap());
+        }
+        mappings::save_config(&path, &config).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        let saved: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(saved["version"], 29);
+        assert!(text.contains("\"rex-attach:tee\""), "{text}");
+        super::forget(&file);
+        assert_eq!(mappings::load_config(&path).unwrap(), config);
+
+        for bad in ["", "a b", "../tee", "tee;x"] {
+            let bad = format!("rex-attach:{bad}");
+            assert!(crate::actions::Action::parse(&bad).is_err(), "{bad}");
+            let hand = text.replacen("rex-attach:tee", &bad, 1);
+            fs::write(&file, &hand).unwrap();
+            super::forget(&file);
+            assert!(mappings::load_config(&path).is_err(), "{bad}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), hand);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -194,6 +194,22 @@ impl Config {
             }
         }
     }
+    /// v9 ticket 166: every button, step and star that opens the Rex agent `from` opens `to`.
+    pub fn rename_rex_jumps(&mut self, from: &str, to: &str) {
+        let star = |name: &str| format!("action:rex:{name}");
+        if from != to && self.favourites.contains(&star(from)) {
+            // One left by a removed agent of that name: two alike can't be saved.
+            self.favourites.retain(|key| *key != star(to));
+            for key in self.favourites.iter_mut().filter(|key| **key == star(from)) {
+                *key = star(to);
+            }
+        }
+        for name in self.actions_mut().flat_map(|a| a.rex_jumps_mut()) {
+            if name == from {
+                *name = to.into();
+            }
+        }
+    }
     /// Project `name` goes, and with it what programs and prompts said of it. The caller has
     /// checked that no agent and no control uses it.
     pub fn remove_project(&mut self, name: &str) {

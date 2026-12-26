@@ -10,7 +10,8 @@ answers are the real `rex` 1.0.1's, from testdata/rex-agent.json, with the id of
 the agent's mark). The agent is one with no hook of ours (`aider`, v9 ticket 25): it starts, and its
 state comes from Rex. A pad's prompt starts the agent once, then goes to it; a terminal
 that isn't the agent's gets no prompt (the shell of a restart: check-rex-real.py). 1 Live shows each state the event stream
-gives; Enter there opens exactly its terminal with zrex. 3 Agents reads its screen and closes it.
+gives; Enter there opens exactly its terminal with zrex. A second pad (v9 ticket 166) opens that terminal
+too, once for two quick presses, and nothing when the program can't be read or isn't the agent. 3 Agents reads its screen and closes it.
 """
 import json
 import os
@@ -29,7 +30,8 @@ RAM = load_programs()[1]  # Program 1
 PAD = {"context": 0, "label": "Bank A Pad 1", "input": "pad", "message": "note", "channel": RAM[0x10] + 1,
        "id": RAM[0x24], "direction": 0, "behavior": "trigger", "keys": None, "octave": None, "tempo": None,
        "arp": None, "action": "prompt:hello:tee:enter", "risky": False, "status": False}
-FILES = {"mappings.json": {"version": 11, "vars": [], "mappings": [PAD], "profiles": [], "lock": None,
+JUMP = {**PAD, "label": "Bank A Pad 2", "id": RAM[0x24 + 3], "action": "rex-attach:tee"}
+FILES = {"mappings.json": {"version": 11, "vars": [], "mappings": [PAD, JUMP], "profiles": [], "lock": None,
                            "favourites": [], "sequences": [], "step_sequences": []},
          "agents.json": {"version": 3, "default_agent": "Claude Code", "agent_model": "", "agent_installer": "auto",
                          "agent_dir": None, "agents": [{"name": "tee", "launch": "aider --model opus", "window": "tee",
@@ -42,6 +44,7 @@ LS, EVENTS = ["rex", "ls", OFF, "--json"], ["rex", "events", OFF, "--all", "--js
 SEND = ["rex", "send", OFF, "-b", BLOCK, "--", "\x1b[200~Say hello\x1b[201~\r"]
 NEW = ["rex", "new", "--json", "--cwd", "/usr", "vibe-tee", "--", "env", "VIBECONSOLE_AGENT=tee", "VIBECONSOLE_REX=tee",
        "/bin/sh", "-c", "aider --model opus"]
+ZREX = ["zrex", "-S", "local", "attach", SESSION, "--block", BLOCK]
 CAPTURE = ["rex", "capture", OFF, "-b", BLOCK, "--trim", "--unwrap"]
 KILL = ["rex", "kill", OFF, SESSION]
 
@@ -91,9 +94,29 @@ def check(d, pid):
     def did(what):
         return [c for c in calls(d) if c == what]
 
+    def opened():
+        return [c[-7:] for c in calls(d) if "attach" in c]
+
     answer(unread)
     d.wait("RUNNING", 20)
     time.sleep(1)
+    for process, why in [(unread, "tee: the program in Rex's session"), (other, "tee: it isn't running in Rex")]:
+        answer(process)
+        mark = d.mark()
+        d.akai.pad(2)
+        d.wait(why, 8, since=mark)
+    assert not opened() and not did(NEW), d.recorded("tools.log")
+    print("ok: the jump pad opened nothing and started nothing, and said why")
+    answer(ours)
+    mark = d.mark()
+    d.akai.pad(2, hold=0.01)
+    d.akai.pad(2, hold=0.01)
+    d.wait("Opened tee in a terminal", 8, since=mark)
+    time.sleep(1.5)  # a second one would open by now
+    assert opened() == [ZREX], opened()
+    assert not did(NEW), d.recorded("tools.log")
+    print("ok: two quick presses of the jump pad opened", " ".join(ZREX), "once")
+    answer(unread)
     mark = d.mark()
     d.akai.pad(1)
     d.wait("can't be read", 8, since=mark)
@@ -126,9 +149,8 @@ def check(d, pid):
     d.type("\r")
     d.pick("Go to it")  # v9 ticket 24: Enter offers what to do
     d.wait("Opened tee in a terminal", 8, since=mark)
-    opened = [c for c in calls(d) if "attach" in c]
-    assert opened[-1][-7:] == ["zrex", "-S", "local", "attach", SESSION, "--block", BLOCK], opened
-    print("ok: opened", " ".join(opened[-1][-7:]))
+    assert opened() == [ZREX, ZREX], opened()
+    print("ok: opened", " ".join(ZREX))
     d.type("3")
     d.pick("tee")
     d.pick("Read its screen")

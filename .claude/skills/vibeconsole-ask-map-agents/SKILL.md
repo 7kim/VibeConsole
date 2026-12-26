@@ -5,14 +5,14 @@ description: Use when VibeConsole's 0 AI asks to map agents ("Ask … to map age
 
 # Ask to map agents
 
-VibeConsole sends: the agents (name, host: tmux, orca or herdr, octave light), the allowed actions written out (`- jump to <agent>: <action>` for each agent, and `- needs-me …`), the user's wish, and for each picked device every control by name with a ready line and what it does now.
+VibeConsole sends: the agents (name, host: tmux, orca, herdr or rex, octave light), the allowed actions written out (`- jump to <agent>: <action>` for each agent, and `- needs-me …`), the user's wish, and for each picked device every control by name with a ready line and what it does now.
 
 You reply with two parts: octave lines first, then a mappings file.
 
 ## Steps
 
 1. One `agent-octave<TAB><name><TAB><octave>` line per agent: -4…-1 or 1…4, each agent a different one. The octave light tells the user which agent is busy.
-2. One jump button per agent, on an `(empty)` control. Copy the action exactly as the request wrote it for that agent: `tmux-jump:<window>` (tmux), `orca-jump:<kind>:<folder>` (Orca), `herdr-focus:<name>` (herdr).
+2. One jump button per agent, on an `(empty)` control. Copy the action exactly as the request wrote it for that agent: `tmux-jump:<window>` (tmux), `orca-jump:<kind>:<folder>` (Orca), `herdr-focus:<name>` (herdr), `rex-attach:<name>` (Rex). An agent on another host has no jump: leave it out.
 3. One needs-me button (Orca's agent waiting on the user): copy its action exactly as the request wrote it.
 4. In the file, line 2 stays `profile<TAB>AI<TAB>-<TAB><count>`. Action lines use behaviour `trigger` and keys `-`.
 

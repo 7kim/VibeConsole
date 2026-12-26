@@ -79,6 +79,7 @@ enum Need {
     /// Any agent host.
     AnyHost,
     HerdrApp,
+    Zrex,
     Lock,
 }
 use Need::*;
@@ -176,6 +177,7 @@ const FAMILY_NEEDS: [&[Need]; FAMILIES.len()] = [
         Keys,
     ],
     &[], // one row per app
+    &[OnHost("rex"), Zrex],
 ];
 /// Families of which one part needs more than the rest.
 const PARTS: [(usize, &str, &[Need]); 3] = [
@@ -281,6 +283,8 @@ impl Here<'_> {
             AnyHost => self.program("tmux"),
             HerdrApp if (self.hosts)("herdr-app") => None,
             HerdrApp => not("herdr's desktop app isn't installed".into()),
+            Zrex if (self.hosts)("zrex") => None,
+            Zrex => not("zrex isn't installed".into()),
             Lock => (self.lock.strip_prefix("unavailable: ")).and_then(|why| not(why.into())),
         }
     }

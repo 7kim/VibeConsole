@@ -481,21 +481,66 @@ fn attach(window: &str, zrex: Option<String>, run: Run, ours: Ours) -> Result<Ve
 }
 pub(crate) fn go_to(name: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
     let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
-    let agent = (config.agents.iter().find(|a| a.name == name))
-        .ok_or("this agent was removed; look in 3 Agents")?;
-    let zrex = crate::installed("zrex");
-    let argv = attach(&agent.window, zrex, &mut |args| run(args, cancelled), &ours)?;
-    let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
-    crate::actions::open_terminal_running(&argv)?;
+    let run = &mut |args: &[String]| run(args, cancelled);
+    let open = &mut |argv: &[&str]| crate::actions::open_terminal_running(argv);
+    go_with(&config, name, run, &ours, cancelled, open)
+}
+/// v9 ticket 166: the agents whose terminal can't be stopped from opening any more.
+static OPENING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+struct Opening<'a>(&'a str);
+impl<'a> Opening<'a> {
+    fn set(name: &'a str) -> Self {
+        let mut opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+        opening.push(name.into());
+        Self(name)
+    }
+}
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        let mut opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+        opening.retain(|name| name != self.0);
+    }
+}
+pub(crate) fn opening(name: &str) -> bool {
+    let opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+    opening.iter().any(|opening| opening == name)
+}
+fn go_with(
+    config: &crate::mappings::Config,
+    name: &str,
+    run: Run,
+    ours: Ours,
+    cancelled: &dyn Fn() -> bool,
+    open: &mut dyn FnMut(&[&str]) -> Result<()>,
+) -> Result<String> {
+    let mut opened = || -> Result<()> {
+        let agent = (config.agents.iter().find(|a| a.name == name))
+            .ok_or("this agent was removed; look in 3 Agents")?;
+        if !is(agent.host) {
+            return Err(format!("it is in {} now, not in Rex", agent.host.text()).into());
+        }
+        if let Some(why) = missing(agent.host) {
+            return Err(why.into());
+        }
+        let argv = attach(&agent.window, crate::installed("zrex"), run, ours)?;
+        // Set before the last look: a press after it is ignored, or this one opens nothing.
+        let _opening = Opening::set(name);
+        if cancelled() {
+            return Err("cancelled".into());
+        }
+        open(&argv.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    opened().map_err(|e| format!("{name}: {e}"))?;
     Ok(format!(
         "Opened {name} in a terminal (Ctrl+\\ leaves it running)."
     ))
 }
 /// What an agent on `host` lacks on this computer, for its row.
 pub fn missing(host: Host) -> Option<&'static str> {
-    if !is(host) {
-        return None;
-    }
+    is(host).then(lacks).flatten()
+}
+/// What Go to lacks on this computer.
+pub fn lacks() -> Option<&'static str> {
     match (crate::installed("rex"), crate::installed("zrex")) {
         (None, _) => Some(NO_REX),
         (_, None) => Some(NO_ZREX),
@@ -984,6 +1029,126 @@ mod tests {
         let off = recorded()["no_server"].as_str().unwrap().to_owned();
         let off = attach("tee", zrex(), &mut |_| Err(off.clone().into()), &agent);
         assert_eq!(off.unwrap_err().to_string(), NOT_RUNNING);
+    }
+
+    /// v9 ticket 166: what a button's jump opens, and everything that opens nothing.
+    #[test]
+    fn a_jump_opens_one_terminal_or_says_why_not() {
+        let mut tee = tee();
+        tee.name = "tee-2".into(); // renamed: its session keeps the window's name
+        tee.host = Host::Rex;
+        let config = |agent: Option<&crate::mappings::Agent>| crate::mappings::Config {
+            agents: agent.cloned().into_iter().collect(),
+            ..Default::default()
+        };
+        let opened = std::cell::RefCell::new(Vec::<Vec<String>>::new());
+        let jump = |config: &crate::mappings::Config, rex: &mut Rex, ours: Ours, stop: bool| {
+            let mut open = |argv: &[&str]| {
+                opened.borrow_mut().push(strings(argv));
+                Ok(())
+            };
+            let said = go_with(
+                config,
+                "tee-2",
+                &mut |args| rex.run(args),
+                ours,
+                &|| stop,
+                &mut open,
+            );
+            assert!(rex.did().is_empty(), "{:?}", rex.did()); // it only asks
+            said.map_err(|e| e.to_string())
+        };
+        let there = crate::FakeInstalled::set(&["rex", "zrex"]);
+        let said = jump(&config(Some(&tee)), &mut Rex::new(), &agent, false).unwrap();
+        assert!(said.starts_with("Opened tee-2 in a terminal"), "{said}");
+        let zrex = ["zrex", "-S", "local", "attach", SESSION, "--block", BLOCK];
+        assert_eq!(opened.take(), [strings(&zrex)]);
+
+        let mut moved = tee.clone();
+        moved.host = Host::Tmux;
+        let mut stopped = Rex::new();
+        stopped.starts = true; // no session
+        let mut shell = Rex::new();
+        shell.said["process"] = shell.said["process_restored"].clone();
+        let hidden = |_: u32, _: &str| None;
+        for (config, mut rex, ours, stop, why) in [
+            (config(None), Rex::new(), &agent as Ours, false, "removed"),
+            (
+                config(Some(&moved)),
+                Rex::new(),
+                &agent,
+                false,
+                "in tmux now",
+            ),
+            (config(Some(&tee)), stopped, &agent, false, NOT_RUNNING),
+            (config(Some(&tee)), shell, &agent, false, NOT_RUNNING),
+            (
+                config(Some(&tee)),
+                Rex::new(),
+                &hidden,
+                false,
+                "can't be read",
+            ),
+            (config(Some(&tee)), Rex::new(), &agent, true, "cancelled"),
+        ] {
+            let error = jump(&config, &mut rex, ours, stop).unwrap_err();
+            assert!(
+                error.starts_with("tee-2: ") && error.contains(why),
+                "{error}"
+            );
+        }
+        drop(there);
+        for (names, why) in [(&["zrex"][..], NO_REX), (&["rex"], NO_ZREX)] {
+            let _there = crate::FakeInstalled::set(names);
+            let mut rex = Rex::new();
+            let error = jump(&config(Some(&tee)), &mut rex, &agent, false).unwrap_err();
+            assert_eq!(error, format!("tee-2: {why}"));
+            assert!(rex.calls.is_empty());
+        }
+        assert!(opened.take().is_empty());
+    }
+
+    /// Its new window takes the focus, which can be a transition before it counts as opened.
+    #[test]
+    fn a_press_after_a_transition_opens_no_second_terminal_while_one_opens() {
+        use crate::actions::{Action, Dispatcher};
+        let (said, says) = mpsc::channel();
+        let (go, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let dispatcher = Dispatcher::with(move |action, _, cancelled| {
+            if *action == Action::OutputMute {
+                said.send("the marker").unwrap();
+                return Ok("done".into());
+            }
+            let _there = crate::FakeInstalled::set(&["rex", "zrex"]);
+            let mut agent_of = tee();
+            agent_of.name = "tee-late".into();
+            agent_of.host = Host::Rex;
+            let config = crate::mappings::Config {
+                agents: vec![agent_of],
+                ..Default::default()
+            };
+            let mut rex = Rex::new();
+            let run = &mut |args: &[String]| rex.run(args);
+            go_with(&config, "tee-late", run, &agent, cancelled, &mut |_| {
+                said.send("opens").unwrap();
+                gate.lock().unwrap().recv().unwrap();
+                Ok(())
+            })
+        });
+        let press = || {
+            let jump = Action::RexAttach("tee-late".into());
+            dispatcher.submit(jump, None).unwrap();
+        };
+        press();
+        assert_eq!(says.recv().unwrap(), "opens");
+        dispatcher.cancel();
+        press();
+        press();
+        go.send(()).unwrap();
+        go.send(()).unwrap(); // a second one would open
+        dispatcher.submit(Action::OutputMute, None).unwrap();
+        assert_eq!(says.recv().unwrap(), "the marker");
     }
 
     #[test]

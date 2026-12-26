@@ -199,6 +199,7 @@ impl Terminal {
             Action::RexAttach(_) | Action::HerdrFocus(_) => {
                 if !ok {
                     let why = notice.trim_start_matches("Action failed: ");
+                    let why = why.trim_start_matches(&format!("{}: ", answer.agent));
                     self.notice = format!("{} isn't shown: {why} · {}", answer.agent, self.notice);
                 }
                 true

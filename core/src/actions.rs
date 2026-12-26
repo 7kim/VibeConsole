@@ -297,7 +297,7 @@ pub enum Action {
     CodexChat(String),
     /// v9 ticket 21: Go to a T3 Code agent's own thread; run by Live, never saved.
     T3Thread(String),
-    /// v9 ticket 22: Go to an agent in Rex, in a terminal; run by Live, never saved.
+    /// v9 ticket 22: Go to an agent in Rex, in a terminal; v9 ticket 166: a button's too.
     RexAttach(String),
     /// v7.7 ticket 182: bring tmux agent window `0` of session `vibe` to the front, and show
     /// the session when no terminal is attached.
@@ -1037,6 +1037,25 @@ impl Action {
             _ => Vec::new(),
         }
     }
+    /// The agents in Rex it opens (v9 ticket 166).
+    pub fn rex_jumps(&self) -> Vec<String> {
+        (self.clone().rex_jumps_mut().into_iter())
+            .map(std::mem::take)
+            .collect()
+    }
+    /// The same, to rename them.
+    pub(crate) fn rex_jumps_mut(&mut self) -> Vec<&mut String> {
+        match self {
+            Self::RexAttach(name) => vec![name],
+            Self::Sequence(steps) | Self::PressSequence(steps) => (steps.iter_mut())
+                .filter_map(|step| match step {
+                    Step::Do(Self::RexAttach(name)) => Some(name),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
     /// v9 ticket 98: the texts sequence steps keep of their own ([`Self::PromptOwn`]).
     pub fn own_prompt_texts(&self) -> Vec<&str> {
         match self {
@@ -1211,6 +1230,9 @@ impl Action {
                 Err("a tmux agent's window is a simple name (letters, digits, -, _ and .)".into())
             }
             // herdr's own rule for agent names: [a-z][a-z0-9_-]{0,31}.
+            Self::RexAttach(name) if !crate::mappings::simple_name(name) => {
+                Err("a Rex agent's name is a simple name (letters, digits, -, _ and .)".into())
+            }
             Self::HerdrFocus(name)
                 if !name.starts_with(|c: char| c.is_ascii_lowercase())
                     || name.len() > 32
@@ -1636,6 +1658,9 @@ impl Action {
             }
             _ if value.starts_with("codex-chat:") => {
                 Self::CodexChat(value["codex-chat:".len()..].into())
+            }
+            _ if value.starts_with("rex-attach:") => {
+                Self::RexAttach(value["rex-attach:".len()..].into())
             }
             _ if value.starts_with("tmux-jump:") => {
                 Self::TmuxJump(value["tmux-jump:".len()..].into())
@@ -4405,8 +4430,22 @@ impl Dispatcher {
         if self.flow_reopening() {
             return Err(FLOW_REOPENING.into());
         }
-        let sequence = matches!(action, Action::Sequence(_))
-            .then(|| format!("{}{}", if own { "own:" } else { "" }, action.encode()));
+        let sequence = match &action {
+            Action::Sequence(_) => Some(format!(
+                "{}{}",
+                if own { "own:" } else { "" },
+                action.encode()
+            )),
+            // v9 ticket 166: whoever asks, while the agent is being opened no second terminal
+            // opens. A cancelled one opens none, so it doesn't count, unless it was too late.
+            Action::RexAttach(name) if crate::rex::opening(name) => return Ok(None),
+            // ponytail: a sequence opening the same agent does; key its steps if that matters.
+            Action::RexAttach(_) => {
+                let epoch = self.epoch.load(Ordering::Acquire);
+                Some(format!("{epoch}:{}", action.encode()))
+            }
+            _ => None,
+        };
         if let Some(key) = &sequence
             && !self.sequences.lock().unwrap().insert(key.clone())
         {
@@ -4829,7 +4868,7 @@ pub const UPDATES: [(&str, &str); 2] = [
 /// v7 ticket 141: every action as it is saved, with one example and what it does, for
 /// `vibeconsole describe` and the VibeConsole skills. `<US>` stands for the unit separator
 /// that joins steps. A test parses every example and checks the skills list each family.
-pub const ACTION_FORMS: [(&str, &str); 36] = [
+pub const ACTION_FORMS: [(&str, &str); 37] = [
     (
         "shortcut",
         "Press the keys in the keys field (a pad's default)",
@@ -4935,6 +4974,10 @@ pub const ACTION_FORMS: [(&str, &str); 36] = [
     (
         "codex-chat:0199a213-81c0-7800-8aa1-bbab2a035a53",
         "Open a chat of the Codex app again, by its ID",
+    ),
+    (
+        "rex-attach:claude",
+        "Open an agent that lives in Rex in a terminal, with `zrex`; it never starts the agent",
     ),
     (
         "tmux-jump:claude",
@@ -8524,7 +8567,7 @@ mod forms_tests {
             assert_eq!(action.encode(), saved, "{example}");
             families.insert(action.family());
         }
-        assert_eq!(families.len(), 34, "{families:?}");
+        assert_eq!(families.len(), 35, "{families:?}");
     }
 }
 

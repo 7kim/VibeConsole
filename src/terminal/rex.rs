@@ -19,6 +19,22 @@ impl Terminal {
         self.notice = format!("Opening {} in a terminal.", row.name);
         Ok(())
     }
+    /// A press attends to the agents it sends to or starts, and (v9 ticket 166) to those in Rex it
+    /// opens, by what Go to checks first: one that can't open leaves its agent finished.
+    pub(super) fn clear_attended(&mut self, action: &crate::actions::Action) {
+        let mut agents = (action.agents().into_iter())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let mut opened = action.rex_jumps();
+        if !opened.is_empty() && rex::lacks().is_none() {
+            let listed = self.agents.states.iter().zip(&self.agents.places);
+            let there = listed.filter(|(_, (host, _))| rex::is(*host));
+            let there = there.map(|((name, ..), _)| name).collect::<Vec<_>>();
+            opened.retain(|name| there.contains(&name));
+            agents.append(&mut opened);
+        }
+        self.clear_finished(&agents);
+    }
     /// v9 ticket 164: answers an agent in Rex or herdr-core. Every call is made elsewhere: whether its terminal is found is heard by `follow_answer`.
     pub(super) fn answer_by_command(
         &mut self,
@@ -90,6 +106,30 @@ pub(super) fn window(
         .chain((2..=65).map(|n| format!("{name}-{n}")))
         .find(free)
         .unwrap_or_else(|| name.into())
+}
+/// v9 ticket 166: the agents a button can go to.
+pub(super) fn names(config: &mappings::Config) -> Vec<String> {
+    let there = config.agents.iter().filter(|a| rex::is(a.host));
+    there.map(|a| a.name.clone()).collect()
+}
+/// The jump to one of them, for a button (`starred`) or a sequence's step.
+pub(super) fn action(
+    ui: &mut impl Ui,
+    path: &Path,
+    starred: bool,
+) -> Result<Option<crate::actions::Action>> {
+    let names = names(&mappings::load_config(path).map_err(stage(Stage::FileIo))?);
+    if names.is_empty() && !starred {
+        let none = "No jump: no agent lives in Rex; add one in 3 Agents.";
+        choose(ui, none, &strings(&["Back"]))?;
+        return Ok(None);
+    }
+    if names.is_empty() && JUMP.with(|jump| jump.borrow().is_none()) {
+        return Err("validation: no agent lives in Rex; add one in 3 Agents first".into());
+    }
+    let title = "Go to which Rex agent?\nIt opens in a terminal. Whether an earlier one is still open can't be told, so a later press may open another.";
+    let picked = family_list(ui, starred.then_some(path), 24, title, names.clone(), None)?;
+    Ok(picked.map(|i| crate::actions::Action::RexAttach(names[i].clone())))
 }
 /// An agent's state in 3 Agents, with what this computer lacks for it.
 pub(super) fn words(agent: &mappings::Agent, state: String) -> String {

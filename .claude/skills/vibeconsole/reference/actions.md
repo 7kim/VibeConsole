@@ -33,6 +33,7 @@ Generated from the code (`UPDATE_SKILLS=1 cargo test vibeconsole_skills`). `<US>
 - `herdr:agent.next`: Show the next agent in herdr's open window (also `agent.prev`, `tab.new` and `sidebar`)
 - `new-chat:codex:review:${PROJECT_DIR}`: Open a new session in the Codex app (or `claude`: the Claude app) with a saved prompt filled in, in a folder (here the current project's); the user presses send
 - `codex-chat:0199a213-81c0-7800-8aa1-bbab2a035a53`: Open a chat of the Codex app again, by its ID
+- `rex-attach:claude`: Open an agent that lives in Rex in a terminal, with `zrex`; it never starts the agent
 - `tmux-jump:claude`: Bring a tmux agent's window to the front
 - `password:login`: Type the password saved by that name into its allowed windows (`:enter` at the end presses Enter too); the password itself is never in the config
 - `project:name`: Start a project from the Projects list: its Orca workspace, its agents and its Xbox program, and make it the current project

@@ -21,6 +21,7 @@ Ask which screen VibeConsole was on and whether the header said RUNNING. Then fi
 | `/prog-select`, `/program-name`, `/feedback-idle`, `/feedback-check` | Akai: no; Xbox: yes, except during a write | they use the Akai's own port |
 | First press after a transition | yes, the next one | queued presses are dropped on purpose; press again |
 | "Flow is still being reopened" (up to about 8 s after a cancelled Flow repair) | no | actions are refused, never run later; press again once Flow is back. Shortcuts still fire |
+| A jump to a Rex agent, pressed again while its terminal is still opening | no | one press opens one terminal; press again once it is open |
 | A risky control tapped | no | hold it one second |
 | The Xbox button (Guide) with the D-pad, or held alone for a second | no | with the D-pad it cycles profiles; the hold locks one, unless the button has its own hold mapping |
 

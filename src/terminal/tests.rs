@@ -12209,6 +12209,7 @@ fn every_kind_saves_through_every_family_it_offers() {
             21 => vec![Enter],    // v7.9 ticket 36: Answer the waiting agent, fire when
             22 => vec![Enter; 3], // v9 ticket 01: the password, how it ends, fire when
             23 => vec![Enter; 4], // v9 ticket 23: Codex app, the prompt, the project's folder, fire when
+            24 => vec![Enter, Enter], // v9 ticket 166: the only Rex agent, fire when
             // v7.8 ticket 11: Left click, then what a shortcut asks after its behaviour.
             16 => match kind {
                 "pad" => vec![Enter; 3],  // click, hardware feedback, fire when
@@ -12241,7 +12242,7 @@ fn every_kind_saves_through_every_family_it_offers() {
     };
     // v7.9 ticket 83: no 4. Ticket 33: 20 (Voice). Ticket 36: 21 (Agents).
     let pressed = vec![
-        0, 1, 2, 3, 5, 8, 9, 10, 11, 12, 16, 14, 15, 17, 18, 20, 21, 22, 23,
+        0, 1, 2, 3, 5, 8, 9, 10, 11, 12, 16, 14, 15, 17, 18, 20, 21, 22, 23, 24,
     ];
     let pedal = Control { id: 64, ..knob };
     // (kind, learn page, control, motion, families offered)
@@ -12307,6 +12308,10 @@ fn every_kind_saves_through_every_family_it_offers() {
             if family == 19 {
                 // v7.9 ticket 107: an agent knob types into a configured agent.
                 config.agents = vec![mappings::Agent::new("claude", "claude", "claude").unwrap()];
+            }
+            if family == 24 {
+                config.agents = vec![mappings::Agent::new("rx", "claude", "rx").unwrap()];
+                config.agents[0].host = mappings::Host::Rex;
             }
             if family == 22 {
                 config.passwords = vec![login()]; // v9 ticket 01
@@ -15596,6 +15601,7 @@ fn menus_read_from_named_lists_show_the_same_rows() {
             "tmux agent",
             "Saved step sequence (runs its steps here)",
             "Prompt sequence (sends its next prompt, as a tap on it does)",
+            "Rex agent",
         ]
     );
     let mut music = Script {
@@ -34928,7 +34934,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 21731;
+    const TERMINAL_LINES: usize = 21715;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`. v9 ticket 21 counts T3 too, ticket 22 Rex
     /// (six more: starting, state, going to it, a knob's line, the default, its rows).
@@ -37669,6 +37675,7 @@ mod refresh;
 mod remove_many;
 mod report;
 mod rex;
+mod rex_jump;
 mod run_modes;
 mod skill_names;
 mod t3_code;
