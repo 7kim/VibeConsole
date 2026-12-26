@@ -23,6 +23,60 @@ pub struct Feature {
     pub name: String,
     pub state: State,
 }
+impl Feature {
+    /// Its one line, on the page and in `vibeconsole what-works` (v9 ticket 175).
+    pub fn line(&self) -> String {
+        let (mark, why) = match &self.state {
+            State::Works(note) => ("✓", note.as_str()),
+            State::Step(problem) => {
+                let why = &problem.message;
+                let why = why.strip_prefix(&self.name).unwrap_or(why);
+                ("!", why.trim_start())
+            }
+            State::Unavailable(why) => ("✗", why.as_str()),
+        };
+        let line = match why.is_empty() {
+            true => format!("{mark} {}", self.name),
+            false => format!("{mark} {}: {why}", self.name),
+        };
+        line.replace(char::is_control, " ") // whatever a program answered
+    }
+}
+/// How many work, need a step (with `offer` after it) and are unavailable.
+pub fn counts(found: &[Feature], offer: &str) -> String {
+    let count = |wanted: fn(&State) -> bool| found.iter().filter(|f| wanted(&f.state)).count();
+    format!(
+        "✓ {} work · ! {} need a step{offer} · ✗ {} unavailable",
+        count(|s| matches!(s, State::Works(_))),
+        count(|s| matches!(s, State::Step(_))),
+        count(|s| matches!(s, State::Unavailable(_))),
+    )
+}
+/// v9 ticket 175: the list as plain text, to paste: the page's lines under their groups, a step
+/// with what to do.
+pub fn plain_text(version: &str, found: &[Feature]) -> String {
+    let mut lines = vec![version.to_owned(), counts(found, "")];
+    let mut group = "";
+    for feature in found {
+        if feature.group != group {
+            group = feature.group;
+            lines.extend([String::new(), format!("── {group}")]);
+        }
+        let step = match &feature.state {
+            State::Step(problem) => match &problem.fix {
+                Fix::Show(what) => format!(" → {what}"),
+                Fix::Run { args, .. } => format!(
+                    " → 8 System › What works here offers it, or run: {}",
+                    args.join(" ")
+                ),
+                Fix::Flow => " → 8 System › Start or repair Wispr Flow".into(),
+            },
+            _ => String::new(),
+        };
+        lines.push((feature.line() + &step).replace(char::is_control, " "));
+    }
+    lines.join("\n") + "\n"
+}
 type Answer<T> = std::result::Result<T, String>;
 /// What was found on this system; reading it changes nothing.
 pub struct Here<'a> {
@@ -51,9 +105,9 @@ pub struct Here<'a> {
     /// Playwright is in its folder.
     pub playwright: bool,
     /// The default agent.
-    pub agent: AgentKind,
+    pub agent: Answer<AgentKind>,
     /// Codex reported since its hooks were written: it runs them only once they are trusted.
-    pub codex_reported: bool,
+    pub codex_reported: Answer<bool>,
     /// Each controller and light by name, with what its check found.
     pub devices: Vec<(String, Answer<String>)>,
     /// [`crate::status::Tool::hooks_status`] of each tool, without its label.
@@ -249,9 +303,13 @@ impl Here<'_> {
             }
             Extension => {
                 let problem = self.extension(true)?;
-                match self.gnome() {
-                    true => Some(State::Step(problem.clone())),
-                    false => not(self.only_gnome("it needs GNOME Shell's window extension")),
+                match (self.gnome(), &self.bus_names) {
+                    // Off or on: nobody could be asked.
+                    (true, Err(e)) => not(format!(
+                        "whether the window extension is on is unknown: the session bus can't be asked: {e}"
+                    )),
+                    (true, Ok(_)) => Some(State::Step(problem.clone())),
+                    (false, _) => not(self.only_gnome("it needs GNOME Shell's window extension")),
                 }
             }
             Gnome if self.gnome() => None,
@@ -433,19 +491,20 @@ pub fn features(here: &Here) -> Vec<Feature> {
             _ if !(here.has)(tool.program) => {
                 State::Unavailable(format!("{} isn't installed", tool.program))
             }
-            said if said.starts_with("installed") => {
-                match tool.program == "codex" && !here.codex_reported {
-                    false => State::Works(String::new()),
-                    true => State::Step(Problem {
-                        stage: "status hooks",
-                        message: "Codex status hooks: installed, but Codex hasn't reported since"
-                            .into(),
-                        fix: Fix::Show(
-                            "Trust VibeConsole's hooks in Codex, then send it a prompt.".into(),
-                        ),
-                    }),
-                }
-            }
+            said if said.starts_with("installed") => match &here.codex_reported {
+                Err(e) if tool.program == "codex" => State::Unavailable(format!(
+                    "installed, but whether Codex reported since is unknown: {e}"
+                )),
+                Ok(false) if tool.program == "codex" => State::Step(Problem {
+                    stage: "status hooks",
+                    message: "Codex status hooks: installed, but Codex hasn't reported since"
+                        .into(),
+                    fix: Fix::Show(
+                        "Trust VibeConsole's hooks in Codex, then send it a prompt.".into(),
+                    ),
+                }),
+                _ => State::Works(String::new()),
+            },
             said if said.starts_with("unreadable") => State::Unavailable(said.clone()),
             said => State::Step(Problem {
                 stage: "status hooks",
@@ -458,11 +517,16 @@ pub fn features(here: &Here) -> Vec<Feature> {
         };
         row("Agent states from hooks", tool.name, state);
     }
-    let asks = match here.agent.one_shot_args() {
-        Some(_) => here.state(&[Program(here.agent.binary()), Program("timeout")], ""),
-        None => State::Step(Problem {
+    let asks = match here
+        .agent
+        .as_ref()
+        .map(|agent| (agent, agent.one_shot_args()))
+    {
+        Err(e) => State::Unavailable(format!("which agent is the default is unknown: {e}")),
+        Ok((agent, Some(_))) => here.state(&[Program(agent.binary()), Program("timeout")], ""),
+        Ok((agent, None)) => State::Step(Problem {
             stage: "default agent",
-            message: format!("{} has no checked one-shot command", here.agent),
+            message: format!("{agent} has no checked one-shot command"),
             fix: Fix::Show("Pick another default agent in 3 Agents.".into()),
         }),
     };

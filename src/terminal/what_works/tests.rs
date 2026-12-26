@@ -21,8 +21,8 @@ pub(super) fn session<'a>(
         keyboards: Ok(1),
         t3_keys: true,
         playwright: true,
-        agent,
-        codex_reported: true,
+        agent: Ok(agent),
+        codex_reported: Ok(true),
         devices: vec![("Xbox controller".into(), Err("none is connected".into()))],
         hooks: crate::status::TOOLS.map(|_| "installed (/h/x)".into()),
     }
@@ -255,7 +255,7 @@ fn a_feature_that_only_looks_ready_says_what_it_lacks() {
     here.has = &|name| name != "tmux";
     here.dictation = State::Unavailable("whether it's running is unknown".into());
     here.keyboards = Err("no letter keyboard".into());
-    here.codex_reported = false;
+    here.codex_reported = Ok(false);
     let rows = features(&here);
     let note = |name: &str| match find(&rows, name) {
         State::Works(note) => note.clone(),
@@ -279,4 +279,87 @@ fn a_feature_that_only_looks_ready_says_what_it_lacks() {
     }
     assert!(step("Codex").contains("hasn't reported since"));
     assert!(step("0 AI's Ask rows").contains("no checked one-shot command"));
+}
+
+/// A page 1000 columns wide, so no row is wrapped.
+struct Wide;
+impl Screen for Wide {
+    fn width(&self) -> usize {
+        1000
+    }
+    fn draw(&mut self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    fn key(&mut self) -> Result<Option<Key>> {
+        Ok(None)
+    }
+}
+
+/// v9 ticket 175: `vibeconsole what-works` prints the page's rows in the page's order, each step
+/// with what to do, and the counts of its own lines; whatever a program answered, no escape code.
+#[test]
+fn the_command_prints_the_pages_rows_with_their_steps() {
+    let closed = vibeconsole_core::uinput::check(Path::new("/nonexistent"));
+    let found = problems(closed, |p| p != "tmux", false, Some("/opt/vibeconsole"));
+    for desktop in ["GNOME", "KDE", ""] {
+        let mut here = session(desktop, &found, mappings::AgentKind::OhMyPi);
+        here.codex_reported = Ok(false);
+        here.dictation = State::Step(Problem {
+            stage: "Dictation app",
+            message: "stopped".into(),
+            fix: Fix::Flow,
+        });
+        here.lock = "\u{1b}[31mavailable\nhere".into();
+        let found = features(&here);
+        let text = plain_text("vibeconsole 1", &found);
+        assert!(
+            text.chars().all(|c| c == '\n' || !c.is_control()),
+            "{text:?}"
+        );
+        let (head, list) = text.split_once("\n\n").unwrap();
+        let printed = list.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>();
+        let (rows, _) = feature_rows(&Wide, &found);
+        assert_eq!(printed.len(), rows.len());
+        for (line, row) in printed.iter().zip(&rows) {
+            let step = line.strip_prefix(row.as_str());
+            let step = step.unwrap_or_else(|| panic!("{line}\nisn't the page's\n{row}"));
+            assert_eq!(line.starts_with('!'), !step.is_empty(), "{line}");
+            assert!(step.is_empty() || step.len() > " → ".len() && step.starts_with(" → "));
+        }
+        let count = |mark: char| printed.iter().filter(|l| l.starts_with(mark)).count();
+        let (works, steps, not) = (count('✓'), count('!'), count('✗'));
+        let counted = format!("✓ {works} work · ! {steps} need a step · ✗ {not} unavailable");
+        assert_eq!(head, format!("vibeconsole 1\n{counted}"));
+        assert!(steps > 0 && not > 0);
+    }
+    let gnome = session("GNOME", &found, mappings::AgentKind::ClaudeCode);
+    let text = plain_text("", &features(&gnome));
+    for step in [
+        "or run: pkexec /opt/vibeconsole uinput-access install\n",
+        "or run: gnome-extensions enable vibeconsole@vibeconsole.local\n",
+        " → Install it: sudo dnf install tmux\n",
+    ] {
+        assert!(text.contains(step), "{step}\n{text}");
+    }
+}
+
+/// v9 ticket 175: what can't be read is unknown, never a guess.
+#[test]
+fn a_fact_that_cant_be_read_is_unknown() {
+    let off = problems(None, |_| true, false, None);
+    let why = || "no folder".to_owned();
+    let mut here = session("GNOME", &off, mappings::AgentKind::ClaudeCode);
+    here.bus_names = Err(why());
+    here.agent = default_agent(&Err(why()));
+    here.codex_reported = codex_reported(None, Err("no folder".into()));
+    let found = features(&here);
+    for name in ["App profiles", "Codex", "0 AI's Ask rows"] {
+        let State::Unavailable(said) = find(&found, name) else {
+            panic!("{name}: {:?}", find(&found, name))
+        };
+        assert!(
+            said.contains("unknown") && said.contains("no folder"),
+            "{said}"
+        );
+    }
 }

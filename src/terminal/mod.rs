@@ -77,6 +77,7 @@ use vibeconsole_core::system::clock::local;
 use vibeconsole_core::system::desktop::{AS_ADMIN, SETTINGS, SPEAK, on_bus};
 use vibeconsole_core::system::terminal as tty;
 use what_works::what_works;
+pub use what_works::what_works_command;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Key {
@@ -2873,42 +2874,10 @@ impl Terminal {
         }
         tool.hooks_file()
     }
-    /// v7.9 ticket 319: turns typed in Codex's terminal reach Live only through Codex's
-    /// status hooks (ticket 146): what an app-server agent's note says while they aren't
-    /// installed, "unavailable" when the check can't tell, nothing when they are.
-    /// Ticket 322: installed hooks run only once trusted in Codex, so only a report from
-    /// Codex newer than the hooks file proves they do. Codex trusts each user hook by a hash
-    /// of its entry, in every folder (codex-rs/hooks/src/engine/discovery.rs, 15 Dec 2026), so
-    /// one report covers every app-server agent.
+    /// [`crate::status::codex_hooks_note`], from this session's folders.
     fn codex_hooks_note(&self) -> Option<String> {
         let tool = *crate::status::TOOLS.iter().find(|t| t.program == "codex")?;
-        let file = self.hooks_file(tool);
-        match file.as_ref().map(|path| tool.hooks_summary(path)) {
-            // Old entries still report.
-            Ok(hooks) if hooks == "hooks installed" || hooks.starts_with("hooks out of date") => {
-                // Its change time: a copy that keeps an old mtime (`cp -a`, a restored backup)
-                // is still newer than the last report.
-                let written = (file.ok())
-                    .and_then(|path| std::fs::metadata(path).ok())
-                    .map(|m| vibeconsole_core::system::files::changed(&m));
-                let reported = (self.reports_dir().ok())
-                    .and_then(|dir| crate::status::last_report(&dir, tool.program));
-                match (written, reported) {
-                    (Some(written), Some((at, _))) if at > written => None,
-                    _ => Some(
-                        ": unavailable until Codex reports (trust VibeConsole's hooks in Codex)"
-                            .into(),
-                    ),
-                }
-            }
-            Ok(hooks) if hooks == "hooks unreadable" => {
-                Some(": unavailable (Codex status hooks unreadable)".into())
-            }
-            Ok(hooks) => Some(format!(
-                " aren't seen: Codex status {hooks}; Agents → Status hooks installs them"
-            )),
-            Err(error) => Some(format!(": unavailable ({error})")),
-        }
+        crate::status::codex_hooks_note(self.hooks_file(tool), self.reports_dir())
     }
     /// Where hooks' last reports are kept; in tests, under `lookup_home`.
     fn reports_dir(&self) -> Result<PathBuf> {

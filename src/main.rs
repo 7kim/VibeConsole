@@ -123,6 +123,10 @@ fn help(color: bool) -> String {
                     "install  Let you send keys, after reboots too: load uinput and add its udev rule (as root; 8 System › Problems runs it through pkexec)".into(),
                 ),
                 (
+                    "what-works",
+                    "List every feature: what works here, what needs which step and why the rest doesn't (read-only; plain text to paste)".into(),
+                ),
+                (
                     "describe",
                     "List each device's controls by name and every action (read-only)".into(),
                 ),
@@ -267,7 +271,7 @@ fn main() -> Result<()> {
     }
     if let Some(dir) = &cli.emulated {
         emulate(dir)?;
-        if cli.session().is_none() {
+        if cli.session().is_none() && !matches!(cli.command, Some(Command::WhatWorks)) {
             return Err(cli::not_a_session(&args).into());
         }
     }
@@ -303,6 +307,12 @@ fn main() -> Result<()> {
                     (&look.agent_label(), &binary),
                 ))
             );
+            Ok(())
+        }
+        // v9 ticket 175: read-only, no session, no owner lock.
+        Command::WhatWorks => {
+            plain_output();
+            print!("{}", terminal::what_works_command()?);
             Ok(())
         }
         // v7 ticket 141: read-only, no session, no owner lock, nothing opened for writing.

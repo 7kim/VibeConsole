@@ -7,7 +7,6 @@ use super::lights::Lights;
 use super::pages::*;
 use super::problems::*;
 use crate::config::{DONE, Earlier, before};
-use crate::system::desktop;
 use crate::usage::{RANGES, all_time, load, today};
 use crate::{Result, Stage, mappings, staged as stage};
 use std::cell::OnceCell;
@@ -296,20 +295,13 @@ impl Pages {
     }
     /// v7.7 ticket 157: doctor's problems, probed now (the extension through the runner).
     pub fn read_problems(&mut self, places: &Places, outside: &mut impl Outside) {
-        let extension = outside
-            .run(&desktop::EXTENSION_PROBE)
-            .is_ok_and(|out| out.contains("true"));
-        let exe = std::env::current_exe().ok();
         let clashes = self
             .problems
             .extract_if(.., |p| p.stage == SHORTCUT_CLASH)
             .collect::<Vec<_>>();
-        self.problems = problems(
-            crate::uinput::check(Path::new("/")),
-            |program| mappings::executable_on_path(&places.path_var, program),
-            extension || places.other_desktop,
-            exe.as_deref().and_then(Path::to_str),
-        );
+        self.problems = system_problems(&places.path_var, places.other_desktop, |args| {
+            outside.run(args)
+        });
         // v7.7 ticket 192: a light switched on in Status light patterns that this run found
         // unavailable (no probe here: the mouse's would take half a second). The Xbox button
         // light and the M light keep no such record; doctor checks those.
@@ -334,16 +326,8 @@ impl Pages {
                 }
             }
         }
-        // v7.7 ticket 230: GNOME Shell still runs an older window extension than installed.
-        let running = crate::actions::running_extension_version(|args| {
-            let mut argv = vec![desktop::BUS];
-            argv.extend(args.iter().map(String::as_str));
-            outside.run(&argv)
-        });
-        let installed = installed_extension_version();
-        if let Some((_, Some(problem))) = extension_age(installed, running) {
-            self.problems.push(problem);
-        }
+        self.problems
+            .extend(older_extension(|args| outside.run(args)));
         // v7.7 ticket 250: this run's Xbox watcher couldn't start: presses show within 50 ms.
         if let Some(why) = crate::wake::watcher_error() {
             self.problems.push(Problem {

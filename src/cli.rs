@@ -45,6 +45,7 @@ pub enum Command {
     UinputAccess(Word),
     Describe,
     CompareModes,
+    WhatWorks,
     AgentEvent(Words),
     AgentStatus(Words),
     Statusline(Words),
@@ -115,7 +116,7 @@ pub struct Words {
 }
 
 /// The first words an emulated run takes.
-const SESSION: [&str; 7] = [
+const SESSION: [&str; 8] = [
     "--paused",
     "configure",
     "list",
@@ -123,6 +124,7 @@ const SESSION: [&str; 7] = [
     "get",
     "run",
     "feedback-read",
+    "what-works",
 ];
 
 /// Why nothing ran.
@@ -182,7 +184,7 @@ pub fn after_flags(mut args: &[String]) -> &[String] {
 /// An emulated run given `args` after its folder, which don't open a session.
 pub fn not_a_session(args: &[String]) -> String {
     format!(
-        "Startup: --emulated runs only a session command, not '{}'",
+        "Startup: --emulated runs only a session command or what-works, not '{}'",
         after_flags(args).join(" ")
     )
 }
@@ -253,15 +255,15 @@ mod tests {
             ("startup-stop --feedback", FLAGS),
             (
                 "--emulated d nope",
-                "Startup: --emulated runs only a session command, not 'nope'",
+                "Startup: --emulated runs only a session command or what-works, not 'nope'",
             ),
             (
                 "--emulated d doctor x",
-                "Startup: --emulated runs only a session command, not 'doctor x'",
+                "Startup: --emulated runs only a session command or what-works, not 'doctor x'",
             ),
             (
                 "--emulated d --help",
-                "Startup: --emulated runs only a session command, not '--help'",
+                "Startup: --emulated runs only a session command or what-works, not '--help'",
             ),
         ] {
             assert_eq!(read(line).unwrap_err(), Refused::Own(says.into()), "{line}");
@@ -297,6 +299,8 @@ mod tests {
             ("feedback-read", Some("feedback-read")),
             ("--emulated d --paused", Some("--paused")),
             ("doctor --all", None),
+            ("what-works", None),
+            ("--emulated d what-works", None),
             ("daemon --feedback --feedback --start-flow", None),
         ] {
             assert_eq!(read(line).unwrap().session(), session, "{line}");

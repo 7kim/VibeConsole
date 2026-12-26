@@ -4,8 +4,9 @@ use super::pages::{Fix, Problem};
 use crate::Result;
 use crate::system::desktop;
 use crate::uinput::Access;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const EXTENSION_UUID: &str = "vibeconsole@vibeconsole.local";
 /// v7.7 ticket 230: the window extension's version installed on disk (its metadata.json);
@@ -103,6 +104,30 @@ pub fn problems(
         });
     }
     found
+}
+/// v9 ticket 175: [`problems`], probed now; `run` asks the window extension.
+pub fn system_problems(
+    path_var: &OsStr,
+    other_desktop: bool,
+    mut run: impl FnMut(&[&str]) -> Result<String>,
+) -> Vec<Problem> {
+    let extension = run(&desktop::EXTENSION_PROBE).is_ok_and(|out| out.contains("true"));
+    let exe = std::env::current_exe().ok();
+    problems(
+        crate::uinput::check(Path::new("/")),
+        |program| crate::mappings::executable_on_path(path_var, program),
+        extension || other_desktop,
+        exe.as_deref().and_then(Path::to_str),
+    )
+}
+/// v7.7 ticket 230: GNOME Shell still runs an older window extension than installed.
+pub fn older_extension(mut run: impl FnMut(&[&str]) -> Result<String>) -> Option<Problem> {
+    let running = crate::actions::running_extension_version(|args| {
+        let mut argv = vec![desktop::BUS];
+        argv.extend(args.iter().map(String::as_str));
+        run(&argv)
+    });
+    extension_age(installed_extension_version(), running)?.1
 }
 /// wispr-flow ticket 01: the repair that lasts across reboots, saying what it writes; none
 /// where an administrator's setting decides.

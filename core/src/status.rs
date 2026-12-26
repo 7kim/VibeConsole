@@ -2890,6 +2890,41 @@ pub fn last_report(dir: &Path, kind: &str) -> Option<(std::time::SystemTime, Age
     Some((modified, state))
 }
 
+/// v7.9 ticket 319: turns typed in Codex's terminal reach Live only through Codex's
+/// status hooks (ticket 146): what an app-server agent's note says while they aren't
+/// installed, "unavailable" when the check can't tell, nothing when they are.
+/// Ticket 322: installed hooks run only once trusted in Codex, so only a report from
+/// Codex newer than the hooks file proves they do. Codex trusts each user hook by a hash
+/// of its entry, in every folder (codex-rs/hooks/src/engine/discovery.rs, 15 Dec 2026), so
+/// one report covers every app-server agent.
+pub fn codex_hooks_note(file: Result<PathBuf>, reports: Result<PathBuf>) -> Option<String> {
+    let tool = TOOLS.iter().find(|t| t.program == "codex")?;
+    match file.as_ref().map(|path| tool.hooks_summary(path)) {
+        // Old entries still report.
+        Ok(hooks) if hooks == "hooks installed" || hooks.starts_with("hooks out of date") => {
+            // Its change time: a copy that keeps an old mtime (`cp -a`, a restored backup)
+            // is still newer than the last report.
+            let written = (file.ok())
+                .and_then(|path| std::fs::metadata(path).ok())
+                .map(|m| crate::system::files::changed(&m));
+            let reported = (reports.ok()).and_then(|dir| last_report(&dir, tool.program));
+            match (written, reported) {
+                (Some(written), Some((at, _))) if at > written => None,
+                _ => Some(
+                    ": unavailable until Codex reports (trust VibeConsole's hooks in Codex)".into(),
+                ),
+            }
+        }
+        Ok(hooks) if hooks == "hooks unreadable" => {
+            Some(": unavailable (Codex status hooks unreadable)".into())
+        }
+        Ok(hooks) => Some(format!(
+            " aren't seen: Codex status {hooks}; Agents → Status hooks installs them"
+        )),
+        Err(error) => Some(format!(": unavailable ({error})")),
+    }
+}
+
 fn status_in(path: &Path, tool: Tool) -> Result<String> {
     if let Install::File(want) = tool.install {
         return match std::fs::read(path) {

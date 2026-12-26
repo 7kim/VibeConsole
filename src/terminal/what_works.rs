@@ -1,9 +1,10 @@
 //! v9 ticket 28: 8 System › What works here: every feature on this system, and the repair of one
 //! that needs a step. Which features and why: `vibeconsole_core::session::features`.
 use super::*;
+use crate::gamepad::ControllerConnection;
 use crate::runtime::{Fix, Problem};
 use std::sync::mpsc::{Receiver, RecvError, TryRecvError, channel};
-use vibeconsole_core::session::features::{Here, State, features};
+use vibeconsole_core::session::features::{Here, State, counts, features, plain_text};
 
 /// The page. Opening it only reads; Enter on a feature that needs a step offers its repair.
 pub(super) fn what_works(ui: &mut impl Ui, path: &Path) -> Result<()> {
@@ -14,13 +15,7 @@ pub(super) fn what_works(ui: &mut impl Ui, path: &Path) -> Result<()> {
             return Ok(());
         };
         let (rows, of) = feature_rows(ui, &found);
-        let count = |wanted: fn(&State) -> bool| found.iter().filter(|f| wanted(&f.state)).count();
-        let title = format!(
-            "What works here\n✓ {} work · ! {} need a step (Enter offers it) · ✗ {} unavailable",
-            count(|s| matches!(s, State::Works(_))),
-            count(|s| matches!(s, State::Step(_))),
-            count(|s| matches!(s, State::Unavailable(_))),
-        );
+        let title = format!("What works here\n{}", counts(&found, " (Enter offers it)"));
         let options = [rows, strings(&["Refresh", "Back"])].concat();
         loop {
             match choose_at(ui, &title, &options, at)? {
@@ -49,20 +44,7 @@ fn feature_rows(ui: &impl Screen, found: &[Feature]) -> (Vec<String>, Vec<Option
             rows.push(format!("── {group}"));
             of.push(None);
         }
-        let (mark, why) = match &feature.state {
-            State::Works(note) => ("✓", note.clone()),
-            State::Step(problem) => {
-                let why = &problem.message;
-                let why = why.strip_prefix(&feature.name).unwrap_or(why);
-                ("!", why.trim_start().to_owned())
-            }
-            State::Unavailable(why) => ("✗", why.clone()),
-        };
-        let line = match why.is_empty() {
-            true => format!("{mark} {}", feature.name),
-            false => format!("{mark} {}: {why}", feature.name),
-        };
-        let lines = wrapped_rows(ui, &[line]);
+        let lines = wrapped_rows(ui, &[feature.line()]);
         of.extend(lines.iter().map(|_| Some(at)));
         rows.extend(lines);
     }
@@ -100,21 +82,16 @@ impl Terminal {
     ) -> Result<Option<Vec<Feature>>> {
         self.read_problems();
         let (problems, config) = (self.pages.problems.clone(), config.clone());
-        let pads = self.gamepad.as_ref().map(|pad| pad.connection_info());
-        let pads = (pads.iter().flatten())
-            .map(|pad| pad.name.clone())
-            .collect::<Vec<_>>();
-        let xbox = match pads.is_empty() {
-            true if self.gamepad.is_none() && !self.xbox_notice.is_empty() => {
-                Err(self.xbox_notice.clone())
-            }
-            true => Err("none is connected".to_owned()),
-            false => Ok(format!("connected ({})", pads.join(", "))),
+        let xbox = match &self.gamepad {
+            None if !self.xbox_notice.is_empty() => Err(self.xbox_notice.clone()),
+            pad => Ok(pad
+                .as_ref()
+                .map_or_else(Vec::new, |pad| pad.connection_info())),
         };
-        let codex_reported = self.codex_hooks_note().is_none();
+        let codex_reported = codex_reported(self.codex_hooks_note(), self.reports_dir());
         let (sender, probe) = channel();
         std::thread::Builder::new()
-            .spawn(move || drop(sender.send(probed(&problems, &config, xbox, codex_reported))))
+            .spawn(move || drop(sender.send(probed(&problems, &Ok(config), xbox, codex_reported))))
             .map_err(stage(Stage::Process))?;
         match self.wait_probe("What works here", &probe)? {
             Some(found) => found.map(Some).map_err(|_| "its check stopped".into()),
@@ -167,13 +144,56 @@ impl Terminal {
         Ok(())
     }
 }
+type Answer<T> = std::result::Result<T, String>;
+
+/// v9 ticket 175: `vibeconsole what-works`: the page's list as plain text, without a session:
+/// only reads, beside the login service.
+pub fn what_works_command() -> Result<String> {
+    let config = mappings::config_path()
+        .and_then(|path| mappings::read_config(&path))
+        // Its own words can quote what is saved, and this text is made to be pasted.
+        .map_err(|_| "the config can't be read; vibeconsole config check says why".to_owned());
+    let xbox = crate::gamepad::Pad::open()
+        .map(|pad| pad.connection_info())
+        .map_err(|e| e.to_string());
+    let mut run = crate::gamepad::run_program();
+    let other = crate::runtime::other_desktop();
+    let mut problems = crate::runtime::system_problems(&mappings::path_var(), other, &mut run);
+    problems.extend(crate::runtime::older_extension(&mut run));
+    let codex = crate::status::TOOLS
+        .into_iter()
+        .find(|t| t.program == "codex");
+    let hooks = codex.ok_or("no Codex hooks")?.hooks_file();
+    let note = crate::status::codex_hooks_note(hooks, crate::status::state_dir());
+    let codex_reported = codex_reported(note, crate::status::state_dir());
+    let found = probed(&problems, &config, xbox, codex_reported);
+    Ok(plain_text(&crate::version(), &found))
+}
+/// Whether Codex reported since its hooks were written; without the reports' folder, unknown.
+fn codex_reported(note: Option<String>, reports: Result<PathBuf>) -> Answer<bool> {
+    reports.map(|_| note.is_none()).map_err(|e| e.to_string())
+}
+fn default_agent(config: &Answer<mappings::Config>) -> Answer<mappings::AgentKind> {
+    config
+        .as_ref()
+        .map(|c| c.look.default_agent)
+        .map_err(Clone::clone)
+}
+/// The controllers by name, or why there is none.
+fn xbox_found(pads: Answer<Vec<ControllerConnection>>) -> Answer<String> {
+    let names = pads?.into_iter().map(|pad| pad.name).collect::<Vec<_>>();
+    match names.is_empty() {
+        true => Err("none is connected".into()),
+        false => Ok(format!("connected ({})", names.join(", "))),
+    }
+}
 /// The features as this system answers; only reads.
 #[cfg(not(test))]
 fn probed(
     problems: &[Problem],
-    config: &mappings::Config,
-    xbox: std::result::Result<String, String>,
-    codex_reported: bool,
+    config: &Answer<mappings::Config>,
+    xbox: Answer<Vec<ControllerConnection>>,
+    codex_reported: Answer<bool>,
 ) -> Vec<Feature> {
     let mut run = crate::gamepad::run_program();
     let hosts = |name: &str| match name {
@@ -193,7 +213,10 @@ fn probed(
         has: &has,
         bus_names: crate::actions::bus_names(&mut *run).map_err(|e| e.to_string()),
         opens: &|app| crate::actions::opens_links(app.word(), &|| false),
-        dictation: crate::runtime::dictation_state(config),
+        dictation: match config {
+            Ok(config) => crate::runtime::dictation_state(config),
+            Err(e) => State::Unavailable(format!("which app is picked is unknown: {e}")),
+        },
         lock: label(
             screen_lock::screen_lock_line(
                 &screen_lock::screen_lock_now(),
@@ -210,9 +233,9 @@ fn probed(
         t3_keys: crate::actions::t3_key_file().is_ok_and(|file| file.is_file()),
         playwright: crate::actions::playwright_dir()
             .is_ok_and(|dir| dir.join("node_modules/.bin/playwright").is_file()),
-        agent: config.look.default_agent,
+        agent: default_agent(config),
         codex_reported,
-        devices: crate::runtime::devices_found(xbox),
+        devices: crate::runtime::devices_found(xbox_found(xbox)),
         hooks: crate::status::TOOLS.map(|tool| {
             label(
                 tool.hooks_status(),
@@ -225,13 +248,14 @@ fn probed(
 #[cfg(test)]
 fn probed(
     problems: &[Problem],
-    config: &mappings::Config,
-    xbox: std::result::Result<String, String>,
-    codex_reported: bool,
+    config: &Answer<mappings::Config>,
+    xbox: Answer<Vec<ControllerConnection>>,
+    codex_reported: Answer<bool>,
 ) -> Vec<Feature> {
-    let mut here = tests::session("GNOME", problems, config.look.default_agent);
+    let mut here = tests::session("GNOME", problems, Default::default());
+    here.agent = default_agent(config);
     here.codex_reported = codex_reported;
-    here.devices = vec![("Xbox controller".into(), xbox)];
+    here.devices = vec![("Xbox controller".into(), xbox_found(xbox))];
     features(&here)
 }
 #[cfg(test)]
