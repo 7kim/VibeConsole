@@ -141,20 +141,41 @@ pub fn read_claude(dir: &Path, id: &str) -> Option<(Numbers, std::time::SystemTi
     Some((numbers, at))
 }
 
-/// v9 ticket 60: the day folders a Codex session's file can be in, from the start time its ID
-/// holds (a UUIDv7 begins with 48 bits of Unix milliseconds). Codex files by local day, so the
-/// UTC day and the ones either side. None for an ID of another form.
-fn start_days(id: &str) -> Option<[String; 3]> {
+/// When a Codex session began, from its ID (a UUIDv7 begins with 48 bits of Unix milliseconds).
+/// None for an ID of another form.
+pub(crate) fn start_time(id: &str) -> Option<std::time::SystemTime> {
     let hex = id.replace('-', "");
     if hex.len() != 32 || hex.as_bytes()[12] != b'7' {
         return None;
     }
-    let ms = i64::from_str_radix(&hex[..12], 16).ok()?;
-    let day = ms / (24 * 3600 * 1000);
+    let ms = u64::from_str_radix(&hex[..12], 16).ok()?;
+    std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms))
+}
+
+/// v9 ticket 60: the day folders a Codex session's file can be in, from the start time in its ID.
+/// Codex files by local day, so the UTC day and the ones either side.
+fn start_days(id: &str) -> Option<[String; 3]> {
+    let began = start_time(id)?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let day = (began.as_secs() / (24 * 3600)) as i64;
     Some([day, day - 1, day + 1].map(|day| {
         let (y, m, d) = crate::usage::civil(day);
         format!("{y:04}/{m:02}/{d:02}")
     }))
+}
+
+/// What is in `dir`, last name first; nothing when it can't be read.
+pub(crate) fn newest_first(dir: &Path) -> Vec<PathBuf> {
+    let mut entries = (std::fs::read_dir(dir).into_iter().flatten().flatten())
+        .map(|e| e.path())
+        .collect::<Vec<_>>();
+    entries.sort_by(|a, b| b.cmp(a));
+    entries
+}
+/// Codex's day folders under `sessions`, newest first, each listed only when it is reached.
+pub(crate) fn codex_days(sessions: &Path) -> impl Iterator<Item = PathBuf> {
+    (newest_first(sessions).into_iter())
+        .flat_map(|year| newest_first(&year))
+        .flat_map(|month| newest_first(&month))
 }
 
 /// v9 ticket 03: Codex's session file for session `id` under `sessions`
@@ -165,22 +186,11 @@ pub fn codex_file(sessions: &Path, id: &str) -> Option<PathBuf> {
         return None;
     }
     let end = format!("-{id}.jsonl");
-    let sorted = |dir: &Path| {
-        let mut entries = (std::fs::read_dir(dir).ok()?.flatten())
-            .map(|e| e.path())
-            .collect::<Vec<_>>();
-        entries.sort_by(|a, b| b.cmp(a));
-        Some(entries)
-    };
     let started = (start_days(id).into_iter().flatten()).map(|day| sessions.join(day));
     // Review: else only the newest 31 day folders (a rollout is filed under its start day).
     // ponytail: an ID with no start time in it shows no numbers past those 31.
-    let newest = (sorted(sessions)?.into_iter())
-        .flat_map(|year| sorted(&year).unwrap_or_default())
-        .flat_map(|month| sorted(&month).unwrap_or_default())
-        .take(31);
-    for day in started.chain(newest) {
-        let found = (sorted(&day).unwrap_or_default().into_iter()).find(|file| {
+    for day in started.chain(codex_days(sessions).take(31)) {
+        let found = (newest_first(&day).into_iter()).find(|file| {
             (file.file_name().and_then(|n| n.to_str()))
                 .is_some_and(|n| n.starts_with("rollout-") && n.ends_with(&end))
         });

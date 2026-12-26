@@ -1072,23 +1072,27 @@ pub fn wait_text(wait: Option<Duration>, short: bool) -> String {
     };
     format!(" {n}{unit}")
 }
+/// `folder` with the home folder as `~`.
+pub fn tilde(folder: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(home)
+            if !home.is_empty()
+                && folder
+                    .strip_prefix(&home)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) =>
+        {
+            format!("~{}", &folder[home.len()..])
+        }
+        _ => folder.to_owned(),
+    }
+}
 impl AgentRow {
     /// The folder with the home folder as `~`, or `—` (a herdr agent without one).
     pub fn place(&self) -> String {
         let Some(folder) = self.folder.as_ref().or(self.workspace.as_ref()) else {
             return "—".into();
         };
-        match std::env::var("HOME") {
-            Ok(home)
-                if !home.is_empty()
-                    && folder
-                        .strip_prefix(&home)
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) =>
-            {
-                format!("~{}", &folder[home.len()..])
-            }
-            _ => folder.clone(),
-        }
+        tilde(folder)
     }
     pub fn place_suffix(&self) -> &'static str {
         if self.folder.is_none() && self.workspace.is_some() {

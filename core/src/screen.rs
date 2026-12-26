@@ -376,7 +376,7 @@ pub fn pane_width(columns: usize) -> usize {
     columns.saturating_sub(5)
 }
 
-fn width_of(text: &str) -> usize {
+pub fn width_of(text: &str) -> usize {
     cells(text).iter().map(|(_, width)| width).sum()
 }
 

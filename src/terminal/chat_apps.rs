@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::actions::{Action, ChatApp};
-use vibeconsole_core::chat_apps::pasted_chat;
+use vibeconsole_core::chat_apps::{CodexChat, codex_chats, pasted_chat};
+use vibeconsole_core::session::agents::{age_text, folder_name, tilde};
 
 const PROJECT_FOLDER: &str = "${PROJECT_DIR}";
 const ROWS: [&str; 3] = [
@@ -53,14 +54,85 @@ pub(super) fn action(
         None => Ok(None),
     }
 }
+/// Codex's own folder on this computer; tests have theirs in their home folder.
+fn codex_home(_ui: &impl Ui) -> Option<PathBuf> {
+    #[cfg(test)]
+    return Some(_ui.lookup_env().1?.join(".codex"));
+    #[cfg(not(test))]
+    Some(crate::status::TOOLS[1].hooks_file().ok()?.parent()?.into())
+}
+/// v9 ticket 170: a chat saved on this computer, picked by its name; the last row pastes one.
 fn chat(ui: &mut impl Ui, saved: Option<&Action>) -> Result<Option<Action>> {
-    let mut text = match saved {
-        Some(Action::CodexChat(id)) => id.clone(),
-        _ => String::new(),
+    let saved = match saved {
+        Some(Action::CodexChat(id)) => Some(id.as_str()),
+        _ => None,
     };
-    let title =
-        "Paste the chat's link (open the chat in the Codex app; Ctrl+Alt+L copies it) or its ID";
-    while let Some(entered) = text_entry(ui, title, &text)? {
+    let Some(home) = codex_home(ui) else {
+        return paste(ui, "No chats to list: no home folder.\n", saved);
+    };
+    let chats = codex_chats(&home, 30);
+    if chats.is_empty() {
+        let why = match std::fs::read_dir(home.join("sessions")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => format!("can't be read: {e}"),
+            _ if home.is_dir() => "has none".into(),
+            _ => "isn't there".into(),
+        };
+        let why = format!(
+            "No chats to list: Codex's folder {} {why}.\n",
+            home.display()
+        );
+        return paste(ui, &why, saved);
+    }
+    let at = saved.map(|id| {
+        let listed = (chats.iter()).position(|chat| chat.id.eq_ignore_ascii_case(id));
+        listed.unwrap_or(chats.len())
+    });
+    let mut rows = Vec::new();
+    for (row, chat) in chats.iter().enumerate() {
+        // A row starts with its cursor; the saved one ends with its mark.
+        let mark = if at == Some(row) { 13 } else { 0 };
+        rows.push(chat_row(chat, ui.width().saturating_sub(7 + mark)));
+    }
+    rows.push("Paste a chat's link or ID".into());
+    let title = "Which chat? These are the Codex chats saved on this computer, newest first; the Codex app may not have them all.";
+    // Not remembered: a chat's name stays on this page.
+    match pick(ui, title, &mark_saved(rows, at), at.unwrap_or(0), false)? {
+        Some(row) if row < chats.len() => Ok(Some(Action::CodexChat(chats[row].id.clone()))),
+        Some(_) => paste(ui, "", saved),
+        None => Ok(None),
+    }
+}
+/// `Its name · ~/its/folder · 3 h ago`, the name cut first so the rest stays readable.
+fn chat_row(chat: &CodexChat, width: usize) -> String {
+    let cut = |text: &str, width| crate::screen::fit(text, width).trim_end().to_owned();
+    let folder = chat.folder.as_deref().map(tilde);
+    let name = chat.name.clone().unwrap_or_else(|| {
+        let began = chat.started.duration_since(std::time::UNIX_EPOCH);
+        let time = local(began.map_or(0, |t| t.as_secs())).map_or(String::new(), |t| {
+            let (y, m, d) = (t.year, t.month, t.day);
+            format!(", {y}-{m:02}-{d:02} {:02}:{:02}", t.hour, t.minute)
+        });
+        format!(
+            "{}{time}",
+            folder_name(folder.as_deref().unwrap_or("No name"))
+        )
+    });
+    let age = chat.started.elapsed().unwrap_or_default();
+    let ago = match age.as_secs() / (24 * 3600) {
+        0 | 1 => age_text(age),
+        days => format!("{days} days ago"),
+    };
+    let folder = cut(folder.as_deref().unwrap_or("folder unknown"), width / 2);
+    let rest = format!(" · {folder} · {ago}");
+    let room = width.saturating_sub(crate::screen::width_of(&rest)).max(8);
+    cut(&name, room) + &rest
+}
+fn paste(ui: &mut impl Ui, why: &str, saved: Option<&str>) -> Result<Option<Action>> {
+    let mut text = saved.unwrap_or_default().to_owned();
+    let title = format!(
+        "{why}Paste the chat's link (open the chat in the Codex app; Ctrl+Alt+L copies it) or its ID"
+    );
+    while let Some(entered) = text_entry(ui, &title, &text)? {
         match pasted_chat(&entered) {
             Ok(id) => return Ok(Some(Action::CodexChat(id))),
             Err(error) => not_saved(ui, &stage(Stage::Validation)(error))?,
