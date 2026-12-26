@@ -3396,7 +3396,7 @@ impl Terminal {
                     None => Err("Value knob: refused: no home folder is known".into()),
                 };
                 if let Err(error) = allowed {
-                    self.error = format!("Value not written to {path}: {error}");
+                    self.error = format!("Value not written to {path}: validation: {error}");
                 } else if let Err(error) = crate::actions::write_atomic(Path::new(&path), &text) {
                     let error = stage(Stage::FileIo)(error);
                     self.error = format!("Value not written to {path}: {error}");
@@ -5456,6 +5456,7 @@ impl Terminal {
             self.take_saved_mappings()
                 .map_err(stage(Stage::KeyboardOutput))
         });
+        self.drop_queued_input();
         let names = moves.iter().map(|(_, n, _)| n.as_str()).collect::<Vec<_>>();
         let moved = format!(
             "moved to Prompts › Done as {}, {cleared} assignment(s) cleared",
@@ -6280,22 +6281,7 @@ impl Terminal {
                     continue;
                 }
             }
-            // wispr-flow ticket 11: the keyboard still has the Dictation app's keys from before
-            // another process changed it. A transition: this press drives neither app, the
-            // next one the app selected now.
-            if let Event::Press(pad) = &event
-                && self.output.is_some()
-                && self.modes.wanted_run()
-                && !self.modes.suspended()
-                && (self.fired(*pad)?)
-                    .is_some_and(|m| m.action == crate::actions::Action::HoldToTalk)
-                && self.talk_keys_stale(*pad)
-            {
-                self.reload_keyboard()?;
-                self.notice = format!(
-                    "{}: Hold to talk: the Dictation app changed; press again",
-                    self.name(*pad)
-                );
+            if self.stale_hold_to_talk(&event)? {
                 continue;
             }
             // v7.9 ticket 33: Hold to talk with no shortcut recorded or Flow not running is

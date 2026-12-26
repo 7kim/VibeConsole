@@ -4,7 +4,8 @@
 //! paused stay on [`Modes`]: a pause inside Configure leaves its menu open.
 
 use super::{
-    Key, ModeCause, Page, PauseCause, Released, RunMode, Screen, Terminal, configure, mappings,
+    Event, Key, ModeCause, Page, PauseCause, Released, RunMode, Screen, Terminal, configure,
+    mappings,
 };
 use crate::{Result, mappings::Mapping, runtime::MODE_LINE};
 use std::path::Path;
@@ -69,6 +70,36 @@ impl Terminal {
             self.capture = Some(Vec::new());
         }
         Ok(self.key()? != Some(Key::Escape))
+    }
+    /// wispr-flow ticket 11: the keyboard still has the Dictation app's keys from before
+    /// another process changed it. A transition: this press drives neither app, the next
+    /// one the app selected now. Queued MIDI behind that press is dropped too.
+    pub(super) fn stale_hold_to_talk(&mut self, event: &Event) -> Result<bool> {
+        let Event::Press(pad) = event else {
+            return Ok(false);
+        };
+        if self.output.is_none()
+            || !self.modes.wanted_run()
+            || self.modes.suspended()
+            || !(self.fired(*pad)?).is_some_and(|m| m.action == crate::actions::Action::HoldToTalk)
+            || !self.talk_keys_stale(*pad)
+        {
+            return Ok(false);
+        }
+        self.reload_keyboard()?;
+        self.drop_queued_input();
+        self.notice = format!(
+            "{}: Hold to talk: the Dictation app changed; press again",
+            self.name(*pad)
+        );
+        Ok(true)
+    }
+    /// Queued MIDI and unread Xbox presses are dropped: nothing queued before this fires.
+    pub(super) fn drop_queued_input(&mut self) {
+        self.drain_midi();
+        if let Some(pad) = &mut self.gamepad {
+            pad.drop_queued();
+        }
     }
     /// Queued MIDI is read and dropped: held pads stay tracked, nothing fires or replays.
     pub(super) fn drain_midi(&mut self) {

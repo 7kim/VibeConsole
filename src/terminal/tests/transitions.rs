@@ -1,4 +1,5 @@
-//! Hunt B1–B7: transitions drop queued input, observe releases, and name a failed value write.
+//! Hunt B1–B7 and C1–C4: transitions drop queued input, observe releases, and name a failed
+//! or refused value write.
 
 use super::*;
 use crate::feedback::ProgramObservation::Detected;
@@ -223,6 +224,183 @@ fn a_failed_value_knob_write_names_its_stage() {
     assert!(
         ui.error.contains("Value not written"),
         "still names the value write: {}",
+        ui.error
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+const TALK_ON: [u8; 3] = [0x99, 36, 60];
+const TALK_OFF: [u8; 3] = [0x89, 36, 0];
+
+/// C1: Typing a saved password must drop an unread Xbox press, so it never fires after.
+#[test]
+fn typing_a_password_drops_an_unread_xbox_press() {
+    let (dir, mut ui, _clock) = password_session("c1-password-xbox");
+    press_login(&mut ui);
+    xbox_taps(&mut ui, &[0, 1, 2, 3, 0, 1]);
+    until_notice(&mut ui, "Saved password login: typed");
+    let enters = |ui: &Terminal| downs(ui, K::KEY_ENTER);
+    let typed = enters(&ui);
+    let (lb, rb, a) = (Control::button(4), Control::button(5), Control::button(0));
+    // One tick starts the password; later ticks wait for the store, with A unread on the
+    // tick that types.
+    ui.gamepad.as_mut().unwrap().stand_in_button(lb, true);
+    ui.tick().unwrap();
+    ui.gamepad.as_mut().unwrap().stand_in_button(rb, true);
+    ui.tick().unwrap();
+    assert!(ui.passwords.asking(), "the password press starts typing");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the password never typed: asking={} notice={}",
+            ui.passwords.asking(),
+            ui.notice
+        );
+        // Wait without ticking so the store can finish, then queue A on the typing tick.
+        std::thread::sleep(Duration::from_millis(20));
+        let f6 = downs(&ui, K::KEY_F6);
+        ui.gamepad.as_mut().unwrap().stand_in_button(a, true);
+        ui.tick().unwrap();
+        if enters(&ui) > typed {
+            assert_eq!(
+                downs(&ui, K::KEY_F6),
+                f6,
+                "the unread Xbox press never fires after the password: {:?}",
+                keys(&ui)
+            );
+            break;
+        }
+        ui.gamepad.as_mut().unwrap().stand_in_button(a, false);
+        ui.tick().unwrap();
+    }
+    ui.gamepad.as_mut().unwrap().stand_in_button(a, false);
+    ui.gamepad.as_mut().unwrap().stand_in_button(rb, false);
+    ui.gamepad.as_mut().unwrap().stand_in_button(lb, false);
+    ui.tick().unwrap();
+    let f6 = downs(&ui, K::KEY_F6);
+    xbox(&mut ui, a, true);
+    assert_eq!(downs(&ui, K::KEY_F6), f6 + 1, "the next press fires");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// C2: A stale Hold to talk must drain MIDI queued behind that press.
+#[test]
+fn a_stale_hold_to_talk_drops_a_queued_pad_press() {
+    let (dir, mut ui, _ran, pads) = configure_session("c2-talk-stale");
+    ui.modes.verify_context(true);
+    let path = ui.path.clone();
+    let mut config = mappings::load_config(&path).unwrap();
+    config.mappings.retain(|m| m.control != pads[0]);
+    config.mappings.push(
+        Mapping::new_action(
+            pads[0],
+            mappings::Input::Pad,
+            crate::actions::Action::HoldToTalk,
+        )
+        .unwrap(),
+    );
+    config.flow_shortcut = vec!["Ctrl".into(), "Shift".into()];
+    mappings::save_config(&path, &config).unwrap();
+    ui.dictation.fake_running(|| Ok(true));
+    ui.run_mappings = ui.context_mappings(&config.mappings);
+    ui.reload_keyboard().unwrap();
+    config.flow_shortcut.clear();
+    mappings::save_config(&path, &config).unwrap();
+    let (input, midi) = midi::Input::fake();
+    ui.input = Some(input);
+    midi.send(TALK_ON);
+    midi.send(DOWN_ON);
+    ui.tick().unwrap();
+    assert!(ui.notice.contains("Dictation app changed"), "{}", ui.notice);
+    assert_eq!(
+        downs(&ui, K::KEY_DOWN),
+        0,
+        "the press queued behind stale Hold to talk never fires: {:?}",
+        keys(&ui)
+    );
+    midi.send(TALK_OFF);
+    midi.send(DOWN_OFF);
+    midi.send(DOWN_ON);
+    ui.tick().unwrap();
+    assert_eq!(downs(&ui, K::KEY_DOWN), 1, "the next press fires");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// C3: Using up a single-use prompt must drop a pad press queued before the reload.
+#[test]
+fn using_up_a_single_use_prompt_drops_a_queued_pad_press() {
+    use crate::actions::Target;
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "vibeconsole-c3-use-up-{}-{next}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("prompts")).unwrap();
+    std::fs::create_dir_all(dir.join("run")).unwrap();
+    std::fs::write(dir.join("prompts/once"), "Once.\n").unwrap();
+    let path = dir.join("mappings.tsv");
+    let down = Control::from_note(10, 37).unwrap();
+    let config = mappings::Config {
+        agents: vec![mappings::Agent::new("claude", "claude", "claude").unwrap()],
+        mappings: vec![Mapping::new(down, "Down", "tap").unwrap()],
+        single_use: vec!["once".into()],
+        ..mappings::Config::default()
+    };
+    mappings::save_config(&path, &config).unwrap();
+    let mut ui = Terminal::open_mode(&path, true).unwrap();
+    ui.lookup_home = Some(dir.clone());
+    ui.modes.verify_context(true);
+    ui.modes.want_run();
+    ui.modes.fire();
+    ui.run_mappings = ui.context_mappings(&config.mappings);
+    ui.output = Some(crate::keyboard::Output::recording(&[]).unwrap());
+    ui.reload_keyboard().unwrap();
+    let (input, midi) = midi::Input::fake();
+    ui.input = Some(input);
+    midi.send(DOWN_ON);
+    ui.use_up(&[("once", &Target::Agent("claude".into()))])
+        .unwrap();
+    ui.tick().unwrap();
+    assert_eq!(
+        downs(&ui, K::KEY_DOWN),
+        0,
+        "the press queued before the single-use reload never fires: {:?}",
+        keys(&ui)
+    );
+    midi.send(DOWN_OFF);
+    midi.send(DOWN_ON);
+    ui.tick().unwrap();
+    assert_eq!(downs(&ui, K::KEY_DOWN), 1, "the next press fires");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// C4: A refused value-knob path names its stage.
+#[test]
+fn a_refused_value_knob_path_names_its_stage() {
+    let (dir, mut ui, _ran, _) = configure_session("c4-value-refuse");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    ui.lookup_home = Some(home);
+    ui.dialed(crate::motion::Dialed::Write(
+        "/etc/passwd".into(),
+        "0.42\n".into(),
+    ));
+    assert!(
+        ui.error.contains("validation"),
+        "shown error names its stage: {}",
+        ui.error
+    );
+    assert!(
+        ui.error.contains("Value not written"),
+        "still names the value write: {}",
+        ui.error
+    );
+    assert!(
+        ui.error.contains("outside your home folder"),
+        "still names the refuse: {}",
         ui.error
     );
     std::fs::remove_dir_all(dir).unwrap();
