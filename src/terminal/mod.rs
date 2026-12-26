@@ -5113,15 +5113,30 @@ impl Terminal {
         mappings::overlay(all, profile, self.context)
     }
     /// The keyboard takes a new mapping set (layer or profile change): a transition. Held
-    /// keys are released, held pads and buttons wait for a fresh press.
+    /// keys are released, held pads and buttons wait for a fresh press. Queued MIDI never
+    /// fires. Unread Xbox presses wait for a fresh press, except a layer change, which
+    /// keeps them so a quick LB+A still fires A (v9 ticket 128).
     fn reload_keyboard(&mut self) -> Result<()> {
+        self.reload_mapping_set(true)
+    }
+    /// A layer change: queued MIDI is dropped, unread Xbox presses stay.
+    fn reload_keyboard_for_layer(&mut self) -> Result<()> {
+        self.reload_mapping_set(false)
+    }
+    fn reload_mapping_set(&mut self, drop_xbox: bool) -> Result<()> {
         self.layer_tap_press = None;
         self.button_combos.cancel_at(self.clock.now());
         self.discard_keys();
         self.refuse_control_socket("session is transitioning");
         self.refresh_xbox_status();
+        // Nothing queued before this mapping set fires, including a press that arrived
+        // after Release all (Answer mode's window switch, say).
+        self.drain_midi();
         if let Some(pad) = &mut self.gamepad {
-            pad.cancel_pulls_and_gestures();
+            match drop_xbox {
+                true => pad.drop_queued(),
+                false => pad.cancel_pulls_and_gestures(),
+            }
         }
         let all = self.with_gamepad(&self.run_mappings)?;
         // Unverified, `all` holds the Xbox layout only (ticket 40), so it may run.
@@ -6398,7 +6413,7 @@ impl Terminal {
         self.release(false)?;
         self.answer = None; // v7.9 ticket 36: a layer change leaves answer mode
         self.layer = layer;
-        self.reload_keyboard()?;
+        self.reload_keyboard_for_layer()?;
         self.refresh_xbox_status(); // v9 ticket 05: its rows at once, checking until sampled
         if self.passwords.asking() {
             return Ok(()); // v9 ticket 01: "enter your PIN" stays when its layer is let go
@@ -10873,7 +10888,9 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 }
                 // v7.7 ticket 162: Claude Code's status line reports context and tokens.
                 let line = crate::status::install_statusline(&tool.hooks_file()?, &saved)
-                    .unwrap_or_else(|e| format!("Status line not changed: {e}"));
+                    .unwrap_or_else(|e| {
+                        format!("Status line not changed: {}", stage(Stage::FileIo)(e))
+                    });
                 Ok(format!("{note}\n{line}"))
             }) {
                 Ok(note) => {

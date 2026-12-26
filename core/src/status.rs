@@ -3078,28 +3078,32 @@ pub fn is_statusline(command: &str) -> bool {
 /// backup. A status line command the user already had is kept in `saved` and the wrapper
 /// runs it and prints its output, so their status line stays as it was.
 pub fn install_statusline(settings: &Path, saved: &Path) -> Result<String> {
+    let refused = |e: String| format!("{} not changed: {e}", settings.display());
     let text = match std::fs::read_to_string(settings) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            return Err(crate::staged(crate::Stage::FileIo)(refused(e.to_string())));
+        }
     };
     let mut json: serde_json::Value = match &text {
-        Some(text) => serde_json::from_str(text)
-            .map_err(|e| format!("{} not changed: not valid JSON: {e}", settings.display()))?,
+        Some(text) => serde_json::from_str(text).map_err(|e| {
+            crate::staged(crate::Stage::Validation)(refused(format!("not valid JSON: {e}")))
+        })?,
         None => serde_json::json!({}),
     };
     let current = json["statusLine"]["command"].as_str().map(str::to_owned);
     if current.as_deref().is_some_and(is_statusline) {
         return Ok("Status line: already installed".into());
     }
-    let object = json
-        .as_object_mut()
-        .ok_or_else(|| format!("{} not changed: not a JSON object", settings.display()))?;
+    let object = json.as_object_mut().ok_or_else(|| {
+        crate::staged(crate::Stage::Validation)(refused("not a JSON object".into()))
+    })?;
     if let Some(theirs) = &current {
         if let Some(folder) = saved.parent() {
-            std::fs::create_dir_all(folder)?;
+            std::fs::create_dir_all(folder).map_err(crate::staged(crate::Stage::FileIo))?;
         }
-        std::fs::write(saved, theirs)?;
+        std::fs::write(saved, theirs).map_err(crate::staged(crate::Stage::FileIo))?;
     }
     let mut line = object
         .get("statusLine")
@@ -3109,10 +3113,9 @@ pub fn install_statusline(settings: &Path, saved: &Path) -> Result<String> {
     line.insert("command".into(), STATUSLINE.into());
     object.insert("statusLine".into(), serde_json::Value::Object(line));
     let mut note = "Status line: installed".to_string();
-    note.push_str(&replace(
-        settings,
-        &(serde_json::to_string_pretty(&json)? + "\n"),
-    )?);
+    let text =
+        serde_json::to_string_pretty(&json).map_err(crate::staged(crate::Stage::Validation))?;
+    note.push_str(&replace(settings, &(text + "\n")).map_err(crate::staged(crate::Stage::FileIo))?);
     if current.is_some() {
         note.push_str("; your own status line still shows (VibeConsole runs it)");
     }
@@ -3243,21 +3246,24 @@ fn remove_in(path: &Path, tool: Tool, saved: &Path) -> Result<String> {
 }
 
 fn install_in(path: &Path, tool: Tool) -> Result<String> {
+    let refused = |e: String| format!("{} not changed: {e}", path.display());
     let text = match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            return Err(crate::staged(crate::Stage::FileIo)(refused(e.to_string())));
+        }
     };
     let merged = match tool.install {
         Install::Json => merge(text.as_deref(), tool)
-            .map_err(|e| format!("{} not changed: {e}", path.display()))?,
+            .map_err(|e| crate::staged(crate::Stage::Validation)(refused(e.to_string())))?,
         // Its own file: anything but VibeConsole's exact text is replaced, after the backup.
         Install::File(want) => (text.as_deref() != Some(want)).then(|| want.to_owned()),
     };
     let Some(merged) = merged else {
         return Ok(format!("Already installed in {}", path.display()));
     };
-    let backup = replace(path, &merged)?;
+    let backup = replace(path, &merged).map_err(crate::staged(crate::Stage::FileIo))?;
     Ok(format!(
         "Installed in {}{backup}. Restart running agents to load them.",
         path.display()
@@ -4315,6 +4321,86 @@ mod tests {
         let error = remove_in(&path, TOOLS[1], &saved).unwrap_err().to_string();
         assert!(error.starts_with("file I/O: "), "{error}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// E2: a hook Install that cannot read or write the file names file I/O; invalid JSON
+    /// stays validation.
+    #[test]
+    fn a_failed_hook_install_names_its_stage() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibeconsole-hook-install-stage-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Claude Code: the settings path is a directory, so the read fails.
+        let json = dir.join("settings.json");
+        std::fs::create_dir(&json).unwrap();
+        let error = install_in(&json, TOOLS[0]).unwrap_err().to_string();
+        assert!(error.starts_with("file I/O: "), "{error}");
+        assert!(error.contains("not changed: "), "{error}");
+        // Oh My Pi: the extension path is a directory, so the read fails.
+        let omp = *TOOLS.iter().find(|t| t.program == "omp").unwrap();
+        let file = dir.join(omp.file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let error = install_in(&file, omp).unwrap_err().to_string();
+        assert!(error.starts_with("file I/O: "), "{error}");
+        // Invalid JSON stays validation and changes nothing.
+        let path = dir.join("hooks.json");
+        std::fs::write(&path, "{not json").unwrap();
+        let error = install_in(&path, TOOLS[1]).unwrap_err().to_string();
+        assert!(error.starts_with("validation: "), "{error}");
+        assert!(error.contains("not changed: "), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
+        // A blocked save is still a staged file error and changes nothing.
+        std::fs::write(&path, "{}").unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let blocked = dir.join("hooks.json.vibeconsole-tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        let error = install_in(&path, TOOLS[1]).unwrap_err().to_string();
+        assert!(error.starts_with("file I/O: "), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// E3: a failed Claude status-line write names its stage.
+    #[test]
+    fn a_failed_status_line_install_names_its_stage() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibeconsole-statusline-stage-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.json");
+        let saved = dir.join("statusline-command");
+        std::fs::write(
+            &settings,
+            r#"{"statusLine":{"type":"command","command":"~/my-line.sh"}}"#,
+        )
+        .unwrap();
+        // Keeping their own line fails: the saved path is a directory.
+        std::fs::create_dir(&saved).unwrap();
+        let error = install_statusline(&settings, &saved)
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("file I/O: "), "{error}");
+        std::fs::remove_dir(&saved).unwrap();
+        // The settings path is a directory, so the read fails.
+        let blocked = dir.join("blocked.json");
+        std::fs::create_dir(&blocked).unwrap();
+        let error = install_statusline(&blocked, &saved)
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("file I/O: "), "{error}");
+        // Invalid JSON is refused and names validation.
+        std::fs::write(&settings, "{not json").unwrap();
+        let error = install_statusline(&settings, &saved)
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("validation: "), "{error}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

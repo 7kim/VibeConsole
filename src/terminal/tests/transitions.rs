@@ -406,6 +406,71 @@ fn a_refused_value_knob_path_names_its_stage() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// E1: A keyboard reload is a mapping-set transition, so a pad press queued before it
+/// never fires. A press queued after Release all (as Answer mode's window switch can)
+/// is dropped too.
+#[test]
+fn a_reload_drops_a_queued_pad_press() {
+    let (dir, mut ui, _ran, _) = configure_session("e1-reload-queued");
+    ui.modes.verify_context(true);
+    let (input, midi) = midi::Input::fake();
+    ui.input = Some(input);
+    midi.send(DOWN_ON);
+    ui.reload_keyboard().unwrap();
+    ui.tick().unwrap();
+    assert_eq!(
+        downs(&ui, K::KEY_DOWN),
+        0,
+        "the press queued before the reload never fires: {:?}",
+        keys(&ui)
+    );
+    midi.send(DOWN_OFF);
+    midi.send(DOWN_ON);
+    ui.tick().unwrap();
+    assert_eq!(downs(&ui, K::KEY_DOWN), 1, "the next press fires");
+    ui.release_all(ModeCause::ReleaseAll).unwrap();
+    midi.send(DOWN_OFF);
+    midi.send(DOWN_ON);
+    ui.reload_keyboard().unwrap();
+    ui.tick().unwrap();
+    assert_eq!(
+        downs(&ui, K::KEY_DOWN),
+        1,
+        "a press queued after Release all and before the reload never fires: {:?}",
+        keys(&ui)
+    );
+    midi.send(DOWN_OFF);
+    midi.send(DOWN_ON);
+    ui.tick().unwrap();
+    assert_eq!(downs(&ui, K::KEY_DOWN), 2, "the next press fires");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// E1: An unread Xbox press queued before a reload never fires.
+#[test]
+fn a_reload_drops_an_unread_xbox_press() {
+    let (dir, mut ui, _ran, _) = configure_session("e1-reload-xbox");
+    let a = Control::button(0);
+    map_xbox(&mut ui, a, "F5", "tap");
+    ui.modes.verify_context(true);
+    let clock = stop_clock(&mut ui);
+    clock.advance(Duration::from_millis(1));
+    ui.gamepad.as_mut().unwrap().stand_in_button(a, true);
+    ui.reload_keyboard().unwrap();
+    ui.tick().unwrap();
+    assert_eq!(
+        downs(&ui, K::KEY_F5),
+        0,
+        "the unread Xbox press never fires: {:?}",
+        keys(&ui)
+    );
+    clock.advance(Duration::from_millis(1));
+    xbox(&mut ui, a, false);
+    xbox(&mut ui, a, true);
+    assert_eq!(downs(&ui, K::KEY_F5), 1, "the next press fires");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// v9 ticket 128: LB and a button read in one go: the button fires on LB's layer.
 #[test]
 fn a_quick_layer_chord_read_in_one_go_still_fires() {
