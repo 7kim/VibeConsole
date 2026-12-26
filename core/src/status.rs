@@ -2632,7 +2632,7 @@ impl Tool {
     pub fn install_words(self) -> (&'static str, &'static str) {
         match self.install {
             Install::Json => (
-                "Install merges only the missing entries (replacing VibeConsole's old agent-status ones), after a backup; `vibeconsole` must be on PATH.",
+                "Install merges only the missing entries (replacing VibeConsole's old agent-status ones), after a backup; `vibeconsole` must be on PATH. Remove takes only VibeConsole's entries out again, after a backup, and puts back a status line it had replaced.",
                 "Install (merge, with backup)",
             ),
             Install::File(_) => (
@@ -2660,12 +2660,14 @@ impl Tool {
         };
         Ok(dir.join(self.file))
     }
-    /// v9 ticket 25: whether Remove can take its hooks away: only a file of VibeConsole's own.
+    /// v9 tickets 25 and 174: whether anything of VibeConsole's is there for Remove to take away.
     pub fn removable(self) -> bool {
-        matches!(self.install, Install::File(_))
+        self.hooks_file()
+            .is_ok_and(|path| removable_in(&path, self))
     }
-    pub fn remove_hooks(self) -> Result<String> {
-        remove_in(&self.hooks_file()?, self)
+    /// `saved`: where [`install_statusline`] kept the user's own status line.
+    pub fn remove_hooks(self, saved: &Path) -> Result<String> {
+        remove_in(&self.hooks_file()?, self, saved)
     }
     /// v7.8 ticket 50: Agents' words for its settings file at `path`: hooks installed, not
     /// set up, incomplete (how many missing) or unreadable.
@@ -2771,9 +2773,9 @@ fn outdated(settings: &serde_json::Value, missing: &[&'static str]) -> Vec<&'sta
     missing.iter().copied().filter(|event| old(event)).collect()
 }
 
-/// Drops VibeConsole's old `agent-status -` entries from one event's groups, and a group
-/// left with no hooks by that; everything else stays.
-fn drop_old_hooks(groups: &mut serde_json::Value) {
+/// Drops the entries whose command is `ours` from one event's groups, and a group left with no
+/// hooks by that; everything else stays.
+fn drop_hooks(groups: &mut serde_json::Value, ours: impl Fn(&str) -> bool) {
     let Some(groups) = groups.as_array_mut() else {
         return;
     };
@@ -2782,11 +2784,7 @@ fn drop_old_hooks(groups: &mut serde_json::Value) {
             return true;
         };
         let before = list.len();
-        list.retain(|hook| {
-            !hook["command"]
-                .as_str()
-                .is_some_and(|c| c.starts_with(OLD_HOOK))
-        });
+        list.retain(|hook| !hook["command"].as_str().is_some_and(&ours));
         before == list.len() || !list.is_empty()
     });
 }
@@ -2819,13 +2817,63 @@ fn merge(text: Option<&str>, tool: Tool) -> Result<Option<String>> {
             group["matcher"] = (*matcher).into();
         }
         let groups = hooks.entry(*event).or_insert_with(|| serde_json::json!([]));
-        drop_old_hooks(groups);
+        drop_hooks(groups, |command| command.starts_with(OLD_HOOK));
         groups
             .as_array_mut()
             .ok_or(format!("\"hooks.{event}\" is not a list"))?
             .push(group);
     }
     Ok(Some(serde_json::to_string_pretty(&settings)? + "\n"))
+}
+
+/// v9 ticket 174: `text` without VibeConsole's entries, its other keys in their order, and
+/// whether its status line was one of them; None when it has none. `theirs`: the user's own
+/// status line command, put back in place of VibeConsole's.
+fn without_ours(text: &str, tool: Tool, theirs: Option<&str>) -> Result<Option<(String, bool)>> {
+    let mut settings: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("not valid JSON: {e}"))?;
+    let object = settings.as_object_mut().ok_or("not a JSON object")?;
+    let (mut changed, mut line_ours) = (false, false);
+    if let Some(hooks) = object.get_mut("hooks") {
+        let hooks = hooks
+            .as_object_mut()
+            .ok_or("\"hooks\" is not a JSON object")?;
+        if let Some((event, _)) = hooks.iter().find(|(_, groups)| !groups.is_array()) {
+            return Err(format!("\"hooks.{event}\" is not a list").into());
+        }
+        let ours = hook_command(tool);
+        // An event's list emptied by this goes too; one that was empty stays.
+        hooks.retain(|_, groups| {
+            let before = groups.clone();
+            drop_hooks(groups, |c| c == ours || c.starts_with(OLD_HOOK));
+            let dropped = *groups != before;
+            changed |= dropped;
+            !dropped || groups.as_array().is_some_and(|groups| !groups.is_empty())
+        });
+        if changed && hooks.is_empty() {
+            object.shift_remove("hooks"); // `remove` would move the last key here
+        }
+    }
+    if tool.statusline
+        && let Some(line) = object.get_mut("statusLine")
+        // Alone: a longer command that also runs ours is the user's.
+        && line["command"]
+            .as_str()
+            .is_some_and(|c| is_statusline(c) && c.split_whitespace().count() == 2)
+    {
+        line_ours = true;
+        match theirs {
+            Some(theirs) => line["command"] = theirs.into(),
+            None => {
+                object.shift_remove("statusLine");
+            }
+        }
+    }
+    if !changed && !line_ours {
+        return Ok(None);
+    }
+    let text = serde_json::to_string_pretty(&settings)? + "\n";
+    Ok(Some((text, line_ours)))
 }
 
 /// v7.8 ticket 50: the last hook report from `kind` (`claude`, `codex`): its state, and its
@@ -3026,35 +3074,107 @@ pub fn install_statusline(settings: &Path, saved: &Path) -> Result<String> {
     line.insert("command".into(), STATUSLINE.into());
     object.insert("statusLine".into(), serde_json::Value::Object(line));
     let mut note = "Status line: installed".to_string();
-    if text.is_some() {
-        let backup = backup_of(settings)?;
-        std::fs::copy(settings, &backup)?;
-        note.push_str(&format!("; backup {}", backup.display()));
-    }
+    note.push_str(&replace(
+        settings,
+        &(serde_json::to_string_pretty(&json)? + "\n"),
+    )?);
     if current.is_some() {
         note.push_str("; your own status line still shows (VibeConsole runs it)");
     }
-    if let Some(folder) = settings.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
-    crate::actions::write_atomic(settings, &(serde_json::to_string_pretty(&json)? + "\n"))?;
     Ok(note)
 }
 
-/// `path`'s backup name now. Its last part isn't `.ts` or `.js`, so no agent loads it.
+/// `path`'s backup name now, never one that is there: an Install writes twice in one second.
+/// Its last part isn't `.ts` or `.js`, so no agent loads it.
 fn backup_of(path: &Path) -> Result<PathBuf> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    let name = format!("{}.bak-vibeconsole-{stamp}", path.display());
-    Ok(PathBuf::from(name))
+    let name = |stamp| PathBuf::from(format!("{}.bak-vibeconsole-{stamp}", path.display()));
+    let free = (stamp..).map(name).find(|backup| !backup.exists());
+    Ok(free.ok_or("no free backup name")?)
+}
+
+/// Writes an agent's `path`: a timestamped backup first (the words that name it are returned),
+/// then an atomic replace that keeps the file's permissions. A missing one is created.
+fn replace(path: &Path, text: &str) -> Result<String> {
+    let mut note = String::new();
+    let there = path.exists();
+    if there {
+        let backup = backup_of(path)?;
+        std::fs::copy(path, &backup)?;
+        note = format!("; backup {}", backup.display());
+    } else if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let temporary = PathBuf::from(format!("{}.vibeconsole-tmp", path.display()));
+    let write = || {
+        let mut file = std::fs::File::create(&temporary)?;
+        if there {
+            // Before the text: private settings are never readable by others, not even here.
+            file.set_permissions(std::fs::metadata(path)?.permissions())?;
+        }
+        std::io::Write::write_all(&mut file, text.as_bytes())?;
+        std::fs::rename(&temporary, path)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+    })?;
+    Ok(note)
+}
+
+fn removable_in(path: &Path, tool: Tool) -> bool {
+    match tool.install {
+        Install::File(_) => path.exists(),
+        Install::Json => std::fs::read_to_string(path)
+            .is_ok_and(|text| matches!(without_ours(&text, tool, None), Ok(Some(_)))),
+    }
+}
+
+/// v9 ticket 174: takes VibeConsole's entries out of the agent's own settings and puts the status
+/// line kept in `saved` back; `saved` is deleted only once the settings are saved.
+fn remove_entries(path: &Path, tool: Tool, saved: &Path) -> Result<String> {
+    let refused = |e: String| format!("{} not changed: {e}", path.display());
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(format!("Nothing to remove (no {})", path.display()));
+        }
+        Err(e) => return Err(refused(e.to_string()).into()),
+    };
+    let theirs = match std::fs::read_to_string(saved) {
+        _ if !tool.statusline => None,
+        // Saved by an older install: ours, not theirs.
+        Ok(theirs) => Some(theirs).filter(|theirs| !is_statusline(theirs)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            let what = format!("your own status line in {}: {e}", saved.display());
+            return Err(refused(what).into());
+        }
+    };
+    let left = without_ours(&text, tool, theirs.as_deref()).map_err(|e| refused(e.to_string()))?;
+    let Some((left, line_ours)) = left else {
+        return Ok(format!("Nothing to remove in {}", path.display()));
+    };
+    let mut note = format!("Removed from {}{}", path.display(), replace(path, &left)?);
+    if line_ours {
+        if theirs.is_some() {
+            note.push_str("; your own status line is back");
+        }
+        if let Err(e) = std::fs::remove_file(saved)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            note.push_str(&format!("; {} is still there: {e}", saved.display()));
+        }
+    }
+    Ok(note + ". Restart running agents to unload them.")
 }
 
 /// v9 ticket 25: takes VibeConsole's own extension file away, and the folder made for it. A
 /// copy that isn't exactly VibeConsole's is kept under a backup name.
-fn remove_in(path: &Path, tool: Tool) -> Result<String> {
+fn remove_in(path: &Path, tool: Tool, saved: &Path) -> Result<String> {
     let Install::File(ours) = tool.install else {
-        return Err(format!("{}'s hooks are in its own settings file", tool.name).into());
+        return remove_entries(path, tool, saved);
     };
     let text = match std::fs::read(path) {
         Ok(text) => text,
@@ -3095,23 +3215,11 @@ fn install_in(path: &Path, tool: Tool) -> Result<String> {
     let Some(merged) = merged else {
         return Ok(format!("Already installed in {}", path.display()));
     };
-    let mut note = format!("Installed in {}", path.display());
-    if text.is_some() {
-        let backup = backup_of(path)?;
-        std::fs::copy(path, &backup)?;
-        note.push_str(&format!("; backup {}", backup.display()));
-    } else if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let temporary = PathBuf::from(format!("{}.vibeconsole-tmp", path.display()));
-    std::fs::write(&temporary, merged)?;
-    if text.is_some() {
-        std::fs::set_permissions(&temporary, std::fs::metadata(path)?.permissions())?;
-    }
-    std::fs::rename(&temporary, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temporary);
-    })?;
-    Ok(note + ". Restart running agents to load them.")
+    let backup = replace(path, &merged)?;
+    Ok(format!(
+        "Installed in {}{backup}. Restart running agents to load them.",
+        path.display()
+    ))
 }
 
 fn hooks(tool: Tool) -> String {
@@ -3909,7 +4017,7 @@ mod tests {
 
     /// v9 ticket 25: a tool that loads a file of ours (Pi, OpenCode, Oh My Pi): install and
     /// remove leave every other file in its folder as it was; a changed copy is kept as a
-    /// backup, never deleted. Claude Code's and Codex's settings are never removed from.
+    /// backup, never deleted.
     #[test]
     fn installing_and_removing_an_extension_leaves_the_users_files_alone() {
         let root = std::env::temp_dir().join(format!("vibeconsole-remove-{}", std::process::id()));
@@ -3943,20 +4051,21 @@ mod tests {
                 found
             };
             let before = files();
-            assert!(tool.removable() && !path.exists());
+            assert!(!removable_in(&path, tool) && !path.exists());
             assert!(
-                remove_in(&path, tool)
+                remove_in(&path, tool, &root)
                     .unwrap()
                     .starts_with("Nothing to remove")
             );
             install_in(&path, tool).unwrap();
             assert_eq!(tool.hooks_summary(&path), "hooks installed");
-            let note = remove_in(&path, tool).unwrap();
+            assert!(removable_in(&path, tool));
+            let note = remove_in(&path, tool, &root).unwrap();
             assert!(note.starts_with("Removed "), "{note}");
             assert_eq!(files(), before, "{program}: as if it had never been there");
             install_in(&path, tool).unwrap();
             std::fs::write(&path, "// my own edit\n").unwrap();
-            let note = remove_in(&path, tool).unwrap();
+            let note = remove_in(&path, tool, &root).unwrap();
             assert!(note.contains("kept as "), "{note}");
             assert!(!path.exists());
             let kept = (files().into_iter())
@@ -3969,8 +4078,167 @@ mod tests {
                 "{name}: never loaded"
             );
         }
-        assert!(!TOOLS[0].removable() && !TOOLS[1].removable());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// v9 ticket 174: Claude Code and Codex keep our hooks in their own settings: Install then
+    /// Remove gives the user's file back, key order and permissions included.
+    #[test]
+    fn removing_hooks_gives_the_users_settings_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vibeconsole-unhook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, saved) = (dir.join("settings.json"), dir.join("statusline-command"));
+        let read = || std::fs::read_to_string(&path).unwrap();
+        // Compact text of the parsed file: equal only with the same keys in the same order.
+        let json = |text: &str| {
+            let value: serde_json::Value = serde_json::from_str(text).unwrap();
+            value.to_string()
+        };
+        let backups = || {
+            let names = std::fs::read_dir(&dir).unwrap();
+            names
+                .filter(|e| {
+                    let name = e.as_ref().unwrap().file_name();
+                    name.to_string_lossy().contains(".bak-vibeconsole-")
+                })
+                .count()
+        };
+        let line =
+            r#""statusLine": {"padding": 2, "type": "command", "command": " ~/my-line.sh "}, "#;
+        let theirs = r#""hooks": {"Stop": [{"hooks": [{"type": "command", "command": "notify-send done"}]}], "PreCompact": [], "SessionEnd": [{"matcher": "x", "hooks": []}]}, "#;
+        for tool in [TOOLS[0], TOOLS[1]] {
+            for before in [
+                format!(r#"{{"model": "opus", {line}{theirs}"tui": 1, "env": {{}}}}"#),
+                format!(r#"{{{theirs}"b": 1, "a": 2}}"#),
+                format!(r#"{{{line}"b": 1, "a": 2, "c": 3}}"#),
+                "{}".into(),
+            ] {
+                std::fs::write(&path, &before).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                let made = backups();
+                install_in(&path, tool).unwrap();
+                if tool.statusline {
+                    install_statusline(&path, &saved).unwrap();
+                    // Each write keeps the file it replaced, also within one second.
+                    assert_eq!(backups(), made + 2);
+                }
+                assert!(removable_in(&path, tool));
+                let (installed, made) = (read(), backups());
+                let note = remove_in(&path, tool, &saved).unwrap();
+                assert!(
+                    note.starts_with("Removed ") && note.contains("; backup "),
+                    "{note}"
+                );
+                assert_eq!(json(&read()), json(&before), "{}", tool.name);
+                assert_eq!(backups(), made + 1);
+                let backup = note.split("; backup ").nth(1).unwrap();
+                let backup = backup
+                    .split([';', ' '])
+                    .next()
+                    .unwrap()
+                    .trim_end_matches('.');
+                assert_eq!(std::fs::read_to_string(backup).unwrap(), installed);
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "{}", tool.name);
+                assert!(!saved.exists(), "deleted once it is back in the settings");
+                // Nothing of ours is left: no write, no backup.
+                assert!(!removable_in(&path, tool));
+                let (text, made) = (read(), backups());
+                let note = remove_in(&path, tool, &saved).unwrap();
+                assert!(note.starts_with("Nothing to remove"), "{note}");
+                assert_eq!((read(), backups()), (text, made));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 174: only VibeConsole's own entries go, and a file that can't be read as
+    /// settings, or whose saved status line can't be read, is refused unchanged.
+    #[test]
+    fn removing_hooks_keeps_everything_that_is_not_ours() {
+        let dir = std::env::temp_dir().join(format!("vibeconsole-ours-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, saved) = (dir.join("settings.json"), dir.join("statusline-command"));
+        let read = || std::fs::read_to_string(&path).unwrap();
+        let claude = TOOLS[0];
+        // Beside ours in one group; old entries, also under an event no longer used; another
+        // tool's; a longer command that only runs ours too; a status line that isn't ours.
+        std::fs::write(
+            &path,
+            r#"{"statusLine": {"command": "mine.sh"}, "hooks": {
+                "Stop": [{"matcher": "m", "hooks": [
+                    {"command": "vibeconsole agent-event claude"}, {"command": "mine"},
+                    {"command": "vibeconsole agent-status - finished"}]}, {"hooks": []}],
+                "Old": [{"hooks": [{"command": "vibeconsole agent-status - thinking"}]}],
+                "PostToolUse": [{"hooks": [{"command": "vibeconsole agent-event codex"}]},
+                    {"hooks": [{"command": "log && vibeconsole agent-event claude"}]}]}}"#,
+        )
+        .unwrap();
+        std::fs::write(&saved, "from-before.sh").unwrap();
+        remove_in(&path, claude, &saved).unwrap();
+        let left: serde_json::Value = serde_json::from_str(&read()).unwrap();
+        assert_eq!(
+            left,
+            serde_json::json!({"statusLine": {"command": "mine.sh"}, "hooks": {
+                "Stop": [{"matcher": "m", "hooks": [{"command": "mine"}]}, {"hooks": []}],
+                "PostToolUse": [{"hooks": [{"command": "vibeconsole agent-event codex"}]},
+                    {"hooks": [{"command": "log && vibeconsole agent-event claude"}]}]}})
+        );
+        assert!(saved.exists(), "not put back, so not deleted");
+        // Our line with none of theirs saved goes; so does a saved one that is ours.
+        for theirs in [None, Some("/x/vibeconsole statusline")] {
+            let _ = std::fs::remove_file(&saved);
+            if let Some(theirs) = theirs {
+                std::fs::write(&saved, theirs).unwrap();
+            }
+            let ours = r#"{"a": 1, "statusLine": {"type": "command", "command": "vibeconsole statusline"}, "b": 2, "c": 3}"#;
+            std::fs::write(&path, ours).unwrap();
+            remove_in(&path, claude, &saved).unwrap();
+            assert_eq!(read(), "{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}\n");
+            assert!(!saved.exists());
+        }
+        let both = r#"{"statusLine": {"command": "~/my-line.sh; vibeconsole statusline"}}"#;
+        std::fs::write(&path, both).unwrap();
+        assert!(!removable_in(&path, claude), "a longer command is theirs");
+        // Refused unchanged, with no backup and theirs still saved.
+        let files = || std::fs::read_dir(&dir).unwrap().count();
+        std::fs::write(&saved, "mine.sh").unwrap();
+        let count = files();
+        for bad in [
+            "{not json",
+            "[1, 2]",
+            r#"{"hooks": []}"#,
+            r#"{"hooks": {"Stop": 3}}"#,
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(!removable_in(&path, claude));
+            let error = remove_in(&path, claude, &saved).unwrap_err().to_string();
+            assert!(error.contains("not changed: "), "{error}");
+            assert_eq!((read().as_str(), files()), (bad, count));
+        }
+        // The save fails: theirs is still kept, for the line that still runs it.
+        let ours = r#"{"statusLine": {"command": "vibeconsole statusline"}}"#;
+        std::fs::write(&path, ours).unwrap();
+        let blocked = dir.join("settings.json.vibeconsole-tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(remove_in(&path, claude, &saved).is_err());
+        std::fs::remove_dir(&blocked).unwrap();
+        assert_eq!(read(), ours);
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "mine.sh");
+        let count = files();
+        std::fs::write(&saved, [0xff]).unwrap(); // not text: their line can't be put back
+        assert!(remove_in(&path, claude, &saved).is_err());
+        assert_eq!((read().as_str(), files()), (ours, count));
+        assert!(saved.exists());
+        // No file at all.
+        std::fs::remove_file(&path).unwrap();
+        assert!(!removable_in(&path, claude));
+        let note = remove_in(&path, claude, &saved).unwrap();
+        assert!(note.starts_with("Nothing to remove (no "), "{note}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

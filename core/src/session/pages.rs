@@ -1215,7 +1215,7 @@ pub fn reporting_rows(
             None => "no report received yet".into(),
         };
         format!(
-            "{} · {cli} · {hooks} · {report} · Enter: install or repair hooks",
+            "{} · {cli} · {hooks} · {report} · Enter: install, repair or remove hooks",
             tool.name
         )
     })

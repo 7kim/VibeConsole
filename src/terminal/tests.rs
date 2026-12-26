@@ -5869,7 +5869,7 @@ fn agents_rows_show_cli_hooks_and_last_report_per_tool() {
     let ((claude, open), (codex, _)) = rows(&mut ui);
     assert_eq!(
         claude,
-        "Claude Code · CLI not found · hooks not set up · no report received yet · Enter: install or repair hooks"
+        "Claude Code · CLI not found · hooks not set up · no report received yet · Enter: install, repair or remove hooks"
     );
     assert!(
         codex.starts_with("Codex · CLI not found · hooks not set up · no report"),
@@ -5967,7 +5967,7 @@ fn agents_rows_show_cli_hooks_and_last_report_per_tool() {
     ] {
         let mut script = Script {
             // Never a row: these are this user's real files, and an installed one offers Remove
-            // (`scripts/emulate/check-pi-opencode.py` presses it).
+            // (`scripts/emulate/check-pi-opencode.py` and `check-remove-hooks.py` press it).
             keys: [Escape].into(),
             ..Default::default()
         };
@@ -34934,7 +34934,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 21715;
+    const TERMINAL_LINES: usize = 21714;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`. v9 ticket 21 counts T3 too, ticket 22 Rex
     /// (six more: starting, state, going to it, a knob's line, the default, its rows).

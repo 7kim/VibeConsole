@@ -17,11 +17,11 @@ Akai MPK mini · Program 1 (hardware/RAM verified) | Default | Xbox Prog 1 | RUN
 │   Status light sources · 0 folders · every other session Off                                    │
 │   Status light patterns · slow 50 · fast 240 BPM                                                │
 │ ── Reporting                                                                                    │
-│   Claude Code · CLI not found · hooks not set up · no report received yet · Enter: install or … │
-│   Codex · CLI not found · hooks not set up · no report received yet · Enter: install or repair… │
-│   Oh My Pi · CLI not found · hooks not set up · no report received yet · Enter: install or rep… │
-│   Pi · CLI not found · hooks not set up · no report received yet · Enter: install or repair ho… │
-│   OpenCode · CLI not found · hooks not set up · no report received yet · Enter: install or rep… │
+│   Claude Code · CLI not found · hooks not set up · no report received yet · Enter: install, re… │
+│   Codex · CLI not found · hooks not set up · no report received yet · Enter: install, repair o… │
+│   Oh My Pi · CLI not found · hooks not set up · no report received yet · Enter: install, repai… │
+│   Pi · CLI not found · hooks not set up · no report received yet · Enter: install, repair or r… │
+│   OpenCode · CLI not found · hooks not set up · no report received yet · Enter: install, repai… │
 │   Install /skills · 25 VibeConsole skills → ~/.claude/skills and ~/.agents/skills · not instal… │
 │   Default agent directory · not set (tmux default)                                              │
 │   tmux agents pop up · off (they stay in the background)                                        │

@@ -10891,7 +10891,8 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
             String::new()
         };
         let text = format!("{}\n{words}{shown}", tool.hooks_status());
-        let there = tool.removable() && tool.hooks_file().is_ok_and(|path| path.exists());
+        let there = tool.removable();
+        let saved = crate::runtime::statusline_saved()?;
         let mut rows = strings(&[install, "Copy with wl-copy", "Back"]);
         if there {
             rows.insert(2, "Remove".into());
@@ -10902,11 +10903,8 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                     return Ok(note);
                 }
                 // v7.7 ticket 162: Claude Code's status line reports context and tokens.
-                let line = crate::status::install_statusline(
-                    &tool.hooks_file()?,
-                    &crate::runtime::statusline_saved()?,
-                )
-                .unwrap_or_else(|e| format!("Status line not changed: {e}"));
+                let line = crate::status::install_statusline(&tool.hooks_file()?, &saved)
+                    .unwrap_or_else(|e| format!("Status line not changed: {e}"));
                 Ok(format!("{note}\n{line}"))
             }) {
                 Ok(note) => {
@@ -10916,7 +10914,8 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
             },
             Some(1) => crate::actions::copy_text(&hooks)?,
             Some(2) if there => {
-                let note = (tool.remove_hooks()).unwrap_or_else(|e| format!("Not removed: {e}"));
+                let note = tool.remove_hooks(&saved);
+                let note = note.unwrap_or_else(|e| format!("Not removed: {e}"));
                 choose(ui, &note, &strings(&["Back"]))?;
             }
             _ => {}
