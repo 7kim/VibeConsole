@@ -7,6 +7,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// This program, also after its file was replaced.
 pub const THIS_PROGRAM: &str = "/proc/self/exe";
 
+/// Where the kernel shows every process.
+pub const PROCESSES: &str = "/proc";
+
 /// The user this process acts as.
 pub fn user() -> u32 {
     // SAFETY: geteuid has no preconditions.
@@ -21,7 +24,10 @@ pub fn exists(pid: u32) -> bool {
 }
 /// A process's program name (its first 15 bytes) and the fields after it in its stat file.
 fn stat(pid: u32) -> Option<(String, Vec<String>)> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat_in(Path::new(PROCESSES), pid)
+}
+fn stat_in(processes: &Path, pid: u32) -> Option<(String, Vec<String>)> {
+    let stat = std::fs::read_to_string(processes.join(format!("{pid}/stat"))).ok()?;
     let (open, close) = (stat.find('(')?, stat.rfind(')')?);
     let after = stat[close + 1..].split_whitespace().map(str::to_owned);
     Some((stat[open + 1..close].to_owned(), after.collect()))
@@ -30,6 +36,25 @@ fn stat(pid: u32) -> Option<(String, Vec<String>)> {
 pub fn named(pid: u32) -> Option<(String, Option<u32>)> {
     let (name, after) = stat(pid)?;
     Some((name, after.get(1).and_then(|p| p.parse().ok())))
+}
+/// v9 ticket 163: whether program `name` runs a process itself: it is one of its parents, and the
+/// process isn't in a terminal it opened. None: one of them can't be read. `processes`:
+/// [`PROCESSES`]; tests: a made-up one.
+pub fn runs(name: &str, processes: &Path, pid: u32) -> Option<bool> {
+    let (_, mut at) = stat_in(processes, pid)?;
+    let terminal = at.get(4)?.clone();
+    for _ in 0..64 {
+        let parent = at.get(1)?.parse().ok()?;
+        if parent <= 1 {
+            return Some(false);
+        }
+        let (found, after) = stat_in(processes, parent)?;
+        if found == name {
+            return Some(terminal == "0" || terminal == *after.get(4)?);
+        }
+        at = after;
+    }
+    None
 }
 /// The process that started this one.
 pub fn parent() -> u32 {
@@ -93,6 +118,43 @@ pub fn end_with_the_pipe() {
 #[cfg(test)]
 mod tests {
     use std::io::Read;
+
+    /// v9 ticket 163, on a made-up /proc. T3 Code 0.1.17's server names itself `t3`, seen both as
+    /// `t3 serve` and as its app starts it; it starts agents through a helper, `t3` or `t3code`.
+    #[test]
+    fn a_program_runs_what_it_started_but_not_what_is_in_its_terminals() {
+        let dir = std::env::temp_dir().join(format!("vc-parents-{}", std::process::id()));
+        for (pid, name, parent, terminal) in [
+            (10, "t3", 2, "0"),
+            (11, "t3code", 10, "0"),
+            (12, "claude", 11, "0"),
+            (13, "bash", 10, "34817"),
+            (14, "claude", 13, "34817"),
+            // `t3 serve` in a terminal, and Claude beside it in the same one.
+            (20, "t3", 21, "34818"),
+            (21, "bash", 2, "34818"),
+            (22, "codex", 20, "34818"),
+            (23, "claude", 21, "34818"),
+            (30, "claude", 31, "0"),
+            (40, "claude", 40, "0"),
+            (41, "claude", 42, "0"),
+            (42, "my) t3 (x", 2, "0"),
+            (2, "systemd", 1, "0"),
+        ] {
+            let at = dir.join(pid.to_string());
+            std::fs::create_dir_all(&at).unwrap();
+            let stat = format!("{pid} ({name}) S {parent} {pid} {pid} {terminal} -1 0");
+            std::fs::write(at.join("stat"), stat).unwrap();
+        }
+        let runs = |pid| super::runs("t3", &dir, pid);
+        assert_eq!((runs(12), runs(22)), (Some(true), Some(true)));
+        assert_eq!([14, 23, 41].map(runs), [Some(false); 3]);
+        // Itself gone, a parent gone, a loop.
+        assert_eq!([99, 30, 40].map(runs), [None; 3]);
+        std::fs::write(dir.join("12/stat"), "12 (claude) S").unwrap();
+        assert_eq!(runs(12), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// Stop ends what the child started too: the pipe they share closes at once.
     #[test]

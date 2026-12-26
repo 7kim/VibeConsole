@@ -560,3 +560,158 @@ fn a_new_session_in_an_orca_pane_shows_whole_at_the_next_refresh() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// v9 ticket 163: a session that is a T3 Code agent's own shows as that agent's one row. Processes
+/// are a made-up /proc: this test's is under T3 Code's server, the first one isn't.
+#[test]
+fn an_agent_working_in_t3_code_shows_one_row() {
+    use vibeconsole_core::t3::{self, Seen};
+    let agents = [("t3-row-a", Lives::T3), ("t3-row-b", Lives::T3)];
+    let (dir, mut ui) = with_agents("t3-row", &agents);
+    let folder = dir.to_str().unwrap().to_owned();
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    config.adopt_lights(vec![(folder.clone(), 1)]);
+    config.agent_dir = Some("/changed".into()); // since: the thread stays where it started
+    let recorded: serde_json::Value =
+        serde_json::from_str(include_str!("../../../testdata/t3-threads.json")).unwrap();
+    let start = |agent: &str| {
+        let started = recorded["start"].to_string();
+        t3::prompt(agent, &folder, "t3", "x", &mut |_| Ok(started.clone())).unwrap();
+    };
+    // The recorded thread, as T3 Code tells it of Claude there, its last event `minutes` ago.
+    let recorded_at = std::time::UNIX_EPOCH + Duration::from_secs(1_798_150_835);
+    let thread = |minutes: u64, edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut shown = recorded["running"].clone();
+        shown["thread"]["providerInstanceId"] = "claudeAgent".into();
+        edit(&mut shown["thread"]);
+        let mut thread = t3::thread(&shown.to_string()).unwrap();
+        assert!(thread.report.at >= recorded_at && thread.report.timed);
+        thread.report.at = std::time::SystemTime::now() - Duration::from_secs(minutes * 60);
+        Some(Seen::Thread(Box::new(thread)))
+    };
+    let running = || thread(0, &|_| {});
+    let done = |minutes| thread(minutes, &|t| t["status"] = "completed".into());
+    ui.agents.processes = dir.join("proc");
+    let us = std::process::id();
+    let process = |pid: u32, name: &str, parent: u32, tty: u32| {
+        let at = dir.join(format!("proc/{pid}"));
+        std::fs::create_dir_all(&at).unwrap();
+        let stat = format!("{pid} ({name}) S {parent} {pid} {pid} {tty} -1 0");
+        std::fs::write(at.join("stat"), stat).unwrap();
+    };
+    process(us, "claude", 4_000_003, 0);
+    process(4_000_003, "t3code", 4_000_002, 0);
+    process(4_000_002, "t3", 4_000_001, 0);
+    process(4_000_001, "systemd", 1, 0);
+    process(1, "claude", 4_000_001, 0);
+    let state = crate::status::state_dir().unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let file = |id: &str| state.join(format!("session-t3-row-{id}"));
+    let session_in = |cwd: &str, id: &str, said: &str, pid: u32, minutes: u64| {
+        let text = format!("{said}\t{pid}\tclaude\t{cwd}\t\n");
+        crate::actions::write_atomic(&file(id), &text).unwrap();
+        aged(&format!("session-t3-row-{id}"), minutes);
+    };
+    let session = |id: &str, said: &str, pid: u32, minutes| {
+        session_in(&folder, id, said, pid, minutes);
+    };
+    // The agent's state, then the folder's own row, the same on its light.
+    claude_line(
+        "t3-row-mine",
+        "/home/u/.claude",
+        "Opus 5.5",
+        "1.00",
+        "10",
+        "42",
+    );
+    let mut look = |seen: Option<Seen>| {
+        t3::answered("t3-row-a", seen);
+        let hosted = ui.agents.hear(&config, || None, &mut ui.lights);
+        ui.agents.read(&config, &ui.lights);
+        (ui.agents).settle(&hosted, &ui.lights, |name| ui.refresh.tmux_there(name));
+        ui.agents.read_contexts();
+        let rows = ui.agent_rows();
+        let lit = (ui.lights.sessions.iter())
+            .map(|(_, state, _)| *state)
+            .next();
+        let outside = rows.iter().find(|row| row.host.is_none()).map(|r| r.state);
+        assert_eq!(outside, lit);
+        let agent = rows.iter().find(|row| row.name == "t3-row-a").unwrap();
+        assert!(outside.is_some() || agent.context.is_some(), "its numbers");
+        (agent.state, outside)
+    };
+    let one = |state| (state, None);
+    let two = |state, outside| (state, Some(outside));
+
+    // No thread yet: the session isn't the agent's.
+    session("mine", "needs-input", us, 0);
+    assert_eq!(look(running()), two(NotRunning, NeedsInput));
+    start("t3-row-a");
+    // Another program's thread, or one in its own worktree, isn't this session.
+    let other = thread(0, &|t| t["providerInstanceId"] = "codex".into());
+    assert_eq!(look(other).1, Some(NeedsInput));
+    let away = thread(0, &|t| t["worktreePath"] = "/elsewhere".into());
+    assert_eq!(look(away).1, Some(NeedsInput));
+    // Nor is one that spoke when the thread did nothing: another thread's, before or after it.
+    assert_eq!(look(done(60)), two(Finished, NeedsInput));
+    session("mine", "needs-input", us, 60);
+    assert_eq!(look(running()), two(Thinking, NeedsInput));
+    assert_eq!(look(done(5)), two(Finished, NeedsInput));
+
+    session("mine", "needs-input", us, 0);
+    assert_eq!(look(running()), one(Thinking), "T3 Code's word counts");
+    // Being asked again (after a prompt) changes nothing; not running or not known does.
+    assert_eq!(look(None).1, None);
+    assert_eq!(look(Some(Seen::NotRunning)).1, Some(NeedsInput));
+    assert_eq!(look(Some(Seen::Unknown)).1, Some(NeedsInput));
+    let later = thread(0, &|t| t["status"] = "a later word".into());
+    assert_eq!(look(later).1, Some(NeedsInput));
+    // Once known it stays the agent's: an hour later, and in a folder below.
+    assert_eq!(look(done(60)), one(Finished));
+    let below = format!("{folder}/below");
+    session_in(&below, "mine", "needs-input", us, 0);
+    assert_eq!(look(done(60)), one(Finished));
+    session("mine", "needs-input", us, 0);
+
+    // A terminal in the same folder keeps its row; the agent's own stays hidden.
+    session("terminal", "finished", 1, 0);
+    assert_eq!(look(running()), two(Thinking, Finished));
+    // One whose parents can't be read may be the agent's: both show.
+    std::fs::remove_dir_all(dir.join("proc/1")).unwrap();
+    assert_eq!(look(running()), two(Thinking, NeedsInput));
+    // Two under T3 Code: which is the agent's can't be told.
+    session("terminal", "finished", us, 0);
+    assert_eq!(look(running()), two(Thinking, NeedsInput));
+    std::fs::remove_file(file("terminal")).unwrap();
+    assert_eq!(look(running()), one(Thinking));
+    // Two T3 Code agents on the folder.
+    start("t3-row-b");
+    assert_eq!(look(running()), two(Thinking, NeedsInput));
+    t3::forget("t3-row-b").unwrap();
+    assert_eq!(look(running()), one(Thinking));
+    // Its thread in a worktree, asked again, isn't on the folder where the other agent's runs.
+    let tree = format!("{folder}/tree");
+    session_in(&tree, "mine", "needs-input", us, 0);
+    start("t3-row-b");
+    assert_eq!(
+        look(thread(0, &|t| t["worktreePath"] = tree.clone().into())).1,
+        None
+    );
+    assert_eq!(look(None).1, None);
+    t3::forget("t3-row-b").unwrap();
+    // A new thread of the agent's: the old one's session isn't its own.
+    session("mine", "needs-input", us, 60);
+    assert_eq!(look(running()), one(Thinking));
+    t3::forget("t3-row-a").unwrap();
+    let next = recorded["start"].to_string().replace("mcp:", "mcp:next-");
+    t3::prompt("t3-row-a", &folder, "t3", "x", &mut |_| Ok(next.clone())).unwrap();
+    assert_eq!(look(running()), two(Thinking, NeedsInput));
+    session("mine", "needs-input", us, 0);
+    // In a terminal T3 Code's own window opened.
+    process(us, "claude", 4_000_003, 34817);
+    assert_eq!(look(running()), two(Thinking, NeedsInput));
+
+    std::fs::remove_file(file("mine")).unwrap();
+    t3::forget("t3-row-a").unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}

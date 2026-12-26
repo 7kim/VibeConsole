@@ -61,6 +61,11 @@ fn line(agent: &str) -> Option<(String, String)> {
 pub fn saved_thread(agent: &str) -> Option<String> {
     Some(line(agent)?.0)
 }
+/// The agent's thread and the folder it was started in, which its settings may no longer name.
+pub fn started(agent: &str) -> Option<(String, String)> {
+    let (id, with) = line(agent)?;
+    Some((id, with.split_once('\t')?.1.into()))
+}
 /// The agent's next prompt starts a new thread; the old one stays in T3 Code.
 pub fn forget(agent: &str) -> Result<()> {
     for kind in ["thread", "seen"] {
@@ -188,6 +193,10 @@ pub struct Thread {
     pub run: String,
     /// Its last message, when that is the agent's.
     pub reply: Option<String>,
+    /// The program it runs (`claude`, `codex`); None for others and for a provider the user named.
+    pub program: Option<&'static str>,
+    /// The worktree it runs in; None: its project's folder.
+    pub worktree: Option<String>,
 }
 pub fn thread(text: &str) -> Result<Thread> {
     let shown = json("T3 Code thread show", text)?;
@@ -229,6 +238,12 @@ pub fn thread(text: &str) -> Result<Thread> {
         link: thread["link"].as_str().and_then(app_link),
         run: (thread["latestRunId"].as_str().unwrap_or_default()).to_owned(),
         reply: reply.map(str::to_owned),
+        program: match thread["providerInstanceId"].as_str() {
+            Some("claudeAgent") => Some("claude"),
+            Some("codex") => Some("codex"),
+            _ => None,
+        },
+        worktree: thread["worktreePath"].as_str().map(str::to_owned),
     })
 }
 /// T3's web link to a thread, as the one its app opens itself (`promptLinkAppPath`, 0.1.17); a
@@ -269,6 +284,11 @@ pub enum Seen {
     /// T3 Code couldn't be asked.
     Unknown,
     Thread(Box<Thread>),
+}
+/// What T3 Code said last, as a test has it.
+#[cfg(any(test, feature = "fakes"))]
+pub fn answered(agent: &str, seen: Option<Seen>) {
+    lock().insert(agent.into(), (Instant::now(), seen));
 }
 type Last = BTreeMap<String, (Instant, Option<Seen>)>;
 fn lock() -> std::sync::MutexGuard<'static, Last> {

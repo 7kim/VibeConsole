@@ -9,17 +9,24 @@ Checks, in drive.py's sandbox (--emulated, bwrap; `t3` and `gio` are recorded, n
 are the real `t3` 0.1.17's, from testdata/t3-threads.json). A pad's prompt starts the agent's thread
 once, in its folder; the next goes to that thread. 1 Live shows its working, permission, question and
 finished states; Enter there asks for exactly its thread by link. 3 Agents reads its last reply.
+A Codex that works for it in T3 Code (v9 ticket 163: the real hook, run under programs that only have the
+names `t3` and `codex`) has no row of its own; one in a terminal in the same folder has.
 Then Configure gives an Xbox button T3's unbound New chat: Esc at Review leaves T3's key file byte for
 byte and saves nothing; saving writes the free key, with a backup, and the mapping.
 """
+from datetime import UTC, datetime
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from akai import load_programs  # noqa: E402
 from drive import Drive  # noqa: E402
+from run import BINARY  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 RAM = load_programs()[1]  # Program 1
@@ -32,6 +39,9 @@ FILES = {"mappings.json": {"version": 11, "vars": [], "mappings": [PAD], "profil
                          "agent_dir": None, "agents": [{"name": "tee", "launch": "codex/gpt-5.5", "window": "tee",
                                                         "dir": "/srv/app", "octave": 1, "host": "t3-code"}]}}
 T3 = json.loads((ROOT / "testdata/t3-threads.json").read_text())
+LIGHTS = json.loads((ROOT / "core/defaults/lights.json").read_text())
+LIGHTS["other"]["on"] = True  # a folder row for every session outside the list
+FILES["lights.json"] = LIGHTS
 THREAD = T3["start"]["threadId"]
 START = ["t3", "thread", "start", "--json", "--provider", "codex", "--model", "gpt-5.5", "--", "/srv/app", "Say hello"]
 SEND = ["t3", "thread", "send", "--json", "--", THREAD, "Say hello"]
@@ -39,6 +49,80 @@ SEND = ["t3", "thread", "send", "--json", "--", THREAD, "Say hello"]
 
 def show(messages):
     return ["t3", "thread", "show", "--json", "--messages", messages, "--", THREAD]
+
+
+def codex(d, session, server):
+    """A program named codex, under one named `server`, whose hook says it asks something in /srv/app."""
+    names = d.run.dir / "names"
+    names.mkdir(exist_ok=True)
+    for name in {server, "codex"}:
+        if not (names / name).exists():
+            shutil.copy(shutil.which("bash"), names / name)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("VIBECONSOLE_", "TMUX", "ORCA_"))}
+    env |= {"HOME": str(d.run.dir), "XDG_CONFIG_HOME": str(d.run.dir / ".config"),
+            "XDG_RUNTIME_DIR": str(d.run.dir / "run")}
+    hook = json.dumps({"session_id": session, "cwd": "/srv/app", "hook_event_name": "PermissionRequest"})
+    inner = 'printf %s "$1" | "$2" agent-event codex && echo told; read -r end; true'
+    outer = '"$1" -c "$2" codex "$3" "$4"; true'
+    child = subprocess.Popen([names / server, "-c", outer, server, names / "codex", inner, hook, BINARY], env=env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert child.stdout.readline() == "told\n"
+    return child
+
+
+def one_row(d):
+    running = json.loads(json.dumps(T3["running"]))
+    running["thread"]["providerInstanceId"] = "codex"
+
+    def told_now():
+        """T3 Code's thread as it is while its agent works: its last event is just now."""
+        running["thread"]["updatedAt"] = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        calls = [(START, T3["start"]), (show("0"), running)]
+        (d.run.dir / "answers.tsv").write_text(
+            "".join(f"{json.dumps(call)}\t{json.dumps(said)}\n" for call, said in calls))
+
+    told_now()
+    prompts = d.run.dir / ".config/vibeconsole/prompts"
+    prompts.mkdir(exist_ok=True)
+    (prompts / "hello").write_text("Say hello\n")
+    d.wait("RUNNING", 20)
+    time.sleep(1)
+    d.akai.pad(1)
+    d.wait("sent to tee in T3 Code · new thread started", 8)
+    d.type("1")
+
+    def rows(agent, outside):
+        """`agent`: the word on tee's row; `outside`: whether the folder has a row that asks."""
+        deadline = time.monotonic() + 14
+        while True:
+            lines = d.screen()
+            if any("tee" in line and agent in line for line in lines) and outside == any(
+                    "tee" not in line and "app" in line and "INPUT" in line for line in lines):
+                return
+            assert time.monotonic() < deadline, f"not {agent}, {outside}:\n" + "\n".join(lines)
+            time.sleep(0.2)
+
+    rows("WORKING", False)
+    started = []
+    try:
+        started.append(codex(d, "in-terminal", "bash"))
+        rows("WORKING", True)
+        started.append(codex(d, "in-t3", "t3"))
+        told_now()
+        rows("WORKING", True)
+        time.sleep(6)  # asked every 5 s
+        print("ok: a Codex in a terminal in the agent's folder has its own row, also beside the agent's own")
+        started[0].communicate("\n", timeout=10)
+        rows("WORKING", False)
+        for _ in range(20):  # it never shows, not even for a moment
+            assert not any("tee" not in line and "app" in line and "INPUT" in line for line in d.screen())
+            time.sleep(0.2)
+        assert started[1].poll() is None
+        print("ok: only the Codex under t3 left: one row, T3 Code's word")
+    finally:
+        for child in started:
+            if child.poll() is None:
+                child.communicate("\n", timeout=10)
 
 
 def main():
@@ -96,6 +180,8 @@ def main():
         d.pick("Read last reply")
         d.wait("Hello from the stand-in.", 8)
         print("ok: its last reply is read")
+    with Drive(akai=True, files=FILES, size=(160, 40)) as d:
+        one_row(d)
 
 
 KEYS = '[ {"key":"mod+alt+a",  "command":"x"} ]\n'  # as no rewrite would leave it

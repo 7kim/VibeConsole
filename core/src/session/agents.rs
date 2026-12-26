@@ -67,6 +67,11 @@ pub struct Agents {
     pub codex: Vec<bool>,
     /// A Codex session's own home is asked of its process; tests keep to `codex_sessions`.
     pub ask_processes: bool,
+    /// Where processes and their parents are read; tests have a made-up folder.
+    pub processes: PathBuf,
+    /// v9 ticket 163: per T3 Code thread, the hook session found to be its own (its ID, program)
+    /// and the folder the thread runs in.
+    pub t3_sessions: BTreeMap<String, (String, &'static str, PathBuf)>,
     /// v9 ticket 24: the agents to close once they have finished.
     pub closing: BTreeMap<String, Closing>,
     /// Being closed now, not yet answered.
@@ -108,6 +113,8 @@ impl Default for Agents {
             hook_ids: BTreeMap::new(),
             codex: Vec::new(),
             ask_processes: false,
+            processes: crate::system::process::PROCESSES.into(),
+            t3_sessions: BTreeMap::new(),
             closing: BTreeMap::new(),
             closing_now: BTreeSet::new(),
         }
@@ -158,6 +165,7 @@ impl Agents {
         } else {
             Vec::new()
         };
+        self.join_t3(config, &mut sessions);
         let other = config.light_other_on.then_some(config.light_other);
         let folders = config.light_folders();
         let lit = config.status_lights && (other.is_some() || !folders.is_empty());
@@ -220,6 +228,88 @@ impl Agents {
             .filter(|_| config.status_lights)
             .collect();
         hosted
+    }
+    /// v9 ticket 163: takes out of `sessions` each one that is a T3 Code agent's own, whose row says
+    /// what T3 Code does. Whatever isn't sure stays: a hidden agent is worse than two rows.
+    fn join_t3(&mut self, config: &mappings::Config, sessions: &mut Vec<crate::status::Session>) {
+        use crate::t3::Seen;
+        // Links and a slash at the end don't make another folder.
+        let real = |folder: &str| std::fs::canonicalize(folder).unwrap_or_else(|_| folder.into());
+        let agents = (config.agents.iter())
+            .filter_map(|a| {
+                let server = a.host.backend().server?;
+                let (id, started_in) = crate::t3::started(&a.name)?;
+                let seen = crate::t3::seen(&a.name);
+                let folder = match (&seen, self.t3_sessions.get(&id)) {
+                    (Some(Seen::Thread(thread)), _) => {
+                        real(thread.worktree.as_deref().unwrap_or(&started_in))
+                    }
+                    (None, Some((.., folder))) => folder.clone(),
+                    _ => real(&started_in),
+                };
+                Some((server, id, folder, seen))
+            })
+            .collect::<Vec<_>>();
+        self.t3_sessions
+            .retain(|thread, _| agents.iter().any(|(_, id, ..)| id == thread));
+        let Ok(dir) = crate::status::state_dir() else {
+            return;
+        };
+        for (server, id, folder, seen) in &agents {
+            if agents.iter().filter(|(_, _, f, _)| f == folder).count() != 1 {
+                continue;
+            }
+            let own = self
+                .t3_sessions
+                .get(id)
+                .map(|(session, ..)| session.clone());
+            // Those T3 Code runs there, and those that may be. Its own may have moved on (`cd`).
+            let there = (sessions.iter().enumerate())
+                .filter(|(_, s)| own.as_ref() == Some(&s.id) || real(&s.cwd) == *folder)
+                .map(|(at, s)| {
+                    let pid = crate::status::session_pid_in(&dir, &s.id).filter(|pid| *pid > 0);
+                    let runs = pid
+                        .and_then(|pid| crate::system::process::runs(server, &self.processes, pid));
+                    (at, runs)
+                })
+                .filter(|(_, runs)| *runs != Some(false))
+                .collect::<Vec<_>>();
+            let [(at, Some(true))] = there[..] else {
+                continue;
+            };
+            let session = &sessions[at];
+            let known = own.as_ref() == Some(&session.id);
+            let joins = match seen {
+                // Being asked again, as after each prompt.
+                None => known,
+                Some(Seen::Thread(thread)) => {
+                    // Another thread's session would be alone here too, once this one's has
+                    // ended or before it starts: the first time, both must have just spoken.
+                    let together = || {
+                        let told = thread.report.at.elapsed().unwrap_or_default();
+                        crate::status::session_said(&session.id).is_some_and(|(_, age)| {
+                            thread.report.timed && age.abs_diff(told) <= Duration::from_secs(10)
+                        })
+                    };
+                    thread.report.state != AgentState::StatusUnknown
+                        && thread.program == Some(session.kind)
+                        && (known || together())
+                }
+                Some(Seen::NotRunning | Seen::Unknown) => false,
+            };
+            // One in an Orca pane is Orca's to tell.
+            if joins && session.pane.is_none() {
+                let session = sessions.remove(at);
+                (self.t3_sessions).insert(id.clone(), (session.id, session.kind, folder.clone()));
+            }
+        }
+    }
+    fn t3_session(&self, agent: &str) -> Option<(String, &'static str)> {
+        if self.t3_sessions.is_empty() {
+            return None;
+        }
+        let (id, kind, _) = self.t3_sessions.get(&crate::t3::saved_thread(agent)?)?;
+        Some((id.clone(), kind))
     }
     /// Each agent's place, project and last report.
     pub fn read(&mut self, config: &mappings::Config, lights: &Lights) {
@@ -422,6 +512,7 @@ impl Agents {
             // goes by the launch command.
             let mut own = true;
             let id = match self.orca_places.get(name).and_then(OrcaPlace::live) {
+                None if let Some((id, kind)) = self.t3_session(name) => Some((id, kind == "codex")),
                 Some((session, _)) => (found.remove(name).unwrap_or_else(|| hook_session(session)))
                     .map(|id| (id, session.kind == "codex")),
                 None if !orca => match crate::status::last_session_in(&dir, name) {
