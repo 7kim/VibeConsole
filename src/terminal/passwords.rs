@@ -387,10 +387,15 @@ impl Terminal {
             Ok(strokes) => strokes,
             Err(error) => return self.password_refused(name, &error),
         };
-        // Held keys would change what is typed.
+        // Held keys would change what is typed. A layer change keeps `release(false)` so a
+        // button pressed right after LB still fires; typing a password is not that chord, so
+        // an unread Xbox press is dropped here.
         if let Err(error) = self.release(false) {
             let says = format!("Saved password {name}: nothing typed");
             return self.password_output_failed(&says, &error);
+        }
+        if let Some(pad) = &mut self.gamepad {
+            pad.drop_queued();
         }
         // v9 ticket 117: a key picked on the user's own keyboard would be missing from it.
         if let Some(Err(error)) = self.output.as_mut().map(|o| o.clear_way()) {
