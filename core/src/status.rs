@@ -167,11 +167,14 @@ pub fn state_dir() -> Result<PathBuf> {
 /// Write a validated state for a caller that already checked the configured agent.
 pub fn write_in(dir: &Path, agent: &str, state: AgentState) -> Result<()> {
     if !crate::mappings::simple_name(agent) || !STATES.contains(&state) {
-        return Err(unknown_state(state.as_str()).into());
+        return Err(crate::staged(crate::Stage::Validation)(unknown_state(
+            state.as_str(),
+        )));
     }
 
-    std::fs::create_dir_all(dir)?;
+    std::fs::create_dir_all(dir).map_err(crate::staged(crate::Stage::FileIo))?;
     crate::actions::write_atomic(&dir.join(format!("agent-{agent}")), &format!("{state}\n"))
+        .map_err(crate::staged(crate::Stage::FileIo))
 }
 
 /// v7.9 ticket 144: back to not-running (no state file), as after a reboot.
@@ -3884,6 +3887,13 @@ mod tests {
             assert!(write_in(&dir, agent, state).is_err());
         }
         assert_eq!(read_in(&dir, "claude"), Finished); // rejected writes changed nothing
+        // G2: a state file that cannot be written names file I/O.
+        std::fs::remove_file(dir.join("agent-claude")).unwrap();
+        std::fs::create_dir(dir.join("agent-claude")).unwrap();
+        let error = write_in(&dir, "claude", Idle).unwrap_err().to_string();
+        assert!(error.starts_with("file I/O: "), "{error}");
+        std::fs::remove_dir(dir.join("agent-claude")).unwrap();
+        write_in(&dir, "claude", Finished).unwrap();
         std::fs::write(dir.join("agent-codex"), "garbage").unwrap();
         assert_eq!(read_in(&dir, "codex"), Idle);
         std::fs::remove_dir_all(&dir).unwrap();
