@@ -5113,15 +5113,31 @@ impl Terminal {
         mappings::overlay(all, profile, self.context)
     }
     /// The keyboard takes a new mapping set (layer or profile change): a transition. Held
-    /// keys are released, held pads and buttons wait for a fresh press.
+    /// keys are released, held pads and buttons wait for a fresh press. Queued MIDI never
+    /// fires. Unread Xbox presses wait for a fresh press, except a layer change, which
+    /// keeps them so a quick LB+A still fires A (v9 ticket 128).
     fn reload_keyboard(&mut self) -> Result<()> {
+        self.reload_mapping_set(true)
+    }
+    /// A layer change: queued MIDI is dropped, unread Xbox presses stay.
+    fn reload_keyboard_for_layer(&mut self) -> Result<()> {
+        self.reload_mapping_set(false)
+    }
+    fn reload_mapping_set(&mut self, drop_xbox: bool) -> Result<()> {
         self.layer_tap_press = None;
         self.button_combos.cancel_at(self.clock.now());
         self.discard_keys();
         self.refuse_control_socket("session is transitioning");
         self.refresh_xbox_status();
-        if let Some(pad) = &mut self.gamepad {
-            pad.cancel_pulls_and_gestures();
+        // Nothing queued before this mapping set fires, including a press that arrived
+        // after Release all (Answer mode's window switch, say).
+        if drop_xbox {
+            self.drop_queued_input();
+        } else {
+            self.drain_midi();
+            if let Some(pad) = &mut self.gamepad {
+                pad.cancel_pulls_and_gestures();
+            }
         }
         let all = self.with_gamepad(&self.run_mappings)?;
         // Unverified, `all` holds the Xbox layout only (ticket 40), so it may run.
@@ -5444,9 +5460,11 @@ impl Terminal {
         if self.profile == profile {
             return Ok(());
         }
-        self.release_unjournaled()?;
-        self.profile = profile;
-        self.take_saved_mappings()?;
+        self.unjournaled(|ui| {
+            ui.release(true)?;
+            ui.profile = profile;
+            ui.take_saved_mappings()
+        })?;
         self.error.clear(); // v7 ticket 103: a switch replaces an old error
         self.notice = format!("Profile: {}", self.profile.as_deref().unwrap_or("Default"));
         Ok(())
@@ -6398,7 +6416,7 @@ impl Terminal {
         self.release(false)?;
         self.answer = None; // v7.9 ticket 36: a layer change leaves answer mode
         self.layer = layer;
-        self.reload_keyboard()?;
+        self.reload_keyboard_for_layer()?;
         self.refresh_xbox_status(); // v9 ticket 05: its rows at once, checking until sampled
         if self.passwords.asking() {
             return Ok(()); // v9 ticket 01: "enter your PIN" stays when its layer is let go

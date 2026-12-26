@@ -87,7 +87,6 @@ impl Terminal {
             return Ok(false);
         }
         self.reload_keyboard()?;
-        self.drop_queued_input();
         self.notice = format!(
             "{}: Hold to talk: the Dictation app changed; press again",
             self.name(*pad)
@@ -385,9 +384,12 @@ impl Terminal {
     }
     /// v9 ticket 125: an app profile's transition stays out of the journal, as a layer's does,
     /// so `doctor`'s last 20 stay real changes.
-    pub(super) fn release_unjournaled(&mut self) -> Result<()> {
+    pub(super) fn unjournaled(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
         let counted = (self.modes.released, self.modes.drained);
-        let result = self.release(true);
+        let result = change(self);
         (self.modes.released, self.modes.drained) = counted;
         result
     }
