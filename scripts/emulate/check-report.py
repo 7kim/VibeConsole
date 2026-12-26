@@ -10,7 +10,11 @@ joystick sends CC80 and CC81: moved on Learn a pad, it opens Learn joystick, is 
 then shows it as Configure saved it. A pad's press is counted; Insights lists its shortcut, and the
 report's tables hold the same number. Plannotator is recorded, never run: only its approval opens
 the agent picker, and only Send sends. REPORT_COPY=<file> keeps a copy of the report.
+v9 ticket 159, a second run with day files made up here, one of them in the older format: Insights
+shows one project alone, and the report lists what wasn't used and compares the last 7 days with
+the 7 before. REPORT_COPY_159=<file> keeps a copy of that report.
 """
+from datetime import date, timedelta
 import json
 import os
 from pathlib import Path
@@ -163,6 +167,74 @@ def report(d):
     print("ok: Send hands it to the agent")
 
 
+def day_file(d, back, rows):
+    folder = d.run.dir / ".local/state/vibeconsole/usage"
+    folder.mkdir(parents=True, exist_ok=True)
+    day = date.today() - timedelta(days=back)
+    (folder / f"{day}.tsv").write_text("".join("\t".join(map(str, row)) + "\n" for row in rows))
+
+
+def fired(pad, word, n, *project):
+    return [("press", pad, n, *project), ("family", "shortcut", n, *project),
+            ("fired", f"shortcut: {word}", n, *project), ("control", f"{pad} → {word}", n, *project)]
+
+
+def one_project_and_the_time_before(d):
+    day_file(d, 20, fired("Bank A Pad 1", "F9", 1))  # so counting began before both ranges
+    day_file(d, 9, fired("Bank A Pad 1", "F9", 8) + fired("Bank A Pad 4", "F4", 2))
+    day_file(d, 3, fired("Bank A Pad 1", "F9", 5) + fired("Bank A Pad 3", "F8", 1))  # as written before ticket 159
+    d.type("1")
+    time.sleep(0.4)
+    for _ in range(4):
+        d.akai.pad(1)
+        time.sleep(0.15)
+    d.wait_recorded("key KEY_F9 up")
+    d.type("9")
+    for _ in range(5):
+        d.pick("Range")
+        time.sleep(0.3)
+    seen(d, "Range: last 7 days")
+    seen(d, "Presses 10 · today 4")
+    d.pick("Project: All projects")
+    for row in ("All projects · presses 10", "site · presses 4", "No project · presses 0"):
+        seen(d, row)
+    d.pick("site · presses 4")
+    for row in ("Project: site", "Presses 4 · today 4", "Presses only in All projects: 6",
+                "Bank A Pad 1 · 4 · F9 ×4", "always every project"):
+        seen(d, row)
+    assert not any("F8" in row for row in d.screen()), d.screen()
+    d.pick("Project: site")
+    d.pick("No project")
+    seen(d, "Presses 0 · today 0")
+    d.pick("Project: No project")
+    d.pick("All projects")
+    seen(d, "Presses 10 · today 4")
+    [today] = (d.run.dir / ".local/state/vibeconsole/usage").glob(f"{date.today()}.tsv")
+    rows = [line.split("\t") for line in today.read_text().splitlines()]
+    assert ["control", "Bank A Pad 1 → F9", "4", "site"] in rows, rows
+    print("ok: Insights shows one project's counts, and an older day file only in All projects")
+
+    folder = d.run.dir / "my reports"
+    folder.mkdir()
+    d.pick("What do you know about me?")
+    seen(d, "Which time should the report cover?")
+    d.type("up", "enter")  # from the last 30 days; pick would find the page's own Range row
+    d.pick("VibeConsole alone: send nothing")
+    d.pick("Another folder…")
+    d.type(str(folder), "enter")
+    d.wait("Report saved:")
+    [file] = folder.glob("*.md")
+    text = file.read_text()
+    if copy := os.environ.get("REPORT_COPY_159"):
+        shutil.copyfile(file, copy)
+    for row in ("| Presses | 10 | 10 | same |", "| F9 | 9 | 8 | up 12% |", "| F8 | 1 | 0 | new |",
+                "| F4 | 0 | 2 | down 100% |", "| Bank A Pad 4 | 0 |  | 2 | down 100% |",
+                "| Program 1 | Bank A Pad 2 | F10 |  |", "| Bank A Pad 3 | 1 | F8 | Program 1 or Program 2 |"):
+        assert row in text, (row, text)
+    assert "| Bank A Pad 1 | F9 |  |" not in text, text
+    print("ok: the report lists what wasn't used and compares the 7 days with the 7 before")
+
+
 def main():
     agents = json.loads((ROOT / "core/defaults/agents.json").read_text())
     agent = {"name": "helper", "launch": "claude", "window": "helper", "project": None, "octave": 2, "host": "tmux",
@@ -174,6 +246,15 @@ def main():
         d.wait("RUNNING", 20)
         learn_and_detect(d)
         report(d)
+    # A folder that is there in the sandbox: this repo's own, only looked at.
+    site = {"name": "site", "folder": str(ROOT), "light": None, "colour": None}
+    pads = [PAD | {"label": f"Bank A Pad {n}", "id": RAM[0x24 + 3 * (n - 1)], "keys": keys, "context": program}
+            for n, keys, program in ((1, "F9", 0), (2, "F10", 0), (3, "F8", 0), (3, "F8", 1))]
+    files = {"mappings.json": mappings | {"mappings": pads}, "agents.json": agents | {"projects": [site], "agents": []}}
+    with Drive(akai=True, files=files, size=(150, 60)) as d:
+        d.wait("RUNNING", 20)
+        d.wait("Project site")
+        one_project_and_the_time_before(d)
 
 
 if __name__ == "__main__":

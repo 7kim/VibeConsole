@@ -9,6 +9,7 @@ use super::lights::Lights;
 use super::run_mode::Modes;
 use crate::mappings::{self, Mapping};
 use crate::status::{AgentState, Spoken};
+use crate::usage::OfProject;
 use crate::{Control, Result, Stage, staged as stage};
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
@@ -61,6 +62,10 @@ pub struct Pages {
     /// a row for everything that fired in it.
     pub insights_range: usize,
     pub fired: Vec<(String, Vec<String>)>,
+    /// v9 ticket 159: the project Insights shows (this view only, never saved), and each one it
+    /// offers with its row.
+    pub insights_project: OfProject,
+    pub insights_projects: Vec<(OfProject, String)>,
     /// v7.7 ticket 151: the Live Agents pane shows cards (config `agents-view gallery`).
     pub agent_cards: bool,
     /// v7.7 ticket 160: the controller map shows Bank B / Layer 2 (the view only).
@@ -128,6 +133,8 @@ impl Default for Pages {
             insights: Vec::new(),
             insights_range: 2, // 30 days
             fired: Vec::new(),
+            insights_project: None,
+            insights_projects: Vec::new(),
             agent_cards: false,
             map_bank_b: false,
             map_layer: 1,
@@ -174,8 +181,17 @@ pub enum Open {
     MapLayer,
     /// Show "What moved in 7.7" again (v7.7 ticket 155).
     WhatMoved,
-    /// v9 ticket 18: Insights' next range, or everything that fired in its family `n`.
-    Insights(Option<usize>),
+    Insights(Insight),
+}
+/// What a row of 9 Insights opens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Insight {
+    /// v9 ticket 18: the next range.
+    Range,
+    /// v9 ticket 159: the choice of project.
+    Project,
+    /// Everything that fired in family `n`.
+    Family(usize),
 }
 /// What a row is, so a shell never reads it from the text.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -985,22 +1001,31 @@ pub fn tuning_rows(
 }
 /// v7.7 ticket 164: 9 Insights' panes, from `days`' counts up to `today`; and [`Pages::fired`].
 /// `range`: how many days the counts are of (v9 ticket 18), `named` at that place in `RANGES`.
+/// `of`: the project whose counts they are (v9 ticket 159); last, every one there is to choose.
 pub fn insights(
     days: &[(i64, crate::usage::Day)],
     today: i64,
     range: i64,
     named: usize,
-) -> (Vec<Pane>, Vec<(String, Vec<String>)>) {
+    of: &OfProject,
+) -> Insights {
     use crate::usage::{band, civil, streaks, weekday};
-    let presses = days
-        .iter()
-        .map(|(_, d)| d.total("press"))
-        .collect::<Vec<_>>();
-    let mut all = crate::usage::Day::default();
+    // Nothing is known by project from before v9 ticket 159, so no week of one starts there.
+    let counted = |day: &crate::usage::Day| match of {
+        None => !day.0.is_empty(),
+        Some(_) => !day.1.is_empty(),
+    };
+    let first = days.iter().position(|(_, day)| counted(day));
+    let mut whole = crate::usage::Day::default();
     for (_, day) in days.iter().filter(|(day, _)| *day > today - range) {
-        all.merge(day);
+        whole.merge(day);
     }
-    let named = crate::usage::RANGES[named].0;
+    let all = whole.only(of);
+    let days = (days.iter().map(|(at, day)| (*at, day.only(of)))).collect::<Vec<_>>();
+    let presses = (days.iter().map(|(_, d)| d.total("press"))).collect::<Vec<_>>();
+    let range_name = crate::usage::RANGES[named].0;
+    let of_words = project_words(of);
+    let named = format!("{range_name}{of_words}");
     let name = |day: i64| {
         const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
         const MONTHS: [&str; 12] = [
@@ -1021,7 +1046,6 @@ pub fn insights(
     let mut panes = Vec::<(String, Vec<String>)>::new();
     // Weekly recap: last Monday–Sunday, once a whole week has been counted.
     let monday = today - weekday(today) - 7;
-    let first = days.iter().position(|(_, d)| !d.0.is_empty());
     if first.is_some_and(|at| days[at].0 <= monday) {
         let mut week = crate::usage::Day::default();
         let mut daily = Vec::new();
@@ -1035,7 +1059,7 @@ pub fn insights(
         }
         let pad = top(&week, "press").map_or("none".into(), |(k, _)| k);
         panes.push((
-            "Weekly recap".into(),
+            format!("Weekly recap{of_words}"),
             vec![format!(
                 "Last week · {} – {} · {} presses · top control {pad} · {} prompts · longest streak {} days · {} agents answered",
                 name(monday),
@@ -1087,14 +1111,17 @@ pub fn insights(
         ],
     ));
     // v9 ticket 17: presses by the project that was current.
-    let mut projects = all.of("project").collect::<Vec<_>>();
-    projects.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let projects = whole.most("project");
     if !projects.is_empty() {
         let rows = projects.iter().map(|(name, n)| {
-            let sent = all.of("project-prompt").find(|(p, _)| p == name);
+            let sent = whole.of("project-prompt").find(|(p, _)| p == name);
             format!("{name} · {n} · prompts {}", sent.map_or(0, |(_, n)| n))
         });
-        panes.push(("Presses by project".into(), rows.collect()));
+        let title = match of {
+            None => "Presses by project".into(),
+            Some(_) => format!("Presses by project · {range_name} · always every project"),
+        };
+        panes.push((title, rows.collect()));
     }
     // Activity: 40 weeks × 7 days.
     const SHADES: [char; 5] = ['·', '░', '▒', '▓', '█'];
@@ -1119,7 +1146,8 @@ pub fn insights(
     grid.push(format!("Today · {} · {today_presses} presses", name(today)));
     grid.push("· 0  ░ 1–49  ▒ 50–149  ▓ 150–299  █ 300+ a day".into());
     grid.push(format!("Current streak {current} days · longest {longest}"));
-    panes.push(("Activity · presses per day, last 40 weeks".into(), grid));
+    let title = format!("Activity · presses per day, last 40 weeks{of_words}");
+    panes.push((title, grid));
     // v9 ticket 18: what each control fired.
     let controls = (all.most("press").iter().take(8))
         .map(|(control, n)| {
@@ -1150,13 +1178,29 @@ pub fn insights(
     // First, so a short terminal shows what can be opened.
     let one = |line: String, open| Row::new(Kind::Plain, line, Some(open));
     let report = "What do you know about me? · a report of your use, in a folder you choose";
-    let first = vec![
+    let choices = project_choices(&whole, of);
+    let mut first = vec![
         one(
-            format!("Range: {named} · Enter: the next one"),
-            Open::Insights(None),
+            format!("Range: {range_name} · Enter: the next one"),
+            Open::Insights(Insight::Range),
+        ),
+        one(
+            format!("Project: {} · Enter: choose", project_name(of)),
+            Open::Insights(Insight::Project),
         ),
         one(report.into(), Open::Command(ASK_REPORT)),
     ];
+    let split = whole
+        .1
+        .keys()
+        .map(|p| whole.only(&Some(p.clone())).total("press"));
+    let older = whole.total("press") - split.sum::<u64>();
+    if of.is_some() && older > 0 {
+        let line = format!(
+            "Presses only in All projects: {older} · counted before VibeConsole kept counts by project"
+        );
+        first.push(Row::new(Kind::Note, line, None));
+    }
     let mut families = Vec::new();
     let mut fired = Vec::new();
     let total = all.total("family").max(1);
@@ -1170,7 +1214,7 @@ pub fn insights(
                 share.to_string().into(),
                 n.to_string().into(),
             ],
-            Some(Open::Insights(Some(at))),
+            Some(Open::Insights(Insight::Family(at))),
         ));
         let rows = rows.iter().map(|(word, n)| format!("{word} · {n}"));
         fired.push((family.to_owned(), rows.collect()));
@@ -1180,7 +1224,52 @@ pub fn insights(
         families.push(Row::new(Kind::Plain, "Nothing fired yet", None));
     }
     panes.splice(0..0, [("Insights".into(), first), (title.into(), families)]);
-    (panes, fired)
+    (panes, fired, choices)
+}
+/// [`insights`]: its panes, [`Pages::fired`] and [`Pages::insights_projects`].
+pub type Insights = (
+    Vec<Pane>,
+    Vec<(String, Vec<String>)>,
+    Vec<(OfProject, String)>,
+);
+fn project_name(of: &OfProject) -> &str {
+    match of {
+        None => "All projects",
+        Some(None) => "No project",
+        Some(Some(name)) => name,
+    }
+}
+/// A title's part for the project it shows; nothing for all of them.
+pub fn project_words(of: &OfProject) -> String {
+    match of {
+        None => String::new(),
+        of => format!(" · {}", project_name(of)),
+    }
+}
+/// v9 ticket 159: All projects, each with counts in `whole` (and `now`, the chosen one), the most
+/// pressed first, and No project.
+fn project_choices(whole: &crate::usage::Day, now: &OfProject) -> Vec<(OfProject, String)> {
+    // The total by name goes back to v9 ticket 17, before the rest was kept by project.
+    let mut named = whole.most("project");
+    let others = whole.1.keys().chain(now).flatten().map(String::as_str);
+    for name in others {
+        if !named.iter().any(|(n, _)| *n == name) {
+            named.push((name, 0));
+        }
+    }
+    let none = whole.only(&Some(None)).total("press");
+    let row = |of: OfProject, n: u64| {
+        let row = format!("{} · presses {n}", project_name(&of));
+        (of, row)
+    };
+    let mut rows = vec![row(None, whole.total("press"))];
+    rows.extend(
+        named
+            .iter()
+            .map(|(name, n)| row(Some(Some((*name).into())), *n)),
+    );
+    rows.push(row(Some(None), none));
+    rows
 }
 /// 3 Agents' Reporting rows: each tool's CLI (as `found` on PATH), its hooks (`hooks_file`) and
 /// its last report in `dir`.

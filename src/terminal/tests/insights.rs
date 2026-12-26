@@ -4,6 +4,7 @@
 use super::*;
 use crate::actions::{Action, Target};
 use crate::usage::{Day, RANGES, file, flush, load, today};
+use vibeconsole_core::session::pages::Insight;
 
 fn shown(ui: &Terminal) -> String {
     (ui.pages.insights.iter())
@@ -251,7 +252,7 @@ fn insights_lists_every_shortcut_and_prompt_for_every_range() {
             .collect::<Vec<_>>();
         let family = format!("  shortcut        █████      50% · {n}");
         assert!(drawn.contains(&family), "no {family:?} in {drawn:#?}");
-        ui.open_insights(None).unwrap();
+        ui.open_insights(Insight::Range).unwrap();
     }
     assert_eq!(ui.pages.insights_range, start, "back at the first range");
     let family = (ui.pages.fired.iter().position(|(f, _)| f == "prompt")).unwrap();
@@ -259,13 +260,100 @@ fn insights_lists_every_shortcut_and_prompt_for_every_range() {
         steps: [Step::Key(Key::Escape)].into(),
         ..Play::default()
     });
-    ui.open_insights(Some(family)).unwrap();
+    ui.open_insights(Insight::Family(family)).unwrap();
     let screen = ui.script.take().unwrap().screens.join("\n");
     assert!(
         screen.contains("What fired · prompt · last 30 days"),
         "{screen}"
     );
     assert!(screen.contains("review · 111"), "{screen}");
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 159: one project's counts, or those with no project, in every pane; what was counted
+/// before the project was kept is only in All projects, and the page says so. The choice is the
+/// view's: it changes no project and is in no file.
+#[test]
+fn insights_shows_one_projects_counts() {
+    let (dir, mut ui, _ran, [mute, down, ..]) = configure_session("insights-project");
+    let usage = dir.join("usage");
+    ui.usage_dir = Some(usage.clone());
+    // A day file as VibeConsole wrote it before: rows of three columns.
+    let old = "control\tBank A Pad 9 → Ctrl+Z\t40\nfamily\tshortcut\t40\nfired\tshortcut: Ctrl+Z\t40\npress\tBank A Pad 9\t40\nproject\tapi\t30\n";
+    std::fs::create_dir_all(&usage).unwrap();
+    std::fs::write(file(&usage, today() - 3), old).unwrap();
+    let press = |ui: &mut Terminal, project: Option<&str>, control, keys, times| {
+        ui.project = project.map(Into::into);
+        for _ in 0..times {
+            let mapping = Mapping::new(control, keys, "tap").unwrap();
+            ui.count_press(control, Some(&mapping));
+        }
+    };
+    press(&mut ui, Some("api"), mute, "Ctrl+A", 3);
+    press(&mut ui, Some("site"), down, "Ctrl+B", 2);
+    press(&mut ui, None, down, "Ctrl+B", 1);
+    ui.flush_usage();
+    let text = std::fs::read_to_string(file(&usage, today())).unwrap();
+    assert!(text.contains("fired\tshortcut: Ctrl+A\t3\tapi\n"), "{text}");
+    assert_eq!(
+        Day::parse(&text).unwrap().text(),
+        text,
+        "read back as written"
+    );
+    assert_eq!(
+        Day::parse(old).unwrap().text(),
+        old,
+        "an old file stays as it was"
+    );
+
+    ui.read_insights();
+    let rows = |ui: &Terminal| {
+        let rows = ui.pages.insights_projects.iter();
+        rows.map(|(_, row)| row.clone()).collect::<Vec<_>>()
+    };
+    let offered = [
+        "All projects · presses 46",
+        "api · presses 33",
+        "site · presses 2",
+        "No project · presses 1",
+    ];
+    assert_eq!(rows(&ui), offered);
+    let all = shown(&ui);
+    assert!(all.contains("Presses 46 · today 6"), "{all}");
+    assert!(all.contains("Project: All projects"), "{all}");
+    assert!(!all.contains("only in All projects"), "{all}");
+
+    let config = std::fs::read(&ui.path).ok();
+    for (row, presses, has, hasnt) in [
+        (1, 3, "Ctrl+A ×3", ["Ctrl+B", "Ctrl+Z"]),
+        (2, 2, "Ctrl+B ×2", ["Ctrl+A", "Ctrl+Z"]),
+        (3, 1, "Ctrl+B ×1", ["Ctrl+A", "Ctrl+Z"]),
+    ] {
+        ui.script = Some(Play {
+            steps: [Key::Down, Key::Enter].map(Step::Key).into(),
+            ..Play::default()
+        });
+        ui.open_insights(Insight::Project).unwrap(); // one down from the row chosen last
+        ui.script = None;
+        assert_eq!(ui.pages.insights_project, ui.pages.insights_projects[row].0);
+        let text = shown(&ui);
+        assert!(
+            text.contains(&format!("Presses {presses} · today {presses}")),
+            "{text}"
+        );
+        assert!(text.contains(has), "{text}");
+        assert!(hasnt.iter().all(|word| !text.contains(word)), "{text}");
+        assert!(
+            text.contains("Presses only in All projects: 40 ·"),
+            "{text}"
+        );
+        assert!(text.contains("always every project"), "{text}");
+        assert_eq!(rows(&ui), offered, "the choice stays the same");
+        assert!(ui.pages.fired.iter().all(|(_, rows)| rows.len() == 1));
+    }
+    assert_eq!(ui.project, None, "the current project stays");
+    assert_eq!(std::fs::read(&ui.path).ok(), config);
     drop(ui);
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -7413,15 +7413,16 @@ fn usage_counts_fired_actions_and_insights_read_the_days() {
     ui.flush_usage();
     let text = std::fs::read_to_string(file(&usage, today())).unwrap();
     assert!(
-        text.contains(&format!("press\t{}\t1\n", ui.name(mute))),
+        text.contains(&format!("press\t{}\t1\t\n", ui.name(mute))),
         "{text}"
     );
     assert!(
-        text.contains("family\tshortcut\t1\n") && text.contains("keys\t-\t1\n"),
+        text.contains("family\tshortcut\t1\t\n") && text.contains("keys\t-\t1\t\n"),
         "{text}"
     );
     for line in text.lines() {
-        let [kind, _, count] = line.split('\t').collect::<Vec<_>>()[..] else {
+        // v9 ticket 159: the last column is the project; none was current.
+        let [kind, _, count, ""] = line.split('\t').collect::<Vec<_>>()[..] else {
             panic!("{line}")
         };
         assert!(crate::usage::KINDS.contains(&kind) && count.parse::<u64>().is_ok());

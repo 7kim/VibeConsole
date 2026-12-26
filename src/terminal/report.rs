@@ -4,7 +4,7 @@
 use super::*;
 use crate::actions::{Action, Target};
 use crate::usage::{RANGES, all_time, load, today};
-use vibeconsole_core::report::{FINDINGS, findings, review, tables};
+use vibeconsole_core::report::{FINDINGS, date, findings, review, tables};
 
 /// What a program that may take as long as the person needs said when it ended.
 pub(super) struct Ran {
@@ -49,14 +49,29 @@ pub(super) fn ask_report(ui: &mut impl Ui, path: &Path) -> Result<()> {
         count
     };
     let (days, notices) = load(&usage, today(), count);
-    let text = tables(&days, range);
     let config = mappings::load_config(path)?;
+    // v9 ticket 159: the same length just before it; before all time there is nothing.
+    let (before, unread) = load(&usage, today() - count, count);
+    let counted_for = all_time(&usage, today());
+    let why = match (notices.first(), unread.first()) {
+        (None, None) if counted_for < 2 * count => Some(format!(
+            "VibeConsole began counting on {}",
+            date(today() - counted_for + 1)
+        )),
+        (None, None) => None,
+        _ => Some("one of the days can't be read".into()),
+    };
+    let before = (RANGES[row].1 > 0).then(|| match &why {
+        Some(why) => Err(why.as_str()),
+        None => Ok(&before[..]),
+    });
+    let text = tables(&days, range, before, &config, ui.program().as_ref());
     let agent = config.look.default_agent;
     let counted = days.iter().any(|(_, day)| !day.0.is_empty());
     let mut asks = false;
     if counted {
         let title = format!(
-            "Who writes the report?\n\nVibeConsole writes the tables and charts itself. {agent} can add what stands out and recommendations. It then gets those tables through your own login: the names of your controls, programs, shortcuts, prompts, sequences, apps, agents and projects, each with its count. It also gets what is on each control, in the same words. Never prompt text, typed or spoken text, commands, links or folders. Asked every time."
+            "Who writes the report?\n\nVibeConsole writes the tables and charts itself. {agent} can add what stands out and recommendations. It then gets those tables through your own login: the names of your controls, programs, shortcuts, prompts, sequences, apps, agents and projects, each with its count, now and in the time before. It also gets what is on each control, in the same words. Never prompt text, typed or spoken text, commands, links or folders. Asked every time."
         );
         let rows = [
             "VibeConsole alone: send nothing".into(),

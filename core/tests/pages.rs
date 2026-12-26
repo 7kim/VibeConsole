@@ -33,7 +33,7 @@ fn session() -> (Pages, Agents, Lights) {
     let pages = Pages {
         prompt_names: vec!["once.md".into(), "plan.md".into()],
         tuning_rows: tuning_rows(&config, (None, None), false),
-        insights: insights(&[(20_000, day)], 20_000, 30, 2).0,
+        insights: insights(&[(20_000, day)], 20_000, 30, 2, &None).0,
         view: Some(config),
         ..Pages::default()
     };

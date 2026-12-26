@@ -3022,7 +3022,7 @@ impl Terminal {
         // v7.7 tickets 161, 164: needs you → anything else is an answer, with its wait.
         for wait in self.agents.track(Instant::now(), &self.lights) {
             let secs = wait.as_secs().to_string();
-            self.usage_pending.add("answered", &secs, 1);
+            (self.usage_pending).add_in(self.project.as_deref(), "answered", &secs, 1);
         }
         if self.usage_at.elapsed() >= Duration::from_secs(30) {
             self.flush_usage(); // v7.7 ticket 164

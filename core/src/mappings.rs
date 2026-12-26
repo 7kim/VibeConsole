@@ -348,7 +348,7 @@ pub fn control_name(
 }
 
 /// A pad note's gesture as a label suffix ("" for a plain press).
-fn note_gesture(control: Control) -> &'static str {
+pub(crate) fn note_gesture(control: Control) -> &'static str {
     use crate::gamepad::{Press, press_of};
     match (control.direction, press_of(control)) {
         (1, _) => " hard press",

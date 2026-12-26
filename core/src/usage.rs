@@ -1,6 +1,7 @@
 //! v7.7 ticket 164: what you use, counted per day, kept on this computer. Counts only:
 //! never the text of a key or a prompt. One file per day, `YYYY-MM-DD.tsv`, rows of
-//! `kind<TAB>key<TAB>count`.
+//! `kind<TAB>key<TAB>count`, and since v9 ticket 159 `<TAB>project`: the current one's name, empty
+//! when there was none. A row without it is from before, or doesn't say.
 use crate::Result;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -93,12 +94,51 @@ pub fn word(mapping: &crate::mappings::Mapping) -> String {
     }
 }
 
+/// v9 ticket 159: every word `mapping` can be counted under: a step's own for a sequence that
+/// sends one a press, with a saved one's name before it.
+pub fn words(mapping: &crate::mappings::Mapping, config: &crate::mappings::Config) -> Vec<String> {
+    use crate::actions::Action;
+    let step = |action: &Action| {
+        word(&crate::mappings::Mapping {
+            action: action.clone(),
+            ..mapping.clone()
+        })
+    };
+    match &mapping.action {
+        Action::PromptSequence(steps) | Action::Choice(steps) => steps.iter().map(step).collect(),
+        Action::SavedSequence(name) => {
+            let steps = crate::mappings::saved_sequence(config, name).unwrap_or_default();
+            steps.iter().map(|s| saved_word(name, &step(s))).collect()
+        }
+        _ => vec![word(mapping)],
+    }
+}
+/// What a saved sequence's step is counted as.
+pub fn saved_word(sequence: &str, step: &str) -> String {
+    format!("{sequence}: {step}")
+}
+/// What `control` firing `word` is counted under (kind `control`).
+pub fn fired_key(control: &str, word: &str) -> String {
+    name(&format!("{control} → {word}"))
+}
+/// A name as it is kept: one line of 160 characters.
+fn name(name: &str) -> String {
+    (name.chars().take(160))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 /// A fired family, its count, and what fired in it.
 pub type Family<'a> = (&'a str, u64, Vec<(String, u64)>);
 
-/// One day's counts by (kind, key).
+/// Counts by (kind, key).
+pub type Counts = BTreeMap<(String, String), u64>;
+/// v9 ticket 159: which project's counts: None is all, `Some(None)` those with no current project.
+pub type OfProject = Option<Option<String>>;
+
+/// One day's counts, and the part of them known by the project that was current.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Day(pub BTreeMap<(String, String), u64>);
+pub struct Day(pub Counts, pub BTreeMap<Option<String>, Counts>);
 
 impl Day {
     /// Adds `n` to (kind, key). The key is a name (a control, a family, a prompt file),
@@ -107,17 +147,41 @@ impl Day {
         if n == 0 || !KINDS.contains(&kind) {
             return;
         }
-        let key = key
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .take(160)
-            .collect::<String>();
-        *self.0.entry((kind.into(), key)).or_default() += n;
+        *self.0.entry((kind.into(), name(key))).or_default() += n;
+    }
+    /// [`Self::add`], known to be `project`'s (None: no project was current).
+    pub fn add_in(&mut self, project: Option<&str>, kind: &'static str, key: &str, n: u64) {
+        let mut one = Day::default();
+        one.add(kind, key, n);
+        if !one.0.is_empty() {
+            one.1.insert(project.map(name), one.0.clone());
+            self.merge(&one);
+        }
     }
     pub fn merge(&mut self, other: &Day) {
-        for ((kind, key), n) in &other.0 {
-            *self.0.entry((kind.clone(), key.clone())).or_default() += n;
+        fn add(to: &mut Counts, from: &Counts) {
+            for (key, n) in from {
+                *to.entry(key.clone()).or_default() += n;
+            }
         }
+        add(&mut self.0, &other.0);
+        for (project, counts) in &other.1 {
+            add(self.1.entry(project.clone()).or_default(), counts);
+        }
+    }
+    /// v9 ticket 159: `of`'s counts alone.
+    pub fn only(&self, of: &OfProject) -> Day {
+        match of {
+            None => self.clone(),
+            Some(project) => {
+                let counts = self.1.get(project).cloned().unwrap_or_default();
+                Day(counts.clone(), [(project.clone(), counts)].into())
+            }
+        }
+    }
+    /// v9 ticket 159: whether something fired here that has no name: counted before v9 ticket 18.
+    pub fn unnamed(&self) -> bool {
+        self.total("control") < self.total("family")
     }
     pub fn total(&self, kind: &str) -> u64 {
         self.of(kind).map(|(_, n)| n).sum()
@@ -164,23 +228,35 @@ impl Day {
             .collect()
     }
     pub fn text(&self) -> String {
-        self.0
-            .iter()
-            .map(|((kind, key), n)| format!("{kind}\t{key}\t{n}\n"))
-            .collect()
+        let known = |at: &(String, String)| self.1.values().filter_map(|c| c.get(at)).sum::<u64>();
+        let loose = (self.0.iter())
+            .map(|(at, n)| (at, n.saturating_sub(known(at))))
+            .filter(|(_, n)| *n > 0)
+            .map(|((kind, key), n)| format!("{kind}\t{key}\t{n}\n"));
+        let split = self.1.iter().flat_map(|(project, counts)| {
+            let project = project.as_deref().unwrap_or_default();
+            (counts.iter()).map(move |((kind, key), n)| format!("{kind}\t{key}\t{n}\t{project}\n"))
+        });
+        loose.chain(split).collect()
     }
-    /// A day file; any row that isn't `known kind<TAB>key<TAB>number` makes it corrupt.
+    /// A day file; any row that isn't `known kind<TAB>key<TAB>number`, with or without a project,
+    /// makes it corrupt.
     pub fn parse(text: &str) -> Result<Day> {
         let mut day = Day::default();
         for (number, line) in text.lines().enumerate() {
-            let [kind, key, n] = line.split('\t').collect::<Vec<_>>()[..] else {
-                return Err(format!("line {}: expected kind, key, count", number + 1).into());
+            let (kind, key, n, project) = match line.split('\t').collect::<Vec<_>>()[..] {
+                [kind, key, n] => (kind, key, n, None),
+                [kind, key, n, project] => (kind, key, n, Some(project)),
+                _ => return Err(format!("line {}: expected kind, key, count", number + 1).into()),
             };
             let kind = KINDS
                 .iter()
                 .find(|k| **k == kind)
                 .ok_or_else(|| format!("line {}: unknown kind {kind:?}", number + 1))?;
-            day.add(kind, key, n.parse()?);
+            match project {
+                None => day.add(kind, key, n.parse()?),
+                Some(p) => day.add_in(Some(p).filter(|p| !p.is_empty()), kind, key, n.parse()?),
+            }
         }
         Ok(day)
     }
@@ -228,10 +304,13 @@ pub fn weekday(days: i64) -> i64 {
 }
 /// Today's day number in local time.
 pub fn today() -> i64 {
-    let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_secs());
-    match crate::system::clock::local(now) {
+    day_of(std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_secs()))
+}
+/// The day number in local time of `at`, in seconds since 1970.
+pub fn day_of(at: u64) -> i64 {
+    match crate::system::clock::local(at) {
         Some(at) => days_from_civil(at.year.into(), at.month, at.day),
-        None => (now / 86400) as i64,
+        None => (at / 86400) as i64,
     }
 }
 pub fn file(dir: &Path, day: i64) -> PathBuf {

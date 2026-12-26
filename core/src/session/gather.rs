@@ -513,7 +513,13 @@ impl Pages {
             days => days,
         };
         let (days, notices) = load(dir, today, range.max(280));
-        (self.insights, self.fired) = insights(&days, today, range, self.insights_range);
+        (self.insights, self.fired, self.insights_projects) = insights(
+            &days,
+            today,
+            range,
+            self.insights_range,
+            &self.insights_project,
+        );
         notices.into_iter().next()
     }
 }
