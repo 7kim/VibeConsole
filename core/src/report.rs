@@ -164,8 +164,10 @@ pub fn tables(
         date(last)
     );
     if all.0.is_empty() {
-        return out
-            + "Nothing was counted in this time. Use VibeConsole for a while, or choose a longer range.\n";
+        // An empty range is when every assignment is unused, so still list them.
+        out += "Nothing was counted in this time. Use VibeConsole for a while, or choose a longer range.\n";
+        out += &unused(&all, first, config, program);
+        return out;
     }
     // Its names have to be known on both sides: a share of them would read as a rise.
     let earlier = before.map(|before| {

@@ -225,7 +225,7 @@ fn an_agent_adds_words_and_a_failure_keeps_the_tables() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A range with nothing in it says so and asks no agent.
+/// A range with nothing in it says so, asks no agent and lists every assignment as unused.
 #[test]
 fn an_empty_range_says_nothing_was_counted() {
     let (dir, home, mut ui) = setup("report-empty");
@@ -237,6 +237,21 @@ fn an_empty_range_says_nothing_was_counted() {
         text.contains("Nothing was counted") && !text.contains("mermaid"),
         "{text}"
     );
+    let config = mappings::load_config(&dir.join("mappings.tsv")).unwrap();
+    let own = config.profiles.iter().map(|p| p.mappings.len());
+    let assigned = config.mappings.len() + own.sum::<usize>();
+    let unused = part(&text, "## Assigned but not used");
+    let listed = unused.lines().filter(|l| l.starts_with('|')).count();
+    assert!(assigned > 0);
+    assert_eq!(listed, assigned + 2, "{unused}"); // and the table's two heading lines
+    let unread = "Some of this time's counts can't be read";
+    assert!(!text.contains(unread), "{text}");
+    // A day that can't be read may have used them: the report says so, not only the screen.
+    std::fs::create_dir(crate::usage::file(ui.usage.as_ref().unwrap(), today())).unwrap();
+    std::fs::remove_file(&reports(&home.join("Documents"))[0]).unwrap();
+    run(&mut ui, &dir, &[Enter, Enter, Escape]);
+    let text = std::fs::read_to_string(&reports(&home.join("Documents"))[0]).unwrap();
+    assert!(text.contains(unread), "{text}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

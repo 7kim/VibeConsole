@@ -65,7 +65,10 @@ pub(super) fn ask_report(ui: &mut impl Ui, path: &Path) -> Result<()> {
         Some(why) => Err(why.as_str()),
         None => Ok(&before[..]),
     });
-    let text = tables(&days, range, before, &config, ui.program().as_ref());
+    let mut text = tables(&days, range, before, &config, ui.program().as_ref());
+    if !notices.is_empty() {
+        text += "\nSome of this time's counts can't be read, so what was used then may be listed as not used.\n";
+    }
     let agent = config.look.default_agent;
     let counted = days.iter().any(|(_, day)| !day.0.is_empty());
     let mut asks = false;

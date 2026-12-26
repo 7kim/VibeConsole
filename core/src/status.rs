@@ -3187,7 +3187,8 @@ fn remove_entries(path: &Path, tool: Tool, saved: &Path) -> Result<String> {
             return Err(refused(what).into());
         }
     };
-    let left = without_ours(&text, tool, theirs.as_deref()).map_err(|e| refused(e.to_string()))?;
+    let left = without_ours(&text, tool, theirs.as_deref())
+        .map_err(|e| crate::staged(crate::Stage::Validation)(refused(e.to_string())))?;
     let Some((left, line_ours)) = left else {
         return Ok(format!("Nothing to remove in {}", path.display()));
     };
@@ -3207,10 +3208,7 @@ fn remove_entries(path: &Path, tool: Tool, saved: &Path) -> Result<String> {
 
 /// v9 ticket 25: takes VibeConsole's own extension file away, and the folder made for it. A
 /// copy that isn't exactly VibeConsole's is kept under a backup name.
-fn remove_in(path: &Path, tool: Tool, saved: &Path) -> Result<String> {
-    let Install::File(ours) = tool.install else {
-        return remove_entries(path, tool, saved);
-    };
+fn remove_file(path: &Path, ours: &str) -> Result<String> {
     let text = match std::fs::read(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -3233,6 +3231,15 @@ fn remove_in(path: &Path, tool: Tool, saved: &Path) -> Result<String> {
         let _ = std::fs::remove_dir(folder); // only when empty
     }
     Ok(note + ". Restart running agents to unload it.")
+}
+
+/// What Remove does to the agent's file at `path`; a failure names its stage.
+fn remove_in(path: &Path, tool: Tool, saved: &Path) -> Result<String> {
+    match tool.install {
+        Install::File(ours) => remove_file(path, ours),
+        Install::Json => remove_entries(path, tool, saved),
+    }
+    .map_err(crate::staged(crate::Stage::FileIo))
 }
 
 fn install_in(path: &Path, tool: Tool) -> Result<String> {
@@ -4251,6 +4258,7 @@ mod tests {
             std::fs::write(&path, bad).unwrap();
             assert!(!removable_in(&path, claude));
             let error = remove_in(&path, claude, &saved).unwrap_err().to_string();
+            assert!(error.starts_with("validation: "), "{error}");
             assert!(error.contains("not changed: "), "{error}");
             assert_eq!((read().as_str(), files()), (bad, count));
         }
@@ -4273,6 +4281,40 @@ mod tests {
         assert!(!removable_in(&path, claude));
         let note = remove_in(&path, claude, &saved).unwrap();
         assert!(note.starts_with("Nothing to remove (no "), "{note}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// PR 763: a hook Remove that cannot read or write the file names its stage.
+    #[test]
+    fn a_failed_hook_remove_names_its_stage() {
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-unhook-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = dir.join("statusline-command");
+        // Claude Code: the settings path is a directory, so the read fails.
+        let json = dir.join("settings.json");
+        std::fs::create_dir(&json).unwrap();
+        let error = remove_in(&json, TOOLS[0], &saved).unwrap_err().to_string();
+        assert!(error.starts_with("file I/O: "), "{error}");
+        assert!(error.contains("not changed: "), "{error}");
+        // Oh My Pi: the extension path is a directory, so the read fails.
+        let omp = *TOOLS.iter().find(|t| t.program == "omp").unwrap();
+        let file = dir.join(omp.file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let error = remove_in(&file, omp, &saved).unwrap_err().to_string();
+        assert!(error.starts_with("file I/O: "), "{error}");
+        // After a real install, a blocked save is still a staged file error and changes nothing.
+        let path = dir.join("hooks.json");
+        std::fs::write(&path, "{}").unwrap();
+        install_in(&path, TOOLS[1]).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let blocked = dir.join("hooks.json.vibeconsole-tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        let error = remove_in(&path, TOOLS[1], &saved).unwrap_err().to_string();
+        assert!(error.starts_with("file I/O: "), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
