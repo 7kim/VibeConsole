@@ -1399,24 +1399,19 @@ impl Pages {
                         _ => mark,
                     };
                     let folder = AgentRow {
-                        name: String::new(),
-                        project: String::new(),
                         folder: directory,
-                        workspace: None,
-                        window: String::new(),
                         state,
                         host: None,
-                        wait: None,
-                        hour: String::new(),
-                        context: None,
-                        in_state: None,
-                        said: None,
-                        closes: false,
+                        ..AgentRow::unknown(agent)
                     }
                     .place();
+                    let closes = match run.agents.closing.contains_key(&agent.name) {
+                        true => format!(" · {CLOSES}"),
+                        false => String::new(),
+                    };
                     rows.push(one(
                         format!(
-                            "{} · {host} · {folder}{mark} · {}",
+                            "{} · {host} · {folder}{mark} · {}{closes}",
                             agent.name,
                             run.agents.state_text(&agent.name, state)
                         ),

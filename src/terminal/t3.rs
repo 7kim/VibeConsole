@@ -188,10 +188,9 @@ pub(super) fn keep_thread(
     Ok(())
 }
 
-/// 3 Agents › a T3 Code agent: its own rows.
-pub(super) const ROWS: [&str; 2] = ["Read last reply", "New thread at the next prompt"];
-pub(super) fn agent_row(ui: &mut impl Ui, agent: &str, row: usize) -> Result<()> {
-    let said = if row == 0 {
+/// 3 Agents › a T3 Code agent: Read last reply, or New thread at the next prompt.
+pub(super) fn agent_row(ui: &mut impl Ui, agent: &str, new_thread: bool) -> Result<()> {
+    let said = if !new_thread {
         match vibeconsole_core::t3::read(agent) {
             Ok(Some(reply)) => {
                 // Rows scroll; a title is cut at the pane.

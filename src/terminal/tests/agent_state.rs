@@ -24,6 +24,7 @@ pub(super) fn with_agents(name: &str, agents: &[(&str, Lives)]) -> (PathBuf, Ter
         .map(|(name, host)| {
             let launch = match host {
                 Lives::T3 => "t3", // its launch is a model
+                Lives::AppServer => "codex",
                 _ => "claude",
             };
             let mut agent = mappings::Agent::new(name, launch, name).unwrap();

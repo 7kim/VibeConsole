@@ -47,6 +47,14 @@ def expose(late, node):
     (Path(late) / Path(node).name).symlink_to(f"host/{Path(node).name}")
 
 
+def hold_enter(master, seconds=1.5):
+    """Enter held, as a terminal gives it: a press again and again."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        os.write(master, b"\r")
+        time.sleep(0.03)
+
+
 def mapping(context, label, message, channel, id, keys, behavior="hold", action="shortcut"):
     """One mappings.json entry: a shortcut (`keys`), or another action word with no keys."""
     return {"context": context, "label": label, "input": "pad", "message": message, "channel": channel,

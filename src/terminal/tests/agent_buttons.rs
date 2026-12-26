@@ -1,6 +1,7 @@
-//! v9 ticket 24: what Enter on an agent offers on 1 Live, the one-second hold, the "close when
+//! v9 ticket 24: what Enter on an agent offers on 1 Live and 3 Agents, the one-second hold, the "close when
 //! finished" mark, and the tmux pop-up switch.
 
+use super::super::agent_buttons::AgentDo;
 use super::agent_state::with_agents;
 use super::*;
 use crate::actions::{Action, Target};
@@ -365,5 +366,313 @@ fn the_pop_up_switch_is_saved_and_says_what_it_does() {
     assert!(popup());
     press(&[Down, Enter]);
     assert!(!popup());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 173: Enter on the first agent row of 3 Agents, then `steps`; what it opens, if
+/// anything, runs as the session runs it. The screens.
+fn on_agents(ui: &mut Terminal, steps: Vec<Step>) -> String {
+    ui.tab = 2;
+    ui.read_view(None);
+    let agent = Open::Command(AGENT);
+    ui.menu = (ui.tab_panes(2, 80, usize::MAX).into_iter())
+        .flat_map(|(_, entries)| entries)
+        .position(|(_, open)| open == Some(agent))
+        .unwrap();
+    ui.at_menu = true;
+    ui.script = Some(Play {
+        steps: ([Step::Key(Enter)].into_iter())
+            .chain(steps)
+            .chain([Step::Key(Escape)])
+            .collect(),
+        ..Default::default()
+    });
+    let path = ui.path.clone();
+    let mut current = mappings::load(&path).unwrap();
+    while let Some(command) = command_menu(ui).unwrap() {
+        assert!(!dispatch_menu(ui, &path, &mut current, command).unwrap());
+        ui.read_view(None);
+        ui.at_menu = true;
+    }
+    let play = ui.script.take().unwrap();
+    assert!(play.steps.is_empty(), "{} steps left", play.steps.len());
+    play.screens.join("\n----\n")
+}
+/// Down to row `at` of the menu, and Enter on it.
+fn pick_row(at: usize) -> Vec<Step> {
+    keys(&vec![Down; at])
+        .into_iter()
+        .chain(keys(&[Enter]))
+        .collect()
+}
+
+/// On every host both menus offer the same, with the same reasons, and send the same.
+#[test]
+fn both_pages_offer_and_send_the_same_on_every_host() {
+    const FOUR: [&str; 4] = [
+        "Go to it",
+        "Send a prompt",
+        "Close when finished",
+        "Close now",
+    ];
+    for (i, host) in Lives::ALL.into_iter().enumerate() {
+        let name = format!("bt-same{i}");
+        let (dir, mut ui, ran) = agents(&format!("buttons-same{i}"), &[(&name, host)], Ok("ok"));
+        let prompts = crate::actions::prompts_dir_for(&ui.path).unwrap();
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::write(prompts.join("aa"), "Review it\n").unwrap();
+        for state in [
+            Idle,
+            Thinking,
+            NeedsDecision,
+            Finished,
+            AgentState::StatusUnknown,
+        ] {
+            ui.agents.states[0].2 = state;
+            let four = |screens: String| {
+                FOUR.map(|row| {
+                    let line = screens.lines().find(|line| line.contains(row));
+                    let line = line.unwrap_or_else(|| panic!("{row}: {screens}"));
+                    line[line.find(row).unwrap()..]
+                        .trim_end_matches([' ', '│'])
+                        .to_owned()
+                })
+            };
+            let live = four(on_live(&mut ui, keys(&[Escape])));
+            let page = four(on_agents(&mut ui, keys(&[Escape])));
+            assert_eq!(live, page, "{host:?} {state:?}");
+        }
+        let closes = host.cannot(mappings::Ability::Close).is_none();
+        crate::status::write(&name, Thinking).unwrap();
+        for page in [on_live, on_agents] {
+            ui.refresh_agent_states();
+            page(
+                &mut ui,
+                pick_row(1).into_iter().chain(keys(&[Enter])).collect(),
+            );
+            let sent = ran.recv_timeout(SOON).unwrap();
+            assert!(
+                matches!(&sent, Action::Prompt { target: Target::Agent(to), enter: true, .. } if *to == name),
+                "{host:?}: {sent:?}"
+            );
+            page(&mut ui, pick_row(2));
+            // Rex and the app server aren't there in a test: once asked, "not running" counts.
+            if host != Lives::Rex && host != Lives::AppServer {
+                assert_eq!(ui.agents.closing.contains_key(&name), closes, "{host:?}");
+            }
+            ui.agents.closing.clear();
+            let hold = if closes { held(1020) } else { Vec::new() };
+            page(&mut ui, pick_row(3).into_iter().chain(hold).collect());
+            match closes {
+                true => assert_eq!(
+                    ran.recv_timeout(SOON).unwrap(),
+                    Action::CloseAgent {
+                        agent: name.clone(),
+                        finished: false
+                    },
+                    "{host:?}"
+                ),
+                false => no_job(&ran),
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+/// Go to it goes the same way from both.
+#[test]
+fn going_to_an_agent_is_the_same_from_both_pages() {
+    for (i, host) in Lives::ALL.into_iter().enumerate() {
+        let name = format!("bt-goes{i}");
+        let (dir, mut ui, ran) = agents(&format!("buttons-goes{i}"), &[(&name, host)], Ok("ok"));
+        ui.agents.states[0].2 = Thinking;
+        let [live, page] = [on_live, on_agents].map(|page| {
+            ui.notice.clear();
+            // tmux finds no window here and offers a start: Esc.
+            let more = if host == Lives::Tmux {
+                vec![Escape]
+            } else {
+                vec![]
+            };
+            page(
+                &mut ui,
+                pick_row(0).into_iter().chain(keys(&more)).collect(),
+            );
+            // Sent, its answer may be in already; not sent, the notice says why.
+            let said = std::mem::take(&mut ui.notice);
+            match said == "ok" || said.starts_with("Opening ") {
+                true => Ok(ran.recv_timeout(SOON).unwrap()),
+                false => Err(said),
+            }
+        });
+        assert_eq!(live, page, "{host:?}");
+        assert_ne!(live, Err(String::new()), "{host:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn close_now_in_3_agents_needs_the_hold_and_a_transition_cancels_it() {
+    let (dir, mut ui, ran) = agents("buttons-page", &[("bt-page", Lives::Rex)], Ok("Closed"));
+    let steps = |more: Vec<Step>| pick_row(3).into_iter().chain(more).collect::<Vec<_>>();
+    let mut short = held(600);
+    short.push(Step::Advance(Duration::from_millis(400)));
+    short.extend(held(600));
+    short.extend(keys(&[Escape]));
+    on_agents(&mut ui, steps(short));
+    no_job(&ran);
+    let cancels: [fn(&mut Terminal) -> Result<()>; 3] = [
+        |ui| ui.pause(PauseCause::PauseCommand),
+        |ui| ui.release_all(ModeCause::ReleaseAll),
+        |ui| ui.program_lost(),
+    ];
+    for cancel in cancels {
+        let mut cancelled = held(600);
+        cancelled.push(Step::With(Box::new(cancel)));
+        on_agents(&mut ui, steps(cancelled));
+        assert!(ui.agents.closing_now.is_empty());
+        no_job(&ran);
+    }
+    let screens = on_agents(&mut ui, steps(held(1020)));
+    assert!(screens.contains("Hold Enter"), "{screens}");
+    let close = Action::CloseAgent {
+        agent: "bt-page".into(),
+        finished: false,
+    };
+    assert_eq!(ran.recv_timeout(SOON).unwrap(), close);
+    let until = Instant::now() + SOON;
+    while !ui.agents.closing_now.is_empty() && Instant::now() < until {
+        ui.take_results();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!((ui.notice.as_str(), ui.error.as_str()), ("Closed", ""));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// One mark: set on either page, shown on both, undone on either.
+#[test]
+fn a_mark_is_the_same_on_both_pages() {
+    let (dir, mut ui, _ran) = agents("buttons-both", &[("bt-both", Lives::Tmux)], Ok("Closed"));
+    crate::status::write("bt-both", Thinking).unwrap();
+    ui.refresh_agent_states();
+    let shown = |ui: &Terminal| {
+        [0, 2].map(|tab| {
+            (ui.tab_panes(tab, 140, usize::MAX).into_iter())
+                .flat_map(|(_, entries)| entries)
+                .flat_map(|(lines, _)| lines)
+                .any(|line| line.contains("closes when finished"))
+        })
+    };
+    ui.read_view(None);
+    for (set, undo) in [
+        (
+            on_live as fn(&mut Terminal, Vec<Step>) -> String,
+            on_agents as fn(&mut Terminal, Vec<Step>) -> String,
+        ),
+        (on_agents, on_live),
+    ] {
+        assert_eq!(shown(&ui), [false; 2]);
+        set(&mut ui, pick_row(2));
+        assert_eq!(shown(&ui), [true; 2]);
+        let screens = undo(&mut ui, pick_row(2));
+        assert!(screens.contains("Keep it open"), "{screens}");
+    }
+    assert_eq!(shown(&ui), [false; 2]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 3 Agents' own rows come after the four, and each does what it says.
+#[test]
+fn the_pages_own_rows_do_what_they_say() {
+    let own = |name: &str, host, at: usize, then: &[Key]| {
+        let (dir, mut ui, _ran) = agents(name, &[(name, host)], Ok("ok"));
+        let steps = pick_row(4 + at).into_iter().chain(keys(then)).collect();
+        let screens = on_agents(&mut ui, steps);
+        let config = mappings::load_config(&ui.path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        (screens, config.agents)
+    };
+    let (screens, agents) = own("bt-edit", Lives::Tmux, 0, &[Escape]);
+    assert!(screens.contains("Agent name"), "{screens}");
+    assert_eq!(agents.len(), 1);
+    let (screens, agents) = own("bt-stay", Lives::Tmux, 1, &[Enter]); // Cancel
+    assert!(screens.contains("Remove this agent?"), "{screens}");
+    assert_eq!(agents.len(), 1);
+    let (_, agents) = own("bt-remove", Lives::Tmux, 1, &[Down, Enter]);
+    assert!(agents.is_empty());
+    let (screens, _) = own("bt-session", Lives::Orca, 2, &[Escape]);
+    assert!(screens.contains("Not saved: process: "), "{screens}"); // Orca wasn't there to ask
+    assert!(screens.contains("Choose session"), "{screens}");
+    let (screens, _) = own("bt-screen", Lives::Rex, 2, &[Enter]);
+    assert!(
+        screens.contains("Read its screen: Rex isn't installed"),
+        "{screens}"
+    );
+    assert!(!screens.contains("Close it"), "{screens}");
+    let (screens, _) = own("bt-reply", Lives::T3, 2, &[Enter]);
+    assert!(screens.contains("no T3 Code thread yet"), "{screens}");
+    let (screens, _) = own("bt-new", Lives::T3, 3, &[Enter]);
+    assert!(
+        screens.contains("next prompt starts a new thread"),
+        "{screens}"
+    );
+    let (screens, agents) = own("bt-back", Lives::Tmux, 2, &[]);
+    assert!(screens.contains("Back"), "{screens}");
+    assert_eq!(agents.len(), 1);
+}
+
+/// Added or moved to another host just now: what its host can do, and no word of its state.
+#[test]
+fn an_agent_whose_state_is_not_known_yet_offers_what_its_host_can_do() {
+    let (dir, mut ui, ran) = agents("buttons-fresh", &[("bt-fresh", Lives::T3)], Ok("Closed"));
+    ui.agents.states[0].2 = Finished; // the old host's word
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    config.agents[0].host = Lives::Tmux;
+    config.agents[0].launch = "claude".into();
+    mappings::save_config(&ui.path, &config).unwrap();
+    let screens = on_agents(&mut ui, keys(&[Escape]));
+    assert!(screens.contains("bt-fresh · STATUS UNKNOWN"), "{screens}");
+    assert!(!screens.contains("(unavailable: "), "{screens}");
+    on_agents(&mut ui, pick_row(3).into_iter().chain(held(1020)).collect());
+    assert!(matches!(
+        ran.recv_timeout(SOON).unwrap(),
+        Action::CloseAgent { .. }
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What changed while the menu was open counts: a finish it had not said yet, an agent gone from
+/// the list, a pick whose command never ran.
+#[test]
+fn a_menu_in_3_agents_acts_on_what_is_there_now() {
+    let (dir, mut ui, ran) = agents("buttons-now3", &[("bt-now3", Lives::Tmux)], Ok("Closed"));
+    ui.agents.states.clear(); // not known yet
+    let finished = Step::With(Box::new(|_| crate::status::write("bt-now3", Finished)));
+    let mut steps = keys(&[Down, Down]);
+    steps.push(finished);
+    steps.extend(keys(&[Enter]));
+    let screens = on_agents(&mut ui, steps);
+    assert!(screens.contains("STATUS UNKNOWN"), "{screens}");
+    assert!(ui.notice.contains("it has finished"), "{}", ui.notice);
+    assert!(ui.agents.closing.is_empty());
+    no_job(&ran);
+
+    ui.agent_picked = Some(("bt-now3".into(), AgentDo::Remove)); // its command failed
+    let screens = on_agents(&mut ui, keys(&[Escape]));
+    assert!(ui.agent_picked.is_none() && !screens.contains("Remove this agent?"));
+
+    let path = ui.path.clone();
+    let mut steps = keys(&[Down; 5]); // Remove
+    steps.push(Step::With(Box::new(move |_| {
+        let mut config = mappings::load_config(&path)?;
+        config.agents.clear();
+        mappings::save_config(&path, &config)
+    })));
+    steps.extend(keys(&[Enter, Enter])); // Back
+    let screens = on_agents(&mut ui, steps);
+    assert!(
+        screens.contains("bt-now3 was renamed or removed"),
+        "{screens}"
+    );
+    assert!(!screens.contains("Agent name"), "{screens}");
     std::fs::remove_dir_all(dir).unwrap();
 }

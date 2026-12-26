@@ -24,6 +24,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import akai  # noqa: E402
 import real_codex  # noqa: E402
+from run import hold_enter  # noqa: E402
 
 STANDIN = r'''import json, os, subprocess, sys, time, tty
 def say(state, **more):
@@ -176,10 +177,11 @@ def main(root):
         r.wait("stand-in ready", 8)
         r.type("esc")
         real_codex.pick(r, "tee")
-        real_codex.pick(r, "Close it")
-        r.wait("Close tee?")
-        real_codex.pick(r, "Close it")
-        r.wait("tee is closed", 8)
+        real_codex.pick(r, "Close now")
+        r.wait("Hold Enter")
+        mark = len(r.data)
+        hold_enter(r.master)
+        r.wait("Closed tee", 10, since=mark)
         real_codex.until("only the shell to stay", lambda: [t["address"] for t in terminals()] == [at], 5)
         print("ok: 3 Agents read its screen and closed it; the shell beside it stayed")
     except BaseException:

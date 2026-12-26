@@ -52,11 +52,9 @@ fn a_new_agent_lives_in_rex_when_it_is_installed_and_in_tmux_when_not() {
 }
 
 #[test]
-fn a_rex_agents_row_says_what_is_missing_and_closing_asks_first() {
+fn a_rex_agents_row_says_what_is_missing_and_reads_its_screen() {
     let mut keys = vec![Enter, Enter]; // the default folder, octave
     keys.extend([Enter, Down, Down, Enter, Enter]); // Read its screen, Back
-    keys.extend([Enter, Down, Down, Down, Enter, Enter]); // Close it, Cancel
-    keys.extend([Enter, Down, Down, Down, Enter, Down, Enter, Enter]); // Close it, Back
     // Renamed: its session goes by the same window.
     keys.extend([
         Enter,
@@ -75,12 +73,9 @@ fn a_rex_agents_row_says_what_is_missing_and_closing_asks_first() {
         "Rex isn't installed; its docs",
         "Works on rex: start, send a prompt",
         "Read its screen: Rex isn't installed",
-        "Close rx? What it is doing ends",
-        "Not closed: Rex isn't installed",
     ] {
         assert!(screens.contains(says), "{says}: {screens}");
     }
-    assert_eq!(screens.matches("Not closed").count(), 1, "{screens}");
     assert_eq!(
         (agents[0].name.as_str(), agents[0].window.as_str()),
         ("rx2", "rx")

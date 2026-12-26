@@ -4891,11 +4891,18 @@ fn a_walk_of_the_tabs_opens_every_old_command_and_settings_row() {
         ui.read_view(None);
         let opens = (ui.tab_panes(tab, 80, usize::MAX).into_iter())
             .flat_map(|(_, entries)| entries)
-            .filter(|(_, open)| open.is_some())
-            .count();
-        for row in 0..opens {
+            .filter_map(|(_, open)| open)
+            .collect::<Vec<_>>();
+        for (row, open) in opens.into_iter().enumerate() {
             let mut steps = vec![Step::Key(Key::Character(digit))];
             steps.extend((0..row).map(|_| Step::Key(Key::Down)));
+            // v9 ticket 173: an agent's row offers its menu first; Edit, after the four choices,
+            // is its command.
+            let agents = AGENT..AGENT + ui.pages.view.as_ref().unwrap().agents.len();
+            if matches!(open, Open::Command(id) if agents.contains(&id)) {
+                steps.push(Step::Key(Key::Enter));
+                steps.extend((0..4).map(|_| Step::Key(Key::Down)));
+            }
             // An Esc closes What moved (8 System › About), one more leaves.
             steps.extend([Key::Enter, Key::Escape, Key::Escape].map(Step::Key));
             // Counted from the first row: forget the rows tabs were left on (ticket 177).
@@ -34921,7 +34928,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 21773;
+    const TERMINAL_LINES: usize = 21762;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`. v9 ticket 21 counts T3 too, ticket 22 Rex
     /// (six more: starting, state, going to it, a knob's line, the default, its rows).

@@ -1,5 +1,5 @@
 //! v9 ticket 22: agents in Rex on the screens: going to one, and its rows in 3 Agents. Agents in
-//! herdr-core (ticket 20) share the rows.
+//! herdr-core (ticket 20) share them.
 
 use super::*;
 use vibeconsole_core::rex::{self, Seen};
@@ -69,49 +69,27 @@ pub(super) fn words(agent: &mappings::Agent, state: String) -> String {
     }
 }
 
-pub(super) const ROWS: [&str; 2] = ["Read its screen", "Close it"];
-pub(super) fn agent_row(
-    ui: &mut impl Ui,
-    agent: Option<&mappings::Agent>,
-    row: usize,
-) -> Result<()> {
-    let Some(agent) = agent else {
-        return Ok(());
-    };
+/// 3 Agents › Read its screen.
+pub(super) fn read_screen(ui: &mut impl Ui, agent: &mappings::Agent) -> Result<()> {
     let mappings::Agent { name, window, .. } = agent;
-    let said = if row == 0 {
-        let read = match herdr(agent.host) {
-            true => vibeconsole_core::herdr::read(window),
-            false => rex::read(window),
-        };
-        match read {
-            Ok(text) => {
-                let plain = |line: &str| line.replace(char::is_control, " ");
-                let lines = text.lines().map(plain).collect::<Vec<_>>();
-                // The newest lines: a long session has many thousands.
-                let newest = &lines[lines.len().saturating_sub(500)..];
-                let rows = wrapped_rows(ui, newest);
-                if !rows.is_empty() {
-                    choose(ui, &format!("{name}'s screen · Esc: back"), &rows)?;
-                    return Ok(());
-                }
-                format!("{name}'s screen is empty.")
+    let read = match herdr(agent.host) {
+        true => vibeconsole_core::herdr::read(window),
+        false => rex::read(window),
+    };
+    let said = match read {
+        Ok(text) => {
+            let plain = |line: &str| line.replace(char::is_control, " ");
+            let lines = text.lines().map(plain).collect::<Vec<_>>();
+            // The newest lines: a long session has many thousands.
+            let newest = &lines[lines.len().saturating_sub(500)..];
+            let rows = wrapped_rows(ui, newest);
+            if !rows.is_empty() {
+                choose(ui, &format!("{name}'s screen · Esc: back"), &rows)?;
+                return Ok(());
             }
-            Err(error) => format!("Read its screen: {error}"),
+            format!("{name}'s screen is empty.")
         }
-    } else {
-        let sure = format!("Close {name}? What it is doing ends.");
-        if question(ui, &sure, &strings(&["Cancel", "Close it"]))? != Some(1) {
-            return Ok(());
-        }
-        let closed = match herdr(agent.host) {
-            true => vibeconsole_core::herdr::close(agent),
-            false => rex::close(agent),
-        };
-        match closed {
-            Ok(()) => format!("{name} is closed; a prompt starts it again."),
-            Err(error) => format!("Not closed: {error}"),
-        }
+        Err(error) => format!("Read its screen: {error}"),
     };
     choose(ui, &said, &strings(&["Back"]))?;
     Ok(())

@@ -2,17 +2,17 @@
 # requires-python = ">=3.12"
 # dependencies = ["pyte"]
 # ///
-"""v9 ticket 24: the real binary's buttons on an agent, and the tmux pop-up switch.
+"""v9 tickets 24 and 173: the real binary's buttons on an agent, and the tmux pop-up switch.
 Run: uv run scripts/emulate/check-agent-buttons.py (VIBECONSOLE_BINARY=… for the installed build)
 
 Checks, in drive.py's sandbox (--emulated, bwrap; tmux and the terminal are recorded, never run).
 Enter on a tmux agent on 1 Live sends it a saved prompt; Close now closes its window after Enter
 was held one second, and not after taps or a short hold; "Close when finished" stays on the row
-through other pages, leaves an agent that asks, and closes one that finished. With the pop-up off
-a started agent opens no terminal; on, session vibe is shown.
+through other pages, leaves an agent that asks, and closes one that finished. 3 Agents offers the same: a prompt is sent
+and the agent closed from there, and the mark is one. With the pop-up off a started agent opens no
+terminal; on, session vibe is shown.
 """
 import json
-import os
 from pathlib import Path
 import sys
 import time
@@ -20,6 +20,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from akai import load_programs  # noqa: E402
 from drive import Drive  # noqa: E402
+from run import hold_enter  # noqa: E402
 
 RAM = load_programs()[1]  # Program 1
 PAD = {"context": 0, "label": "Bank A Pad 1", "input": "pad", "message": "note", "channel": RAM[0x10] + 1,
@@ -90,10 +91,13 @@ def check(d):
         d.wait("Close now")
 
     def hold(seconds):
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
-            os.write(d.run.master, b"\r")
-            time.sleep(0.03)
+        hold_enter(d.run.master, seconds)
+
+    def in_agents():
+        d.type("3")
+        until(lambda: "tee · tmux" in "\n".join(d.screen()))
+        d.pick("tee · tmux")
+        until(lambda: "Works on tmux" in "\n".join(d.screen()))
 
     d.wait("RUNNING", 20)
     there(False)
@@ -149,14 +153,47 @@ def check(d):
     until(lambda: "closes when finished" not in "\n".join(d.screen()))
     print("ok: finished: closed, and the mark is gone")
 
+    state.write_text("thinking\n")
+    says("WORKING")
+    in_agents()
+    d.pick("Send a prompt")
+    mark = d.mark()
+    d.pick("hello")
+    d.wait("sent to tee", 12, since=mark)
+    assert started() == 1 and pasted() == 3, d.text_log()
+    print("ok: 3 Agents: Send a prompt: hello went to the running agent")
+    in_agents()
+    d.pick("Close when finished")
+    until(lambda: "closes when finished" in "\n".join(d.screen()))
+    d.type("1")
+    until(lambda: "closes when finished" in "\n".join(d.screen()))
+    menu()
+    d.pick("Keep it open")
+    until(lambda: "tee stays open" in "\n".join(d.screen()))
     d.type("3")
-    d.pick("tmux agents pop up")
+    until(lambda: "tee · tmux" in "\n".join(d.screen()))
+    assert "closes when finished" not in "\n".join(d.screen())
+    print("ok: marked in 3 Agents, shown on 1 Live, undone there")
+    in_agents()
+    d.pick("Close now")
+    d.wait("Hold Enter")
+    hold(0.6)
+    time.sleep(1)
+    assert kills() == 2, d.text_log()
+    hold(1.5)
+    until(lambda: kills() == 3)
+    until(lambda: "Closed tee" in "\n".join(d.screen()))
+    assert "interrupted" not in "\n".join(d.screen())
+    print("ok: 3 Agents: a short hold closed nothing; held one second: its window is closed")
+
+    d.type("3")
+    d.pick("tmux agents pop up", seconds=15)
     d.pick("On")
     until(lambda: "tmux agents pop up · on" in "\n".join(d.screen()))
     there(False)
     d.akai.pad(1)
     until(lambda: opened() == 1)
-    assert started() == 2 and pasted() == 3, d.text_log()
+    assert started() == 2 and pasted() == 4, d.text_log()
     log = calls(lambda c: "paste-buffer" in c or "attach-session" in c)
     assert "attach-session" in log[-1], "the terminal took the focus before the prompt was in"
     there(True)

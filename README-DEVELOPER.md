@@ -296,7 +296,7 @@ Any pad or piano mapping can fire **Held for 1 second (risky)**: an earlier rele
 
 **Settings on other tabs** (each on the tab named):
 
-- **Enter on an agent** (1 Live): go to it, send it a saved prompt, close it when it has finished, or close it now (hold Enter or Ⓐ for one second). "Close when finished" shows on the row and Enter undoes it; an agent that asks something is never closed by it.
+- **Enter on an agent** (1 Live and 3 Agents): go to it, send it a saved prompt, close it when it has finished, or close it now (hold Enter or Ⓐ for one second). 3 Agents adds its own rows: Edit, Remove, and what the host has (Choose session, Read last reply, Read its screen). "Close when finished" shows on the row in both and Enter undoes it; an agent that asks something is never closed by it.
 - **tmux agents pop up** (3 Agents, off as shipped): on, a tmux agent you start or go to shows in a terminal on session `vibe`; off, it stays in the background.
 - **My tmux agents are shown in** (3 Agents): the app whose window shows tmux session `vibe`; answering an agent, A is a tap only while it's focused and tmux says a terminal shows the session (asked every half second without holding up a press; no answer in 2 seconds counts as no).
 - **Default agent directory** (3 Agents): agents start there. Each agent can override it in 3 Agents › Agents (**Working directory**). Override, else default, else tmux's own default. A directory must exist when you save it.

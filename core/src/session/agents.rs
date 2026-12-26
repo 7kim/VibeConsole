@@ -881,6 +881,26 @@ pub struct AgentRow {
     /// v9 ticket 24: it is closed once it has finished.
     pub closes: bool,
 }
+impl AgentRow {
+    /// `agent` before anything is known of it.
+    pub fn unknown(agent: &mappings::Agent) -> Self {
+        Self {
+            name: agent.name.clone(),
+            project: String::new(),
+            folder: None,
+            workspace: None,
+            window: agent.window.clone(),
+            state: AgentState::StatusUnknown,
+            host: Some(agent.host),
+            wait: None,
+            hour: String::new(),
+            context: None,
+            in_state: None,
+            said: None,
+            closes: false,
+        }
+    }
+}
 /// An agent's own signal beside its hook's last report, which may also be that the user went to
 /// it (`to_idle`): that counts however long ago, another old one only without a signal.
 fn with_hook(

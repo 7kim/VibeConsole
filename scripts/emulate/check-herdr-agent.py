@@ -19,6 +19,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from akai import load_programs  # noqa: E402
 from drive import Drive  # noqa: E402
+from run import hold_enter  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 RAM = load_programs()[1]  # Program 1
@@ -115,13 +116,17 @@ def check(d):
     print("ok: its screen is read")
     d.type("esc")
     d.pick("tee")
-    d.pick("Close it")
-    d.wait("Close tee?")
-    assert not did(KILL), "closed before it asked"
-    d.pick("Close it")
-    d.wait("tee is closed", 8)
-    assert len(did(KILL)) == 1
-    print("ok: closed once asked")
+    d.pick("Close now")  # v9 ticket 173: as on 1 Live
+    d.wait("Hold Enter")
+    hold_enter(d.run.master, 0.5)
+    time.sleep(0.5)
+    assert not did(KILL), "closed before Enter was held one second"
+    hold_enter(d.run.master)
+    deadline = time.monotonic() + 8
+    while len(did(KILL)) != 1:
+        assert time.monotonic() < deadline, "\n".join(d.screen())
+        time.sleep(0.1)
+    print("ok: closed once Enter was held one second")
 
 
 if __name__ == "__main__":

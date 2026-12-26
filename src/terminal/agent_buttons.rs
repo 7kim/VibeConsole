@@ -1,5 +1,5 @@
-//! v9 ticket 24: what Enter on an agent offers on 1 Live: go to it, send it a saved prompt, close
-//! it when it has finished, or close it now after a one-second hold.
+//! v9 ticket 24: what Enter on an agent offers on 1 Live and in 3 Agents (ticket 173): go to it,
+//! send it a saved prompt, close it when it has finished, or close it now after a one-second hold.
 
 use super::*;
 use crate::actions::{Action, Target};
@@ -10,6 +10,61 @@ const ASKS: &str = "it is asking you something; answer that first";
 const HOLD: Duration = Duration::from_secs(1);
 /// After a "when finished" close was refused or dropped, how long until it is tried again.
 const AGAIN: Duration = Duration::from_secs(5);
+
+/// What a row of an agent's menu does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum AgentDo {
+    GoTo,
+    Send,
+    WhenFinished,
+    CloseNow,
+    // 3 Agents' own.
+    Edit,
+    Remove,
+    Session,
+    LastReply,
+    NewThread,
+    Screen,
+    Back,
+}
+type Rows = Vec<(AgentDo, String)>;
+/// 3 Agents' own rows for `agent`.
+fn own_rows(agent: &mappings::Agent) -> Rows {
+    let mut rows = vec![(AgentDo::Edit, "Edit"), (AgentDo::Remove, "Remove")];
+    if agent.host.backend().workspaces {
+        rows.push((AgentDo::Session, "Choose session"));
+    }
+    if agent.host == mappings::Host::T3 {
+        rows.push((AgentDo::LastReply, "Read last reply"));
+        rows.push((AgentDo::NewThread, "New thread at the next prompt"));
+    }
+    if rex::is(agent) {
+        rows.push((AgentDo::Screen, "Read its screen"));
+    }
+    rows.push((AgentDo::Back, "Back"));
+    (rows.into_iter())
+        .map(|(what, label)| (what, label.to_owned()))
+        .collect()
+}
+/// Which of 3 Agents' own rows is wanted for `agent` (None: a new one, only its form): picked on
+/// the session's menu already ([`Terminal::agent_page`]), or asked here without a session.
+pub(super) fn own_row(ui: &mut impl Ui, agent: Option<&mappings::Agent>) -> Result<AgentDo> {
+    if let Some((name, picked)) = ui.agent_picked() {
+        if agent.is_some_and(|agent| agent.name == name) {
+            return Ok(picked);
+        }
+        let gone = format!("{name} was renamed or removed meanwhile; nothing changed.");
+        choose(ui, &gone, &strings(&["Back"]))?;
+        return Ok(AgentDo::Back);
+    }
+    let Some(agent) = agent else {
+        return Ok(AgentDo::Edit);
+    };
+    // v9 ticket 19: what works with it, and what doesn't, with why.
+    let title = format!("Agent {}\n{}", agent.name, agent.host.abilities());
+    let (does, labels): (Vec<_>, Vec<_>) = own_rows(agent).into_iter().unzip();
+    Ok(choose(ui, &title, &labels)?.map_or(AgentDo::Back, |row| does[row]))
+}
 
 /// A held Enter (its key repeats) or Ⓐ.
 #[derive(Default)]
@@ -44,17 +99,41 @@ impl EnterHold {
 }
 
 impl Terminal {
-    pub(super) fn agent_buttons(&mut self, row: &AgentRow) -> Result<()> {
+    /// The four choices, then a page's `own` rows; which of those was picked, if one.
+    pub(super) fn agent_buttons(&mut self, row: &AgentRow, own: Rows) -> Result<Option<AgentDo>> {
         // A dialog over the command list shows only with the list closed (as Problem rows).
         let at_menu = std::mem::replace(&mut self.at_menu, false);
-        let done = self.agent_menu(row);
+        let done = self.agent_menu(row, own);
         self.at_menu = at_menu;
         done
     }
-    fn agent_menu(&mut self, row: &AgentRow) -> Result<()> {
+    /// Enter on `command`'s row of 3 Agents. True: the command itself runs, for a row that is no
+    /// agent, or for one of the page's own rows (kept for [`own_row`]). The four choices are done
+    /// here, not in the command: closing its screens would cancel what they just sent.
+    pub(super) fn agent_page(&mut self, command: usize) -> bool {
+        self.agent_picked = None; // one whose command failed before it ran
+        let agent = (command.checked_sub(AGENT))
+            .and_then(|index| self.pages.view.as_ref()?.agents.get(index))
+            .cloned();
+        let Some(agent) = agent else {
+            return true;
+        };
+        // Just added or edited: the states known are still another agent's.
+        let row = (self.agent_rows().into_iter())
+            .find(|row| {
+                (&row.name, &row.window, row.host) == (&agent.name, &agent.window, Some(agent.host))
+            })
+            .unwrap_or_else(|| AgentRow::unknown(&agent));
+        match self.agent_buttons(&row, own_rows(&agent)) {
+            Ok(picked) => self.agent_picked = picked.map(|what| (agent.name, what)),
+            Err(error) => self.notice = error.to_string(),
+        }
+        self.agent_picked.is_some()
+    }
+    fn agent_menu(&mut self, row: &AgentRow, own: Rows) -> Result<Option<AgentDo>> {
         let name = &row.name;
         let Some(host) = row.host else {
-            return self.go_to_agent(row); // says why it can't
+            return self.go_to_agent(row).map(|()| None); // says why it can't
         };
         let marked = self.agents.closing.contains_key(name);
         let send = match host.cannot(Ability::Send) {
@@ -62,46 +141,58 @@ impl Terminal {
             why => why,
         };
         let close = host.cannot(Ability::Close);
-        let when = match row.state {
+        let not_when = |state: AgentState| match state {
             _ if close.is_some() => close,
             AgentState::Finished => Some("it has finished; Close now ends it"),
             state if state.is_busy() || state.asks() => None,
+            AgentState::StatusUnknown => None, // it may be working; the mark waits for its word
             _ => Some("it isn't working"),
         };
         let line = |label: &str, why: Option<&str>| match why {
             Some(why) => format!("{label} (unavailable: {why})"),
             None => label.to_owned(),
         };
-        let rows = [
-            "Go to it".to_owned(),
-            line("Send a prompt", send),
-            match marked {
-                true => "Keep it open (it closes when finished)".into(),
-                false => line("Close when finished", when),
-            },
-            line("Close now", close),
+        let when_row = match marked {
+            true => "Keep it open (it closes when finished)".into(),
+            false => line("Close when finished", not_when(row.state)),
+        };
+        let mut title = format!("{name} · {}", self.agents.state_text(name, row.state));
+        if !own.is_empty() {
+            title = format!("{title}\n{}", host.abilities());
+        }
+        let four = [
+            (AgentDo::GoTo, "Go to it".to_owned()),
+            (AgentDo::Send, line("Send a prompt", send)),
+            (AgentDo::WhenFinished, when_row),
+            (AgentDo::CloseNow, line("Close now", close)),
         ];
-        let title = format!("{name} · {}", self.agents.state_text(name, row.state));
+        let (does, rows): (Vec<_>, Vec<_>) = four.into_iter().chain(own).unzip();
         let unavailable = |what: &str, why: &str| format!("{name}: {what} is unavailable: {why}");
-        match question(self, &title, &rows)? {
-            Some(0) => {
-                return self
-                    .go_to_agent(row)
-                    .map_err(|e| format!("go to agent {name}: {e}").into());
+        let Some(picked) = question(self, &title, &rows)?.map(|row| does[row]) else {
+            return Ok(None);
+        };
+        match picked {
+            AgentDo::GoTo => {
+                self.go_to_agent(row)
+                    .map_err(|e| format!("go to agent {name}: {e}"))?;
             }
-            Some(1) => match send {
+            AgentDo::Send => match send {
                 Some(why) => self.notice = unavailable("Send a prompt", why),
-                None => return self.send_saved_prompt(name),
+                None => self.send_saved_prompt(name)?,
             },
-            Some(2) if marked => {
+            AgentDo::WhenFinished if marked => {
                 self.notice = match self.agents.closing.remove(name) {
                     Some(Closing::Sent) => format!("{name} is being closed already."),
                     Some(_) => format!("{name} stays open."),
                     None => format!("{name} was closed or stopped meanwhile."),
                 };
             }
-            Some(2) => {
-                self.notice = match when {
+            AgentDo::WhenFinished => {
+                self.refresh_agent_states(); // it may have finished while the menu was open
+                let state = (self.agents.states.iter())
+                    .find(|(agent, ..)| agent == name)
+                    .map_or(row.state, |(.., state)| *state);
+                self.notice = match not_when(state) {
                     Some(why) => unavailable("Close when finished", why),
                     None => {
                         self.agents.closing.insert(name.clone(), Closing::Waiting);
@@ -111,7 +202,7 @@ impl Terminal {
                     }
                 };
             }
-            Some(_) => match close {
+            AgentDo::CloseNow => match close {
                 Some(why) => self.notice = unavailable("Close now", why),
                 None if self.held_to_close(name)? => {
                     self.actions.submit(
@@ -126,9 +217,10 @@ impl Terminal {
                 }
                 None => self.notice = format!("{name} not closed."),
             },
-            None => {}
+            AgentDo::Back => {}
+            own => return Ok(Some(own)),
         }
-        Ok(())
+        Ok(None)
     }
     fn send_saved_prompt(&mut self, name: &str) -> Result<()> {
         let files = prompt_files(&crate::actions::prompts_dir_for(&self.path)?)?;
@@ -167,7 +259,10 @@ impl Terminal {
                 return Ok(false);
             }
             match key {
-                Some(Key::Escape) => return Ok(false),
+                Some(Key::Escape) => {
+                    self.enter_hold.down = None; // the next hold starts from nothing
+                    return Ok(false);
+                }
                 Some(Key::Enter) if !self.pad_key => self.enter_hold.repeat(now),
                 Some(Key::Enter) | None => {}
                 Some(_) => self.enter_hold.down = None,

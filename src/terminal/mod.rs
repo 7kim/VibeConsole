@@ -35,7 +35,7 @@ use crate::{
     mappings::{self, Mapping},
     midi,
 };
-use agent_buttons::{EnterHold, tmux_app_menu, tmux_popup_menu};
+use agent_buttons::{AgentDo, EnterHold, own_row, tmux_app_menu, tmux_popup_menu};
 use change_input::change_input;
 use history::*;
 use passwords::{Passwords, Varlock, password_action, passwords_menu};
@@ -506,6 +506,10 @@ trait Host {
     fn agent_words(&self, agent: &mappings::Agent) -> String {
         agent_state(agent).label().into()
     }
+    /// v9 ticket 173: the agent and the row picked for it on the session's own menu, once.
+    fn agent_picked(&mut self) -> Option<(String, AgentDo)> {
+        None
+    }
     /// v9 ticket 22: new agents live in Rex when it is installed.
     fn new_agent_host(&self) -> mappings::Host {
         mappings::Host::default()
@@ -822,6 +826,8 @@ struct Terminal {
     leave_hold: Option<Instant>,
     /// v9 ticket 24: Close now fires after a one-second hold.
     enter_hold: EnterHold,
+    /// v9 ticket 173: the agent and which of 3 Agents' own rows was picked for it.
+    agent_picked: Option<(String, AgentDo)>,
     /// The focused app's profile (v7 ticket 12); None is Default.
     profile: Option<String>,
     /// Real sessions follow the focused app; tests never call the desktop.
@@ -2156,6 +2162,7 @@ impl Terminal {
             terminal_focus: None,
             leave_hold: None,
             enter_hold: EnterHold::default(),
+            agent_picked: None,
             needs_me: None,
             asking: None,
             project_sends: Default::default(),
@@ -9420,6 +9427,9 @@ impl Host for Terminal {
     fn new_agent_host(&self) -> mappings::Host {
         vibeconsole_core::rex::new_agents()
     }
+    fn agent_picked(&mut self) -> Option<(String, AgentDo)> {
+        self.agent_picked.take()
+    }
     fn agent_words(&self, agent: &mappings::Agent) -> String {
         match self.agents.states.iter().find(|(n, ..)| *n == agent.name) {
             Some((name, _, state)) => self.agents.state_text(name, *state),
@@ -10951,59 +10961,34 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
         return Ok(());
     }
     let existing = config.agents.get(index).cloned();
-    let operation = if existing.is_some() {
-        let mut rows = strings(&["Edit", "Remove"]);
-        let host = existing.as_ref().map(|a| a.host);
-        if host.is_some_and(|h| h.backend().workspaces) {
-            rows.push("Choose session".into());
-        }
-        let t3 = existing.as_ref().filter(|a| a.host == mappings::Host::T3);
-        if t3.is_some() {
-            rows.extend(strings(&t3::ROWS));
-        }
-        let rex = existing.as_ref().filter(|a| rex::is(a));
-        if rex.is_some() {
-            rows.extend(strings(&rex::ROWS));
-        }
-        let back = rows.len();
-        rows.push("Back".into());
-        // v9 ticket 19: what works with it, and what doesn't, with why.
-        let title = (existing.as_ref()).map_or("Agent".into(), |a| {
-            format!("Agent {}\n{}", a.name, a.host.abilities())
-        });
-        let picked = choose(ui, &title, &rows)?;
-        match (picked.filter(|row| (2..back).contains(row)), t3) {
-            (Some(row), Some(agent)) => return t3::agent_row(ui, &agent.name, row - 2),
-            (Some(row), None) if rex.is_some() => return rex::agent_row(ui, rex, row - 2),
-            (Some(_), None) => return choose_orca_session(ui, path, index, true),
-            _ => picked,
-        }
-    } else {
-        Some(0)
-    };
-    if operation == Some(1) {
-        if question(
-            ui,
-            "Remove this agent? Its prompt mappings become invalid.",
-            &strings(&["Cancel", "Remove"]),
-        )? == Some(1)
-        {
-            let removed = config.agents.remove(index);
-            // v7.8 ticket 28: its devices go back to every agent, in the same save.
-            for follows in &mut config.device_lights.follows {
-                if follows.as_deref() == Some(removed.name.as_str()) {
-                    *follows = None;
+    match (own_row(ui, existing.as_ref())?, &existing) {
+        (AgentDo::Edit, _) => {}
+        (AgentDo::Remove, _) => {
+            if question(
+                ui,
+                "Remove this agent? Its prompt mappings become invalid.",
+                &strings(&["Cancel", "Remove"]),
+            )? == Some(1)
+            {
+                let removed = config.agents.remove(index);
+                // v7.8 ticket 28: its devices go back to every agent, in the same save.
+                for follows in &mut config.device_lights.follows {
+                    if follows.as_deref() == Some(removed.name.as_str()) {
+                        *follows = None;
+                    }
+                }
+                match mappings::save_config(path, &config) {
+                    Err(error) => not_saved(ui, &error)?,
+                    Ok(()) => t3::keep_thread(ui, &removed, None)?,
                 }
             }
-            match mappings::save_config(path, &config) {
-                Err(error) => not_saved(ui, &error)?,
-                Ok(()) => t3::keep_thread(ui, &removed, None)?,
-            }
+            return Ok(());
         }
-        return Ok(());
-    }
-    if operation != Some(0) {
-        return Ok(());
+        (AgentDo::Session, _) => return choose_orca_session(ui, path, index, true),
+        (AgentDo::LastReply, Some(agent)) => return t3::agent_row(ui, &agent.name, false),
+        (AgentDo::NewThread, Some(agent)) => return t3::agent_row(ui, &agent.name, true),
+        (AgentDo::Screen, Some(agent)) => return rex::read_screen(ui, agent),
+        _ => return Ok(()),
     }
     let Some(name) = text_entry(ui, "Agent name", existing.as_ref().map_or("", |a| &a.name))?
     else {
@@ -21169,7 +21154,7 @@ fn xbox_lock_notice_once(path: &Path) -> Result<Option<&'static str>> {
 /// The tabbed command screen (v7.7 ticket 150). Tab / → next tab, Shift+Tab / ← previous,
 /// 1–9 and 0 jump; ↑↓ move through the tab's rows and wrap. Switching tabs is not a
 /// transition: nothing is released or drained, and controls keep firing. Esc quits as before.
-/// On Live (ticket 151) Enter on an agent offers what to do with it (v9 ticket 24) and the view switch saves at once.
+/// On Live (ticket 151) and 3 Agents Enter on an agent offers what to do with it (v9 tickets 24, 173); the view switch saves at once.
 fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
     loop {
         // Keep the displayed Problems rows stable until the key for this frame is handled.
@@ -21265,10 +21250,14 @@ fn command_menu(ui: &mut Terminal) -> Result<Option<usize>> {
             }
             Some(Key::Enter) if ui.modes.wanted_run() == running => {
                 match targets[ui.menu] {
-                    Some(Open::Command(command)) => return Ok(Some(command)),
+                    Some(Open::Command(command)) => {
+                        if ui.agent_page(command) {
+                            return Ok(Some(command));
+                        }
+                    }
                     Some(Open::Agent(number)) => {
                         if let Some(row) = agents.get(number)
-                            && let Err(error) = ui.agent_buttons(row)
+                            && let Err(error) = ui.agent_buttons(row, Vec::new())
                         {
                             ui.notice = error.to_string();
                         }
