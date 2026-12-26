@@ -32682,6 +32682,12 @@ pub(super) struct Play {
     pub(super) orca_answer_replies: VecDeque<&'static str>,
     /// v7.9 ticket 210: opening MIDI input fails with this error.
     pub(super) midi: Option<fn() -> Box<dyn std::error::Error>>,
+    /// Tests: `/prog-select` returns this snapshot and never writes the controller.
+    pub(super) select_snapshot: Option<crate::feedback::Payload>,
+    /// Tests: the stand-in that receives `select_during` while the stubbed select runs.
+    pub(super) select_midi: Option<midi::FakeMidi>,
+    /// Tests: MIDI queued while the stubbed hardware select is in progress.
+    pub(super) select_during: Vec<[u8; 3]>,
     /// v7.9 ticket 211: the MIDI input is gone (`Step::MidiLost`) until `Step::MidiBack`.
     pub(super) midi_gone: bool,
     /// v9 ticket 01: the focused app's desktop ID, whether the screen is locked, and the

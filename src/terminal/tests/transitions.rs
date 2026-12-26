@@ -1,5 +1,5 @@
-//! Hunt B1–B7 and C1–C4: transitions drop queued input, observe releases, and name a failed
-//! or refused value write.
+//! Hunt B1–B7, C1–C4, E1 and F1: transitions drop queued input, observe releases, and name a
+//! failed or refused value write.
 
 use super::*;
 use crate::feedback::ProgramObservation::Detected;
@@ -143,6 +143,43 @@ fn release_all_drops_an_unread_layer_button_tap() {
     xbox(&mut ui, lb, true);
     xbox(&mut ui, lb, false);
     assert_eq!(downs(&ui, K::KEY_F5), 1, "the next tap fires");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// F1: `/prog-select` must observe a note-off queued while the stored program is loaded,
+/// so the next press fires. The hardware select is stubbed: no controller write.
+#[test]
+fn prog_select_observes_a_note_off_so_the_next_press_fires() {
+    let (dir, mut ui, _ran, _) = configure_session("f1-prog-select-note-off");
+    ui.modes.verify_context(true);
+    let (input, midi) = midi::Input::fake();
+    ui.input = Some(input);
+    midi.send(SHIFT_ON);
+    ui.tick().unwrap();
+    assert_eq!(downs(&ui, K::KEY_LEFTSHIFT), 1, "held");
+    let (_, snapshot) = recorded_program();
+    ui.script = Some(Play {
+        steps: [Key::Enter].map(Step::Key).into(),
+        select_snapshot: Some(snapshot),
+        select_midi: Some(midi.clone()),
+        select_during: vec![SHIFT_OFF],
+        ..Play::default()
+    });
+    let current = mappings::load_config(&ui.path).unwrap().mappings;
+    ui.select_program(&current).unwrap();
+    assert!(
+        ui.output.as_ref().unwrap().keyboard.running(),
+        "output running after select: {}",
+        ui.error
+    );
+    midi.send(SHIFT_ON);
+    ui.tick().unwrap();
+    assert_eq!(
+        downs(&ui, K::KEY_LEFTSHIFT),
+        2,
+        "the next press fires after the note-off during select: {:?}",
+        keys(&ui)
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

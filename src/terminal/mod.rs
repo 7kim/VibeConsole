@@ -6883,6 +6883,15 @@ impl Terminal {
             // The watcher owns SysEx. Use its names while keeping its input and snapshot.
             return Ok(self.program_names.clone());
         }
+        // Tests stub the hardware select: a stand-in has no SysEx, so keep the names already held.
+        #[cfg(test)]
+        if self
+            .script
+            .as_ref()
+            .is_some_and(|play| play.select_snapshot.is_some())
+        {
+            return Ok(self.program_names.clone());
+        }
         let names = match &mut self.input {
             Some(input) => crate::feedback::names(input)?,
             None => crate::feedback::names(&mut self.open_input()?)?,
@@ -6904,23 +6913,10 @@ impl Terminal {
             self.program_connection(ModeCause::Closed(Page::ProgSelect))?;
             self.modes.verify_context(false);
             self.feedback_allowed = false;
-            let input = self
-                .input
-                .as_mut()
-                .ok_or("MIDI input: disconnected during program selection")?;
-            let snapshot = crate::feedback::select(input, slot)?;
+            let snapshot = self.load_selected_program(slot)?;
             // Bound draining even if the controller generates continuous arpeggiator traffic.
-            for _ in 0..1024 {
-                if input.next()?.is_none() {
-                    break;
-                }
-            }
-            if input.next()?.is_some() {
-                return Err(
-                        "validation: continuous MIDI input during selection; stop input and select again"
-                            .into(),
-                    );
-            }
+            // A note-off queued during the select is observed so the pad is not left held.
+            self.discard_select_midi()?;
             self.program_snapshot = Some(snapshot);
             self.context = context;
             self.modes.verify_context(true);
