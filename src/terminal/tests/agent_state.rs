@@ -575,7 +575,9 @@ fn an_agent_working_in_t3_code_shows_one_row() {
     let recorded: serde_json::Value =
         serde_json::from_str(include_str!("../../../testdata/t3-threads.json")).unwrap();
     let start = |agent: &str| {
-        let started = recorded["start"].to_string();
+        // Each agent has a thread of its own, as T3 Code gives them.
+        let own = format!("mcp:{agent}-");
+        let started = recorded["start"].to_string().replace("mcp:", &own);
         t3::prompt(agent, &folder, "t3", "x", &mut |_| Ok(started.clone())).unwrap();
     };
     // The recorded thread, as T3 Code tells it of Claude there, its last event `minutes` ago.
@@ -697,6 +699,7 @@ fn an_agent_working_in_t3_code_shows_one_row() {
         look(thread(0, &|t| t["worktreePath"] = tree.clone().into())).1,
         None
     );
+    t3::answered("t3-row-b", None); // not answered yet, however fast this computer is
     assert_eq!(look(None).1, None);
     t3::forget("t3-row-b").unwrap();
     // A new thread of the agent's: the old one's session isn't its own.
