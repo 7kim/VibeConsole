@@ -240,6 +240,30 @@ fn an_empty_range_says_nothing_was_counted() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// D1: an empty range is when every saved assignment is unused, so the report still lists them.
+#[test]
+fn an_empty_range_still_lists_unused_assignments() {
+    let (dir, home, mut ui) = setup("report-empty-unused");
+    std::fs::remove_dir_all(ui.usage.as_ref().unwrap()).unwrap();
+    std::fs::create_dir_all(ui.usage.as_ref().unwrap()).unwrap();
+    run(&mut ui, &dir, &[Enter, Enter, Escape]); // 30 days, Documents
+    let text = std::fs::read_to_string(&reports(&home.join("Documents"))[0]).unwrap();
+    assert!(
+        text.contains("Nothing was counted") && !text.contains("mermaid"),
+        "{text}"
+    );
+    assert!(
+        text.contains("## Assigned but not used"),
+        "empty range omitted unused assignments:\n{text}"
+    );
+    let unused = part(&text, "## Assigned but not used");
+    assert!(
+        unused.contains("| Where | Control | Action | Note |"),
+        "{unused}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Approve, an extra prompt, an agent, Send: only Send sends, and it sends the report's path.
 /// Plannotator's approval opens the same picker; every other outcome sends nothing.
 #[test]

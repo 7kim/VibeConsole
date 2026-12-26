@@ -2667,7 +2667,10 @@ impl Tool {
     }
     /// `saved`: where [`install_statusline`] kept the user's own status line.
     pub fn remove_hooks(self, saved: &Path) -> Result<String> {
-        remove_in(&self.hooks_file()?, self, saved)
+        let path = self
+            .hooks_file()
+            .map_err(crate::staged(crate::Stage::FileIo))?;
+        remove_in(&path, self, saved)
     }
     /// v7.8 ticket 50: Agents' words for its settings file at `path`: hooks installed, not
     /// set up, incomplete (how many missing) or unreadable.
@@ -3169,40 +3172,44 @@ fn removable_in(path: &Path, tool: Tool) -> bool {
 /// v9 ticket 174: takes VibeConsole's entries out of the agent's own settings and puts the status
 /// line kept in `saved` back; `saved` is deleted only once the settings are saved.
 fn remove_entries(path: &Path, tool: Tool, saved: &Path) -> Result<String> {
-    let refused = |e: String| format!("{} not changed: {e}", path.display());
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(format!("Nothing to remove (no {})", path.display()));
+    (|| -> Result<String> {
+        let refused = |e: String| format!("{} not changed: {e}", path.display());
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(format!("Nothing to remove (no {})", path.display()));
+            }
+            Err(e) => return Err(refused(e.to_string()).into()),
+        };
+        let theirs = match std::fs::read_to_string(saved) {
+            _ if !tool.statusline => None,
+            // Saved by an older install: ours, not theirs.
+            Ok(theirs) => Some(theirs).filter(|theirs| !is_statusline(theirs)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                let what = format!("your own status line in {}: {e}", saved.display());
+                return Err(refused(what).into());
+            }
+        };
+        let left =
+            without_ours(&text, tool, theirs.as_deref()).map_err(|e| refused(e.to_string()))?;
+        let Some((left, line_ours)) = left else {
+            return Ok(format!("Nothing to remove in {}", path.display()));
+        };
+        let mut note = format!("Removed from {}{}", path.display(), replace(path, &left)?);
+        if line_ours {
+            if theirs.is_some() {
+                note.push_str("; your own status line is back");
+            }
+            if let Err(e) = std::fs::remove_file(saved)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                note.push_str(&format!("; {} is still there: {e}", saved.display()));
+            }
         }
-        Err(e) => return Err(refused(e.to_string()).into()),
-    };
-    let theirs = match std::fs::read_to_string(saved) {
-        _ if !tool.statusline => None,
-        // Saved by an older install: ours, not theirs.
-        Ok(theirs) => Some(theirs).filter(|theirs| !is_statusline(theirs)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            let what = format!("your own status line in {}: {e}", saved.display());
-            return Err(refused(what).into());
-        }
-    };
-    let left = without_ours(&text, tool, theirs.as_deref()).map_err(|e| refused(e.to_string()))?;
-    let Some((left, line_ours)) = left else {
-        return Ok(format!("Nothing to remove in {}", path.display()));
-    };
-    let mut note = format!("Removed from {}{}", path.display(), replace(path, &left)?);
-    if line_ours {
-        if theirs.is_some() {
-            note.push_str("; your own status line is back");
-        }
-        if let Err(e) = std::fs::remove_file(saved)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            note.push_str(&format!("; {} is still there: {e}", saved.display()));
-        }
-    }
-    Ok(note + ". Restart running agents to unload them.")
+        Ok(note + ". Restart running agents to unload them.")
+    })()
+    .map_err(crate::staged(crate::Stage::FileIo))
 }
 
 /// v9 ticket 25: takes VibeConsole's own extension file away, and the folder made for it. A
@@ -3211,28 +3218,31 @@ fn remove_in(path: &Path, tool: Tool, saved: &Path) -> Result<String> {
     let Install::File(ours) = tool.install else {
         return remove_entries(path, tool, saved);
     };
-    let text = match std::fs::read(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(format!("Nothing to remove (no {})", path.display()));
+    (|| -> Result<String> {
+        let text = match std::fs::read(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(format!("Nothing to remove (no {})", path.display()));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut note = format!("Removed {}", path.display());
+        if text == ours.as_bytes() {
+            std::fs::remove_file(path)?;
+        } else {
+            let backup = backup_of(path)?;
+            std::fs::rename(path, &backup)?;
+            note.push_str(&format!(
+                "; it had been changed, so it is kept as {}",
+                backup.display()
+            ));
         }
-        Err(e) => return Err(e.into()),
-    };
-    let mut note = format!("Removed {}", path.display());
-    if text == ours.as_bytes() {
-        std::fs::remove_file(path)?;
-    } else {
-        let backup = backup_of(path)?;
-        std::fs::rename(path, &backup)?;
-        note.push_str(&format!(
-            "; it had been changed, so it is kept as {}",
-            backup.display()
-        ));
-    }
-    if let Some(folder) = path.parent().filter(|f| f.ends_with("vibeconsole")) {
-        let _ = std::fs::remove_dir(folder); // only when empty
-    }
-    Ok(note + ". Restart running agents to unload it.")
+        if let Some(folder) = path.parent().filter(|f| f.ends_with("vibeconsole")) {
+            let _ = std::fs::remove_dir(folder); // only when empty
+        }
+        Ok(note + ". Restart running agents to unload it.")
+    })()
+    .map_err(crate::staged(crate::Stage::FileIo))
 }
 
 fn install_in(path: &Path, tool: Tool) -> Result<String> {
@@ -4273,6 +4283,40 @@ mod tests {
         assert!(!removable_in(&path, claude));
         let note = remove_in(&path, claude, &saved).unwrap();
         assert!(note.starts_with("Nothing to remove (no "), "{note}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// D2: a hook Remove that cannot read or write the file names its stage.
+    #[test]
+    fn a_failed_hook_remove_names_its_stage() {
+        let dir =
+            std::env::temp_dir().join(format!("vibeconsole-unhook-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = dir.join("statusline-command");
+        // Claude Code: the settings path is a directory, so the read fails.
+        let json = dir.join("settings.json");
+        std::fs::create_dir(&json).unwrap();
+        let error = remove_in(&json, TOOLS[0], &saved).unwrap_err().to_string();
+        assert!(error.starts_with("file I/O: "), "{error}");
+        assert!(error.contains("not changed: "), "{error}");
+        // Oh My Pi: the extension path is a directory, so the read fails.
+        let omp = *TOOLS.iter().find(|t| t.program == "omp").unwrap();
+        let file = dir.join(omp.file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let error = remove_in(&file, omp, &saved).unwrap_err().to_string();
+        assert!(error.starts_with("file I/O: "), "{error}");
+        // After a real install, a blocked save is still a staged file error and changes nothing.
+        let path = dir.join("hooks.json");
+        std::fs::write(&path, "{}").unwrap();
+        install_in(&path, TOOLS[1]).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let blocked = dir.join("hooks.json.vibeconsole-tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        let error = remove_in(&path, TOOLS[1], &saved).unwrap_err().to_string();
+        assert!(error.starts_with("file I/O: "), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
