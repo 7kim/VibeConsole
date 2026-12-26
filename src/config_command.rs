@@ -60,10 +60,23 @@ fn restore(path: &Path, ask: &mut dyn FnMut(&str) -> Result<String>) -> Result<S
         return Ok("Nothing changed.".into());
     }
     let aside = config::restore_copy(path)?;
+    let missing = vibeconsole_core::actions::prompts_dir_for(path)
+        .and_then(|prompts| Ok(mappings::read_config(path)?.prompt_warnings(&prompts)));
     Ok(format!(
-        "Restored. The files it replaced are in {}.\nThis VibeConsole upgrades the restored files again at its next save; to stay on them, install the earlier version first.",
-        aside.display()
+        "Restored. The files it replaced are in {}.\nThis VibeConsole upgrades the restored files again at its next save; to stay on them, install the earlier version first.{}",
+        aside.display(),
+        missing_prompts(missing)
     ))
+}
+/// v9 ticket 138: a prompt renamed since the upgrade keeps its new file name, so what the
+/// restored files assign can have none. Only said; the files are back either way.
+fn missing_prompts(warnings: Result<Vec<String>>) -> String {
+    match warnings {
+        Ok(warnings) => (warnings.iter())
+            .map(|w| format!("\nWarning: {w}"))
+            .collect(),
+        Err(e) => format!("\nWhich prompts have no file couldn't be checked: {e}"),
+    }
 }
 
 #[cfg(test)]
@@ -107,6 +120,60 @@ mod tests {
         assert_eq!([read("mappings.json"), read("devices.json")], old);
         assert!(!dir.join("agents.json").exists(), "it wasn't there then");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// v9 ticket 138: a restored control, profile or sequence whose prompt was renamed since is
+    /// named, in `config check`'s words, and the prompts folder stays as it is.
+    #[test]
+    fn config_restore_names_what_uses_a_prompt_with_no_file() {
+        let dir = std::env::temp_dir().join(format!("vibeconsole-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("prompts")).unwrap();
+        let path = dir.join("mappings.tsv");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/config");
+        let old = std::fs::read_to_string(fixture.join("mappings-v24.json")).unwrap();
+        let action = "password:login:enter";
+        assert!(old.contains(action));
+        let old = old.replace(action, "prompt:review:claude:paste");
+        std::fs::write(dir.join("mappings.json"), old).unwrap();
+        let prompt = |name: &str| dir.join("prompts").join(name);
+        std::fs::write(prompt("review"), "Review it.").unwrap();
+        let config: Config = mappings::load_config(&path).unwrap();
+        mappings::save_config(&path, &config).unwrap();
+
+        let restored = || restore(&path, &mut |_| Ok("yes\n".into())).unwrap();
+        let said = restored();
+        assert!(
+            said.ends_with("install the earlier version first."),
+            "{said}"
+        );
+
+        std::fs::rename(prompt("review"), prompt("review2")).unwrap();
+        let said = restored();
+        let warnings: Vec<_> = said.lines().skip(2).collect();
+        let (checked, _) = config::check(&path).unwrap();
+        assert_eq!(warnings.len(), 1, "{said}");
+        assert!(warnings[0].contains("prompt review has no file"), "{said}");
+        assert!(
+            warnings[0].ends_with("used by Program 1 Bank A Pad 8"),
+            "{said}"
+        );
+        assert!(
+            checked.iter().any(|line| line == warnings[0]),
+            "{checked:?}"
+        );
+        let kept: Vec<_> = (std::fs::read_dir(dir.join("prompts")).unwrap())
+            .map(|f| f.unwrap().file_name())
+            .collect();
+        assert_eq!(kept, ["review2"]);
+        assert_eq!(
+            std::fs::read_to_string(prompt("review2")).unwrap(),
+            "Review it."
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let said = missing_prompts(Err("loading: no".into()));
+        assert!(said.contains("couldn't be checked: loading: no"), "{said}");
     }
 
     /// A session says the first warning as it starts, with how many more there are; a config

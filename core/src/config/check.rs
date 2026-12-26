@@ -146,38 +146,7 @@ impl Config {
         for (owner, mappings) in lists.clone() {
             out.extend(same_shortcuts(&owner, mappings));
         }
-        let mut used = BTreeMap::<&str, BTreeSet<String>>::new();
-        let mut uses = |action, user: &dyn Fn() -> String| {
-            for prompt in needed_prompts(action) {
-                used.entry(prompt).or_default().insert(user());
-            }
-        };
-        for (owner, list) in lists.clone() {
-            for m in list {
-                uses(&m.action, &|| format!("{owner}{}", place(m)));
-            }
-        }
-        for (name, steps) in &self.sequences {
-            for step in steps {
-                uses(step, &|| format!("sequence {name}"));
-            }
-        }
-        for (name, steps) in &self.step_sequences {
-            for step in steps {
-                if let Step::Do(action) = step {
-                    uses(action, &|| format!("step sequence {name}"));
-                }
-            }
-        }
-        for (name, users) in used {
-            if !prompts.join(name).is_file() {
-                out.push(format!(
-                    "prompt {name} has no file in {}; used by {}",
-                    prompts.display(),
-                    users.into_iter().collect::<Vec<_>>().join(", ")
-                ));
-            }
-        }
+        out.extend(self.prompt_warnings(prompts));
         for project in &self.projects {
             let name = &project.name;
             match self.project_folder(name) {
@@ -249,6 +218,45 @@ impl Config {
                 out.push(format!(
                     "{owner}{} runs a command as soon as it is pressed; hold it for 1 s instead if that is risky",
                     place(m)
+                ));
+            }
+        }
+        out
+    }
+    /// The saved prompts that have no file in `prompts`, each with everything that uses it.
+    pub fn prompt_warnings(&self, prompts: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let lists = std::iter::once((String::new(), &self.mappings))
+            .chain((self.profiles.iter()).map(|p| (format!("profile {}: ", p.name), &p.mappings)));
+        let mut used = BTreeMap::<&str, BTreeSet<String>>::new();
+        let mut uses = |action, user: &dyn Fn() -> String| {
+            for prompt in needed_prompts(action) {
+                used.entry(prompt).or_default().insert(user());
+            }
+        };
+        for (owner, list) in lists {
+            for m in list {
+                uses(&m.action, &|| format!("{owner}{}", place(m)));
+            }
+        }
+        for (name, steps) in &self.sequences {
+            for step in steps {
+                uses(step, &|| format!("sequence {name}"));
+            }
+        }
+        for (name, steps) in &self.step_sequences {
+            for step in steps {
+                if let Step::Do(action) = step {
+                    uses(action, &|| format!("step sequence {name}"));
+                }
+            }
+        }
+        for (name, users) in used {
+            if !prompts.join(name).is_file() {
+                out.push(format!(
+                    "prompt {name} has no file in {}; used by {}",
+                    prompts.display(),
+                    users.into_iter().collect::<Vec<_>>().join(", ")
                 ));
             }
         }
