@@ -2,10 +2,12 @@ use crate::Result;
 use crate::cli::Setup;
 use crate::gamepad::ControllerConnection;
 use std::{
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
+use vibeconsole_core::session::dictation::{FLOW_MARKER, dictation_lines, uinput_line};
 pub use vibeconsole_core::system::desktop::EXTENSION_PROBE;
 use vibeconsole_core::system::{desktop, files, service};
 use vibeconsole_core::{Stage, staged as stage};
@@ -258,7 +260,7 @@ pub fn login(request: Login) -> Result<bool> {
 /// manager's `systemctl --user show-environment`).
 #[derive(Clone, Debug, Default)]
 pub struct ModeEnv {
-    pub path: String,
+    pub path: OsString,
     pub vars: Vec<(String, String)>,
 }
 impl ModeEnv {
@@ -272,14 +274,16 @@ impl ModeEnv {
         let path = vars
             .iter()
             .find(|(n, _)| n == "PATH")
-            .map(|(_, v)| v.clone())
+            .map(|(_, v)| v.into())
             .unwrap_or_default();
         Self { path, vars }
     }
     pub fn here() -> Self {
-        let vars = std::env::vars().collect::<Vec<_>>();
+        let text = |text: OsString| text.to_string_lossy().into_owned();
+        let vars = std::env::vars_os().map(|(n, v)| (text(n), text(v)));
+        let vars = vars.collect();
         Self {
-            path: std::env::var("PATH").unwrap_or_default(),
+            path: crate::mappings::path_var(),
             vars,
         }
     }
@@ -773,10 +777,13 @@ pub fn other_desktop() -> bool {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     !cfg!(test) && !desktop.is_empty() && !vibeconsole_core::session::features::gnome(&desktop)
 }
-/// Whether `program` is a file in a PATH folder (looked up, never run).
-pub fn on_path(program: &str) -> bool {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .any(|p| p.join(program).is_file())
+/// Doctor's line for each program VibeConsole needs, looked up on `path` (never run).
+pub fn prerequisites(path: &OsStr) -> Vec<String> {
+    let line = |(program, _)| match crate::mappings::executable_on_path(path, program) {
+        true => format!("{program}: available"),
+        false => format!("{program}: missing prerequisite"),
+    };
+    desktop::PACKAGES.map(line).to_vec()
 }
 /// `doctor`'s login-service line (v7 ticket 01). Nothing in VibeConsole disables the unit
 /// on its own; `startup-disable` (e.g. a test guide's cleanup) does, so doctor says so.
@@ -914,7 +921,7 @@ fn here_commit() -> Option<String> {
 const CLI_NOT_FOUND: &str = "CLI not found · ";
 /// v7.9 ticket 86: a tool's hooks line (`Name status hooks: <state>`) with "CLI not found"
 /// when its program isn't on `path_var` (looked up, never run).
-fn with_cli(line: String, program: &str, path_var: &str) -> String {
+fn with_cli(line: String, program: &str, path_var: &(impl AsRef<OsStr> + ?Sized)) -> String {
     if crate::mappings::executable_on_path(path_var, program) {
         return line;
     }
@@ -1349,11 +1356,8 @@ pub fn command(command: Setup) -> Result<()> {
             ));
             let config = crate::mappings::load_config(&crate::mappings::config_path()?);
             // v7.7 ticket 214: the login service's note that Flow can't hear its keyboard.
-            let flow = crate::status::state_dir().and_then(|d| {
-                Ok(std::fs::read_to_string(
-                    d.join(crate::terminal::FLOW_MARKER),
-                )?)
-            });
+            let flow = crate::status::state_dir()
+                .and_then(|d| Ok(std::fs::read_to_string(d.join(FLOW_MARKER))?));
             // wispr-flow ticket 11: not while another Dictation app is selected.
             if let Ok(text) = flow
                 && (config.as_ref()).map_or(true, |c| c.dictation.repairable())
@@ -1393,18 +1397,8 @@ pub fn command(command: Setup) -> Result<()> {
                     "Recording unavailable: {e}; Select keys remains available"
                 )),
             }
-            for (program, _) in desktop::PACKAGES {
-                let present = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                    .any(|p| p.join(program).is_file());
-                out.push(format!(
-                    "{program}: {}",
-                    if present {
-                        "available"
-                    } else {
-                        "missing prerequisite"
-                    }
-                ));
-            }
+            let path = crate::mappings::path_var();
+            out.extend(prerequisites(&path));
             out.push(format!(
                 "Applications: {} visible installed entries (none launched)",
                 crate::actions::catalog()?.len()
@@ -1444,7 +1438,6 @@ pub fn command(command: Setup) -> Result<()> {
                     vibeconsole_core::session::agents::orca_live().as_deref(),
                 ));
             }
-            let path = std::env::var("PATH").unwrap_or_default();
             for tool in crate::status::TOOLS {
                 out.push(with_cli(tool.hooks_status(), tool.program, &path));
             }
@@ -1826,78 +1819,6 @@ fn keyboard_free_line(config: &crate::mappings::Config, here: KeyboardFree) -> S
     }
     parts.push("note: the login screen after a reboot still needs a keyboard or auto-login".into());
     format!("Keyboard-free: {state}: {}", parts.join(" · "))
-}
-
-/// wispr-flow tickets 03, 08: what `doctor` says of the saved push-to-talk shortcut.
-/// Whether VibeConsole may create its keyboard (opened only, none created).
-fn uinput_line() -> String {
-    match vibeconsole_core::uinput::check(Path::new("/")) {
-        None => "uinput read/write: ready (no keyboard created)".to_string(),
-        Some(access) => format!(
-            "uinput permission/device failure: {}; fix it in 8 System › Problems",
-            access.explain()
-        ),
-    }
-}
-/// v7.9 ticket 106: the app Hold to talk drives, and whether it runs; for Wispr Flow, what
-/// `flow::health` finds (wispr-flow tickets 03, 08; v9 ticket 05). Read only. Each line
-/// comes with whether it stops dictation working as it is.
-fn dictation_lines(config: &crate::mappings::Config) -> Vec<(String, bool)> {
-    // v7.9 ticket 109: a D-Bus app runs (and listens) when it owns its bus name.
-    let running = match config.dictation.bus() {
-        Some(app) => {
-            crate::actions::bus_owner(app.bus, crate::gamepad::run_program()).map(|o| o.is_some())
-        }
-        None if config.dictation == crate::mappings::Dictation::Handy => {
-            crate::actions::handy_running()
-        }
-        None => crate::flow::running(),
-    };
-    // Not running stops Hold to talk; unknown is said as unknown, not as stopped.
-    let stops = matches!(running, Ok(false));
-    let mut out = vec![(dictation_line(config.dictation, running), stops)];
-    if config.dictation.repairable() {
-        let run = &mut *crate::gamepad::run_program();
-        let health = crate::flow::health(&config.flow_shortcut, run);
-        out.extend(
-            health
-                .into_iter()
-                .map(|line| (line.clone(), crate::flow::blocks(&line))),
-        );
-    }
-    out
-}
-/// v9 ticket 05: 8 System › Hold to talk › Dictation health's lines: doctor's own words, with
-/// whether VibeConsole's keyboard can be made; each that stops dictation is a `Problem · `.
-#[cfg_attr(test, allow(dead_code))] // tests fake it (`Dictation::fake_health`)
-pub fn dictation_health(config: &crate::mappings::Config) -> Vec<String> {
-    let uinput = vibeconsole_core::uinput::check(Path::new("/")).is_some();
-    let lines = [vec![(uinput_line(), uinput)], dictation_lines(config)].concat();
-    (lines.into_iter())
-        .map(
-            |(line, stops)| match stops && !line.starts_with("Problem · ") {
-                true => format!("Problem · {line}"),
-                false => line,
-            },
-        )
-        .collect()
-}
-/// v7.9 ticket 106: doctor's line for the app Hold to talk drives.
-fn dictation_line(app: crate::mappings::Dictation, running: Result<bool>) -> String {
-    let name = app.name();
-    match running {
-        Ok(true) => format!("Dictation app: {name} (running)"),
-        Ok(false) if let Some(bus) = app.bus() => {
-            format!("Dictation app: {name} · process: {}", bus.off)
-        }
-        Ok(false) => {
-            format!("Dictation app: {name} isn't running; Hold to talk is refused until it is")
-        }
-        Err(error) => format!(
-            "Dictation app: {name}: process: whether it's running is unknown: {}",
-            vibeconsole_core::unstaged(&error)
-        ),
-    }
 }
 
 #[cfg(test)]
@@ -2839,32 +2760,6 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// v7.9 ticket 106: doctor names the dictation app and whether it's running.
-    #[test]
-    fn doctor_names_the_dictation_app_and_whether_it_runs() {
-        use crate::mappings::Dictation::{Flow, Handy};
-        assert_eq!(
-            dictation_line(Handy, Ok(true)),
-            "Dictation app: Handy (running)"
-        );
-        assert!(
-            dictation_line(Flow, Ok(false)).starts_with("Dictation app: Wispr Flow isn't running")
-        );
-        assert!(dictation_line(Handy, Err("no /proc".into())).contains("process: "));
-        let unowned = crate::actions::bus_owner(crate::actions::OPENWHISPR_BUS, |args| {
-            assert_eq!(args.last(), Some(&"com.openwhispr.App"));
-            Err("gdbus: Error: GDBus.Error:org.freedesktop.DBus.Error.NameHasNoOwner: The name does not have an owner".into())
-        }).map(|owner| owner.is_some());
-        assert_eq!(
-            dictation_line(crate::mappings::Dictation::OpenWhispr, unowned),
-            "Dictation app: OpenWhispr · process: unavailable: OpenWhispr isn't running"
-        );
-        // v7.9 ticket 109: Vocalinux's bus name unowned: External Activation is off.
-        assert_eq!(
-            dictation_line(crate::mappings::Dictation::Vocalinux, Ok(false)),
-            "Dictation app: Vocalinux · process: unavailable: turn on External Activation in Vocalinux (Settings → Shortcuts)"
-        );
-    }
     /// v7.9 ticket 86: `doctor --all` keeps every tool's hooks line and says when its program
     /// isn't on PATH (looked up, never run).
     #[test]
@@ -3129,14 +3024,14 @@ mod tests {
             }
         }
         let terminal = ModeEnv {
-            path: format!("{}:{}", both.display(), extra.display()),
+            path: format!("{}:{}", both.display(), extra.display()).into(),
             vars: vec![
                 ("HOME".into(), "/h".into()),
                 ("WAYLAND_DISPLAY".into(), "wayland-0".into()),
             ],
         };
         let service = ModeEnv::parse(&format!("HOME=/h\nPATH={}\n", both.display()));
-        assert_eq!(service.path, both.display().to_string());
+        assert_eq!(service.path, both.as_os_str());
         let rows = compare_modes(&terminal, &service, ("Claude Code", "claude"));
         let row = |f: &str| {
             rows.iter()

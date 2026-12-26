@@ -629,8 +629,9 @@ impl Host for Script {
     fn runtime_dir(&self) -> Option<PathBuf> {
         self.runtime.clone()
     }
-    fn lookup_env(&self) -> (String, Option<PathBuf>, Option<PathBuf>) {
-        self.lookup.clone()
+    fn lookup_env(&self) -> (OsString, Option<PathBuf>, Option<PathBuf>) {
+        let (path, home, here) = self.lookup.clone();
+        (path.into(), home, here)
     }
     fn show_in_terminal(&mut self, window: &str, dir: &str, argv: &[&str]) -> Result<String> {
         let mut shown = vec![window.to_string(), dir.to_string()];
@@ -20771,6 +20772,32 @@ fn a_failed_flow_step_leaves_keys_released_and_says_what_to_do_by_hand() {
     }
 }
 
+/// v9 ticket 179: doctor and 8 System look a needed program up the same way: a file that can't
+/// be run is missing in both, one that can is in both.
+#[test]
+fn doctor_and_system_agree_on_a_program_that_cant_be_run() {
+    let (dir, mut ui, _ran, _) = configure_session("prerequisites");
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for program in ["tmux", "gio"] {
+        std::fs::write(bin.join(program), "").unwrap();
+    }
+    vibeconsole_core::system::files::make_program(&bin.join("gio")).unwrap();
+    ui.lookup_path = Some(bin.display().to_string());
+    ui.read_problems();
+    let doctor = crate::runtime::prerequisites(bin.as_os_str());
+    for (program, runs) in [("tmux", false), ("gio", true)] {
+        let missing = format!("{program} missing");
+        let listed = ui.pages.problems.iter().any(|p| p.message == missing);
+        assert_eq!(listed, !runs, "8 System: {program}");
+        let line = match runs {
+            true => format!("{program}: available"),
+            false => format!("{program}: missing prerequisite"),
+        };
+        assert!(doctor.contains(&line), "{doctor:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
 /// v7.7 ticket 214: a slow fake Flow under the shared repair: not ready until `done` is set,
 /// and after a cancel it stops only once `stopping` is free, so a test that holds it decides
 /// when (20 Dec, CI: a fixed 150 ms was over before the test looked).
@@ -34894,7 +34921,7 @@ fn the_real_config_saves_as_it_was_read() {
 #[test]
 fn the_design_only_gets_simpler() {
     /// Lines of `src/terminal/mod.rs`.
-    const TERMINAL_LINES: usize = 21808;
+    const TERMINAL_LINES: usize = 21787;
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`. v9 ticket 21 counts T3 too, ticket 22 Rex
     /// (six more: starting, state, going to it, a knob's line, the default, its rows).

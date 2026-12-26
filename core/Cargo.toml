@@ -24,3 +24,7 @@ serde_path_to_error = "0.1.20"
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.13.2"
 libc = { version = "0.2", default-features = false }
+
+# The core's own integration tests use the fakes too, also when only this crate is tested.
+[dev-dependencies]
+vibeconsole-core = { path = ".", features = ["fakes"] }

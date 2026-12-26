@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use vibeconsole_core::config::saves;
 use vibeconsole_core::mappings::{self, Config, Profile, THEMES};
+use vibeconsole_core::projects::Project;
 use vibeconsole_core::session::changes::*;
 use vibeconsole_core::session::pages::*;
 
@@ -28,6 +29,7 @@ fn session(name: &str) -> (PathBuf, Pages) {
             ("Review".into(), Vec::new()),
         ],
         single_use: ["once".into()].into(),
+        projects: vec![Project::new("site", "/srv/site")],
         ..Config::default()
     };
     let path = dir.join("mappings.tsv");
@@ -177,6 +179,93 @@ fn a_prompt_moves_through_the_categories_and_back() {
     remove(&path);
 }
 
+/// v9 ticket 179: what a prompt's menu saves.
+#[test]
+fn a_prompts_menu_saves_its_single_use_category_and_project() {
+    let (path, _) = session("menu");
+    let set = |edit: PromptEdit| edit.save(&path, "draft").unwrap();
+    let in_writing = |c: &mut Config| c.prompt_categories[0].1.push("draft".into());
+    let of = |project: &str| {
+        let project = project.to_owned();
+        move |c: &mut Config| drop(c.prompt_projects.insert("draft".into(), project.clone()))
+    };
+    let twice = |edit: fn() -> PromptEdit<'static>, expected: &dyn Fn(&mut Config)| {
+        saves_only(&path, || set(edit()), expected);
+        let before = saves(&path);
+        set(edit());
+        assert_eq!(saves(&path), before, "nothing changed, nothing saved");
+    };
+    twice(|| PromptEdit::SingleUse(true), &|c| {
+        c.single_use.push("draft".into())
+    });
+    twice(|| PromptEdit::SingleUse(false), &|c| {
+        c.single_use.retain(|n| n != "draft")
+    });
+    twice(|| PromptEdit::Category(Some("Writing")), &in_writing);
+    twice(|| PromptEdit::Category(None), &|c| {
+        c.prompt_categories[0].1.clear()
+    });
+    twice(|| PromptEdit::Project(Some("site")), &of("site"));
+    // A folder typed now: the project and the prompt's place in it, in one save.
+    twice(|| PromptEdit::NewProject("/srv/api"), &|c| {
+        c.projects.push(Project::new("api", "/srv/api"));
+        of("api")(c);
+    });
+    twice(|| PromptEdit::Project(None), &|c| c.prompt_projects.clear());
+    // Picked again, a category keeps its prompts' order.
+    let mut two = disk(&path);
+    two.prompt_categories[0].1 = vec!["draft".into(), "once".into()];
+    mappings::save_config(&path, &two).unwrap();
+    set(PromptEdit::Category(Some("Writing")));
+    assert_eq!(disk(&path), two);
+    remove(&path);
+}
+
+#[test]
+fn a_prompt_category_or_project_that_is_gone_is_refused() {
+    let (path, _) = session("menu-gone");
+    let (config, before) = (disk(&path), saves(&path));
+    for (edit, prompt, gone) in [
+        (
+            PromptEdit::Category(Some("Old")),
+            "draft",
+            "that category is gone",
+        ),
+        (
+            PromptEdit::Project(Some("old")),
+            "draft",
+            "that project is gone",
+        ),
+        (PromptEdit::SingleUse(true), "old", "that prompt is gone"),
+        (
+            PromptEdit::Category(Some("Writing")),
+            "old",
+            "that prompt is gone",
+        ),
+        (
+            PromptEdit::Project(Some("site")),
+            "old",
+            "that prompt is gone",
+        ),
+        (
+            PromptEdit::NewProject("/srv/api"),
+            "old",
+            "that prompt is gone",
+        ),
+    ] {
+        let error = edit.save(&path, prompt).unwrap_err().to_string();
+        assert!(error.starts_with(&format!("file I/O: {gone}")), "{error}");
+    }
+    assert_eq!((disk(&path), saves(&path)), (config, before));
+    // The prompt editor saves the flag before a new prompt's file is there.
+    saves_only(
+        &path,
+        || (PromptEdit::SingleUse(true).save_unwritten(&path, "new")).unwrap(),
+        |c| c.single_use.push("new".into()),
+    );
+    remove(&path);
+}
+
 /// Every change, against a folder where a save can't write and one it can't read.
 #[test]
 fn a_change_that_fails_keeps_the_file_and_names_its_stage() {
@@ -198,6 +287,14 @@ fn a_change_that_fails_keeps_the_file_and_names_its_stage() {
             pages.switch_agents_view(&path).err(),
             pages.star_profile(&path, PROFILE).err(),
             picked.save(&path).err(),
+            PromptEdit::SingleUse(true).save(&path, "draft").err(),
+            PromptEdit::Category(Some("Writing"))
+                .save(&path, "draft")
+                .err(),
+            PromptEdit::Project(Some("site")).save(&path, "draft").err(),
+            PromptEdit::NewProject("/srv/api")
+                .save(&path, "draft")
+                .err(),
         ];
         errors.extend(Switch::ALL.map(|which| switch(&path, which).err()));
         assert!(!pages.agent_cards, "the page keeps its view");

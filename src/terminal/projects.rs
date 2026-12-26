@@ -424,32 +424,22 @@ pub(super) fn avoided(reply: &str) -> (String, Vec<String>) {
     let said = (said.iter()).map(|l| l[AVOID.len()..].trim().to_owned());
     (body.join("\n"), said.collect())
 }
-/// A saved prompt remembers its project.
-pub(super) fn set_prompt_project(path: &Path, prompt: &str, project: Option<&str>) -> Result<()> {
-    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
-    let old = config.prompt_projects.clone();
-    match project {
-        Some(project) => (config.prompt_projects).insert(prompt.into(), project.into()),
-        None => config.prompt_projects.remove(prompt),
-    };
-    if config.prompt_projects == old {
-        return Ok(());
-    }
-    mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))
-}
 /// A prompt's menu › Project.
 pub(super) fn prompt_project_menu(ui: &mut impl Ui, path: &Path, prompt: &str) -> Result<()> {
     let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
+    let known = config.projects.clone();
     let at = config.prompt_projects.get(prompt).cloned();
     let title = format!("Which project is prompt {prompt} for?");
     let Some(name) = pick_project(ui, &mut config, &title, "No project", at.as_deref())? else {
         return Ok(());
     };
-    match name {
-        Some(name) => config.prompt_projects.insert(prompt.into(), name),
-        None => config.prompt_projects.remove(prompt),
+    let picked = name.as_deref();
+    let edit = match picked.and_then(|name| config.project(name)) {
+        // The picker made it, or gave it the folder as typed.
+        Some(project) if config.projects != known => PromptEdit::NewProject(&project.folder),
+        _ => PromptEdit::Project(picked),
     };
-    mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))
+    edit.save(path, prompt)
 }
 /// Where a prompt can go: the agents, those of `project` (else the current one) first, then "the
 /// current project", then the focused window.

@@ -59,12 +59,12 @@ pub(super) fn edit_prompt_from(
             return Err("validation: prompt is empty; nothing saved".into());
         }
         if let (Some(path), Some(single)) = (config, single) {
-            set_single_use(path, name, single)?;
+            PromptEdit::SingleUse(single).save_unwritten(path, name)?;
         }
         if let Err(error) = std::fs::rename(&scratch, &target) {
             // The text failed after the flag was saved: put the flag back.
             if let (Some(path), Some(was)) = (config, was) {
-                let _ = set_single_use(path, name, was);
+                let _ = PromptEdit::SingleUse(was).save_unwritten(path, name);
             }
             return Err(error.into());
         }
@@ -164,24 +164,20 @@ pub(super) fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Resu
                     Ok(false) => {}
                     done => break done.map(|_| ()),
                 },
-                // v7.9 ticket 271: switch Single use on the config as it is now (a send or
-                // another instance may have saved since the menu was drawn); a failed save
-                // keeps the flag as it was; a prompt gone meanwhile is never flagged.
-                Some(3) if !dir.join(name).is_file() => {
-                    break Err("file I/O: that prompt is gone; reopen Prompts".into());
-                }
-                Some(3) => {
-                    if let Err(error) = set_single_use(path, name, !single) {
-                        not_saved(ui, &error)?;
-                    }
-                }
+                // v7.9 ticket 271: switched on the config as it is now (a send or another
+                // instance may have saved since the menu was drawn).
+                Some(3) => match PromptEdit::SingleUse(!single).save(path, name) {
+                    Err(error) if !dir.join(name).is_file() => break Err(error),
+                    Err(error) => not_saved(ui, &error)?,
+                    Ok(()) => {}
+                },
                 Some(4) => {
                     let mut rows = vec!["None · Saved prompts".to_owned()];
                     rows.extend(config.prompt_categories.iter().map(|(c, _)| c.clone()));
                     let title = format!("Category for prompt {name}: the pane it shows in");
                     if let Some(i) = choose(ui, &title, &rows)?
                         && let Err(error) =
-                            set_prompt_category(path, &dir, name, (i > 0).then(|| rows[i].as_str()))
+                            PromptEdit::Category((i > 0).then(|| rows[i].as_str())).save(path, name)
                     {
                         not_saved(ui, &error)?;
                     }
@@ -208,19 +204,6 @@ pub(super) fn prompt_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Resu
     Ok(())
 }
 
-/// v9 ticket 26: prompt `name` into its category in the config as it is now, or (None)
-/// into none, in one save; a prompt or category gone meanwhile changes nothing.
-pub(super) fn set_prompt_category(
-    path: &Path,
-    dir: &Path,
-    name: &str,
-    category: Option<&str>,
-) -> Result<()> {
-    if !dir.join(name).is_file() {
-        return Err("file I/O: that prompt is gone; reopen Prompts".into());
-    }
-    edit_categories(path, |list| place_prompt(list, name, category))
-}
 impl Terminal {
     /// M on a prompt: moved as `picked` says; the cursor follows it.
     pub(super) fn move_prompt_to_next_category(&mut self, picked: &PromptMove) -> Result<String> {
@@ -391,7 +374,7 @@ fn restore_done(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Result
         None => false,
     };
     vibeconsole_core::config::restore_done_prompt(dir, name, || match known {
-        true => set_prompt_project(path, name, project),
+        true => PromptEdit::Project(project).save_unwritten(path, name),
         false => Ok(()),
     })?;
     if let (Some(project), false) = (project, known) {

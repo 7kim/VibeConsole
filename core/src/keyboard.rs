@@ -1079,11 +1079,10 @@ pub struct MouseLight {
 /// puts it (`~/go/bin`), which not every shell has on PATH. One argument per value.
 pub fn logirgb_runner() -> crate::gamepad::Runner {
     let mut run = crate::gamepad::run_program();
-    let on_path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .any(|dir| dir.join("logirgb").is_file());
+    let on_path = crate::actions::on_path("logirgb");
     let go_bin = std::env::var_os("HOME")
         .map(|home| Path::new(&home).join("go/bin/logirgb"))
-        .filter(|p| !on_path && p.is_file())
+        .filter(|p| !on_path && crate::system::files::is_program(p))
         .map(|p| p.to_string_lossy().into_owned());
     Box::new(move |args: &[&str]| match (&go_bin, args.split_first()) {
         (Some(program), Some((&"logirgb", rest))) => {

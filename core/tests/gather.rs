@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use vibeconsole_core::actions::Action;
-use vibeconsole_core::flow::Shortcuts;
+use vibeconsole_core::flow::{Approved, Shortcuts};
 use vibeconsole_core::gamepad::Link;
 use vibeconsole_core::keyboard::Keyboard;
 use vibeconsole_core::mappings::{self, Config, Context, Mapping};
 use vibeconsole_core::session::agents::Agents;
 use vibeconsole_core::session::controls::{Controls, Phase};
+use vibeconsole_core::session::dictation::Dictation;
 use vibeconsole_core::session::gather::{Outside, Places};
 use vibeconsole_core::session::lights::Lights;
 use vibeconsole_core::session::pages::*;
@@ -21,6 +22,7 @@ use vibeconsole_core::{Control, Event, Result};
 /// Everything outside the core: the programs asked for are kept, none starts.
 struct Fake {
     lights: Lights,
+    dictation: Dictation,
     asked: Vec<String>,
 }
 impl Outside for Fake {
@@ -46,14 +48,8 @@ impl Outside for Fake {
     fn hooks_file(&self, _: Tool) -> Result<PathBuf> {
         Err("no hooks here".into())
     }
-    fn flow_note(&self) -> Option<String> {
-        None
-    }
-    fn flow_shortcuts(&mut self) -> &Shortcuts {
-        &Shortcuts::Any
-    }
-    fn clash_scan(&self) -> fn(&[String]) -> Vec<String> {
-        |_| Vec::new()
+    fn dictation(&mut self) -> &mut Dictation {
+        &mut self.dictation
     }
     fn lights(&self) -> &Lights {
         &self.lights
@@ -94,6 +90,7 @@ fn folder(name: &str) -> (Places, Fake) {
     mappings::save_config(&config, &saved).unwrap();
     let fake = Fake {
         lights: Lights::new(|| Box::new(|_: &[&str]| Err("no logirgb here".into()))),
+        dictation: Dictation::default(),
         asked: Vec::new(),
     };
     let places = Places {
@@ -221,4 +218,48 @@ fn an_empty_folder_says_there_is_nothing_to_undo() {
     pages.gather(1, Config::default(), &places, &mut outside);
     assert_eq!(pages.undo_row, "nothing to undo yet");
     std::fs::remove_dir_all(empty.parent().unwrap()).unwrap();
+}
+
+/// v9 ticket 179: what the core's own dictation state knows is in 8 System's rows.
+#[test]
+fn system_lists_flows_note_a_refused_shortcut_and_a_clash() {
+    let (places, mut outside) = folder("dictation");
+    let config = Config {
+        flow_shortcut: vec!["Ctrl".into(), "Space".into()],
+        ..Config::default()
+    };
+    mappings::save_config(&places.config, &config).unwrap();
+    let flow = &mut outside.dictation;
+    flow.set_marker(root(&places).join("flow-note"));
+    flow.mark(Some("Flow can't hear the keyboard here"));
+    flow.fake_shortcuts(|_| {
+        Shortcuts::Portal(Ok(Approved {
+            bindings: vec![vec!["Alt".into(), "F9".into()]],
+            unread: Vec::new(),
+            us_layout: true,
+            remapped: false,
+        }))
+    });
+    flow.desktop_shortcuts();
+    flow.wait_shortcuts();
+    flow.clashes = |keys| {
+        vec![format!(
+            "Problem · Shortcut clash: {} is Files; change one",
+            keys.join("+")
+        )]
+    };
+    let mut pages = Pages::default();
+    pages.read_problems(&places, &mut outside);
+    let started = Instant::now();
+    while pages.clash_probe.is_some() {
+        assert!(started.elapsed().as_secs() < 10, "the scan never answered");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        pages.take_shortcut_clashes(&places.config);
+    }
+    pages.gather(7, config, &places, &mut outside);
+    let shown = lines(&pages, 7, &outside.lights, Live::default());
+    has(&shown, "Flow can't hear the keyboard here");
+    has(&shown, "Shortcut clash: Ctrl+Space is Files");
+    has(&shown, "Alt+F9"); // the one the desktop approved, not the saved one
+    std::fs::remove_dir_all(root(&places)).unwrap();
 }

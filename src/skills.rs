@@ -3,6 +3,7 @@
 //! A user's skill lives in `skills/<name>` beside the config, with a link to it in each folder
 //! the agents read, so [`crate::runtime::install_skills`] never meets it.
 use crate::{Result, mappings, runtime};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use vibeconsole_core::skills::{aside, deleted_name, folder, valid_name};
@@ -171,7 +172,7 @@ fn inline_code(text: &str) -> Vec<&str> {
 }
 /// Whether inline code reads as a shell command: a program on `path`, a path to run, a
 /// `NAME=value` in front, a shell builtin, or anything with an option.
-fn is_command(code: &str, path: &str) -> bool {
+fn is_command(code: &str, path: &OsStr) -> bool {
     const BUILTINS: [&str; 10] = [
         ".", "alias", "cd", "command", "eval", "exec", "export", "source", "trap", "unset",
     ];
@@ -187,7 +188,7 @@ fn is_command(code: &str, path: &str) -> bool {
             .iter()
             .any(|p| first.starts_with(p))
         || code.contains(" -")
-        || std::env::split_paths(path).any(|dir| dir.is_absolute() && dir.join(first).is_file())
+        || mappings::executable_on_path(path, first)
 }
 
 impl Skill {
@@ -238,13 +239,13 @@ impl Skill {
     /// Every shell command in it, in full: the ones the agent named, each code block that isn't
     /// marked as plain data, and inline code that [`is_command`], in the description too.
     /// ponytail: a command written as plain prose isn't found; the review shows the whole skill.
-    pub fn commands(&self, path: &str) -> Vec<String> {
+    pub fn commands(&self, path: &(impl AsRef<OsStr> + ?Sized)) -> Vec<String> {
         const DATA: [&str; 9] = [
             "text", "txt", "markdown", "md", "json", "yaml", "toml", "csv", "diff",
         ];
         let inline = |text: &str| {
             let code = inline_code(text).into_iter();
-            code.filter(|c| is_command(c, path))
+            code.filter(|c| is_command(c, path.as_ref()))
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         };
@@ -701,7 +702,7 @@ pub fn add(
     args: &[String],
     config: &Path,
     home: &Path,
-    path: &str,
+    path: &(impl AsRef<OsStr> + ?Sized),
     mut yes: impl FnMut(&str) -> Result<Option<bool>>,
 ) -> Result<String> {
     let (save, file) = match args {
@@ -750,7 +751,7 @@ pub fn command(args: &[String]) -> Result<()> {
         args,
         &mappings::config_path()?,
         &runtime::home()?,
-        &std::env::var("PATH").unwrap_or_default(),
+        &mappings::path_var(),
         |command| {
             if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
                 return Ok(None);

@@ -861,7 +861,7 @@ fn opens(launcher: &str) -> Vec<PathBuf> {
 fn programs(text: &str) -> Vec<PathBuf> {
     let fields = crate::actions::entry_fields(text);
     let exec = fields.get("Exec").copied().unwrap_or_default();
-    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = crate::mappings::path_var();
     // Quoted arguments are every second piece.
     (exec.split('"').enumerate())
         .flat_map(|(i, piece)| match i % 2 {
@@ -871,9 +871,7 @@ fn programs(text: &str) -> Vec<PathBuf> {
         .filter_map(|word| match word {
             RPM_APP => Some(RPM_COMMAND.into()),
             _ if word.starts_with('/') => Some(word.into()),
-            _ => (std::env::split_paths(&path))
-                .map(|dir| dir.join(word))
-                .find(|p| p.is_file()),
+            _ => crate::mappings::executable_path(&path, word),
         })
         .collect()
 }

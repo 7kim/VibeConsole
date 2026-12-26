@@ -4,9 +4,8 @@
 //!
 //! The fields are private, so the rules live here: one Flow job at a time, at most one
 //! automatic repair until Flow is started by hand, and the `doctor` note kept in step with
-//! what was last learned. `Terminal` does the pausing, resuming and showing.
+//! what was last learned. The shell does the pausing, resuming and showing.
 
-use super::FLOW_DEAF;
 use crate::Result;
 use std::{
     path::{Path, PathBuf},
@@ -14,10 +13,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(test)]
-type HealthReader = dyn FnMut(&crate::mappings::Config) -> mpsc::Receiver<Vec<String>>;
+/// v7.7 ticket 214: the note `doctor` reads from the service, in `status::state_dir()`.
+pub const FLOW_MARKER: &str = "flow-deaf";
+const FLOW_DEAF: &str = "Flow can't hear VibeConsole's keyboard";
 
-pub(super) struct Dictation {
+#[cfg(any(test, feature = "fakes"))]
+pub type HealthReader = dyn FnMut(&crate::mappings::Config) -> mpsc::Receiver<Vec<String>>;
+
+pub struct Dictation {
     /// A Flow request is running; output stays paused until it ends.
     pending: bool,
     /// Return to running once it ends (the session was running when it began).
@@ -37,23 +40,23 @@ pub(super) struct Dictation {
     start_enabled: bool,
     /// Startup found Wispr Flow isn't installed.
     missing: bool,
-    /// How Flow is asked about. Tests swap these through `cfg(test)` setters below.
+    /// How Flow is asked about. Tests swap these through setters below.
     hears: fn(&Path) -> Result<bool>,
     installed: fn() -> Result<bool>,
     running: fn() -> Result<bool>,
-    pub(super) check_quit: fn() -> Result<()>,
+    pub check_quit: fn() -> Result<()>,
     /// v9 ticket 63: the same with nobody asked: not knowing is a no.
-    pub(super) check_quit_unasked: fn() -> Result<()>,
+    pub check_quit_unasked: fn() -> Result<()>,
     ready_as_is: fn() -> Result<Option<bool>>,
     /// v9 ticket 95: whether the desktop opens the same Flow at login.
     opens_at_login: fn() -> bool,
     /// This run has asked that: only its first try waits for that Flow. The next comes 5 s
     /// later, as long as the wait itself.
     login_asked: bool,
-    pub(super) shortcuts: crate::flow::ShortcutProbe,
-    #[cfg(test)]
-    pub(super) health: Box<HealthReader>,
-    pub(super) clashes: fn(&[String]) -> Vec<String>,
+    pub shortcuts: crate::flow::ShortcutProbe,
+    #[cfg(any(test, feature = "fakes"))]
+    pub health: Box<HealthReader>,
+    pub clashes: fn(&[String]) -> Vec<String>,
     /// How the last Flow request of this session ended, in its own words.
     last: Option<String>,
     /// What `shortcuts` last answered, and the question in flight (wispr-flow ticket 03).
@@ -66,10 +69,10 @@ pub(super) struct Dictation {
 }
 
 /// Why output resumes after a cancelled Flow request.
-pub(super) const WORK_CANCELLED: &str = "Flow work cancelled";
+pub const WORK_CANCELLED: &str = "Flow work cancelled";
 
 /// What a cancel found.
-pub(super) enum Cancelled {
+pub enum Cancelled {
     /// No Flow request was running.
     Nothing,
     /// The login service resumes once the work has stopped (no one is there to select Run).
@@ -81,13 +84,13 @@ pub(super) enum Cancelled {
 impl Default for Dictation {
     fn default() -> Self {
         Self {
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "fakes")))]
             check_quit: || crate::flow::check_quit(true, &|| false),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fakes"))]
             check_quit: || Ok(()),
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "fakes")))]
             check_quit_unasked: crate::flow::check_quit_unasked,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fakes"))]
             check_quit_unasked: || Ok(()),
             pending: false,
             resume: false,
@@ -98,36 +101,36 @@ impl Default for Dictation {
             auto_repaired: false,
             start_enabled: true,
             missing: false,
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "fakes")))]
             hears: crate::flow::hears,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fakes"))]
             hears: |_| Err("not checked in tests".into()),
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "fakes")))]
             installed: crate::flow::installed,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fakes"))]
             installed: || Ok(false),
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "fakes")))]
             running: crate::flow::running,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fakes"))]
             running: || Ok(false),
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "fakes")))]
             ready_as_is: crate::flow::ready_as_is,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fakes"))]
             ready_as_is: || Ok(None),
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "fakes")))]
             opens_at_login: crate::flow::opens_at_login,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fakes"))]
             opens_at_login: || false,
             login_asked: false,
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "fakes")))]
             shortcuts: crate::flow::shortcuts,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fakes"))]
             shortcuts: |_| crate::flow::Shortcuts::Unknown("not checked in tests".into()),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fakes"))]
             health: Box::new(|_| {
                 Self::health_reply(vec!["Dictation health: not checked in tests".into()])
             }),
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "fakes")))]
             clashes: |keys| {
                 crate::flow::shortcut_clash_lines(
                     &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
@@ -135,17 +138,15 @@ impl Default for Dictation {
                     &mut *crate::gamepad::run_program(),
                 )
             },
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fakes"))]
             clashes: |_| Vec::new(),
             last: None,
             desktop: crate::flow::Shortcuts::Unknown("not asked yet".into()),
             asked: None,
             asked_at: None,
-            #[cfg(not(test))]
-            marker: crate::status::state_dir()
-                .ok()
-                .map(|d| d.join(super::FLOW_MARKER)),
-            #[cfg(test)]
+            #[cfg(not(any(test, feature = "fakes")))]
+            marker: crate::status::state_dir().ok().map(|d| d.join(FLOW_MARKER)),
+            #[cfg(any(test, feature = "fakes"))]
             marker: None,
         }
     }
@@ -153,20 +154,20 @@ impl Default for Dictation {
 
 impl Dictation {
     /// Read off the session loop so input and releases continue during GNOME queries.
-    pub(super) fn health_probe(
+    pub fn health_probe(
         &mut self,
         config: &crate::mappings::Config,
     ) -> std::io::Result<mpsc::Receiver<Vec<String>>> {
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "fakes")))]
         {
             let config = config.clone();
             let (sender, receiver) = mpsc::channel();
             std::thread::Builder::new().spawn(move || {
-                let _ = sender.send(crate::runtime::dictation_health(&config));
+                let _ = sender.send(dictation_health(&config));
             })?;
             Ok(receiver)
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "fakes"))]
         {
             Ok((self.health)(config))
         }
@@ -375,7 +376,7 @@ impl Dictation {
 }
 
 /// Tests: fake what the real system would answer, and set up states directly.
-#[cfg(test)]
+#[cfg(any(test, feature = "fakes"))]
 impl Dictation {
     pub fn fake_hears(&mut self, hears: fn(&Path) -> Result<bool>) {
         self.hears = hears;
@@ -419,6 +420,76 @@ impl Dictation {
     }
 }
 
+/// Whether VibeConsole may create its keyboard (opened only, none created).
+pub fn uinput_line() -> String {
+    match crate::uinput::check(Path::new("/")) {
+        None => "uinput read/write: ready (no keyboard created)".to_string(),
+        Some(access) => format!(
+            "uinput permission/device failure: {}; fix it in 8 System › Problems",
+            access.explain()
+        ),
+    }
+}
+/// v7.9 ticket 106: the app Hold to talk drives, and whether it runs; for Wispr Flow, what
+/// `flow::health` finds (wispr-flow tickets 03, 08; v9 ticket 05). Read only. Each line
+/// comes with whether it stops dictation working as it is.
+pub fn dictation_lines(config: &crate::mappings::Config) -> Vec<(String, bool)> {
+    // v7.9 ticket 109: a D-Bus app runs (and listens) when it owns its bus name.
+    let running = match config.dictation.bus() {
+        Some(app) => {
+            crate::actions::bus_owner(app.bus, crate::gamepad::run_program()).map(|o| o.is_some())
+        }
+        None if config.dictation == crate::mappings::Dictation::Handy => {
+            crate::actions::handy_running()
+        }
+        None => crate::flow::running(),
+    };
+    // Not running stops Hold to talk; unknown is said as unknown, not as stopped.
+    let stops = matches!(running, Ok(false));
+    let mut out = vec![(dictation_line(config.dictation, running), stops)];
+    if config.dictation.repairable() {
+        let run = &mut *crate::gamepad::run_program();
+        let health = crate::flow::health(&config.flow_shortcut, run);
+        out.extend(
+            health
+                .into_iter()
+                .map(|line| (line.clone(), crate::flow::blocks(&line))),
+        );
+    }
+    out
+}
+/// v9 ticket 05: 8 System › Hold to talk › Dictation health's lines: doctor's own words, with
+/// whether VibeConsole's keyboard can be made; each that stops dictation is a `Problem · `.
+pub fn dictation_health(config: &crate::mappings::Config) -> Vec<String> {
+    let uinput = crate::uinput::check(Path::new("/")).is_some();
+    let lines = [vec![(uinput_line(), uinput)], dictation_lines(config)].concat();
+    (lines.into_iter())
+        .map(
+            |(line, stops)| match stops && !line.starts_with("Problem · ") {
+                true => format!("Problem · {line}"),
+                false => line,
+            },
+        )
+        .collect()
+}
+/// v7.9 ticket 106: doctor's line for the app Hold to talk drives.
+fn dictation_line(app: crate::mappings::Dictation, running: Result<bool>) -> String {
+    let name = app.name();
+    match running {
+        Ok(true) => format!("Dictation app: {name} (running)"),
+        Ok(false) if let Some(bus) = app.bus() => {
+            format!("Dictation app: {name} · process: {}", bus.off)
+        }
+        Ok(false) => {
+            format!("Dictation app: {name} isn't running; Hold to talk is refused until it is")
+        }
+        Err(error) => format!(
+            "Dictation app: {name}: process: whether it's running is unknown: {}",
+            crate::unstaged(&error)
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,5 +526,32 @@ mod tests {
         flow.allow_auto_repair();
         flow.check_after_rescue(Some(node), "test");
         assert!(flow.repair_due());
+    }
+
+    /// v7.9 ticket 106: doctor names the dictation app and whether it's running.
+    #[test]
+    fn doctor_names_the_dictation_app_and_whether_it_runs() {
+        use crate::mappings::Dictation::{Flow, Handy};
+        assert_eq!(
+            dictation_line(Handy, Ok(true)),
+            "Dictation app: Handy (running)"
+        );
+        assert!(
+            dictation_line(Flow, Ok(false)).starts_with("Dictation app: Wispr Flow isn't running")
+        );
+        assert!(dictation_line(Handy, Err("no /proc".into())).contains("process: "));
+        let unowned = crate::actions::bus_owner(crate::actions::OPENWHISPR_BUS, |args| {
+            assert_eq!(args.last(), Some(&"com.openwhispr.App"));
+            Err("gdbus: Error: GDBus.Error:org.freedesktop.DBus.Error.NameHasNoOwner: The name does not have an owner".into())
+        }).map(|owner| owner.is_some());
+        assert_eq!(
+            dictation_line(crate::mappings::Dictation::OpenWhispr, unowned),
+            "Dictation app: OpenWhispr · process: unavailable: OpenWhispr isn't running"
+        );
+        // v7.9 ticket 109: Vocalinux's bus name unowned: External Activation is off.
+        assert_eq!(
+            dictation_line(crate::mappings::Dictation::Vocalinux, Ok(false)),
+            "Dictation app: Vocalinux · process: unavailable: turn on External Activation in Vocalinux (Settings → Shortcuts)"
+        );
     }
 }

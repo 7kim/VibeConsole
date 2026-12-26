@@ -3,6 +3,7 @@
 //! comes back on varlock's output: never an argument, a file or a log line. Nothing varlock
 //! prints is repeated in an error, since its messages can quote a value.
 use crate::passwords::Secret;
+use crate::system::files::is_program;
 use crate::{Result, Stage};
 use serde_json::Value as Json;
 use std::path::{Path, PathBuf};
@@ -51,15 +52,14 @@ fn own_folder() -> Option<PathBuf> {
 /// Whether varlock is on PATH or in its own folder.
 pub fn installed() -> bool {
     crate::installed("varlock").is_some()
-        || own_folder().is_some_and(|own| own.join("bin/varlock").is_file())
+        || own_folder().is_some_and(|own| is_program(&own.join("bin/varlock")))
 }
 fn call(own: Option<&Path>, args: &[String], cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>> {
     // Its own installer puts it in a folder that isn't on PATH, least of all the login service's.
-    let on_path =
-        crate::mappings::executable_on_path(&std::env::var("PATH").unwrap_or_default(), "varlock");
+    let on_path = crate::actions::on_path("varlock");
     let installed = own.map(|own| own.join("bin/varlock"));
     let mut command = match installed {
-        Some(file) if !on_path && file.is_file() => crate::program(file),
+        Some(file) if !on_path && is_program(&file) => crate::program(file),
         _ => crate::program("varlock"),
     };
     command.env("VARLOCK_TELEMETRY_DISABLED", "1");

@@ -4,6 +4,7 @@
 pub mod agents;
 pub mod changes;
 pub mod controls;
+pub mod dictation;
 pub mod families;
 pub mod features;
 pub mod gather;

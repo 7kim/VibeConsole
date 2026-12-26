@@ -120,12 +120,16 @@ pub fn installed(name: &str) -> Option<String> {
     if cfg!(any(test, feature = "fakes")) {
         return None;
     }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let home = (home.iter()).flat_map(|h| [h.join(".local/bin"), h.join(".cargo/bin")]);
-    (std::env::split_paths(&path).chain(home))
-        .map(|dir| dir.join(name))
-        .find(|p| p.is_file())
+    if let Some(found) = mappings::executable_path(&mappings::path_var(), name) {
+        // A folder that isn't UTF-8 can't be named here; its program starts by name.
+        let found = found.into_os_string().into_string();
+        return Some(found.unwrap_or_else(|_| name.into()));
+    }
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    [".local/bin", ".cargo/bin"]
+        .map(|dir| home.join(dir).join(name))
+        .into_iter()
+        .find(|p| system::files::is_program(p))
         .and_then(|p| p.into_os_string().into_string().ok())
 }
 /// One emulated-run output line appended to `<dir>/<file>`; outside an emulated run, nothing.

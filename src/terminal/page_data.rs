@@ -29,14 +29,8 @@ impl Outside for Terminal {
     fn lights(&self) -> &Lights {
         &self.lights
     }
-    fn flow_note(&self) -> Option<String> {
-        self.dictation.note()
-    }
-    fn flow_shortcuts(&mut self) -> &crate::flow::Shortcuts {
-        self.dictation.desktop_shortcuts()
-    }
-    fn clash_scan(&self) -> fn(&[String]) -> Vec<String> {
-        self.dictation.clashes
+    fn dictation(&mut self) -> &mut Dictation {
+        &mut self.dictation
     }
 }
 

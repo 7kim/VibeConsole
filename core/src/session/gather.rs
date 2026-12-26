@@ -2,6 +2,7 @@
 //! only the shell can answer. Nothing here is asked while a page is drawn.
 
 use super::agents::clock;
+use super::dictation::Dictation;
 use super::lights::Lights;
 use super::pages::*;
 use super::problems::*;
@@ -11,6 +12,7 @@ use crate::usage::{RANGES, all_time, load, today};
 use crate::{Result, Stage, mappings, staged as stage};
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -19,7 +21,7 @@ pub struct Places {
     /// The config file; the prompts, history and own skills are beside it.
     pub config: PathBuf,
     /// The PATH programs are looked up on; none found there is run.
-    pub path_var: String,
+    pub path_var: OsString,
     pub home: Option<PathBuf>,
     /// The hooks' last reports.
     pub reports: Option<PathBuf>,
@@ -49,22 +51,22 @@ pub trait Outside {
     fn hooks_file(&self, tool: crate::status::Tool) -> Result<PathBuf>;
     /// This run's lights, for what it found unavailable.
     fn lights(&self) -> &Lights;
-    /// The login service's note that Flow can't hear its keyboard.
-    fn flow_note(&self) -> Option<String>;
-    /// What the desktop lets Flow bind, as last answered.
-    fn flow_shortcuts(&mut self) -> &crate::flow::Shortcuts;
-    /// Finds what else uses the push-to-talk shortcut; called on a thread.
-    fn clash_scan(&self) -> fn(&[String]) -> Vec<String>;
+    /// Flow's state: the note, what the desktop lets it bind, and how a shortcut's clashes are found.
+    fn dictation(&mut self) -> &mut Dictation;
 }
 
 /// A shortcut clash scan in flight: the shortcut it was asked for, and its answer.
 pub type ClashProbe = (Vec<String>, std::sync::mpsc::Receiver<Vec<String>>);
 
-pub fn agent_install_status(path: &str, home: Option<&Path>, binary: &str) -> Option<String> {
+pub fn agent_install_status(
+    path: &(impl AsRef<OsStr> + ?Sized),
+    home: Option<&Path>,
+    binary: &str,
+) -> Option<String> {
     let on_path = mappings::executable_path(path, binary);
     if binary == "omp"
         && let Some(bin) = home.map(|home| home.join(".bun/bin"))
-        && let Some(launcher) = mappings::executable_path(bin.to_str()?, binary)
+        && let Some(launcher) = mappings::executable_path(&bin, binary)
     {
         let uses_bun = on_path.as_ref().is_some_and(|found| {
             std::fs::canonicalize(found)
@@ -81,7 +83,7 @@ pub fn agent_install_status(path: &str, home: Option<&Path>, binary: &str) -> Op
 /// v7.8 ticket 47: why `method`'s tool can't install here (None: it can). Bun links what
 /// it installs into ~/.bun/bin, so that folder must be on PATH for the agent to be found.
 pub fn installer_missing(
-    path: &str,
+    path: &(impl AsRef<OsStr> + ?Sized),
     home: Option<&Path>,
     method: mappings::Installer,
 ) -> Option<String> {
@@ -304,9 +306,7 @@ impl Pages {
             .collect::<Vec<_>>();
         self.problems = problems(
             crate::uinput::check(Path::new("/")),
-            |program| {
-                std::env::split_paths(&places.path_var).any(|dir| dir.join(program).is_file())
-            },
+            |program| mappings::executable_on_path(&places.path_var, program),
             extension || places.other_desktop,
             exe.as_deref().and_then(Path::to_str),
         );
@@ -356,7 +356,7 @@ impl Pages {
         // the file doctor reads; no file, nothing listed.
         // Another Dictation app selected: no repair to offer (wispr-flow ticket 11).
         let config = mappings::load_config(&places.config).ok();
-        if let Some(note) = outside.flow_note()
+        if let Some(note) = outside.dictation().note()
             && config.as_ref().is_none_or(|c| c.dictation.repairable())
         {
             self.problems.push(Problem {
@@ -372,7 +372,7 @@ impl Pages {
             .map_or_else(Vec::new, |c| c.flow_shortcut);
         if !keys.is_empty()
             && let crate::flow::Verdict::Bad(why, approved) =
-                (outside.flow_shortcuts()).verdict(&keys)
+                (outside.dictation().desktop_shortcuts()).verdict(&keys)
         {
             self.problems.push(Problem {
                 stage: "Flow shortcut",
@@ -399,7 +399,7 @@ impl Pages {
         {
             let keys = self.clash_keys.clone();
             let requested = keys.clone();
-            let scan = outside.clash_scan();
+            let scan = outside.dictation().clashes;
             let (sender, receiver) = std::sync::mpsc::channel();
             std::thread::spawn(move || drop(sender.send(scan(&keys))));
             self.clash_at = Some(Instant::now());

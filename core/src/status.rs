@@ -1070,9 +1070,7 @@ fn herdr_list() -> String {
     };
     static LAST: Mutex<String> = Mutex::new(String::new());
     static ASKING: AtomicBool = AtomicBool::new(false);
-    let installed = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .any(|dir| dir.join("herdr").is_file());
-    if !installed {
+    if !crate::actions::on_path("herdr") {
         return String::new();
     }
     if !ASKING.swap(true, Ordering::AcqRel) {

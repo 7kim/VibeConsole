@@ -3,6 +3,7 @@ pub use crate::context::Context;
 use crate::feedback::{Feedback, Settings};
 use crate::{Control, DEVICE, Result, exchange};
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1356,16 +1357,29 @@ pub fn one_shot_piped(look: &Look) -> Option<Vec<String>> {
     argv.pop();
     Some(argv)
 }
-/// v7.7 ticket 168: an executable file named `name` in a `PATH` directory (looked up, never
-/// run).
-pub fn executable_on_path(path_var: &str, name: &str) -> bool {
+/// v9 ticket 179: every program called `name` on `path_var`, in its order: files that can be
+/// run, in absolute folders. The one lookup, for doctor, the pages and the actions; nothing
+/// found is run. PATH stays the system's own text: a folder that isn't UTF-8 is one like the
+/// others.
+pub fn programs_on_path(
+    path_var: &(impl AsRef<OsStr> + ?Sized),
+    name: &str,
+) -> impl Iterator<Item = PathBuf> {
+    std::env::split_paths(path_var)
+        .filter(|dir| dir.is_absolute())
+        .map(move |dir| dir.join(name))
+        .filter(|path| crate::system::files::is_program(path))
+}
+/// The one that starts.
+pub fn executable_path(path_var: &(impl AsRef<OsStr> + ?Sized), name: &str) -> Option<PathBuf> {
+    programs_on_path(path_var, name).next()
+}
+pub fn executable_on_path(path_var: &(impl AsRef<OsStr> + ?Sized), name: &str) -> bool {
     executable_path(path_var, name).is_some()
 }
-
-pub fn executable_path(path_var: &str, name: &str) -> Option<PathBuf> {
-    std::env::split_paths(path_var)
-        .map(|dir| dir.join(name))
-        .find(|path| crate::system::files::is_program(path))
+/// This process's PATH.
+pub fn path_var() -> OsString {
+    std::env::var_os("PATH").unwrap_or_default()
 }
 /// A mapping's favourite key: its context and control, which stay the same when its
 /// action is edited.
@@ -2540,7 +2554,7 @@ pub const AGENT_CLIS: [&str; 11] = [
     "pi",
 ];
 /// v7.7 ticket 168: which of [`AGENT_CLIS`] are executable files in a `PATH` directory.
-pub fn clis_on_path(path_var: &str) -> Vec<String> {
+pub fn clis_on_path(path_var: &(impl AsRef<OsStr> + ?Sized)) -> Vec<String> {
     AGENT_CLIS
         .iter()
         .filter(|name| executable_on_path(path_var, name))

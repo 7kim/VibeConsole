@@ -291,16 +291,12 @@ pub(crate) fn desktop(text: &str, desktops: &[&str]) -> Option<String> {
         return None;
     }
     let try_exec = get("TryExec");
-    if !try_exec.is_empty() {
-        let executable = |p: PathBuf| files::is_program(&p);
-        if !(if Path::new(try_exec).is_absolute() {
-            executable(try_exec.into())
-        } else {
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                .any(|dir| executable(dir.join(try_exec)))
-        }) {
-            return None;
-        }
+    let runs = match Path::new(try_exec).is_absolute() {
+        true => files::is_program(Path::new(try_exec)),
+        false => try_exec.is_empty() || crate::actions::on_path(try_exec),
+    };
+    if !runs {
+        return None;
     }
     let name = get("Name")
         .chars()

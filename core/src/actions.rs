@@ -832,11 +832,9 @@ pub fn system_at(
     .map_err(|e| format!("{}: process: {e}", action.label()))?;
     Ok(format!("{}: {done}", action.label()))
 }
-/// A program found on PATH (an absolute PATH entry holding an executable file of that name).
+/// Whether `program` is on this process's PATH.
 pub fn on_path(program: &str) -> bool {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .filter(|dir| dir.is_absolute())
-        .any(|dir| crate::system::files::is_program(&dir.join(program)))
+    crate::mappings::executable_on_path(&crate::mappings::path_var(), program)
 }
 impl Action {
     /// v7.8 ticket 17: a one-per-press sequence as the prompt-sequence machinery runs it: each
@@ -2443,25 +2441,18 @@ impl Positions {
 /// ever started.
 pub fn orca_program() -> Result<String> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let path =
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
-    find_orca_cli(home.as_deref(), &path)
+    find_orca_cli(home.as_deref(), &crate::mappings::path_var())
         .map(|p| p.to_string_lossy().into_owned())
         .ok_or_else(|| {
             "Orca CLI unavailable: Orca IDE's command not found (~/.config/orca/linux-orca-cli-shim/orca); GNOME's screen reader is never used".into()
         })
 }
 /// Where Orca IDE's command is, given the home folder and PATH (v7 ticket 102).
-fn find_orca_cli(home: Option<&Path>, path: &[PathBuf]) -> Option<PathBuf> {
+fn find_orca_cli(home: Option<&Path>, path: &std::ffi::OsStr) -> Option<PathBuf> {
     let shim = home
         .map(|h| h.join(".config/orca/linux-orca-cli-shim/orca"))
-        .filter(|p| p.is_file());
-    shim.or_else(|| {
-        path.iter()
-            .map(|dir| dir.join("orca"))
-            .filter(|p| p.is_file())
-            .find(|p| is_orca_ide(p))
-    })
+        .filter(|p| crate::system::files::is_program(p));
+    shim.or_else(|| crate::mappings::programs_on_path(path, "orca").find(|p| is_orca_ide(p)))
 }
 /// Orca IDE's command lives under /opt/Orca or is a small script that runs `orca-ide`; the
 /// screen reader is neither.
@@ -5379,23 +5370,25 @@ mod tests {
             "#!/usr/bin/env bash\nexec '/opt/Orca/resources/bin/orca-ide' \"$@\"\n",
         )
         .unwrap();
+        for program in [&reader, &ide] {
+            crate::system::files::make_program(&program.join("orca")).unwrap();
+        }
+        let path = |dirs: &[&PathBuf]| std::env::join_paths(dirs).unwrap();
         // The screen reader first on PATH: skipped; Orca IDE's script further on: used.
         assert_eq!(
-            find_orca_cli(Some(&home), &[reader.clone(), ide.clone()]),
+            find_orca_cli(Some(&home), &path(&[&reader, &ide])),
             Some(ide.join("orca"))
         );
         // Only the screen reader: nothing; Orca actions then fail instead of starting it.
-        assert_eq!(
-            find_orca_cli(Some(&home), std::slice::from_ref(&reader)),
-            None
-        );
-        assert_eq!(find_orca_cli(None, &[]), None);
+        assert_eq!(find_orca_cli(Some(&home), &path(&[&reader])), None);
+        assert_eq!(find_orca_cli(None, &path(&[])), None);
         // Orca IDE's own shim wins over PATH.
         let shim = home.join(".config/orca/linux-orca-cli-shim");
         fs::create_dir_all(&shim).unwrap();
         fs::write(shim.join("orca"), "#!/usr/bin/env bash\n").unwrap();
+        crate::system::files::make_program(&shim.join("orca")).unwrap();
         assert_eq!(
-            find_orca_cli(Some(&home), &[reader]),
+            find_orca_cli(Some(&home), &path(&[&reader])),
             Some(shim.join("orca"))
         );
         fs::remove_dir_all(root).unwrap();

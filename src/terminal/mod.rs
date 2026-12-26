@@ -2,7 +2,6 @@ mod agent_buttons;
 mod change_input;
 mod crash;
 mod detect;
-mod dictation;
 mod history;
 mod insights;
 mod needs_me;
@@ -38,7 +37,6 @@ use crate::{
 };
 use agent_buttons::{EnterHold, tmux_app_menu, tmux_popup_menu};
 use change_input::change_input;
-use dictation::{Cancelled, Dictation};
 use history::*;
 use passwords::{Passwords, Varlock, password_action, passwords_menu};
 use projects::*;
@@ -47,6 +45,7 @@ use refresh::Refresh;
 use report::{Ran, ask_report};
 use speaker::Speaker;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -57,9 +56,12 @@ use std::time::{Duration, Instant};
 use vibeconsole_core::config::{PROGRAM, preset_files, preset_name};
 use vibeconsole_core::session::agents::*;
 use vibeconsole_core::session::changes::{
-    PromptMove, Switch, pick_theme, place_prompt, set_star, switch,
+    PromptEdit, PromptMove, Switch, pick_theme, set_star, switch,
 };
 use vibeconsole_core::session::controls::*;
+#[cfg(test)]
+use vibeconsole_core::session::dictation::FLOW_MARKER;
+use vibeconsole_core::session::dictation::{Cancelled, Dictation, WORK_CANCELLED};
 use vibeconsole_core::session::families::*;
 use vibeconsole_core::session::features::Feature;
 use vibeconsole_core::session::gather::{
@@ -560,9 +562,9 @@ trait Host {
     }
     /// v7.7 ticket 168: where Set up agents looks: `PATH` and the home folder (read; nothing
     /// found there is run). v7.7 ticket 169: and the working folder (its `.claude/skills`).
-    fn lookup_env(&self) -> (String, Option<PathBuf>, Option<PathBuf>) {
+    fn lookup_env(&self) -> (OsString, Option<PathBuf>, Option<PathBuf>) {
         (
-            path_var(),
+            mappings::path_var(),
             std::env::var_os("HOME").map(PathBuf::from),
             std::env::current_dir().ok(),
         )
@@ -875,7 +877,7 @@ struct Terminal {
     output: Option<crate::keyboard::Output>,
     control_socket: Option<crate::control_socket::Server>,
     actions: crate::actions::Dispatcher,
-    /// Wispr Flow dictation (`dictation.rs`).
+    /// Wispr Flow dictation (the core's `session/dictation.rs`).
     dictation: Dictation,
     /// Status-feedback pads: what the last press did, and the derived running state.
     phases: BTreeMap<Control, Phase>,
@@ -3448,7 +3450,7 @@ impl Terminal {
         let cause = std::mem::take(&mut self.error);
         let node = self.output.as_ref().map(|o| o.node.clone());
         let flow = self.dictation.check_after_rescue(node.as_deref(), why);
-        let cancelled = why == dictation::WORK_CANCELLED;
+        let cancelled = why == WORK_CANCELLED;
         let recheck = cancelled.then(|| self.clock.now() + FLOW_START_GRACE);
         self.dictation.recheck_at(recheck);
         format!(
@@ -9526,13 +9528,13 @@ impl Host for Terminal {
     fn submit(&mut self, action: crate::actions::Action) -> Result<()> {
         self.actions.submit(action, None)
     }
-    fn lookup_env(&self) -> (String, Option<PathBuf>, Option<PathBuf>) {
+    fn lookup_env(&self) -> (OsString, Option<PathBuf>, Option<PathBuf>) {
         #[cfg(test)]
         let home = self.lookup_home.clone().or_else(home_dir);
         #[cfg(not(test))]
         let home = home_dir();
         (
-            self.lookup_path.clone().unwrap_or_else(path_var),
+            (self.lookup_path.clone()).map_or_else(mappings::path_var, Into::into),
             home,
             std::env::current_dir().ok(),
         )
@@ -10808,11 +10810,6 @@ fn sent_at() -> String {
         "{y:04}-{m:02}-{d:02} {}",
         clock(now.map_or(0, |t| t.as_secs()))
     )
-}
-/// PATH as text: a folder that isn't UTF-8 is lost, never the others.
-fn path_var() -> String {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    path.to_string_lossy().into_owned()
 }
 /// The home folder, when HOME is an absolute path. In tests a temporary folder: no test may
 /// write into the real home (v7.7 ticket 158).
@@ -13232,7 +13229,7 @@ fn ask_about(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let describe = mappings::describe_text(&config, None, &[]);
     let problems = crate::runtime::problems(
         vibeconsole_core::uinput::check(Path::new("/")),
-        crate::runtime::on_path,
+        crate::actions::on_path,
         true,
         None,
     )
@@ -13564,7 +13561,7 @@ fn ask_prompt(ui: &mut impl Ui, path: &Path) -> Result<()> {
         return Err(format!("prompt {} already exists; nothing saved", name.trim()).into());
     }
     if edit_prompt_from(ui, &dir, name.trim(), Some(&body), None)? {
-        set_prompt_project(path, name.trim(), ui.asking().as_deref())?;
+        PromptEdit::Project(ui.asking().as_deref()).save_unwritten(path, name.trim())?;
     }
     Ok(())
 }
@@ -13885,25 +13882,12 @@ fn write_new_prompt(ui: &mut impl Ui, path: &Path, dir: &Path, name: &str) -> Re
     if !dir.join(name).is_file() {
         return Ok(false);
     }
-    (set_prompt_project(path, name, project.as_deref()))
-        .and_then(|()| set_single_use(path, name, single))
+    (PromptEdit::Project(project.as_deref()).save_unwritten(path, name))
+        .and_then(|()| PromptEdit::SingleUse(single).save_unwritten(path, name))
         .inspect_err(|_| {
             let _ = std::fs::remove_file(dir.join(name));
         })?;
     Ok(true)
-}
-/// v7.9 tickets 15, 271: prompt `name` single use or not, in one save of the config as it is
-/// now; nothing saved when it already is.
-fn set_single_use(path: &Path, name: &str, single: bool) -> Result<()> {
-    let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
-    if config.single_use.iter().any(|n| n == name) == single {
-        return Ok(());
-    }
-    config.single_use.retain(|n| n != name);
-    if single {
-        config.single_use.push(name.to_owned());
-    }
-    mappings::save_config(path, &config).map_err(stage(Stage::ConfigSave))
 }
 /// v7.7 ticket 169: Ask for a prompt sequence. Only the installed skills' names and
 /// one-line descriptions (`~/.claude/skills`, the working folder's `.claude/skills`) and the
@@ -15645,9 +15629,6 @@ fn write_run_state(file: &Path, state: &str, lasted: Duration) -> Result<()> {
 }
 /// v7.7 ticket 224: the service's run state, in `status::state_dir()`, for `startup-status`.
 pub const RUN_STATE: &str = "run-state";
-/// v7.7 ticket 214: the note `doctor` reads from the service, in `status::state_dir()`.
-pub const FLOW_MARKER: &str = "flow-deaf";
-const FLOW_DEAF: &str = "Flow can't hear VibeConsole's keyboard";
 /// Ticket 16/17: a source's octave light, which says which agent or folder it is.
 fn edit_octave(ui: &mut impl Ui, title: &str, octave: i8) -> Result<Option<i8>> {
     let Some(octave) = number(

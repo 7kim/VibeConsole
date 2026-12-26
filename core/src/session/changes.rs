@@ -1,4 +1,5 @@
-//! v9 ticket 147: what a page's row or key changes at once, with nothing more to ask. Each is
+//! v9 ticket 147: what a page's row or key changes at once, with nothing more to ask, and
+//! (ticket 179) what a prompt's menu saves once it has asked. Each is
 //! one atomic save of the config as it is on disk; one that fails keeps the file, and its error
 //! names its stage. The shell shows the result.
 use super::families::migrated_stars;
@@ -145,6 +146,65 @@ impl PromptMove {
         Ok((format!("Moved {name} to {to}."), Some(config)))
     }
 }
+/// v9 ticket 179: what a prompt's menu changes. Saved in one save of the config as it is on
+/// disk; nothing is saved when it is so already.
+#[derive(Clone, Copy, Debug)]
+pub enum PromptEdit<'a> {
+    /// v7.9 ticket 15: to Done once sent.
+    SingleUse(bool),
+    /// v9 ticket 26: None: Saved prompts.
+    Category(Option<&'a str>),
+    /// v9 ticket 17: None: no project.
+    Project(Option<&'a str>),
+    /// The project with this folder, made in the same save when there is none.
+    NewProject(&'a str),
+}
+impl PromptEdit<'_> {
+    /// From the menu of prompt `name`: refused when the prompt or the project is gone.
+    pub fn save(self, path: &Path, name: &str) -> Result<()> {
+        if !(crate::actions::prompts_dir_for(path)?.join(name)).is_file() {
+            return Err("file I/O: that prompt is gone; reopen Prompts".into());
+        }
+        self.write(path, name, true)
+    }
+    /// While prompt `name` is being written: its file may come after this save.
+    pub fn save_unwritten(self, path: &Path, name: &str) -> Result<()> {
+        self.write(path, name, false)
+    }
+    fn write(self, path: &Path, name: &str, menu: bool) -> Result<()> {
+        let mut config = mappings::load_config(path)?;
+        let old = config.clone();
+        let project = match self {
+            Self::SingleUse(single) => {
+                if config.single_use.iter().any(|n| n == name) != single {
+                    config.single_use.retain(|n| n != name);
+                    config.single_use.extend(single.then(|| name.to_owned()));
+                }
+                None
+            }
+            Self::Category(category) => {
+                if category_step(&config, name).0 != category {
+                    place_prompt(&mut config.prompt_categories, name, category)?;
+                }
+                None
+            }
+            Self::Project(Some(project)) if menu && config.project(project).is_none() => {
+                return Err("file I/O: that project is gone; reopen Prompts".into());
+            }
+            Self::Project(project) => Some(project.map(str::to_owned)),
+            Self::NewProject(folder) => Some(Some(config.adopt_folder(folder))),
+        };
+        match project {
+            Some(Some(project)) => drop(config.prompt_projects.insert(name.into(), project)),
+            Some(None) => drop(config.prompt_projects.remove(name)),
+            None => {}
+        }
+        if config == old {
+            return Ok(());
+        }
+        mappings::save_config(path, &config)
+    }
+}
 /// The category `name` is in, and the one after it.
 fn category_step<'a>(config: &'a Config, name: &str) -> (Option<&'a str>, Option<&'a str>) {
     let list = &config.prompt_categories;
@@ -156,7 +216,7 @@ fn category_step<'a>(config: &'a Config, name: &str) -> (Option<&'a str>, Option
     )
 }
 /// v9 ticket 26: prompt `name` in `category` only, or (None) in none.
-pub fn place_prompt(
+fn place_prompt(
     list: &mut [(String, Vec<String>)],
     name: &str,
     category: Option<&str>,
