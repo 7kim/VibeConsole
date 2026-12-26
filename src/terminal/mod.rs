@@ -6874,7 +6874,15 @@ impl Terminal {
             self.input = Some(self.open_input()?);
         }
         self.reconnected = true;
+        // The transition drain kept a Program Change for the next tick; reconnecting must not
+        // drop it, or the session stays verified and a pad can fire.
+        let kept = match &self.kept_midi {
+            Some(Ok(message)) if message[0] & 0xf0 == 0xc0 => self.kept_midi.take(),
+            Some(Err(_)) => self.kept_midi.take(),
+            _ => None,
+        };
         self.reset_input_lights();
+        self.kept_midi = kept;
         Ok(())
     }
     fn akai_program_names(&mut self) -> Result<Vec<String>> {

@@ -1,5 +1,5 @@
-//! Hunt B1–B7, C1–C4, E1 and F1: transitions drop queued input, observe releases, and name a
-//! failed or refused value write.
+//! Hunt B1–B7, C1–C4, E1, F1 and G1: transitions drop queued input, observe releases, keep a
+//! Program Change for the next tick, and name a failed or refused value write.
 
 use super::*;
 use crate::feedback::ProgramObservation::Detected;
@@ -179,6 +179,108 @@ fn prog_select_observes_a_note_off_so_the_next_press_fires() {
         2,
         "the next press fires after the note-off during select: {:?}",
         keys(&ui)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// G1: a Program Change queued while `/prog-select` loads a stored program is kept for the
+/// next tick, so the session does not stay verified. The hardware select is stubbed: no
+/// controller write.
+#[test]
+fn prog_select_keeps_a_program_change_queued_during_select() {
+    let (dir, mut ui, _ran, _) = configure_session("g1-prog-select-pc");
+    ui.modes.verify_context(true);
+    ui.follow_programs = true;
+    let (input, midi) = midi::Input::fake();
+    ui.input = Some(input);
+    midi.send(SHIFT_ON);
+    ui.tick().unwrap();
+    assert_eq!(downs(&ui, K::KEY_LEFTSHIFT), 1, "held");
+    let (_, snapshot) = recorded_program();
+    ui.script = Some(Play {
+        steps: [Key::Enter].map(Step::Key).into(),
+        select_snapshot: Some(snapshot),
+        select_midi: Some(midi.clone()),
+        select_during: vec![PROGRAM_CHANGE, SHIFT_OFF],
+        ..Play::default()
+    });
+    let current = mappings::load_config(&ui.path).unwrap().mappings;
+    ui.select_program(&current).unwrap();
+    ui.tick().unwrap();
+    assert!(
+        !ui.modes.context_verified(),
+        "the Program Change during select unverifies: {}",
+        ui.error
+    );
+    assert_eq!(
+        downs(&ui, K::KEY_DOWN),
+        0,
+        "a pad does not fire after the Program Change: {:?}",
+        keys(&ui)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// G1 and F1 together: a Program Change then a note-off during `/prog-select`. The Program
+/// Change is kept, and the note-off is still observed so the next press fires.
+#[test]
+fn prog_select_keeps_a_program_change_and_observes_the_note_off_after_it() {
+    let (dir, mut ui, _ran, _) = configure_session("g1-prog-select-pc-off");
+    ui.modes.verify_context(true);
+    let (input, midi) = midi::Input::fake();
+    ui.input = Some(input);
+    midi.send(SHIFT_ON);
+    ui.tick().unwrap();
+    assert_eq!(downs(&ui, K::KEY_LEFTSHIFT), 1, "held");
+    let (_, snapshot) = recorded_program();
+    ui.script = Some(Play {
+        steps: [Key::Enter].map(Step::Key).into(),
+        select_snapshot: Some(snapshot),
+        select_midi: Some(midi.clone()),
+        select_during: vec![PROGRAM_CHANGE, SHIFT_OFF],
+        ..Play::default()
+    });
+    let current = mappings::load_config(&ui.path).unwrap().mappings;
+    ui.select_program(&current).unwrap();
+    ui.tick().unwrap();
+    assert!(
+        !ui.modes.context_verified(),
+        "the Program Change during select unverifies: {}",
+        ui.error
+    );
+    ui.modes.verify_context(true);
+    ui.output.as_mut().unwrap().keyboard.resume();
+    midi.send(SHIFT_ON);
+    ui.tick().unwrap();
+    assert_eq!(
+        downs(&ui, K::KEY_LEFTSHIFT),
+        2,
+        "the next Shift press fires after the note-off during select: {:?}",
+        keys(&ui)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// G1: `program_connection` (Learn relative, Rename, `/prog-select`) must not drop a Program
+/// Change that the transition drain kept.
+#[test]
+fn program_connection_keeps_a_drained_program_change() {
+    let (dir, mut ui, _ran, _) = configure_session("g1-program-connection-pc");
+    ui.modes.verify_context(true);
+    let (input, midi) = midi::Input::fake();
+    ui.input = Some(input);
+    midi.send(PROGRAM_CHANGE);
+    ui.program_connection(ModeCause::Opened(Page::Learn))
+        .unwrap();
+    assert!(
+        ui.modes.context_verified(),
+        "the connection itself leaves the program verified"
+    );
+    ui.tick().unwrap();
+    assert!(
+        !ui.modes.context_verified(),
+        "the kept Program Change unverifies on the next tick: {}",
+        ui.error
     );
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -57,6 +57,35 @@ fn said(ui: &Terminal, agent: &str) -> [String; 3] {
     ]
 }
 
+/// G2: going to an agent whose state file cannot be written names the file I/O stage.
+#[test]
+fn going_to_an_agent_whose_state_file_cannot_be_written_names_its_stage() {
+    let (dir, mut ui) = with_agents("g2-idle-stage", &[("g2-idle", Lives::Tmux)]);
+    crate::status::write("g2-idle", Finished).unwrap();
+    ui.refresh_agent_states();
+    ui.agents.states[0].2 = Finished;
+    let file = crate::status::state_dir().unwrap().join("agent-g2-idle");
+    let _ = std::fs::remove_file(&file);
+    std::fs::create_dir(&file).unwrap();
+    ui.clear_finished(&["g2-idle".into()]);
+    assert!(
+        ui.error.contains("file I/O"),
+        "shown error names its stage: {}",
+        ui.error
+    );
+    assert!(
+        ui.error.starts_with("Agent status not cleared:"),
+        "{}",
+        ui.error
+    );
+    assert_eq!(
+        ui.agents.states[0].2, Finished,
+        "a failed write leaves the in-memory state finished"
+    );
+    let _ = std::fs::remove_dir(&file);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn live_the_agents_page_and_the_lights_say_the_same_of_an_orca_agent() {
     let (dir, mut ui) = with_agents("one-state", &[("one-state-orca", Lives::Orca)]);

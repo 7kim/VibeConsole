@@ -172,14 +172,20 @@ impl Terminal {
         crate::feedback::select(input, slot)
     }
     /// `/prog-select`'s drain: queued MIDI is dropped, and a note-off is still observed so a pad
-    /// let go while the stored program was loaded is not left down.
+    /// let go while the stored program was loaded is not left down. A Program Change is kept
+    /// for the next tick, as `drain_midi` does.
     pub(super) fn discard_select_midi(&mut self) -> Result<()> {
         if self.input.is_none() {
             return Err("MIDI input: disconnected during program selection".into());
         }
         for _ in 0..1024 {
-            let Some(message) = self.next_midi()? else {
-                return Ok(());
+            let message = match self.next_midi() {
+                Ok(None) => return Ok(()),
+                Ok(Some(message)) if message[0] & 0xf0 != 0xc0 => message,
+                kept => {
+                    self.kept_midi = Some(kept.map(Option::unwrap_or_default));
+                    return Ok(());
+                }
             };
             if let Some(event) = self.note_event(message)
                 && let Some(output) = &mut self.output
