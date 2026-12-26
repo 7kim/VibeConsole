@@ -5131,11 +5131,12 @@ impl Terminal {
         self.refresh_xbox_status();
         // Nothing queued before this mapping set fires, including a press that arrived
         // after Release all (Answer mode's window switch, say).
-        self.drain_midi();
-        if let Some(pad) = &mut self.gamepad {
-            match drop_xbox {
-                true => pad.drop_queued(),
-                false => pad.cancel_pulls_and_gestures(),
+        if drop_xbox {
+            self.drop_queued_input();
+        } else {
+            self.drain_midi();
+            if let Some(pad) = &mut self.gamepad {
+                pad.cancel_pulls_and_gestures();
             }
         }
         let all = self.with_gamepad(&self.run_mappings)?;
@@ -5459,9 +5460,11 @@ impl Terminal {
         if self.profile == profile {
             return Ok(());
         }
-        self.release_unjournaled()?;
-        self.profile = profile;
-        self.take_saved_mappings()?;
+        self.unjournaled(|ui| {
+            ui.release(true)?;
+            ui.profile = profile;
+            ui.take_saved_mappings()
+        })?;
         self.error.clear(); // v7 ticket 103: a switch replaces an old error
         self.notice = format!("Profile: {}", self.profile.as_deref().unwrap_or("Default"));
         Ok(())
@@ -10888,9 +10891,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                 }
                 // v7.7 ticket 162: Claude Code's status line reports context and tokens.
                 let line = crate::status::install_statusline(&tool.hooks_file()?, &saved)
-                    .unwrap_or_else(|e| {
-                        format!("Status line not changed: {}", stage(Stage::FileIo)(e))
-                    });
+                    .unwrap_or_else(|e| format!("Status line not changed: {e}"));
                 Ok(format!("{note}\n{line}"))
             }) {
                 Ok(note) => {

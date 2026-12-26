@@ -116,6 +116,16 @@ fn a_program_change_is_journaled_but_a_layer_or_profile_is_not() {
         midi.send([0x89, 39, 0]);
         ui.tick().unwrap();
     }
+    // Nor is a press that comes between a profile's release and its reload.
+    ui.unjournaled(|ui| {
+        ui.release(true)?;
+        midi.send(SHIFT_PAD);
+        ui.take_saved_mappings()
+    })
+    .unwrap();
+    ui.tick().unwrap();
+    midi.send([0x89, 39, 0]);
+    ui.tick().unwrap();
     midi.send(SHIFT_PAD);
     ui.tick().unwrap();
     ui.set_layer(2).unwrap();
