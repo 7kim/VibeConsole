@@ -1094,19 +1094,34 @@ fn checklist(
         };
         out.push(row(mark, "Password-free switch", helper.into()));
     }
+    // v9 ticket 186: one row for the selected app, whichever it is. Wispr Flow is ready when its
+    // health line says so, in that line's words; clashes stay in doctor --all.
     let dictation = first("Dictation app");
-    if crate::mappings::Dictation::ALL
-        .iter()
-        .any(|app| app.bus().is_some() && dictation.starts_with(app.name()))
-    {
-        let mark = if dictation.ends_with("(running)") {
-            "🟢"
-        } else if dictation.contains("unavailable:") {
-            "🔴"
-        } else {
-            "🟡"
+    let selected =
+        (crate::mappings::Dictation::ALL.iter()).find(|app| dictation.starts_with(app.name()));
+    if let Some(app) = selected {
+        let running = dictation.ends_with("(running)");
+        // "<launcher> · <state>", or the state alone when Flow has no launcher.
+        let flow = (lines.iter().find_map(|l| l.strip_prefix("Wispr Flow: ")))
+            .filter(|_| app.repairable())
+            .map(|state| state.rsplit_once(" · ").map_or(state, |(_, state)| state));
+        let blocks = |state: &str| crate::flow::blocks(&format!("Wispr Flow: {state}"));
+        let (mark, detail) = match flow {
+            Some(state) if running && !blocks(state) => {
+                let short = state.trim_start_matches("running; ");
+                let short = short.trim_end_matches("; test your Flow shortcut in an editor");
+                ("🟢", format!("{dictation} · {short}"))
+            }
+            // Its repair, as the health line gives it.
+            Some(state) => {
+                let fix = state.split_once("; ").map_or(state, |(_, fix)| fix);
+                ("🟡", format!("{dictation} · {fix}"))
+            }
+            None if running => ("🟢", dictation.to_owned()),
+            None if dictation.contains("unavailable:") => ("🔴", dictation.to_owned()),
+            None => ("🟡", dictation.to_owned()),
         };
-        out.push(row(mark, "Dictation app", dictation.into()));
+        out.push(row(mark, "Dictation app", detail));
     }
     // v9 ticket 39: green when the desktop says when it locks, red when it doesn't.
     // v9 ticket 47: yellow when the session asks instead of listening.
@@ -1991,6 +2006,105 @@ mod tests {
             mode_changes(|_| Err("no journalctl".into())),
             ["Mode changes: unavailable: no journalctl"]
         );
+    }
+
+    /// v9 ticket 186: normal doctor has one Dictation app row for the selected app: green, in
+    /// doctor --all's words, when Wispr Flow runs and is ready, with dictation still unverified;
+    /// otherwise its repair. Clashes stay their own rows, and another app's row has no Flow.
+    #[test]
+    fn doctor_shows_one_row_for_the_selected_dictation_app() {
+        let version = "vibeconsole 0.9.0 (v9 186, commit abc1234)".to_owned();
+        let rows = |lines: &[String]| {
+            checklist(
+                &[std::slice::from_ref(&version), lines].concat(),
+                &None,
+                Ok(&[]),
+            )
+        };
+        let dictation = |rows: &[String]| {
+            (rows.iter())
+                .filter(|r| {
+                    (r.split_once(' ')).is_some_and(|(_, r)| r.starts_with("Dictation app"))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let row = |mark: &str, detail: &str| format!("{mark} {:<21} {detail}", "Dictation app");
+        let flow = |dictation: &str, state: &str| {
+            [
+                format!("Dictation app: {dictation}"),
+                format!(
+                    "Wispr Flow: /home/u/.local/share/applications/ai.wispr.Flow.desktop · {state}"
+                ),
+                "Wispr Flow version: 1.6.1898 (last launched, as Flow records it)".into(),
+            ]
+        };
+        let ready = rows(&flow(
+            "Wispr Flow (running)",
+            &format!("running; {}", crate::flow::READY_AS_IS),
+        ));
+        assert_eq!(
+            dictation(&ready),
+            [row(
+                "🟢",
+                "Wispr Flow (running) · portal helper ready; dictation remains unverified"
+            )]
+        );
+        let stopped = rows(&flow(
+            "Wispr Flow isn't running; Hold to talk is refused until it is",
+            "not running; select Start or repair Wispr Flow",
+        ));
+        assert_eq!(
+            dictation(&stopped),
+            [row(
+                "🟡",
+                "Wispr Flow isn't running; Hold to talk is refused until it is · select Start or repair Wispr Flow"
+            )]
+        );
+        // Running without what takes its shortcut is a warning, with its repair.
+        let helper = rows(&flow(
+            "Wispr Flow (running)",
+            "running; keyboard helper absent; select Start or repair Wispr Flow",
+        ));
+        assert_eq!(
+            dictation(&helper),
+            [row(
+                "🟡",
+                "Wispr Flow (running) · keyboard helper absent; select Start or repair Wispr Flow"
+            )]
+        );
+        // A shortcut clash stays a Problem row of its own; the Dictation row names none.
+        let mut clash = flow(
+            "Wispr Flow (running)",
+            &format!("running; {}", crate::flow::READY_AS_IS),
+        )
+        .to_vec();
+        clash.push("Problem · Flow shortcut: Super+D is also GNOME's Show desktop".into());
+        let clash = rows(&clash);
+        assert!(
+            clash
+                .iter()
+                .any(|r| r.starts_with("🔴 Problem") && r.contains("Super+D"))
+        );
+        assert!(dictation(&clash).iter().all(|r| !r.contains("Super+D")));
+        // Another app: one row, and Wispr Flow none.
+        for (line, mark) in [
+            ("Dictation app: Handy (running)", "🟢"),
+            (
+                "Dictation app: Handy isn't running; Hold to talk is refused until it is",
+                "🟡",
+            ),
+            ("Dictation app: OpenWhispr (running)", "🟢"),
+            (
+                "Dictation app: Vocalinux · process: unavailable: no session bus",
+                "🔴",
+            ),
+        ] {
+            let other = rows(&[line.to_owned()]);
+            let detail = line.trim_start_matches("Dictation app: ");
+            assert_eq!(dictation(&other), [row(mark, detail)], "{line}");
+            assert!(!other.iter().any(|r| r.contains("Wispr")), "{other:?}");
+        }
     }
 
     /// v7.8 ticket 08: doctor's checklist from fixture checks:
