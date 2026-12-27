@@ -38,6 +38,8 @@ pub const WINDOW: [(&str, &str, &[&str]); 4] = [
 
 /// One `herdr-core` call, each argument one argument.
 pub(crate) type Run<'a> = &'a mut dyn FnMut(&[String]) -> Result<String>;
+/// One command to the app's open window, as [`window_does`].
+pub(crate) type App<'a> = &'a mut dyn FnMut(&[&str]) -> Result<()>;
 
 /// Whether herdr agents live in herdr-core here, not in the older terminal version.
 pub fn core() -> bool {
@@ -336,6 +338,7 @@ pub(crate) fn reach(
     folder: Option<&str>,
     env: &[String],
     run: Run,
+    app: App,
     started: &mut dyn FnMut() -> Result<()>,
 ) -> Result<(String, bool)> {
     let window = &agent.window;
@@ -390,12 +393,41 @@ pub(crate) fn reach(
         let launch = &agent.launch;
         format!("start in herdr: {launch} ended at once; run it in a terminal to see why")
     })?;
+    give_tab(&at, app);
     Ok((at, true))
 }
+/// Started outside the app, a terminal has no tab, and the app's agent list and Next agent leave it
+/// out. One that has a tab keeps it. Best effort: the agent runs whatever the window says.
+fn give_tab(at: &str, app: App) {
+    let _ = app(&["terminal.keep", "--terminal", at]);
+}
+/// Shows the terminal `at` in the app's window; `tab`: in a tab of its own.
+fn show(at: &str, tab: bool, app: App) -> Result<()> {
+    if tab {
+        give_tab(at, app);
+    }
+    app(&["agent.focus", "--terminal", at])
+}
+/// herdr's only refusal that says nothing was typed and that ends by itself.
+const STARTING: &str = "is still starting: its output has not settled (unavailable)";
 /// Pastes `text` and presses Enter; herdr itself refuses while the agent waits for an answer.
+/// In a terminal's first ten seconds it first waits, five at most, for a screen that stands still
+/// (herdr-core 0.1.23, `input.rs`), and Claude Code's start screen never does: then it is asked
+/// again, as herdr does for its own templates.
 pub(crate) fn send(at: &str, text: &str, run: Run) -> Result<()> {
-    match run(&strings(&["send", "--json", at, "--", text])) {
+    let args = strings(&["send", "--json", at, "--", text]);
+    let mut said = run(&args);
+    for _ in 0..3 {
+        match &said {
+            Err(e) if e.to_string().ends_with(STARTING) => said = run(&args),
+            _ => break,
+        }
+    }
+    match said {
         Ok(_) => Ok(()),
+        Err(e) if e.to_string().ends_with(STARTING) => {
+            Err("the agent is still starting; nothing was typed, so send it again".into())
+        }
         Err(e) if e.to_string().ends_with("(blocked)") => {
             Err("the agent is waiting; use Answer mode, or answer in herdr".into())
         }
@@ -442,7 +474,7 @@ fn close_with(window: &str, run: Run) -> Result<()> {
     run(&strings(&["kill", "--json", &at])).map(drop)
 }
 /// One command to the app's open window (`herdr-app do …`): no key is pressed.
-fn window_does(args: &[&str], cancelled: &dyn Fn() -> bool) -> Result<()> {
+pub(crate) fn window_does(args: &[&str], cancelled: &dyn Fn() -> bool) -> Result<()> {
     let app = crate::installed("herdr-app").ok_or(NO_APP)?;
     let args = [&["do"], args].concat();
     let command = crate::program(&app);
@@ -464,7 +496,7 @@ pub(crate) fn go_to(name: &str, cancelled: &dyn Fn() -> bool) -> Result<String> 
     let at = find(agent.map_or(name, |a| &a.window), &mut |args| {
         run(args, cancelled)
     })?;
-    match window_does(&["agent.focus", "--terminal", &at], cancelled) {
+    match show(&at, true, &mut |args| window_does(args, cancelled)) {
         Ok(()) => {
             return Ok(format!(
                 "herdr's window shows {name}; whether it is in front can't be told"
@@ -648,9 +680,85 @@ mod tests {
                 .collect()
         }
         fn reach(&mut self, folder: Option<&str>) -> Result<(String, bool)> {
-            let env = ["A=b c".to_owned()];
-            reach(&agent(), folder, &env, &mut |a| self.run(a), &mut || Ok(()))
+            self.reach_with(folder, &mut |_| Err(NO_WINDOW.into()))
         }
+        fn reach_with(&mut self, folder: Option<&str>, app: App) -> Result<(String, bool)> {
+            let env = ["A=b c".to_owned()];
+            let run: Run = &mut |a| self.run(a);
+            reach(&agent(), folder, &env, run, app, &mut || Ok(()))
+        }
+    }
+
+    /// Claude's start screen keeps moving, so herdr refuses for the agent's first ten seconds
+    /// without typing: only that is tried again, a few times, and never a send that may have
+    /// typed something.
+    #[test]
+    fn a_prompt_waits_for_an_agent_still_drawing_its_start() {
+        const STARTING: &str = "t7 is still starting: its output has not settled (unavailable)";
+        let sent = |refusals: usize, why: &'static str| {
+            let mut calls = Vec::new();
+            let said = send("t7", "plan it", &mut |args| {
+                calls.push(args.join(" "));
+                match calls.len() <= refusals {
+                    true => Err(why.into()),
+                    false => Ok("{}".into()),
+                }
+            });
+            assert!(calls.iter().all(|c| c == "send --json t7 -- plan it"));
+            (said.map_err(|e| e.to_string()), calls.len())
+        };
+        assert_eq!(sent(1, STARTING), (Ok(()), 2));
+        let (never, tries) = sent(usize::MAX, STARTING);
+        assert!(tries <= 4, "{tries}");
+        assert!(never.unwrap_err().contains("nothing was typed"));
+        for other in [
+            "t7 is gone (unavailable)",
+            "herdr-core dispatch timed out",
+            "action cancelled before dispatch",
+        ] {
+            let (said, tries) = sent(usize::MAX, other);
+            assert!(said.is_err() && tries == 1, "{other}: {tries}");
+        }
+    }
+
+    /// Herdr's app lists and steps through only agents with a tab: one VibeConsole starts gets
+    /// one when the window is open; whatever the window says, the agent runs.
+    #[test]
+    fn an_agent_started_here_gets_a_tab_in_herdrs_open_window() {
+        for said in [
+            None,
+            Some(NO_WINDOW),
+            Some(NO_APP),
+            Some("no space to keep it in"),
+        ] {
+            let mut asked = Vec::new();
+            let mut app = |args: &[&str]| {
+                asked.push(args.join(" "));
+                said.map_or(Ok(()), |why| Err(why.into()))
+            };
+            let mut core = Core::new(None);
+            assert_eq!(
+                core.reach_with(None, &mut app).unwrap(),
+                ("t9".into(), true)
+            );
+            // Running already: its tab is the user's to close.
+            assert_eq!(
+                core.reach_with(None, &mut app).unwrap(),
+                ("t9".into(), false)
+            );
+            assert_eq!(asked, ["terminal.keep --terminal t9"], "{said:?}");
+        }
+        // Go to gives one started without the window its tab, then shows it.
+        let mut asked = Vec::new();
+        show("t9", true, &mut |args| {
+            asked.push(args[0].to_owned());
+            match args[0] {
+                "terminal.keep" => Err("no space to keep it in".into()),
+                _ => Ok(()),
+            }
+        })
+        .unwrap();
+        assert_eq!(asked, ["terminal.keep", "agent.focus"]);
     }
 
     #[test]
@@ -700,7 +808,8 @@ mod tests {
         let mut old = agent();
         old.launch = "tee".into();
         let mut core = Core::new(None);
-        let none = reach(&old, None, &[], &mut |a| core.run(a), &mut || Ok(())).unwrap_err();
+        let app: App = &mut |_| Ok(());
+        let none = reach(&old, None, &[], &mut |a| core.run(a), app, &mut || Ok(())).unwrap_err();
         assert!(none.to_string().contains("no launch command"), "{none}");
         assert!(core.did().is_empty());
         let mut core = Core::new(None);

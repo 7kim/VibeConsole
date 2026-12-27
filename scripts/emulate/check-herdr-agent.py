@@ -46,6 +46,7 @@ NEW = [HC, "run", "--json", "--bg", "--no-parent", "--label", "vibeconsole=tee",
 READ = [HC, "read", "--json", "--lines", "500", "t9"]
 KILL = [HC, "kill", "--json", "t9"]
 FOCUS = ["herdr-app", "do", "agent.focus", "--terminal", "t9"]
+KEEP = ["herdr-app", "do", "terminal.keep", "--terminal", "t9"]
 SIDEBAR = ["herdr-app", "do", "layout.toggle", "--id", "sidebar"]
 
 
@@ -65,7 +66,7 @@ def check(d):
         lines = [(LABEL, listed), ([HC, "ls", "--json"], NONE), ([HC, "get", "--json", "t9"], said),
                  ([HC, "events", "--json"], {"channel": None, "seq": 1, "terminals": [said]}), (NEW, SAID["run"]),
                  (SEND, SAID["send"]), (READ, SAID["read"]), (KILL, SAID["kill"]), (FOCUS, {"ok": True}),
-                 (SIDEBAR, {"ok": True})]
+                 (KEEP, {"ok": True}), (SIDEBAR, {"ok": True})]
         (d.run.dir / "answers.tsv").write_text("".join(f"{json.dumps(c)}\t{json.dumps(s)}\n" for c, s in lines))
 
     def did(what):
@@ -107,7 +108,7 @@ def check(d):
     d.type("\r")
     d.pick("Go to it")  # v9 ticket 24: Enter offers what to do
     d.wait("window shows tee", 8, since=mark)
-    assert len(did(FOCUS)) == 1
+    assert len(did(KEEP)) == len(did(FOCUS)) == 1
     print("ok: Go to asked herdr's window for its terminal")
     d.type("3")
     d.pick("tee")

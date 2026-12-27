@@ -3362,6 +3362,7 @@ fn reach_agent(
                 config.agent_directory(agent)?.as_deref(),
                 &startup_env(&config),
                 &mut |args| crate::herdr::run(args, cancelled),
+                &mut |args| crate::herdr::window_does(args, cancelled),
                 &mut || {
                     turn.take(); // started: the next agent may start while this one settles
                     wait(AGENT_START, cancelled)
