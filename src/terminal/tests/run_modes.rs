@@ -1167,3 +1167,60 @@ fn a_knob_turned_before_practice_sends_nothing_after_it() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// v9 ticket 181: before a job brings an app forward, the session lets go of held keys and drops
+/// queued input; the focus change the job then makes switches the profile without cancelling
+/// the job. A focus change nobody claimed still cancels, as before.
+#[test]
+fn a_focus_change_a_job_claimed_lets_go_of_keys_but_cancels_nothing() {
+    let (dir, mut ui, _ran, _) = configure_session("front-claim");
+    let path = dir.join("mappings.tsv");
+    let mut config = mappings::load_config(&path).unwrap();
+    let brought = "vibeconsole-front-claim-test.desktop";
+    for (name, app) in [
+        ("Brought", brought),
+        ("Other", "vibeconsole-front-other.desktop"),
+    ] {
+        config.profiles.push(mappings::Profile {
+            name: name.into(),
+            apps: vec![app.into()],
+            mappings: Vec::new(),
+        });
+    }
+    mappings::save_config(&path, &config).unwrap();
+    ui.modes.verify_context(true);
+    ui.at_menu = true;
+    let (input, midi) = midi::Input::fake();
+    ui.input = Some(input);
+    scripted(&mut ui, []);
+    ui.tick().unwrap();
+    // A key is held when the job asks: it is let go of.
+    midi.send(SHIFT_PAD);
+    ui.tick().unwrap();
+    assert_eq!(ui.output.as_ref().unwrap().keyboard.held(), 1);
+    ui.release_for_front().unwrap();
+    assert_eq!(ui.output.as_ref().unwrap().keyboard.held(), 0);
+    // Its release, after, sends nothing again; the press completed once.
+    midi.send([0x89, 39, 0]);
+    ui.tick().unwrap();
+    assert_eq!(ui.output.as_ref().unwrap().keyboard.held(), 0);
+
+    let config = mappings::load_config(&path).unwrap();
+    ui.codex_go_to.insert("job".into()); // cleared only when actions are cancelled
+    vibeconsole_core::front::claim(brought);
+    ui.follow_focus(&config, Ok(Some(brought.into()))).unwrap();
+    vibeconsole_core::front::unclaim();
+    assert_eq!(ui.profile.as_deref(), Some("Brought"));
+    assert!(
+        ui.codex_go_to.contains("job"),
+        "the claimed focus change cancelled the job"
+    );
+    ui.follow_focus(&config, Ok(Some("vibeconsole-front-other.desktop".into())))
+        .unwrap();
+    assert_eq!(ui.profile.as_deref(), Some("Other"));
+    assert!(
+        ui.codex_go_to.is_empty(),
+        "the user's focus change cancels as before"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

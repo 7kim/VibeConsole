@@ -11333,6 +11333,7 @@ fn live_agents_sort_go_to_the_agent_and_switch_to_cards() {
         play.ran,
         [
             "tmux list-windows -t =vibe -F #{window_id}\t#{window_name}",
+            "tmux list-clients -t =vibe -F #{client_name}", // v9 ticket 181: none shows it
             "tmux select-window -t @5"
         ]
     );
@@ -24320,6 +24321,7 @@ fn live_opens_off_pause_so_a_stray_enter_never_pauses() {
         play.ran,
         [
             "tmux list-windows -t =vibe -F #{window_id}\t#{window_name}",
+            "tmux list-clients -t =vibe -F #{client_name}", // v9 ticket 181: none shows it
             "tmux select-window -t @5"
         ]
     );
@@ -24359,8 +24361,42 @@ fn going_to_a_tmux_agent_selects_its_window_by_exact_name() {
         play.ran,
         [
             "tmux list-windows -t =vibe -F #{window_id}\t#{window_name}",
+            "tmux list-clients -t =vibe -F #{client_name}", // v9 ticket 181: none shows it
             "tmux select-window -t @7"
         ]
+    );
+    drop(ui);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 181: Go to on a tmux agent that a terminal shows goes through the worker, which
+/// brings that terminal forward before it selects the window; the session selects nothing.
+#[test]
+fn going_to_a_shown_tmux_agent_brings_its_terminal_forward_through_the_worker() {
+    let (dir, mut ui, dispatched, _) = configure_session("shown-tmux-go-to");
+    ui.status_at = Instant::now() + Duration::from_secs(3600); // keep the fake agent
+    ui.agents.states = vec![("2".into(), "2".into(), AgentState::NeedsInput)];
+    let folder = dir.to_string_lossy().into_owned();
+    ui.agents.places = vec![(mappings::Host::Tmux, Some(folder))];
+    ui.at_menu = true;
+    ui.script = Some(Play {
+        steps: [Key::Enter, Key::Enter, Key::Escape].map(Step::Key).into(),
+        tmux_windows: "@0\tfirst\n@7\t2\n@3\tx\n",
+        tmux_clients: "/dev/pts/3\n",
+        ..Play::default()
+    });
+    assert_eq!(command_menu(&mut ui).unwrap(), None);
+    let play = ui.script.take().unwrap();
+    assert_eq!(
+        play.ran,
+        [
+            "tmux list-windows -t =vibe -F #{window_id}\t#{window_name}",
+            "tmux list-clients -t =vibe -F #{client_name}",
+        ]
+    );
+    assert_eq!(
+        dispatched.recv_timeout(Duration::from_secs(5)).unwrap(),
+        crate::actions::Action::TmuxJump("2".into())
     );
     drop(ui);
     std::fs::remove_dir_all(dir).unwrap();
