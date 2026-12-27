@@ -18,6 +18,8 @@ pub(super) enum AgentDo {
     Send,
     WhenFinished,
     CloseNow,
+    /// v9 ticket 183: T3 Code's own: settle its thread.
+    Settle,
     // 3 Agents' own.
     Edit,
     Remove,
@@ -167,7 +169,15 @@ impl Terminal {
             (AgentDo::WhenFinished, when_row),
             (AgentDo::CloseNow, line("Close now", close)),
         ];
-        let (does, rows): (Vec<_>, Vec<_>) = four.into_iter().chain(own).unzip();
+        // v9 ticket 183: a T3 Code agent's thread can be settled once its turn is over.
+        let settle = match row.state {
+            state if state.asks() => Some("it is waiting for your answer in T3 Code"),
+            state if state.is_busy() => Some("it is working; settle it once its turn is over"),
+            _ => None,
+        };
+        let settles =
+            (host.backend().settles).then(|| (AgentDo::Settle, line("Settle its thread", settle)));
+        let (does, rows): (Vec<_>, Vec<_>) = four.into_iter().chain(settles).chain(own).unzip();
         let unavailable = |what: &str, why: &str| format!("{name}: {what} is unavailable: {why}");
         let Some(picked) = question(self, &title, &rows)?.map(|row| does[row]) else {
             return Ok(None);
@@ -218,6 +228,16 @@ impl Terminal {
                 }
                 None => self.notice = format!("{name} not closed."),
             },
+            AgentDo::Settle => {
+                self.notice = match settle {
+                    Some(why) => unavailable("Settle its thread", why),
+                    None => match vibeconsole_core::t3::settle(name) {
+                        Ok(said) => said,
+                        Err(why) => unavailable("Settle its thread", &why.to_string()),
+                    },
+                };
+                self.refresh_agent_states(); // its row says idle now
+            }
             AgentDo::Back => {}
             own => return Ok(Some(own)),
         }

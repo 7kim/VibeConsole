@@ -3748,6 +3748,9 @@ pub struct HostFacts {
     pub threads: bool,
     /// A prompt is a turn in the agent's folder: it needs one, and is always submitted.
     pub turns: bool,
+    /// v9 ticket 183: its agents' threads can be settled once their turn is over: off the host's
+    /// active list, still saved, brought back by the next prompt.
+    pub settles: bool,
     /// v9 ticket 163: the process name of its server, which runs Claude or Codex itself, so their
     /// hooks report beside what it says.
     pub server: Option<&'static str>,
@@ -3854,6 +3857,7 @@ impl Host {
             named: false,
             threads: false,
             turns: false,
+            settles: false,
             server: None,
             cannot: &[(Ability::Read, NOT_YET)],
         };
@@ -3909,6 +3913,7 @@ impl Host {
                 text: "t3-code",
                 programs: &["t3"],
                 turns: true,
+                settles: true,
                 // `apps/server/src/bin.ts`, 0.1.17: the same from its app and from `t3 serve`.
                 server: Some("t3"),
                 cannot: &[

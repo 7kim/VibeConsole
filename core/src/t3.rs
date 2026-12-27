@@ -201,6 +201,8 @@ pub struct Thread {
     pub program: Option<&'static str>,
     /// The worktree it runs in; None: its project's folder.
     pub worktree: Option<String>,
+    /// v9 ticket 183: settled (or archived): off T3 Code's active list, still saved.
+    pub settled: bool,
 }
 pub fn thread(text: &str) -> Result<Thread> {
     let shown = json("T3 Code thread show", text)?;
@@ -248,6 +250,7 @@ pub fn thread(text: &str) -> Result<Thread> {
             _ => None,
         },
         worktree: thread["worktreePath"].as_str().map(str::to_owned),
+        settled,
     })
 }
 /// T3's web link to a thread, as the one its app opens itself (`promptLinkAppPath`, 0.1.17); a
@@ -291,6 +294,72 @@ pub fn asks(agent: &str) -> bool {
     })
 }
 const NO_THREAD: &str = "no T3 Code thread yet; its first prompt starts one";
+
+/// v9 ticket 183: settles the agent's saved thread once its turn is over, with `t3 thread
+/// settle`: it leaves T3 Code's active list, stays saved and shows as idle, and the agent's next
+/// prompt goes to that same thread and brings it back. Nothing is closed or deleted. Err: why
+/// it wasn't settled; then nothing was done.
+pub fn settle(agent: &str) -> Result<String> {
+    settle_with(agent, &mut |args| run(args, LIMIT, &|| false))
+}
+/// [`settle`], with each `t3` call made by `run`.
+pub fn settle_with(
+    agent: &str,
+    run: &mut dyn FnMut(&[String]) -> Result<String>,
+) -> Result<String> {
+    let id =
+        saved_thread(agent).ok_or("it has no T3 Code thread yet; its first prompt starts one")?;
+    let before = shown(&id, "0", run)?;
+    match before.report.state {
+        AgentState::Thinking => return Err("it is working; settle it once its turn is over".into()),
+        AgentState::NeedsInput | AgentState::NeedsDecision => {
+            return Err("it is waiting for your answer in T3 Code".into());
+        }
+        AgentState::StatusUnknown => {
+            return Err(
+                "T3 Code gave a state VibeConsole doesn't know; settle it in T3 Code".into(),
+            );
+        }
+        _ if before.settled => return Ok(format!("{agent}'s thread is settled already.")),
+        _ => {}
+    }
+    run(&strings(&["thread", "settle", "--", &id])).map_err(|e| {
+        let e = e.to_string();
+        if deleted(&e) {
+            GONE.to_owned()
+        } else if lacks_settle(&e) {
+            "the installed T3 CLI has no `t3 thread settle`; update T3 Code".to_owned()
+        } else {
+            format!("T3 Code thread settle: {e}")
+        }
+    })?;
+    let after = shown(&id, "0", run)?;
+    let state = after.report.state;
+    lock().insert(
+        agent.into(),
+        (Instant::now(), Some(Seen::Thread(Box::new(after)))),
+    );
+    Ok(match state {
+        AgentState::Idle => format!("Settled {agent}'s thread; its next prompt brings it back."),
+        state => format!(
+            "Asked T3 Code to settle {agent}'s thread; it shows it as {}",
+            state.label()
+        ),
+    })
+}
+/// An older `t3` that has no `thread settle` (its words, whatever its version says).
+fn lacks_settle(error: &str) -> bool {
+    let error = error.to_lowercase();
+    [
+        "unknown command",
+        "unknown subcommand",
+        "unrecognized",
+        "no such command",
+        "invalid command",
+    ]
+    .iter()
+    .any(|w| error.contains(w))
+}
 
 /// What T3 Code last said of an agent's thread.
 #[derive(Clone, Debug)]
@@ -420,6 +489,102 @@ mod tests {
         let since = at.duration_since(SystemTime::UNIX_EPOCH).unwrap();
         assert_eq!(since.as_secs(), 1_798_150_835);
         assert_eq!(crate::status::rfc3339("yesterday"), None);
+    }
+
+    /// v9 ticket 183: a finished thread is settled with one `t3 thread settle` for the saved
+    /// thread; its row says idle, and the next prompt goes to that same thread. A thread that is
+    /// working, waiting, missing or deleted, or a `t3` without the command, settles nothing and
+    /// says why.
+    #[test]
+    fn a_finished_thread_is_settled_once_and_its_next_prompt_brings_it_back() {
+        let agent = "t3-settle";
+        forget(agent).unwrap();
+        prompt(agent, "/w", "t3", "first", &mut |_| Ok(recorded("start"))).unwrap();
+        let id = saved_thread(agent).unwrap();
+        let mut settled: Value = serde_json::from_str(&recorded("done")).unwrap();
+        settled["thread"]["settled"] = true.into();
+        let settled = settled.to_string();
+        let show = format!("thread show --json --messages 0 -- {id}");
+        let settle = format!("thread settle -- {id}");
+        let mut calls = Vec::new();
+        let mut done = false;
+        let said = settle_with(agent, &mut |args| {
+            calls.push(args.join(" "));
+            match args[1].as_str() {
+                "settle" => {
+                    done = true;
+                    Ok(String::new())
+                }
+                _ if done => Ok(settled.clone()),
+                _ => Ok(recorded("done")),
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            said,
+            "Settled t3-settle's thread; its next prompt brings it back."
+        );
+        assert_eq!(calls, [show.clone(), settle.clone(), show.clone()]);
+        match seen(agent) {
+            Some(Seen::Thread(thread)) => assert_eq!(thread.report.state, AgentState::Idle),
+            other => panic!("{other:?}"),
+        }
+        let mut next = Vec::new();
+        prompt(agent, "/w", "t3", "again", &mut |args| {
+            next.push(args.join(" "));
+            Ok(recorded("send"))
+        })
+        .unwrap();
+        assert_eq!(next, [format!("thread send --json -- {id} again")]);
+        // Settled already: nothing more is run.
+        let mut calls = Vec::new();
+        let said = settle_with(agent, &mut |args| {
+            calls.push(args.join(" "));
+            Ok(settled.clone())
+        });
+        assert_eq!(said.unwrap(), "t3-settle's thread is settled already.");
+        assert_eq!(calls, std::slice::from_ref(&show));
+        // Each reason settles nothing.
+        let deleted = "t3: exit status: 1: The thread was not found.";
+        let older = "t3: exit status: 1: error: unknown command 'settle'";
+        for (show_said, settle_said, why) in [
+            (
+                Ok(recorded("running")),
+                Ok(""),
+                "it is working; settle it once its turn is over",
+            ),
+            (
+                Ok(recorded("permission")),
+                Ok(""),
+                "it is waiting for your answer in T3 Code",
+            ),
+            (Err(deleted), Ok(""), GONE),
+            (Ok(recorded("done")), Err(deleted), GONE),
+            (
+                Ok(recorded("done")),
+                Err(older),
+                "the installed T3 CLI has no `t3 thread settle`; update T3 Code",
+            ),
+        ] {
+            let mut settles = 0;
+            let error = settle_with(agent, &mut |args| match args[1].as_str() {
+                "settle" => {
+                    settles += 1;
+                    settle_said.map(str::to_owned).map_err(Into::into)
+                }
+                _ => show_said.clone().map_err(Into::into),
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), why);
+            let tried = show_said.is_ok() && !why.starts_with("it is");
+            assert_eq!(settles, usize::from(tried), "{why}");
+        }
+        forget(agent).unwrap();
+        let error = settle_with(agent, &mut |_| panic!("nothing is asked")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "it has no T3 Code thread yet; its first prompt starts one"
+        );
     }
 
     #[test]
