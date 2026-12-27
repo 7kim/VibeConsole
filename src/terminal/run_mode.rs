@@ -429,7 +429,10 @@ impl Terminal {
     }
     /// A transition that keeps the mode.
     pub(super) fn release_all(&mut self, why: ModeCause) -> Result<()> {
-        let result = self.release(true);
+        let result = match why {
+            ModeCause::MenuButtons => self.release_for_focus(),
+            _ => self.release(true),
+        };
         match why.always() {
             true => self.because(why),
             false => self.modes.else_because(why),
@@ -465,16 +468,38 @@ impl Terminal {
         }
         self.let_go(cancel)
     }
-    /// v9 ticket 135: Answer mode's agent came in front or left: a transition, but the text a
-    /// dictation sends still goes out.
-    pub(super) fn release_but_dictated(&mut self) -> Result<()> {
+    fn release_for_focus(&mut self) -> Result<()> {
         if !self.dictation.pending() {
-            self.actions.cancel_but_dictated();
+            self.actions.cancel_for_focus();
             self.actions_cancelled();
         }
-        let result = self.let_go(true);
+        self.let_go(true)
+    }
+    /// v9 ticket 135: Answer mode's focused agent changed, but its dictation still goes out.
+    pub(super) fn release_but_dictated(&mut self) -> Result<()> {
+        let result = self.release_for_focus();
         self.modes.else_because(ModeCause::AnswerMode);
         result
+    }
+    pub(super) fn set_profile(&mut self, profile: Option<String>) -> Result<()> {
+        self.change_profile(profile, false)
+    }
+    pub(super) fn change_profile(&mut self, profile: Option<String>, focused: bool) -> Result<()> {
+        if self.profile == profile {
+            return Ok(());
+        }
+        self.unjournaled(|ui| {
+            if focused {
+                ui.release_for_focus()?;
+            } else {
+                ui.release(true)?;
+            }
+            ui.profile = profile;
+            ui.take_saved_mappings()
+        })?;
+        self.error.clear(); // v7 ticket 103: a switch replaces an old error
+        self.notice = format!("Profile: {}", self.profile.as_deref().unwrap_or("Default"));
+        Ok(())
     }
     /// [`Self::release`] without its actions.
     fn let_go(&mut self, cancel: bool) -> Result<()> {

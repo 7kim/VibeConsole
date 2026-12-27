@@ -22,7 +22,7 @@ mindmap
         n16["`Status light sources`"]
         n17["`Status light patterns`"]
         n18["`Default agent directory`"]
-        n19["`tmux agents pop up`"]
+        n19["`tmux and Rex agents pop up`"]
         n20["`My tmux agents are shown in`"]
       n21["`4 Prompts`"]
         n22["`your saved prompts and prompt sequences`"]

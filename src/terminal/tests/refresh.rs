@@ -577,11 +577,12 @@ fn a_silent_tmux_never_ends_a_dictation() {
 }
 
 /// v9 ticket 136: a session whose tmux agents are named `<name>-<word>`, each in the window of
-/// its own name, with that state reported. tmux answers from `windows` (those that exist, the
-/// one looked at first) once `hold` is off; every call is in `calls`.
+/// its own name, with that state reported. tmux answers from `windows` (those that exist) and
+/// `clients` (the terminals on session `vibe`) once `hold` is off; every call is in `calls`.
 struct Tmux {
     hold: Arc<std::sync::atomic::AtomicBool>,
     windows: Arc<std::sync::Mutex<Vec<String>>>,
+    clients: Arc<std::sync::Mutex<String>>,
     calls: Receiver<String>,
 }
 fn tmux_agents(
@@ -611,6 +612,8 @@ fn tmux_agents(
     let windows = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let (sent, calls) = channel();
     let (held, there) = (hold.clone(), windows.clone());
+    let clients = Arc::new(std::sync::Mutex::new(String::new()));
+    let terminals = clients.clone();
     ui.refresh.desktop = Some(Arc::new(move |argv: &[String]| {
         if argv[0] != "tmux" {
             return Err("not asked here".into());
@@ -625,18 +628,26 @@ fn tmux_agents(
                 .map(|(i, w)| format!("@{i}\t{w}\n"))
                 .collect(),
             "list-panes" => "0\n".into(),
-            _ => format!("1 {}", there.first().map_or("", String::as_str)),
+            "list-clients" => terminals.lock().unwrap().clone(),
+            other => panic!("{other}"),
         })
     }));
     ui.status_at = Instant::now() + Duration::from_secs(3600); // each test refreshes itself
     let tmux = Tmux {
         hold,
         windows,
+        clients,
         calls,
     };
     (dir, ui, midi, clock, tmux)
 }
 impl Tmux {
+    /// One terminal is on session `vibe`, opened and last used so many seconds ago.
+    fn terminal(&self, window: &str, opened: u64, used: u64, flags: &str) {
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        *self.clients.lock().unwrap() =
+            format!("{} {} {flags} {window}\n", now - used, now - opened);
+    }
     /// Refreshes, waits until tmux was asked, and holds its answer.
     fn ask(&self, ui: &mut Terminal) {
         self.hold.store(true, std::sync::atomic::Ordering::Release);
@@ -692,6 +703,15 @@ fn a_press_fires_while_tmux_never_says_which_agents_are_gone() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Its report is this old.
+fn reported_ago(agent: &str, seconds: u64) {
+    let file = (crate::status::state_dir().unwrap()).join(format!("agent-{agent}"));
+    let at = std::time::SystemTime::now() - Duration::from_secs(seconds);
+    (std::fs::File::options().append(true).open(file).unwrap())
+        .set_modified(at)
+        .unwrap();
+}
+
 #[test]
 fn a_gone_window_and_a_look_at_a_finished_agent_clear_them() {
     let agents = [
@@ -703,10 +723,103 @@ fn a_gone_window_and_a_look_at_a_finished_agent_clear_them() {
     let (dir, mut ui, _midi, _clock, tmux) = tmux_agents("clear-agents", &agents);
     let there = ["c", "d", "b"].map(|w| format!("clear-agents-{w}"));
     tmux.windows.lock().unwrap().extend(there);
+    for agent in ["clear-agents-c", "clear-agents-d"] {
+        reported_ago(agent, 20);
+    }
+    tmux.terminal("clear-agents-c", 60, 10, USED);
     tmux.ask(&mut ui);
     assert_eq!(states(&ui), [Thinking, NeedsInput, Finished, Finished]);
     tmux.answer(&mut ui);
     assert_eq!(states(&ui), [Idle, NeedsInput, Idle, Finished]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+/// tmux says "focused" of a terminal that never told it, too.
+const USED: &str = "attached,focused,UTF-8";
+
+/// v9 ticket 184: a terminal that is only open is nobody looking. The finish was 20 s ago.
+#[test]
+fn a_finished_agent_says_so_until_its_terminal_is_used() {
+    let agents = [("a", Finished), ("b", Finished)];
+    let (dir, mut ui, _midi, _clock, tmux) = tmux_agents("until-seen", &agents);
+    let names = ["a", "b"].map(|w| format!("until-seen-{w}"));
+    let [a, b] = &names;
+    tmux.windows.lock().unwrap().extend(names.clone());
+    let light = |ui: &Terminal| ui.lights.sources(&ui.agents.states)[0].1;
+    let asked = |ui: &mut Terminal, ago: u64| {
+        crate::status::write(a, Finished).unwrap();
+        reported_ago(a, ago);
+        tmux.answer(ui); // asked about the report before
+        tmux.answer(ui);
+        assert_eq!(light(ui), ui.agents.states[0].2, "the lights say the same");
+        ui.agents.states[0].2
+    };
+    reported_ago(b, 20);
+    tmux.ask(&mut ui);
+    for (window, opened, used, flags, why) in [
+        (a, 22, 22, USED, "popped up before it finished, never used"),
+        (a, 60, 30, USED, "used before it finished only"),
+        (a, 10, 10, USED, "opened since, never used"),
+        (a, 10, 8, USED, "its own focus as it opened"),
+        (a, 60, 10, "attached,UTF-8", "you left it for another app"),
+    ] {
+        tmux.terminal(window, opened, used, flags);
+        assert_eq!(asked(&mut ui, 20), Finished, "{why}");
+    }
+    // Used in the second it finished: it can't be told which was first.
+    tmux.terminal(a, 60, 20, USED);
+    assert_eq!(asked(&mut ui, 20), Finished);
+    // Another window of the session: that agent is the one you look at.
+    tmux.terminal(b, 60, 10, USED);
+    assert_eq!(asked(&mut ui, 20), Finished);
+    assert_eq!(ui.agents.states[1].2, Idle);
+    for said in ["", "what is this\n", "1 2\n"] {
+        *tmux.clients.lock().unwrap() = said.into();
+        assert_eq!(asked(&mut ui, 20), Finished, "{said:?}");
+    }
+    // At least 5 seconds, also while you use it.
+    tmux.terminal(a, 60, 1, USED);
+    assert_eq!(asked(&mut ui, 3), Finished);
+    assert_eq!(asked(&mut ui, 6), Idle);
+    assert_eq!(crate::status::read(a), Idle);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 184: what you do with it still counts at once.
+#[test]
+fn going_to_a_finished_tmux_agent_or_prompting_it_clears_it_at_once() {
+    use crate::actions::{Action, Dispatcher, Step, Target};
+    let (dir, mut ui, _midi, _clock, tmux) = tmux_agents("seen-now", &[("a", Finished)]);
+    let name = "seen-now-a".to_owned();
+    tmux.windows.lock().unwrap().push(name.clone());
+    tmux.ask(&mut ui);
+    tmux.answer(&mut ui);
+    assert_eq!(states(&ui), [Finished]);
+    let prompt = Action::Prompt {
+        file: "hello".into(),
+        target: Target::Agent(name.clone()),
+        enter: true,
+    };
+    let jump = Action::TmuxJump(name.clone());
+    let step = Action::Sequence(vec![Step::Do(jump.clone())]);
+    for pressed in [prompt, jump, step] {
+        ui.clear_attended(&pressed);
+        assert_eq!(states(&ui), [Idle], "{pressed:?}");
+        crate::status::write(&name, Finished).unwrap();
+        ui.refresh_agent_states();
+    }
+    ui.clear_attended(&Action::TmuxJump("another".into()));
+    assert_eq!(states(&ui), [Finished]);
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    config.tmux_popup = true;
+    mappings::save_config(&ui.path, &config).unwrap();
+    ui.actions = Dispatcher::with(|_, _, _| Ok("shown".into()));
+    ui.script = Some(Play {
+        tmux_windows: "@1\tseen-now-a\n",
+        ..Default::default()
+    });
+    let row = ui.agent_rows().remove(0);
+    ui.go_to_agent(&row).unwrap();
+    assert_eq!(states(&ui), [Idle]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -735,37 +848,45 @@ fn an_outdated_tmux_answer_clears_no_changed_agent() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// An agent that finishes while you look at its window says nothing; one you don't look at
-/// says so once tmux has answered, or won't.
+/// One step per press: a press goes to the agent of its own step only.
 #[test]
-fn an_agent_you_look_at_finishes_without_a_word() {
+fn a_step_per_press_clears_the_agent_it_goes_to_and_no_other() {
+    use crate::actions::{Action, Dispatcher, Step};
+    let agents = [("a", Finished), ("b", Finished)];
+    let (dir, mut ui, _midi, _clock, tmux) = tmux_agents("press-seen", &agents);
+    let names = ["a", "b"].map(|w| format!("press-seen-{w}"));
+    tmux.windows.lock().unwrap().extend(names.clone());
+    let steps = names.map(|name| Step::Do(Action::TmuxJump(name)));
+    let x = Control::button(2);
+    let on = Action::PressSequence(steps.into());
+    let on = Mapping::new_action(x, mappings::Input::Pad, on).unwrap();
+    mappings::save(&ui.path, std::slice::from_ref(&on)).unwrap();
+    ui.run_mappings = vec![on];
+    ui.actions = Dispatcher::with(|_, _, _| Ok("shown".into()));
+    ui.refresh_agent_states();
+    ui.act(x, true).unwrap();
+    assert_eq!(states(&ui), [Idle, Finished]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// v9 ticket 184: you look at one of them; both say it at once, whether or not tmux answers.
+#[test]
+fn a_finish_is_said_before_tmux_answers() {
     let agents = [("a", Thinking), ("b", Thinking)];
-    let (dir, mut ui, _midi, clock, tmux) = tmux_agents("seen-agents", &agents);
+    let (dir, mut ui, _midi, _clock, tmux) = tmux_agents("seen-agents", &agents);
     let names = ["a", "b"].map(|w| format!("seen-agents-{w}"));
     tmux.windows.lock().unwrap().extend(names.clone());
-    let report = |state| {
-        for name in &names {
-            crate::status::write(name, state).unwrap();
-        }
-    };
-    let shown = |ui: &Terminal| [0, 1].map(|agent: usize| ui.agents.states[agent].2);
+    tmux.terminal(&names[0], 60, 0, USED);
     tmux.ask(&mut ui);
     tmux.answer(&mut ui);
-    report(Finished);
+    for name in &names {
+        crate::status::write(name, Finished).unwrap();
+    }
+    ui.refresh_agent_states();
+    assert_eq!(states(&ui), [Finished, Finished]);
     tmux.answer(&mut ui); // asked before they finished
-    assert_eq!(shown(&ui), [Thinking, Thinking]);
     tmux.answer(&mut ui);
-    assert_eq!(shown(&ui), [Idle, Finished]);
-    // tmux hangs: "finished" is said once it is clear that it won't answer.
-    report(Thinking);
-    tmux.answer(&mut ui);
-    report(Finished);
-    tmux.answer(&mut ui);
-    ui.refresh_agent_states();
-    assert_eq!(shown(&ui), [Thinking, Thinking]);
-    clock.advance(Duration::from_secs(2));
-    ui.refresh_agent_states();
-    assert_eq!(shown(&ui), [Finished, Finished]);
+    assert_eq!(states(&ui), [Finished, Finished]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -782,7 +903,7 @@ fn a_finished_agent_stops_asking_before_tmux_answers() {
     assert_eq!(ui.agents.states[0].2, NeedsInput);
     crate::status::write(&names[0], Finished).unwrap();
     ui.refresh_agent_states();
-    assert_eq!(ui.agents.states[0].2, Thinking);
+    assert_eq!(ui.agents.states[0].2, Finished);
     ui.clear_finished(&names[..1]);
     assert_eq!(ui.agents.states[0].2, Idle);
     assert_eq!(crate::status::read(&names[0]), Idle);
@@ -798,11 +919,7 @@ fn an_old_report_counts_only_while_tmux_confirms_the_agent() {
     let names = ["a", "b"].map(|w| format!("old-agents-{w}"));
     tmux.windows.lock().unwrap().extend(names.clone());
     for name in &names {
-        let file = (crate::status::state_dir().unwrap()).join(format!("agent-{name}"));
-        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
-        (std::fs::File::options().append(true).open(file).unwrap())
-            .set_modified(hour_ago)
-            .unwrap();
+        reported_ago(name, 3600);
     }
     let shown = |ui: &Terminal| [0, 1].map(|agent: usize| ui.agents.states[agent].2);
     tmux.ask(&mut ui);

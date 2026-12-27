@@ -187,9 +187,9 @@ def check(d):
     print("ok: 3 Agents: a short hold closed nothing; held one second: its window is closed")
 
     d.type("3")
-    d.pick("tmux agents pop up", seconds=15)
+    d.pick("tmux and Rex agents pop up", seconds=15)
     d.pick("On")
-    until(lambda: "tmux agents pop up · on" in "\n".join(d.screen()))
+    until(lambda: "tmux and Rex agents pop up · on" in "\n".join(d.screen()))
     there(False)
     d.akai.pad(1)
     until(lambda: opened() == 1)

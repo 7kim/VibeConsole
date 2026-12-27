@@ -300,9 +300,6 @@ impl Terminal {
                 .find(|((agent, ..), _)| *agent == name)
                 .map(|((.., state), (host, _))| (*state, *host));
             let state = match place {
-                // The screen hides that a tmux agent finished until tmux says you aren't
-                // looking at it (`follow_tmux_agents`): its own report counts here.
-                Some((_, host)) if host.backend().windows => crate::status::read(&name),
                 Some((state, _)) => state,
                 None => {
                     self.agents.closing.remove(&name);
@@ -373,11 +370,11 @@ impl Terminal {
     }
 }
 
-/// 3 Agents › tmux agents pop up.
+/// 3 Agents › tmux and Rex agents pop up.
 pub(super) fn tmux_popup_menu(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let mut config = mappings::load_config(path).map_err(stage(Stage::FileIo))?;
     let title = format!(
-        "tmux agents pop up: {}\nOn: a tmux agent that VibeConsole starts, or that you go to, shows in a terminal on session vibe. Off: it stays in the background; tmux attach -t vibe shows it.",
+        "tmux and Rex agents pop up: {}\nOn: an agent that VibeConsole starts shows in a terminal, a tmux one on session vibe; so does a tmux agent you go to. Off: it stays in the background; tmux attach -t vibe, or Go to for Rex, shows it.",
         popup_text(&config)
     );
     config.tmux_popup = match choose(ui, &title, &strings(&["On", "Off", "Back"]))? {

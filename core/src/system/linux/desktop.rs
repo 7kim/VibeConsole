@@ -731,6 +731,13 @@ pub(crate) fn terminal_argv(texts: &[&str], tail: &[&str]) -> Option<Vec<String>
 }
 /// The installed terminal (Ptyxis first) running `tail`, detached from us.
 pub fn open_terminal_running(tail: &[&str]) -> Result<()> {
+    open_terminal_running_unless(tail, &|| false)
+}
+
+pub(crate) fn open_terminal_running_unless(
+    tail: &[&str],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
     let mut paths = catalog()?.into_iter().map(|(_, p)| p).collect::<Vec<_>>();
     paths.sort_by_key(|p| !p.ends_with("/org.gnome.Ptyxis.desktop"));
     let texts = paths
@@ -739,6 +746,9 @@ pub fn open_terminal_running(tail: &[&str]) -> Result<()> {
         .collect::<Vec<_>>();
     let argv = terminal_argv(&texts.iter().map(String::as_str).collect::<Vec<_>>(), tail)
         .ok_or("no terminal emulator desktop entry installed")?;
+    if cancelled() {
+        return Err("terminal open cancelled".into());
+    }
     let mut child = process::on_its_own(&mut scoped(&argv[0], in_unit()))
         .args(&argv[1..])
         .stdin(Stdio::null())

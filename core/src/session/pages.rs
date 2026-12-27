@@ -308,7 +308,7 @@ pub const PROJECTS: usize = SETTING + 24; // v9 ticket 17
 pub const TMUX_POPUP: usize = SETTING + 25; // v9 ticket 24
 pub const WHAT_WORKS: usize = SETTING + 26; // v9 ticket 28
 pub const CLOSES: &str = "closes when finished";
-/// The tmux pop-up switch, in words.
+/// The pop-up switch for tmux and Rex agents, in words.
 pub fn popup_text(config: &mappings::Config) -> &'static str {
     match config.tmux_popup {
         true => "on",
@@ -453,10 +453,10 @@ pub const TABS: [(&str, TabRows); 10] = [
                 )),
             ),
             (
-                "tmux agents pop up",
+                "tmux and Rex agents pop up",
                 Some((
                     TMUX_POPUP,
-                    "Whether a tmux agent you start or go to opens a terminal.",
+                    "Whether a tmux or Rex agent you start opens a terminal.",
                 )),
             ),
             // v7.9 ticket 36
@@ -1577,7 +1577,7 @@ impl Pages {
                         Some(SETTING),
                     ),
                     one(
-                        format!("tmux agents pop up · {}", popup_text(config)),
+                        format!("tmux and Rex agents pop up · {}", popup_text(config)),
                         Some(TMUX_POPUP),
                     ),
                     // v7.9 ticket 36

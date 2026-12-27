@@ -480,16 +480,27 @@ fn attach(window: &str, zrex: Option<String>, run: Run, ours: Ours) -> Result<Ve
     Ok([vec![zrex], strings(&to)].concat())
 }
 pub(crate) fn go_to(name: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
+    go_to_by(name, cancelled, &mut |argv| {
+        crate::actions::open_terminal_running(argv)
+    })
+}
+/// [`go_to`], in the terminal that `open` starts.
+pub(crate) fn go_to_by(
+    name: &str,
+    cancelled: &dyn Fn() -> bool,
+    open: &mut dyn FnMut(&[&str]) -> Result<()>,
+) -> Result<String> {
     let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
     let run = &mut |args: &[String]| run(args, cancelled);
-    let open = &mut |argv: &[&str]| crate::actions::open_terminal_running(argv);
-    go_with(&config, name, run, &ours, cancelled, open)
+    let said = go_with(&config, name, run, &ours, cancelled, open)?;
+    crate::actions::shown_in_rex(name);
+    Ok(said)
 }
 /// v9 ticket 166: the agents whose terminal can't be stopped from opening any more.
 static OPENING: Mutex<Vec<String>> = Mutex::new(Vec::new());
-struct Opening<'a>(&'a str);
+pub(crate) struct Opening<'a>(&'a str);
 impl<'a> Opening<'a> {
-    fn set(name: &'a str) -> Self {
+    pub(crate) fn set(name: &'a str) -> Self {
         let mut opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
         opening.push(name.into());
         Self(name)
@@ -514,15 +525,7 @@ fn go_with(
     open: &mut dyn FnMut(&[&str]) -> Result<()>,
 ) -> Result<String> {
     let mut opened = || -> Result<()> {
-        let agent = (config.agents.iter().find(|a| a.name == name))
-            .ok_or("this agent was removed; look in 3 Agents")?;
-        if !is(agent.host) {
-            return Err(format!("it is in {} now, not in Rex", agent.host.text()).into());
-        }
-        if let Some(why) = missing(agent.host) {
-            return Err(why.into());
-        }
-        let argv = attach(&agent.window, crate::installed("zrex"), run, ours)?;
+        let argv = attach_with(config, name, run, ours)?;
         // Set before the last look: a press after it is ignored, or this one opens nothing.
         let _opening = Opening::set(name);
         if cancelled() {
@@ -534,6 +537,30 @@ fn go_with(
     Ok(format!(
         "Opened {name} in a terminal (Ctrl+\\ leaves it running)."
     ))
+}
+/// What a terminal that shows the agent `name` runs.
+pub(crate) fn attach_to(
+    config: &crate::mappings::Config,
+    name: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<String>> {
+    attach_with(config, name, &mut |args| run(args, cancelled), &ours)
+}
+fn attach_with(
+    config: &crate::mappings::Config,
+    name: &str,
+    run: Run,
+    ours: Ours,
+) -> Result<Vec<String>> {
+    let agent = (config.agents.iter().find(|a| a.name == name))
+        .ok_or("this agent was removed; look in 3 Agents")?;
+    if !is(agent.host) {
+        return Err(format!("it is in {} now, not in Rex", agent.host.text()).into());
+    }
+    if let Some(why) = missing(agent.host) {
+        return Err(why.into());
+    }
+    attach(&agent.window, crate::installed("zrex"), run, ours)
 }
 /// What an agent on `host` lacks on this computer, for its row.
 pub fn missing(host: Host) -> Option<&'static str> {

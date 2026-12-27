@@ -1012,7 +1012,8 @@ pub struct Config {
     /// v9 ticket 27 (settings.json v11): the folder whose `.env` files varlock reads, for saved
     /// passwords and for `${VARLOCK:NAME}` in prompts.
     pub varlock_dir: Option<String>,
-    /// v9 ticket 24: a tmux agent that is started, or gone to, shows in a terminal.
+    /// v9 ticket 24: a tmux agent that is started, or gone to, shows in a terminal; ticket 185: so
+    /// does a Rex agent that is started.
     pub tmux_popup: bool,
 }
 /// The 14 themes (v7.7 spec, Themes); the first is the default.
