@@ -100,7 +100,7 @@ pub fn caps_lock(leds: &Path, options: Option<&str>) -> Result<Option<bool>> {
     let options = options.filter(|o| o.contains('[')); // `@as []` when none is set
     let set = |name: &str| options.is_some_and(|o| quoted(o).any(|o| o == name));
     if set("grp_led:caps") {
-        return Ok(None); // the light shows the layout, not the lock
+        return Err("keyboard output: the Caps Lock light shows the keyboard layout; disable the grp_led:caps option and press again".into());
     }
     let mut on = None;
     for light in std::fs::read_dir(leds).into_iter().flatten().flatten() {
@@ -202,7 +202,10 @@ mod tests {
         // The light shows the layout then, never the lock.
         for on in ["0\n", "1\n"] {
             set(on);
-            assert_eq!(caps_lock(&dir, Some("['grp_led:caps']")).unwrap(), None);
+            let error = caps_lock(&dir, Some("['grp_led:caps']"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("shows the keyboard layout"), "{error}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

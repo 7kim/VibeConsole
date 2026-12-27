@@ -145,7 +145,7 @@ fn an_option_that_changes_shift_types_nothing_until_caps_lock_is_off() {
     ui.script.as_mut().unwrap().options = Some("['shift:breaks_caps']");
     lights(&mut ui, &dir, &[false]);
     press_login(&mut ui);
-    until_notice(&mut ui, "Saved password login: typed");
+    until_typed(&mut ui);
     assert!(
         typed_text(&ui, before) == format!("{TEST_PASSWORD}\n"),
         "the wrong text arrived"

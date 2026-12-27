@@ -24040,6 +24040,10 @@ fn keyboard_lights_menu_chooses_leds_and_names_g_and_rgb_unavailable() {
             .iter()
             .any(|s| s.contains("RGB: its own rows below"))
     );
+    assert!(ui.screens.iter().any(|s| {
+        s.contains("Caps Lock LED (including automatic fallback)")
+            && s.contains("saved password typing is disabled")
+    }));
     let leds = mappings::load_config(&path)
         .unwrap()
         .device_lights
