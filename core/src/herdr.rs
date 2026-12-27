@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, PoisonError, mpsc};
+use std::sync::{Mutex, PoisonError, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
 /// herdr-core's own name; `hc` may be another program's.
@@ -39,7 +39,7 @@ pub const WINDOW: [(&str, &str, &[&str]); 4] = [
 /// One `herdr-core` call, each argument one argument.
 pub(crate) type Run<'a> = &'a mut dyn FnMut(&[String]) -> Result<String>;
 /// One command to the app's open window, as [`window_does`].
-pub(crate) type App<'a> = &'a mut dyn FnMut(&[&str]) -> Result<()>;
+pub(crate) type App<'a> = &'a mut dyn FnMut(&[&str], &dyn Fn() -> bool) -> Result<()>;
 
 /// Whether herdr agents live in herdr-core here, not in the older terminal version.
 pub fn core() -> bool {
@@ -362,6 +362,7 @@ pub(crate) fn reach(
     env: &[String],
     run: Run,
     app: App,
+    cancelled: &dyn Fn() -> bool,
     started: &mut dyn FnMut() -> Result<()>,
 ) -> Result<(String, bool)> {
     let window = &agent.window;
@@ -416,63 +417,88 @@ pub(crate) fn reach(
         let launch = &agent.launch;
         format!("start in herdr: {launch} ended at once; run it in a terminal to see why")
     })?;
-    let _ = give_tab(&at, folder, app); // the agent runs whatever the window says
+    let _ = give_tab(&at, folder, app, cancelled); // the agent runs whatever the window says
     Ok((at, true))
 }
 const NO_SPACE: &str = "no space to keep it in";
 const KEEP_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 200 });
-/// Started outside the app, a terminal has no tab, and the app's agent list and Next agent leave it
-/// out. One that has a tab keeps it. A window with no space gets one, in the agent's `folder`; the
-/// app starts it with a shell of its own, and has two seconds to keep the tab in it.
-fn give_tab(at: &str, folder: Option<&str>, app: App) -> Result<()> {
-    // Whether the space made here may still be there, though the app keeps nothing in it: then no
-    // second one is made. Two agents started together share the one space.
-    // ponytail: known only to this process, and only until a tab is kept. One closed before that
-    // isn't made again until VibeConsole restarts or the user opens a space; ask `herdr-app ls`
-    // once its answer is known.
-    static MADE: Mutex<bool> = Mutex::new(false);
-    let mut made = MADE.lock().unwrap_or_else(PoisonError::into_inner);
+const TAB_WAIT: Duration = Duration::from_millis(if cfg!(test) { 75 } else { 2000 });
+const SPACE_GRACE: Duration = Duration::from_secs(2);
+/// A recent space request may still take effect after its caller stopped waiting.
+static SPACE_REQUESTED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Keeps the agent in a tab. Create a space only in a window without one, then retry within
+/// the same deadline, including time spent waiting for another agent's space request.
+fn give_tab(at: &str, folder: Option<&str>, app: App, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    let deadline = Instant::now() + TAB_WAIT;
+    let stopped = || cancelled() || Instant::now() >= deadline;
+    let wait =
+        || std::thread::sleep(KEEP_AGAIN.min(deadline.saturating_duration_since(Instant::now())));
+    let mut requested = loop {
+        if stopped() {
+            return Err(if cancelled() {
+                "action cancelled before dispatch"
+            } else {
+                "herdr window: timed out waiting to keep the tab"
+            }
+            .into());
+        }
+        match SPACE_REQUESTED.try_lock() {
+            Ok(requested) => break requested,
+            Err(TryLockError::Poisoned(requested)) => break requested.into_inner(),
+            Err(TryLockError::WouldBlock) => wait(),
+        }
+    };
     let keep = ["terminal.keep", "--terminal", at];
     let no_space = |said: &Result<()>| matches!(said, Err(e) if e.to_string() == NO_SPACE);
-    let mut said = app(&keep);
-    if no_space(&said) {
-        if !*made {
+    let mut said = app(&keep, &stopped);
+    if no_space(&said) && !stopped() {
+        if requested.is_none_or(|at| at.elapsed() >= SPACE_GRACE) {
             let mut space = vec!["space.new", "--focus", "false"];
             if let Some(folder) = folder.filter(|f| Path::new(f).is_dir()) {
                 space.extend(["--folder", folder]);
             }
-            let new = app(&space);
-            // Stopped halfway, it may have made one all the same.
-            *made = new.as_ref().err().map(|e| e.to_string()).is_none_or(|e| {
+            let new = app(&space, &stopped);
+            // A request killed after dispatch may still have made the space.
+            if new.as_ref().err().map(|e| e.to_string()).is_none_or(|e| {
                 e.ends_with("dispatch timed out") || e.starts_with("action cancelled;")
-            });
-            new.map_err(|e| format!("{NO_SPACE}, and it made none: {e}"))?;
-        }
-        for _ in 0..10 {
-            said = app(&keep); // an error of its own once cancelled
-            if !no_space(&said) {
-                break;
+            }) {
+                *requested = Some(Instant::now());
             }
-            std::thread::sleep(KEEP_AGAIN);
+            new.map_err(|e| format!("{NO_SPACE}; space creation was not confirmed: {e}"))?;
+        }
+        while no_space(&said) && !stopped() {
+            said = app(&keep, &stopped);
+            if no_space(&said) {
+                wait();
+            }
         }
     }
     if said.is_ok() {
-        *made = false;
+        *requested = None;
     }
     said
 }
 /// Shows the terminal `at` in the app's window; `tab`: in a tab of its own. Why it got none, when
 /// the window may still show it.
-fn show(at: &str, tab: bool, folder: Option<&str>, app: App) -> Result<Option<String>> {
+fn show(
+    at: &str,
+    tab: bool,
+    folder: Option<&str>,
+    app: App,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<String>> {
     let refused = match tab {
-        true => give_tab(at, folder, app).err().map(|e| e.to_string()),
+        true => give_tab(at, folder, app, cancelled)
+            .err()
+            .map(|e| e.to_string()),
         false => None,
     };
     // `agent.focus` would say it is shown all the same.
     if let Some(why) = refused.as_ref().filter(|why| why.starts_with(NO_SPACE)) {
         return Err(format!("herdr's window can't show it: {why}; open a space there").into());
     }
-    app(&["agent.focus", "--terminal", at])?;
+    app(&["agent.focus", "--terminal", at], cancelled)?;
     Ok(refused)
 }
 /// herdr's only refusal that says nothing was typed and that ends by itself.
@@ -580,9 +606,13 @@ pub(crate) fn go_to(name: &str, cancelled: &dyn Fn() -> bool) -> Result<String> 
         }
     };
     let name = theirs.map_or(name, |_| "the agent");
-    match show(&at, theirs.is_none(), folder.as_deref(), &mut |args| {
-        window_does(args, cancelled)
-    }) {
+    match show(
+        &at,
+        theirs.is_none(),
+        folder.as_deref(),
+        &mut window_does,
+        cancelled,
+    ) {
         Ok(Some(why)) => {
             return Ok(format!(
                 "Asked herdr's window to show {name}, but it gave it no tab: {why}"
@@ -786,12 +816,12 @@ mod tests {
                 .collect()
         }
         fn reach(&mut self, folder: Option<&str>) -> Result<(String, bool)> {
-            self.reach_with(folder, &mut |_| Err(NO_WINDOW.into()))
+            self.reach_with(folder, &mut |_, _| Err(NO_WINDOW.into()))
         }
         fn reach_with(&mut self, folder: Option<&str>, app: App) -> Result<(String, bool)> {
             let env = ["A=b c".to_owned()];
             let run: Run = &mut |a| self.run(a);
-            reach(&agent(), folder, &env, run, app, &mut || Ok(()))
+            reach(&agent(), folder, &env, run, app, &|| false, &mut || Ok(()))
         }
     }
 
@@ -841,7 +871,7 @@ mod tests {
             Some("This machine's layout is unavailable."),
         ] {
             let mut asked = Vec::new();
-            let mut app = |args: &[&str]| {
+            let mut app = |args: &[&str], _: &dyn Fn() -> bool| {
                 asked.push(args.join(" "));
                 said.map_or(Ok(()), |why| Err(why.into()))
             };
@@ -864,7 +894,7 @@ mod tests {
     fn an_agent_gets_a_tab_when_herdrs_window_has_no_space() {
         let _alone = SPACES.lock().unwrap_or_else(PoisonError::into_inner);
         // A tab was kept since: the next time there is no space, one is made.
-        let kept = || give_tab("t9", None, &mut |_| Ok(())).unwrap();
+        let kept = || give_tab("t9", None, &mut |_, _| Ok(()), &|| false).unwrap();
         let tries = |asked: &[String]| asked.iter().filter(|a| a.starts_with("terminal")).count();
         /// The app, where `makes`: a new space takes the tab. Its calls.
         fn app(makes: bool, asked: &mut Vec<String>, args: &[&str]) -> Result<()> {
@@ -882,18 +912,26 @@ mod tests {
         let focus = "agent.focus --terminal t9";
         for makes in [true, false] {
             let mut asked = Vec::new();
-            let started =
-                Core::new(None).reach_with(Some(folder), &mut |args| app(makes, &mut asked, args));
+            let started = Core::new(None)
+                .reach_with(Some(folder), &mut |args, _| app(makes, &mut asked, args));
             assert_eq!(started.unwrap(), ("t9".into(), true));
             assert_eq!(asked[..3], [keep, space, keep]);
-            assert_eq!(tries(&asked), if makes { 2 } else { 11 });
+            if makes {
+                assert_eq!(tries(&asked), 2);
+            } else {
+                assert!(tries(&asked) > 2);
+            }
             kept();
         }
         let go = |makes| {
             let mut asked = Vec::new();
-            let said = show("t9", true, Some(folder), &mut |args| {
-                app(makes, &mut asked, args)
-            });
+            let said = show(
+                "t9",
+                true,
+                Some(folder),
+                &mut |args, _| app(makes, &mut asked, args),
+                &|| false,
+            );
             (said.map_err(|e| e.to_string()), asked)
         };
         let (said, asked) = go(true);
@@ -903,16 +941,22 @@ mod tests {
         let (said, asked) = go(false);
         assert!(said.unwrap_err().contains("no space to keep it in"));
         assert_eq!(asked[..3], [keep, space, keep]);
-        assert_eq!(tries(&asked), 11); // for two seconds
+        assert!(tries(&asked) > 2);
         kept();
         let mut asked = Vec::new();
-        let refused = show("t9", true, Some("/nope"), &mut |args| {
-            asked.push(args.join(" "));
-            match args[0] {
-                "terminal.keep" => Err("no space to keep it in".into()),
-                _ => Err("a dialog is open".into()),
-            }
-        });
+        let refused = show(
+            "t9",
+            true,
+            Some("/nope"),
+            &mut |args, _| {
+                asked.push(args.join(" "));
+                match args[0] {
+                    "terminal.keep" => Err("no space to keep it in".into()),
+                    _ => Err("a dialog is open".into()),
+                }
+            },
+            &|| false,
+        );
         let refused = refused.unwrap_err().to_string();
         assert!(refused.contains("a dialog is open"), "{refused}");
         // Its folder is gone since: the app picks one.
@@ -920,14 +964,20 @@ mod tests {
         // It takes the app a moment to have it.
         let slow = |takes: usize| {
             let mut asked = Vec::new();
-            let said = show("t9", true, Some(folder), &mut |args| {
-                asked.push(args[0].to_owned());
-                let kept = asked.iter().filter(|a| *a == "terminal.keep").count();
-                match args[0] {
-                    "terminal.keep" if kept < takes => Err("no space to keep it in".into()),
-                    _ => Ok(()),
-                }
-            });
+            let said = show(
+                "t9",
+                true,
+                Some(folder),
+                &mut |args, _| {
+                    asked.push(args[0].to_owned());
+                    let kept = asked.iter().filter(|a| *a == "terminal.keep").count();
+                    match args[0] {
+                        "terminal.keep" if kept < takes => Err("no space to keep it in".into()),
+                        _ => Ok(()),
+                    }
+                },
+                &|| false,
+            );
             let spaces = asked.iter().filter(|a| *a == "space.new").count();
             (said.map_err(|e| e.to_string()), spaces)
         };
@@ -942,40 +992,78 @@ mod tests {
         // Stopped before it answered: it may have made one. Stopped later: it isn't asked on.
         let stopped = |at: usize, why: &str| {
             let mut asked = Vec::new();
-            give_tab("t9", None, &mut |args| {
-                asked.push(args[0].to_owned());
-                match args[0] {
-                    _ if asked.len() > at => Err(why.into()),
-                    "space.new" => Ok(()),
-                    _ => Err(NO_SPACE.into()),
-                }
-            })
+            give_tab(
+                "t9",
+                None,
+                &mut |args, _| {
+                    asked.push(args[0].to_owned());
+                    match args[0] {
+                        _ if asked.len() > at => Err(why.into()),
+                        "space.new" => Ok(()),
+                        _ => Err(NO_SPACE.into()),
+                    }
+                },
+                &|| false,
+            )
             .unwrap_err();
             asked.len()
         };
         assert_eq!(stopped(1, "herdr-app dispatch timed out"), 2);
         assert_eq!(slow(3), (Ok(None), 0));
+        assert_eq!(stopped(1, "herdr-app dispatch timed out"), 2);
+        *SPACE_REQUESTED.lock().unwrap() = Instant::now().checked_sub(SPACE_GRACE);
+        assert_eq!(slow(3), (Ok(None), 1));
         assert_eq!(stopped(1, "a dialog is open"), 2);
         assert_eq!(slow(3), (Ok(None), 1));
         assert_eq!(stopped(4, "action cancelled before dispatch"), 5);
         kept();
+        // A cancelled waiter doesn't dispatch after the job holding the space lock.
+        {
+            let _held = SPACE_REQUESTED.lock().unwrap();
+            let checks = std::cell::Cell::new(0);
+            let cancelled = || {
+                checks.set(checks.get() + 1);
+                checks.get() > 1
+            };
+            let error = give_tab(
+                "t9",
+                None,
+                &mut |_, _| panic!("unexpected dispatch"),
+                &cancelled,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("action cancelled"));
+        }
+
         // Another refusal: no space is made, and it isn't claimed that the window shows it.
         let mut asked = Vec::new();
-        let said = show("t9", true, Some(folder), &mut |args| {
-            asked.push(args[0].to_owned());
-            match args[0] {
-                "terminal.keep" => Err("herdr-app dispatch timed out".into()),
-                _ => Ok(()),
-            }
-        });
+        let said = show(
+            "t9",
+            true,
+            Some(folder),
+            &mut |args, _| {
+                asked.push(args[0].to_owned());
+                match args[0] {
+                    "terminal.keep" => Err("herdr-app dispatch timed out".into()),
+                    _ => Ok(()),
+                }
+            },
+            &|| false,
+        );
         assert_eq!(said.unwrap().unwrap(), "herdr-app dispatch timed out");
         assert_eq!(asked, ["terminal.keep", "agent.focus"]);
         // One of the user's own keeps the pane it has.
         let mut asked = Vec::new();
-        let theirs = show("t7", false, None, &mut |args| {
-            asked.push(args.join(" "));
-            Ok(())
-        });
+        let theirs = show(
+            "t7",
+            false,
+            None,
+            &mut |args, _| {
+                asked.push(args.join(" "));
+                Ok(())
+            },
+            &|| false,
+        );
         assert_eq!(theirs.unwrap(), None);
         assert_eq!(asked, ["agent.focus --terminal t7"]);
     }
@@ -1043,8 +1131,17 @@ mod tests {
         let mut old = agent();
         old.launch = "tee".into();
         let mut core = Core::new(None);
-        let app: App = &mut |_| Ok(());
-        let none = reach(&old, None, &[], &mut |a| core.run(a), app, &mut || Ok(())).unwrap_err();
+        let app: App = &mut |_, _| Ok(());
+        let none = reach(
+            &old,
+            None,
+            &[],
+            &mut |a| core.run(a),
+            app,
+            &|| false,
+            &mut || Ok(()),
+        )
+        .unwrap_err();
         assert!(none.to_string().contains("no launch command"), "{none}");
         assert!(core.did().is_empty());
         let mut core = Core::new(None);

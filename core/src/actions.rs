@@ -3156,23 +3156,16 @@ fn tmux_jump(
 /// An agent a job started and nobody has shown yet.
 #[derive(Clone)]
 struct Started {
-    job: JobId,
+    job: u64,
     /// None: one in tmux, where a terminal shows them all.
     rex: Option<String>,
 }
-/// What tells whether a cancel since overtook a job (`Worker::overtook`), and its place.
-#[derive(Clone, Copy, Default, PartialEq)]
-struct JobId {
-    place: u64,
-    epoch: u64,
-    dictated: bool,
-}
 type Held = Arc<std::sync::Mutex<Vec<Started>>>;
 thread_local! {
-    /// The job this worker runs, and what its Dispatcher's jobs started.
-    static STARTED: std::cell::RefCell<(JobId, Held)> = std::cell::RefCell::default();
+    /// The current job and its pending pop-ups. Go to may consume one before the job ends.
+    static STARTED: std::cell::RefCell<(u64, Held)> = std::cell::RefCell::default();
 }
-fn held<T>(change: impl FnOnce(JobId, &mut Vec<Started>) -> T) -> T {
+fn held<T>(change: impl FnOnce(u64, &mut Vec<Started>) -> T) -> T {
     STARTED.with_borrow(|(job, held)| {
         change(*job, &mut held.lock().unwrap_or_else(|e| e.into_inner()))
     })
@@ -3186,86 +3179,51 @@ pub(crate) fn shown_in_rex(agent: &str) {
     held(|_, held| held.retain(|s| s.rex.as_deref() != Some(agent)));
 }
 /// v9 ticket 24: a job's result, with why the started agents aren't shown: they run all the same.
-fn with_shown(said: Option<Result<String>>, shown: Result<()>) -> Option<Result<String>> {
+fn with_shown(said: Result<String>, shown: Result<()>) -> Result<String> {
     let Err(e) = shown else {
         return said;
     };
-    Some(match said {
-        Some(Ok(said)) => Ok(format!("{said}; not shown: {e}")),
-        Some(Err(error)) => Err(format!("{error}; not shown: {e}").into()),
-        None => Err(format!("not shown: {e}").into()),
-    })
+    match said {
+        Ok(said) => Ok(format!("{said}; not shown: {e}")),
+        Err(error) => Err(format!("{error}; not shown: {e}").into()),
+    }
 }
-/// The started agents, shown when the user wants them to pop up: one in tmux has the current
-/// window, each in Rex a terminal of its own (`attach`: what runs in it). They open at the same
-/// moment, after one last look at `cancelled`: a new terminal's focus can be a transition, which
-/// a worker can't tell from a pause, and nothing opens after either.
+/// Shows the agents this job started. Recheck cancellation after finding each terminal.
 fn pop_up(
     config: &crate::mappings::Config,
     (in_tmux, in_rex): (bool, &[String]),
     cancelled: &dyn Fn() -> bool,
     tmux: Tmux,
     attach: &mut dyn FnMut(&str) -> Result<Vec<String>>,
-    open: &(dyn Fn(&[&str]) -> Result<()> + Sync),
+    open: &dyn Fn(&[&str]) -> Result<()>,
 ) -> Result<()> {
     if !config.tmux_popup || cancelled() {
         return Ok(());
     }
     let mut failed = Vec::new();
-    let mut opens = Vec::new();
     if in_tmux {
         match tmux(&["list-clients", "-t", "=vibe", "-F", "#{client_name}"]) {
             Ok((true, clients)) if !clients.trim().is_empty() => {}
-            Ok(_) => opens.push((None, strings(&ATTACH))),
+            Ok(_) if !cancelled() => failed.extend(open(&ATTACH).err().map(|e| e.to_string())),
+            Ok(_) => {}
             Err(e) => failed.push(e.to_string()),
         }
     }
-    for name in in_rex {
-        match attach(name) {
-            Ok(argv) => opens.push((Some(name), argv)),
-            Err(e) => failed.push(format!("{name}: {e}")),
-        }
-    }
-    // Set before the last look, as Go to does.
-    let _opening = (opens.iter())
-        .filter_map(|(name, _)| name.map(|name| crate::rex::Opening::set(name)))
-        .collect::<Vec<_>>();
-    if cancelled() {
-        return Ok(()); // as any cancelled work, it answers nothing
-    }
-    thread::scope(|all| {
-        let opens = (opens.iter()).map(|(name, argv)| {
-            let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
-            let one = all.spawn(move || open(&argv).map_err(|e| e.to_string()));
-            (name, one)
-        });
-        for (name, one) in opens.collect::<Vec<_>>() {
-            let said = one
-                .join()
-                .unwrap_or_else(|_| Err("an internal error".into()));
-            match (said, name) {
-                (Ok(()), Some(name)) => shown_in_rex(name),
-                (Ok(()), None) => {}
-                (Err(e), Some(name)) => failed.push(format!("{name}: {e}")),
-                (Err(e), None) => failed.push(e),
+    for name in in_rex.iter().take_while(|_| !cancelled()) {
+        let result = attach(name).and_then(|argv| {
+            let _opening = crate::rex::Opening::set(name);
+            if cancelled() {
+                return Ok(());
             }
-        }
-    });
-    match failed.is_empty() {
-        true => Ok(()),
-        false => Err(failed.join("; ").into()),
+            open(&argv.iter().map(String::as_str).collect::<Vec<_>>())
+        });
+        failed.extend(result.err().map(|e| format!("{name}: {e}")));
     }
-}
-/// Two agents started together get one terminal: tmux doesn't know of the first one yet.
-fn open_terminal_once() -> Result<()> {
-    static OPENED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-    let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
-    if opened.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
-        return Ok(());
+    if failed.is_empty() || cancelled() {
+        Ok(())
+    } else {
+        Err(failed.join("; ").into())
     }
-    open_terminal()?;
-    *opened = Some(Instant::now());
-    Ok(())
 }
 /// Send the command to tmux, then show the session: open a terminal attached to it unless a
 /// client already is. Only a successful open is reported as shown.
@@ -3305,9 +3263,21 @@ fn show_command(
 /// What a terminal opened on the `vibe` session runs.
 const ATTACH: [&str; 4] = ["tmux", "attach-session", "-t", "=vibe"];
 
-/// Open the installed terminal (Ptyxis first) attached to the `vibe` session, detached from us.
+/// Go to, Command and pop-ups share the pending attach for session vibe.
 fn open_terminal() -> Result<()> {
-    open_terminal_running(&ATTACH)
+    open_terminal_unless(&|| false)
+}
+
+fn open_terminal_unless(cancelled: &dyn Fn() -> bool) -> Result<()> {
+    // shortcut: assumes a fresh launch is still attaching for five seconds. Track its client to support immediate reopen.
+    static OPENED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+    if cancelled() || opened.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+        return Ok(());
+    }
+    crate::system::desktop::open_terminal_running_unless(&ATTACH, cancelled)?;
+    *opened = Some(Instant::now());
+    Ok(())
 }
 /// v7.9 ticket 25: Open VibeConsole: this program's terminal session in a visible terminal,
 /// its own unit, so it outlives the login service it pauses. Each argument one argument.
@@ -3363,6 +3333,16 @@ enum Reached {
     /// v9 ticket 22: its terminal in Rex, and whether this call started it.
     Rex(crate::rex::Place, bool),
 }
+impl Reached {
+    fn remember_popup(&self, agent: &str) {
+        match self {
+            Self::Tmux(.., true) => started(None),
+            Self::Rex(_, true) => started(Some(agent)),
+            _ => {}
+        }
+    }
+}
+
 /// 15 Dec 2026: tmux, Orca and Rex agents are checked and started one at a time (two of the
 /// Dispatcher's lanes could both find no `vibe` session and both make it); the caller drops
 /// it before waiting for its agent to start. App-server and herdr ones don't take it.
@@ -3397,7 +3377,6 @@ fn reach_agent(
         crate::mappings::Host::Tmux => {
             let mut turn = Some(start_turn(cancelled)?);
             ensure_agent(&config, agent, &mut |args| tmux(args), &mut || {
-                started(None);
                 turn.take(); // started: the next agent may start while this one settles
                 wait(AGENT_START, cancelled)
             })
@@ -3435,15 +3414,10 @@ fn reach_agent(
                 &mut |args| crate::rex::run(args, cancelled),
                 &crate::rex::ours,
                 &mut || {
-                    started(Some(agent_name));
                     turn.take(); // started: the next agent may start while this one settles
                     wait(AGENT_START, cancelled)
                 },
             )
-            .inspect_err(|_| {
-                let its = |s: &Started| s.rex.as_deref() == Some(agent_name);
-                held(|job, held| held.retain(|s| s.job != job || !its(s))); // it ended at once
-            })
             .map(|(place, started)| Reached::Rex(place, started))
         }
         crate::mappings::Host::Herdr if crate::herdr::core() => {
@@ -3453,7 +3427,8 @@ fn reach_agent(
                 config.agent_directory(agent)?.as_deref(),
                 &startup_env(&config),
                 &mut |args| crate::herdr::run(args, cancelled),
-                &mut |args| crate::herdr::window_does(args, cancelled),
+                &mut crate::herdr::window_does,
+                cancelled,
                 &mut || {
                     turn.take(); // started: the next agent may start while this one settles
                     wait(AGENT_START, cancelled)
@@ -3497,8 +3472,10 @@ fn start_project(name: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
             Ok(String::from_utf8_lossy(&data).trim().to_string())
         },
         &mut |agent| {
-            reach_agent(agent, crate::mappings::Ability::Start, cancelled)
-                .map(|reached| ensure_report(agent, &reached))
+            reach_agent(agent, crate::mappings::Ability::Start, cancelled).map(|reached| {
+                reached.remember_popup(agent);
+                ensure_report(agent, &reached)
+            })
         },
         cancelled,
     )
@@ -3943,12 +3920,13 @@ fn deliver_prompt(
     let reached = reach_agent(agent_name, to, cancelled)?;
     // v9 ticket 158: from here, not from the press: an agent started for it reports its start.
     let at = std::time::SystemTime::now();
-    let went = deliver_to(reached, path, text, agent_name, enter, cancelled)?;
+    let went = deliver_to(&reached, path, text, agent_name, enter, cancelled)?;
+    reached.remember_popup(agent_name);
     DELIVERED.with_borrow_mut(|to| to.push((agent_name.to_owned(), at)));
     Ok(went)
 }
 fn deliver_to(
-    reached: Reached,
+    reached: &Reached,
     path: Option<&Path>,
     text: &[u8],
     agent_name: &str,
@@ -3962,7 +3940,7 @@ fn deliver_to(
             if cancelled() {
                 return Err("prompt cancelled".into());
             }
-            let went = orca_send(&handle, &text, enter, |args| {
+            let went = orca_send(handle, &text, enter, |args| {
                 let orca = crate::program(&orca_program()?);
                 let limit = DISPATCH_LIMIT + TURN_START;
                 dispatch_bytes(orca, args, &cancelled, 65536, limit)
@@ -3975,7 +3953,7 @@ fn deliver_to(
                 return Err("dictation is unavailable on herdr".into());
             }
             let text = hosted_text(std::str::from_utf8(text)?, true)?;
-            herdr_prompt(&name, &text, |args| command("herdr", args, &cancelled))?;
+            herdr_prompt(name, &text, |args| command("herdr", args, &cancelled))?;
             return Ok(format!("sent to {agent_name} in herdr"));
         }
         Reached::HerdrCore(at, _) => {
@@ -3983,7 +3961,7 @@ fn deliver_to(
             if cancelled() {
                 return Err("prompt cancelled".into());
             }
-            crate::herdr::send(&at, &text, &mut |args| crate::herdr::run(args, cancelled))
+            crate::herdr::send(at, &text, &mut |args| crate::herdr::run(args, cancelled))
                 .map_err(|e| format!("send in herdr: {e}"))?;
             return Ok(format!("sent to {agent_name} in herdr"));
         }
@@ -3992,7 +3970,7 @@ fn deliver_to(
             if cancelled() {
                 return Err("prompt cancelled".into());
             }
-            crate::rex::send(&place, &text, enter, &mut |args| {
+            crate::rex::send(place, &text, enter, &mut |args| {
                 crate::rex::run(args, cancelled)
             })
             .map_err(|e| format!("send in Rex: {e}"))?;
@@ -4012,7 +3990,7 @@ fn deliver_to(
             if cancelled() {
                 return Err("prompt cancelled".into());
             }
-            let went = crate::t3::prompt(agent_name, &folder, &launch, &text, &mut |args| {
+            let went = crate::t3::prompt(agent_name, folder, launch, &text, &mut |args| {
                 crate::t3::run(args, crate::t3::LIMIT, cancelled)
             })?;
             return Ok(format!("sent to {agent_name} in T3 Code · {went}"));
@@ -4036,7 +4014,7 @@ fn deliver_to(
     );
     let sent = prompt_into_window(
         file_arg.unwrap_or("-"),
-        &window,
+        window,
         id.as_deref(),
         enter,
         cancelled,
@@ -4191,6 +4169,7 @@ struct ActionNotice {
     /// The job's epoch: one from before a cancel is not shown.
     epoch: u64,
     action: Action,
+    showing: bool,
     ok: bool,
     text: String,
     /// The job's id when it was `submit_own`'s.
@@ -4212,8 +4191,8 @@ pub struct Dispatcher {
     /// Sequences queued or running; a re-press of the same sequence is ignored.
     sequences: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     epoch: Arc<AtomicU64>,
-    /// v9 ticket 135: the first epoch whose dictated text isn't cancelled (`cancel_but_dictated`).
-    dictated: Arc<AtomicU64>,
+    /// The first epoch whose addressed work survives an explicit cancel.
+    addressed: Arc<AtomicU64>,
     /// v7.9 ticket 298: bumped to drop the jobs still queued, not the running one.
     queued: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
@@ -4236,77 +4215,61 @@ type Runner =
     Arc<dyn Fn(&Action, Option<&Path>, &dyn Fn() -> bool, bool) -> Result<String> + Send + Sync>;
 /// Shows the started agents: whether one is in tmux, those in Rex, and whether to stop.
 type Show = Arc<dyn Fn((bool, &[String]), &dyn Fn() -> bool) -> Result<()> + Send + Sync>;
-struct Queued {
-    /// It runs on an agent's lane.
-    lane: bool,
-    /// It has run, or never will; only its result is still to be told.
-    ran: bool,
-}
 /// What each worker (the shared one, and each agent's) needs to run its jobs.
 #[derive(Clone)]
 struct Worker {
     run: Runner,
     notices: mpsc::Sender<ActionNotice>,
     ends: mpsc::Sender<Ended>,
-    /// Jobs queued or running, by place.
+    /// Jobs queued or running, by place. True for jobs on an agent lane.
     order: Arc<(
-        std::sync::Mutex<std::collections::BTreeMap<u64, Queued>>,
+        std::sync::Mutex<std::collections::BTreeMap<u64, bool>>,
         std::sync::Condvar,
     )>,
     held: Held,
     show: Show,
     sequences: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     epoch: Arc<AtomicU64>,
-    dictated: Arc<AtomicU64>,
+    addressed: Arc<AtomicU64>,
     queued: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     busy: Arc<AtomicUsize>,
     flow: Arc<std::sync::Mutex<Option<u64>>>,
 }
 impl Worker {
-    /// Whether a cancel since `epoch` ended the `action` queued then.
+    /// Whether a transition cancelled this action. Focus changes cannot retarget a named prompt.
     fn overtook(&self, action: &Action, epoch: u64) -> bool {
-        self.past(matches!(action, Action::DictatedPrompt { .. }), epoch)
-    }
-    fn past(&self, dictated: bool, epoch: u64) -> bool {
-        match dictated {
-            true => epoch < self.dictated.load(Ordering::Acquire),
-            false => epoch != self.epoch.load(Ordering::Acquire),
+        match action {
+            action if addressed(action) => epoch < self.addressed.load(Ordering::Acquire),
+            _ => epoch != self.epoch.load(Ordering::Acquire),
         }
     }
-    /// v9 ticket 185: shows the agents that jobs started, once the last job queued or running has
-    /// run: a new terminal's focus can be a transition, which cancels every other job. What a
-    /// cancel overtook since stays closed.
-    /// ponytail: a long job (a Flow repair) holds every terminal back; tell apart the jobs a
-    /// cancel would hurt if that matters.
-    fn show_started(&self, place: u64) -> Result<()> {
-        {
-            let mut jobs = (self.order.0.lock()).unwrap_or_else(|e| e.into_inner());
-            if let Some(job) = jobs.get_mut(&place) {
-                job.ran = true;
-            }
-            if jobs.values().any(|job| !job.ran) {
-                return Ok(());
-            }
+    fn show_started(
+        &self,
+        place: u64,
+        cancelled: &dyn Fn() -> bool,
+        stopped: &dyn Fn() -> bool,
+    ) -> Option<Result<()>> {
+        let pending = self
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extract_if(.., |s| s.job == place)
+            .collect::<Vec<_>>();
+        if pending.is_empty() || cancelled() {
+            return None;
         }
-        let held = std::mem::take(&mut *self.held.lock().unwrap_or_else(|e| e.into_inner()));
-        let over = |s: &Started| self.past(s.job.dictated, s.job.epoch);
-        let held = held.into_iter().filter(|s| !over(s)).collect::<Vec<_>>();
-        if held.is_empty() {
-            return Ok(());
-        }
-        let mut rex = held
+        let mut rex = pending
             .iter()
             .filter_map(|s| s.rex.clone())
             .collect::<Vec<_>>();
         rex.sort();
-        rex.dedup(); // started again since it ended
-        let tmux = held.iter().any(|s| s.rex.is_none());
-        let stop = || self.stop.load(Ordering::Acquire) || held.iter().any(over);
-        self.busy.fetch_add(1, Ordering::AcqRel);
-        let shown = crate::catching(|| (self.show)((tmux, &rex), &stop));
-        self.busy.fetch_sub(1, Ordering::AcqRel);
-        shown.unwrap_or_else(|_| Err("an internal error".into()))
+        rex.dedup();
+        let tmux = pending.iter().any(|s| s.rex.is_none());
+        Some(
+            crate::catching(|| (self.show)((tmux, &rex), stopped))
+                .unwrap_or_else(|_| Err("an internal error".into())),
+        )
     }
     /// Waits until every job queued before `job` that it must follow has finished: all of
     /// them for a shared job, the shared ones for an agent's (other agents' run beside it).
@@ -4319,7 +4282,7 @@ impl Worker {
         let mut jobs = jobs.lock().unwrap();
         while jobs
             .range(..job.place)
-            .any(|(_, earlier)| !lane || !earlier.lane)
+            .any(|(_, earlier_lane)| !lane || !earlier_lane)
         {
             if cancelled() {
                 return false;
@@ -4354,12 +4317,12 @@ impl Worker {
                 // Dropped (ticket 298) or cancelled while waiting its turn: it never runs.
                 let dropped = || cancelled() || w.queued.load(Ordering::Acquire) != job.queued;
                 DELIVERED.take();
-                let id = JobId {
-                    place: job.place,
-                    epoch: job.epoch,
-                    dictated: matches!(job.action, Action::DictatedPrompt { .. }),
+                STARTED.set((job.place, w.held.clone()));
+                let popup_cancelled = || {
+                    w.stop.load(Ordering::Acquire)
+                        || job.epoch < w.addressed.load(Ordering::Acquire)
                 };
-                STARTED.set((id, w.held.clone()));
+                let mut showing = false;
                 let mut began = None;
                 let result = if dropped() || !w.wait_turn(&job, lane, &dropped) {
                     None
@@ -4384,10 +4347,12 @@ impl Worker {
                     if job.action.flow() {
                         *w.flow.lock().unwrap() = None; // before `busy`: not busy, not refused
                     }
+                    let shown = w.show_started(job.place, &cancelled, &popup_cancelled);
+                    showing = shown.is_some();
+                    let result = with_shown(result, shown.unwrap_or(Ok(())));
                     w.busy.fetch_sub(1, Ordering::AcqRel);
                     Some(result)
                 };
-                let result = with_shown(result, w.show_started(job.place));
                 let _ = w.ends.send(Ended {
                     job: job.place,
                     delivered: DELIVERED.take(),
@@ -4397,7 +4362,12 @@ impl Worker {
                     w.sequences.lock().unwrap().remove(key);
                 }
                 // Ticket 327: an own job a cancel overtook still says whether it succeeded.
-                let overtaken = cancelled(); // read once: a cancel between two reads lost both
+                // The open itself can move focus, after the action has already returned.
+                let overtaken = if showing {
+                    popup_cancelled()
+                } else {
+                    cancelled()
+                };
                 let ended = match result {
                     result if overtaken && job.own.is_some() => {
                         Some((matches!(result, Some(Ok(_))), String::new()))
@@ -4412,6 +4382,7 @@ impl Worker {
                     let _ = w.notices.send(ActionNotice {
                         epoch: job.epoch,
                         action: job.action,
+                        showing,
                         ok,
                         text,
                         own: job.own,
@@ -4444,6 +4415,27 @@ fn lane(action: &Action) -> Option<&str> {
         _ => None,
     }
 }
+/// A sequence may finish across a focus change only when none of its steps use the desktop.
+fn addressed(action: &Action) -> bool {
+    match action {
+        Action::Prompt {
+            target: Target::Agent(_),
+            ..
+        }
+        | Action::PromptOwn {
+            target: Target::Agent(_),
+            ..
+        }
+        | Action::DictatedPrompt { .. } => true,
+        Action::Sequence(steps) => steps.iter().all(|step| match step {
+            Step::Agent(_) | Step::Wait(_) => true,
+            Step::Do(action) => addressed(action),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
 impl Default for Dispatcher {
     fn default() -> Self {
         Self::new()
@@ -4492,7 +4484,7 @@ impl Dispatcher {
             show: Arc::new(show),
             sequences: Arc::default(),
             epoch: epoch.clone(),
-            dictated: Arc::default(),
+            addressed: Arc::default(),
             queued: Arc::default(),
             stop: Arc::default(),
             busy: Arc::default(),
@@ -4507,7 +4499,7 @@ impl Dispatcher {
             taps: None,
             sequences: work.sequences.clone(),
             epoch,
-            dictated: work.dictated.clone(),
+            addressed: work.addressed.clone(),
             queued: work.queued.clone(),
             stop: work.stop.clone(),
             busy: work.busy.clone(),
@@ -4547,8 +4539,8 @@ impl Dispatcher {
                 &mut tmux_status,
                 attach,
                 &|argv| match argv == ATTACH {
-                    true => open_terminal_once(),
-                    false => open_terminal_running(argv),
+                    true => open_terminal_unless(cancelled),
+                    false => crate::system::desktop::open_terminal_running_unless(argv, cancelled),
                 },
             )
         });
@@ -4636,9 +4628,7 @@ impl Dispatcher {
         };
         let (jobs, _) = &*self.work.order;
         let lane = on_lane.is_some();
-        jobs.lock()
-            .unwrap()
-            .insert(place, Queued { lane, ran: false });
+        jobs.lock().unwrap().insert(place, lane);
         requests
             .try_send(Job {
                 confirmed_flow_repair,
@@ -4688,7 +4678,12 @@ impl Dispatcher {
     /// A finished action: it, whether it succeeded, its text, and its id if it was `own`.
     pub fn notice(&self) -> Option<(Action, bool, String, Option<u64>)> {
         while let Ok(done) = self.notices.try_recv() {
-            if !self.work.overtook(&done.action, done.epoch) {
+            let overtaken = if done.showing {
+                done.epoch < self.addressed.load(Ordering::Acquire)
+            } else {
+                self.work.overtook(&done.action, done.epoch)
+            };
+            if !overtaken {
                 return Some((done.action, done.ok, done.text, done.own));
             }
             if let Some(id) = done.own {
@@ -4702,11 +4697,11 @@ impl Dispatcher {
         std::mem::take(&mut self.late.lock().unwrap())
     }
     pub fn cancel(&self) {
-        self.cancel_but_dictated();
-        (self.dictated).store(self.epoch.load(Ordering::Acquire), Ordering::Release);
+        let epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.addressed.store(epoch, Ordering::Release);
     }
-    /// v9 ticket 135: every action but the text a dictation sends, which types no key.
-    pub fn cancel_but_dictated(&self) {
+    /// The foreground changed. The agent a named prompt targets is independent of focus.
+    pub fn cancel_for_focus(&self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
     }
     /// v7.9 ticket 298: drop the jobs not yet started; the running one finishes and reports.
@@ -4759,7 +4754,10 @@ fn perform(
             let mut project = None;
             run_sequence(steps, cancelled, |step| match step {
                 Step::Agent(name) => reach_agent(name, crate::mappings::Ability::Send, cancelled)
-                    .map(|reached| ensured.push(ensure_report(name, &reached))),
+                    .map(|reached| {
+                        reached.remember_popup(name);
+                        ensured.push(ensure_report(name, &reached));
+                    }),
                 Step::Wait(ms) => wait(Duration::from_millis(u64::from(*ms)), cancelled),
                 Step::Keys(keys) => tap(keys
                     .iter()
@@ -8785,7 +8783,7 @@ mod ensure_tests {
     /// v9 ticket 185: the same switch for Rex, where each agent has a terminal of its own.
     #[test]
     fn a_started_agent_pops_up_only_when_the_switch_is_on() {
-        // `stop`: a pause as the last of them is looked up. What opened, sorted.
+        // `stop`: pause during Rex attach preparation. What opened, sorted.
         let shown = |on: bool, started: (bool, &[String]), clients: &str, stop: bool| {
             let config = crate::mappings::Config {
                 tmux_popup: on,
@@ -8798,10 +8796,6 @@ mod ensure_tests {
                 Ok((true, clients.to_owned()))
             };
             let mut attach = |name: &str| {
-                assert!(
-                    opened.lock().unwrap().is_empty(),
-                    "{name} not looked up yet"
-                );
                 paused.set(stop);
                 match name {
                     "gone" => Err("ended".into()),
@@ -8841,82 +8835,131 @@ mod ensure_tests {
         let some = strings(&["gone", "tee"]);
         let (opened, said) = shown(true, (false, &some), "", false);
         assert_eq!((&*opened, &*said.unwrap_err()), ("zrex tee", "gone: ended"));
-        // A pause, a quit or a release stops all of them.
-        assert_eq!(shown(true, (true, &two), "", true), (String::new(), Ok(())));
-        // A failure is in the result of the job they were shown after.
-        let failed = || Err("no terminal".into());
-        let said = with_shown(Some(Ok("sent to codex".into())), failed());
+        // Pause during preparation prevents that open and every later one.
+        assert_eq!(shown(true, (true, &two), "", true), (vibe.into(), Ok(())));
         assert_eq!(
-            said.unwrap().unwrap(),
-            "sent to codex; not shown: no terminal"
+            shown(true, (false, &two), "", true),
+            (String::new(), Ok(()))
         );
-        let said = with_shown(None, failed()); // that one never ran
-        assert_eq!(
-            said.unwrap().unwrap_err().to_string(),
-            "not shown: no terminal"
-        );
-        assert!(with_shown(None, Ok(())).is_none());
+        let said = with_shown(Ok("sent to codex".into()), Err("no terminal".into()));
+        assert_eq!(said.unwrap(), "sent to codex; not shown: no terminal");
     }
 
-    /// v9 ticket 185: a new terminal's focus can cancel every job, so none opens while another job
-    /// runs or waits its turn; then they all do.
     #[test]
-    fn started_agents_pop_up_once_no_job_is_left_to_cancel() {
+    fn a_popup_belongs_to_its_prompt_even_while_another_job_runs() {
+        let (opened, opens) = mpsc::channel();
+        let (began, other_began) = mpsc::channel();
+        let other_began = std::sync::Mutex::new(other_began);
+        let wait = Arc::new(AtomicBool::new(true));
+        let other_waits = wait.clone();
+        let epoch = Arc::new(AtomicU64::new(0));
+        let focus = epoch.clone();
+        let dispatcher = Dispatcher::build(
+            epoch,
+            move |action, _, cancelled, _| {
+                let agent = action.agents()[0];
+                if agent == "other" {
+                    began.send(()).unwrap();
+                    while other_waits.load(Ordering::Acquire) {
+                        if cancelled() {
+                            return Err("other prompt cancelled".into());
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                } else {
+                    other_began
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2))?;
+                    started(Some(agent));
+                }
+                Ok(format!("sent to {agent}"))
+            },
+            move |(_, agents), _| {
+                focus.fetch_add(1, Ordering::AcqRel);
+                opened.send(agents.to_vec()).unwrap();
+                Err("missing terminal".into())
+            },
+        );
+        let prompt = |name: &str| Action::Prompt {
+            target: Target::Agent(name.into()),
+            file: "p".into(),
+            enter: true,
+        };
+        dispatcher.submit(prompt("first"), None).unwrap();
+        dispatcher.submit(prompt("other"), None).unwrap();
+        let popup = opens.recv_timeout(Duration::from_secs(2));
+        wait.store(false, Ordering::Release);
+        assert_eq!(popup.unwrap(), ["first"]);
+        let until = Instant::now() + Duration::from_secs(2);
+        let mut notices = Vec::new();
+        while notices.len() < 2 && Instant::now() < until {
+            notices.extend(dispatcher.notice());
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(notices.iter().any(|(action, ok, said, _)| {
+            *action == prompt("first")
+                && *ok
+                && said == "sent to first; not shown: missing terminal"
+        }));
+        assert!(notices.iter().any(|(action, ok, said, _)| {
+            *action == prompt("other") && *ok && said == "sent to other"
+        }));
+    }
+
+    #[test]
+    fn popup_focus_keeps_named_sequences_but_pause_stops_the_next_popup() {
         let prompt = |agent: &str| Action::Prompt {
             file: "p".into(),
             target: Target::Agent(agent.into()),
             enter: true,
         };
-        // On one worker, one after the other.
-        let turn = |agent: &str| {
-            let start = Step::Agent(agent.into());
-            Action::Sequence(vec![start, Step::Do(prompt(agent))])
+        let sequence = |agent: &str| {
+            Action::Sequence(vec![Step::Agent(agent.into()), Step::Do(prompt(agent))])
         };
-        // `stop`: a pause while the second still starts.
-        let run = |jobs: [Action; 2], tmux: bool, stop: bool| {
+        for pause in [false, true] {
             let epoch = Arc::new(AtomicU64::new(0));
             let focus = epoch.clone();
-            let (log, logs) = mpsc::channel();
-            let opens = log.clone();
-            let run = move |action: &Action, _: Option<&Path>, cancelled: &dyn Fn() -> bool, _| {
-                let agent = action.agents()[0];
-                started((!tmux).then_some(agent));
-                let long = if agent == "tee" { 20 } else { 200 };
-                wait(Duration::from_millis(long), cancelled)?;
-                log.send(format!("prompt {agent}")).unwrap();
-                Ok("sent".into())
-            };
-            let show = move |(tmux, rex): (bool, &[String]), _: &dyn Fn() -> bool| {
-                let what = if tmux {
-                    "vibe".into()
-                } else {
-                    rex.join(" and ")
-                };
-                opens.send(format!("opens {what}")).unwrap();
-                focus.fetch_add(1, Ordering::AcqRel);
-                Ok(())
-            };
-            let dispatcher = Dispatcher::build(epoch, run, show);
-            for job in jobs {
-                dispatcher.submit(job, None).unwrap();
-            }
-            let mut said = vec![logs.recv().unwrap()];
-            if stop {
+            let (opened, opens) = mpsc::channel();
+            let (go, proceed) = mpsc::channel();
+            let proceed = std::sync::Mutex::new(proceed);
+            let dispatcher = Dispatcher::build(
+                epoch,
+                |action, _, _, _| {
+                    started(Some(action.agents()[0]));
+                    Ok("sent".into())
+                },
+                move |(_, agents), _| {
+                    focus.fetch_add(1, Ordering::AcqRel);
+                    opened.send(agents[0].clone()).unwrap();
+                    if agents[0] == "first" {
+                        proceed
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(2))?;
+                    }
+                    Ok(())
+                },
+            );
+            dispatcher.submit(sequence("first"), None).unwrap();
+            dispatcher.submit(sequence("second"), None).unwrap();
+            let first = opens.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(first, "first");
+            assert!(dispatcher.busy());
+            if pause {
                 dispatcher.cancel();
             }
+            go.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
             while !dispatcher.work.order.0.lock().unwrap().is_empty() {
-                thread::sleep(Duration::from_millis(2));
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
             }
-            said.extend(logs.try_iter());
-            said.join(", ")
-        };
-        let lanes = || [prompt("tee"), prompt("bee")];
-        let both = "prompt tee, prompt bee, opens bee and tee";
-        assert_eq!(run(lanes(), false, false), both);
-        assert_eq!(run([turn("tee"), turn("bee")], false, false), both);
-        let vibe = "prompt tee, prompt bee, opens vibe";
-        assert_eq!(run(lanes(), true, false), vibe);
-        assert_eq!(run(lanes(), false, true), "prompt tee");
+            assert_eq!(
+                opens.try_iter().collect::<Vec<_>>(),
+                if pause { vec![] } else { vec!["second"] }
+            );
+        }
     }
 
     /// v9 ticket 185: a prompt that starts its Rex agent, through a stand-in `rex` that keeps
@@ -8973,7 +9016,8 @@ mod ensure_tests {
             let log = root.join("rex.log");
             let _ = fs::remove_file(&log);
             let epoch = Arc::new(AtomicU64::new(0));
-            let (pause, there) = (epoch.clone(), root.clone());
+            let paused = Arc::new(AtomicBool::new(false));
+            let (pause, there) = (paused.clone(), root.clone());
             let opens = move |log: &Path| {
                 let was = fs::read_to_string(log).unwrap_or_default();
                 Ok(fs::write(log, was + "opened\n")?)
@@ -8986,7 +9030,7 @@ mod ensure_tests {
                     crate::rex::go_to_by("tee", &|| false, &mut |_| presses(&pressed))?;
                 }
                 if cancel {
-                    pause.fetch_add(1, Ordering::AcqRel);
+                    pause.store(true, Ordering::Release);
                 }
                 said
             };
@@ -8994,20 +9038,14 @@ mod ensure_tests {
             let show = move |started: (bool, &[String]), cancelled: &dyn Fn() -> bool| {
                 let _stand_in = crate::StandIn::set(&there);
                 let config = crate::mappings::read_config(&path)?;
-                let attach = &mut |name: &str| crate::rex::attach_to(&config, name, cancelled);
+                let stop = || paused.load(Ordering::Acquire) || cancelled();
+                let attach = &mut |name: &str| crate::rex::attach_to(&config, name, &stop);
                 // It finished before its terminal came.
                 crate::status::write("tee", crate::status::AgentState::Finished).unwrap();
-                pop_up(
-                    &config,
-                    started,
-                    cancelled,
-                    &mut tmux_status,
-                    attach,
-                    &|argv| {
-                        assert_eq!(argv[1..4], ["-S", "local", "attach"]);
-                        opens(&shows)
-                    },
-                )
+                pop_up(&config, started, &stop, &mut tmux_status, attach, &|argv| {
+                    assert_eq!(argv[1..4], ["-S", "local", "attach"]);
+                    opens(&shows)
+                })
             };
             let dispatcher = Dispatcher::build(epoch, run, show);
             dispatcher.submit(action.clone(), None).unwrap();
@@ -9055,10 +9093,10 @@ mod ensure_tests {
         ends();
         let runs = root.join("runs");
         started(Some("tee"));
-        STARTED.with_borrow_mut(|(job, _)| job.place = 1);
+        STARTED.with_borrow_mut(|(job, _)| *job = 1);
         perform(&start, None, &|| runs.exists(), &|_| Ok(())).unwrap_err();
         let left = held(|_, held| std::mem::take(held));
-        assert_eq!(left.iter().map(|s| s.job.place).collect::<Vec<_>>(), [0]);
+        assert_eq!(left.iter().map(|s| s.job).collect::<Vec<_>>(), [0]);
         // Without zrex the agent has its prompt all the same.
         ends();
         fs::remove_file(&zrex).unwrap();

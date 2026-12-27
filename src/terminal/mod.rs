@@ -4971,7 +4971,7 @@ impl Terminal {
         self.release_all(ModeCause::MenuButtons)?;
         if self.layer != 1 {
             self.layer_key = None;
-            self.set_layer(1)?;
+            self.apply_layer(1)?;
         }
         Ok(())
     }
@@ -5219,7 +5219,7 @@ impl Terminal {
         }
         // A lock pins its profile whatever is focused; otherwise only a focus change moves.
         if config.lock.is_some() || changed {
-            self.set_profile(config.choice(focused.as_deref()))?;
+            self.change_profile(config.choice(focused.as_deref()), true)?;
         }
         Ok(())
     }
@@ -5455,19 +5455,6 @@ impl Terminal {
             Ok(()) => Ok(format!("; single use: {moved}")),
             Err(error) => Err(format!("{moved}, but {error}").into()),
         }
-    }
-    fn set_profile(&mut self, profile: Option<String>) -> Result<()> {
-        if self.profile == profile {
-            return Ok(());
-        }
-        self.unjournaled(|ui| {
-            ui.release(true)?;
-            ui.profile = profile;
-            ui.take_saved_mappings()
-        })?;
-        self.error.clear(); // v7 ticket 103: a switch replaces an old error
-        self.notice = format!("Profile: {}", self.profile.as_deref().unwrap_or("Default"));
-        Ok(())
     }
     fn open_gamepad(&mut self) {
         match crate::gamepad::Pad::open() {
@@ -6414,6 +6401,9 @@ impl Terminal {
         // v7.9 ticket 298: letting go of LB right after a layer-2 press cancelled the paste
         // it fired, and its single-use prompt was never used up. Held keys still go.
         self.release(false)?;
+        self.apply_layer(layer)
+    }
+    fn apply_layer(&mut self, layer: u8) -> Result<()> {
         self.answer = None; // v7.9 ticket 36: a layer change leaves answer mode
         self.layer = layer;
         self.reload_keyboard_for_layer()?;
