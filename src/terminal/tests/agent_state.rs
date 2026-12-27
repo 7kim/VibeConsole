@@ -748,3 +748,169 @@ fn an_agent_working_in_t3_code_shows_one_row() {
     t3::forget("t3-row-a").unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A stopped agent shows none of its last session's numbers, in the table and the gallery; they
+/// come back once it runs. One whose state is unknown may be running, so it keeps them.
+#[test]
+fn a_stopped_agent_shows_no_numbers_until_it_runs_again() {
+    let (dir, mut ui) = with_agents("stopped-numbers", &[("stopped-numbers", Lives::Tmux)]);
+    let state = crate::status::state_dir().unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let last = state.join("last-session-stopped-numbers");
+    std::fs::write(&last, "stopped-numbers-1\tclaude\n").unwrap();
+    claude_line(
+        "stopped-numbers-1",
+        "/home/u/.claude",
+        "Opus 5.6",
+        "0.35",
+        "15",
+        "42",
+    );
+    let shows = |ui: &mut Terminal, numbers: bool| {
+        for cards in [false, true] {
+            ui.pages.agent_cards = cards;
+            let text = live_text(ui).join("\n");
+            let what = format!("{:?} {text}", ui.agents.states);
+            for number in ["15%", "Opus 5.6", "$0.35"] {
+                assert_eq!(text.contains(number), numbers, "{number}: {what}");
+            }
+            assert_eq!(text.contains("Model — · cost —"), !numbers, "{what}");
+            assert!(
+                text.contains("5h 58% left"),
+                "the account's limits stay: {what}"
+            );
+        }
+    };
+    let refresh = |ui: &mut Terminal| {
+        ui.refresh_agent_states();
+        ui.agents.read_contexts();
+    };
+    refresh(&mut ui);
+    assert_eq!(ui.agents.states[0].2, NotRunning);
+    shows(&mut ui, false);
+    assert!(last.exists(), "single-use prompts' notes read it");
+    crate::status::write("stopped-numbers", Thinking).unwrap();
+    refresh(&mut ui);
+    assert_eq!(ui.agents.states[0].2, Thinking);
+    shows(&mut ui, true);
+    for (state, numbers) in [(SessionEnded, false), (StatusUnknown, true)] {
+        ui.agents.states[0].2 = state;
+        shows(&mut ui, numbers);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Codex's own memory job, left in a session file by an older build, is no row and no light;
+/// a project of the user's called "memories" is both.
+#[test]
+fn codexs_memory_job_is_no_row_and_no_light() {
+    let (dir, mut ui) = with_agents("codex-memories", &[]);
+    let hooks = crate::status::TOOLS[1].hooks_file().unwrap();
+    let job = hooks.with_file_name("memories");
+    let own = "/work/codex-memories/memories";
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    config.adopt_lights(vec![(job.to_str().unwrap().into(), 1), (own.into(), 2)]);
+    mappings::save_config(&ui.path, &config).unwrap();
+    hook_session("codex-memories-job", "codex", job.to_str().unwrap(), "");
+    let mine = hook_session("codex-memories-own", "codex", own, "");
+    ui.agents.hear(&config, || None, &mut ui.lights);
+    ui.agents.read(&config, &ui.lights);
+    let lit = (ui.lights.sessions.iter()).map(|(folder, ..)| folder.as_str());
+    assert_eq!(lit.collect::<Vec<_>>(), [own]);
+    let rows = ui.agent_rows().into_iter().map(|row| row.folder.unwrap());
+    assert_eq!(rows.collect::<Vec<_>>(), [own]);
+    std::fs::remove_file(mine).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Agents the user started elsewhere have a pane of their own under Agents, in both views; its
+/// rows are reached with the arrows, and Enter goes to one that can be shown and says of another
+/// how to add it.
+#[test]
+fn other_agents_have_their_own_pane_and_can_be_gone_to() {
+    use vibeconsole_core::session::agents::Elsewhere;
+    let (dir, mut ui, ran, _) = configure_session("other-agents");
+    ui.status_at = Instant::now() + Duration::from_secs(3600);
+    ui.agents.states = vec![("mine".into(), "w1".into(), Idle)];
+    let panes = |ui: &Terminal| {
+        (ui.tab_panes(0, 140, usize::MAX).into_iter())
+            .map(|(title, rows)| {
+                let lines = rows.into_iter().flat_map(|(lines, _)| lines);
+                (title, lines.collect::<Vec<_>>().join("\n"))
+            })
+            .collect::<Vec<_>>()
+    };
+    const OTHERS: &str = "Other agents · not started by VibeConsole";
+    assert!(!panes(&ui).iter().any(|(title, _)| title == OTHERS));
+    let (theirs, unknown) = ("/srv/site", "/srv/plain");
+    ui.lights.sessions = vec![
+        (theirs.into(), Thinking, 0),
+        (unknown.into(), NeedsInput, 0),
+    ];
+    let go = crate::actions::Action::HerdrFocus("@t7".into());
+    let known = Elsewhere {
+        name: Some("claude · herdr".into()),
+        go: Some(go.clone()),
+    };
+    ui.agents.folder_elsewhere = [(theirs.to_owned(), known)].into();
+    for cards in [false, true] {
+        ui.pages.agent_cards = cards;
+        let shown = panes(&ui);
+        let (title, agents) = &shown[1];
+        assert!(title.starts_with("Agents · "), "{title}");
+        assert!(
+            agents.contains("mine") && !agents.contains("plain"),
+            "{agents}"
+        );
+        assert!(!agents.contains("claude · herdr"), "{agents}");
+        let (title, others) = &shown[2];
+        assert_eq!(title, OTHERS);
+        assert!(!others.contains("mine"), "{others}");
+        // The most urgent first, then the herdr one by its program, its folder beside it.
+        let at = |word: &str| {
+            others
+                .find(word)
+                .unwrap_or_else(|| panic!("{word}: {others}"))
+        };
+        assert!(at("plain") < at("claude · herdr"), "{others}");
+        assert!(at("INPUT") < at("WORKING"), "{others}");
+    }
+    ui.pages.agent_cards = false;
+    // From the list's agent: the one nothing is known of, then herdr's.
+    let press = |ui: &mut Terminal, keys: &[Key]| {
+        ui.script = Some(Play {
+            steps: keys.iter().copied().map(Step::Key).collect(),
+            ..Play::default()
+        });
+        ui.at_menu = true;
+        assert_eq!(command_menu(ui).unwrap(), None);
+        ui.script.take().unwrap().screens.join("\n")
+    };
+    use Key::{Character, Down, Enter, Escape};
+    ui.live_start = true;
+    let shown = press(&mut ui, &[Down, Enter, Escape]);
+    assert!(
+        shown.contains("VibeConsole didn't start this one"),
+        "{shown}"
+    );
+    assert!(shown.contains("3 Agents › Add agent"), "{shown}");
+    assert!(ran.try_recv().is_err(), "nothing is offered or run");
+    ui.live_start = true;
+    let shown = press(&mut ui, &[Down, Down, Enter, Enter, Escape]);
+    assert!(shown.contains("Go to it"), "{shown}");
+    assert_eq!(ran.recv_timeout(Duration::from_secs(2)).unwrap(), go);
+    // Focus lists the one that asks, and Enter works there too.
+    ui.notice.clear();
+    let shown = press(&mut ui, &[Character(b'z'), Enter, Escape, Escape]);
+    assert!(
+        shown.contains("Focus · the agents that need you"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("VibeConsole didn't start this one"),
+        "{shown}"
+    );
+    // Its word can't be saved on a control: the terminal is gone tomorrow.
+    assert!(crate::actions::Action::parse(&go.encode()).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}

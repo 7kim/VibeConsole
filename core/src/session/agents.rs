@@ -5,10 +5,12 @@
 //! report's age.
 
 use super::lights::{Known, Lights};
+use crate::actions::Action;
+use crate::herdr::Theirs;
 use crate::mappings;
 use crate::numbers::{self, Numbers};
 pub use crate::status::Said;
-use crate::status::{AgentState, Report, Source, newest};
+use crate::status::{AgentState, OrcaSession, Report, Session, Source, newest};
 use crate::system::clock::local;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -60,6 +62,8 @@ pub struct Agents {
     pub folder_ids: BTreeMap<String, Vec<(String, &'static str)>>,
     /// v9 ticket 152: who said each folder row's state, when that can be told.
     pub folder_said: BTreeMap<String, Said>,
+    /// Each folder row's agents, by where they run.
+    pub folder_elsewhere: BTreeMap<String, Elsewhere>,
     /// v9 ticket 152: each live Orca agent's hook session as [`Self::settle`] found it, for that
     /// refresh's numbers only.
     pub hook_ids: BTreeMap<String, Option<String>>,
@@ -76,6 +80,94 @@ pub struct Agents {
     pub closing: BTreeMap<String, Closing>,
     /// Being closed now, not yet answered.
     pub closing_now: BTreeSet<String>,
+}
+/// What a folder row's agents, none started by VibeConsole, are called when herdr tells
+/// (`claude · herdr`), and what shows the one when there is only one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Elsewhere {
+    pub name: Option<String>,
+    pub go: Option<Action>,
+}
+/// A hook session, and the first process of its terminal.
+type Hook = (Session, Option<u32>);
+/// `source`: a folder's row.
+/// A hook and herdr or Orca telling of one terminal are one agent; whatever can't be told apart
+/// counts as another, so Go to never shows the wrong one.
+fn elsewhere(
+    hooks: &[Hook],
+    herdr: Vec<Theirs>,
+    orca: Vec<OrcaSession>,
+    limit: Duration,
+    source: impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, Elsewhere> {
+    let mut found = BTreeMap::<String, Vec<Elsewhere>>::new();
+    let mut add = |folders: &[String], one: Elsewhere| {
+        let rows = folders.iter().filter_map(|folder| source(folder));
+        for row in rows.collect::<BTreeSet<_>>() {
+            found.entry(row).or_default().push(one.clone());
+        }
+    };
+    let in_herdr = |theirs: &Theirs| Elsewhere {
+        name: (theirs.app.as_deref()).map(|app| app.strip_suffix("-code").unwrap_or(app).into()),
+        go: (theirs.at.as_ref()).map(|at| Action::HerdrFocus(format!("@{at}"))),
+    };
+    let in_orca = |live: &OrcaSession| Elsewhere {
+        name: None,
+        go: Some(Action::OrcaJump {
+            agent: live.kind.clone(),
+            folder: live.workspace.clone(),
+            pane: Some(live.pane.clone()),
+        }),
+    };
+    // Every hook of one terminal is its one agent's.
+    let mut rest = hooks.iter().collect::<Vec<_>>();
+    let mut own = |is: &dyn Fn(&Hook) -> bool| {
+        let (own, others) = std::mem::take(&mut rest).into_iter().partition(|h| is(h));
+        rest = others;
+        let own: Vec<&Hook> = own;
+        own.into_iter()
+            .map(|(hook, _)| hook.clone())
+            .collect::<Vec<_>>()
+    };
+    for theirs in &herdr {
+        let hooks = own(&|(_, leader)| leader.is_some() && *leader == theirs.leader);
+        let mut folders = hooks.iter().map(|h| h.cwd.clone()).collect::<Vec<_>>();
+        folders.push(theirs.said.session.cwd.clone());
+        if crate::status::at_work(hooks, Some(theirs.said.clone()), limit) {
+            add(&folders, in_herdr(theirs));
+        }
+    }
+    for live in &orca {
+        let hooks = own(&|(hook, _)| hook.pane.as_ref() == Some(&live.pane));
+        let mut folders = hooks.iter().map(|h| h.cwd.clone()).collect::<Vec<_>>();
+        folders.push(live.workspace.clone());
+        let said = crate::status::orca_outside(vec![live.clone()]).pop();
+        // One that says nothing certain counts too.
+        let unsure = hooks.is_empty() && said.is_none() && live.state != AgentState::Idle;
+        if unsure || crate::status::at_work(hooks, said, limit) {
+            add(&folders, in_orca(live));
+        }
+    }
+    for (hook, _) in rest.iter().filter(|(h, _)| h.state != AgentState::Idle) {
+        add(std::slice::from_ref(&hook.cwd), Elsewhere::default());
+    }
+    (found.into_iter())
+        .map(|(row, all)| {
+            let names =
+                (all.iter().map(|one| one.name.as_deref())).collect::<Option<BTreeSet<_>>>();
+            let name = names.map(|names| {
+                format!(
+                    "{} · herdr",
+                    names.into_iter().collect::<Vec<_>>().join("+")
+                )
+            });
+            let go = match &all[..] {
+                [one] => one.go.clone(),
+                _ => None,
+            };
+            (row, Elsewhere { name, go })
+        })
+        .collect()
 }
 /// Where a "close when finished" is.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,6 +202,7 @@ impl Default for Agents {
             codex_sessions: None,
             folder_ids: BTreeMap::new(),
             folder_said: BTreeMap::new(),
+            folder_elsewhere: BTreeMap::new(),
             hook_ids: BTreeMap::new(),
             codex: Vec::new(),
             ask_processes: false,
@@ -200,9 +293,26 @@ impl Agents {
         for pane in sessions.iter().filter_map(|s| s.pane.as_ref()) {
             listed.remove(pane);
         }
+        self.folder_elsewhere.clear();
         if lit {
             let mut live = live.unwrap_or_default();
             live.retain(|s| !listed.contains(&s.pane));
+            let herdr = crate::status::in_herdr();
+            let leader = |hook: &Session| {
+                let dir = crate::status::state_dir().ok()?;
+                let pid = crate::status::session_pid_in(&dir, &hook.id)?;
+                crate::system::process::terminal_leader(pid)
+            };
+            let hooks = (sessions.iter())
+                .map(|hook| {
+                    (
+                        hook.clone(),
+                        (!herdr.is_empty()).then(|| leader(hook)).flatten(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let row = |cwd: &str| crate::status::source_of(cwd, &folders, other);
+            self.folder_elsewhere = elsewhere(&hooks, herdr, live.clone(), self.stale_after, row);
             sessions = crate::status::with_outside(sessions, live, self.stale_after);
         }
         let (light_sessions, light_kinds) = if config.status_lights {
@@ -445,10 +555,14 @@ impl Agents {
                     host: Some(host),
                     wait: waiting(name, state).or(self.report_ages.get(name).copied()),
                     hour: hour(name),
-                    context: numbers_seen(name),
+                    // Nothing runs: they are its last session's.
+                    context: numbers_seen(name).filter(|_| {
+                        !matches!(state, AgentState::NotRunning | AgentState::SessionEnded)
+                    }),
                     in_state: in_state(name, state),
                     said: self.said.get(name).cloned(),
                     closes: self.closing.contains_key(name),
+                    go: None,
                 }
             })
             .chain(lights.sessions.iter().map(|(source, state, _)| {
@@ -457,7 +571,14 @@ impl Agents {
                 let key = folder_name(source).to_owned();
                 // v7.9 ticket 47: the program that reported it, when the hook said; its
                 // project (or folder) shows beside it, so the row reads "codex · project".
-                let name = (lights.kinds.get(source).cloned()).unwrap_or_else(|| key.clone());
+                let elsewhere = self
+                    .folder_elsewhere
+                    .get(source)
+                    .cloned()
+                    .unwrap_or_default();
+                let name = (elsewhere.name)
+                    .or_else(|| lights.kinds.get(source).cloned())
+                    .unwrap_or_else(|| key.clone());
                 AgentRow {
                     project: project(&folder),
                     window: String::new(),
@@ -471,6 +592,7 @@ impl Agents {
                     in_state: in_state(&key, *state),
                     said: self.said.get(source).cloned(),
                     closes: false,
+                    go: elsewhere.go,
                     name,
                 }
             }))
@@ -880,6 +1002,8 @@ pub struct AgentRow {
     pub said: Option<Said>,
     /// v9 ticket 24: it is closed once it has finished.
     pub closes: bool,
+    /// Shows one VibeConsole didn't start, where it runs.
+    pub go: Option<Action>,
 }
 impl AgentRow {
     /// `agent` before anything is known of it.
@@ -898,6 +1022,7 @@ impl AgentRow {
             in_state: None,
             said: None,
             closes: false,
+            go: None,
         }
     }
 }
@@ -1296,6 +1421,137 @@ pub fn clock(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go to is offered for the one agent a folder row stands for, never for one of several: a
+    /// hook and herdr or Orca telling of one terminal are one.
+    #[test]
+    fn a_folder_rows_only_agent_can_be_gone_to() {
+        let hook = |pane: Option<&str>, leader| {
+            let session = Session {
+                state: AgentState::Thinking,
+                cwd: "/w/app".into(),
+                kind: "claude",
+                pane: pane.map(Into::into),
+                id: "1".into(),
+                said: Source::Hook.into(),
+            };
+            (session, leader)
+        };
+        let says = |state, at| Report {
+            state,
+            reason: None,
+            at,
+            timed: true,
+            from: Source::Herdr,
+        };
+        let herdr = |at: &str, leader, app: &str| Theirs {
+            at: Some(at.into()),
+            leader: Some(leader),
+            app: Some(app.into()),
+            said: crate::status::Outside {
+                session: Session {
+                    kind: "",
+                    id: String::new(),
+                    ..hook(None, None).0
+                },
+                reports: vec![says(AgentState::Thinking, SystemTime::now())],
+            },
+        };
+        let orca = || OrcaSession {
+            kind: "claude".into(),
+            workspace: "/w/app".into(),
+            project: "app".into(),
+            pane: "tab:leaf".into(),
+            state: AgentState::Thinking,
+            id: None,
+            title: None,
+            updated: None,
+            signal: None,
+        };
+        let row = |hooks: &[(Session, Option<u32>)], theirs: Vec<Theirs>, live| {
+            let source = |cwd: &str| Some(cwd.to_owned());
+            let mut found = elsewhere(hooks, theirs, live, Duration::from_secs(3600), source);
+            let row = found.remove("/w/app").unwrap_or_default();
+            assert!(found.is_empty(), "{found:?}");
+            (row.name, row.go.map(|go| go.encode()))
+        };
+        let name = |name: &str| Some(name.to_owned());
+        let (t7, t8) = (
+            || herdr("t7", 70, "claude-code"),
+            || herdr("t8", 80, "codex"),
+        );
+        let to_t7 = || (name("claude · herdr"), name("herdr-focus:@t7"));
+        assert_eq!(row(&[], vec![t7()], vec![]), to_t7());
+        assert_eq!(row(&[hook(None, Some(70))], vec![t7()], vec![]), to_t7());
+        // Another terminal's hook, or two in herdr.
+        assert_eq!(
+            row(&[hook(None, Some(1))], vec![t7()], vec![]),
+            (None, None)
+        );
+        assert_eq!(row(&[hook(None, None)], vec![t7()], vec![]), (None, None));
+        assert_eq!(
+            row(&[], vec![t7(), t8()], vec![]),
+            (name("claude+codex · herdr"), None)
+        );
+        // One at rest beside it isn't in the row.
+        let mut rests = t8();
+        rests.said.session.state = AgentState::Idle;
+        assert_eq!(row(&[], vec![t7(), rests], vec![]), to_t7());
+        // Orca's by its pane; a hook that names none may be another's.
+        let to_orca = || (None, name("orca-jump:claude:/w/app"));
+        assert_eq!(row(&[], vec![], vec![orca()]), to_orca());
+        let own = [hook(Some("tab:leaf"), None)];
+        assert_eq!(row(&own, vec![], vec![orca()]), to_orca());
+        assert_eq!(row(&[hook(None, None)], vec![], vec![orca()]), (None, None));
+        // Its newest word counts, as in the row: its own signal says more than Orca's idle.
+        let signals = |state, signal| {
+            let mut live = orca();
+            (live.state, live.updated) = (state, Some(1_000));
+            live.signal = Some(Report {
+                state: signal,
+                reason: None,
+                at: SystemTime::now(),
+                timed: true,
+                from: Source::Signal,
+            });
+            live
+        };
+        let asks = || signals(AgentState::Idle, AgentState::NeedsInput);
+        assert_eq!(row(&[], vec![], vec![asks()]), to_orca());
+        assert_eq!(row(&[], vec![t7()], vec![asks()]), (None, None));
+        let rests = signals(AgentState::Thinking, AgentState::Idle);
+        assert_eq!(row(&[], vec![t7()], vec![rests]), to_t7());
+        // Two hook sessions in one terminal are its one agent's.
+        let twice = [hook(None, Some(70)), hook(None, Some(70))];
+        assert_eq!(row(&twice, vec![t7()], vec![]), to_t7());
+        let twice = [own[0].clone(), own[0].clone()];
+        assert_eq!(row(&twice, vec![], vec![orca()]), to_orca());
+        // A hook's old word doesn't count once its app says it rests.
+        let dir = crate::status::state_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("session-elsewhere-old"), "thinking\t/w/app\t1\n").unwrap();
+        let said = |pane, leader| {
+            let (mut session, leader) = hook(pane, leader);
+            session.id = "elsewhere-old".into();
+            [(session, leader)]
+        };
+        let now = SystemTime::now() + Duration::from_millis(50);
+        let mut rests = t8();
+        rests.said.session.state = AgentState::Idle;
+        rests.said.reports = vec![says(AgentState::Idle, now)];
+        assert_eq!(
+            row(&said(None, Some(80)), vec![t7(), rests], vec![]),
+            to_t7()
+        );
+        let mut rests = signals(AgentState::Thinking, AgentState::Idle);
+        rests.signal.as_mut().unwrap().at = now;
+        assert_eq!(
+            row(&said(Some("tab:leaf"), None), vec![t7()], vec![rests]),
+            to_t7()
+        );
+        // Nothing says where a hook alone runs.
+        assert_eq!(row(&[hook(None, Some(1))], vec![], vec![]), (None, None));
+    }
 
     /// v9 ticket 22: a finished agent the user went to never lights up again by itself.
     #[test]

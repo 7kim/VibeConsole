@@ -133,7 +133,8 @@ impl Terminal {
     fn agent_menu(&mut self, row: &AgentRow, own: Rows) -> Result<Option<AgentDo>> {
         let name = &row.name;
         let Some(host) = row.host else {
-            return self.go_to_agent(row).map(|()| None); // says why it can't
+            self.other_agent(row)?;
+            return Ok(None);
         };
         let marked = self.agents.closing.contains_key(name);
         let send = match host.cannot(Ability::Send) {
@@ -221,6 +222,22 @@ impl Terminal {
             own => return Ok(Some(own)),
         }
         Ok(None)
+    }
+    /// One VibeConsole didn't start: only gone to, and only where that is sure to show it.
+    fn other_agent(&mut self, row: &AgentRow) -> Result<()> {
+        const NOT_OURS: &str = "VibeConsole didn't start this one";
+        let Some(go) = &row.go else {
+            self.notice = format!(
+                "{NOT_OURS}: open it where it runs. To start and prompt agents from here: 3 Agents › Add agent"
+            );
+            return Ok(());
+        };
+        let title = format!("{} · {}\n{NOT_OURS}", row.name, row.state.label());
+        if question(self, &title, &strings(&["Go to it", "Back"]))? == Some(0) {
+            self.actions.submit(go.clone(), None)?;
+            self.notice = format!("Opening {}.", row.name);
+        }
+        Ok(())
     }
     fn send_saved_prompt(&mut self, name: &str) -> Result<()> {
         let files = prompt_files(&crate::actions::prompts_dir_for(&self.path)?)?;

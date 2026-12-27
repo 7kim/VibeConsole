@@ -120,6 +120,10 @@ pub(crate) fn run(
 fn json(stage: &str, text: &str) -> Result<Value> {
     serde_json::from_str(text).map_err(|e| format!("{stage}: not JSON: {e}").into())
 }
+/// T3's words for a thread it no longer has (the second from the real t3, 27 Dec 2026).
+fn deleted(error: &str) -> bool {
+    error.contains("is no longer available") || error.contains("The thread was not found.")
+}
 /// Sends `text` to the agent's thread, or starts it with `text` in `folder` when it has none, or
 /// has one started with another folder or model, or T3 no longer has it. Returns what T3 said
 /// became of it.
@@ -144,7 +148,7 @@ pub fn prompt(
                     _ => "turn start not confirmed",
                 });
             }
-            Err(e) if e.to_string().contains("is no longer available") => gone = true,
+            Err(e) if deleted(&e.to_string()) => gone = true,
             Err(e) => return Err(format!("T3 Code thread send: {e}").into()),
         }
     }
@@ -257,10 +261,22 @@ fn app_link(link: &str) -> Option<String> {
 fn show(id: &str, messages: &str) -> Vec<String> {
     strings(&["thread", "show", "--json", "--messages", messages, "--", id])
 }
+const GONE: &str = "T3 Code no longer has its thread; its next prompt starts a new one";
+fn shown(
+    id: &str,
+    messages: &str,
+    run: &mut dyn FnMut(&[String]) -> Result<String>,
+) -> Result<Thread> {
+    let said = run(&show(id, messages)).map_err(|e| match deleted(&e.to_string()) {
+        true => GONE.into(),
+        false => e,
+    })?;
+    thread(&said)
+}
 /// The agent's last reply, asked now. None: it hasn't replied to the last prompt.
 pub fn read(agent: &str) -> Result<Option<String>> {
     let id = saved_thread(agent).ok_or(NO_THREAD)?;
-    Ok(thread(&run(&show(&id, "1"), SHOW_LIMIT, &|| false)?)?.reply)
+    Ok(shown(&id, "1", &mut |args| run(args, SHOW_LIMIT, &|| false))?.reply)
 }
 /// Asked now: whether its thread waits on a question or a permission.
 pub fn asks(agent: &str) -> bool {
@@ -279,7 +295,7 @@ const NO_THREAD: &str = "no T3 Code thread yet; its first prompt starts one";
 /// What T3 Code last said of an agent's thread.
 #[derive(Clone, Debug)]
 pub enum Seen {
-    /// It has no thread, or T3 Code isn't running.
+    /// It has no thread any more or yet, or T3 Code isn't running.
     NotRunning,
     /// T3 Code couldn't be asked.
     Unknown,
@@ -312,11 +328,14 @@ pub fn seen(agent: &str) -> Option<Seen> {
     {
         let agent = agent.to_owned();
         std::thread::spawn(move || {
-            let seen = match run(&show(&id, "0"), SHOW_LIMIT, &|| false)
-                .and_then(|text| thread(&text))
-            {
+            let seen = match shown(&id, "0", &mut |args| run(args, SHOW_LIMIT, &|| false)) {
                 Ok(thread) => Seen::Thread(Box::new(thread)),
-                Err(e) if e.to_string().contains("No running T3 Code server") => Seen::NotRunning,
+                Err(e)
+                    if e.to_string().contains("No running T3 Code server")
+                        || e.to_string() == GONE =>
+                {
+                    Seen::NotRunning
+                }
                 Err(_) => Seen::Unknown,
             };
             // A prompt may have started another thread meanwhile.
@@ -332,9 +351,8 @@ pub fn seen(agent: &str) -> Option<Seen> {
 /// worker: it waits for `t3` and `gio`.
 pub(crate) fn go_to(agent: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
     let id = saved_thread(agent).ok_or(NO_THREAD)?;
-    let shown = run(&show(&id, "0"), SHOW_LIMIT, cancelled)?;
-    let link =
-        (thread(&shown)?.link).ok_or("T3 Code gave no link to its thread; update T3 Code")?;
+    let shown = shown(&id, "0", &mut |args| run(args, SHOW_LIMIT, cancelled))?;
+    let link = (shown.link).ok_or("T3 Code gave no link to its thread; update T3 Code")?;
     crate::system::desktop::open_link(&link, &cancelled)
         .map_err(|e| format!("open T3 Code: {e}"))?;
     // Never claimed as seen: T3 Code doesn't say what it shows.
@@ -445,6 +463,21 @@ mod tests {
                 .unwrap()
                 .contains("no longer has")
         );
+        // The other words the real t3 has for it (27 Dec 2026).
+        let deleted = "t3: exit status: 1: The thread was not found. Thread ids belong to one \
+            environment: for a thread on a linked one, find it with `t3_environment_links` and \
+            pass its `environmentId` to a tool that takes one.";
+        assert!(
+            send("/w", "codex/m", "deleted", Err(deleted.into()))
+                .unwrap()
+                .contains("no longer has")
+        );
+        // Not the thread: nothing is started.
+        let other = Err("t3: exit status: 1: The project was not found.".into());
+        assert!(send("/w", "codex/m", "kept", other).is_err());
+        // Its state and Go to are asked the same way, and say so without T3's own words.
+        let ask = shown("mcp:gone", "0", &mut |_| Err(deleted.into())).unwrap_err();
+        assert_eq!(ask.to_string(), GONE);
         let id = saved_thread(agent).unwrap();
         let words = calls.iter().map(|c| c.join(" ")).collect::<Vec<_>>();
         assert_eq!(
@@ -457,6 +490,9 @@ mod tests {
                 "thread start --json --provider codex --model m -- /w other".into(),
                 format!("thread send --json -- {id} gone"),
                 "thread start --json --provider codex --model m -- /w gone".into(),
+                format!("thread send --json -- {id} deleted"),
+                "thread start --json --provider codex --model m -- /w deleted".into(),
+                format!("thread send --json -- {id} kept"),
             ]
         );
         assert_eq!(calls[0].len(), 6, "the prompt is one argument");
