@@ -450,8 +450,8 @@ impl Layout {
     pub fn strokes(&self, secret: &Secret, caps: bool) -> Result<Vec<(bool, Key)>> {
         (secret.0.chars())
             .map(|c| {
-                (self.keys.iter().find(|(k, _, _)| *k == c))
-.map(|&(_, shift, code)| (shift != (caps && c.is_alphabetic()), code))
+                let &(_, shift, code) = self.keys.iter().find(|(k, _, _)| *k == c)?;
+                Some((shift != (caps && c.is_alphabetic()), code))
             })
             .collect::<Option<Vec<_>>>()
             .filter(|strokes| !strokes.is_empty())

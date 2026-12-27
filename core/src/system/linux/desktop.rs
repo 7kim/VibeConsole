@@ -42,6 +42,8 @@ pub const LAYOUT: [&str; 4] = [
     "org.gnome.desktop.input-sources",
     "sources",
 ];
+/// What GNOME is asked for the keyboard's options, such as what Caps Lock does.
+pub const XKB_OPTIONS: [&str; 4] = [LAYOUT[0], LAYOUT[1], LAYOUT[2], "xkb-options"];
 /// What a missing program VibeConsole needs is called as a Fedora package.
 pub const PACKAGES: [(&str, &str); 5] = [
     ("gio", "glib2"),

@@ -32691,6 +32691,8 @@ pub(super) struct Play {
     pub(super) app: Option<&'static str>,
     pub(super) locked: Option<bool>,
     pub(super) layout: Option<&'static str>,
+    /// The keyboard's xkb options, as GNOME prints them.
+    pub(super) options: Option<&'static str>,
     /// v9 ticket 47: the lock watcher starts; the test feeds its `gdbus monitor` lines
     /// through `lock_lines` (dropping it ends the watcher). Off: it never starts.
     pub(super) lock_watch: bool,
@@ -35271,6 +35273,7 @@ fn password_session(name: &str) -> (PathBuf, Terminal, crate::gamepad::Clock) {
         app: Some(ALLOWED),
         locked: Some(false),
         layout: Some("us"),
+        options: Some("@as []"),
         ..Play::default()
     });
     (dir, ui, clock)

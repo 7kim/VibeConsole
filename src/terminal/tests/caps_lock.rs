@@ -126,6 +126,33 @@ fn an_unknown_caps_lock_types_nothing_and_says_why() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// With these options Shift does something else while Caps Lock is on, so swapping it would
+/// send the wrong case. Caps Lock off: typed, as ever.
+#[test]
+fn an_option_that_changes_shift_types_nothing_until_caps_lock_is_off() {
+    let (dir, mut ui, _clock) = password_session("caps-option");
+    ui.script.as_mut().unwrap().options = Some("['shift:breaks_caps']");
+    lights(&mut ui, &dir, &[true]);
+    let before = recorded(&ui);
+    enter_pin(&mut ui);
+    until_notice(&mut ui, "turn Caps Lock off and press again");
+    assert_eq!(recorded(&ui), before);
+    // Options GNOME didn't give.
+    ui.script.as_mut().unwrap().options = None;
+    press_login(&mut ui);
+    until_notice(&mut ui, "options couldn't be read");
+    assert_eq!(recorded(&ui), before);
+    ui.script.as_mut().unwrap().options = Some("['shift:breaks_caps']");
+    lights(&mut ui, &dir, &[false]);
+    press_login(&mut ui);
+    until_notice(&mut ui, "Saved password login: typed");
+    assert!(
+        typed_text(&ui, before) == format!("{TEST_PASSWORD}\n"),
+        "the wrong text arrived"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A computer with no Caps Lock light keeps its passwords, with a word about it.
 #[test]
 fn without_a_caps_lock_light_it_is_typed_as_before_with_a_notice() {

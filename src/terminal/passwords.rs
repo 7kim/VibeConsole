@@ -175,7 +175,7 @@ fn beside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Recei
     });
     answer
 }
-pub(super) use vibeconsole_core::system::desktop::LAYOUT;
+pub(super) use vibeconsole_core::system::desktop::{LAYOUT, XKB_OPTIONS};
 pub(super) use vibeconsole_core::system::lock::SCREEN_LOCK;
 pub(super) fn screen_lock_answer(reply: Result<String>) -> Result<bool> {
     match reply?.trim() {
@@ -361,22 +361,24 @@ impl Terminal {
     }
     /// Whether Caps Lock is on; None: no keyboard has a light that shows it. An error: they
     /// have one and it doesn't tell, so a password could arrive in the wrong case.
-    fn caps_lock(&self) -> Result<Option<bool>> {
+    fn caps_lock(&self, options: Option<&str>) -> Result<Option<bool>> {
         // ponytail: for all keyboards, also when one VibeConsole didn't light still shows it.
         if self.lights.caps_lit {
             return Err("keyboard output: Caps Lock's light was a status light in this run, so it may not show whether Caps Lock is on; choose another keyboard light in 3 Agents › Status lights, then restart VibeConsole".into());
         }
-        vibeconsole_core::system::lights::caps_lock(&self.passwords.leds)
+        vibeconsole_core::system::lights::caps_lock(&self.passwords.leds, options)
     }
-    /// The layout that types `secret`: checked before anything is let go or typed.
-    fn password_layout(&mut self, secret: &Secret) -> Result<Layout> {
+    /// The layout that types `secret` and the keyboard's options (None: unread): checked before
+    /// anything is let go or typed.
+    fn password_layout(&mut self, secret: &Secret) -> Result<(Layout, Option<String>)> {
         let layout = layout(self)?;
         layout.strokes(secret, false)?;
-        self.caps_lock()?;
+        let options = Host::run(self, &XKB_OPTIONS).ok();
+        self.caps_lock(options.as_deref())?;
         if self.modes.suspended() || !self.modes.wanted_run() || self.output.is_none() {
             return Err("keyboard output: paused".into());
         }
-        Ok(layout)
+        Ok((layout, options))
     }
     /// The keyboard failed: output pauses, as after any other output failure.
     fn password_output_failed(&mut self, says: &str, error: &dyn std::fmt::Display) {
@@ -390,8 +392,8 @@ impl Terminal {
         self.password_says(&format!("{says}: {error}"));
     }
     fn password_type(&mut self, name: &str, secret: &Secret, enter: bool) {
-        let layout = match self.password_layout(secret) {
-            Ok(layout) => layout,
+        let (layout, options) = match self.password_layout(secret) {
+            Ok(keyboard) => keyboard,
             Err(error) => return self.password_refused(name, &error),
         };
         // Held keys would change what is typed. A layer change keeps `release(false)` so a
@@ -412,7 +414,7 @@ impl Terminal {
         if let Err(error) = self.password_window(name) {
             return self.password_refused(name, &error);
         }
-        let caps = self.caps_lock();
+        let caps = self.caps_lock(options.as_deref());
         let strokes = caps.and_then(|caps| Ok((caps, layout.strokes(secret, caps == Some(true))?)));
         let (caps, mut strokes) = match strokes {
             Ok(strokes) => strokes,

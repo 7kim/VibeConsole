@@ -9526,6 +9526,9 @@ impl Host for Terminal {
                 ["gsettings", "get", _, "sources"] if play.layout.is_some() => {
                     return Ok(format!("[('xkb', '{}')]", play.layout.unwrap_or_default()));
                 }
+                ["gsettings", "get", _, "xkb-options"] if play.options.is_some() => {
+                    return Ok(play.options.unwrap_or_default().into());
+                }
                 _ => {}
             }
             if args.contains(&"org.vibeconsole.Windows.ActivateTitle") {
