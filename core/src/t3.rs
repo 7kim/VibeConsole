@@ -297,10 +297,18 @@ const NO_THREAD: &str = "no T3 Code thread yet; its first prompt starts one";
 
 /// v9 ticket 183: settles the agent's saved thread once its turn is over, with `t3 thread
 /// settle`: it leaves T3 Code's active list, stays saved and shows as idle, and the agent's next
-/// prompt goes to that same thread and brings it back. Nothing is closed or deleted. Err: why
-/// it wasn't settled; then nothing was done.
-pub fn settle(agent: &str) -> Result<String> {
-    settle_with(agent, &mut |args| run(args, LIMIT, &|| false))
+/// prompt goes to that same thread and brings it back. Nothing is closed or deleted. On a
+/// worker: up to three `t3` calls. Err: why it wasn't settled; then nothing was done. A re-read
+/// that fails after `thread settle` still succeeded is Ok: the settle ran, and T3 didn't say
+/// the new state.
+pub fn settle(agent: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
+    settle_with(agent, &mut |args| {
+        let limit = match args.get(1).map(String::as_str) {
+            Some("show") => SHOW_LIMIT,
+            _ => LIMIT,
+        };
+        run(args, limit, cancelled)
+    })
 }
 /// [`settle`], with each `t3` call made by `run`.
 pub fn settle_with(
@@ -333,19 +341,31 @@ pub fn settle_with(
             format!("T3 Code thread settle: {e}")
         }
     })?;
-    let after = shown(&id, "0", run)?;
-    let state = after.report.state;
-    lock().insert(
-        agent.into(),
-        (Instant::now(), Some(Seen::Thread(Box::new(after)))),
-    );
-    Ok(match state {
-        AgentState::Idle => format!("Settled {agent}'s thread; its next prompt brings it back."),
-        state => format!(
-            "Asked T3 Code to settle {agent}'s thread; it shows it as {}",
-            state.label()
-        ),
-    })
+    match shown(&id, "0", run) {
+        Ok(after) => {
+            let state = after.report.state;
+            lock().insert(
+                agent.into(),
+                (Instant::now(), Some(Seen::Thread(Box::new(after)))),
+            );
+            Ok(match state {
+                AgentState::Idle => {
+                    format!("Settled {agent}'s thread; its next prompt brings it back.")
+                }
+                state => format!(
+                    "Asked T3 Code to settle {agent}'s thread; it shows it as {}",
+                    state.label()
+                ),
+            })
+        }
+        Err(why) => {
+            // The settle already ran. Drop the old finished cache so the row doesn't keep it.
+            lock().insert(agent.into(), (Instant::now(), Some(Seen::Unknown)));
+            Ok(format!(
+                "Asked T3 Code to settle {agent}'s thread; T3 Code didn't say its new state: {why}"
+            ))
+        }
+    }
 }
 /// An older `t3` that has no `thread settle` (its words, whatever its version says).
 fn lacks_settle(error: &str) -> bool {
@@ -585,6 +605,37 @@ mod tests {
             error.to_string(),
             "it has no T3 Code thread yet; its first prompt starts one"
         );
+    }
+
+    /// After `thread settle` ran, a failed re-read is not a failed settle: T3 was asked, and
+    /// the row is unknown until the next poll.
+    #[test]
+    fn a_settle_whose_re_read_fails_still_counts_as_asked() {
+        let agent = "t3-settle-reread";
+        forget(agent).unwrap();
+        prompt(agent, "/w", "t3", "first", &mut |_| Ok(recorded("start"))).unwrap();
+        let mut shows = 0;
+        let said = settle_with(agent, &mut |args| match args[1].as_str() {
+            "settle" => Ok(String::new()),
+            _ => {
+                shows += 1;
+                match shows {
+                    1 => Ok(recorded("done")),
+                    _ => Err("t3: timed out".into()),
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            said,
+            "Asked T3 Code to settle t3-settle-reread's thread; T3 Code didn't say its new state: t3: timed out"
+        );
+        assert_eq!(shows, 2);
+        match seen(agent) {
+            Some(Seen::Unknown) => {}
+            other => panic!("{other:?}"),
+        }
+        forget(agent).unwrap();
     }
 
     #[test]

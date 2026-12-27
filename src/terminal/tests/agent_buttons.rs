@@ -341,7 +341,7 @@ fn a_close_that_a_transition_dropped_is_said() {
 #[test]
 fn a_t3_agent_says_why_it_cannot_be_closed() {
     let (dir, mut ui, ran) = agents("buttons-t3", &[("bt-t3", Lives::T3)], Ok("Closed"));
-    let screens = on_live(&mut ui, keys(&[Up, Enter]));
+    let screens = on_live(&mut ui, pick_row(3));
     let why = "Close now (unavailable: archive its thread in T3 Code)";
     assert!(screens.contains(why), "{screens}");
     no_job(&ran);
@@ -375,15 +375,182 @@ fn a_t3_agent_settles_its_thread_only_once_its_turn_is_over() {
         );
         no_job(&ran);
     }
-    // Its turn is over, but it has no thread yet: nothing to settle, and nothing is run.
-    ui.agents.states[0].2 = Idle;
-    on_live(&mut ui, pick_row(4));
-    assert!(ui.notice.contains("no T3 Code thread yet"), "{}", ui.notice);
-    no_job(&ran);
     std::fs::remove_dir_all(dir).unwrap();
     let (dir, mut ui, _ran) = agents("buttons-no-settle", &[("bt-tmux", Lives::Tmux)], Ok("ok"));
     let screens = on_live(&mut ui, keys(&[Escape]));
     assert!(!screens.contains("Settle its thread"), "{screens}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Recorded T3 Code thread JSON, as `core`'s tests use it.
+fn t3_recorded(part: &str) -> String {
+    let all: serde_json::Value =
+        serde_json::from_str(include_str!("../../../testdata/t3-threads.json")).unwrap();
+    all[part].to_string()
+}
+/// A T3 Code agent whose worker runs `t3::settle_with` through `run`, as the real worker does.
+fn settling(
+    name: &str,
+    agent: &str,
+    run: impl FnMut(&[String]) -> std::result::Result<String, String> + Send + 'static,
+) -> (PathBuf, Terminal, Ran) {
+    let (dir, mut ui) = with_agents(name, &[(agent, Lives::T3)]);
+    let (sent, ran) = std::sync::mpsc::channel();
+    let run = std::sync::Mutex::new(run);
+    ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
+        sent.send(action.clone()).unwrap();
+        match action {
+            Action::SettleAgent { agent } => {
+                vibeconsole_core::t3::settle_with(agent, &mut |args| {
+                    (run.lock().unwrap_or_else(|e| e.into_inner()))(args).map_err(Into::into)
+                })
+            }
+            _ => Ok("Closed".into()),
+        }
+    });
+    ui.refresh_agent_states();
+    (dir, ui, ran)
+}
+/// The worker's settle result, once it is no longer "Settling …".
+fn settle_answered(ui: &mut Terminal) {
+    let until = Instant::now() + SOON;
+    while Instant::now() < until {
+        ui.take_results();
+        if !ui.notice.starts_with("Settling ") || !ui.error.is_empty() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A finished T3 Code thread with a saved id is settled on the worker: one `t3 thread settle`
+/// for that id, the notice says so, and a missing thread or a failed `t3` is the worker's error.
+#[test]
+fn a_finished_t3_thread_is_settled_from_its_menu() {
+    let agent = "bt-settle-done";
+    vibeconsole_core::t3::forget(agent).unwrap();
+    let (dir, mut ui, ran) = settling("buttons-settle-done", agent, {
+        let mut done = false;
+        let settled = {
+            let mut value: serde_json::Value = serde_json::from_str(&t3_recorded("done")).unwrap();
+            value["thread"]["settled"] = true.into();
+            value.to_string()
+        };
+        move |args| match args[1].as_str() {
+            "settle" => {
+                done = true;
+                Ok(String::new())
+            }
+            _ if done => Ok(settled.clone()),
+            _ => Ok(t3_recorded("done")),
+        }
+    });
+    let folder = dir.to_str().unwrap();
+    vibeconsole_core::t3::prompt(agent, folder, "t3", "first", &mut |_| {
+        Ok(t3_recorded("start"))
+    })
+    .unwrap();
+    vibeconsole_core::t3::answered(agent, Some(vibeconsole_core::t3::Seen::Unknown));
+    let id = vibeconsole_core::t3::saved_thread(agent).unwrap();
+    ui.agents.states[0].2 = Finished;
+    on_live(&mut ui, pick_row(4));
+    assert_eq!(
+        ran.recv_timeout(SOON).unwrap(),
+        Action::SettleAgent {
+            agent: agent.into()
+        }
+    );
+    settle_answered(&mut ui);
+    assert_eq!(
+        ui.notice,
+        format!("Settled {agent}'s thread; its next prompt brings it back.")
+    );
+    assert!(ui.error.is_empty(), "{}", ui.error);
+    assert_eq!(
+        vibeconsole_core::t3::saved_thread(agent).as_deref(),
+        Some(id.as_str())
+    );
+    vibeconsole_core::t3::forget(agent).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+
+    // Its turn is over, but it has no thread yet: the worker says so, and nothing is settled.
+    let agent = "bt-settle-none";
+    vibeconsole_core::t3::forget(agent).unwrap();
+    let (dir, mut ui, ran) = settling("buttons-settle-none", agent, |_| {
+        panic!("nothing is asked of t3")
+    });
+    ui.agents.states[0].2 = Idle;
+    on_live(&mut ui, pick_row(4));
+    assert_eq!(
+        ran.recv_timeout(SOON).unwrap(),
+        Action::SettleAgent {
+            agent: agent.into()
+        }
+    );
+    settle_answered(&mut ui);
+    assert!(
+        ui.error.contains("no T3 Code thread yet"),
+        "notice={} error={}",
+        ui.notice,
+        ui.error
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+
+    // `t3` fails on the first show: the worker's error, and the thread is left unsettled.
+    let agent = "bt-settle-fail";
+    vibeconsole_core::t3::forget(agent).unwrap();
+    let (dir, mut ui, ran) = settling(
+        "buttons-settle-fail",
+        agent,
+        |_| Err("t3: timed out".into()),
+    );
+    let folder = dir.to_str().unwrap();
+    vibeconsole_core::t3::prompt(agent, folder, "t3", "first", &mut |_| {
+        Ok(t3_recorded("start"))
+    })
+    .unwrap();
+    vibeconsole_core::t3::answered(agent, Some(vibeconsole_core::t3::Seen::Unknown));
+    ui.agents.states[0].2 = Finished;
+    on_live(&mut ui, pick_row(4));
+    ran.recv_timeout(SOON).unwrap();
+    settle_answered(&mut ui);
+    assert!(ui.error.contains("t3: timed out"), "{}", ui.error);
+    vibeconsole_core::t3::forget(agent).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+
+    // Settle ran, then the re-read failed: asked, not failed.
+    let agent = "bt-settle-reread";
+    vibeconsole_core::t3::forget(agent).unwrap();
+    let (dir, mut ui, ran) = settling("buttons-settle-reread", agent, {
+        let mut shows = 0;
+        move |args| match args[1].as_str() {
+            "settle" => Ok(String::new()),
+            _ => {
+                shows += 1;
+                match shows {
+                    1 => Ok(t3_recorded("done")),
+                    _ => Err("t3: timed out".into()),
+                }
+            }
+        }
+    });
+    let folder = dir.to_str().unwrap();
+    vibeconsole_core::t3::prompt(agent, folder, "t3", "first", &mut |_| {
+        Ok(t3_recorded("start"))
+    })
+    .unwrap();
+    vibeconsole_core::t3::answered(agent, Some(vibeconsole_core::t3::Seen::Unknown));
+    ui.agents.states[0].2 = Finished;
+    on_live(&mut ui, pick_row(4));
+    ran.recv_timeout(SOON).unwrap();
+    settle_answered(&mut ui);
+    assert!(
+        ui.notice.contains("didn't say its new state"),
+        "{}",
+        ui.notice
+    );
+    assert!(ui.error.is_empty(), "{}", ui.error);
+    vibeconsole_core::t3::forget(agent).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
