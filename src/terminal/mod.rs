@@ -11389,7 +11389,7 @@ fn save_with_agent_folders(
 /// it; Err: Orca couldn't be asked.
 fn orca_workspace(ui: &mut impl Ui, folder: &str) -> Result<bool> {
     let program = orca_ui_program()?;
-    let worktree = format!("path:{folder}");
+    let worktree = crate::actions::orca_worktree(folder);
     orca_workspace_answer(ui.run(&orca_workspace_args(&program, &worktree, "--kill-after=1")))
         .ok_or_else(|| ORCA_NO_ANSWER.into())
 }

@@ -51,7 +51,7 @@ pub const NAME_RULE: &str = "project names are letters, digits, -, _ and . (not 
 pub const WORDS: [&str; 2] = ["PROJECT", "PROJECT_DIR"];
 
 /// Folders as text, the last `/` aside.
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 pub(crate) fn validate(projects: &[Project]) -> Result<()> {
@@ -352,7 +352,7 @@ pub fn start(
         }
         // Orca's CLI opens Git workspaces only (`orca worktree activate --help`, 1.4).
         if Path::new(&folder).join(".git").exists() {
-            let worktree = format!("path:{folder}");
+            let worktree = crate::actions::orca_worktree(&folder);
             run(&["worktree", "activate", "--worktree", &worktree, "--json"]).map_err(|e| {
                 match e.to_string().contains("selector_not_found") {
                     true => stage(

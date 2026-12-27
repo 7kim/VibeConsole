@@ -144,7 +144,7 @@ fn check_orca_folders(
     let deadline = Instant::now() + ORCA_CHECK_TIMEOUT;
     let (send, recv) = std::sync::mpsc::channel();
     for folder in folders {
-        let worktree = format!("path:{folder}");
+        let worktree = crate::actions::orca_worktree(folder);
         let probe = probe(&orca_workspace_args(&program, &worktree, "--signal=KILL"));
         let send = send.clone();
         let folder = folder.clone();

@@ -1,4 +1,5 @@
 use crate::Result;
+use crate::projects::same;
 use std::{
     fs,
     io::{self, Read},
@@ -2570,7 +2571,8 @@ fn jump_target(
         return Ok((named.launch.clone(), folder, named.session.clone()));
     }
     let mut here = orca.filter(|a| {
-        a.launch == agent && config.agent_directory(a).ok().flatten().as_deref() == Some(folder)
+        let own = config.agent_directory(a).ok().flatten();
+        a.launch == agent && own.is_some_and(|own| same(&own, folder))
     });
     let session = match (here.next(), here.next()) {
         // One without a folder of its own may have chosen a session in another.
@@ -2597,7 +2599,7 @@ pub fn orca_terminal_handle(
     let terminals = orca_terminals_for_pane(reply, pane)?;
     let mut matches = terminals
         .iter()
-        .filter(|(a, f, _)| a == agent && f == folder);
+        .filter(|(a, f, _)| a == agent && same(f, folder));
     let (_, _, handle) = matches
         .next()
         .ok_or_else(|| format!("Orca: no {agent} terminal in {folder}"))?;
@@ -2632,6 +2634,10 @@ pub fn orca_reply(reply: Result<String>) -> Result<String> {
     }
     reply
 }
+/// How Orca's CLI is told a workspace's folder: as Orca lists it, without a "/" at its end.
+pub fn orca_worktree(folder: &str) -> String {
+    format!("path:{}", folder.trim_end_matches('/'))
+}
 /// v7 ticket 49: the terminal of the Orca agent `kind` (e.g. `claude`) in `folder`; when
 /// there is none, start it as a terminal (`orca agent launch`), let it `settle`, and look
 /// again. Every value is one argument.
@@ -2647,13 +2653,13 @@ fn orca_reach(
             .map_err(|e| format!("Orca terminal list (is Orca running?): {e}"))?;
         Ok(orca_terminals(&list)?
             .into_iter()
-            .find(|(a, f, _)| a == kind && f == folder)
+            .find(|(a, f, _)| a == kind && same(f, folder))
             .map(|(_, _, handle)| handle))
     };
     if let Some(handle) = find(&mut orca)? {
         return Ok(handle);
     }
-    let worktree = format!("path:{folder}");
+    let worktree = orca_worktree(folder);
     orca_reply(orca(&strings(&[
         "agent",
         "launch",
@@ -5811,6 +5817,8 @@ mod tests {
         assert_eq!(calls[1], ["terminal", "switch", "--terminal", "term_2"]);
         let missing = orca_jump("claude", "/other", None, |_| Ok(list.into())).unwrap_err();
         assert_eq!(missing.to_string(), "Orca: no claude terminal in /other");
+        let slash = orca_jump("claude", "/work/app/", None, |_| Ok(list.into()));
+        assert!(slash.is_ok(), "{slash:?}");
         let jump = Action::OrcaJump {
             agent: "claude".into(),
             folder: "/work/app".into(),
@@ -5925,6 +5933,10 @@ mod tests {
             is("claude", app, Some("id-1"))
         );
         assert_eq!(
+            to(&two[..1], "claude", "/work/app/"),
+            is("claude", "/work/app/", Some("id-1"))
+        );
+        assert_eq!(
             to(&two[..1], "claude", "/other"),
             is("claude", "/other", None)
         );
@@ -6008,6 +6020,31 @@ mod tests {
         )
         .unwrap();
         assert!(!launched);
+        // A project folder saved with a "/" at its end is the same folder: found, else started
+        // by the name Orca has for it.
+        let mut asked = Vec::new();
+        let mut slash = |list: &str| {
+            orca_reach(
+                "claude",
+                "/work/app/",
+                |args| {
+                    asked.push(args.join(" "));
+                    Ok(list.into())
+                },
+                || Ok(()),
+            )
+        };
+        assert_eq!(slash(one).unwrap(), "term_9");
+        assert!(slash(none).is_err());
+        let started = asked
+            .iter()
+            .filter(|a| a.starts_with("agent"))
+            .collect::<Vec<_>>();
+        assert_eq!(started.len(), 1, "{asked:?}");
+        assert!(
+            started[0].contains("path:/work/app --surface"),
+            "{started:?}"
+        );
         // Started but not listed yet: say so, never guess a terminal.
         let late = orca_reach("claude", "/work/app", |_| Ok(none.into()), || Ok(())).unwrap_err();
         assert!(late.to_string().contains("press again"), "{late}");
