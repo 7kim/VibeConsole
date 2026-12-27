@@ -3811,9 +3811,11 @@ mod tests {
         );
         // What install writes carries the version and the methods (v7.9 ticket 248: 3, with
         // ActivateTitle; ticket 249: 4, with the FocusChanged signal).
-        // Ticket 333: 5, with CatchKeys.
-        assert!(EXTENSION_FILES[0].1.contains("\"version\": 5"));
+        // Ticket 333: 5, with CatchKeys. Version 6: Apply count, so a focused app's windows
+        // can be counted without restore.
+        assert!(EXTENSION_FILES[0].1.contains("\"version\": 6"));
         assert!(EXTENSION_FILES[1].1.contains("<method name=\"CatchKeys\">"));
+        assert!(EXTENSION_FILES[1].1.contains("action !== 'count'"));
         let never =
             (1..=247).filter(|k| vibeconsole_core::button_devices::unpickable(*k).is_some());
         let never = format!("const NEVER = {:?};", never.collect::<Vec<u16>>());

@@ -6060,6 +6060,7 @@ mod tests {
         let script = format!(
             "case \"$*\" in \
              *Windows.State*) echo \"('{state}',)\";; \
+             *Windows.Apply*count*) echo '(uint32 1,)';; \
              *Windows.Apply*) touch '{r}/restored'; echo '(uint32 1,)';; \
              *Windows.Focused*) if [ -e '{r}/restored' ] || [ '{state}' = focused ]; then \
                if [ -e '{r}/seen' ]; then echo \"('{after2}',)\"; else touch '{r}/seen'; echo \"('{after}',)\"; fi; \
@@ -6132,13 +6133,38 @@ mod tests {
             let (said, taps) = press(&sequence);
             assert_eq!(said.unwrap(), "Sequence finished (2 steps)", "{id}");
             assert_eq!(taps, [vec![], chat_new.clone(), vec![K::KEY_ENTER]], "{id}");
-            // Already in front: restore still runs, so the window count is known.
+            // Already in front: count the windows, restore nothing.
             stand_in_extension(&root, "focused", editor, id, id);
             let (said, taps) = press(&alone);
             assert_eq!(said.unwrap(), "T3 Code: chat.new (Ctrl+N)", "{id}");
             assert_eq!(taps, [vec![], chat_new.clone()], "{id}");
-            assert!(restored(), "{id}");
+            assert!(!restored(), "{id}");
         }
+        // Already in front with two windows: count, restore nothing, send no keys.
+        let _ = fs::remove_dir_all(root.join("applications"));
+        stand_in_entry(&root, "com.t3tools.T3Code.desktop");
+        let r = root.display();
+        fs::write(
+            root.join("bin/gdbus"),
+            format!(
+                "case \"$*\" in \
+                 *Windows.State*) echo \"('focused',)\";; \
+                 *Windows.Apply*count*) echo '(uint32 2,)';; \
+                 *Windows.Apply*) touch '{r}/restored'; echo '(uint32 2,)';; \
+                 *Windows.Focused*) echo \"('com.t3tools.T3Code.desktop',)\";; esac"
+            ),
+        )
+        .unwrap();
+        let _ = fs::remove_file(root.join("restored"));
+        let (said, taps) = press(&alone);
+        assert_eq!(
+            said.unwrap(),
+            "T3 Code wasn't brought to the front (it has 2 windows, so which one is meant can't be told); nothing sent"
+        );
+        assert_eq!(taps, [vec![]]);
+        assert!(!restored());
+        let _ = fs::remove_dir_all(root.join("applications"));
+        stand_in_entry(&root, nightly);
         let gone = "T3 Code wasn't brought to the front (";
         for (state, after, after2, why) in [
             (
