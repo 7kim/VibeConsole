@@ -73,7 +73,8 @@ pub fn word(mapping: &crate::mappings::Mapping) -> String {
         Action::AgentKnob { agent, slash, .. } => format!("/{slash} of {agent}"),
         Action::TellAgent { agent, .. }
         | Action::DictatedPrompt { agent, .. }
-        | Action::CloseAgent { agent, .. } => agent.clone(),
+        | Action::CloseAgent { agent, .. }
+        | Action::SettleAgent { agent } => agent.clone(),
         Action::OrcaJump { agent, .. } => agent.clone(),
         Action::HerdrFocus(name) | Action::RexAttach(name) | Action::TmuxJump(name) => name.clone(),
         action @ (Action::Nothing

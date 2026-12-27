@@ -7484,6 +7484,10 @@ impl Terminal {
             {
                 continue;
             }
+            // v9 ticket 183: the worker cached T3's answer; the row says idle (or unknown) now.
+            if matches!(&action, crate::actions::Action::SettleAgent { .. }) {
+                self.refresh_agent_states();
+            }
             if own && self.answer_shown(&action, ok, &notice) {
                 continue;
             }

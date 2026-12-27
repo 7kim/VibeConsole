@@ -170,9 +170,10 @@ impl Terminal {
             (AgentDo::CloseNow, line("Close now", close)),
         ];
         // v9 ticket 183: a T3 Code agent's thread can be settled once its turn is over.
+        // Finished means its turn is over, so Settle stays available.
         let settle = match row.state {
             state if state.asks() => Some("it is waiting for your answer in T3 Code"),
-            state if state.is_busy() => Some("it is working; settle it once its turn is over"),
+            AgentState::Thinking => Some("it is working; settle it once its turn is over"),
             _ => None,
         };
         let settles =
@@ -228,16 +229,20 @@ impl Terminal {
                 }
                 None => self.notice = format!("{name} not closed."),
             },
-            AgentDo::Settle => {
-                self.notice = match settle {
-                    Some(why) => unavailable("Settle its thread", why),
-                    None => match vibeconsole_core::t3::settle(name) {
-                        Ok(said) => said,
-                        Err(why) => unavailable("Settle its thread", &why.to_string()),
-                    },
-                };
-                self.refresh_agent_states(); // its row says idle now
-            }
+            AgentDo::Settle => match settle {
+                Some(why) => self.notice = unavailable("Settle its thread", why),
+                None => {
+                    self.actions
+                        .submit(
+                            Action::SettleAgent {
+                                agent: name.clone(),
+                            },
+                            None,
+                        )
+                        .map_err(|e| format!("settle {name}'s thread: {e}"))?;
+                    self.notice = format!("Settling {name}'s thread.");
+                }
+            },
             AgentDo::Back => {}
             own => return Ok(Some(own)),
         }
