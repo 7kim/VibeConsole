@@ -97,6 +97,7 @@ const SHIFT_CHANGED: [&str; 5] = [
 /// `options`: `XKB_OPTIONS`' output, None when it couldn't be read. An error, too, when it is
 /// on and Shift can't be trusted to swap a letter's case.
 pub fn caps_lock(leds: &Path, options: Option<&str>) -> Result<Option<bool>> {
+    let options = options.filter(|o| o.contains('[')); // `@as []` when none is set
     let set = |name: &str| options.is_some_and(|o| quoted(o).any(|o| o == name));
     if set("grp_led:caps") {
         return Ok(None); // the light shows the layout, not the lock
