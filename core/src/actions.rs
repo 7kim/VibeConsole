@@ -6132,12 +6132,12 @@ mod tests {
             let (said, taps) = press(&sequence);
             assert_eq!(said.unwrap(), "Sequence finished (2 steps)", "{id}");
             assert_eq!(taps, [vec![], chat_new.clone(), vec![K::KEY_ENTER]], "{id}");
-            // Already in front: nothing restored.
+            // Already in front: restore still runs, so the window count is known.
             stand_in_extension(&root, "focused", editor, id, id);
             let (said, taps) = press(&alone);
             assert_eq!(said.unwrap(), "T3 Code: chat.new (Ctrl+N)", "{id}");
             assert_eq!(taps, [vec![], chat_new.clone()], "{id}");
-            assert!(!restored(), "{id}");
+            assert!(restored(), "{id}");
         }
         let gone = "T3 Code wasn't brought to the front (";
         for (state, after, after2, why) in [
