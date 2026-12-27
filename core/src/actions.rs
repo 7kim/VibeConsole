@@ -2086,6 +2086,25 @@ fn not_in_front(app: &str, focused: Result<Option<String>>) -> Result<Option<Str
     let front = focused?.is_some_and(|id| agent_app_id(&id) == Some(app));
     Ok((!front).then(|| format!("{app} isn't focused; nothing sent")))
 }
+const CODEX_APP: &str = "the Codex app";
+const TMUX_TERMINAL: &str = "the terminal showing tmux agents";
+const NO_TMUX_APP: &str = "choose it in 3 Agents › My tmux agents are shown in";
+/// v9 ticket 181: the Codex app's desktop IDs: the apps that open its links.
+fn codex_ids(cancelled: &dyn Fn() -> bool) -> Vec<String> {
+    crate::system::desktop::link_apps(ChatApp::Codex.word(), &cancelled).unwrap_or_default()
+}
+/// v9 ticket 181: Orca brought to the front, then its keys, as [`orca_keys`] sends them.
+fn orca_front_keys(
+    steps: &[Step],
+    cancelled: &dyn Fn() -> bool,
+    tap: &dyn Fn(Vec<crate::key::Key>) -> Result<()>,
+) -> Result<Option<String>> {
+    let front = bring_forward(ORCA, &crate::front::installed_ids(ORCA), cancelled, tap)?;
+    if let Some(why) = front.withheld(ORCA) {
+        return Ok(Some(why));
+    }
+    orca_keys(steps, focused_app(gdbus_output), cancelled, tap)
+}
 /// v7 ticket 98: Orca's keys, tapped only while Orca is focused (`focused` is the window
 /// extension's answer). `Ok(None)` when they were sent; `Ok(Some(why))` when nothing was.
 fn orca_keys(
@@ -2109,8 +2128,10 @@ fn orca_keys(
 }
 /// v9 ticket 137: `command`'s key from T3 Code's own key file, tapped only while T3 Code is
 /// focused. `Ok(Ok(done))` when it was sent; `Ok(Err(why))` when T3 Code isn't in front.
+/// v9 ticket 181: T3 Code is brought to the front first, once its key is known.
 fn t3_press(
     command: &str,
+    cancelled: &dyn Fn() -> bool,
     tap: &dyn Fn(Vec<crate::key::Key>) -> Result<()>,
 ) -> Result<std::result::Result<String, String>> {
     let file = t3_key_file()?;
@@ -2121,12 +2142,63 @@ fn t3_press(
         .iter()
         .map(|k| crate::keyboard::key_code(k))
         .collect::<Result<_>>()?;
-    // Asked last, just before the tap.
+    let front = bring_forward(
+        T3_CODE,
+        &crate::front::installed_ids(T3_CODE),
+        cancelled,
+        tap,
+    )?;
+    if let Some(why) = front.withheld(T3_CODE) {
+        return Ok(Err(why));
+    }
+    // Asked again last, just before the tap.
     if let Some(why) = not_in_front("T3 Code", focused_app(gdbus_output))? {
         return Ok(Err(why));
     }
     tap(codes)?;
     Ok(Ok(format!("T3 Code: {command} ({})", keys.join("+"))))
+}
+const T3_CODE: &str = "T3 Code";
+const ORCA: &str = "Orca";
+const HERDR: &str = "herdr";
+/// v9 ticket 181: the session lets go of held keys and drops queued input (an empty tap
+/// request), then `app`, by its desktop `ids`, is brought to the front and confirmed there.
+fn bring_forward(
+    app: &str,
+    ids: &[String],
+    cancelled: &dyn Fn() -> bool,
+    tap: &dyn Fn(Vec<crate::key::Key>) -> Result<()>,
+) -> Result<crate::front::Front> {
+    tap(Vec::new()).map_err(|e| format!("letting go of held keys: {e}"))?;
+    crate::front::bring(
+        app,
+        ids,
+        &mut |args| command(BUS, args, &cancelled),
+        &mut |every| match cancelled() {
+            true => Err("cancelled".into()),
+            false => {
+                std::thread::sleep(every);
+                Ok(())
+            }
+        },
+        &mut crate::front::claim,
+    )
+}
+/// v9 ticket 181: a non-key action or a link: `app` brought forward first, then `act`, which
+/// runs as before when it can't be (with the reason after its own words).
+fn with_front(
+    app: &str,
+    ids: &[String],
+    cancelled: &dyn Fn() -> bool,
+    tap: &dyn Fn(Vec<crate::key::Key>) -> Result<()>,
+    act: impl FnOnce() -> Result<String>,
+) -> Result<String> {
+    let front = bring_forward(app, ids, cancelled, tap)?;
+    let said = act()?;
+    Ok(match front.notice(app) {
+        Some(notice) => format!("{said}; {notice}"),
+        None => said,
+    })
 }
 /// The agent apps offered first among launchers (v7 ticket 48).
 pub const AGENT_APPS: [&str; 3] = ["Orca", "T3 Code", "herdr"];
@@ -2135,7 +2207,7 @@ pub const AGENT_APPS: [&str; 3] = ["Orca", "T3 Code", "herdr"];
 pub fn agent_app(path: &str) -> Option<&'static str> {
     agent_app_id(&desktop_id(path)?)
 }
-fn agent_app_id(id: &str) -> Option<&'static str> {
+pub(crate) fn agent_app_id(id: &str) -> Option<&'static str> {
     let id = id.to_lowercase();
     if id.starts_with("orca-ide") {
         Some("Orca")
@@ -3128,24 +3200,34 @@ pub fn tmux_status(args: &[&str]) -> Result<(bool, String)> {
 /// v7.7 ticket 182: go to a tmux agent's window (`select-window`, the window one argument),
 /// then show session `vibe` unless a terminal is already attached. An agent whose window
 /// isn't there is named; nothing else runs.
+/// v9 ticket 181: with a terminal showing session `vibe`, `front` brings that terminal forward
+/// before the window is selected (its notice, when it couldn't); without one a terminal opens.
 fn tmux_jump(
     window: &str,
     tmux: &mut dyn FnMut(&[&str]) -> Result<(bool, String)>,
     open: &mut dyn FnMut() -> Result<()>,
+    front: &mut dyn FnMut() -> Result<Option<String>>,
 ) -> Result<String> {
     if !tmux(&["has-session", "-t", "=vibe"])?.0 {
         return Err(format!("tmux: agent {window} isn't running (no session vibe)").into());
     }
-    let selected = match vibe_window(window, tmux)? {
-        Some(id) => tmux(&["select-window", "-t", &id])?.0,
-        None => false,
+    let Some(id) = vibe_window(window, tmux)? else {
+        return Err(format!("tmux: agent {window} isn't running").into());
     };
-    if !selected {
+    let (listed, clients) = tmux(&["list-clients", "-t", "=vibe", "-F", "#{client_name}"])?;
+    let shown = listed && !clients.trim().is_empty();
+    let notice = match shown {
+        true => front()?,
+        false => None,
+    };
+    if !tmux(&["select-window", "-t", &id])?.0 {
         return Err(format!("tmux: agent {window} isn't running").into());
     }
-    let (listed, clients) = tmux(&["list-clients", "-t", "=vibe", "-F", "#{client_name}"])?;
-    if listed && !clients.trim().is_empty() {
-        return Ok(format!("tmux: went to {window}"));
+    if shown {
+        return Ok(match notice {
+            Some(notice) => format!("tmux: went to {window}; {notice}"),
+            None => format!("tmux: went to {window}"),
+        });
     }
     open()
         .map_err(|e| format!("tmux: went to {window}, not shown: {e}. Run: tmux attach -t vibe"))?;
@@ -4134,6 +4216,8 @@ struct Job {
     place: u64,
 }
 /// Keys the worker asks the session to tap on its virtual keyboard, with the reply channel.
+/// v9 ticket 181: no keys asks the session to let go of held keys and drop queued input, as a
+/// focus change does, without cancelling the job that asks (it is about to move focus).
 pub type TapRequest = (
     Vec<crate::key::Key>,
     mpsc::SyncSender<std::result::Result<(), String>>,
@@ -4346,6 +4430,10 @@ impl Worker {
                         .unwrap_or_else(|_| Err("the action stopped on an internal error".into()));
                     if job.action.flow() {
                         *w.flow.lock().unwrap() = None; // before `busy`: not busy, not refused
+                    }
+                    // v9 ticket 181: only the shared worker's jobs bring an app forward.
+                    if !lane {
+                        crate::front::unclaim();
                     }
                     let shown = w.show_started(job.place, &cancelled, &popup_cancelled);
                     showing = shown.is_some();
@@ -4746,7 +4834,7 @@ fn perform(
     tap: &dyn Fn(Vec<crate::key::Key>) -> Result<()>,
 ) -> Result<String> {
     match action {
-        Action::OrcaKeys(steps) => orca_keys(steps, focused_app(gdbus_output), cancelled, tap)
+        Action::OrcaKeys(steps) => orca_front_keys(steps, cancelled, tap)
             .map(|sent| sent.unwrap_or_else(|| action.description())),
         Action::Sequence(steps) => {
             // v7.9 ticket 04: each Ensure agent step says what it did, in the result.
@@ -4764,9 +4852,14 @@ fn perform(
                     .map(|k| crate::keyboard::key_code(k))
                     .collect::<Result<_>>()?),
                 // Not sent: stop here, or the next steps' keys would go to another window.
-                Step::Do(Action::T3(command)) => {
-                    t3_press(command, tap)?.map(drop).map_err(Into::into)
-                }
+                Step::Do(Action::T3(command)) => t3_press(command, cancelled, tap)?
+                    .map(drop)
+                    .map_err(Into::into),
+                // v9 ticket 181: as T3 Code's, Orca's withheld keys stop the sequence.
+                Step::Do(Action::OrcaKeys(keys)) => match orca_front_keys(keys, cancelled, tap)? {
+                    Some(why) => Err(why.into()),
+                    None => Ok(()),
+                },
                 Step::Do(action) => perform(action, None, cancelled, tap).map(|said| {
                     // v9 ticket 17: a step that used the current project names it.
                     let named = said
@@ -4895,51 +4988,97 @@ fn perform(
             || launch(path, &cancelled),
         ),
         Action::AppQuit(path) => app_quit(path, |args| command(BUS, args, &cancelled)),
-        Action::T3(command) => t3_press(command, tap).map(|sent| sent.unwrap_or_else(|why| why)),
-        Action::T3Thread(name) => crate::t3::go_to(name, cancelled),
-        Action::RexAttach(name) => crate::rex::go_to(name, cancelled),
+        Action::T3(command) => {
+            t3_press(command, cancelled, tap).map(|sent| sent.unwrap_or_else(|why| why))
+        }
+        Action::T3Thread(name) => {
+            let ids = crate::front::installed_ids(T3_CODE);
+            with_front(T3_CODE, &ids, cancelled, tap, || {
+                crate::t3::go_to(name, cancelled)
+            })
+        }
+        // v9 ticket 181: a new terminal shows it, in front by itself; held keys go first.
+        Action::RexAttach(name) => {
+            tap(Vec::new()).map_err(|e| format!("letting go of held keys: {e}"))?;
+            crate::rex::go_to(name, cancelled)
+        }
         Action::CloseAgent { agent, finished } => {
             crate::closing::close(agent, *finished, cancelled)
         }
-        Action::HerdrWindow(word) => crate::herdr::window(word, cancelled),
+        Action::HerdrWindow(word) => {
+            let ids = crate::front::installed_ids(HERDR);
+            with_front(HERDR, &ids, cancelled, tap, || {
+                crate::herdr::window(word, cancelled)
+            })
+        }
+        Action::NewChat {
+            app: ChatApp::Codex,
+            file,
+            dir,
+        } => with_front(CODEX_APP, &codex_ids(cancelled), cancelled, tap, || {
+            new_chat(ChatApp::Codex, file, dir, cancelled)
+        }),
         Action::NewChat { app, file, dir } => new_chat(*app, file, dir, cancelled),
         Action::CodexChat(id) => {
-            open_in(
-                ChatApp::Codex,
-                &crate::chat_apps::codex_chat_link(id),
-                cancelled,
-            )?;
-            // Never claimed as seen: the app doesn't say what it shows.
-            Ok("Asked the Codex app to open the chat".into())
+            with_front(CODEX_APP, &codex_ids(cancelled), cancelled, tap, || {
+                open_in(
+                    ChatApp::Codex,
+                    &crate::chat_apps::codex_chat_link(id),
+                    cancelled,
+                )?;
+                // Never claimed as seen: the app doesn't say what it shows.
+                Ok("Asked the Codex app to open the chat".into())
+            })
         }
-        Action::HerdrFocus(name) if crate::herdr::core() => crate::herdr::go_to(name, cancelled),
         Action::HerdrFocus(name) => {
-            command(
-                "herdr",
-                &["agent".into(), "focus".into(), name.clone()],
-                &cancelled,
-            )?;
-            Ok(format!("herdr: focused {name}"))
+            let ids = crate::front::installed_ids(HERDR);
+            with_front(HERDR, &ids, cancelled, tap, || {
+                if crate::herdr::core() {
+                    return crate::herdr::go_to(name, cancelled);
+                }
+                command(
+                    "herdr",
+                    &["agent".into(), "focus".into(), name.clone()],
+                    &cancelled,
+                )?;
+                Ok(format!("herdr: focused {name}"))
+            })
         }
         Action::OrcaJump {
             agent,
             folder,
             pane,
         } => {
-            let mut orca = |args: &[String]| orca_command(args, &cancelled);
-            if pane.is_some() {
-                return orca_jump(agent, folder, pane.as_deref(), orca);
-            }
-            let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
-            let (kind, folder, session) = jump_target(&config, agent, folder)?;
-            let Some(session) = session else {
-                return orca_jump(&kind, &folder, None, orca);
-            };
-            let handle = orca_chosen(&kind, &session, &mut orca)?;
-            orca(&strings(&["terminal", "switch", "--terminal", &handle]))?;
-            Ok(format!("Orca: switched to the chosen {kind} session"))
+            let ids = crate::front::installed_ids(ORCA);
+            with_front(ORCA, &ids, cancelled, tap, || {
+                let mut orca = |args: &[String]| orca_command(args, &cancelled);
+                if pane.is_some() {
+                    return orca_jump(agent, folder, pane.as_deref(), orca);
+                }
+                let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
+                let (kind, folder, session) = jump_target(&config, agent, folder)?;
+                let Some(session) = session else {
+                    return orca_jump(&kind, &folder, None, orca);
+                };
+                let handle = orca_chosen(&kind, &session, &mut orca)?;
+                orca(&strings(&["terminal", "switch", "--terminal", &handle]))?;
+                Ok(format!("Orca: switched to the chosen {kind} session"))
+            })
         }
-        Action::TmuxJump(window) => tmux_jump(window, &mut tmux_status, &mut open_terminal),
+        Action::TmuxJump(window) => {
+            let mut front = || -> Result<Option<String>> {
+                let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
+                let Some(app) = config.tmux_app else {
+                    tap(Vec::new()).map_err(|e| format!("letting go of held keys: {e}"))?;
+                    return Ok(Some(format!(
+                        "{TMUX_TERMINAL} could not be brought forward: {NO_TMUX_APP}"
+                    )));
+                };
+                let front = bring_forward(TMUX_TERMINAL, &[app], cancelled, tap)?;
+                Ok(front.notice(TMUX_TERMINAL))
+            };
+            tmux_jump(window, &mut tmux_status, &mut open_terminal, &mut front)
+        }
         Action::Shortcut => Err("shortcut belongs to keyboard output".into()),
         Action::Nothing => Ok(String::new()), // v7 ticket 111: a silenced default
         // v7.8 ticket 10: one tap (down, up) of the media key through the session's keyboard;
@@ -5364,12 +5503,12 @@ mod tests {
             assert!(Action::parse(bad).is_err(), "{bad}");
         }
         let run = |session: bool, window: bool, clients: &str| {
-            let mut calls = Vec::new();
+            let calls = std::cell::RefCell::new(Vec::new());
             let mut opened = 0;
             let result = tmux_jump(
                 "api",
                 &mut |args| {
-                    calls.push(args.join(" "));
+                    calls.borrow_mut().push(args.join(" "));
                     Ok(match args[0] {
                         "has-session" => (session, String::new()),
                         // v7.9 ticket 201: found by exact name, selected by its id.
@@ -5383,14 +5522,27 @@ mod tests {
                     opened += 1;
                     Ok(())
                 },
+                // v9 ticket 181: the terminal showing it comes forward before the select.
+                &mut || {
+                    calls.borrow_mut().push("front".into());
+                    Ok((clients == "/dev/pts/9").then(|| "not brought forward".into()))
+                },
             );
-            (result.map_err(|e| e.to_string()), calls, opened)
+            (
+                result.map_err(|e| e.to_string()),
+                calls.into_inner(),
+                opened,
+            )
         };
         let (result, calls, opened) = run(true, true, "");
-        assert_eq!(calls[2], "select-window -t @5");
+        assert_eq!(calls[3], "select-window -t @5");
+        assert!(!calls.contains(&"front".to_string()), "{calls:?}");
         assert!(result.unwrap().contains("terminal opened") && opened == 1);
-        let (result, _, opened) = run(true, true, "/dev/pts/3");
+        let (result, calls, opened) = run(true, true, "/dev/pts/3");
         assert_eq!((result.unwrap(), opened), ("tmux: went to api".into(), 0));
+        assert_eq!(calls[3..], ["front", "select-window -t @5"]);
+        let (result, _, _) = run(true, true, "/dev/pts/9");
+        assert_eq!(result.unwrap(), "tmux: went to api; not brought forward");
         assert_eq!(
             run(true, false, "").0.unwrap_err(),
             "tmux: agent api isn't running"
@@ -5901,11 +6053,45 @@ mod tests {
         assert!(Action::parse("t3:chat.new; rm").is_err());
     }
 
-    /// v9 ticket 137: a T3 Code button, fired as a pad fires it, taps its key only while T3
-    /// Code is in front; alone or as a sequence step, it says why nothing was sent, and the
-    /// steps after it never reach the other window.
+    /// A stand-in window extension: `state` for every desktop ID; Focused names `before` until a
+    /// restore, then `after` (`after2` from its second answer on). `missing`: no extension.
+    fn stand_in_extension(root: &Path, state: &str, before: &str, after: &str, after2: &str) {
+        let r = root.display();
+        let script = format!(
+            "case \"$*\" in \
+             *Windows.State*) echo \"('{state}',)\";; \
+             *Windows.Apply*) touch '{r}/restored'; echo '(uint32 1,)';; \
+             *Windows.Focused*) if [ -e '{r}/restored' ] || [ '{state}' = focused ]; then \
+               if [ -e '{r}/seen' ]; then echo \"('{after2}',)\"; else touch '{r}/seen'; echo \"('{after}',)\"; fi; \
+               else echo \"('{before}',)\"; fi;; esac"
+        );
+        let script = match state {
+            "missing" => {
+                "echo 'GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown' >&2; exit 1".into()
+            }
+            _ => script,
+        };
+        fs::write(root.join("bin/gdbus"), script).unwrap();
+        let _ = fs::remove_file(root.join("restored"));
+        let _ = fs::remove_file(root.join("seen"));
+    }
+    /// A desktop entry the stand-in catalog lists, by its desktop ID.
+    fn stand_in_entry(root: &Path, id: &str) {
+        let apps = root.join("applications");
+        fs::create_dir_all(&apps).unwrap();
+        fs::write(
+            apps.join(id),
+            "[Desktop Entry]\nType=Application\nName=App\nExec=app\n",
+        )
+        .unwrap();
+    }
+
+    /// v9 tickets 137 and 181: a T3 Code button, fired as a pad fires it, first asks the session
+    /// to let go of held keys (an empty tap), brings T3 Code to the front and taps its key only
+    /// once T3 Code is seen there, and again just before the tap. Otherwise it says why, alone
+    /// or as a sequence step, and the steps after it never reach another window.
     #[test]
-    fn t3_keys_are_sent_only_while_t3_code_is_focused() {
+    fn t3_keys_go_only_to_t3_code_brought_to_the_front() {
         use crate::key::Key as K;
         let (root, stand_in) = stand_in_desktop("t3-front");
         let file = r#"[{"key":"mod+n","command":"chat.new"}]"#;
@@ -5915,8 +6101,7 @@ mod tests {
             Step::Do(alone.clone()),
             Step::Keys(vec!["Enter".into()]),
         ]);
-        let press = |action: &Action, gdbus: &str| {
-            fs::write(root.join("bin/gdbus"), gdbus).unwrap();
+        let press = |action: &Action| {
             let taps = std::cell::RefCell::new(Vec::new());
             let said = perform(action, None, &|| false, &|keys| {
                 taps.borrow_mut().push(keys);
@@ -5924,37 +6109,169 @@ mod tests {
             });
             (said.map_err(|e| e.to_string()), taps.into_inner())
         };
+        let restored = || root.join("restored").exists();
         let chat_new = vec![K::KEY_LEFTCTRL, K::KEY_N];
-        for id in [
-            "com.t3tools.T3Code.desktop",
-            "appimagekit_99c9-T3_Code__Nightly_.desktop",
-        ] {
-            let front = format!("echo \"('{id}',)\"");
-            let (said, taps) = press(&alone, &front);
+        let editor = "org.gnome.TextEditor.desktop";
+        let nightly = "appimagekit_99c9-T3_Code__Nightly_.desktop";
+        let (said, taps) = press(&alone);
+        assert_eq!(
+            said.unwrap(),
+            "T3 Code wasn't brought to the front (no desktop entry for T3 Code was found); nothing sent"
+        );
+        assert_eq!(taps, [vec![]]);
+        for id in ["com.t3tools.T3Code.desktop", nightly] {
+            let _ = fs::remove_dir_all(root.join("applications"));
+            stand_in_entry(&root, id);
+            // Minimized: restored, confirmed, then the key.
+            stand_in_extension(&root, "minimized", editor, id, id);
+            let (said, taps) = press(&alone);
             assert_eq!(said.unwrap(), "T3 Code: chat.new (Ctrl+N)", "{id}");
-            assert_eq!(taps, std::slice::from_ref(&chat_new), "{id}");
-            let (said, taps) = press(&sequence, &front);
+            assert_eq!(taps, [vec![], chat_new.clone()], "{id}");
+            assert!(restored(), "{id}");
+            stand_in_extension(&root, "background", editor, id, id);
+            let (said, taps) = press(&sequence);
             assert_eq!(said.unwrap(), "Sequence finished (2 steps)", "{id}");
-            assert_eq!(taps, [chat_new.clone(), vec![K::KEY_ENTER]], "{id}");
+            assert_eq!(taps, [vec![], chat_new.clone(), vec![K::KEY_ENTER]], "{id}");
+            // Already in front: nothing restored.
+            stand_in_extension(&root, "focused", editor, id, id);
+            let (said, taps) = press(&alone);
+            assert_eq!(said.unwrap(), "T3 Code: chat.new (Ctrl+N)", "{id}");
+            assert_eq!(taps, [vec![], chat_new.clone()], "{id}");
+            assert!(!restored(), "{id}");
         }
-        let away = "T3 Code isn't focused; nothing sent";
-        for (gdbus, why) in [
-            ("echo \"('org.gnome.TextEditor.desktop',)\"", away),
-            ("echo \"('orca-ide.desktop',)\"", away),
-            ("echo \"('',)\"", away),
-            ("echo no extension >&2; exit 1", "focused app unavailable"),
-            ("echo garbage", "focused app unavailable"),
+        let gone = "T3 Code wasn't brought to the front (";
+        for (state, after, after2, why) in [
+            (
+                "background",
+                editor,
+                editor,
+                "its window didn't take focus); nothing sent",
+            ),
+            (
+                "none",
+                nightly,
+                nightly,
+                "T3 Code has no open window); nothing sent",
+            ),
+            (
+                "missing",
+                nightly,
+                nightly,
+                "the VibeConsole window extension isn't running); nothing sent",
+            ),
+            // Seen in front, then gone just before the tap.
+            ("minimized", nightly, editor, ""),
         ] {
-            let (said, taps) = press(&alone, gdbus);
-            let said = said.unwrap_or_else(|e| e);
-            assert!(said.starts_with(why), "{gdbus}: {said}");
-            assert!(taps.is_empty(), "{gdbus}: {taps:?}");
-            let (said, taps) = press(&sequence, gdbus);
+            stand_in_extension(&root, state, editor, after, after2);
+            let (said, taps) = press(&alone);
+            let said = said.unwrap();
+            match why {
+                "" => assert_eq!(said, "T3 Code isn't focused; nothing sent"),
+                why => assert_eq!(said, format!("{gone}{why}"), "{state}"),
+            }
+            assert_eq!(taps, [vec![]], "{state}: only held keys let go");
+            stand_in_extension(&root, state, editor, after, after2);
+            let (said, taps) = press(&sequence);
             let said = said.unwrap_err();
-            assert!(said.starts_with("step 1 (") && said.contains(why), "{said}");
-            assert!(taps.is_empty(), "{gdbus}: {taps:?}");
+            assert!(
+                said.starts_with("step 1 (") && said.contains("nothing sent"),
+                "{said}"
+            );
+            assert_eq!(taps, [vec![]], "{state}: {taps:?}");
         }
         assert_eq!(fs::read_to_string(t3_key_file().unwrap()).unwrap(), file);
+        drop(stand_in);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// v9 ticket 181: herdr's Go to restores herdr's window and confirms it in front before it
+    /// asks herdr to focus the agent; without the extension it still does, and says so. Rex's
+    /// opens a new terminal, which comes to the front by itself: held keys are let go first.
+    #[test]
+    fn herdr_is_brought_forward_before_its_agent_and_rex_lets_go_of_keys_first() {
+        let (root, stand_in) = stand_in_desktop("herdr-front");
+        let r = root.display();
+        let log = root.join("order.log");
+        stand_in_entry(&root, "dev.herdr.Herdr.desktop");
+        fs::write(
+            root.join("bin/herdr"),
+            format!("echo \"herdr $*\" >> '{r}/order.log'"),
+        )
+        .unwrap();
+        let press = |action: &Action| {
+            let taps = std::cell::RefCell::new(Vec::new());
+            let said = perform(action, None, &|| false, &|keys| {
+                taps.borrow_mut().push(keys);
+                Ok(())
+            });
+            (said.map_err(|e| e.to_string()), taps.into_inner())
+        };
+        let herdr = "dev.herdr.Herdr.desktop";
+        stand_in_extension(&root, "minimized", "org.gnome.Ptyxis.desktop", herdr, herdr);
+        let gdbus = fs::read_to_string(root.join("bin/gdbus")).unwrap();
+        fs::write(
+            root.join("bin/gdbus"),
+            format!("echo \"gdbus $(echo \"$*\" | grep -o 'Windows\\.[A-Za-z]*')\" >> '{r}/order.log'; {gdbus}"),
+        )
+        .unwrap();
+        let focus = Action::HerdrFocus("api".into());
+        let (said, taps) = press(&focus);
+        assert_eq!(said.unwrap(), "herdr: focused api");
+        assert_eq!(taps, [vec![]]);
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "gdbus Windows.State\ngdbus Windows.Apply\ngdbus Windows.Focused\nherdr agent focus api\n"
+        );
+        stand_in_extension(&root, "missing", "", "", "");
+        let (said, _) = press(&focus);
+        assert_eq!(
+            said.unwrap(),
+            "herdr: focused api; herdr could not be brought forward: the VibeConsole window extension isn't running"
+        );
+        let (said, taps) = press(&Action::RexAttach("gone".into()));
+        assert!(said.is_err(), "{said:?}");
+        assert_eq!(taps, [vec![]]);
+        drop(stand_in);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// v9 ticket 181: Orca's keys, alone or as a sequence step, wait for Orca IDE to be brought
+    /// to the front; without the window extension they are withheld and the sequence stops.
+    #[test]
+    fn orca_keys_go_only_to_orca_brought_to_the_front() {
+        use crate::key::Key as K;
+        let (root, stand_in) = stand_in_desktop("orca-front");
+        stand_in_entry(&root, "orca-ide.desktop");
+        stand_in_entry(&root, "orca.desktop"); // GNOME's screen reader is never Orca IDE
+        let keys = Action::OrcaKeys(vec![Step::Keys(vec!["Ctrl".into(), "J".into()])]);
+        let sequence = Action::Sequence(vec![
+            Step::Do(keys.clone()),
+            Step::Keys(vec!["Enter".into()]),
+        ]);
+        let press = |action: &Action| {
+            let taps = std::cell::RefCell::new(Vec::new());
+            let said = perform(action, None, &|| false, &|keys| {
+                taps.borrow_mut().push(keys);
+                Ok(())
+            });
+            (said.map_err(|e| e.to_string()), taps.into_inner())
+        };
+        let ctrl_j = vec![K::KEY_LEFTCTRL, K::KEY_J];
+        let orca = "orca-ide.desktop";
+        stand_in_extension(&root, "minimized", "org.gnome.Ptyxis.desktop", orca, orca);
+        let (said, taps) = press(&keys);
+        assert!(said.is_ok(), "{said:?}");
+        assert_eq!(taps, [vec![], ctrl_j.clone()]);
+        stand_in_extension(&root, "missing", "", "", "");
+        let (said, taps) = press(&keys);
+        assert_eq!(
+            said.unwrap(),
+            "Orca wasn't brought to the front (the VibeConsole window extension isn't running); nothing sent"
+        );
+        assert_eq!(taps, [vec![]]);
+        let (said, taps) = press(&sequence);
+        assert!(said.unwrap_err().contains("nothing sent"));
+        assert_eq!(taps, [vec![]]);
         drop(stand_in);
         fs::remove_dir_all(root).unwrap();
     }
@@ -7778,10 +8095,26 @@ mod tests {
             let action = Action::parse(saved).unwrap();
             action.validate().unwrap();
             assert_eq!(action.encode(), saved);
-            perform(&action, None, &|| false, &|_| panic!("no key is pressed"))
+            // v9 ticket 181: only the empty tap that lets go of held keys.
+            perform(&action, None, &|| false, &|keys| {
+                assert!(keys.is_empty(), "no key is pressed");
+                Ok(())
+            })
         };
+        // v9 ticket 181: without the window extension the link still opens, and says so.
+        fs::write(
+            root.join("bin/gdbus"),
+            "echo 'GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown' >&2; exit 1",
+        )
+        .unwrap();
         let said = fire("new-chat:codex:review:${WORK}").unwrap();
         assert!(said.contains("press send there"), "{said}");
+        assert!(
+            said.ends_with(
+                "; the Codex app could not be brought forward: the VibeConsole window extension isn't running"
+            ),
+            "{said}"
+        );
         let opened = || fs::read_to_string(root.join("opened")).unwrap_or_default();
         let link = format!(
             "codex://new?prompt=Look%20at%20%22a%3Db%22%0A%26%20fix%20it&path={}",

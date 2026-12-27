@@ -12,6 +12,7 @@ pub mod context;
 pub mod exchange;
 pub mod feedback;
 pub mod flow;
+pub mod front;
 pub mod gamepad;
 pub mod herdr;
 pub mod key;

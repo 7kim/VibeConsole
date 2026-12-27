@@ -578,6 +578,24 @@ pub fn opens_links(scheme: &str, cancelled: &impl Fn() -> bool) -> Result<bool> 
         .map(|said| said.contains(".desktop"))
         .map_err(|e| format!("ask which app opens {scheme} links: {e}").into())
 }
+/// v9 ticket 181: the desktop IDs of the apps that open `scheme` links, the default first.
+pub fn link_apps(scheme: &str, cancelled: &impl Fn() -> bool) -> Result<Vec<String>> {
+    let args = strings(&["mime", &format!("x-scheme-handler/{scheme}")]);
+    let said = dispatch(crate::program("gio"), &args, cancelled)
+        .map_err(|e| format!("ask which app opens {scheme} links: {e}"))?;
+    Ok(desktop_ids_in(&said))
+}
+/// The desktop IDs gio names, in order, once each; its sentences are in the user's language.
+fn desktop_ids_in(said: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let words = said.split(|c: char| c.is_whitespace() || "“”\"'‘’:,;".contains(c));
+    for word in words.filter(|w| w.ends_with(".desktop")) {
+        if crate::mappings::valid_app_id(word) && !ids.iter().any(|id| id == word) {
+            ids.push(word.to_owned());
+        }
+    }
+    ids
+}
 /// `gio`, scoped inside the login service: stopping it must not half-kill Flow or apps (ticket 18).
 /// Its own process group: Ctrl+C in VibeConsole's terminal must not reach the launched app.
 pub(crate) fn launcher(in_unit: bool) -> Command {
@@ -782,4 +800,21 @@ pub(crate) fn wl_paste(primary: bool, cancelled: &dyn Fn() -> bool) -> Result<Ve
         limit,
         DISPATCH_LIMIT,
     )
+}
+
+#[cfg(test)]
+mod front_tests {
+    /// v9 ticket 181: gio's sentences are in the user's language; only desktop IDs are taken.
+    #[test]
+    fn the_apps_that_open_a_scheme_are_read_from_gio_by_desktop_id() {
+        let said = "Standardanwendung für „x-scheme-handler/codex“: chatgpt.desktop\n\
+                    Registrierte Anwendungen:\n\tchatgpt.desktop\n\t'com.openai.Codex.desktop'\n\
+                    Empfohlene Anwendungen:\n\tchatgpt.desktop\n";
+        assert_eq!(
+            super::desktop_ids_in(said),
+            ["chatgpt.desktop", "com.openai.Codex.desktop"]
+        );
+        assert!(super::desktop_ids_in("No default applications for x").is_empty());
+        assert!(super::desktop_ids_in("Default: a;b.desktop").contains(&"b.desktop".into()));
+    }
 }

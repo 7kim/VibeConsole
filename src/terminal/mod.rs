@@ -2495,7 +2495,8 @@ impl Terminal {
                     // own: say so and offer its start (Ensure agent).
                     return self.offer_agent_start(&row.name, "tmux");
                 };
-                if mappings::load_config(&self.path)?.tmux_popup {
+                // v9 ticket 181: a terminal that shows it is brought forward, by the worker.
+                if mappings::load_config(&self.path)?.tmux_popup || self.tmux_attached() {
                     let show = Action::TmuxJump(row.window.clone());
                     self.actions.submit(show, None)?;
                     self.clear_finished(std::slice::from_ref(&row.name));
@@ -5218,8 +5219,13 @@ impl Terminal {
             practice.before = None;
         }
         // A lock pins its profile whatever is focused; otherwise only a focus change moves.
+        // v9 ticket 181: the app a running job brought forward cancels nothing of that job.
+        let brought = focused.is_some() && vibeconsole_core::front::claimed() == focused;
         if config.lock.is_some() || changed {
-            self.change_profile(config.choice(focused.as_deref()), true)?;
+            match brought {
+                true => self.change_profile_brought(config.choice(focused.as_deref()))?,
+                false => self.change_profile(config.choice(focused.as_deref()), true)?,
+            }
         }
         Ok(())
     }
@@ -8025,7 +8031,12 @@ impl Terminal {
         }
         // Prompt pastes and sequence shortcuts: the worker waits for each answer.
         for (keys, reply) in self.actions.tap_requests() {
-            let _ = reply.send(self.tap(&keys).map_err(|e| e.to_string()));
+            // v9 ticket 181: no keys: a job is about to bring an app forward.
+            let done = match keys.is_empty() {
+                true => self.release_for_front(),
+                false => self.tap(&keys),
+            };
+            let _ = reply.send(done.map_err(|e| e.to_string()));
         }
         self.password_tick();
         self.screen_lock_tick()?;

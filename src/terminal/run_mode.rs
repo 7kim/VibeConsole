@@ -481,6 +481,29 @@ impl Terminal {
         self.modes.else_because(ModeCause::AnswerMode);
         result
     }
+    /// v9 ticket 181: a job is about to bring an app forward: held keys released and queued
+    /// input dropped, as on a focus change, but the job itself goes on.
+    pub(super) fn release_for_front(&mut self) -> Result<()> {
+        if !self.dictation.pending() {
+            self.actions.drop_queued();
+        }
+        self.unjournaled(|ui| ui.let_go(true))
+    }
+    /// v9 ticket 181: the focus change a running job made: its profile applies, nothing of
+    /// the job is cancelled (held keys were let go before it).
+    pub(super) fn change_profile_brought(&mut self, profile: Option<String>) -> Result<()> {
+        if self.profile == profile {
+            return Ok(());
+        }
+        self.unjournaled(|ui| {
+            ui.release_for_front()?;
+            ui.profile = profile;
+            ui.take_saved_mappings()
+        })?;
+        self.error.clear();
+        self.notice = format!("Profile: {}", self.profile.as_deref().unwrap_or("Default"));
+        Ok(())
+    }
     pub(super) fn set_profile(&mut self, profile: Option<String>) -> Result<()> {
         self.change_profile(profile, false)
     }
