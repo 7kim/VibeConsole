@@ -416,20 +416,42 @@ pub(crate) fn reach(
         let launch = &agent.launch;
         format!("start in herdr: {launch} ended at once; run it in a terminal to see why")
     })?;
-    give_tab(&at, app);
+    let _ = give_tab(&at, folder, app); // the agent runs whatever the window says
     Ok((at, true))
 }
+const NO_SPACE: &str = "no space to keep it in";
 /// Started outside the app, a terminal has no tab, and the app's agent list and Next agent leave it
-/// out. One that has a tab keeps it. Best effort: the agent runs whatever the window says.
-fn give_tab(at: &str, app: App) {
-    let _ = app(&["terminal.keep", "--terminal", at]);
-}
-/// Shows the terminal `at` in the app's window; `tab`: in a tab of its own.
-fn show(at: &str, tab: bool, app: App) -> Result<()> {
-    if tab {
-        give_tab(at, app);
+/// out. One that has a tab keeps it. A window with no space gets one, in the agent's `folder`; the
+/// app starts it with a shell of its own.
+fn give_tab(at: &str, folder: Option<&str>, app: App) -> Result<()> {
+    // Two agents started together share the one space.
+    static ONE_BY_ONE: Mutex<()> = Mutex::new(());
+    let _turn = ONE_BY_ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let keep = ["terminal.keep", "--terminal", at];
+    match app(&keep) {
+        Err(e) if e.to_string() == NO_SPACE => {}
+        said => return said,
     }
-    app(&["agent.focus", "--terminal", at])
+    let mut space = vec!["space.new", "--focus", "false"];
+    if let Some(folder) = folder.filter(|f| Path::new(f).is_dir()) {
+        space.extend(["--folder", folder]);
+    }
+    app(&space).map_err(|e| format!("{NO_SPACE}, and it made none: {e}"))?;
+    app(&keep)
+}
+/// Shows the terminal `at` in the app's window; `tab`: in a tab of its own. Why it got none, when
+/// the window may still show it.
+fn show(at: &str, tab: bool, folder: Option<&str>, app: App) -> Result<Option<String>> {
+    let refused = match tab {
+        true => give_tab(at, folder, app).err().map(|e| e.to_string()),
+        false => None,
+    };
+    // `agent.focus` would say it is shown all the same.
+    if let Some(why) = refused.as_ref().filter(|why| why.starts_with(NO_SPACE)) {
+        return Err(format!("herdr's window can't show it: {why}; open a space there").into());
+    }
+    app(&["agent.focus", "--terminal", at])?;
+    Ok(refused)
 }
 /// herdr's only refusal that says nothing was typed and that ends by itself.
 const STARTING: &str = "is still starting: its output has not settled (unavailable)";
@@ -504,7 +526,16 @@ pub(crate) fn window_does(args: &[&str], cancelled: &dyn Fn() -> bool) -> Result
     match crate::actions::dispatch_bytes(command, &strings(&args), &cancelled, 65536, LIMIT) {
         Ok(_) => Ok(()),
         Err(e) if e.to_string().contains("no Herdr window") => Err(NO_WINDOW.into()),
-        Err(e) => Err(plain(&e.to_string()).into()),
+        // Its help doesn't say whether it prints its error or logs it.
+        Err(e) => {
+            let printed = e.downcast_ref::<crate::actions::DispatchFailure>();
+            let printed = printed.map_or("".into(), |f| String::from_utf8_lossy(&f.stdout));
+            let said = match printed.contains('{') {
+                true => printed.trim_end().to_owned(),
+                false => e.to_string(),
+            };
+            Err(plain(&said).into())
+        }
     }
 }
 pub(crate) fn window(word: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
@@ -517,19 +548,25 @@ pub(crate) fn window(word: &str, cancelled: &dyn Fn() -> bool) -> Result<String>
 pub(crate) fn go_to(name: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
     let theirs = name.strip_prefix('@');
     let run: Run = &mut |args| self::run(args, cancelled);
-    let at = match theirs {
-        Some(at) => there(at, run)?,
+    let (at, folder) = match theirs {
+        Some(at) => (there(at, run)?, None),
         None => {
             let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
             let agent = (config.agents.iter()).find(|a| a.name == name && a.host.backend().named);
-            find(agent.map_or(name, |a| &a.window), run)?
+            let folder = agent.and_then(|a| config.agent_directory(a).ok()?);
+            (find(agent.map_or(name, |a| &a.window), run)?, folder)
         }
     };
     let name = theirs.map_or(name, |_| "the agent");
-    match show(&at, theirs.is_none(), &mut |args| {
+    match show(&at, theirs.is_none(), folder.as_deref(), &mut |args| {
         window_does(args, cancelled)
     }) {
-        Ok(()) => {
+        Ok(Some(why)) => {
+            return Ok(format!(
+                "Asked herdr's window to show {name}, but it gave it no tab: {why}"
+            ));
+        }
+        Ok(None) => {
             return Ok(format!(
                 "herdr's window shows {name}; whether it is in front can't be told"
             ));
@@ -776,7 +813,7 @@ mod tests {
             None,
             Some(NO_WINDOW),
             Some(NO_APP),
-            Some("no space to keep it in"),
+            Some("This machine's layout is unavailable."),
         ] {
             let mut asked = Vec::new();
             let mut app = |args: &[&str]| {
@@ -795,17 +832,93 @@ mod tests {
             );
             assert_eq!(asked, ["terminal.keep --terminal t9"], "{said:?}");
         }
-        // Go to gives one started without the window its tab, then shows it.
-        let mut asked = Vec::new();
-        show("t9", true, &mut |args| {
-            asked.push(args[0].to_owned());
+    }
+
+    /// Herdr's window with no space in it (27 Dec 2026): only then VibeConsole makes one.
+    #[test]
+    fn an_agent_gets_a_tab_when_herdrs_window_has_no_space() {
+        /// The app, where `makes`: a new space takes the tab. Its calls.
+        fn app(makes: bool, asked: &mut Vec<String>, args: &[&str]) -> Result<()> {
+            let made = asked.iter().any(|call| call.starts_with("space.new"));
+            asked.push(args.join(" "));
             match args[0] {
-                "terminal.keep" => Err("no space to keep it in".into()),
+                "terminal.keep" if !(made && makes) => Err("no space to keep it in".into()),
                 _ => Ok(()),
             }
-        })
-        .unwrap();
+        }
+        let folder = std::env::temp_dir();
+        let folder = folder.to_str().unwrap();
+        let keep = "terminal.keep --terminal t9";
+        let space = &*format!("space.new --focus false --folder {folder}");
+        let focus = "agent.focus --terminal t9";
+        for makes in [true, false] {
+            let mut asked = Vec::new();
+            let started =
+                Core::new(None).reach_with(Some(folder), &mut |args| app(makes, &mut asked, args));
+            assert_eq!(started.unwrap(), ("t9".into(), true));
+            assert_eq!(asked, [keep, space, keep]);
+        }
+        let go = |makes| {
+            let mut asked = Vec::new();
+            let said = show("t9", true, Some(folder), &mut |args| {
+                app(makes, &mut asked, args)
+            });
+            (said.map_err(|e| e.to_string()), asked)
+        };
+        let (said, asked) = go(true);
+        assert_eq!(said, Ok(None));
+        assert_eq!(asked, [keep, space, keep, focus]);
+        // None can be had: the window shows nothing of it, though it would say it does.
+        let (said, asked) = go(false);
+        assert!(said.unwrap_err().contains("no space to keep it in"));
+        assert_eq!(asked, [keep, space, keep]);
+        let mut asked = Vec::new();
+        let refused = show("t9", true, Some("/nope"), &mut |args| {
+            asked.push(args.join(" "));
+            match args[0] {
+                "terminal.keep" => Err("no space to keep it in".into()),
+                _ => Err("a dialog is open".into()),
+            }
+        });
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("a dialog is open"), "{refused}");
+        // Its folder is gone since: the app picks one.
+        assert_eq!(asked, [keep, "space.new --focus false"]);
+        // Another refusal: no space is made, and it isn't claimed that the window shows it.
+        let mut asked = Vec::new();
+        let said = show("t9", true, Some(folder), &mut |args| {
+            asked.push(args[0].to_owned());
+            match args[0] {
+                "terminal.keep" => Err("herdr-app dispatch timed out".into()),
+                _ => Ok(()),
+            }
+        });
+        assert_eq!(said.unwrap().unwrap(), "herdr-app dispatch timed out");
         assert_eq!(asked, ["terminal.keep", "agent.focus"]);
+        // One of the user's own keeps the pane it has.
+        let mut asked = Vec::new();
+        let theirs = show("t7", false, None, &mut |args| {
+            asked.push(args.join(" "));
+            Ok(())
+        });
+        assert_eq!(theirs.unwrap(), None);
+        assert_eq!(asked, ["agent.focus --terminal t7"]);
+    }
+
+    /// Its help says the app prints `{"error": …}` and exits 1, not where to.
+    #[test]
+    fn the_apps_own_words_are_heard_wherever_it_prints_them() {
+        let root =
+            std::env::temp_dir().join(format!("vibeconsole-herdr-do-{}", std::process::id()));
+        let _stand_in = crate::StandIn::set(&root);
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        for to in ["", " >&2", " | tee /dev/stderr"] {
+            let script = format!("echo '{{\"error\": \"no space to keep it in\"}}'{to}; exit 1");
+            std::fs::write(root.join("bin/herdr-app"), script).unwrap();
+            let error = window_does(&["terminal.keep"], &|| false).unwrap_err();
+            assert_eq!(error.to_string(), "no space to keep it in", "{to:?}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

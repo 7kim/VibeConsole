@@ -1866,9 +1866,9 @@ fn command(program: &str, args: &[String], cancelled: &impl Fn() -> bool) -> Res
     dispatch(crate::program(program), args, cancelled)
 }
 
-struct DispatchFailure {
+pub(crate) struct DispatchFailure {
     message: String,
-    stdout: Vec<u8>,
+    pub(crate) stdout: Vec<u8>,
 }
 
 impl std::fmt::Display for DispatchFailure {
