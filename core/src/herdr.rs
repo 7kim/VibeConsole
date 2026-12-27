@@ -146,8 +146,7 @@ pub(crate) struct Theirs {
     pub leader: Option<u32>,
     /// What its program calls itself (`claude-code`).
     pub app: Option<String>,
-    pub cwd: String,
-    pub busy: bool,
+    pub said: Outside,
 }
 fn labelled(terminal: &Value, window: &str) -> bool {
     terminal["labels"][LABEL] == window
@@ -273,23 +272,6 @@ impl Rows {
             }
         }
     }
-    /// The same, by where each runs.
-    fn theirs(&self) -> Vec<Theirs> {
-        (self.0.iter())
-            .filter(|(_, t)| not_ours(t))
-            .filter_map(|(at, t)| {
-                Some(Theirs {
-                    at: Some(at.clone()),
-                    leader: t["pid"].as_u64().and_then(|pid| pid.try_into().ok()),
-                    app: (t["status"]["app"].as_str())
-                        .map(crate::status::one_line)
-                        .filter(|app| !app.is_empty()),
-                    cwd: folder(t)?.into(),
-                    busy: report(t)?.state != crate::status::AgentState::Idle,
-                })
-            })
-            .collect()
-    }
     fn unsure(&self, window: &str) -> Option<String> {
         self.0.values().find_map(|t| match kind(t, window) {
             Kind::Unsure(why) => Some(why),
@@ -317,11 +299,11 @@ impl Rows {
             None => Seen::NotRunning,
         }
     }
-    /// What VibeConsole didn't start, for the folder lights.
-    fn sessions(&self) -> Vec<Outside> {
-        (self.0.values())
-            .filter(|t| not_ours(t))
-            .filter_map(|t| {
+    /// What VibeConsole didn't start, for the folder lights and rows.
+    fn theirs(&self) -> Vec<Theirs> {
+        (self.0.iter())
+            .filter(|(_, t)| not_ours(t))
+            .filter_map(|(at, t)| {
                 let report = report(t)?;
                 let session = Session {
                     state: report.state,
@@ -331,9 +313,16 @@ impl Rows {
                     id: String::new(),
                     said: report.clone().into(),
                 };
-                Some(Outside {
-                    session,
-                    reports: vec![report],
+                Some(Theirs {
+                    at: Some(at.clone()),
+                    leader: t["pid"].as_u64().and_then(|pid| pid.try_into().ok()),
+                    app: (t["status"]["app"].as_str())
+                        .map(crate::status::one_line)
+                        .filter(|app| !app.is_empty()),
+                    said: Outside {
+                        session,
+                        reports: vec![report],
+                    },
                 })
             })
             .collect()
@@ -633,7 +622,7 @@ pub(crate) fn theirs() -> Vec<Theirs> {
     watched(|rows| rows.as_ref().map_or(Vec::new(), Rows::theirs)).unwrap_or_default()
 }
 pub(crate) fn sessions() -> Vec<Outside> {
-    watched(|rows| rows.as_ref().map_or(Vec::new(), Rows::sessions)).unwrap_or_default()
+    theirs().into_iter().map(|t| t.said).collect()
 }
 fn follow() -> Result<()> {
     let mut rows = Rows::default();
@@ -952,7 +941,7 @@ mod tests {
             if states.last() != Some(&state) {
                 states.push(state);
             }
-            assert!(rows.sessions().is_empty(), "ours has its own row");
+            assert!(rows.theirs().is_empty(), "ours has its own row");
         }
         assert_eq!(
             states,
@@ -979,17 +968,12 @@ mod tests {
         theirs["labels"] = serde_json::json!({});
         let mut rows = Rows::default();
         rows.hear(&serde_json::json!({"terminals": [theirs]}));
-        let sessions = rows.sessions();
-        assert_eq!(sessions[0].session.cwd, "/home/user/site");
-        assert_eq!(sessions[0].session.state, AgentState::NeedsDecision);
-        let theirs = Theirs {
-            at: Some("t9".into()),
-            leader: Some(689268),
-            app: Some("standin".into()),
-            cwd: "/home/user/site".into(),
-            busy: true,
-        };
-        assert_eq!(rows.theirs(), [theirs]);
+        let sessions = rows.theirs();
+        assert_eq!(sessions[0].said.session.cwd, "/home/user/site");
+        assert_eq!(sessions[0].said.session.state, AgentState::NeedsDecision);
+        assert_eq!(sessions[0].at.as_deref(), Some("t9"));
+        assert_eq!(sessions[0].leader, Some(689268));
+        assert_eq!(sessions[0].app.as_deref(), Some("standin"));
     }
 
     /// Go to one VibeConsole didn't start: its own terminal, only while the agent is in it.

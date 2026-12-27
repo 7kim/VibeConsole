@@ -1173,6 +1173,7 @@ pub fn herdr_agents(json: &str) -> Vec<(String, String, Option<String>)> {
 }
 /// What an app says of a session in a folder: its state there, and each report with a time that
 /// says so. None of those: it gave no time.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Outside {
     pub session: Session,
     pub reports: Vec<Report>,
@@ -1220,14 +1221,25 @@ pub(crate) fn in_herdr() -> Vec<crate::herdr::Theirs> {
     if crate::herdr::core() {
         return crate::herdr::theirs();
     }
-    let theirs = |s: Session| crate::herdr::Theirs {
+    let theirs = |said| crate::herdr::Theirs {
         at: None,
         leader: None,
         app: None,
-        busy: s.state != AgentState::Idle,
-        cwd: s.cwd,
+        said,
     };
-    (herdr_sessions(&herdr_list()).into_iter().map(theirs)).collect()
+    (untimed(herdr_sessions(&herdr_list()))
+        .into_iter()
+        .map(theirs))
+    .collect()
+}
+/// Whether an agent is at work, by the newest word of its own hooks and of its app, as in its row.
+pub(crate) fn at_work(
+    hooks: Vec<Session>,
+    app: Option<Outside>,
+    limit: std::time::Duration,
+) -> bool {
+    (newest_in_folders(hooks, app.into_iter().collect(), limit).iter())
+        .any(|said| said.state != AgentState::Idle)
 }
 fn untimed(sessions: Vec<Session>) -> Vec<Outside> {
     let untimed = |session| Outside {

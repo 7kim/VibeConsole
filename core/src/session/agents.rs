@@ -88,17 +88,20 @@ pub struct Elsewhere {
     pub name: Option<String>,
     pub go: Option<Action>,
 }
-/// `hooks`: each hook session with the first process of its terminal. `source`: a folder's row.
+/// A hook session, and the first process of its terminal.
+type Hook = (Session, Option<u32>);
+/// `source`: a folder's row.
 /// A hook and herdr or Orca telling of one terminal are one agent; whatever can't be told apart
 /// counts as another, so Go to never shows the wrong one.
 fn elsewhere(
-    hooks: &[(Session, Option<u32>)],
-    mut herdr: Vec<Theirs>,
-    mut orca: Vec<OrcaSession>,
+    hooks: &[Hook],
+    herdr: Vec<Theirs>,
+    orca: Vec<OrcaSession>,
+    limit: Duration,
     source: impl Fn(&str) -> Option<String>,
 ) -> BTreeMap<String, Elsewhere> {
     let mut found = BTreeMap::<String, Vec<Elsewhere>>::new();
-    let mut add = |folders: &[&str], one: Elsewhere| {
+    let mut add = |folders: &[String], one: Elsewhere| {
         let rows = folders.iter().filter_map(|folder| source(folder));
         for row in rows.collect::<BTreeSet<_>>() {
             found.entry(row).or_default().push(one.clone());
@@ -116,32 +119,37 @@ fn elsewhere(
             pane: Some(live.pane.clone()),
         }),
     };
-    // By its newest word, as the row's state is; one that says nothing certain counts too.
-    let at_work = |live: &OrcaSession| {
-        let said = crate::status::orca_outside(vec![live.clone()]);
-        said.first().map_or(live.state, |said| said.session.state) != AgentState::Idle
+    // Every hook of one terminal is its one agent's.
+    let mut rest = hooks.iter().collect::<Vec<_>>();
+    let mut own = |is: &dyn Fn(&Hook) -> bool| {
+        let (own, others) = std::mem::take(&mut rest).into_iter().partition(|h| is(h));
+        rest = others;
+        let own: Vec<&Hook> = own;
+        own.into_iter()
+            .map(|(hook, _)| hook.clone())
+            .collect::<Vec<_>>()
     };
-    for (hook, leader) in hooks {
-        let busy = hook.state != AgentState::Idle;
-        let theirs = (herdr.iter()).position(|t| leader.is_some() && t.leader == *leader);
-        let live = (orca.iter()).position(|live| hook.pane.as_ref() == Some(&live.pane));
-        if let Some(theirs) = theirs.map(|at| herdr.remove(at)) {
-            if busy || theirs.busy {
-                add(&[&hook.cwd, &theirs.cwd], in_herdr(&theirs));
-            }
-        } else if let Some(live) = live.map(|at| orca.remove(at)) {
-            if busy || at_work(&live) {
-                add(&[&hook.cwd, &live.workspace], in_orca(&live));
-            }
-        } else if busy {
-            add(&[&hook.cwd], Elsewhere::default());
+    for theirs in &herdr {
+        let hooks = own(&|(_, leader)| leader.is_some() && *leader == theirs.leader);
+        let mut folders = hooks.iter().map(|h| h.cwd.clone()).collect::<Vec<_>>();
+        folders.push(theirs.said.session.cwd.clone());
+        if crate::status::at_work(hooks, Some(theirs.said.clone()), limit) {
+            add(&folders, in_herdr(theirs));
         }
     }
-    for theirs in herdr.iter().filter(|t| t.busy) {
-        add(&[&theirs.cwd], in_herdr(theirs));
+    for live in &orca {
+        let hooks = own(&|(hook, _)| hook.pane.as_ref() == Some(&live.pane));
+        let mut folders = hooks.iter().map(|h| h.cwd.clone()).collect::<Vec<_>>();
+        folders.push(live.workspace.clone());
+        let said = crate::status::orca_outside(vec![live.clone()]).pop();
+        // One that says nothing certain counts too.
+        let unsure = hooks.is_empty() && said.is_none() && live.state != AgentState::Idle;
+        if unsure || crate::status::at_work(hooks, said, limit) {
+            add(&folders, in_orca(live));
+        }
     }
-    for live in orca.iter().filter(|live| at_work(live)) {
-        add(&[&live.workspace], in_orca(live));
+    for (hook, _) in rest.iter().filter(|(h, _)| h.state != AgentState::Idle) {
+        add(std::slice::from_ref(&hook.cwd), Elsewhere::default());
     }
     (found.into_iter())
         .map(|(row, all)| {
@@ -304,7 +312,7 @@ impl Agents {
                 })
                 .collect::<Vec<_>>();
             let row = |cwd: &str| crate::status::source_of(cwd, &folders, other);
-            self.folder_elsewhere = elsewhere(&hooks, herdr, live.clone(), row);
+            self.folder_elsewhere = elsewhere(&hooks, herdr, live.clone(), self.stale_after, row);
             sessions = crate::status::with_outside(sessions, live, self.stale_after);
         }
         let (light_sessions, light_kinds) = if config.status_lights {
@@ -1429,12 +1437,25 @@ mod tests {
             };
             (session, leader)
         };
+        let says = |state, at| Report {
+            state,
+            reason: None,
+            at,
+            timed: true,
+            from: Source::Herdr,
+        };
         let herdr = |at: &str, leader, app: &str| Theirs {
             at: Some(at.into()),
             leader: Some(leader),
             app: Some(app.into()),
-            cwd: "/w/app".into(),
-            busy: true,
+            said: crate::status::Outside {
+                session: Session {
+                    kind: "",
+                    id: String::new(),
+                    ..hook(None, None).0
+                },
+                reports: vec![says(AgentState::Thinking, SystemTime::now())],
+            },
         };
         let orca = || OrcaSession {
             kind: "claude".into(),
@@ -1449,7 +1470,7 @@ mod tests {
         };
         let row = |hooks: &[(Session, Option<u32>)], theirs: Vec<Theirs>, live| {
             let source = |cwd: &str| Some(cwd.to_owned());
-            let mut found = elsewhere(hooks, theirs, live, source);
+            let mut found = elsewhere(hooks, theirs, live, Duration::from_secs(3600), source);
             let row = found.remove("/w/app").unwrap_or_default();
             assert!(found.is_empty(), "{found:?}");
             (row.name, row.go.map(|go| go.encode()))
@@ -1473,10 +1494,8 @@ mod tests {
             (name("claude+codex · herdr"), None)
         );
         // One at rest beside it isn't in the row.
-        let rests = Theirs {
-            busy: false,
-            ..t8()
-        };
+        let mut rests = t8();
+        rests.said.session.state = AgentState::Idle;
         assert_eq!(row(&[], vec![t7(), rests], vec![]), to_t7());
         // Orca's by its pane; a hook that names none may be another's.
         let to_orca = || (None, name("orca-jump:claude:/w/app"));
@@ -1502,6 +1521,34 @@ mod tests {
         assert_eq!(row(&[], vec![t7()], vec![asks()]), (None, None));
         let rests = signals(AgentState::Thinking, AgentState::Idle);
         assert_eq!(row(&[], vec![t7()], vec![rests]), to_t7());
+        // Two hook sessions in one terminal are its one agent's.
+        let twice = [hook(None, Some(70)), hook(None, Some(70))];
+        assert_eq!(row(&twice, vec![t7()], vec![]), to_t7());
+        let twice = [own[0].clone(), own[0].clone()];
+        assert_eq!(row(&twice, vec![], vec![orca()]), to_orca());
+        // A hook's old word doesn't count once its app says it rests.
+        let dir = crate::status::state_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("session-elsewhere-old"), "thinking\t/w/app\t1\n").unwrap();
+        let said = |pane, leader| {
+            let (mut session, leader) = hook(pane, leader);
+            session.id = "elsewhere-old".into();
+            [(session, leader)]
+        };
+        let now = SystemTime::now() + Duration::from_millis(50);
+        let mut rests = t8();
+        rests.said.session.state = AgentState::Idle;
+        rests.said.reports = vec![says(AgentState::Idle, now)];
+        assert_eq!(
+            row(&said(None, Some(80)), vec![t7(), rests], vec![]),
+            to_t7()
+        );
+        let mut rests = signals(AgentState::Thinking, AgentState::Idle);
+        rests.signal.as_mut().unwrap().at = now;
+        assert_eq!(
+            row(&said(Some("tab:leaf"), None), vec![t7()], vec![rests]),
+            to_t7()
+        );
         // Nothing says where a hook alone runs.
         assert_eq!(row(&[hook(None, Some(1))], vec![], vec![]), (None, None));
     }
