@@ -192,3 +192,29 @@ fn quick_presses_open_one_terminal_and_a_press_clears_finished() {
     assert_eq!(ran(&ui), [jump("rexjump-rx")]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// v9 ticket 185: its terminal popped up once the prompt was sent, and took the focus: nobody
+/// went to it, so it still says it finished.
+#[test]
+fn a_rex_agent_that_popped_up_stays_finished() {
+    let (dir, path) = folder("rexjump-pop", true);
+    let mut ui = Terminal::open_mode(&path, true).unwrap();
+    ui.actions = Dispatcher::with(|_, _, _| Ok("Prompt hello sent to rexjump-pop in Rex".into()));
+    ui.agents.states = vec![("rexjump-pop".into(), "rx".into(), AgentState::Finished)];
+    ui.agents.places = vec![(mappings::Host::Rex, None)];
+    let prompt = Action::Prompt {
+        file: "hello".into(),
+        target: crate::actions::Target::Agent("rexjump-pop".into()),
+        enter: true,
+    };
+    ui.actions.submit(prompt, None).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !ui.notice.contains("sent to") && Instant::now() < until {
+        ui.take_results();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ui.notice.contains("sent to"), "{}", ui.notice);
+    ui.release_all(ModeCause::ReleaseAll).unwrap();
+    assert_eq!(ui.agents.states[0].2, AgentState::Finished);
+    std::fs::remove_dir_all(dir).unwrap();
+}

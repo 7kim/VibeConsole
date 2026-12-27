@@ -480,10 +480,21 @@ fn attach(window: &str, zrex: Option<String>, run: Run, ours: Ours) -> Result<Ve
     Ok([vec![zrex], strings(&to)].concat())
 }
 pub(crate) fn go_to(name: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
+    go_to_by(name, cancelled, &mut |argv| {
+        crate::actions::open_terminal_running(argv)
+    })
+}
+/// [`go_to`], in the terminal that `open` starts.
+pub(crate) fn go_to_by(
+    name: &str,
+    cancelled: &dyn Fn() -> bool,
+    open: &mut dyn FnMut(&[&str]) -> Result<()>,
+) -> Result<String> {
     let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
     let run = &mut |args: &[String]| run(args, cancelled);
-    let open = &mut |argv: &[&str]| crate::actions::open_terminal_running(argv);
-    go_with(&config, name, run, &ours, cancelled, open)
+    let said = go_with(&config, name, run, &ours, cancelled, open)?;
+    crate::actions::shown_in_rex(name);
+    Ok(said)
 }
 /// v9 ticket 166: the agents whose terminal can't be stopped from opening any more.
 static OPENING: Mutex<Vec<String>> = Mutex::new(Vec::new());

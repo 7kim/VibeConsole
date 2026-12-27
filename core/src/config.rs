@@ -34,7 +34,7 @@ const PROJECT_RENAMING_VERSION: u64 = 3;
 /// passwords; older files have none. v10 (v9 ticket 13) adds `stale_after_minutes`, when an
 /// unconfirmed agent's report is too old to count; older files: 30. v11 (v9 ticket 27) adds
 /// `varlock_dir` and a saved password's `varlock`; older files have neither. v12 (v9 ticket 24)
-/// adds `tmux_popup`, whether tmux agents pop up; older files: off.
+/// adds `tmux_popup`, whether tmux agents (since v9 ticket 185 Rex ones too) pop up; older files: off.
 pub const SETTINGS_VERSION: u64 = 12;
 /// v7.7 ticket 209: lights.json's own version: 2 holds the keyboard RGB brightness per
 /// state; a version 1 file's single brightness loads into all four. Ticket 212: 3 holds

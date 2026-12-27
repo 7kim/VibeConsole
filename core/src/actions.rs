@@ -3157,10 +3157,28 @@ thread_local! {
     /// The job this worker runs started a tmux agent.
     static STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-/// v9 ticket 24: a job's result, once the tmux agent it started is shown. Only now: the new
+/// v9 ticket 185: the Rex agents that jobs started and nobody has shown yet, each with the worker
+/// that runs its job.
+static STARTED_REX: std::sync::Mutex<Vec<(thread::ThreadId, String)>> =
+    std::sync::Mutex::new(Vec::new());
+fn take_started(which: impl Fn(thread::ThreadId, &str) -> bool) -> Vec<String> {
+    let mut started = STARTED_REX.lock().unwrap_or_else(|e| e.into_inner());
+    let taken = started.extract_if(.., |(job, name)| which(*job, name));
+    taken.map(|(_, name)| name).collect()
+}
+/// Its job is to open no terminal: Go to did, on any worker, or it ended at once.
+pub(crate) fn shown_in_rex(agent: &str) {
+    take_started(|_, name| name == agent);
+}
+/// v9 ticket 24: a job's result, once the agents it started are shown. Only now: a new
 /// terminal takes the focus, a transition that cancels what still runs, such as its prompt.
-fn then_pop_up(said: Result<String>, show: impl FnOnce() -> Result<()>) -> Result<String> {
-    match STARTED.take().then(show) {
+fn then_pop_up(
+    said: Result<String>,
+    show: impl FnOnce(bool, &[String]) -> Result<()>,
+) -> Result<String> {
+    let me = thread::current().id();
+    let (tmux, rex) = (STARTED.take(), take_started(|job, _| job == me));
+    match (tmux || !rex.is_empty()).then(|| show(tmux, &rex)) {
         Some(Err(e)) => match said {
             Ok(said) => Ok(format!("{said}; not shown: {e}")), // it runs all the same
             Err(error) => Err(format!("{error}; not shown: {e}").into()),
@@ -3168,19 +3186,44 @@ fn then_pop_up(said: Result<String>, show: impl FnOnce() -> Result<()>) -> Resul
         _ => said,
     }
 }
-/// The started agent's window is the current one, shown when the user wants them to pop up.
+/// Opens one Rex agent, unless it is told to stop first.
+type GoTo<'a> = &'a mut dyn FnMut(&str, &dyn Fn() -> bool) -> Result<()>;
+/// The started agents, shown when the user wants them to pop up: one in tmux has the current
+/// window; those in Rex open one by one, as Go to opens them (`go_to`). The first terminal's
+/// focus cancels the job, so from then on that stops none of the others.
 fn pop_up(
     config: &crate::mappings::Config,
+    (in_tmux, in_rex): (bool, &[String]),
+    cancelled: &dyn Fn() -> bool,
     tmux: Tmux,
     open: &mut dyn FnMut() -> Result<()>,
+    go_to: GoTo,
 ) -> Result<()> {
-    if !config.tmux_popup {
+    if !config.tmux_popup || cancelled() {
         return Ok(());
     }
-    let (listed, clients) = tmux(&["list-clients", "-t", "=vibe", "-F", "#{client_name}"])?;
-    match listed && !clients.trim().is_empty() {
+    let opened = std::cell::Cell::new(false);
+    let stop = || !opened.get() && cancelled();
+    let mut show_tmux = || {
+        let (listed, clients) = tmux(&["list-clients", "-t", "=vibe", "-F", "#{client_name}"])?;
+        if listed && !clients.trim().is_empty() {
+            return Ok(());
+        }
+        open().inspect(|()| opened.set(true))
+    };
+    let mut failed = Vec::new();
+    if in_tmux && let Err(e) = show_tmux() {
+        failed.push(e.to_string());
+    }
+    for name in in_rex {
+        match go_to(name, &stop) {
+            Ok(()) => opened.set(true),
+            Err(e) => failed.push(e.to_string()),
+        }
+    }
+    match failed.is_empty() {
         true => Ok(()),
-        false => open(),
+        false => Err(failed.join("; ").into()),
     }
 }
 /// Two agents started together get one terminal: tmux doesn't know of the first one yet.
@@ -3258,7 +3301,7 @@ fn read_prompt(path: &Path) -> Result<Vec<u8>> {
 
 // ponytail: fixed waits; tmux cannot tell when an agent's TUI is ready. Tune here, or use a
 // sequence wait step (ticket 04) when a slower agent needs longer.
-const AGENT_START: Duration = Duration::from_secs(4);
+const AGENT_START: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 4000 });
 const PASTE_SETTLE: Duration = Duration::from_millis(200);
 
 fn wait(duration: Duration, cancelled: &dyn Fn() -> bool) -> Result<()> {
@@ -3362,10 +3405,14 @@ fn reach_agent(
                 &mut |args| crate::rex::run(args, cancelled),
                 &crate::rex::ours,
                 &mut || {
+                    let mut started = STARTED_REX.lock().unwrap_or_else(|e| e.into_inner());
+                    started.push((thread::current().id(), agent_name.into()));
+                    drop(started);
                     turn.take(); // started: the next agent may start while this one settles
                     wait(AGENT_START, cancelled)
                 },
             )
+            .inspect_err(|_| shown_in_rex(agent_name))
             .map(|(place, started)| Reached::Rex(place, started))
         }
         crate::mappings::Host::Herdr if crate::herdr::core() => {
@@ -4398,13 +4445,19 @@ impl Dispatcher {
         let mut dispatcher = Self::build(epoch, move |action, node, cancelled, confirmed| {
             let tap = |keys: Vec<crate::key::Key>| tap(&taps, &asked, keys, cancelled);
             STARTED.set(false);
+            let me = thread::current().id();
+            take_started(|job, _| job == me);
             let said = perform(action, node.map(|node| (node, confirmed)), cancelled, &tap);
-            then_pop_up(said, || {
-                if cancelled() {
-                    return Ok(());
-                }
+            then_pop_up(said, |tmux, rex| {
                 let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
-                pop_up(&config, &mut tmux_status, &mut open_terminal_once)
+                pop_up(
+                    &config,
+                    (tmux, rex),
+                    cancelled,
+                    &mut tmux_status,
+                    &mut open_terminal_once,
+                    &mut |name, stop| crate::rex::go_to(name, stop).map(drop),
+                )
             })
         });
         dispatcher.taps = Some(tap_requests);
@@ -8634,35 +8687,193 @@ mod ensure_tests {
     /// an existing window says "already running"; a tmux failure names its stage. Each name
     /// is one argument; no shell.
     /// v9 ticket 24: off, an agent starts without a window; on, session `vibe` is shown, once.
+    /// v9 ticket 185: the same switch for Rex, where each agent has a terminal of its own.
     #[test]
-    fn a_started_tmux_agent_pops_up_only_when_the_switch_is_on() {
-        let run = |on: bool, clients: &str| {
+    fn a_started_agent_pops_up_only_when_the_switch_is_on() {
+        let run = |on: bool, started: (bool, &[String]), clients: &str| {
             let config = crate::mappings::Config {
                 tmux_popup: on,
                 ..Default::default()
             };
             let mut opened = 0;
+            let mut gone_to = Vec::new();
             let mut tmux = |args: &[&str]| {
                 assert_eq!(args[..3], ["list-clients", "-t", "=vibe"]);
                 Ok((true, clients.to_owned()))
             };
-            pop_up(&config, &mut tmux, &mut || {
+            let mut open = || {
                 opened += 1;
                 Ok(())
-            })
+            };
+            // Each new terminal's focus cancels the job.
+            let focused = std::cell::Cell::new(false);
+            let cancelled = || focused.get();
+            pop_up(
+                &config,
+                started,
+                &cancelled,
+                &mut tmux,
+                &mut open,
+                &mut |name, stop| {
+                    assert!(!stop(), "{name}");
+                    focused.set(true);
+                    gone_to.push(name.to_owned());
+                    Ok(())
+                },
+            )
             .unwrap();
-            opened
+            (opened, gone_to)
         };
-        assert_eq!(run(false, ""), 0);
-        assert_eq!(run(true, ""), 1);
-        assert_eq!(run(true, "/dev/pts/3"), 0, "a terminal shows it already");
+        let two = strings(&["tee", "bee"]);
+        assert_eq!(run(false, (true, &two), ""), (0, vec![]));
+        assert_eq!(run(true, (true, &[]), ""), (1, vec![]));
+        let shown = "/dev/pts/3"; // a terminal shows session vibe already
+        assert_eq!(run(true, (true, &[]), shown), (0, vec![]));
+        assert_eq!(run(true, (false, &two), ""), (0, two.clone()));
+        assert_eq!(run(true, (true, &two), ""), (1, two));
         // Shown after the job that started one, and only then; a failure is in its result.
         let ended = |started: bool| {
             STARTED.set(started);
-            then_pop_up(Ok("sent to codex".into()), || Err("no terminal".into())).unwrap()
+            let show = |_: bool, _: &[String]| Err("no terminal".into());
+            then_pop_up(Ok("sent to codex".into()), show).unwrap()
         };
         assert_eq!(ended(false), "sent to codex");
         assert_eq!(ended(true), "sent to codex; not shown: no terminal");
+    }
+
+    /// v9 ticket 185: a prompt that starts its Rex agent, through a stand-in `rex` that keeps
+    /// what it was told in `rex.log`; an opened terminal is written there too.
+    #[test]
+    fn a_rex_agent_a_prompt_starts_pops_up_once_after_it() {
+        let root = std::env::temp_dir().join(format!("vibeconsole-rex-pop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _stand_in = crate::StandIn::set(&root);
+        fs::create_dir_all(root.join("bin")).unwrap();
+        // What Rex says is the agent: a program that carries its mark.
+        let mut program = std::process::Command::new("sleep")
+            .arg("60")
+            .env("VIBECONSOLE_REX", "tee")
+            .spawn()
+            .unwrap();
+        let script = r#"
+            case "$*" in
+            new*) touch ROOT/runs; echo new >> ROOT/rex.log ;;
+            ls*) [ -e ROOT/runs ] && s='{"session_id":"session:1","label":"vibe-tee"}'
+                echo "{\"sessions\":[$s]}" ;;
+            *' ls -s '*) echo '{"blocks":[{"block_id":"block:1","creator_name":"com.superlogical.terminal"}]}' ;;
+            *process) echo '{"child":{"pid":PID}}' ;;
+            *program_status) echo '{"records":[]}' ;;
+            *modes) echo '{"modes":[]}' ;;
+            send*) echo prompt >> ROOT/rex.log ;;
+            *) echo "$*" >> ROOT/rex.log ;;
+            esac"#;
+        let script = (script.replace("ROOT", root.to_str().unwrap()))
+            .replace("PID", &program.id().to_string());
+        fs::write(root.join("bin/rex"), script).unwrap();
+        let scope = "while [ \"$1\" != -- ]; do shift; done; shift; p=$1; shift; exec sh ROOT/bin/$p \"$@\"";
+        let scope = scope.replace("ROOT", root.to_str().unwrap());
+        fs::write(root.join("bin/systemd-run"), scope).unwrap();
+        let prompts = prompts_dir().unwrap();
+        fs::create_dir_all(&prompts).unwrap();
+        fs::write(prompts.join("hello"), "Hello there").unwrap();
+        let mut agent = crate::mappings::Agent::new("tee", "claude", "tee").unwrap();
+        agent.host = crate::mappings::Host::Rex;
+        let path = crate::mappings::config_path().unwrap();
+        let switch = |on: bool| {
+            let config = crate::mappings::Config {
+                agents: vec![agent.clone()],
+                mappings: Vec::new(),
+                tmux_popup: on,
+                ..Default::default()
+            };
+            crate::mappings::save_config(&path, &config).unwrap();
+        };
+        let zrex = root.join("bin/zrex");
+        fs::write(&zrex, "").unwrap();
+        // As a worker runs it; the log, and what it said.
+        let job = |action: &Action, goes: bool, cancel: bool| {
+            let log = root.join("rex.log");
+            let _ = fs::remove_file(&log);
+            let stop = std::cell::Cell::new(false);
+            let cancelled = || stop.get();
+            let mut open = |argv: &[&str]| {
+                assert_eq!(argv[..4], ["zrex", "-S", "local", "attach"]);
+                // It finished before its terminal came.
+                crate::status::write("tee", crate::status::AgentState::Finished).unwrap();
+                let was = fs::read_to_string(&log).unwrap_or_default();
+                fs::write(&log, was + "opened\n").unwrap();
+                Ok(())
+            };
+            let said = perform(action, None, &cancelled, &|_| Ok(()));
+            if goes {
+                // The user's press, on another worker.
+                let (root, log) = (root.clone(), log.clone());
+                let press = move || {
+                    let _stand_in = crate::StandIn::set(&root);
+                    let was = fs::read_to_string(&log).unwrap();
+                    crate::rex::go_to_by("tee", &|| false, &mut |_| {
+                        Ok(fs::write(&log, format!("{was}opened\n"))?)
+                    })
+                    .map_err(|e| e.to_string())
+                };
+                thread::spawn(press).join().unwrap().unwrap();
+            }
+            stop.set(cancel);
+            let said = then_pop_up(said, |tmux, rex| {
+                let config = crate::mappings::read_config(&path)?;
+                let vibe = &mut || panic!("a terminal on session vibe");
+                let started = (tmux, rex);
+                let go_to = &mut |name: &str, stop: &dyn Fn() -> bool| {
+                    crate::rex::go_to_by(name, stop, &mut open).map(drop)
+                };
+                pop_up(&config, started, &cancelled, &mut tmux_status, vibe, go_to)
+            });
+            let log = fs::read_to_string(&log).unwrap_or_default();
+            (
+                log.split_whitespace().collect::<Vec<_>>().join(" "),
+                said.unwrap(),
+            )
+        };
+        let run = |action: &Action, cancel: bool| job(action, false, cancel);
+        let ends = || fs::remove_file(root.join("runs")).unwrap();
+        let prompt = Action::Prompt {
+            file: "hello".into(),
+            target: Target::Agent("tee".into()),
+            enter: true,
+        };
+        let sent = "Prompt hello sent to tee in Rex";
+        switch(false);
+        assert_eq!(run(&prompt, false), ("new prompt".into(), sent.into()));
+        ends();
+        switch(true);
+        let (log, said) = run(&prompt, false);
+        assert_eq!(log, "new prompt opened");
+        assert_eq!(said, sent);
+        // Opening it is nobody looking.
+        let state = crate::status::read("tee");
+        assert_eq!(state, crate::status::AgentState::Finished);
+        assert_eq!(run(&prompt, false).0, "prompt", "it runs already");
+        // A sequence that starts it.
+        ends();
+        let start = Step::Agent("tee".into());
+        let start = Action::Sequence(vec![start]);
+        assert_eq!(run(&start, false).0, "new opened");
+        // The user went to it before the job was done: that is the one terminal.
+        ends();
+        assert_eq!(job(&start, true, false).0, "new opened");
+        // Paused since: no terminal opens late.
+        ends();
+        assert_eq!(run(&prompt, true).0, "new prompt");
+        // Without zrex the agent has its prompt all the same.
+        ends();
+        fs::remove_file(&zrex).unwrap();
+        let (log, said) = run(&prompt, false);
+        assert_eq!(log, "new prompt");
+        let why = crate::rex::NO_ZREX;
+        assert_eq!(said, format!("{sent}; not shown: tee: {why}"));
+        program.kill().unwrap();
+        program.wait().unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// v9 ticket 158: each job says how it ended, by its own number: what went out, also when a
