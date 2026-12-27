@@ -2222,7 +2222,7 @@ impl Pages {
             if !row.state.asks() {
                 continue;
             }
-            let open = row.host.is_some().then_some(Open::Agent(number));
+            let open = Some(Open::Agent(number));
             let mut cells = vec![
                 Cell::from(row.name.as_str()),
                 row.project.as_str().into(),
@@ -2234,7 +2234,7 @@ impl Pages {
             if row.closes {
                 cells.push(CLOSES.into());
             }
-            entries.push(Row::columns(reach(open), Table::Focus, cells, open));
+            entries.push(Row::columns(Kind::Plain, Table::Focus, cells, open));
         }
         if entries.is_empty() {
             entries.push(Row::new(Kind::Plain, "Nobody needs you right now.", None));
@@ -2253,34 +2253,12 @@ impl Pages {
             entries,
         )]
     }
-    /// v7.7 ticket 151: Live's panes: its buttons, Agents, the controller map, Pads and buttons,
-    /// Toggles.
-    fn live_rows(&self, run: &Run) -> Vec<Pane> {
-        let one = |line: String, open: Option<Open>| Row::new(Kind::Plain, line, open);
-        let buttons = tab_rows(0, run.running)
-            .into_iter()
-            .filter_map(|(name, target)| Some(one(name.into(), Some(Open::Command(target?.0)))))
-            .collect::<Vec<_>>();
-        let view = if self.agent_cards {
-            "View: Table  [Gallery]"
-        } else {
-            "View: [Table]  Gallery"
-        };
-        let mut agents = vec![one(view.into(), Some(Open::AgentsView))];
-        let rows = run.agent_rows();
-        if rows.is_empty() {
-            agents.push(one(
-                "No agents yet · Enter: Add agent".into(),
-                Some(Open::Command(AGENT)),
-            ));
-            agents.push(one(
-                "Agents in other terminals appear once Status light sources lists their folder."
-                    .into(),
-                None,
-            ));
-        } else if self.agent_cards {
-            for (number, row) in rows.iter().enumerate() {
-                let open = row.host.is_some().then_some(Open::Agent(number));
+    /// Agents as cards or as a table.
+    fn agent_pane(&self, rows: &[(usize, AgentRow)]) -> Vec<Row> {
+        let mut agents = Vec::new();
+        if self.agent_cards {
+            for (number, row) in rows {
+                let open = Some(Open::Agent(*number));
                 let numbers = row.context.as_ref().map(|(numbers, _)| numbers);
                 let card = Card {
                     name: row.name.clone(),
@@ -2306,7 +2284,7 @@ impl Pages {
                 agents.push(Row {
                     lines: Vec::new(),
                     card: Some(card),
-                    ..Row::new(reach(open), "", open)
+                    ..Row::new(Kind::Plain, "", open)
                 });
             }
         } else {
@@ -2322,8 +2300,8 @@ impl Pages {
             ];
             let names = names.map(Cell::from).into();
             agents.push(Row::columns(Kind::Heading, Table::Agents, names, None));
-            for (number, row) in rows.iter().enumerate() {
-                let open = row.host.is_some().then_some(Open::Agent(number));
+            for (number, row) in rows {
+                let open = Some(Open::Agent(*number));
                 let (used, tokens) =
                     (row.context.as_ref()).map_or((None, None), |(n, _)| (n.used, n.tokens));
                 // v9 ticket 03: every state shows how long it has lasted.
@@ -2339,7 +2317,7 @@ impl Pages {
                     row.hour.clone(),
                 ];
                 let cells = cells.map(Cell::from).into();
-                agents.push(Row::columns(reach(open), Table::Agents, cells, open));
+                agents.push(Row::columns(Kind::Plain, Table::Agents, cells, open));
                 // v9 ticket 03: its model, cost and the numbers' age, under it (review: an
                 // entry of its own, so the row's selection mark stays on the row, and always
                 // there, so a refresh never moves the selection).
@@ -2356,6 +2334,38 @@ impl Pages {
                     ..Row::new(Kind::Detail, numbers, None)
                 });
             }
+        }
+        agents
+    }
+    /// v7.7 ticket 151: Live's panes: its buttons, Agents, the controller map, Pads and buttons,
+    /// Toggles.
+    fn live_rows(&self, run: &Run) -> Vec<Pane> {
+        let one = |line: String, open: Option<Open>| Row::new(Kind::Plain, line, open);
+        let buttons = tab_rows(0, run.running)
+            .into_iter()
+            .filter_map(|(name, target)| Some(one(name.into(), Some(Open::Command(target?.0)))))
+            .collect::<Vec<_>>();
+        let view = if self.agent_cards {
+            "View: Table  [Gallery]"
+        } else {
+            "View: [Table]  Gallery"
+        };
+        let mut agents = vec![one(view.into(), Some(Open::AgentsView))];
+        // Each with its place in `agent_rows`, which `Open::Agent` names.
+        let rows = run.agent_rows().into_iter().enumerate();
+        let (added, others) = rows.partition::<Vec<_>, _>(|(_, row)| row.host.is_some());
+        if added.is_empty() {
+            agents.push(one(
+                "No agents yet · Enter: Add agent".into(),
+                Some(Open::Command(AGENT)),
+            ));
+            agents.push(one(
+                "Agents in other terminals appear once Status light sources lists their folder."
+                    .into(),
+                None,
+            ));
+        } else {
+            agents.extend(self.agent_pane(&added));
         }
         // v7.9 tickets 151, 153: app-server agents' last turns, a failure naming its stage.
         for note in &run.agents.turn_notes {
@@ -2384,6 +2394,12 @@ impl Pages {
                 agents,
             ),
         ];
+        if !others.is_empty() {
+            panes.push((
+                "Other agents · not started by VibeConsole".into(),
+                self.agent_pane(&others),
+            ));
+        }
         // v7.7 ticket 160: the controller map.
         if let Some(config) = &self.view {
             let bank = if self.map_bank_b {
@@ -2453,13 +2469,6 @@ impl Pages {
             panes.push((format!("Toggles · {on} of {} on", toggles.len()), lines));
         }
         panes
-    }
-}
-/// An agent's row: only one VibeConsole runs can be gone to.
-fn reach(open: Option<Open>) -> Kind {
-    match open {
-        Some(_) => Kind::Plain,
-        None => Kind::Unavailable,
     }
 }
 /// The model, cost and the numbers' age, or that none is known.

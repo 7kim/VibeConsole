@@ -92,9 +92,9 @@ fn every_page_lists_its_rows_without_a_terminal() {
             .2
     };
     assert_eq!(opens("1 Live", "▶ Resume"), Some(Open::Command(1)));
-    // The agent that asks is first and can be gone to; a session found outside can't.
+    // The agent that asks is first; one found outside can be selected too.
     assert_eq!(opens("1 Live", "claude"), Some(Open::Agent(0)));
-    assert_eq!(opens("1 Live", "app"), None);
+    assert_eq!(opens("1 Live", "app"), Some(Open::Agent(1)));
     assert_eq!(opens("2 Mappings", "/configure"), Some(Open::Command(0)));
     assert_eq!(
         opens("3 Agents", "claude · tmux"),
@@ -182,7 +182,7 @@ fn no_row_carries_a_terminals_drawing() {
     assert_eq!(kind("Assign"), Kind::Heading);
     assert_eq!(kind("/configure"), Kind::Plain);
     assert_eq!(kind("Start over"), Kind::Danger);
-    assert_eq!(kind("app"), Kind::Unavailable, "a session found outside");
+    assert_eq!(kind("app"), Kind::Plain, "a session found outside");
     assert_eq!(kind("Pad 1 · Copy"), Kind::Pressed);
     // The map's cells: the mapped pad has its mark beside its text, not in it.
     let pads = kinds

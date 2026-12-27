@@ -7582,7 +7582,9 @@ fn orca_pair(ui: &mut Terminal, kinds: [&str; 2], tab: &str) {
 /// Live's agent entries at 140 columns; a row's numbers line (an entry of its own) joined to it.
 fn live_text(ui: &Terminal) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
-    for (lines, _) in ui.tab_panes(0, 140, usize::MAX).remove(1).1 {
+    let agents = |title: &str| title.starts_with("Agents ·") || title.starts_with("Other agents");
+    let panes = ui.tab_panes(0, 140, usize::MAX).into_iter();
+    for (lines, _) in panes.filter(|(t, _)| agents(t)).flat_map(|(_, rows)| rows) {
         if lines.len() > 1 {
             rows.extend(lines); // the limits entry: a line per account
             continue;
@@ -11277,15 +11279,7 @@ fn live_agents_sort_go_to_the_agent_and_switch_to_cards() {
         .collect::<Vec<_>>();
     assert_eq!(
         order,
-        [
-            "asker",
-            "orca-claude",
-            "busy",
-            "outside",
-            "idler",
-            "herdr-one",
-            "done"
-        ]
+        ["asker", "orca-claude", "busy", "idler", "herdr-one", "done"]
     );
     let rows = lines[2..]
         .iter()
@@ -11295,7 +11289,6 @@ fn live_agents_sort_go_to_the_agent_and_switch_to_cards() {
         "NEEDS INPUT",
         "DECISION",
         "WORKING",
-        "WORKING",
         "IDLE",
         "IDLE",
         "FINISHED",
@@ -11303,16 +11296,18 @@ fn live_agents_sort_go_to_the_agent_and_switch_to_cards() {
         assert!(line.contains('●') && line.contains(word), "{line}");
     }
     assert!(rows[0].contains("VibeConsole") && rows[0].contains("/VibeConsole/docs"));
-    assert!(rows[5].contains("—"), "herdr without a folder: {}", rows[5]);
-    let outside = agents
-        .iter()
-        .find(|(l, _)| l[0].contains("outside"))
-        .unwrap();
-    assert!(outside.1.is_none(), "an outside session opens nothing");
+    assert!(rows[4].contains("—"), "herdr without a folder: {}", rows[4]);
+    let (title, others) = &wide[2];
+    assert!(title.starts_with("Other agents"), "{title}");
+    assert!(
+        others
+            .iter()
+            .any(|(l, _)| l[0].contains("outside") && l[0].contains("WORKING"))
+    );
 
     // Entries: Resume, Release all, Quit, Quit until next login, View, (heading), asker,
     // orca-claude, busy,
-    // (outside), idler, herdr-one, done. "done" is never entered: it would clear a real
+    // idler, herdr-one, done; then outside. "done" is never entered: it would clear a real
     // status file.
     ui.menu = 0;
     ui.live_start = false; // counted from the first row (ticket 205 starts elsewhere)
@@ -11322,7 +11317,7 @@ fn live_agents_sort_go_to_the_agent_and_switch_to_cards() {
     steps.extend([Key::Enter, Key::Enter].map(Step::Key)); // Go to it
     steps.extend(down(1)); // orca-claude
     steps.extend([Key::Enter, Key::Enter].map(Step::Key)); // Go to it
-    steps.extend(down(3)); // busy, (outside skipped), idler, herdr-one
+    steps.extend(down(3)); // busy, idler, herdr-one
     steps.extend([Key::Enter, Key::Enter].map(Step::Key)); // Go to it
     steps.extend((0..5).map(|_| Step::Key(Key::Up))); // idler, busy, orca, asker, View
     steps.push(Step::Key(Key::Enter));
@@ -15826,7 +15821,8 @@ fn live_rows_name_the_program_that_reported_them() {
     }
     for width in [60, 120] {
         let panes = ui.tab_panes(0, width, usize::MAX);
-        let (_, agents) = panes.iter().find(|(t, _)| t.starts_with("Agents")).unwrap();
+        let mut panes = panes.iter();
+        let (_, agents) = panes.find(|(t, _)| t.starts_with("Other agents")).unwrap();
         let lines = agents.iter().map(|(l, _)| l[0].clone()).collect::<Vec<_>>();
         let codex = (lines.iter())
             .find(|l| l.split_whitespace().nth(1) == Some("codex"))

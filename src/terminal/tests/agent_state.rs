@@ -822,3 +822,95 @@ fn codexs_memory_job_is_no_row_and_no_light() {
     std::fs::remove_file(mine).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Agents the user started elsewhere have a pane of their own under Agents, in both views; its
+/// rows are reached with the arrows, and Enter goes to one that can be shown and says of another
+/// how to add it.
+#[test]
+fn other_agents_have_their_own_pane_and_can_be_gone_to() {
+    use vibeconsole_core::session::agents::Elsewhere;
+    let (dir, mut ui, ran, _) = configure_session("other-agents");
+    ui.status_at = Instant::now() + Duration::from_secs(3600);
+    ui.agents.states = vec![("mine".into(), "w1".into(), Idle)];
+    let panes = |ui: &Terminal| {
+        (ui.tab_panes(0, 140, usize::MAX).into_iter())
+            .map(|(title, rows)| {
+                let lines = rows.into_iter().flat_map(|(lines, _)| lines);
+                (title, lines.collect::<Vec<_>>().join("\n"))
+            })
+            .collect::<Vec<_>>()
+    };
+    const OTHERS: &str = "Other agents · not started by VibeConsole";
+    assert!(!panes(&ui).iter().any(|(title, _)| title == OTHERS));
+    let (theirs, unknown) = ("/srv/site", "/srv/plain");
+    ui.lights.sessions = vec![
+        (theirs.into(), Thinking, 0),
+        (unknown.into(), NeedsInput, 0),
+    ];
+    let go = crate::actions::Action::HerdrFocus("@t7".into());
+    let known = Elsewhere {
+        name: Some("claude · herdr".into()),
+        go: Some(go.clone()),
+    };
+    ui.agents.folder_elsewhere = [(theirs.to_owned(), known)].into();
+    for cards in [false, true] {
+        ui.pages.agent_cards = cards;
+        let shown = panes(&ui);
+        let (title, agents) = &shown[1];
+        assert!(title.starts_with("Agents · "), "{title}");
+        assert!(
+            agents.contains("mine") && !agents.contains("plain"),
+            "{agents}"
+        );
+        assert!(!agents.contains("claude · herdr"), "{agents}");
+        let (title, others) = &shown[2];
+        assert_eq!(title, OTHERS);
+        assert!(!others.contains("mine"), "{others}");
+        // The most urgent first, then the herdr one by its program, its folder beside it.
+        let at = |word: &str| {
+            others
+                .find(word)
+                .unwrap_or_else(|| panic!("{word}: {others}"))
+        };
+        assert!(at("plain") < at("claude · herdr"), "{others}");
+        assert!(at("INPUT") < at("WORKING"), "{others}");
+    }
+    ui.pages.agent_cards = false;
+    // From the list's agent: the one nothing is known of, then herdr's.
+    let press = |ui: &mut Terminal, keys: &[Key]| {
+        ui.script = Some(Play {
+            steps: keys.iter().copied().map(Step::Key).collect(),
+            ..Play::default()
+        });
+        ui.at_menu = true;
+        assert_eq!(command_menu(ui).unwrap(), None);
+        ui.script.take().unwrap().screens.join("\n")
+    };
+    use Key::{Character, Down, Enter, Escape};
+    ui.live_start = true;
+    let shown = press(&mut ui, &[Down, Enter, Escape]);
+    assert!(
+        shown.contains("VibeConsole didn't start this one"),
+        "{shown}"
+    );
+    assert!(shown.contains("3 Agents › Add agent"), "{shown}");
+    assert!(ran.try_recv().is_err(), "nothing is offered or run");
+    ui.live_start = true;
+    let shown = press(&mut ui, &[Down, Down, Enter, Enter, Escape]);
+    assert!(shown.contains("Go to it"), "{shown}");
+    assert_eq!(ran.recv_timeout(Duration::from_secs(2)).unwrap(), go);
+    // Focus lists the one that asks, and Enter works there too.
+    ui.notice.clear();
+    let shown = press(&mut ui, &[Character(b'z'), Enter, Escape, Escape]);
+    assert!(
+        shown.contains("Focus · the agents that need you"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("VibeConsole didn't start this one"),
+        "{shown}"
+    );
+    // Its word can't be saved on a control: the terminal is gone tomorrow.
+    assert!(crate::actions::Action::parse(&go.encode()).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -4431,7 +4431,10 @@ impl Dispatcher {
                 return Err("dictation needs a simple agent name".into());
             }
             dictated_text(text.as_bytes().to_vec())?;
-        } else if !matches!(action, Action::CloseAgent { .. }) {
+        // Neither can be saved: `@t7` is a terminal in herdr now (`herdr::go_to` checks it).
+        } else if !matches!(&action, Action::CloseAgent { .. })
+            && !matches!(&action, Action::HerdrFocus(at) if at.starts_with('@'))
+        {
             action.validate()?;
         }
         if self.flow_reopening() {

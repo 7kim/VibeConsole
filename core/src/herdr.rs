@@ -137,6 +137,18 @@ enum Kind {
     /// Whether it is the agent can't be told, and why.
     Unsure(String),
 }
+/// An agent in herdr VibeConsole didn't start.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Theirs {
+    /// `t7`; None in the older terminal version, which can't be asked for one.
+    pub at: Option<String>,
+    /// The first process of its terminal.
+    pub leader: Option<u32>,
+    /// What its program calls itself (`claude-code`).
+    pub app: Option<String>,
+    pub cwd: String,
+    pub busy: bool,
+}
 fn labelled(terminal: &Value, window: &str) -> bool {
     terminal["labels"][LABEL] == window
 }
@@ -261,6 +273,23 @@ impl Rows {
             }
         }
     }
+    /// The same, by where each runs.
+    fn theirs(&self) -> Vec<Theirs> {
+        (self.0.iter())
+            .filter(|(_, t)| not_ours(t))
+            .filter_map(|(at, t)| {
+                Some(Theirs {
+                    at: Some(at.clone()),
+                    leader: t["pid"].as_u64().and_then(|pid| pid.try_into().ok()),
+                    app: (t["status"]["app"].as_str())
+                        .map(crate::status::one_line)
+                        .filter(|app| !app.is_empty()),
+                    cwd: folder(t)?.into(),
+                    busy: report(t)?.state != crate::status::AgentState::Idle,
+                })
+            })
+            .collect()
+    }
     fn unsure(&self, window: &str) -> Option<String> {
         self.0.values().find_map(|t| match kind(t, window) {
             Kind::Unsure(why) => Some(why),
@@ -291,14 +320,12 @@ impl Rows {
     /// What VibeConsole didn't start, for the folder lights.
     fn sessions(&self) -> Vec<Outside> {
         (self.0.values())
-            .filter(|t| t["state"] == "live" && t["labels"][LABEL].is_null() && reports(t))
+            .filter(|t| not_ours(t))
             .filter_map(|t| {
                 let report = report(t)?;
                 let session = Session {
                     state: report.state,
-                    cwd: (t["foreground"]["cwd"].as_str())
-                        .or(t["cwd"].as_str())?
-                        .into(),
+                    cwd: folder(t)?.into(),
                     kind: "",
                     pane: None,
                     id: String::new(),
@@ -311,6 +338,13 @@ impl Rows {
             })
             .collect()
     }
+}
+/// An agent in a terminal VibeConsole didn't start.
+fn not_ours(terminal: &Value) -> bool {
+    terminal["state"] == "live" && terminal["labels"][LABEL].is_null() && reports(terminal)
+}
+fn folder(terminal: &Value) -> Option<&str> {
+    (terminal["foreground"]["cwd"].as_str()).or(terminal["cwd"].as_str())
 }
 fn report(terminal: &Value) -> Option<Report> {
     let at = crate::status::host_time(terminal["status_ms"].as_u64()?)?;
@@ -490,13 +524,22 @@ pub(crate) fn window(word: &str, cancelled: &dyn Fn() -> bool) -> Result<String>
     Ok(format!("herdr: {name}"))
 }
 /// Shows `name`'s terminal in the app's window when that is open, else in a terminal.
+/// `@t7`: that terminal, of an agent VibeConsole didn't start; its tabs are the user's own.
 pub(crate) fn go_to(name: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
-    let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
-    let agent = (config.agents.iter()).find(|a| a.name == name && a.host.backend().named);
-    let at = find(agent.map_or(name, |a| &a.window), &mut |args| {
-        run(args, cancelled)
-    })?;
-    match show(&at, true, &mut |args| window_does(args, cancelled)) {
+    let theirs = name.strip_prefix('@');
+    let run: Run = &mut |args| self::run(args, cancelled);
+    let at = match theirs {
+        Some(at) => there(at, run)?,
+        None => {
+            let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
+            let agent = (config.agents.iter()).find(|a| a.name == name && a.host.backend().named);
+            find(agent.map_or(name, |a| &a.window), run)?
+        }
+    };
+    let name = theirs.map_or(name, |_| "the agent");
+    match show(&at, theirs.is_none(), &mut |args| {
+        window_does(args, cancelled)
+    }) {
         Ok(()) => {
             return Ok(format!(
                 "herdr's window shows {name}; whether it is in front can't be told"
@@ -511,6 +554,18 @@ pub(crate) fn go_to(name: &str, cancelled: &dyn Fn() -> bool) -> Result<String> 
     Ok(format!(
         "Opened {name} in a terminal (Ctrl+\\ leaves it running)."
     ))
+}
+/// The terminal `at`, while the agent VibeConsole didn't start is still in it.
+fn there(at: &str, run: Run) -> Result<String> {
+    const ENDED: &str = "that agent has ended in herdr";
+    let at = address(&at.into()).ok_or("not a herdr terminal")?;
+    let terminal = match run(&strings(&["get", "--json", &at])) {
+        Err(e) if e.to_string().ends_with("(not_found)") || e.to_string() == NOT_RUNNING => {
+            return Err(ENDED.into());
+        }
+        said => json(&said?)?,
+    };
+    not_ours(&terminal).then_some(at).ok_or(ENDED.into())
 }
 /// The named agents in herdr-core, for a list to pick from.
 pub fn named() -> Result<Vec<String>> {
@@ -573,6 +628,9 @@ fn watched<T>(look: impl FnOnce(&std::result::Result<Rows, ()>) -> T) -> Option<
 }
 pub fn seen(window: &str) -> Option<Seen> {
     watched(|rows| rows.as_ref().map_or(Seen::Unknown, |r| r.seen(window)))
+}
+pub(crate) fn theirs() -> Vec<Theirs> {
+    watched(|rows| rows.as_ref().map_or(Vec::new(), Rows::theirs)).unwrap_or_default()
 }
 pub(crate) fn sessions() -> Vec<Outside> {
     watched(|rows| rows.as_ref().map_or(Vec::new(), Rows::sessions)).unwrap_or_default()
@@ -924,6 +982,31 @@ mod tests {
         let sessions = rows.sessions();
         assert_eq!(sessions[0].session.cwd, "/home/user/site");
         assert_eq!(sessions[0].session.state, AgentState::NeedsDecision);
+        let theirs = Theirs {
+            at: Some("t9".into()),
+            leader: Some(689268),
+            app: Some("standin".into()),
+            cwd: "/home/user/site".into(),
+            busy: true,
+        };
+        assert_eq!(rows.theirs(), [theirs]);
+    }
+
+    /// Go to one VibeConsole didn't start: its own terminal, only while the agent is in it.
+    #[test]
+    fn going_to_an_agent_of_the_users_needs_it_there() {
+        let to = |at: &str, edit: &dyn Fn(&mut Value)| {
+            let mut core = Core::new(Some("get"));
+            core.said["get"]["labels"] = serde_json::json!({});
+            edit(&mut core.said["get"]);
+            there(at, &mut |a| core.run(a)).map_err(|e| e.to_string())
+        };
+        assert_eq!(to("t9", &|_| {}), Ok("t9".into()));
+        assert!(to("t9; rm", &|_| {}).is_err() && to("--all", &|_| {}).is_err());
+        let ended =
+            |said: std::result::Result<String, String>| said.unwrap_err().contains("has ended");
+        assert!(ended(to("t9", &|t| t["status"] = Value::Null)));
+        assert!(ended(to("t9", &|t| t["state"] = "finished".into())));
     }
 
     #[test]

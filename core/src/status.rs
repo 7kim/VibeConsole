@@ -1179,7 +1179,7 @@ pub(crate) struct Outside {
 }
 /// Orca's live sessions as folder sessions; one whose only word is from ahead of the clock, or
 /// one VibeConsole doesn't know, says nothing.
-fn orca_outside(live: Vec<OrcaSession>) -> Vec<Outside> {
+pub(crate) fn orca_outside(live: Vec<OrcaSession>) -> Vec<Outside> {
     (live.into_iter())
         .filter_map(|live| {
             let timed = live.updated.map(|ms| host_time(ms).is_some());
@@ -1214,6 +1214,20 @@ pub fn with_outside(
         false => untimed(herdr_sessions(&herdr_list())),
     });
     newest_in_folders(hooks, outside, limit)
+}
+/// The agents in herdr that VibeConsole didn't start.
+pub(crate) fn in_herdr() -> Vec<crate::herdr::Theirs> {
+    if crate::herdr::core() {
+        return crate::herdr::theirs();
+    }
+    let theirs = |s: Session| crate::herdr::Theirs {
+        at: None,
+        leader: None,
+        app: None,
+        busy: s.state != AgentState::Idle,
+        cwd: s.cwd,
+    };
+    (herdr_sessions(&herdr_list()).into_iter().map(theirs)).collect()
 }
 fn untimed(sessions: Vec<Session>) -> Vec<Outside> {
     let untimed = |session| Outside {
@@ -1486,7 +1500,7 @@ pub fn session_pid_in(dir: &Path, id: &str) -> Option<u32> {
 }
 /// The `source_states` entry a session in `cwd` belongs to: the deepest light folder holding
 /// it, else (with `other`) its own folder.
-fn source_of(cwd: &str, folders: &[(String, i8)], other: Option<i8>) -> Option<String> {
+pub(crate) fn source_of(cwd: &str, folders: &[(String, i8)], other: Option<i8>) -> Option<String> {
     let folder = (folders.iter())
         .filter(|(folder, _)| within(cwd, folder))
         .max_by_key(|(folder, _)| folder.len());
