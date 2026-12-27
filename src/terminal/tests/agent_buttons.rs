@@ -348,6 +348,45 @@ fn a_t3_agent_says_why_it_cannot_be_closed() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// v9 ticket 183: a T3 Code agent's menu offers Settle its thread, unavailable with why while
+/// it works or waits; picked when it can't, it says why and starts no job. Close now keeps its
+/// own reason, and an agent elsewhere has no such row.
+#[test]
+fn a_t3_agent_settles_its_thread_only_once_its_turn_is_over() {
+    let (dir, mut ui, ran) = agents("buttons-settle", &[("bt-settle", Lives::T3)], Ok("Closed"));
+    for (state, why) in [
+        (Thinking, "it is working; settle it once its turn is over"),
+        (NeedsInput, "it is waiting for your answer in T3 Code"),
+    ] {
+        ui.agents.states[0].2 = state;
+        let screens = on_live(&mut ui, pick_row(4));
+        assert!(
+            // The row is cut at the pane's width.
+            screens.contains(&format!("Settle its thread (unavailable: {}", &why[..20])),
+            "{screens}"
+        );
+        assert!(
+            screens.contains("Close now (unavailable: archive its thread in T3 Code)"),
+            "{screens}"
+        );
+        assert_eq!(
+            ui.notice,
+            format!("bt-settle: Settle its thread is unavailable: {why}")
+        );
+        no_job(&ran);
+    }
+    // Its turn is over, but it has no thread yet: nothing to settle, and nothing is run.
+    ui.agents.states[0].2 = Idle;
+    on_live(&mut ui, pick_row(4));
+    assert!(ui.notice.contains("no T3 Code thread yet"), "{}", ui.notice);
+    no_job(&ran);
+    std::fs::remove_dir_all(dir).unwrap();
+    let (dir, mut ui, _ran) = agents("buttons-no-settle", &[("bt-tmux", Lives::Tmux)], Ok("ok"));
+    let screens = on_live(&mut ui, keys(&[Escape]));
+    assert!(!screens.contains("Settle its thread"), "{screens}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn the_pop_up_switch_is_saved_and_says_what_it_does() {
     let (dir, ui, _ran) = agents("buttons-pop", &[], Ok("done"));
@@ -580,12 +619,14 @@ fn a_mark_is_the_same_on_both_pages() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// 3 Agents' own rows come after the four, and each does what it says.
+/// 3 Agents' own rows come after the four (and T3 Code's Settle its thread, v9 ticket 183), and
+/// each does what it says.
 #[test]
 fn the_pages_own_rows_do_what_they_say() {
     let own = |name: &str, host, at: usize, then: &[Key]| {
         let (dir, mut ui, _ran) = agents(name, &[(name, host)], Ok("ok"));
-        let steps = pick_row(4 + at).into_iter().chain(keys(then)).collect();
+        let first = if host == Lives::T3 { 5 } else { 4 };
+        let steps = pick_row(first + at).into_iter().chain(keys(then)).collect();
         let screens = on_agents(&mut ui, steps);
         let config = mappings::load_config(&ui.path).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
