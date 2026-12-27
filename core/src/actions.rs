@@ -1038,6 +1038,19 @@ impl Action {
             _ => Vec::new(),
         }
     }
+    /// The tmux windows it goes to.
+    pub fn tmux_jumps(&self) -> Vec<&str> {
+        match self {
+            Self::TmuxJump(window) => vec![window],
+            Self::Sequence(steps) | Self::PressSequence(steps) => (steps.iter())
+                .filter_map(|step| match step {
+                    Step::Do(Self::TmuxJump(window)) => Some(window.as_str()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
     /// The agents in Rex it opens (v9 ticket 166).
     pub fn rex_jumps(&self) -> Vec<String> {
         (self.clone().rex_jumps_mut().into_iter())

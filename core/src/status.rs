@@ -1594,18 +1594,31 @@ fn own_terminal(agent: &crate::mappings::Agent) -> bool {
         }
 }
 
-/// Finished agents to clear: the attached `vibe` session shows that agent's window.
-/// `active` is (session attached, active window name) from tmux, None when unavailable.
-pub fn attended(
-    agents: &[(String, String, AgentState)],
-    active: Option<(bool, String)>,
-) -> Vec<&str> {
-    let Some((true, window)) = active else {
-        return Vec::new();
+/// v9 ticket 184: how long a finished agent says so, also while its terminal is used.
+const FINISHED_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+/// A new terminal reports the focus it opens with as use, up to a second later.
+const OPENING: u64 = 2;
+
+/// Finished agents to clear: a terminal that shows the agent's window was used after `finished`,
+/// the time of its report. `used` is from [`tmux_used`].
+pub fn attended<'a>(
+    agents: &'a [(String, String, AgentState)],
+    used: &[(String, u64)],
+    finished: impl Fn(&str) -> Option<std::time::SystemTime>,
+) -> Vec<&'a str> {
+    let seen = |name: &str, window: &str| {
+        let Some(at) = finished(name) else {
+            return false;
+        };
+        let second = at
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |at| at.as_secs());
+        at.elapsed().is_ok_and(|age| age >= FINISHED_FOR)
+            && used.iter().any(|(w, last)| w == window && *last > second)
     };
     agents
         .iter()
-        .filter(|(_, w, state)| *state == AgentState::Finished && *w == window)
+        .filter(|(name, w, state)| *state == AgentState::Finished && seen(name, w))
         .map(|(name, _, _)| name.as_str())
         .collect()
 }
@@ -1624,14 +1637,23 @@ pub fn vanished(
         .collect()
 }
 
-/// Attached flag and active window of session `vibe`, if it exists.
-pub fn tmux_active(tmux: crate::actions::Tmux) -> Option<(bool, String)> {
-    let shown = "#{session_attached} #{window_name}";
-    let (true, text) = tmux(&["display-message", "-p", "-t", "=vibe:", shown]).ok()? else {
-        return None;
+/// v9 ticket 184: the window each terminal on session `vibe` shows, and the second it was last
+/// used. For tmux 3.8 use is a key, a click or a focus report, never what the agent prints or
+/// VibeConsole pastes. It asks for focus reports only with the user's `focus-events` on, and
+/// calls a terminal that sends none focused: so that word only rules one out.
+pub fn tmux_used(tmux: crate::actions::Tmux) -> Vec<(String, u64)> {
+    let format = "#{client_activity} #{client_created} #{client_flags} #{window_name}";
+    let Ok((true, listed)) = tmux(&["list-clients", "-t", "=vibe", "-F", format]) else {
+        return Vec::new();
     };
-    let (attached, window) = text.trim_end().split_once(' ')?;
-    Some((attached != "0", window.into()))
+    let used = |line: &str| {
+        let mut parts = line.splitn(4, ' ');
+        let mut second = || parts.next()?.parse::<u64>().ok();
+        let (used, opened) = (second()?, second()?);
+        let focused = parts.next()?.split(',').any(|flag| flag == "focused");
+        (focused && used > opened + OPENING).then_some((parts.next()?.to_owned(), used))
+    };
+    listed.lines().filter_map(used).collect()
 }
 
 /// The tempo light per state (ticket 17): slow and fast are the two BPM values in Patterns.
@@ -3944,11 +3966,15 @@ mod tests {
             ("codex".to_string(), "codex".to_string(), Finished),
             ("yolo".to_string(), "yolo".to_string(), Thinking),
         ];
-        // Fake tmux answers.
-        assert_eq!(attended(&agents, Some((true, "claude".into()))), ["claude"]);
-        assert!(attended(&agents, Some((false, "claude".into()))).is_empty()); // detached
-        assert!(attended(&agents, Some((true, "yolo".into()))).is_empty()); // not finished
-        assert!(attended(&agents, None).is_empty()); // no tmux / no session
+        let finished = |_: &str| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(100));
+        let seen = |ok, clients: &str| {
+            let used = tmux_used(&mut |_| Ok((ok, clients.to_owned())));
+            attended(&agents, &used, finished)
+        };
+        assert_eq!(seen(true, "101 50 attached,focused claude"), ["claude"]);
+        assert!(seen(true, "101 50 attached,focused yolo").is_empty()); // not finished
+        assert!(seen(true, "").is_empty()); // no terminal
+        assert!(seen(false, "can't find session: vibe").is_empty());
         // Stuck states: only busy agents whose window is known to be gone are cleared.
         let alive = |window: &str| match window {
             "claude" => Some(false), // window closed or tmux server killed

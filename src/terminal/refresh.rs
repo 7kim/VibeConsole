@@ -146,7 +146,7 @@ struct Looked {
     there: Vec<String>,
 }
 /// What `tmux` says of `agents` (busy, finished, or with an old report): those whose window is gone, whose hooks
-/// can never report again, and the finished one you look at. None of them when it can't say.
+/// can never report again, and the finished ones whose terminal you used since. None of them when it can't say.
 fn to_clear(
     agents: Vec<TmuxAgent>,
     mut tmux: impl FnMut(&[&str]) -> vibeconsole_core::Result<(bool, String)>,
@@ -157,8 +157,9 @@ fn to_clear(
         .collect::<BTreeMap<_, _>>();
     let mut clear = crate::status::vanished(&states, |w| alive[w]);
     if (states.iter()).any(|(_, _, state)| *state == AgentState::Finished) {
-        let active = crate::status::tmux_active(&mut tmux);
-        clear.extend(crate::status::attended(&states, active));
+        let used = crate::status::tmux_used(&mut tmux);
+        let finished = |name: &str| Some(agents.iter().find(|a| a.agent.0 == name)?.report?.1);
+        clear.extend(crate::status::attended(&states, &used, finished));
     }
     Looked {
         there: (states.iter())
@@ -180,8 +181,6 @@ pub(super) struct Refresh {
     pub(super) link: Ask<Vec<String>>,
     pub(super) tmux: Ask<String>,
     agents: Ask<Looked>,
-    /// The agents tmux last answered about and left as they were; None when it gave no answer.
-    looked: Option<Vec<TmuxAgent>>,
     /// v9 ticket 13: whether tmux confirmed each agent it was last asked about.
     pub(super) there: BTreeMap<String, bool>,
     /// Since when tmux hasn't answered: one slow answer changes nothing.
@@ -321,10 +320,6 @@ impl Terminal {
                 }
                 Err(_) => _ = self.refresh.silent_since.get_or_insert(now),
             }
-            self.refresh.looked = answer.ok().map(|mut looked| {
-                (looked.asked).retain(|a| !(looked.clear.contains(a) && agents.contains(a)));
-                looked.asked
-            });
         }
         if (self.refresh.silent_since)
             .is_some_and(|at| now.saturating_duration_since(at) >= SILENT_FOR)
@@ -350,21 +345,6 @@ impl Terminal {
         let Some(desktop) = self.refresh.desktop.clone() else {
             return;
         };
-        // One that finished since tmux last answered shows as thinking until the next answer:
-        // you may be looking at it, and then nothing says it finished.
-        if let Some(looked) = &self.refresh.looked {
-            for shown in (self.agents.states.iter_mut())
-                .filter(|a| a.2 == AgentState::Finished)
-                .filter(|a| agents.iter().any(|b| b.agent == **a))
-                .filter(|a| {
-                    !looked
-                        .iter()
-                        .any(|b| (&b.agent.0, b.agent.2) == (&a.0, a.2))
-                })
-            {
-                shown.2 = AgentState::Thinking;
-            }
-        }
         self.refresh.agents.ask(now, move || {
             #[cfg(test)]
             let tmux =

@@ -300,9 +300,6 @@ impl Terminal {
                 .find(|((agent, ..), _)| *agent == name)
                 .map(|((.., state), (host, _))| (*state, *host));
             let state = match place {
-                // The screen hides that a tmux agent finished until tmux says you aren't
-                // looking at it (`follow_tmux_agents`): its own report counts here.
-                Some((_, host)) if host.backend().windows => crate::status::read(&name),
                 Some((state, _)) => state,
                 None => {
                     self.agents.closing.remove(&name);

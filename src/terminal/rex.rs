@@ -19,12 +19,19 @@ impl Terminal {
         self.notice = format!("Opening {} in a terminal.", row.name);
         Ok(())
     }
-    /// A press attends to the agents it sends to or starts, and (v9 ticket 166) to those in Rex it
-    /// opens, by what Go to checks first: one that can't open leaves its agent finished.
+    /// A press attends to the agents it sends to or starts, to those in tmux it goes to, and
+    /// (v9 ticket 166) to those in Rex it opens, by what Go to checks first: one that can't open
+    /// leaves its agent finished.
     pub(super) fn clear_attended(&mut self, action: &crate::actions::Action) {
         let mut agents = (action.agents().into_iter())
             .map(str::to_owned)
             .collect::<Vec<_>>();
+        let shown = action.tmux_jumps();
+        let listed = self.agents.states.iter().zip(&self.agents.places);
+        let gone_to = listed.filter(|((_, window, _), (host, _))| {
+            host.backend().windows && shown.contains(&window.as_str())
+        });
+        agents.extend(gone_to.map(|((name, ..), _)| name.clone()));
         let mut opened = action.rex_jumps();
         if !opened.is_empty() && rex::lacks().is_none() {
             let listed = self.agents.states.iter().zip(&self.agents.places);

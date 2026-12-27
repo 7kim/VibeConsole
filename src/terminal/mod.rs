@@ -3198,7 +3198,7 @@ impl Terminal {
     }
     /// Attending to an agent (its tmux window, or a mapping sent to it) clears its finished state.
     fn clear_finished(&mut self, agents: &[String]) {
-        // The file too: a tmux agent that just finished shows as thinking (`refresh.rs`).
+        // The file too: it may have finished since the last refresh.
         let finished = |name: &str| crate::status::read(name) == AgentState::Finished;
         self.to_idle(|(name, _, state)| {
             agents.contains(name) && (*state == AgentState::Finished || finished(name))
@@ -4030,9 +4030,6 @@ impl Terminal {
             }
             if action != crate::actions::Action::Shortcut {
                 if active {
-                    if !self.actions.flow_reopening() {
-                        self.clear_attended(&action); // a refused press attends to no one
-                    }
                     let status = fired.is_some_and(|m| m.status);
                     // v7 ticket 20: a prompt sequence sends its current step, and moves on
                     // only once that step was sent. Ticket 88: once finished, a tap sends
@@ -4078,6 +4075,9 @@ impl Terminal {
                     };
                     if action == crate::actions::Action::Nothing {
                         return Ok(()); // v7 ticket 111: a silenced built-in default
+                    }
+                    if !self.actions.flow_reopening() {
+                        self.clear_attended(&action); // a refused press attends to no one
                     }
                     // v7.9 ticket 13: saved step sequences run in place; a prompt sequence used
                     // as a step sends its next prompt (its place moves on once sent).
