@@ -679,6 +679,10 @@ impl LockLights {
     pub fn names(&self) -> Vec<&str> {
         self.leds.iter().map(|l| l.name.as_str()).collect()
     }
+    /// Whether one of them is a Caps Lock light.
+    pub fn caps_lock(&self) -> bool {
+        self.leds.iter().any(|l| l.name.ends_with("Caps Lock"))
+    }
     /// Light every LED or put it out; nothing is sent when it already shows that. A keyboard
     /// whose write fails (unplugged) is dropped and the others keep showing (v7 ticket 114);
     /// only when none is left is it an error.

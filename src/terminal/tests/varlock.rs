@@ -172,6 +172,26 @@ fn a_locked_missing_or_slow_varlock_says_so_and_types_nothing() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Typed with Caps Lock on, it still arrives the way varlock has it.
+#[test]
+fn varlocks_password_arrives_as_kept_there_with_caps_lock_on() {
+    let (dir, mut ui, _clock) = password_session("varlock-caps");
+    ui.passwords.varlock = fake(&dir).varlock;
+    saved::choose_item(&*ui.passwords.store, "login", "LOGIN_PW").unwrap();
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    config.passwords = vec![from_varlock(&dir)];
+    config.varlock_dir = Some(dir.join("secrets").to_str().unwrap().into());
+    mappings::save_config(&ui.path, &config).unwrap();
+    caps_lock::lights(&mut ui, &dir, &[true]);
+    let before = recorded(&ui);
+    press_login(&mut ui);
+    xbox_taps(&mut ui, &[0, 1, 2, 3, 0, 1]);
+    until_notice(&mut ui, "Saved password login: typed");
+    let typed = caps_lock::with_caps(&typed_text(&ui, before));
+    assert!(typed == format!("{VALUE}\n"), "the wrong text arrived");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Its page: the first one sets the folder and the PIN, the value is read once to check it and
 /// is never drawn or saved; changing the item needs the PIN; a wrong item saves nothing.
 #[test]

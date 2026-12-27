@@ -9526,6 +9526,9 @@ impl Host for Terminal {
                 ["gsettings", "get", _, "sources"] if play.layout.is_some() => {
                     return Ok(format!("[('xkb', '{}')]", play.layout.unwrap_or_default()));
                 }
+                ["gsettings", "get", _, "xkb-options"] if play.options.is_some() => {
+                    return Ok(play.options.unwrap_or_default().into());
+                }
                 _ => {}
             }
             if args.contains(&"org.vibeconsole.Windows.ActivateTitle") {
@@ -14878,7 +14881,7 @@ fn keyboard_leds_text(chosen: [bool; 4]) -> String {
 fn keyboard_leds_menu(ui: &mut impl Ui, chosen: &mut [bool; 4]) -> Result<()> {
     const NAMES: [&str; 4] = [
         "Scroll Lock LED",
-        "Caps Lock LED (the LED only; Caps Lock keeps typing as before)",
+        "Caps Lock LED",
         "Num Lock LED",
         "M light (Razer, Fn+F9; needs OpenRazer's driver)",
     ];
@@ -14892,6 +14895,7 @@ fn keyboard_leds_menu(ui: &mut impl Ui, chosen: &mut [bool; 4]) -> Result<()> {
             .collect::<Vec<_>>();
         rows.push("Back".into());
         let title = "Keyboard lights that show agent status (none on: Scroll Lock, else Caps Lock)\n\
+                     When the Caps Lock LED (including automatic fallback) has shown status, saved password typing is disabled until VibeConsole restarts.\n\
                      G light (Fn+F10): unavailable: lighting it turns on Razer game mode, which turns off the Super key\n\
                      RGB: its own rows below (Keyboard RGB), with a resting effect you pick";
         match choose_at(ui, title, &rows, at)? {

@@ -24040,6 +24040,10 @@ fn keyboard_lights_menu_chooses_leds_and_names_g_and_rgb_unavailable() {
             .iter()
             .any(|s| s.contains("RGB: its own rows below"))
     );
+    assert!(ui.screens.iter().any(|s| {
+        s.contains("Caps Lock LED (including automatic fallback)")
+            && s.contains("saved password typing is disabled")
+    }));
     let leds = mappings::load_config(&path)
         .unwrap()
         .device_lights
@@ -32691,6 +32695,8 @@ pub(super) struct Play {
     pub(super) app: Option<&'static str>,
     pub(super) locked: Option<bool>,
     pub(super) layout: Option<&'static str>,
+    /// The keyboard's xkb options, as GNOME prints them.
+    pub(super) options: Option<&'static str>,
     /// v9 ticket 47: the lock watcher starts; the test feeds its `gdbus monitor` lines
     /// through `lock_lines` (dropping it ends the watcher). Off: it never starts.
     pub(super) lock_watch: bool,
@@ -35271,6 +35277,7 @@ fn password_session(name: &str) -> (PathBuf, Terminal, crate::gamepad::Clock) {
         app: Some(ALLOWED),
         locked: Some(false),
         layout: Some("us"),
+        options: Some("@as []"),
         ..Play::default()
     });
     (dir, ui, clock)
@@ -37668,6 +37675,7 @@ fn a_renamed_prompt_keeps_each_sequences_place() {
 mod agent_buttons;
 mod agent_state;
 mod answer_by_command;
+mod caps_lock;
 mod chat_apps;
 mod detect;
 mod held_keys;

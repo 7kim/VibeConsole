@@ -311,7 +311,7 @@ const KEYBINDINGS: [&str; 5] = [
     MEDIA_KEYS,
 ];
 /// The set strings of a GVariant list: `['<Control>space', '']` (an empty one is unset).
-fn quoted(list: &str) -> impl Iterator<Item = &str> {
+pub(super) fn quoted(list: &str) -> impl Iterator<Item = &str> {
     list.split('\'')
         .skip(1)
         .step_by(2)
