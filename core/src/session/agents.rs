@@ -445,7 +445,10 @@ impl Agents {
                     host: Some(host),
                     wait: waiting(name, state).or(self.report_ages.get(name).copied()),
                     hour: hour(name),
-                    context: numbers_seen(name),
+                    // Nothing runs: they are its last session's.
+                    context: numbers_seen(name).filter(|_| {
+                        !matches!(state, AgentState::NotRunning | AgentState::SessionEnded)
+                    }),
                     in_state: in_state(name, state),
                     said: self.said.get(name).cloned(),
                     closes: self.closing.contains_key(name),

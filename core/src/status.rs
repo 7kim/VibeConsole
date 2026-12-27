@@ -673,6 +673,16 @@ fn session_report_at(
     write_session(dir, &event, pid, kind, pane)
 }
 
+/// Whether a session is Codex's own memory job, which nobody started: it runs in the `memories`
+/// folder of Codex's home, or below it.
+fn codex_memory_job(kind: &str, cwd: &str) -> bool {
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    kind == "codex"
+        && (TOOLS.iter().find(|tool| tool.program == kind))
+            .and_then(|codex| codex.hooks_file().ok())
+            .is_some_and(|f| real(cwd.as_ref()).starts_with(real(&f.with_file_name("memories"))))
+}
+
 /// One session's state file, written atomically; idle removes it, unless it is in an Orca pane
 /// and still runs: there Orca's older word would count again (v9 ticket 152).
 fn write_session(
@@ -683,6 +693,9 @@ fn write_session(
     pane: Option<&str>,
 ) -> Result<()> {
     let (state, cwd) = (event.state, &event.cwd);
+    if codex_memory_job(kind, cwd) {
+        return Ok(());
+    }
     let file = dir.join(format!("session-{}", event.session_id));
     let pane = pane.filter(|pane| valid_pane(pane)).unwrap_or_default();
     if state == AgentState::Idle && (pane.is_empty() || pid == 0) {
@@ -1310,7 +1323,9 @@ fn sessions_in(
             Some(cwd) => (programs().find(|k| *k == third).unwrap_or(""), cwd),
             None => ("", third),
         };
-        let state = (state.parse().ok()).filter(|state| STATES.contains(state));
+        // Codex's memory job, kept by an older build, goes as one whose process is gone.
+        let state = (state.parse().ok())
+            .filter(|state| STATES.contains(state) && !codex_memory_job(kind, cwd));
         let pid = pid.parse::<u32>().ok();
         // No process found (pid 0): nothing but its age tells a crashed one.
         let old = || {
@@ -4692,6 +4707,48 @@ mod tests {
         .unwrap();
         assert!(states().contains(&("claude", "/old".into(), NeedsInput)));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Codex's own memory job (its hooks run in Codex's `memories` folder) is nobody's session,
+    /// by either hook command; the same folder of another program, a neighbour and a user's own
+    /// "memories" project are.
+    #[test]
+    fn codexs_memory_job_is_never_a_session() {
+        let dir = std::env::temp_dir().join(format!("vibeconsole-memories-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = TOOLS[1].hooks_file().unwrap().with_file_name("memories");
+        let folder = folder.to_str().unwrap();
+        let sessions = || {
+            let found = sessions_in(&dir, std::time::Duration::MAX, |_| true);
+            found
+                .into_iter()
+                .map(|s| (s.kind, s.cwd))
+                .collect::<Vec<_>>()
+        };
+        let pane = Some("tab:leaf");
+        for (tool, cwd, shows) in [
+            (TOOLS[1], folder.to_owned(), false),
+            (TOOLS[1], format!("{folder}/rollouts"), false),
+            (TOOLS[1], format!("{folder}-old"), true),
+            (TOOLS[1], "/work/memories".into(), true),
+            (TOOLS[0], folder.to_owned(), true),
+        ] {
+            let json = serde_json::json!({"session_id": "job", "cwd": cwd,
+                "hook_event_name": "UserPromptSubmit"})
+            .to_string();
+            let want = shows.then(|| (tool.program, cwd.clone()));
+            let event = read_event(json.as_bytes(), tool.events).unwrap();
+            write_session(&dir, &event, 1, tool.program, pane).unwrap();
+            // Its Orca pane's session stays the user's own.
+            let last = orca_last_session_in(&dir, "tab:leaf", tool.program);
+            assert_eq!(last.is_some(), shows, "{cwd}");
+            assert_eq!(sessions(), Vec::from_iter(want.clone()), "{cwd}");
+            let _ = std::fs::remove_file(dir.join("session-job"));
+            session_report(&dir, &json, Thinking, 1, tool.program).unwrap();
+            assert_eq!(sessions(), Vec::from_iter(want), "{cwd}");
+            let _ = std::fs::remove_file(dir.join("session-job"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// v7 ticket 18: herdr's agent list lights folders (foreground cwd first); done is

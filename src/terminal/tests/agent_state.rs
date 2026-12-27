@@ -748,3 +748,77 @@ fn an_agent_working_in_t3_code_shows_one_row() {
     t3::forget("t3-row-a").unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A stopped agent shows none of its last session's numbers, in the table and the gallery; they
+/// come back once it runs. One whose state is unknown may be running, so it keeps them.
+#[test]
+fn a_stopped_agent_shows_no_numbers_until_it_runs_again() {
+    let (dir, mut ui) = with_agents("stopped-numbers", &[("stopped-numbers", Lives::Tmux)]);
+    let state = crate::status::state_dir().unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let last = state.join("last-session-stopped-numbers");
+    std::fs::write(&last, "stopped-numbers-1\tclaude\n").unwrap();
+    claude_line(
+        "stopped-numbers-1",
+        "/home/u/.claude",
+        "Opus 5.6",
+        "0.35",
+        "15",
+        "42",
+    );
+    let shows = |ui: &mut Terminal, numbers: bool| {
+        for cards in [false, true] {
+            ui.pages.agent_cards = cards;
+            let text = live_text(ui).join("\n");
+            let what = format!("{:?} {text}", ui.agents.states);
+            for number in ["15%", "Opus 5.6", "$0.35"] {
+                assert_eq!(text.contains(number), numbers, "{number}: {what}");
+            }
+            assert_eq!(text.contains("Model — · cost —"), !numbers, "{what}");
+            assert!(
+                text.contains("5h 58% left"),
+                "the account's limits stay: {what}"
+            );
+        }
+    };
+    let refresh = |ui: &mut Terminal| {
+        ui.refresh_agent_states();
+        ui.agents.read_contexts();
+    };
+    refresh(&mut ui);
+    assert_eq!(ui.agents.states[0].2, NotRunning);
+    shows(&mut ui, false);
+    assert!(last.exists(), "single-use prompts' notes read it");
+    crate::status::write("stopped-numbers", Thinking).unwrap();
+    refresh(&mut ui);
+    assert_eq!(ui.agents.states[0].2, Thinking);
+    shows(&mut ui, true);
+    for (state, numbers) in [(SessionEnded, false), (StatusUnknown, true)] {
+        ui.agents.states[0].2 = state;
+        shows(&mut ui, numbers);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Codex's own memory job, left in a session file by an older build, is no row and no light;
+/// a project of the user's called "memories" is both.
+#[test]
+fn codexs_memory_job_is_no_row_and_no_light() {
+    let (dir, mut ui) = with_agents("codex-memories", &[]);
+    let hooks = crate::status::TOOLS[1].hooks_file().unwrap();
+    let job = hooks.with_file_name("memories");
+    let own = "/work/codex-memories/memories";
+    let mut config = mappings::load_config(&ui.path).unwrap();
+    config.adopt_lights(vec![(job.to_str().unwrap().into(), 1), (own.into(), 2)]);
+    mappings::save_config(&ui.path, &config).unwrap();
+    hook_session("codex-memories-job", "codex", job.to_str().unwrap(), "");
+    let mine = hook_session("codex-memories-own", "codex", own, "");
+    ui.agents.hear(&config, || None, &mut ui.lights);
+    ui.agents.read(&config, &ui.lights);
+    let lit = (ui.lights.sessions.iter()).map(|(folder, ..)| folder.as_str());
+    assert_eq!(lit.collect::<Vec<_>>(), [own]);
+    let rows = ui.agent_rows().into_iter().map(|row| row.folder.unwrap());
+    assert_eq!(rows.collect::<Vec<_>>(), [own]);
+    std::fs::remove_file(mine).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
