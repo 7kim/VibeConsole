@@ -84,6 +84,10 @@ pub struct Lights {
     /// open is said once, not retried every tick.
     pub lock_lights: Option<crate::keyboard::LockLights>,
     pub lock_failed: bool,
+    /// A Caps Lock light showed a status in this run. It stays unknown whether it shows the
+    /// lock again: what `restore` puts back is old when Caps Lock was pressed meanwhile. The
+    /// desktop writes it anew when the next run adds its keyboard.
+    pub caps_lit: bool,
     /// The keyboard lights `lock_lights` was opened with (v7 ticket 128).
     lock_choice: [bool; 4],
     /// v7 ticket 128: Razer keyboards' RGB backlight, opened when an effect is first due.
@@ -124,6 +128,7 @@ impl Lights {
             macro_missing: false,
             lock_lights: None,
             lock_failed: false,
+            caps_lit: false,
             lock_choice: [false; 4],
             rgb: None,
             rgb_failed: false,
@@ -378,6 +383,7 @@ impl Lights {
                 }
             }
         }
+        self.caps_lit |= self.lock_lights.as_ref().is_some_and(|l| l.caps_lock());
         let ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);

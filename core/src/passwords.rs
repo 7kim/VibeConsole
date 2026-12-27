@@ -444,11 +444,14 @@ impl Layout {
             })
             .collect()
     }
-    /// The keys that type `secret`, or an error that says only that it can't be typed.
-    pub fn strokes(&self, secret: &Secret) -> Result<Vec<(bool, Key)>> {
+    /// The keys that type `secret`, or an error that says only that it can't be typed. With
+    /// Caps Lock on (`caps`), Shift is swapped for the letters: the desktop swaps them back,
+    /// and leaves digits and signs alone.
+    pub fn strokes(&self, secret: &Secret, caps: bool) -> Result<Vec<(bool, Key)>> {
         (secret.0.chars())
             .map(|c| {
-                (self.keys.iter().find(|(k, _, _)| *k == c)).map(|&(_, shift, code)| (shift, code))
+                (self.keys.iter().find(|(k, _, _)| *k == c))
+.map(|&(_, shift, code)| (shift != (caps && c.is_alphabetic()), code))
             })
             .collect::<Option<Vec<_>>>()
             .filter(|strokes| !strokes.is_empty())
@@ -853,7 +856,7 @@ pub fn move_spelled(
     entry: SavedPassword,
     layout: &Layout,
 ) -> Result<Vec<PathBuf>> {
-    layout.strokes(text)?;
+    layout.strokes(text, false)?;
     let mut config = mappings::load_config(path).map_err(crate::staged(crate::Stage::FileIo))?;
     let gone = replace(&mut config, text, &entry.name, layout)?;
     let name = entry.name.clone();
@@ -1092,11 +1095,11 @@ mod tests {
     fn a_secret_never_shows_in_debug_and_each_layout_types_back_what_it_reads() {
         let secret = Secret::new(TEST.into());
         assert_eq!(format!("{secret:?}"), "Secret(hidden)");
-        let strokes = us().strokes(&secret).unwrap();
+        let strokes = us().strokes(&secret, false).unwrap();
         assert_eq!(strokes[0], (true, Key::KEY_T));
         assert_eq!(*strokes.last().unwrap(), (true, Key::KEY_1));
         let german = Layout::new(Some("de")).unwrap();
-        let typed = german.strokes(&Secret::new("zY".into())).unwrap();
+        let typed = german.strokes(&Secret::new("zY".into()), false).unwrap();
         assert_eq!(typed, [(false, Key::KEY_Y), (true, Key::KEY_Z)]);
         // Every character has one key, and every key one character.
         for name in ["us", "gb", "de", "es", "it"] {
@@ -1111,7 +1114,7 @@ mod tests {
             }
         }
         let error = us()
-            .strokes(&Secret::new("pässword".into()))
+            .strokes(&Secret::new("pässword".into()), false)
             .unwrap_err()
             .to_string();
         assert!(
@@ -1120,6 +1123,28 @@ mod tests {
         );
         assert!(Layout::new(Some("us+dvorak")).is_err());
         assert!(Layout::new(None).is_err());
+    }
+
+    /// With Caps Lock on, a desktop types a letter key as if Shift were the other way round and
+    /// every other key as before: each layout's every character must still arrive as itself.
+    #[test]
+    fn with_caps_lock_on_every_character_still_arrives_as_itself() {
+        for name in ["us", "gb", "de", "es", "it"] {
+            let layout = Layout::new(Some(name)).unwrap();
+            for &(c, _, _) in &layout.keys {
+                let strokes = layout.strokes(&Secret::new(c.into()), true).unwrap();
+                let (shift, code) = strokes[0];
+                let types = |shift| {
+                    let mut keys = layout.keys.iter();
+                    keys.find(|k| (k.1, k.2) == (shift, code)).map(|k| k.0)
+                };
+                let arrives = match types(false) {
+                    Some(plain) if plain.is_alphabetic() => types(!shift),
+                    _ => types(shift),
+                };
+                assert_eq!(arrives, Some(c), "{name}");
+            }
+        }
     }
 
     #[test]

@@ -35,6 +35,8 @@ struct Pin {
 pub(super) struct Passwords {
     pub store: Arc<dyn Store>,
     pub varlock: Varlock,
+    /// Where the keyboards' Caps Lock lights are read.
+    pub leds: std::path::PathBuf,
     /// The password being typed: its name and whether Enter follows.
     want: Option<(String, bool)>,
     pin: Option<Pin>,
@@ -54,6 +56,7 @@ impl Passwords {
         Self {
             store,
             varlock: Varlock::system(),
+            leds: vibeconsole_core::system::lights::leds_dir(),
             want: None,
             pin: None,
             pressed_at: Instant::now(),
@@ -356,20 +359,24 @@ impl Terminal {
             self.password_refused(&name, &"validation: no PIN was entered in time");
         }
     }
-    /// What the keys will be: checked before anything is let go or typed.
-    fn password_strokes(
-        &mut self,
-        secret: &Secret,
-        enter: bool,
-    ) -> Result<Vec<(bool, vibeconsole_core::key::Key)>> {
-        let mut strokes = layout(self)?.strokes(secret)?;
-        if enter {
-            strokes.push((false, vibeconsole_core::key::Key::KEY_ENTER));
+    /// Whether Caps Lock is on; None: no keyboard has a light that shows it. An error: they
+    /// have one and it doesn't tell, so a password could arrive in the wrong case.
+    fn caps_lock(&self) -> Result<Option<bool>> {
+        // ponytail: for all keyboards, also when one VibeConsole didn't light still shows it.
+        if self.lights.caps_lit {
+            return Err("keyboard output: Caps Lock's light was a status light in this run, so it may not show whether Caps Lock is on; choose another keyboard light in 3 Agents › Status lights, then restart VibeConsole".into());
         }
+        vibeconsole_core::system::lights::caps_lock(&self.passwords.leds)
+    }
+    /// The layout that types `secret`: checked before anything is let go or typed.
+    fn password_layout(&mut self, secret: &Secret) -> Result<Layout> {
+        let layout = layout(self)?;
+        layout.strokes(secret, false)?;
+        self.caps_lock()?;
         if self.modes.suspended() || !self.modes.wanted_run() || self.output.is_none() {
             return Err("keyboard output: paused".into());
         }
-        Ok(strokes)
+        Ok(layout)
     }
     /// The keyboard failed: output pauses, as after any other output failure.
     fn password_output_failed(&mut self, says: &str, error: &dyn std::fmt::Display) {
@@ -383,8 +390,8 @@ impl Terminal {
         self.password_says(&format!("{says}: {error}"));
     }
     fn password_type(&mut self, name: &str, secret: &Secret, enter: bool) {
-        let strokes = match self.password_strokes(secret, enter) {
-            Ok(strokes) => strokes,
+        let layout = match self.password_layout(secret) {
+            Ok(layout) => layout,
             Err(error) => return self.password_refused(name, &error),
         };
         // Held keys would change what is typed. A layer change keeps `release(false)` so a
@@ -405,13 +412,30 @@ impl Terminal {
         if let Err(error) = self.password_window(name) {
             return self.password_refused(name, &error);
         }
+        let caps = self.caps_lock();
+        let strokes = caps.and_then(|caps| Ok((caps, layout.strokes(secret, caps == Some(true))?)));
+        let (caps, mut strokes) = match strokes {
+            Ok(strokes) => strokes,
+            Err(error) => return self.password_refused(name, &error),
+        };
+        if enter {
+            strokes.push((false, vibeconsole_core::key::Key::KEY_ENTER));
+        }
         let typed = match &mut self.output {
             Some(output) => output.type_secret(&strokes),
             None => return self.password_refused(name, &"keyboard output: unavailable"),
         };
         self.passwords.end();
         match typed {
-            Ok(()) => self.notice = format!("Saved password {name}: typed"),
+            Ok(()) => {
+                let unknown = match caps {
+                    None => {
+                        "; no keyboard shows whether Caps Lock is on: if it was, the letters are in the wrong case"
+                    }
+                    Some(_) => "",
+                };
+                self.notice = format!("Saved password {name}: typed{unknown}");
+            }
             Err(error) => self.password_output_failed(
                 &format!("Saved password {name}: stopped, and part of it may be in the window"),
                 &error,
@@ -531,7 +555,7 @@ fn secret_entry(ui: &mut impl Ui, layout: &Layout) -> Result<Option<Secret>> {
             continue;
         }
         if let Some(secret) = &secret {
-            layout.strokes(secret)?;
+            layout.strokes(secret, false)?;
         }
         return Ok(secret);
     }
@@ -733,7 +757,7 @@ fn varlock_item(
         if proof.is_some_and(|typed| typed != secret) {
             return Err("validation: that isn't the password varlock has there".into());
         }
-        layout.strokes(&secret).map(drop)
+        layout.strokes(&secret, false).map(drop)
     })?;
     Ok(Some(item))
 }

@@ -37668,6 +37668,7 @@ fn a_renamed_prompt_keeps_each_sequences_place() {
 mod agent_buttons;
 mod agent_state;
 mod answer_by_command;
+mod caps_lock;
 mod chat_apps;
 mod detect;
 mod held_keys;
