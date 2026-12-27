@@ -498,9 +498,9 @@ pub(crate) fn go_to_by(
 }
 /// v9 ticket 166: the agents whose terminal can't be stopped from opening any more.
 static OPENING: Mutex<Vec<String>> = Mutex::new(Vec::new());
-struct Opening<'a>(&'a str);
+pub(crate) struct Opening<'a>(&'a str);
 impl<'a> Opening<'a> {
-    fn set(name: &'a str) -> Self {
+    pub(crate) fn set(name: &'a str) -> Self {
         let mut opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
         opening.push(name.into());
         Self(name)
@@ -525,15 +525,7 @@ fn go_with(
     open: &mut dyn FnMut(&[&str]) -> Result<()>,
 ) -> Result<String> {
     let mut opened = || -> Result<()> {
-        let agent = (config.agents.iter().find(|a| a.name == name))
-            .ok_or("this agent was removed; look in 3 Agents")?;
-        if !is(agent.host) {
-            return Err(format!("it is in {} now, not in Rex", agent.host.text()).into());
-        }
-        if let Some(why) = missing(agent.host) {
-            return Err(why.into());
-        }
-        let argv = attach(&agent.window, crate::installed("zrex"), run, ours)?;
+        let argv = attach_with(config, name, run, ours)?;
         // Set before the last look: a press after it is ignored, or this one opens nothing.
         let _opening = Opening::set(name);
         if cancelled() {
@@ -545,6 +537,30 @@ fn go_with(
     Ok(format!(
         "Opened {name} in a terminal (Ctrl+\\ leaves it running)."
     ))
+}
+/// What a terminal that shows the agent `name` runs.
+pub(crate) fn attach_to(
+    config: &crate::mappings::Config,
+    name: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<String>> {
+    attach_with(config, name, &mut |args| run(args, cancelled), &ours)
+}
+fn attach_with(
+    config: &crate::mappings::Config,
+    name: &str,
+    run: Run,
+    ours: Ours,
+) -> Result<Vec<String>> {
+    let agent = (config.agents.iter().find(|a| a.name == name))
+        .ok_or("this agent was removed; look in 3 Agents")?;
+    if !is(agent.host) {
+        return Err(format!("it is in {} now, not in Rex", agent.host.text()).into());
+    }
+    if let Some(why) = missing(agent.host) {
+        return Err(why.into());
+    }
+    attach(&agent.window, crate::installed("zrex"), run, ours)
 }
 /// What an agent on `host` lacks on this computer, for its row.
 pub fn missing(host: Host) -> Option<&'static str> {

@@ -3153,74 +3153,104 @@ fn tmux_jump(
         "tmux: went to {window}; terminal opened on session vibe"
     ))
 }
+/// An agent a job started and nobody has shown yet.
+#[derive(Clone)]
+struct Started {
+    job: JobId,
+    /// None: one in tmux, where a terminal shows them all.
+    rex: Option<String>,
+}
+/// What tells whether a cancel since overtook a job (`Worker::overtook`), and its place.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct JobId {
+    place: u64,
+    epoch: u64,
+    dictated: bool,
+}
+type Held = Arc<std::sync::Mutex<Vec<Started>>>;
 thread_local! {
-    /// The job this worker runs started a tmux agent.
-    static STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The job this worker runs, and what its Dispatcher's jobs started.
+    static STARTED: std::cell::RefCell<(JobId, Held)> = std::cell::RefCell::default();
 }
-/// v9 ticket 185: the Rex agents that jobs started and nobody has shown yet, each with the worker
-/// that runs its job.
-static STARTED_REX: std::sync::Mutex<Vec<(thread::ThreadId, String)>> =
-    std::sync::Mutex::new(Vec::new());
-fn take_started(which: impl Fn(thread::ThreadId, &str) -> bool) -> Vec<String> {
-    let mut started = STARTED_REX.lock().unwrap_or_else(|e| e.into_inner());
-    let taken = started.extract_if(.., |(job, name)| which(*job, name));
-    taken.map(|(_, name)| name).collect()
+fn held<T>(change: impl FnOnce(JobId, &mut Vec<Started>) -> T) -> T {
+    STARTED.with_borrow(|(job, held)| {
+        change(*job, &mut held.lock().unwrap_or_else(|e| e.into_inner()))
+    })
 }
-/// Its job is to open no terminal: Go to did, on any worker, or it ended at once.
+fn started(rex: Option<&str>) {
+    let rex = rex.map(str::to_owned);
+    held(|job, held| held.push(Started { job, rex }));
+}
+/// Go to opened its terminal, for whichever job started it: no second one opens.
 pub(crate) fn shown_in_rex(agent: &str) {
-    take_started(|_, name| name == agent);
+    held(|_, held| held.retain(|s| s.rex.as_deref() != Some(agent)));
 }
-/// v9 ticket 24: a job's result, once the agents it started are shown. Only now: a new
-/// terminal takes the focus, a transition that cancels what still runs, such as its prompt.
-fn then_pop_up(
-    said: Result<String>,
-    show: impl FnOnce(bool, &[String]) -> Result<()>,
-) -> Result<String> {
-    let me = thread::current().id();
-    let (tmux, rex) = (STARTED.take(), take_started(|job, _| job == me));
-    match (tmux || !rex.is_empty()).then(|| show(tmux, &rex)) {
-        Some(Err(e)) => match said {
-            Ok(said) => Ok(format!("{said}; not shown: {e}")), // it runs all the same
-            Err(error) => Err(format!("{error}; not shown: {e}").into()),
-        },
-        _ => said,
-    }
+/// v9 ticket 24: a job's result, with why the started agents aren't shown: they run all the same.
+fn with_shown(said: Option<Result<String>>, shown: Result<()>) -> Option<Result<String>> {
+    let Err(e) = shown else {
+        return said;
+    };
+    Some(match said {
+        Some(Ok(said)) => Ok(format!("{said}; not shown: {e}")),
+        Some(Err(error)) => Err(format!("{error}; not shown: {e}").into()),
+        None => Err(format!("not shown: {e}").into()),
+    })
 }
-/// Opens one Rex agent, unless it is told to stop first.
-type GoTo<'a> = &'a mut dyn FnMut(&str, &dyn Fn() -> bool) -> Result<()>;
 /// The started agents, shown when the user wants them to pop up: one in tmux has the current
-/// window; those in Rex open one by one, as Go to opens them (`go_to`). The first terminal's
-/// focus cancels the job, so from then on that stops none of the others.
+/// window, each in Rex a terminal of its own (`attach`: what runs in it). They open at the same
+/// moment, after one last look at `cancelled`: a new terminal's focus can be a transition, which
+/// a worker can't tell from a pause, and nothing opens after either.
 fn pop_up(
     config: &crate::mappings::Config,
     (in_tmux, in_rex): (bool, &[String]),
     cancelled: &dyn Fn() -> bool,
     tmux: Tmux,
-    open: &mut dyn FnMut() -> Result<()>,
-    go_to: GoTo,
+    attach: &mut dyn FnMut(&str) -> Result<Vec<String>>,
+    open: &(dyn Fn(&[&str]) -> Result<()> + Sync),
 ) -> Result<()> {
     if !config.tmux_popup || cancelled() {
         return Ok(());
     }
-    let opened = std::cell::Cell::new(false);
-    let stop = || !opened.get() && cancelled();
-    let mut show_tmux = || {
-        let (listed, clients) = tmux(&["list-clients", "-t", "=vibe", "-F", "#{client_name}"])?;
-        if listed && !clients.trim().is_empty() {
-            return Ok(());
-        }
-        open().inspect(|()| opened.set(true))
-    };
     let mut failed = Vec::new();
-    if in_tmux && let Err(e) = show_tmux() {
-        failed.push(e.to_string());
-    }
-    for name in in_rex {
-        match go_to(name, &stop) {
-            Ok(()) => opened.set(true),
+    let mut opens = Vec::new();
+    if in_tmux {
+        match tmux(&["list-clients", "-t", "=vibe", "-F", "#{client_name}"]) {
+            Ok((true, clients)) if !clients.trim().is_empty() => {}
+            Ok(_) => opens.push((None, strings(&ATTACH))),
             Err(e) => failed.push(e.to_string()),
         }
     }
+    for name in in_rex {
+        match attach(name) {
+            Ok(argv) => opens.push((Some(name), argv)),
+            Err(e) => failed.push(format!("{name}: {e}")),
+        }
+    }
+    // Set before the last look, as Go to does.
+    let _opening = (opens.iter())
+        .filter_map(|(name, _)| name.map(|name| crate::rex::Opening::set(name)))
+        .collect::<Vec<_>>();
+    if cancelled() {
+        return Ok(()); // as any cancelled work, it answers nothing
+    }
+    thread::scope(|all| {
+        let opens = (opens.iter()).map(|(name, argv)| {
+            let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
+            let one = all.spawn(move || open(&argv).map_err(|e| e.to_string()));
+            (name, one)
+        });
+        for (name, one) in opens.collect::<Vec<_>>() {
+            let said = one
+                .join()
+                .unwrap_or_else(|_| Err("an internal error".into()));
+            match (said, name) {
+                (Ok(()), Some(name)) => shown_in_rex(name),
+                (Ok(()), None) => {}
+                (Err(e), Some(name)) => failed.push(format!("{name}: {e}")),
+                (Err(e), None) => failed.push(e),
+            }
+        }
+    });
     match failed.is_empty() {
         true => Ok(()),
         false => Err(failed.join("; ").into()),
@@ -3367,7 +3397,7 @@ fn reach_agent(
         crate::mappings::Host::Tmux => {
             let mut turn = Some(start_turn(cancelled)?);
             ensure_agent(&config, agent, &mut |args| tmux(args), &mut || {
-                STARTED.set(true);
+                started(None);
                 turn.take(); // started: the next agent may start while this one settles
                 wait(AGENT_START, cancelled)
             })
@@ -3405,14 +3435,15 @@ fn reach_agent(
                 &mut |args| crate::rex::run(args, cancelled),
                 &crate::rex::ours,
                 &mut || {
-                    let mut started = STARTED_REX.lock().unwrap_or_else(|e| e.into_inner());
-                    started.push((thread::current().id(), agent_name.into()));
-                    drop(started);
+                    started(Some(agent_name));
                     turn.take(); // started: the next agent may start while this one settles
                     wait(AGENT_START, cancelled)
                 },
             )
-            .inspect_err(|_| shown_in_rex(agent_name))
+            .inspect_err(|_| {
+                let its = |s: &Started| s.rex.as_deref() == Some(agent_name);
+                held(|job, held| held.retain(|s| s.job != job || !its(s))); // it ended at once
+            })
             .map(|(place, started)| Reached::Rex(place, started))
         }
         crate::mappings::Host::Herdr if crate::herdr::core() => {
@@ -4203,17 +4234,27 @@ pub struct Dispatcher {
 /// The one action runner every worker shares.
 type Runner =
     Arc<dyn Fn(&Action, Option<&Path>, &dyn Fn() -> bool, bool) -> Result<String> + Send + Sync>;
+/// Shows the started agents: whether one is in tmux, those in Rex, and whether to stop.
+type Show = Arc<dyn Fn((bool, &[String]), &dyn Fn() -> bool) -> Result<()> + Send + Sync>;
+struct Queued {
+    /// It runs on an agent's lane.
+    lane: bool,
+    /// It has run, or never will; only its result is still to be told.
+    ran: bool,
+}
 /// What each worker (the shared one, and each agent's) needs to run its jobs.
 #[derive(Clone)]
 struct Worker {
     run: Runner,
     notices: mpsc::Sender<ActionNotice>,
     ends: mpsc::Sender<Ended>,
-    /// Jobs queued or running, by place: whether each runs on an agent's lane.
+    /// Jobs queued or running, by place.
     order: Arc<(
-        std::sync::Mutex<std::collections::BTreeMap<u64, bool>>,
+        std::sync::Mutex<std::collections::BTreeMap<u64, Queued>>,
         std::sync::Condvar,
     )>,
+    held: Held,
+    show: Show,
     sequences: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     epoch: Arc<AtomicU64>,
     dictated: Arc<AtomicU64>,
@@ -4225,10 +4266,47 @@ struct Worker {
 impl Worker {
     /// Whether a cancel since `epoch` ended the `action` queued then.
     fn overtook(&self, action: &Action, epoch: u64) -> bool {
-        match action {
-            Action::DictatedPrompt { .. } => epoch < self.dictated.load(Ordering::Acquire),
-            _ => epoch != self.epoch.load(Ordering::Acquire),
+        self.past(matches!(action, Action::DictatedPrompt { .. }), epoch)
+    }
+    fn past(&self, dictated: bool, epoch: u64) -> bool {
+        match dictated {
+            true => epoch < self.dictated.load(Ordering::Acquire),
+            false => epoch != self.epoch.load(Ordering::Acquire),
         }
+    }
+    /// v9 ticket 185: shows the agents that jobs started, once the last job queued or running has
+    /// run: a new terminal's focus can be a transition, which cancels every other job. What a
+    /// cancel overtook since stays closed.
+    /// ponytail: a long job (a Flow repair) holds every terminal back; tell apart the jobs a
+    /// cancel would hurt if that matters.
+    fn show_started(&self, place: u64) -> Result<()> {
+        {
+            let mut jobs = (self.order.0.lock()).unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = jobs.get_mut(&place) {
+                job.ran = true;
+            }
+            if jobs.values().any(|job| !job.ran) {
+                return Ok(());
+            }
+        }
+        let held = std::mem::take(&mut *self.held.lock().unwrap_or_else(|e| e.into_inner()));
+        let over = |s: &Started| self.past(s.job.dictated, s.job.epoch);
+        let held = held.into_iter().filter(|s| !over(s)).collect::<Vec<_>>();
+        if held.is_empty() {
+            return Ok(());
+        }
+        let mut rex = held
+            .iter()
+            .filter_map(|s| s.rex.clone())
+            .collect::<Vec<_>>();
+        rex.sort();
+        rex.dedup(); // started again since it ended
+        let tmux = held.iter().any(|s| s.rex.is_none());
+        let stop = || self.stop.load(Ordering::Acquire) || held.iter().any(over);
+        self.busy.fetch_add(1, Ordering::AcqRel);
+        let shown = crate::catching(|| (self.show)((tmux, &rex), &stop));
+        self.busy.fetch_sub(1, Ordering::AcqRel);
+        shown.unwrap_or_else(|_| Err("an internal error".into()))
     }
     /// Waits until every job queued before `job` that it must follow has finished: all of
     /// them for a shared job, the shared ones for an agent's (other agents' run beside it).
@@ -4241,7 +4319,7 @@ impl Worker {
         let mut jobs = jobs.lock().unwrap();
         while jobs
             .range(..job.place)
-            .any(|(_, &earlier)| !lane || !earlier)
+            .any(|(_, earlier)| !lane || !earlier.lane)
         {
             if cancelled() {
                 return false;
@@ -4276,6 +4354,12 @@ impl Worker {
                 // Dropped (ticket 298) or cancelled while waiting its turn: it never runs.
                 let dropped = || cancelled() || w.queued.load(Ordering::Acquire) != job.queued;
                 DELIVERED.take();
+                let id = JobId {
+                    place: job.place,
+                    epoch: job.epoch,
+                    dictated: matches!(job.action, Action::DictatedPrompt { .. }),
+                };
+                STARTED.set((id, w.held.clone()));
                 let mut began = None;
                 let result = if dropped() || !w.wait_turn(&job, lane, &dropped) {
                     None
@@ -4303,6 +4387,7 @@ impl Worker {
                     w.busy.fetch_sub(1, Ordering::AcqRel);
                     Some(result)
                 };
+                let result = with_shown(result, w.show_started(job.place));
                 let _ = w.ends.send(Ended {
                     job: job.place,
                     delivered: DELIVERED.take(),
@@ -4375,15 +4460,17 @@ impl Dispatcher {
         Self::build(
             Arc::new(AtomicU64::new(0)),
             move |action, node, cancelled, _| run(action, node, cancelled),
+            |_, _| Ok(()),
         )
     }
     /// v9 ticket 63: `with` for a test that also reads whether a Flow repair was confirmed.
     #[cfg(any(test, feature = "fakes"))]
     pub fn with_confirmed(run: impl Fn(&Action, bool) + Send + Sync + 'static) -> Self {
-        Self::build(Arc::default(), move |action, _, _, confirmed| {
+        let run = move |action: &Action, _: Option<&Path>, _: &dyn Fn() -> bool, confirmed| {
             run(action, confirmed);
             Ok("done".into())
-        })
+        };
+        Self::build(Arc::default(), run, |_, _| Ok(()))
     }
     fn build(
         epoch: Arc<AtomicU64>,
@@ -4391,6 +4478,7 @@ impl Dispatcher {
         + Send
         + Sync
         + 'static,
+        show: impl Fn((bool, &[String]), &dyn Fn() -> bool) -> Result<()> + Send + Sync + 'static,
     ) -> Self {
         let (requests, receiver) = mpsc::sync_channel::<Job>(8);
         let (tx, notices) = mpsc::channel();
@@ -4400,6 +4488,8 @@ impl Dispatcher {
             notices: tx,
             ends: ended,
             order: Arc::default(),
+            held: Arc::default(),
+            show: Arc::new(show),
             sequences: Arc::default(),
             epoch: epoch.clone(),
             dictated: Arc::default(),
@@ -4442,23 +4532,25 @@ impl Dispatcher {
         let (taps, tap_requests) = mpsc::sync_channel(4);
         let epoch = Arc::new(AtomicU64::new(0));
         let asked = epoch.clone();
-        let mut dispatcher = Self::build(epoch, move |action, node, cancelled, confirmed| {
-            let tap = |keys: Vec<crate::key::Key>| tap(&taps, &asked, keys, cancelled);
-            STARTED.set(false);
-            let me = thread::current().id();
-            take_started(|job, _| job == me);
-            let said = perform(action, node.map(|node| (node, confirmed)), cancelled, &tap);
-            then_pop_up(said, |tmux, rex| {
-                let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
-                pop_up(
-                    &config,
-                    (tmux, rex),
-                    cancelled,
-                    &mut tmux_status,
-                    &mut open_terminal_once,
-                    &mut |name, stop| crate::rex::go_to(name, stop).map(drop),
-                )
-            })
+        let run =
+            move |action: &Action, node: Option<&Path>, cancelled: &dyn Fn() -> bool, confirmed| {
+                let tap = |keys: Vec<crate::key::Key>| tap(&taps, &asked, keys, cancelled);
+                perform(action, node.map(|node| (node, confirmed)), cancelled, &tap)
+            };
+        let mut dispatcher = Self::build(epoch, run, |started, cancelled| {
+            let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
+            let attach = &mut |name: &str| crate::rex::attach_to(&config, name, cancelled);
+            pop_up(
+                &config,
+                started,
+                cancelled,
+                &mut tmux_status,
+                attach,
+                &|argv| match argv == ATTACH {
+                    true => open_terminal_once(),
+                    false => open_terminal_running(argv),
+                },
+            )
         });
         dispatcher.taps = Some(tap_requests);
         dispatcher
@@ -4543,7 +4635,10 @@ impl Dispatcher {
             }),
         };
         let (jobs, _) = &*self.work.order;
-        jobs.lock().unwrap().insert(place, on_lane.is_some());
+        let lane = on_lane.is_some();
+        jobs.lock()
+            .unwrap()
+            .insert(place, Queued { lane, ran: false });
         requests
             .try_send(Job {
                 confirmed_flow_repair,
@@ -8690,55 +8785,138 @@ mod ensure_tests {
     /// v9 ticket 185: the same switch for Rex, where each agent has a terminal of its own.
     #[test]
     fn a_started_agent_pops_up_only_when_the_switch_is_on() {
-        let run = |on: bool, started: (bool, &[String]), clients: &str| {
+        // `stop`: a pause as the last of them is looked up. What opened, sorted.
+        let shown = |on: bool, started: (bool, &[String]), clients: &str, stop: bool| {
             let config = crate::mappings::Config {
                 tmux_popup: on,
                 ..Default::default()
             };
-            let mut opened = 0;
-            let mut gone_to = Vec::new();
+            let paused = std::cell::Cell::new(false);
+            let opened = std::sync::Mutex::new(Vec::new());
             let mut tmux = |args: &[&str]| {
                 assert_eq!(args[..3], ["list-clients", "-t", "=vibe"]);
                 Ok((true, clients.to_owned()))
             };
-            let mut open = || {
-                opened += 1;
-                Ok(())
+            let mut attach = |name: &str| {
+                assert!(
+                    opened.lock().unwrap().is_empty(),
+                    "{name} not looked up yet"
+                );
+                paused.set(stop);
+                match name {
+                    "gone" => Err("ended".into()),
+                    _ => Ok(strings(&["zrex", name])),
+                }
             };
-            // Each new terminal's focus cancels the job.
-            let focused = std::cell::Cell::new(false);
-            let cancelled = || focused.get();
-            pop_up(
+            let said = pop_up(
                 &config,
                 started,
-                &cancelled,
+                &|| paused.get(),
                 &mut tmux,
-                &mut open,
-                &mut |name, stop| {
-                    assert!(!stop(), "{name}");
-                    focused.set(true);
-                    gone_to.push(name.to_owned());
+                &mut attach,
+                &|argv| {
+                    opened.lock().unwrap().push(argv.join(" "));
                     Ok(())
                 },
-            )
-            .unwrap();
-            (opened, gone_to)
+            );
+            let mut opened = opened.into_inner().unwrap();
+            opened.sort();
+            (opened.join(", "), said.map_err(|e| e.to_string()))
+        };
+        let run = |on, started, clients| {
+            let (opened, said) = shown(on, started, clients, false);
+            said.unwrap();
+            opened
         };
         let two = strings(&["tee", "bee"]);
-        assert_eq!(run(false, (true, &two), ""), (0, vec![]));
-        assert_eq!(run(true, (true, &[]), ""), (1, vec![]));
-        let shown = "/dev/pts/3"; // a terminal shows session vibe already
-        assert_eq!(run(true, (true, &[]), shown), (0, vec![]));
-        assert_eq!(run(true, (false, &two), ""), (0, two.clone()));
-        assert_eq!(run(true, (true, &two), ""), (1, two));
-        // Shown after the job that started one, and only then; a failure is in its result.
-        let ended = |started: bool| {
-            STARTED.set(started);
-            let show = |_: bool, _: &[String]| Err("no terminal".into());
-            then_pop_up(Ok("sent to codex".into()), show).unwrap()
+        let vibe = "tmux attach-session -t =vibe";
+        assert_eq!(run(false, (true, &two), ""), "");
+        assert_eq!(run(true, (true, &[]), ""), vibe);
+        let client = "/dev/pts/3"; // a terminal shows session vibe already
+        assert_eq!(run(true, (true, &[]), client), "");
+        assert_eq!(run(true, (false, &two), ""), "zrex bee, zrex tee");
+        let all = format!("{vibe}, zrex bee, zrex tee");
+        assert_eq!(run(true, (true, &two), ""), all);
+        // One can't be shown: the others are.
+        let some = strings(&["gone", "tee"]);
+        let (opened, said) = shown(true, (false, &some), "", false);
+        assert_eq!((&*opened, &*said.unwrap_err()), ("zrex tee", "gone: ended"));
+        // A pause, a quit or a release stops all of them.
+        assert_eq!(shown(true, (true, &two), "", true), (String::new(), Ok(())));
+        // A failure is in the result of the job they were shown after.
+        let failed = || Err("no terminal".into());
+        let said = with_shown(Some(Ok("sent to codex".into())), failed());
+        assert_eq!(
+            said.unwrap().unwrap(),
+            "sent to codex; not shown: no terminal"
+        );
+        let said = with_shown(None, failed()); // that one never ran
+        assert_eq!(
+            said.unwrap().unwrap_err().to_string(),
+            "not shown: no terminal"
+        );
+        assert!(with_shown(None, Ok(())).is_none());
+    }
+
+    /// v9 ticket 185: a new terminal's focus can cancel every job, so none opens while another job
+    /// runs or waits its turn; then they all do.
+    #[test]
+    fn started_agents_pop_up_once_no_job_is_left_to_cancel() {
+        let prompt = |agent: &str| Action::Prompt {
+            file: "p".into(),
+            target: Target::Agent(agent.into()),
+            enter: true,
         };
-        assert_eq!(ended(false), "sent to codex");
-        assert_eq!(ended(true), "sent to codex; not shown: no terminal");
+        // On one worker, one after the other.
+        let turn = |agent: &str| {
+            let start = Step::Agent(agent.into());
+            Action::Sequence(vec![start, Step::Do(prompt(agent))])
+        };
+        // `stop`: a pause while the second still starts.
+        let run = |jobs: [Action; 2], tmux: bool, stop: bool| {
+            let epoch = Arc::new(AtomicU64::new(0));
+            let focus = epoch.clone();
+            let (log, logs) = mpsc::channel();
+            let opens = log.clone();
+            let run = move |action: &Action, _: Option<&Path>, cancelled: &dyn Fn() -> bool, _| {
+                let agent = action.agents()[0];
+                started((!tmux).then_some(agent));
+                let long = if agent == "tee" { 20 } else { 200 };
+                wait(Duration::from_millis(long), cancelled)?;
+                log.send(format!("prompt {agent}")).unwrap();
+                Ok("sent".into())
+            };
+            let show = move |(tmux, rex): (bool, &[String]), _: &dyn Fn() -> bool| {
+                let what = if tmux {
+                    "vibe".into()
+                } else {
+                    rex.join(" and ")
+                };
+                opens.send(format!("opens {what}")).unwrap();
+                focus.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            };
+            let dispatcher = Dispatcher::build(epoch, run, show);
+            for job in jobs {
+                dispatcher.submit(job, None).unwrap();
+            }
+            let mut said = vec![logs.recv().unwrap()];
+            if stop {
+                dispatcher.cancel();
+            }
+            while !dispatcher.work.order.0.lock().unwrap().is_empty() {
+                thread::sleep(Duration::from_millis(2));
+            }
+            said.extend(logs.try_iter());
+            said.join(", ")
+        };
+        let lanes = || [prompt("tee"), prompt("bee")];
+        let both = "prompt tee, prompt bee, opens bee and tee";
+        assert_eq!(run(lanes(), false, false), both);
+        assert_eq!(run([turn("tee"), turn("bee")], false, false), both);
+        let vibe = "prompt tee, prompt bee, opens vibe";
+        assert_eq!(run(lanes(), true, false), vibe);
+        assert_eq!(run(lanes(), false, true), "prompt tee");
     }
 
     /// v9 ticket 185: a prompt that starts its Rex agent, through a stand-in `rex` that keeps
@@ -8794,44 +8972,53 @@ mod ensure_tests {
         let job = |action: &Action, goes: bool, cancel: bool| {
             let log = root.join("rex.log");
             let _ = fs::remove_file(&log);
-            let stop = std::cell::Cell::new(false);
-            let cancelled = || stop.get();
-            let mut open = |argv: &[&str]| {
-                assert_eq!(argv[..4], ["zrex", "-S", "local", "attach"]);
+            let epoch = Arc::new(AtomicU64::new(0));
+            let (pause, there) = (epoch.clone(), root.clone());
+            let opens = move |log: &Path| {
+                let was = fs::read_to_string(log).unwrap_or_default();
+                Ok(fs::write(log, was + "opened\n")?)
+            };
+            let (presses, pressed) = (opens, log.clone());
+            let run = move |action: &Action, _: Option<&Path>, cancelled: &dyn Fn() -> bool, _| {
+                let _stand_in = crate::StandIn::set(&there);
+                let said = perform(action, None, cancelled, &|_| Ok(()));
+                if goes {
+                    crate::rex::go_to_by("tee", &|| false, &mut |_| presses(&pressed))?;
+                }
+                if cancel {
+                    pause.fetch_add(1, Ordering::AcqRel);
+                }
+                said
+            };
+            let (there, path, shows) = (root.clone(), path.clone(), log.clone());
+            let show = move |started: (bool, &[String]), cancelled: &dyn Fn() -> bool| {
+                let _stand_in = crate::StandIn::set(&there);
+                let config = crate::mappings::read_config(&path)?;
+                let attach = &mut |name: &str| crate::rex::attach_to(&config, name, cancelled);
                 // It finished before its terminal came.
                 crate::status::write("tee", crate::status::AgentState::Finished).unwrap();
-                let was = fs::read_to_string(&log).unwrap_or_default();
-                fs::write(&log, was + "opened\n").unwrap();
-                Ok(())
+                pop_up(
+                    &config,
+                    started,
+                    cancelled,
+                    &mut tmux_status,
+                    attach,
+                    &|argv| {
+                        assert_eq!(argv[1..4], ["-S", "local", "attach"]);
+                        opens(&shows)
+                    },
+                )
             };
-            let said = perform(action, None, &cancelled, &|_| Ok(()));
-            if goes {
-                // The user's press, on another worker.
-                let (root, log) = (root.clone(), log.clone());
-                let press = move || {
-                    let _stand_in = crate::StandIn::set(&root);
-                    let was = fs::read_to_string(&log).unwrap();
-                    crate::rex::go_to_by("tee", &|| false, &mut |_| {
-                        Ok(fs::write(&log, format!("{was}opened\n"))?)
-                    })
-                    .map_err(|e| e.to_string())
-                };
-                thread::spawn(press).join().unwrap().unwrap();
+            let dispatcher = Dispatcher::build(epoch, run, show);
+            dispatcher.submit(action.clone(), None).unwrap();
+            while !dispatcher.work.order.0.lock().unwrap().is_empty() {
+                thread::sleep(Duration::from_millis(2));
             }
-            stop.set(cancel);
-            let said = then_pop_up(said, |tmux, rex| {
-                let config = crate::mappings::read_config(&path)?;
-                let vibe = &mut || panic!("a terminal on session vibe");
-                let started = (tmux, rex);
-                let go_to = &mut |name: &str, stop: &dyn Fn() -> bool| {
-                    crate::rex::go_to_by(name, stop, &mut open).map(drop)
-                };
-                pop_up(&config, started, &cancelled, &mut tmux_status, vibe, go_to)
-            });
+            let said = dispatcher.notice().map(|(_, _, said, _)| said);
             let log = fs::read_to_string(&log).unwrap_or_default();
             (
                 log.split_whitespace().collect::<Vec<_>>().join(" "),
-                said.unwrap(),
+                said.unwrap_or_default(),
             )
         };
         let run = |action: &Action, cancel: bool| job(action, false, cancel);
@@ -8864,6 +9051,14 @@ mod ensure_tests {
         // Paused since: no terminal opens late.
         ends();
         assert_eq!(run(&prompt, true).0, "new prompt");
+        // One that fails takes back only its own: another job started it before.
+        ends();
+        let runs = root.join("runs");
+        started(Some("tee"));
+        STARTED.with_borrow_mut(|(job, _)| job.place = 1);
+        perform(&start, None, &|| runs.exists(), &|_| Ok(())).unwrap_err();
+        let left = held(|_, held| std::mem::take(held));
+        assert_eq!(left.iter().map(|s| s.job.place).collect::<Vec<_>>(), [0]);
         // Without zrex the agent has its prompt all the same.
         ends();
         fs::remove_file(&zrex).unwrap();
