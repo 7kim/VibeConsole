@@ -6,7 +6,8 @@
 //! as an old one, and whether what a skill says about a screen is true.
 //!
 //! v9 ticket 87: the READMEs too, but only their menu paths: "7 Xbox › Xbox driver" (the tab and
-//! its first row) and the old paths in `MOVED` ("Settings › Xbox tuning").
+//! its first row) and the old paths in `MOVED` ("Settings › Xbox tuning"). The app's own messages
+//! are checked the same way, in every source file but the tests.
 
 use super::*;
 
@@ -141,11 +142,14 @@ impl Screens {
         }
         wrong
     }
-    /// `file:line` and each menu path in a README's `text` that the terminal doesn't draw, and
+    /// `file:line` and each menu path in `text` (a README, the app's messages) that the terminal doesn't draw, and
     /// where it moved if Find knows it. Plain words ("Settings on other tabs") are no path.
-    fn wrong_readme_paths(&self, file: &str, text: &str) -> Vec<String> {
+    fn wrong_menu_paths(&self, file: &str, text: &str) -> Vec<String> {
         let mut wrong = Vec::new();
-        for (number, line) in (1..).zip(text.lines()) {
+        for (number, line) in (1..)
+            .zip(text.lines())
+            .filter(|(_, line)| line.contains('›'))
+        {
             let line = line.replace(['`', '*'], "");
             for (at, _) in line.char_indices() {
                 let (before, rest) = line.split_at(at);
@@ -280,7 +284,7 @@ fn readmes_name_only_menu_paths_the_terminal_has() {
         ("4 Gizmos › Presets", "4 Gizmos › Presets"),
         ("5 Devices › Xbox driver", "5 Devices › Xbox driver"),
     ] {
-        let found = screens.wrong_readme_paths("a.md", &format!("fine\n{text}"));
+        let found = screens.wrong_menu_paths("a.md", &format!("fine\n{text}"));
         assert_eq!(found, [format!("a.md:2: no such menu path: {words}")]);
     }
     for text in [
@@ -289,12 +293,87 @@ fn readmes_name_only_menu_paths_the_terminal_has() {
         "3 Agents › the agent › **Choose session**; listed in 8 System › Problems and `doctor`",
         "1 Live › Pause, 1 Live › Resume; version 7 Xbox pads, then File › Open",
     ] {
-        assert_eq!(screens.wrong_readme_paths("a.md", text), [""; 0], "{text}");
+        assert_eq!(screens.wrong_menu_paths("a.md", text), [""; 0], "{text}");
     }
     let found = ["README.md", "README-DEVELOPER.md"].map(|file| {
         let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file));
-        screens.wrong_readme_paths(file, &text.unwrap())
+        screens.wrong_menu_paths(file, &text.unwrap())
     });
     let found = found.concat();
+    assert!(found.is_empty(), "\n{}", found.join("\n"));
+}
+
+/// Rust source with its lines kept but only what can hold a message: no comment lines, no `MOVED`
+/// (the old names are right there), a string wrapped with `\` on its first line.
+fn messages(source: &str) -> String {
+    let (mut text, mut wrapped, mut moved) = (String::new(), 0, false);
+    for line in source.lines() {
+        let code = line.trim_start();
+        moved = (moved || code.starts_with("pub const MOVED:")) && line != "];";
+        if let Some(start) = code.strip_suffix('\\') {
+            text += start;
+            wrapped += 1;
+            continue;
+        }
+        if !moved && (wrapped > 0 || !code.starts_with("//")) {
+            text += code;
+        }
+        text += &"\n".repeat(wrapped + 1);
+        wrapped = 0;
+    }
+    text.replace("\\n", " ") // a message's own line break
+}
+/// Every `.rs` file below `dir`, without the tests.
+fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_stem().is_some_and(|name| name == "tests") {
+            continue;
+        }
+        if path.is_dir() {
+            sources(&path, found);
+        } else if path.extension().is_some_and(|kind| kind == "rs") {
+            found.push(path);
+        }
+    }
+}
+
+#[test]
+fn messages_name_only_menu_paths_the_terminal_has() {
+    let (dir, mut ui, _ran, _) = configure_session("message-paths");
+    let screens = Screens::of(&mut ui);
+    std::fs::remove_dir_all(dir).unwrap();
+    let source = r#"
+    // Settings › Presets
+pub const MOVED: &[&str] = &[
+    "Settings › Presets",
+];
+    let a = "off\n7 Xbox › Gizmo";
+    let b = "record it in 8 System \
+             › Gizmo";
+    let c = "Settings › Presets, 8 System › \
+             Hold to talk";
+"#;
+    assert_eq!(
+        screens.wrong_menu_paths("a.rs", &messages(source)),
+        [
+            "a.rs:6: no such menu path: 7 Xbox › Gizmo\";",
+            "a.rs:7: no such menu path: 8 System › Gizmo\";",
+            "a.rs:9: no such menu path: Settings › Presets (now on 2 Mappings)",
+        ]
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    for dir in ["src", "core/src", "xbox/src"] {
+        sources(&root.join(dir), &mut files);
+    }
+    assert!(files.contains(&root.join("core/src/session/pages.rs")));
+    let found = (files.iter())
+        .flat_map(|file| {
+            let text = messages(&std::fs::read_to_string(file).unwrap());
+            let name = file.strip_prefix(root).unwrap().display().to_string();
+            screens.wrong_menu_paths(&name, &text)
+        })
+        .collect::<Vec<_>>();
     assert!(found.is_empty(), "\n{}", found.join("\n"));
 }
