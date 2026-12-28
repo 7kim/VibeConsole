@@ -137,10 +137,50 @@ fn a_bot_is_picked_by_name_and_saved_by_its_id() {
     );
     assert!(!screens.contains("Away"), "{screens}");
 
-    // No prompt can be sent to a bot, so none is offered as a target.
+    // Ticket 104: a prompt can be sent to it.
     let config = mappings::load_config(&path).unwrap();
     let bug_target = crate::actions::Target::Agent("bug".into());
-    assert!(!prompt_targets(&path, &config, None).contains(&bug_target));
+    assert!(prompt_targets(&path, &config, None).contains(&bug_target));
+
+    // Its jump is in the Orca family's list, by the agent's name; so it is for Ask to map agents.
+    let mut script = Script {
+        keys: vec![Down, Enter, Enter].into(),
+        ..Default::default()
+    };
+    let pad = Control::from_note(10, 36).unwrap();
+    let picked = orca_mapping(&mut script, &path, pad, mappings::Input::Pad, None).unwrap();
+    let jump = crate::terminal::orca_bots::jump("bug");
+    assert_eq!(picked.unwrap().action, jump);
+    let screens = script.screens.join("\n---\n");
+    assert!(screens.contains("bug (bot: its chat)"), "{screens}");
+    let device = mappings::ProfileDevice {
+        name: mappings::AKAI_NAME,
+        context: mappings::Context::default(),
+        controls: vec![(pad, "Pad 1".into())],
+    };
+    let asked = mappings::map_agents_request("", &[device], &config).unwrap();
+    assert!(
+        asked.contains(&format!("- jump to bug: {}", jump.encode())),
+        "{asked}"
+    );
+    let mapping = |action| Mapping::new_action(pad, mappings::Input::Pad, action).unwrap();
+    let check = |action| mappings::check_agent_mappings("", &[mapping(action)], &config);
+    check(jump.clone()).unwrap();
+    // A rename takes its jumps along, in sequences too.
+    let mut renames = config.clone();
+    let step = crate::actions::Step::Do(jump.clone());
+    let sequence = crate::actions::Action::Sequence(vec![step]);
+    renames.mappings = vec![mapping(jump.clone()), mapping(sequence)];
+    renames.rename_jumps("bug", "bugs");
+    let named = (renames.mappings.iter()).flat_map(|m| m.action.orca_jumps());
+    assert_eq!(named.collect::<Vec<_>>(), ["bugs", "bugs"]);
+    // Its program's name isn't its jump.
+    check(crate::actions::Action::OrcaJump {
+        agent: "claude".into(),
+        folder: "/".into(),
+        pane: None,
+    })
+    .unwrap_err();
 
     // Renamed in Orca: Edit still finds it, chosen.
     let mut renamed = list;
@@ -158,7 +198,19 @@ fn a_bot_is_picked_by_name_and_saved_by_its_id() {
 
 #[test]
 fn every_page_says_what_a_bot_does_and_a_terminal_agent_stays_its_own() {
+    use crate::terminal::orca_bots::jump;
+    let soon = Duration::from_secs(5);
     let (dir, mut ui, path) = no_agents("bot-rows");
+    let (sent, ran) = std::sync::mpsc::channel();
+    let refuses = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let refused = refuses.clone();
+    ui.actions = crate::actions::Dispatcher::with(move |action, _, _| {
+        sent.send(action.clone()).unwrap();
+        match refused.load(Ordering::Relaxed) {
+            true => Err("no window".into()),
+            false => Ok("opened".into()),
+        }
+    });
     let mut config = mappings::load_config(&path).unwrap();
     let bot = |name: &str, id: &str| {
         let mut agent = mappings::Agent::new(name, "claude", name).unwrap();
@@ -249,11 +301,70 @@ fn every_page_says_what_a_bot_does_and_a_terminal_agent_stays_its_own() {
     assert_eq!(said(&ui, "bots-gone"), ["STATUS UNKNOWN"; 3]);
     assert_eq!(said(&ui, "bots-own"), ["WORKING"; 3]);
 
-    // What it can't do yet is named, and nothing is sent.
+    // What it can't do yet is named.
     let rows = ui.agent_rows();
     let row = rows.iter().find(|r| r.name == "bots-working").unwrap();
-    let why = ui.go_to_agent(row).unwrap_err().to_string();
+    let host = row.host.unwrap();
+    let why = host.cannot(mappings::Ability::Dictate).unwrap();
     assert!(why.contains("can't do this with a bot yet"), "{why}");
+
+    // Ticket 104: going to it opens its chat, and one that had finished is then at rest, until
+    // its chat says something newer.
+    ps["result"]["worktrees"][2]["agents"][0]["state"] = "done".into();
+    ps["result"]["worktrees"][2]["agents"][0]["updatedAt"] = now().into();
+    hear(&mut ui, Some(&list), &ps);
+    assert_eq!(said(&ui, "bots-working"), ["FINISHED"; 3]);
+    let rows = ui.agent_rows();
+    let row = rows.iter().find(|r| r.name == "bots-working").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let answered = |ui: &mut Terminal, says: &str| {
+        assert_eq!(ran.recv_timeout(soon).unwrap(), jump("bots-working"));
+        let until = Instant::now() + soon;
+        while !ui.notice.contains(says) && !ui.error.contains(says) {
+            assert!(Instant::now() < until, "{} {}", ui.notice, ui.error);
+            ui.take_results();
+        }
+    };
+    // Not opened: not read either.
+    ui.go_to_agent(row).unwrap();
+    answered(&mut ui, "no window");
+    hear(&mut ui, Some(&list), &ps);
+    assert_eq!(said(&ui, "bots-working"), ["FINISHED"; 3]);
+    refuses.store(false, Ordering::Relaxed);
+    // From a pad's sequence as from Go to.
+    let steps = vec![crate::actions::Step::Do(jump("bots-working"))];
+    ui.went_to_bot(&crate::actions::Action::Sequence(steps), false);
+    hear(&mut ui, Some(&list), &ps);
+    assert_eq!(said(&ui, "bots-working"), ["FINISHED"; 3]);
+    ui.go_to_agent(row).unwrap();
+    answered(&mut ui, "opened");
+    hear(&mut ui, Some(&list), &ps);
+    assert_eq!(said(&ui, "bots-working"), ["IDLE"; 3]);
+    std::thread::sleep(Duration::from_millis(20));
+    ps["result"]["worktrees"][2]["agents"][0]["updatedAt"] = now().into();
+    hear(&mut ui, Some(&list), &ps);
+    assert_eq!(said(&ui, "bots-working"), ["FINISHED"; 3]);
+    // Without a time from Orca it still stays read.
+    ps["result"]["worktrees"][2]["agents"][0]["updatedAt"] = Value::Null;
+    hear(&mut ui, Some(&list), &ps);
+    std::thread::sleep(Duration::from_millis(20));
+    ui.went_to_bot(&jump("bots-working"), true);
+    for _ in 0..2 {
+        std::thread::sleep(Duration::from_millis(20));
+        hear(&mut ui, Some(&list), &ps);
+        assert_eq!(said(&ui, "bots-working"), ["IDLE"; 3]);
+    }
+
+    // An effort line would be a message in the chat: not sent.
+    ui.dialed(crate::motion::Dialed::Slash {
+        control: Control::from_note(10, 36).unwrap(),
+        agent: "bots-working".into(),
+        line: "/effort high".into(),
+        zone: 1,
+        count: 3,
+    });
+    assert!(ui.notice.contains("is a bot"), "{}", ui.notice);
+    assert!(ran.try_recv().is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

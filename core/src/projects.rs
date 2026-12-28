@@ -194,8 +194,9 @@ impl Config {
             }
         }
     }
-    /// v9 ticket 166: every button, step and star that opens the Rex agent `from` opens `to`.
-    pub fn rename_rex_jumps(&mut self, from: &str, to: &str) {
+    /// v9 ticket 166: every button, step and star that opens the Rex agent `from` opens `to`;
+    /// ticket 104: so does one that opens an Orca agent or bot by name.
+    pub fn rename_jumps(&mut self, from: &str, to: &str) {
         let star = |name: &str| format!("action:rex:{name}");
         if from != to && self.favourites.contains(&star(from)) {
             // One left by a removed agent of that name: two alike can't be saved.
@@ -207,6 +208,11 @@ impl Config {
         for name in self.actions_mut().flat_map(|a| a.rex_jumps_mut()) {
             if name == from {
                 *name = to.into();
+            }
+        }
+        for name in self.actions_mut().flat_map(|a| a.orca_jumps_mut()) {
+            if name.strip_prefix('@') == Some(from) {
+                *name = format!("@{to}");
             }
         }
     }

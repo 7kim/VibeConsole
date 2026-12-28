@@ -1,6 +1,7 @@
 //! v9 ticket 103: Orca's bots on the screens: picking one for an agent.
 
 use super::*;
+use crate::actions::Action;
 
 /// v9 ticket 103: one of Orca's bots by name, for the agent being added or edited (`old`): its ID
 /// and the program it runs. None: nothing picked, or why there was nothing to pick is on screen.
@@ -81,6 +82,44 @@ pub(super) fn choose(
         return Ok(None);
     }
     Ok(Some((bot.id.clone(), bot.kind.clone())))
+}
+/// An effort or model line would only be a message in its chat.
+pub(super) const NO_KNOB: &str = "is a bot; set its model and effort in Orca";
+impl Terminal {
+    /// v9 ticket 104: a bot's chat, in Orca's window.
+    pub(super) fn go_to_bot(&mut self, row: &AgentRow) -> Result<()> {
+        self.actions.submit(jump(&row.name), None)?;
+        self.notice = format!("Opening {}'s chat in Orca.", row.name);
+        Ok(())
+    }
+    /// A bot whose chat `action` opened has been attended to; one that didn't open stays finished.
+    pub(super) fn went_to_bot(&mut self, action: &Action, ok: bool) {
+        let mut bots = if ok { action.orca_jumps() } else { Vec::new() };
+        bots.retain(|name| self.agents.is_bot(name));
+        self.clear_finished(&bots);
+    }
+}
+/// v9 ticket 104: opens the chat of the bot that agent `name` is.
+pub(super) fn jump(name: &str) -> Action {
+    Action::OrcaJump {
+        agent: format!("@{name}"),
+        folder: "/".into(),
+        pane: None,
+    }
+}
+/// Whether the agent is jumped to by its own name.
+pub(super) fn named_jump(agent: &mappings::Agent) -> bool {
+    let host = agent.host.backend();
+    agent.session.is_some() && (host.workspaces || host.bots)
+}
+pub(super) fn jump_row(config: &mappings::Config, name: &str) -> String {
+    match is(config, name) {
+        true => format!("{name} (bot: its chat)"),
+        false => format!("{name} (its chosen session)"),
+    }
+}
+pub(super) fn is(config: &mappings::Config, name: &str) -> bool {
+    (config.agents.iter()).any(|a| a.name == name && a.host.backend().bots)
 }
 /// `before`, with the bots Orca told of for the first time just now as they are: their state is no
 /// news, so nothing is said and nothing rumbles for it.

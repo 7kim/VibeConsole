@@ -1,0 +1,112 @@
+{
+ "_about": "Orca 1.4.324's replies, recorded 28 Dec 2026, IDs and texts replaced: `orca bot chats`, `orca agent send` (to a paused bot at rest, then again while it worked; to an ID there is none of), `orca bot chats open`. `gone_bot` is its reply for a name it doesn't have.",
+ "chats": {
+  "ok": true,
+  "result": {
+   "bot": "Bug investigation",
+   "chats": [
+    {
+     "id": "chat-2",
+     "title": "Old task",
+     "lastActivityAt": 1797946116000,
+     "lastAsked": "a",
+     "lastSaid": "b",
+     "lastTurn": null,
+     "home": false,
+     "homeOf": null,
+     "self": false,
+     "closed": false
+    },
+    {
+     "id": "chat-1",
+     "title": "Home",
+     "lastActivityAt": 1797946116869,
+     "lastAsked": "a",
+     "lastSaid": "b",
+     "lastTurn": {
+      "state": "settled",
+      "at": 1797946116869,
+      "outcome": "success"
+     },
+     "home": true,
+     "homeOf": "owner",
+     "self": false,
+     "closed": false
+    }
+   ]
+  }
+ },
+ "accepted": {
+  "ok": true,
+  "result": {
+   "status": "accepted",
+   "receipt": {
+    "v": 1,
+    "kind": "chat",
+    "orcaSessionId": "chat-1",
+    "requestId": "r-1",
+    "delivery": "admitted_submitted",
+    "chat": {
+     "sessionId": "chat-1",
+     "operationId": "op-1",
+     "epoch": "e-1",
+     "fence": 12
+    }
+   },
+   "mutation": {
+    "requestId": "r-1",
+    "replayed": false
+   }
+  }
+ },
+ "queued": {
+  "ok": true,
+  "result": {
+   "status": "accepted",
+   "receipt": {
+    "v": 1,
+    "kind": "chat",
+    "orcaSessionId": "chat-1",
+    "requestId": "r-2",
+    "delivery": "admitted_queued",
+    "chat": {
+     "sessionId": "chat-1",
+     "operationId": "op-1",
+     "epoch": "e-1",
+     "fence": 12
+    }
+   },
+   "mutation": {
+    "requestId": "r-2",
+    "replayed": false
+   }
+  }
+ },
+ "unknown_chat": {
+  "ok": false,
+  "error": {
+   "code": "agent_unknown",
+   "message": "No agent orca_session_id:chat-1 on this Orca. If it runs on another host, run this there or add `--environment <host>`.",
+   "data": {
+    "effectsApplied": false
+   }
+  }
+ },
+ "gone_bot": {
+  "ok": false,
+  "error": {
+   "code": "invalid_argument",
+   "message": "No bot named b-working"
+  }
+ },
+ "opened": {
+  "ok": true,
+  "result": {
+   "bot": "Bug investigation",
+   "chatId": "chat-1",
+   "sessionId": "chat-1",
+   "title": "Home",
+   "focused": false
+  }
+ }
+}

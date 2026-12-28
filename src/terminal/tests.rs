@@ -34993,8 +34993,9 @@ fn the_design_only_gets_simpler() {
     /// Uses of a named agent host (`Host::Tmux` and its kin) outside tests. Enhancement 5
     /// (step 9) brings them all into `Host::backend`. v9 ticket 21 counts T3 too, ticket 22 Rex
     /// (six more: starting, state, going to it, a knob's line, the default, its rows).
-    /// v9 ticket 103 counts Orca's bots (three more: state, going to it, what it runs).
-    const HOST_USES: usize = 48;
+    /// v9 ticket 103 counts Orca's bots (three more: state, going to it, what it runs);
+    /// ticket 104 two more: finding its chat, its jump for Ask to map agents.
+    const HOST_USES: usize = 50;
     fn sources(folder: &Path, found: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();

@@ -1122,6 +1122,25 @@ impl Action {
             _ => Vec::new(),
         }
     }
+    /// The agents its Orca jumps name (`@name`): v9 ticket 104.
+    pub fn orca_jumps(&self) -> Vec<String> {
+        (self.clone().orca_jumps_mut().into_iter())
+            .filter_map(|agent| Some(agent.strip_prefix('@')?.to_owned()))
+            .collect()
+    }
+    pub(crate) fn orca_jumps_mut(&mut self) -> Vec<&mut String> {
+        match self {
+            Self::OrcaJump { agent, .. } if agent.starts_with('@') => vec![agent],
+            Self::Sequence(steps) | Self::PressSequence(steps) => (steps.iter_mut())
+                .filter_map(|step| match step {
+                    Step::Do(jump @ Self::OrcaJump { .. }) => Some(jump.orca_jumps_mut()),
+                    _ => None,
+                })
+                .flatten()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
     /// v9 ticket 98: the texts sequence steps keep of their own ([`Self::PromptOwn`]).
     pub fn own_prompt_texts(&self) -> Vec<&str> {
         match self {
@@ -2976,7 +2995,7 @@ pub fn orca_terminal_handle(
 
 /// Orca's JSON reply; null when there is none. Orca writes its refusal to stdout even when it
 /// exits unsuccessfully.
-fn orca_value(reply: &Result<String>) -> serde_json::Value {
+pub(crate) fn orca_value(reply: &Result<String>) -> serde_json::Value {
     let stdout = match reply {
         Ok(stdout) => stdout.as_bytes(),
         Err(error) => match error.downcast_ref::<DispatchFailure>() {
@@ -3696,6 +3715,8 @@ enum Reached {
     T3 { folder: String, launch: String },
     /// v9 ticket 22: its terminal in Rex, and whether this call started it.
     Rex(crate::rex::Place, bool),
+    /// v9 ticket 104: its Home Chat in Orca.
+    Bot(String),
 }
 impl Reached {
     fn remember_popup(&self, agent: &str) {
@@ -3785,6 +3806,11 @@ fn reach_agent(
                 wait(AGENT_START, cancelled)
             })
             .map(|(window, id, started)| Reached::Tmux(window, id, started))
+        }
+        crate::mappings::Host::OrcaBot => {
+            let id = agent.session.as_deref().unwrap_or_default();
+            crate::bots::home_chat(agent_name, id, &mut |args| orca_command(args, &cancelled))
+                .map(Reached::Bot)
         }
         crate::mappings::Host::Orca => {
             // v9 ticket 102: a chosen session needs no folder.
@@ -3954,6 +3980,7 @@ fn ensure_report(name: &str, reached: &Reached) -> String {
             format!("{name} already running in tmux window vibe:{window}")
         }
         Reached::Orca(handle) => format!("{name} ready in Orca (terminal {handle})"),
+        Reached::Bot(_) => format!("{name} has its chat in Orca"),
         Reached::HerdrCore(_, true) => format!("started {name} in herdr (Live › Go to shows it)"),
         Reached::Herdr(_) | Reached::HerdrCore(..) => format!("{name} already running in herdr"),
         Reached::Rex(_, true) => format!("started {name} in Rex (Live › Go to shows it)"),
@@ -4340,6 +4367,15 @@ fn deliver_to(
                     .map(|out| String::from_utf8_lossy(&out).trim().to_owned())
             })?;
             return Ok(went.replace("{}", agent_name));
+        }
+        Reached::Bot(chat) => {
+            let text = hosted_text(std::str::from_utf8(text)?, true)?;
+            if cancelled() {
+                return Err("prompt cancelled".into());
+            }
+            return crate::bots::send(agent_name, chat, &text, &mut |args| {
+                orca_command(args, &cancelled)
+            });
         }
         Reached::Herdr(name) => {
             if path.is_none() {
@@ -5431,6 +5467,13 @@ fn perform(
                     return orca_jump(agent, folder, pane.as_deref(), orca);
                 }
                 let config = crate::mappings::read_config(&crate::mappings::config_path()?)?;
+                // v9 ticket 104: a bot has a chat, no terminal.
+                let bot = (config.agents.iter())
+                    .find(|a| a.host.backend().bots && agent.strip_prefix('@') == Some(&a.name));
+                if let Some(bot) = bot {
+                    let id = bot.session.as_deref().unwrap_or_default();
+                    return crate::bots::go_to(&bot.name, id, &mut orca);
+                }
                 let (kind, folder, session) = jump_target(&config, agent, folder)?;
                 let Some(session) = session else {
                     let stopped = no_orca_terminal(&kind, &folder);
@@ -7112,6 +7155,170 @@ mod tests {
             "{said}"
         );
         assert_eq!(calls.len(), 2, "{calls:?}");
+        drop(stand_in);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// v9 ticket 104: `orca` as recorded, each argument on its own; `b-working` is agent `bug`.
+    fn stand_in_bot(name: &str) -> (PathBuf, crate::StandIn, serde_json::Value) {
+        let (root, stand_in) = stand_in_apps(name);
+        let r = root.display();
+        fs::write(
+            root.join("bin/orca"),
+            format!(
+                "for a in \"$@\"; do printf '<%s>' \"$a\" >> '{r}/order.log'; done; echo >> '{r}/order.log'; \
+                 case \"$1 $2 $3\" in 'bot chats open') cat '{r}/open.json';; \
+                 'bot chats '*) cat '{r}/chats.json';; 'agent send '*) cat '{r}/send.json';; esac; \
+                 grep -q '\"ok\":false' '{r}/send.json' && [ \"$1\" = agent ] && exit 1; exit 0"
+            ),
+        )
+        .unwrap();
+        let path = crate::mappings::config_path().unwrap();
+        let mut config = crate::mappings::read_config(&path).unwrap();
+        let mut bug = crate::mappings::Agent::new("bug", "claude", "bug").unwrap();
+        bug.host = crate::mappings::Host::OrcaBot;
+        bug.session = Some("b-working".into());
+        config.agents = vec![bug];
+        crate::mappings::save_config(&path, &config).unwrap();
+        let recorded =
+            serde_json::from_str(include_str!("../../testdata/orca-bot-chat.json")).unwrap();
+        (root, stand_in, recorded)
+    }
+    /// What Orca said of the message is what the notice says, no more, and it is sent once.
+    #[test]
+    fn a_prompt_to_a_bot_says_what_orca_said_and_goes_once() {
+        let (root, stand_in, replies) = stand_in_bot("bot-send");
+        let prompt = "--json $(touch /tmp/x)\n- it's `one` \"argument\"";
+        fs::write(prompts_dir().unwrap().join("review"), prompt).unwrap();
+        let send = |enter: bool| Action::Prompt {
+            file: "review".into(),
+            target: Target::Agent("bug".into()),
+            enter,
+        };
+        let ask = "<bot><chats><--bot=b-working><--json>";
+        let sent = format!("<agent><send><--id=orca_session_id:chat-1><--text={prompt}><--json>");
+        let chats = replies["chats"].to_string();
+        for (chats, reply, says, went) in [
+            // Recorded from a paused bot: Orca takes it all the same.
+            (
+                &*chats,
+                &replies["accepted"],
+                Ok("Prompt review accepted by bug in Orca"),
+                true,
+            ),
+            (
+                &chats,
+                &replies["queued"],
+                Ok("Prompt review accepted by bug in Orca · waits behind its current turn"),
+                true,
+            ),
+            (
+                &chats,
+                &replies["unknown_chat"],
+                Err("nothing was sent"),
+                true,
+            ),
+            (
+                &chats,
+                &serde_json::json!({"ok": false, "error": {"code": "runtime_error", "message": "lost"}}),
+                Err("Orca: lost; look in its chat before you send it again"),
+                true,
+            ),
+            (
+                &chats,
+                &serde_json::json!({"ok": true, "result": {}}),
+                Err("Orca didn't say whether it took the prompt; look in its chat"),
+                true,
+            ),
+            (
+                &replies["gone_bot"].to_string(),
+                &replies["accepted"],
+                Err("is gone"),
+                false,
+            ),
+            (
+                r#"{"ok":true,"result":{"chats":[]}}"#,
+                &replies["accepted"],
+                Err("has no chat yet"),
+                false,
+            ),
+            ("", &replies["accepted"], Err("is Orca running?"), false),
+        ] {
+            fs::write(root.join("chats.json"), chats).unwrap();
+            fs::write(root.join("send.json"), reply.to_string()).unwrap();
+            let _ = fs::remove_file(root.join("order.log"));
+            let said = perform(&send(true), None, &|| false, &|_| Ok(()));
+            match (said.map_err(|e| e.to_string()), says) {
+                (Ok(said), Ok(says)) => assert_eq!(said, says),
+                (Err(said), Err(says)) => {
+                    assert!(said.contains(says) && said.contains("bug"), "{said}");
+                    assert!(!said.contains("touch"), "{said}");
+                }
+                (said, says) => panic!("{said:?}, not {says:?}"),
+            }
+            let log = fs::read_to_string(root.join("order.log")).unwrap();
+            let all = if went {
+                format!("{ask}\n{sent}\n")
+            } else {
+                format!("{ask}\n")
+            };
+            assert_eq!(log, all);
+        }
+        // A chat has no input line to leave it in.
+        let _ = fs::remove_file(root.join("order.log"));
+        let said = perform(&send(false), None, &|| false, &|_| Ok(())).unwrap_err();
+        assert!(said.to_string().contains("only whole messages"), "{said}");
+        assert!(!root.join("order.log").exists());
+        drop(stand_in);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn a_jump_to_a_bot_opens_its_chat_or_says_there_is_none() {
+        let (root, stand_in, replies) = stand_in_bot("bot-jump");
+        logged_extension(&root, "focused", "", "orca-ide.desktop");
+        fs::write(root.join("send.json"), "").unwrap();
+        let jump = Action::OrcaJump {
+            agent: "@bug".into(),
+            folder: "/".into(),
+            pane: None,
+        };
+        let refused = r#"{"ok":false,"error":{"code":"runtime_error","message":"no window"}}"#;
+        let opened = replies["opened"].to_string();
+        for (chats, open, says) in [
+            (
+                replies["chats"].to_string(),
+                &*opened,
+                Ok("Orca: opened bug's chat"),
+            ),
+            (replies["chats"].to_string(), refused, Err("no window")),
+            (
+                r#"{"ok":true,"result":{"chats":[]}}"#.into(),
+                &opened,
+                Err("bug has no chat yet"),
+            ),
+            (replies["gone_bot"].to_string(), &opened, Err("bug is gone")),
+        ] {
+            fs::write(root.join("chats.json"), chats).unwrap();
+            fs::write(root.join("open.json"), open).unwrap();
+            let (said, _, calls) = pressed(&root, &jump);
+            match (said, says) {
+                (Ok(said), Ok(says)) => assert_eq!(said, says),
+                (Err(said), Err(says)) => assert!(said.contains(says), "{said}"),
+                (said, says) => panic!("{said:?}, not {says:?}"),
+            }
+            let opens = "<bot><chats><open><chat-1><--bot=b-working><--focus><--json>";
+            let asked = calls.iter().filter(|c| *c == opens).count();
+            assert_eq!(
+                asked,
+                usize::from(says == Ok("Orca: opened bug's chat") || says == Err("no window")),
+                "{calls:?}"
+            );
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| c.contains("<send>") || c.contains("<launch>"))
+            );
+        }
         drop(stand_in);
         fs::remove_dir_all(root).unwrap();
     }

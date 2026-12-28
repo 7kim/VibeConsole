@@ -2205,6 +2205,12 @@ pub fn map_agents_request(
                 folder: config.agent_directory(agent)?.unwrap_or_else(|| "/".into()),
                 pane: None,
             },
+            // v9 ticket 104: its chat.
+            Host::OrcaBot => crate::actions::Action::OrcaJump {
+                agent: format!("@{}", agent.name),
+                folder: "/".into(),
+                pane: None,
+            },
             Host::Herdr => crate::actions::Action::HerdrFocus(agent.name.clone()),
             // v7.7 ticket 182
             Host::Tmux => crate::actions::Action::TmuxJump(agent.window.clone()),
@@ -2232,7 +2238,7 @@ pub fn map_agents_request(
          The agents:\n{agents}\n\
          First, one line per agent for its octave light, `agent-octave<TAB><name><TAB><octave>` with octave -4..-1 or 1..4, each agent a different one. Then the mappings in exactly this tab-separated format (the header, one profile line whose last field is the number of lines, then the lines with the same 16 fields; keep the profile name and the app field -):\n\n{lines}\n\
          Rules: the action field (the 14th) is one of these, as written:\n{actions}\
-         Prefer empty controls; the user confirms each replacement. Behaviour hold, keys -, no feedback. {NO_RISKY} Copy a control's line and change only the action; never invent a control. The controls:\n{controls}"
+         Every agent with a jump line here gets one, whatever its host. Prefer empty controls; the user confirms each replacement. Behaviour hold, keys -, no feedback. {NO_RISKY} Copy a control's line and change only the action; never invent a control. The controls:\n{controls}"
     ))
 }
 /// v7.7 ticket 168: the Default mappings in an AI reply (the profile format; its name and
@@ -2269,11 +2275,13 @@ pub fn check_agent_mappings(
             crate::actions::Action::OrcaKeys(steps) => *steps == orca_needs_me_steps(),
             crate::actions::Action::OrcaJump { agent, folder, .. } => {
                 config.agents.iter().any(|a| {
-                    a.host.backend().workspaces
-                        && (agent.strip_prefix('@') == Some(&a.name)
-                            || &a.launch == agent
-                                && config.agent_directory(a).ok().flatten().as_ref()
-                                    == Some(folder))
+                    let named = agent.strip_prefix('@') == Some(&a.name);
+                    a.host.backend().bots && named
+                        || a.host.backend().workspaces
+                            && (named
+                                || &a.launch == agent
+                                    && config.agent_directory(a).ok().flatten().as_ref()
+                                        == Some(folder))
                 })
             }
             crate::actions::Action::HerdrFocus(name) => config
@@ -3948,13 +3956,14 @@ impl Host {
                 programs: &["orca"],
                 bots: true,
                 cannot: &[
-                    (Ability::Start, NO_BOTS_YET),
-                    (Ability::Send, NO_BOTS_YET),
-                    (Ability::SendWithoutEnter, NO_BOTS_YET),
+                    (Ability::Start, "a bot isn't started; send it a prompt"),
+                    (
+                        Ability::SendWithoutEnter,
+                        "a bot takes only whole messages; turn Enter on",
+                    ),
                     (Ability::Dictate, NO_BOTS_YET),
                     (Ability::Answer, NO_BOTS_YET),
                     (Ability::Read, NO_BOTS_YET),
-                    (Ability::GoTo, NO_BOTS_YET),
                     (Ability::Close, "a bot stays; pause or delete it in Orca"),
                 ],
                 ..NONE

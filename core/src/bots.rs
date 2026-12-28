@@ -1,7 +1,12 @@
 //! v9 ticket 103: Orca's bots as agents. A bot is a chat in Orca, with no terminal; an agent names
 //! one by Orca's own ID. `orca bot list` says which bots there are, their names and whether each
 //! is paused; `orca worktree ps` says what a bot's chats do, by the bot's name.
+//! v9 ticket 104: a prompt goes into the bot's Home Chat as its owner's own message (`orca agent
+//! send`). Orca's agent mail (`orchestration send`) is no way there: it takes mail only from a
+//! terminal of Orca's own, and none for a paused bot.
 
+use crate::Result;
+use crate::actions::{orca_reply, orca_value, strings};
 use crate::status::{AgentState, Report, Source, host_time, orca_state, valid_id};
 use serde_json::Value;
 
@@ -133,6 +138,79 @@ fn chats_say(agents: &[Value]) -> Option<Report> {
         }
         None if !unknown => Some(said(AgentState::Idle)),
         _ => None,
+    }
+}
+
+type Orca<'a> = &'a mut dyn FnMut(&[String]) -> Result<String>;
+/// The Home Chat of bot `id`, which agent `name` is.
+pub(crate) fn home_chat(name: &str, id: &str, orca: Orca) -> Result<String> {
+    let bot = format!("--bot={id}");
+    let said =
+        orca_reply(orca(&strings(&["bot", "chats", &bot, "--json"]))).map_err(|e| {
+            match e.to_string().contains("No bot named") {
+                true => format!("{name} is gone: Orca has no such bot; choose another in 3 Agents"),
+                false => format!("{name}: Orca bot chats (is Orca running?): {e}"),
+            }
+        })?;
+    let said = serde_json::from_str::<Value>(&said)
+        .map_err(|_| format!("{name}: Orca bot chats (is Orca running?): no usable answer"))?;
+    let chats = (said["result"]["chats"].as_array())
+        .ok_or_else(|| format!("{name}: Orca bot chats: its reply lists no chats"))?;
+    let home = |c: &&Value| c["home"] == true && c["homeOf"] == "owner" && c["closed"] != true;
+    let home = (chats.iter().find(home)).and_then(|chat| chat["id"].as_str());
+    let home = home.ok_or_else(|| format!("{name} has no chat yet; open the bot in Orca once"))?;
+    match valid_id(home) {
+        true => Ok(home.into()),
+        false => Err(format!("{name}: Orca bot chats: invalid chat ID").into()),
+    }
+}
+/// `text` as one message in `chat`, once. Returns what Orca said became of it; whatever isn't a
+/// clear yes or no is said to be neither.
+pub(crate) fn send(name: &str, chat: &str, text: &str, orca: Orca) -> Result<String> {
+    // `--text=`: Orca takes a separate text that starts with `--` for a flag. It takes no file.
+    let reply = orca(&strings(&[
+        "agent",
+        "send",
+        &format!("--id=orca_session_id:{chat}"),
+        &format!("--text={text}"),
+        "--json",
+    ]));
+    let said = orca_value(&reply);
+    const LOOK: &str = "look in its chat before you send it again";
+    if said["ok"] == false {
+        let why = match &said["error"] {
+            error if error["code"] == "agent_unknown" => "that chat isn't open any more",
+            error => error["message"].as_str().unwrap_or("request refused"),
+        };
+        let after = match said["error"]["data"]["effectsApplied"] == false {
+            true => "nothing was sent",
+            false => LOOK,
+        };
+        return Err(format!("send to {name}: Orca: {why}; {after}").into());
+    }
+    if said["result"]["status"] != "accepted" {
+        let unsure = "Orca didn't say whether it took the prompt";
+        return Err(format!("send to {name}: {unsure}; {LOOK}").into());
+    }
+    let queued = said["result"]["receipt"]["delivery"] == "admitted_queued";
+    let waits = if queued {
+        " · waits behind its current turn"
+    } else {
+        ""
+    };
+    Ok(format!("accepted by {name} in Orca{waits}"))
+}
+/// Shows the Home Chat of bot `id` in Orca's window.
+pub(crate) fn go_to(name: &str, id: &str, orca: Orca) -> Result<String> {
+    let chat = home_chat(name, id, orca)?;
+    let bot = format!("--bot={id}");
+    let open = ["bot", "chats", "open", &chat, &bot, "--focus", "--json"];
+    let said = orca(&strings(&open));
+    let ok = orca_value(&said)["ok"] == true;
+    orca_reply(said).map_err(|e| format!("open {name}'s chat: {e}"))?;
+    match ok {
+        true => Ok(format!("Orca: opened {name}'s chat")),
+        false => Err(format!("open {name}'s chat: Orca gave no usable answer").into()),
     }
 }
 

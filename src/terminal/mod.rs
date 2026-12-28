@@ -2539,10 +2539,7 @@ impl Terminal {
                 return Ok(());
             }
             Some(mappings::Host::Rex) => return self.go_to_rex(row),
-            Some(host @ mappings::Host::OrcaBot) => {
-                let why = host.cannot(mappings::Ability::GoTo);
-                return Err(why.unwrap_or("unavailable").into());
-            }
+            Some(mappings::Host::OrcaBot) => return self.go_to_bot(row),
             None => return Err("a session VibeConsole didn't start; open it where it runs".into()),
         }
         self.clear_finished(std::slice::from_ref(&row.name));
@@ -3337,6 +3334,7 @@ impl Terminal {
                 // v9 ticket 21: T3 Code has its own; the line would only be a prompt there.
                 let why = match self.agents.in_t3(&agent) {
                     true => Some("takes its model and effort in T3 Code"),
+                    false if self.agents.is_bot(&agent) => Some(orca_bots::NO_KNOB),
                     false => why,
                 };
                 if let Some(why) = why {
@@ -5349,7 +5347,8 @@ impl Terminal {
                     // same name never stands in for an Orca agent's.
                     let orca = (config.agents.iter())
                         .any(|a| a.name == *agent && a.host.backend().workspaces);
-                    let session = state.as_deref().and_then(|d| match orca {
+                    let own = state.as_deref().filter(|_| !orca_bots::is(&config, agent));
+                    let session = own.and_then(|d| match orca {
                         true => {
                             let (pane, _) = self.agents.orca_places.get(agent)?.live()?;
                             crate::status::orca_last_session_in(d, &pane.pane, &pane.kind)
@@ -7442,6 +7441,7 @@ impl Terminal {
                 break;
             };
             let own = job.is_some();
+            self.went_to_bot(&action, ok);
             // v7.9 ticket 320: a knob's latest line: a failure is unsent, a success sent.
             let knob = (self.knob_lines.iter()).find(|(_, (id, ..))| job == Some(*id));
             if let Some((&control, _)) = knob
@@ -10212,6 +10212,7 @@ fn agent_knob_menu(
         .map_err(stage(Stage::FileIo))?
         .agents)
         .into_iter()
+        .filter(|a| !a.host.backend().bots)
         .map(|a| a.name)
         .collect::<Vec<_>>();
     if agents.is_empty() {
@@ -11105,7 +11106,7 @@ fn agent_choice(ui: &mut impl Ui, path: &Path, index: usize) -> Result<()> {
                         *follows = Some(agent.name.clone());
                     }
                 }
-                config.rename_rex_jumps(&old.name, &agent.name);
+                config.rename_jumps(&old.name, &agent.name);
                 config.agents[index] = agent;
             } else {
                 config.agents.push(agent);
@@ -19373,7 +19374,7 @@ fn orca_mapping(
             let open = agents.len();
             // v9 ticket 102: an agent that names its session is a jump of its own, by name.
             let config = mappings::load_config(path)?;
-            let chosen = |a: &&mappings::Agent| a.session.is_some() && a.host.backend().workspaces;
+            let chosen = |a: &&mappings::Agent| orca_bots::named_jump(a); // ticket 104: or a bot
             for agent in config.agents.iter().filter(chosen) {
                 // Found by name: a folder is only shown.
                 let folder = config.agent_directory(agent)?.unwrap_or_else(|| "/".into());
@@ -19387,7 +19388,7 @@ fn orca_mapping(
                 .enumerate()
                 .map(|(n, (agent, folder))| match n < open {
                     true => format!("{agent} in {folder}"),
-                    false => format!("{} (its chosen session)", &agent[1..]),
+                    false => orca_bots::jump_row(&config, &agent[1..]),
                 })
                 .collect::<Vec<_>>();
             let Some(index) = choose(ui, "Jump to which agent?", &names)? else {

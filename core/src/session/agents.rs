@@ -279,6 +279,13 @@ impl Agents {
                     None => state(AgentState::StatusUnknown),
                     Some(bots) => bots.report(id).unwrap_or_else(|| state(AgentState::Gone)),
                 };
+                // Without a time of Orca's, it has been so since it was first heard.
+                let mut report = report;
+                if let Some((_, was)) = self.bots.get(&agent.name)
+                    && (was.state, was.timed, report.timed) == (report.state, false, false)
+                {
+                    report.at = was.at;
+                }
                 let bot = known.as_ref().and_then(|bots| bots.get(id));
                 self.bot_homes
                     .extend(bot.and_then(|bot| bot.home.clone()).map(PathBuf::from));
@@ -296,6 +303,10 @@ impl Agents {
             let all = std::env::home_dir().map(|home| home.join(".orca/bots"));
             self.bot_homes = all.into_iter().collect();
         }
+    }
+    /// v9 ticket 104: whether `agent` is an Orca bot.
+    pub fn is_bot(&self, agent: &str) -> bool {
+        self.bots.contains_key(agent)
     }
     /// v9 ticket 21: whether `agent` is a T3 Code thread.
     pub fn in_t3(&self, agent: &str) -> bool {
@@ -970,11 +981,17 @@ impl Agents {
             },
             Host::OrcaBot => match self.bots.get(name) {
                 // Only Orca's word: a state file of this name is another program's. Orca doesn't
-                // say when you read a finished chat, so an old one is at rest.
+                // say when you read a finished chat, so one is at rest once it is old, or gone to
+                // or sent to from here since (`to_idle` writes that down).
                 Some((_, report)) => {
                     let mut report = report.clone();
                     let old = || report.at.elapsed().is_ok_and(|age| age >= self.stale_after);
-                    if report.state == AgentState::Finished && old() {
+                    let attended = || {
+                        crate::status::read(name) == AgentState::Idle
+                            && crate::status::report_age(name)
+                                .is_some_and(|age| report.at.elapsed().is_ok_and(|said| age < said))
+                    };
+                    if report.state == AgentState::Finished && (old() || attended()) {
                         report.state = AgentState::Idle;
                     }
                     report.into()
