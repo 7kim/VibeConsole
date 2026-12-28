@@ -82,16 +82,11 @@ pub(super) fn ask_agent_change(ui: &mut impl Ui, path: &Path) -> Result<()> {
         return Ok(());
     }
     let config = mappings::load_config(path)?;
-    ui.draw("Asking Orca for its bots…")?;
-    let mut orca = |what: &[&str]| {
-        let program = orca_ui_program().ok()?;
-        let start = ["timeout", "--kill-after=1", ORCA_ASKED, &program];
-        ui.run(&[&start[..], what].concat()).ok()
-    };
     // Both replies are kept, so the change is checked against the list the agent was given. With
     // no answer from Orca a rename or a removal still works.
-    let list = orca(&["bot", "list", "--json"]);
-    let ps = orca(&["worktree", "ps", "--json"]);
+    let Some((list, ps)) = orca_bots::ask(ui)? else {
+        return Ok(());
+    };
     let bots = (list.as_deref()).and_then(|l| vibeconsole_core::bots::read(l, ps.as_deref()));
     let names = bots.iter().flat_map(|bots| &bots.all);
     let names = names.filter(|bot| bot.home.is_some());

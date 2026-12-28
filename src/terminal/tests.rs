@@ -616,6 +616,18 @@ impl Host for Script {
     }
     fn run_tool(&mut self, _: &str, args: &[&str]) -> Result<Option<super::report::Ran>> {
         self.tool_calls.push(crate::actions::strings(args));
+        let orca = match args {
+            [.., "bot", "list", "--json"] => Some(&self.orca_bots),
+            [.., "worktree", "ps", "--json"] => Some(&self.orca_ps),
+            _ => None,
+        };
+        if let Some(said) = orca.filter(|_| self.tools.is_empty()) {
+            return Ok(Some(super::report::Ran {
+                code: Some(said.is_none().into()),
+                out: said.clone().unwrap_or_default(),
+                err: String::new(),
+            }));
+        }
         let ended = self.tools.pop_front().ok_or("No such file or directory")?;
         Ok(ended.map(|(code, out, err)| super::report::Ran {
             code: Some(code),

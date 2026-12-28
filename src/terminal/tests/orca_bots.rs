@@ -123,6 +123,28 @@ fn a_bot_is_picked_by_name_and_saved_by_its_id() {
         assert_unchanged(&config_folder(&path), &before, says);
     }
 
+    // Ticket 190: Orca gets its time, and the wait for it can be stopped.
+    let mut script = Script {
+        keys: to_the_bots("bug-2").into(),
+        tools: [None].into(),
+        ..Default::default()
+    };
+    agent_choice(&mut script, &path, 1).unwrap();
+    assert_eq!(
+        script.tool_calls,
+        [[
+            "timeout",
+            "--kill-after=1",
+            "10",
+            "orca",
+            "bot",
+            "list",
+            "--json"
+        ]]
+    );
+    assert!(script.ran.is_empty() && script.keys.is_empty());
+    assert_unchanged(&config_folder(&path), &before, "stopped");
+
     // A paired computer's bot isn't offered: it would look deleted whenever that one is off.
     let mut paired = list.clone();
     let away =

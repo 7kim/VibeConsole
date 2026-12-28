@@ -2,7 +2,30 @@
 
 use super::*;
 use crate::actions::Action;
+use vibeconsole_core::session::agents::ORCA_ASKED;
 
+/// What Orca said to `bot list` and to `worktree ps`; None: no answer.
+type Said = (Option<String>, Option<String>);
+/// Asks Orca for its bots and what they do. That may take seconds, as while a paired computer is
+/// off (v9 ticket 190), so the session goes on meanwhile; None: stopped here.
+pub(super) fn ask(ui: &mut impl Ui) -> Result<Option<Said>> {
+    let Ok(program) = orca_ui_program() else {
+        return Ok(Some((None, None)));
+    };
+    let mut said = [None, None];
+    for (what, said) in [["bot", "list"], ["worktree", "ps"]].iter().zip(&mut said) {
+        let start = ["timeout", "--kill-after=1", ORCA_ASKED, &program];
+        let call = [&start[..], what, &["--json"]].concat();
+        *said = match ui.run_tool("Asking Orca for its bots…", &call) {
+            Ok(None) => return Ok(None),
+            Ok(Some(ran)) if ran.code == Some(0) => Some(ran.out),
+            Ok(Some(_)) => None,
+            // It couldn't be started. An error of the session's own comes back at the next key.
+            Err(_) => None,
+        };
+    }
+    Ok(Some(said.into()))
+}
 /// v9 ticket 103: one of Orca's bots by name, for the agent being added or edited (`old`): its ID
 /// and the program it runs. None: nothing picked, or why there was nothing to pick is on screen.
 pub(super) fn choose(
@@ -10,19 +33,11 @@ pub(super) fn choose(
     config: &mappings::Config,
     old: Option<&mappings::Agent>,
 ) -> Result<Option<(String, String)>> {
-    let mut orca = |what: [&str; 2]| {
-        let program = orca_ui_program()?;
-        ui.run(
-            &[
-                &["timeout", "--kill-after=1", "3", &program][..],
-                &what,
-                &["--json"],
-            ]
-            .concat(),
-        )
+    let Some((list, ps)) = ask(ui)? else {
+        return Ok(None);
     };
-    let bots = match (orca(["bot", "list"]), orca(["worktree", "ps"])) {
-        (Ok(list), Ok(ps)) => vibeconsole_core::bots::read(&list, Some(&ps)),
+    let bots = match (list, ps) {
+        (Some(list), Some(ps)) => vibeconsole_core::bots::read(&list, Some(&ps)),
         _ => None,
     };
     let Some(mut bots) = bots.map(|bots| bots.all) else {

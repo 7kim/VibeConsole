@@ -6,7 +6,7 @@ use crate::Result;
 use crate::actions::Tmux;
 use crate::mappings::{Agent, Config};
 use crate::needs::Seen;
-use crate::session::agents::{AgentRow, ORCA_ASKED, OrcaPlace, orca_json_within, program_of};
+use crate::session::agents::{AgentRow, OrcaPlace, orca_json, program_of};
 use crate::status::{self, AgentState, OrcaSession, TOOLS, Tool};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -357,12 +357,8 @@ fn there(agent: &Agent, tmux: Tmux) -> Option<bool> {
 }
 /// `doctor --all`'s lines.
 pub fn lines(config: Config) -> Vec<String> {
-    let orca = |args: &[&str]| {
-        let seconds = if args[0] == "bot" { ORCA_ASKED } else { "2" };
-        orca_json_within(seconds, args)
-    };
     let mut tmux = crate::actions::tmux_status as fn(&[&str]) -> Result<(bool, String)>;
-    let seen = Seen::look(config, &orca, &mut tmux);
+    let seen = Seen::look(config, &orca_json, &mut tmux);
     seen.why(Here {
         installed: &|name| match name {
             // GNOME's screen reader has Orca IDE's name.

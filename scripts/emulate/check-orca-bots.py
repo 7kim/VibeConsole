@@ -37,10 +37,12 @@ def program(d):
 
 def answer(d, orca, bots, ps):
     lines = []
-    for limit in ("2", "3"):  # the status refresh and the menus
-        for args, reply in ((["bot", "list"], bots), (["worktree", "ps"], ps)):
-            call = ["timeout", "--kill-after=1", limit, orca, *args, "--json"]
-            lines.append(f"{json.dumps(call)}\t{json.dumps(reply)}\n")
+    # The list of bots; what they do, for the status refresh and the menus. `bots` may name a file.
+    bots = bots if isinstance(bots, str) else json.dumps(bots)
+    for limit, args, reply in (("10", ["bot", "list"], bots), ("2", ["worktree", "ps"], json.dumps(ps)),
+                               ("10", ["worktree", "ps"], json.dumps(ps))):
+        call = ["timeout", "--kill-after=1", limit, orca, *args, "--json"]
+        lines.append(f"{json.dumps(call)}\t{reply}\n")
     (d.run.dir / "answers.tsv").write_text("".join(lines))
 
 

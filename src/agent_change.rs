@@ -90,9 +90,9 @@ fn run(
 }
 pub fn command(command: &str, words: &[String]) -> Result<()> {
     use std::io::{IsTerminal, Write};
-    use vibeconsole_core::session::agents::{ORCA_ASKED, orca_json_within, orca_live};
+    use vibeconsole_core::session::agents::{orca_asked, orca_live};
     let outside = Outside {
-        orca: &|args| orca_json_within(ORCA_ASKED, args),
+        orca: &orca_asked,
         me: &Me::find,
         live: &orca_live,
     };

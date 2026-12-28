@@ -2998,7 +2998,13 @@ fn jump_target(
 /// reply passes the 64 KB other commands are held to.
 pub(crate) fn orca_command(args: &[String], cancelled: &impl Fn() -> bool) -> Result<String> {
     let command = crate::program(&orca_program()?);
-    let data = dispatch_bytes(command, args, cancelled, 8 << 20, DISPATCH_LIMIT)?;
+    let limit = match args {
+        [bot, list, ..] if bot == "bot" && list == "list" => crate::session::agents::ORCA_ASKED
+            .parse()
+            .map_or(DISPATCH_LIMIT, Duration::from_secs),
+        _ => DISPATCH_LIMIT,
+    };
+    let data = dispatch_bytes(command, args, cancelled, 8 << 20, limit)?;
     Ok(String::from_utf8_lossy(&data).trim().to_string())
 }
 

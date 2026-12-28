@@ -1508,18 +1508,30 @@ pub fn orca_bots_snapshot() -> Option<crate::bots::Bots> {
     })
 }
 type OrcaCache<T> = Mutex<(Option<Instant>, OrcaKnown<T>)>;
-/// What `cache` knows; `ask` runs on its own thread, at most every four seconds.
+/// A question this old has no answer any more: both calls of the longest, with their kills, end
+/// before it.
+const LOST: Duration = Duration::from_secs(15);
+/// What `cache` knows; `ask` runs on its own thread, at most every four seconds and never beside
+/// one that may still answer.
 fn snapshot<T: Clone + Send>(cache: &'static OrcaCache<T>, ask: fn() -> Option<T>) -> Option<T> {
     let mut known = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if known
-        .0
-        .is_none_or(|last| last.elapsed() >= Duration::from_secs(4))
+    if known.1.asking.is_some_and(|since| since.elapsed() >= LOST) {
+        known.1.answered(None);
+    }
+    if known.1.asking.is_none()
+        && known
+            .0
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(4))
     {
-        known.0 = Some(Instant::now());
+        let now = Instant::now();
+        (known.0, known.1.asking) = (Some(now), Some(now));
         std::thread::spawn(move || {
             let answer = ask();
             let mut known = cache.lock().unwrap_or_else(|e| e.into_inner());
-            known.1.answered(answer);
+            // A lost one's answer comes too late.
+            if known.1.asking == Some(now) {
+                known.1.answered(answer);
+            }
         });
     }
     known.1.live.clone()
@@ -1529,11 +1541,14 @@ fn snapshot<T: Clone + Send>(cache: &'static OrcaCache<T>, ask: fn() -> Option<T
 struct OrcaKnown<T> {
     live: Option<T>,
     missed: bool,
+    /// Since when a question is under way.
+    asking: Option<Instant>,
 }
 impl<T> OrcaKnown<T> {
     const NEW: Self = Self {
         live: None,
         missed: false,
+        asking: None,
     };
     fn answered(&mut self, answer: Option<T>) {
         let missed = answer.is_none();
@@ -1541,6 +1556,7 @@ impl<T> OrcaKnown<T> {
             self.live = answer;
         }
         self.missed = missed;
+        self.asking = None;
     }
 }
 
@@ -1549,13 +1565,21 @@ impl<T> OrcaKnown<T> {
 pub fn orca_live() -> Option<Vec<crate::status::OrcaSession>> {
     crate::status::orca_live_sessions(&orca_json(&["worktree", "ps", "--json"])?)
 }
-pub(crate) fn orca_json(args: &[&str]) -> Option<String> {
-    orca_json_within("2", args)
-}
-/// v9 ticket 105: `bot list` waits about 4 seconds for a paired computer that is off.
+/// How long Orca gets for its list of bots, in seconds: it waits about 4 itself for a paired
+/// computer that is off (v9 tickets 105, 190).
 pub const ORCA_ASKED: &str = "10";
-/// Orca's answer, when it comes within `seconds`.
-pub fn orca_json_within(seconds: &str, args: &[&str]) -> Option<String> {
+/// Orca's answer to what is asked again and again, when it comes in time.
+pub(crate) fn orca_json(args: &[&str]) -> Option<String> {
+    match args.first() {
+        Some(&"bot") => orca_asked(args),
+        _ => orca_json_within("2", args),
+    }
+}
+/// Orca's answer to what is asked once, while someone waits for it.
+pub fn orca_asked(args: &[&str]) -> Option<String> {
+    orca_json_within(ORCA_ASKED, args)
+}
+fn orca_json_within(seconds: &str, args: &[&str]) -> Option<String> {
     let program = crate::actions::orca_program().ok()?;
     let output = crate::program("timeout")
         .args(["--kill-after=1", seconds, &program])
@@ -1735,6 +1759,58 @@ mod tests {
             Some(AgentState::Finished)
         );
         assert_eq!(state(None, None), None);
+    }
+
+    /// v9 ticket 190: Orca may take longer than the time between two questions.
+    #[test]
+    fn a_slow_orca_is_never_asked_twice_at_once() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS: AtomicBool = AtomicBool::new(false);
+        static CACHE: OrcaCache<u8> = Mutex::new((None, OrcaKnown::NEW));
+        let look = || {
+            snapshot(&CACHE, || {
+                ASKED.fetch_add(1, Ordering::SeqCst);
+                while !ANSWERS.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Some(7)
+            })
+        };
+        let due = || CACHE.lock().unwrap().0 = None;
+        let until = |is: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !is() {
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        assert_eq!(look(), None);
+        until(&|| ASKED.load(Ordering::SeqCst) == 1);
+        due();
+        assert_eq!(look(), None);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(ASKED.load(Ordering::SeqCst), 1);
+        ANSWERS.store(true, Ordering::SeqCst);
+        until(&|| CACHE.lock().unwrap().1.asking.is_none());
+        due();
+        assert_eq!(look(), Some(7));
+        until(&|| ASKED.load(Ordering::SeqCst) == 2);
+        // One that never ends counts as missed, and another is asked; the second says unknown.
+        until(&|| CACHE.lock().unwrap().1.asking.is_none());
+        ANSWERS.store(false, Ordering::SeqCst);
+        for (asked, says) in [(3, Some(7)), (4, Some(7)), (5, None)] {
+            due();
+            CACHE.lock().unwrap().1.asking = match asked {
+                3 => None,
+                _ => Instant::now().checked_sub(LOST),
+            };
+            assert_eq!(look(), says, "{asked}");
+            until(&|| ASKED.load(Ordering::SeqCst) == asked);
+        }
+        // Those lost answer in the end; only the last one's counts.
+        ANSWERS.store(true, Ordering::SeqCst);
+        until(&|| CACHE.lock().unwrap().1.live == Some(7));
     }
 
     /// v9 ticket 102: one missed answer from Orca keeps what was known, so a waiting agent's light
