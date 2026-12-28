@@ -4,16 +4,20 @@
 //! Not covered: a row inside a menu (what follows a command or a tab's row, such as "Export to
 //! a file"), a name without its tab, number or slash ("the Command list") unless Find knows it
 //! as an old one, and whether what a skill says about a screen is true.
+//!
+//! v9 ticket 87: the READMEs too, but only their menu paths: "7 Xbox › Xbox driver" (the tab and
+//! its first row) and the old paths in `MOVED` ("Settings › Xbox tuning").
 
 use super::*;
 
 /// Words that look like a tab, a tab's row or a command and are none, each with its reason.
-const NOT_SCREENS: [(&str, &str); 6] = [
+const NOT_SCREENS: [(&str, &str); 7] = [
     (
         "3 MIDI ports",
         "doctor's: `multiple MPK mini 3 MIDI ports found`",
     ),
     ("6 Apps & profiles › a profile", "stands for the user's own"),
+    ("3 Agents › the agent", "stands for the user's own"),
     ("/name", "stands for one of the user's own skills"),
     ("/clear", "an agent's own command"),
     ("/skills", "an agent's own command"),
@@ -38,7 +42,12 @@ impl Screens {
         for running in [true, false] {
             ui.modes.fake_wanted(running); // ❚❚ Pause, ▶ Resume
             for (tab, (_, rows)) in tabs.iter_mut().enumerate() {
-                for (_, entries) in ui.tab_panes(tab, 80, usize::MAX) {
+                let panes = ui.tab_panes(tab, 80, usize::MAX);
+                let several = panes.len() > 1; // a lone pane is the tab itself
+                for (title, entries) in panes {
+                    if several {
+                        rows.push(row_name(&title)); // "Problems (from doctor) · 0"
+                    }
                     let drawn = entries.iter().filter_map(|(lines, _)| lines.first());
                     rows.extend(drawn.map(|row| row_name(row)));
                 }
@@ -132,6 +141,58 @@ impl Screens {
         }
         wrong
     }
+    /// `file:line` and each menu path in a README's `text` that the terminal doesn't draw, and
+    /// where it moved if Find knows it. Plain words ("Settings on other tabs") are no path.
+    fn wrong_readme_paths(&self, file: &str, text: &str) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for (number, line) in (1..).zip(text.lines()) {
+            let line = line.replace(['`', '*'], "");
+            for (at, _) in line.char_indices() {
+                let (before, rest) = line.split_at(at);
+                if before.ends_with(char::is_alphanumeric) {
+                    continue;
+                }
+                let old = MOVED.iter().find(|(old, ..)| {
+                    let path = rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' ');
+                    old.contains(" › ") && begins(path, old)
+                });
+                let bad = match numbered_path(rest) {
+                    Some((tab, row)) => {
+                        !no_screen(rest)
+                            && !(self.tabs.iter()).any(|(name, rows)| {
+                                *name == tab && rows.iter().any(|drawn| begins(row, drawn))
+                            })
+                    }
+                    // After a number or a step it's part of a longer path, read from its start.
+                    None => {
+                        let start = before.trim_end();
+                        let inside = start.ends_with(|c: char| c == '›' || c.is_ascii_digit());
+                        old.is_some() && !rest.starts_with(' ') && !inside
+                    }
+                };
+                if bad {
+                    let (path, now) = match old {
+                        Some((old, tab, _)) => {
+                            ((*old).to_owned(), format!(" (now on {})", TABS[*tab].0))
+                        }
+                        None => (first_words(rest), String::new()),
+                    };
+                    wrong.push(format!("{file}:{number}: no such menu path: {path}{now}"));
+                }
+            }
+        }
+        wrong
+    }
+}
+/// `7 Xbox › Xbox driver, …` as its tab and what follows the first `›`.
+fn numbered_path(text: &str) -> Option<(&str, &str)> {
+    let (tab, row) = text.split_once(" › ")?;
+    let (number, name) = tab.split_once(' ')?;
+    let is_tab = number.len() == 1
+        && number.starts_with(|c: char| c.is_ascii_digit())
+        && name.starts_with(char::is_uppercase)
+        && !name.contains(['.', ',', ';', ':', '(', ')', '|', '›']);
+    is_tab.then_some((tab, row))
 }
 /// A drawn row's name: without its marks, its value and what it does.
 fn row_name(row: &str) -> String {
@@ -197,5 +258,43 @@ fn skills_name_only_screens_the_terminal_has() {
     let found = (crate::runtime::SKILLS.iter())
         .flat_map(|(file, text)| screens.wrong(&format!(".claude/skills/{file}"), text))
         .collect::<Vec<_>>();
+    assert!(found.is_empty(), "\n{}", found.join("\n"));
+}
+
+#[test]
+fn readmes_name_only_menu_paths_the_terminal_has() {
+    let (dir, mut ui, _ran, _) = configure_session("readme-paths");
+    let screens = Screens::of(&mut ui);
+    std::fs::remove_dir_all(dir).unwrap();
+    for (text, words) in [
+        (
+            "Open **Settings › Xbox tuning**.",
+            "Settings › Xbox tuning (now on 7 Xbox)",
+        ),
+        (
+            "(8 Settings › MIDI device)",
+            "Settings › MIDI device (now on 5 Devices)",
+        ),
+        ("3 Agents › Prompts", "Agents › Prompts (now on 4 Prompts)"),
+        ("7 Xbox › **No such row**", "7 Xbox › No such"),
+        ("4 Gizmos › Presets", "4 Gizmos › Presets"),
+        ("5 Devices › Xbox driver", "5 Devices › Xbox driver"),
+    ] {
+        let found = screens.wrong_readme_paths("a.md", &format!("fine\n{text}"));
+        assert_eq!(found, [format!("a.md:2: no such menu path: {words}")]);
+    }
+    for text in [
+        "**Settings on other tabs** (each on the tab named):",
+        "7 Xbox › **Xbox driver**, 3 Agents › Agents › Prompts; Devices › `/prog-select (Xbox)`",
+        "3 Agents › the agent › **Choose session**; listed in 8 System › Problems and `doctor`",
+        "1 Live › Pause, 1 Live › Resume; version 7 Xbox pads, then File › Open",
+    ] {
+        assert_eq!(screens.wrong_readme_paths("a.md", text), [""; 0], "{text}");
+    }
+    let found = ["README.md", "README-DEVELOPER.md"].map(|file| {
+        let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file));
+        screens.wrong_readme_paths(file, &text.unwrap())
+    });
+    let found = found.concat();
     assert!(found.is_empty(), "\n{}", found.join("\n"));
 }
