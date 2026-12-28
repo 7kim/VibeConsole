@@ -512,11 +512,7 @@ impl Agents {
         // Review: the program, past `env` and `NAME=value` words, by its file name.
         // v9 ticket 61: only for a last-session file that names no program.
         self.codex = (config.agents.iter())
-            .map(|a| {
-                let program = (a.launch.split_whitespace())
-                    .find(|word| *word != "env" && !word.contains('='));
-                program.and_then(|p| Path::new(p).file_name()) == Some("codex".as_ref())
-            })
+            .map(|a| program_of(&a.launch) == Some("codex"))
             .collect();
         self.places = config
             .agents
@@ -1354,6 +1350,11 @@ impl AgentRow {
             ""
         }
     }
+}
+/// The program that `launch` runs, by its file name.
+pub(crate) fn program_of(launch: &str) -> Option<&str> {
+    let program = (launch.split_whitespace()).find(|word| *word != "env" && !word.contains('='));
+    program.and_then(|p| Path::new(p).file_name()?.to_str())
 }
 /// v7.9 ticket 02: an agent's own state file. Only a tmux agent's hooks write it, so only
 /// there does no file mean not running; Orca and herdr places decide the rest.

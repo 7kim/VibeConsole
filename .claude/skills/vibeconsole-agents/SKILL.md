@@ -12,4 +12,4 @@ description: Use when the user asks about agent states, status lights, which age
 - `finished` clears once the user looks at that agent's window.
 - Hooks are installed by `vibeconsole install`; `vibeconsole doctor` says whether they are.
 
-When an agent's light is wrong, check in this order: `vibeconsole doctor` (hooks), the agent's name in `vibeconsole agent-status`, then the Status lights setting.
+When an agent is missing or its state is wrong, load `vibeconsole-doctor`: `vibeconsole doctor --all` names the one cause and its fix for each agent. When only its light is wrong, check in this order: `vibeconsole doctor` (hooks), the agent's name in `vibeconsole agent-status`, then the Status lights setting.

@@ -39,6 +39,7 @@ pub mod system;
 pub mod t3;
 pub mod usage;
 pub mod varlock;
+pub mod why;
 
 pub use system::{owner, recording, sound, uinput, usb, wake};
 

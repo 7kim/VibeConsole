@@ -1484,14 +1484,12 @@ pub fn command(command: Setup) -> Result<()> {
                 &crate::terminal::screen_lock_now(),
                 crate::terminal::screen_lock_asking(),
             ));
-            // v7.8 ticket 71: Orca is asked only when an agent is hosted there.
-            if let Ok(config) = crate::mappings::load_config(&crate::mappings::config_path()?)
-                && config.agents.iter().any(|a| a.host.backend().workspaces)
+            // v9 ticket 106: each agent, what Orca reports for it and the one cause. Only here:
+            // the checklist has no row for them, and the apps may take seconds to answer.
+            if all
+                && let Ok(config) = crate::mappings::load_config(&crate::mappings::config_path()?)
             {
-                out.extend(orca_doctor(
-                    &config,
-                    vibeconsole_core::session::agents::orca_live().as_deref(),
-                ));
+                out.extend(vibeconsole_core::why::lines(config));
             }
             for tool in crate::status::TOOLS {
                 out.push(with_cli(tool.hooks_status(), tool.program, &path));
@@ -1637,55 +1635,6 @@ fn keyboard_keys_line(
         Err(_) => "unavailable: the window extension isn't running".to_string(),
     };
     Some(format!("Keyboard keys: {state} · {}", names.join(", ")))
-}
-
-/// v7.8 ticket 71: one line per Orca agent: the live pane it matched, or why none did,
-/// from the Agents pane's own matching. Workspace paths only.
-fn orca_doctor(
-    config: &crate::mappings::Config,
-    live: Option<&[crate::status::OrcaSession]>,
-) -> Vec<String> {
-    use vibeconsole_core::session::agents::OrcaPlace;
-    let places = vibeconsole_core::session::agents::orca_places(config, live, &[]);
-    config
-        .agents
-        .iter()
-        .filter(|a| a.host.backend().workspaces)
-        .map(|agent| {
-            let kind = &agent.launch;
-            let why = match places.get(&agent.name) {
-                _ if live.is_none() => {
-                    "Orca unavailable: no answer from `orca worktree ps --json`".to_owned()
-                }
-                Some(OrcaPlace::Live(pane, _)) => {
-                    format!("live in {} ({})", pane.workspace, pane.state.label())
-                }
-                Some(OrcaPlace::NotRunning) => format!("not running (no live {kind} pane in Orca)"),
-                Some(OrcaPlace::OtherFolder(workspaces)) => format!(
-                    "running only in another folder: {} (its folder is {})",
-                    workspaces.join(", "),
-                    config
-                        .agent_directory(agent)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default()
-                ),
-                Some(OrcaPlace::Several(workspaces)) => format!(
-                    "status unknown: more than one live {kind} pane ({}); {} its folder or choose its session in 3 Agents",
-                    workspaces.join(", "),
-                    if agent.project.is_some() { "narrow" } else { "set" }
-                ),
-                Some(OrcaPlace::Ended) => {
-                    "the session chosen for it has ended; choose another in 3 Agents".to_owned()
-                }
-                Some(OrcaPlace::Unknown) | None => match config.agent_directory(agent) {
-                    Err(error) => format!("status unknown: its folder: {error}"),
-                    Ok(_) => "status unknown".to_owned(),
-                },
-            };
-            format!("Orca agent {}: {why}", agent.name)
-        })
-        .collect()
 }
 
 /// v7.8 ticket 82: doctor --all's battery line for each controller: where its level comes
@@ -1916,57 +1865,6 @@ mod tests {
         assert!(
             same.contains("Alt+Space: the desktop approved it"),
             "{same}"
-        );
-    }
-
-    /// v7.8 ticket 71: `doctor --all` says which live Orca pane each Orca agent matched, or
-    /// why none did, from the same matching as the Agents pane.
-    #[test]
-    fn doctor_names_each_orca_agents_pane_or_why_none_matched() {
-        let config = crate::mappings::Config {
-            agents: [
-                ("orca-claude", "claude", Some("documents")),
-                ("orca-codex", "codex", None),
-                ("orca-omp", "omp", Some("elsewhere")),
-                ("orca-opencode", "opencode", None),
-                ("orca-ended", "opencode", None),
-            ]
-            .map(|(name, kind, dir)| {
-                let mut agent = crate::mappings::Agent::new(name, kind, name).unwrap();
-                agent.host = crate::mappings::Host::Orca;
-                agent.project = dir.map(Into::into);
-                agent.session = (name == "orca-ended").then(|| "gone".into());
-                agent
-            })
-            .to_vec(),
-            projects: vec![
-                vibeconsole_core::projects::Project::new("documents", "/x/Documents"),
-                vibeconsole_core::projects::Project::new("elsewhere", "/x/Elsewhere"),
-            ],
-            ..crate::mappings::Config::default()
-        };
-        let reply = r#"{"result":{"hostScope":{"hostIds":["local"]},"worktrees":[
-            {"hostId":"local","path":"/x/Documents/VibeConsole","repo":"VibeConsole","agents":[
-                {"agentType":"claude","paneKey":"a:claude","state":"working","hasLivePty":true},
-                {"agentType":"omp","paneKey":"a:omp","state":"idle","hasLivePty":true},
-                {"agentType":"opencode","orcaSessionId":"id-a","paneKey":"a:opencode","state":"idle","hasLivePty":true}]},
-            {"hostId":"local","path":"/x/Trading","repo":"Trading","agents":[
-                {"agentType":"opencode","orcaSessionId":"id-b","paneKey":"b:opencode","state":"idle","hasLivePty":true}]}
-        ]}}"#;
-        let live = crate::status::orca_live_sessions(reply).unwrap();
-        assert_eq!(
-            orca_doctor(&config, Some(&live)),
-            [
-                "Orca agent orca-claude: live in /x/Documents/VibeConsole (WORKING)",
-                "Orca agent orca-codex: not running (no live codex pane in Orca)",
-                "Orca agent orca-omp: running only in another folder: /x/Documents/VibeConsole (its folder is /x/Elsewhere)",
-                "Orca agent orca-opencode: status unknown: more than one live opencode pane (/x/Documents/VibeConsole, /x/Trading); set its folder or choose its session in 3 Agents",
-                "Orca agent orca-ended: the session chosen for it has ended; choose another in 3 Agents",
-            ]
-        );
-        assert_eq!(
-            orca_doctor(&config, None)[0],
-            "Orca agent orca-claude: Orca unavailable: no answer from `orca worktree ps --json`"
         );
     }
 

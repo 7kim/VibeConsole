@@ -26,13 +26,15 @@ const REPLY: usize = 1200;
 pub struct Seen {
     pub agents: Agents,
     pub rows: Vec<AgentRow>,
-    config: Config,
-    bots: Option<Bots>,
+    pub(crate) config: Config,
+    pub(crate) bots: Option<Bots>,
+    /// Orca's live terminals; None: it wasn't asked, or gave no usable answer.
+    pub(crate) live: Option<Vec<status::OrcaSession>>,
     ps: Value,
     /// Orca has agents here and gave no usable answer.
     silent: bool,
     /// Those whose host didn't answer in time; an empty name: herdr, about the agents you started.
-    late: Vec<String>,
+    pub(crate) late: Vec<String>,
 }
 /// A conversation in Orca.
 struct Chat {
@@ -107,8 +109,8 @@ impl Seen {
         let has = |is: fn(&crate::mappings::HostFacts) -> bool| {
             config.agents.iter().any(|a| is(a.host.backend()))
         };
-        let whole = ps.is_some_and(|ps| status::orca_live_sessions(ps).is_some());
-        let silent = has(|host| host.workspaces || host.bots) && !whole
+        let live = ps.and_then(status::orca_live_sessions);
+        let silent = has(|host| host.workspaces || host.bots) && live.is_none()
             || has(|host| host.bots) && bots.is_none();
         let ps = ps.and_then(|ps| serde_json::from_str(ps).ok());
         Self {
@@ -116,6 +118,7 @@ impl Seen {
             agents,
             config,
             bots,
+            live,
             ps: ps.unwrap_or_default(),
             silent,
             late,
