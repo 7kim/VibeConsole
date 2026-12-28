@@ -493,7 +493,8 @@ fn unknown(typed: &str) -> ! {
 
 /// Records the call in <dir>/tools.log and runs nothing. v7.8 ticket 95: a call listed in
 /// <dir>/answers.tsv (`<the tools.log line>\t<output>`, written by a check) prints that fixed
-/// output, e.g. a tmux agent's pane as alive; nothing else answers.
+/// output, e.g. a tmux agent's pane as alive; nothing else answers. v9 ticket 99: `file:<name>`
+/// prints that file of <dir>, for an answer of several lines.
 fn emulated_tool(words: &[String]) -> Result<()> {
     let [dir, call @ ..] = words else {
         return Err("emulated-tool <dir> <program> [args]".into());
@@ -508,7 +509,13 @@ fn emulated_tool(words: &[String]) -> Result<()> {
     if let Some(answer) = (answers.unwrap_or_default().lines())
         .find_map(|l| l.split_once('\t').filter(|(call, _)| *call == line))
     {
-        println!("{}", answer.1);
+        match answer.1.strip_prefix("file:") {
+            Some(name) => print!(
+                "{}",
+                std::fs::read_to_string(std::path::Path::new(dir).join(name))?
+            ),
+            None => println!("{}", answer.1),
+        }
     }
     Ok(())
 }

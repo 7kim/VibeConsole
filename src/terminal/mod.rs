@@ -17,6 +17,7 @@ mod report;
 mod run_mode;
 mod screen_lock;
 mod show_lights;
+mod skill_pad;
 #[cfg(test)]
 pub(crate) use screen_lock::LockSources;
 pub(crate) use screen_lock::{screen_lock_asking, screen_lock_line, screen_lock_now};
@@ -13494,8 +13495,8 @@ fn ask_prompt(ui: &mut impl Ui, path: &Path) -> Result<()> {
     Ok(())
 }
 /// v9 ticket 97: Create a skill: what it should do, up to three questions, then the skill and
-/// its prompt to read; each shell command in it needs its own yes, then Save. Esc or Cancel at
-/// any step saves nothing. What VibeConsole can't do yet is said, with the way to ask for it.
+/// its prompt to read; each shell command in it needs its own yes, then Save. The preview can
+/// put it on a pad too (v9 ticket 99), saved with it. Esc or Cancel at any step saves nothing. What VibeConsole can't do yet is said, with the way to ask for it.
 fn ask_create_skill(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let Some(wish) = text_entry(ui, "What should the skill do?", "")? else {
         return Ok(());
@@ -13549,36 +13550,7 @@ fn ask_create_skill(ui: &mut impl Ui, path: &Path) -> Result<()> {
     let (programs, home, _) = ui.lookup_env();
     let home = home.ok_or("validation: no home folder to save the skill in; nothing saved")?;
     skill.check_name(path, &home)?;
-    let agent = mappings::load_config(path)?.look.default_agent;
-    let title = format!(
-        "{agent} wrote this. {}\n\n{}",
-        sent_skill(AskKind::CreateSkill),
-        skill.review()
-    );
-    let every = title.lines().map(str::to_owned).collect::<Vec<_>>();
-    let commands = skill.commands(&programs);
-    let save = match commands.len() {
-        0 => "Save".to_owned(),
-        n => format!("Save (asks about its {n} shell commands first)"),
-    };
-    let rows = ["Cancel".to_owned(), save];
-    if question_listing(
-        ui,
-        &title,
-        "See the whole skill",
-        &every,
-        every.len(),
-        &rows,
-    )? != Some(1)
-    {
-        return Ok(());
-    }
-    if !keep_commands(ui, &commands)? {
-        return Ok(());
-    }
-    let saved = skill.save(path, &home)?;
-    choose(ui, &saved, &strings(&["Back"]))?;
-    Ok(())
+    skill_pad::preview_and_save(ui, path, &home, &programs, &skill)
 }
 /// Shows each shell command of a skill in full; whether every one got its own yes.
 fn keep_commands(ui: &mut impl Ui, commands: &[String]) -> Result<bool> {

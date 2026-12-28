@@ -6836,7 +6836,7 @@ fn your_skills_run_edit_rename_delete_and_restore() {
     let Ok(crate::skills::Reply::Skill(skill)) = crate::skills::from_reply(reply) else {
         panic!("the reply")
     };
-    skill.save(&path, &home).unwrap();
+    skill.save(&path, &home, || Ok(())).unwrap();
     assert_eq!(
         rows(&mut session),
         [(
@@ -37731,6 +37731,7 @@ mod rex;
 mod rex_jump;
 mod run_modes;
 mod skill_names;
+mod skill_pad;
 mod t3_code;
 mod transitions;
 mod varlock;

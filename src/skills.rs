@@ -309,15 +309,21 @@ impl Skill {
         let prompt = crate::actions::prompts_dir_for(config)?.join(&self.name);
         Ok([own, prompt, claude, agents])
     }
-    /// Saves the skill, its prompt and the links; a failure takes back what it made.
-    pub fn save(&self, config: &Path, home: &Path) -> Result<String> {
+    /// Saves the skill, its prompt and the links, then what `and` saves with them (v9 ticket
+    /// 99: a pad); a failure takes back what it made.
+    pub fn save(
+        &self,
+        config: &Path,
+        home: &Path,
+        and: impl FnOnce() -> Result<()>,
+    ) -> Result<String> {
         self.check_name(config, home)?;
         let [own, prompt, claude, agents] = self.places(config, home)?;
         let mut made = Vec::new();
         let result = (|| -> std::result::Result<(), String> {
             let at = |path: &Path| {
                 let path = path.display().to_string();
-                move |e: std::io::Error| format!("{path}: {e}")
+                move |e: std::io::Error| format!("file I/O: {path}: {e}")
             };
             for path in [&own, &prompt, &claude, &agents] {
                 let parent = path.parent().unwrap_or(Path::new("/"));
@@ -327,7 +333,7 @@ impl Skill {
             fs::create_dir(&own).map_err(at(&own))?;
             made.push(&own);
             crate::actions::write_atomic(&own.join("SKILL.md"), &self.text())
-                .map_err(|e| format!("{}: {e}", own.display()))?;
+                .map_err(|e| format!("file I/O: {}: {e}", own.display()))?;
             let mut file = fs::File::create_new(&prompt).map_err(at(&prompt))?;
             made.push(&prompt);
             std::io::Write::write_all(&mut file, self.prompt().as_bytes()).map_err(at(&prompt))?;
@@ -339,7 +345,7 @@ impl Skill {
                 files::link(&own, link).map_err(at(link))?;
                 made.push(link);
             }
-            Ok(())
+            and().map_err(|e| e.to_string()) // last: nothing after it can fail
         })();
         if let Err(error) = result {
             for path in made.iter().rev() {
@@ -348,7 +354,7 @@ impl Skill {
                     false => fs::remove_file(path),
                 };
             }
-            return Err(format!("file I/O: {error}; nothing saved").into());
+            return Err(format!("{error}; nothing saved").into());
         }
         Ok(format!(
             "Saved the skill {0} and the prompt {0}. New Claude Code, Codex and Oh My Pi sessions find it in {1} and {2}.",
@@ -742,7 +748,7 @@ pub fn add(
             }
         }
     }
-    skill.save(config, home)
+    skill.save(config, home, || Ok(()))
 }
 /// The `skill-add` command, asking about each shell command in the terminal it runs in.
 pub fn command(args: &[String]) -> Result<()> {
@@ -957,7 +963,7 @@ mod tests {
         let (home, config) = (dir.join("home"), dir.join("config/mappings.tsv"));
         fs::create_dir_all(home.join(".claude/skills/other")).unwrap();
         let own = REPLY.replace("Say what", "On /explain-copied say what");
-        skill(&own).save(&config, &home).unwrap();
+        skill(&own).save(&config, &home, || Ok(())).unwrap();
         let prompts = dir.join("config/prompts");
         let mine = "/explain-copied, $explain-copied; not /x/explain-copied, /explain-copied.md, explain-copied skills or explain-copied-2.";
         fs::write(prompts.join("mine"), mine).unwrap();
