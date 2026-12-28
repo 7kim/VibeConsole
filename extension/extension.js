@@ -186,7 +186,8 @@ class Windows {
         return windows.length;
     }
 
-    // minimize | close | restore; returns how many windows it acted on.
+    // minimize | close | restore | count; returns how many windows it saw.
+    // count changes nothing: bring-to-front uses it when the app is already focused.
     Apply(app, action) {
         const [, windows] = this._windows(app);
         const time = global.get_current_time();
@@ -199,7 +200,7 @@ class Windows {
             windows.filter(w => w.minimized).forEach(w => w.unminimize());
             Main.activateWindow(windows[0], time);
         }
-        else if (action !== 'restore')
+        else if (action !== 'restore' && action !== 'count')
             throw new Error(`unknown action ${action}`);
         return windows.length;
     }

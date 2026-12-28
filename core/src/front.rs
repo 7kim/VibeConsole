@@ -3,7 +3,7 @@
 //! ```text
 //! press ─▶ release held keys, drain queued input (the session, on an empty tap request)
 //!       ─▶ claim the app's desktop ID (the session's own focus change then cancels nothing)
-//!       ─▶ window extension: State, then Apply restore when it isn't focused
+//!       ─▶ window extension: State, then Apply count when focused, Apply restore otherwise
 //!       ─▶ Focused, until it names that desktop ID ─▶ act (keys: Focused once more first)
 //! ```
 //!
@@ -149,11 +149,24 @@ pub fn bring(
         }
     };
     claim(id);
-    if !focused {
-        let reply = match gdbus(&crate::actions::windows_call("Apply", &[id, "restore"])) {
-            Ok(reply) => reply,
+    // State names focused when any of the app's windows has focus, and does not say how many
+    // windows there are. Count without restore when it is already in front: restore would
+    // unminimize siblings and activate windows[0]. Restore when it isn't focused; its reply
+    // is the same count. An older extension has no count action: then focus is confirmed as
+    // before, and the two-window check waits until that copy is loaded (log out and in).
+    let reply = if focused {
+        match gdbus(&crate::actions::windows_call("Apply", &[id, "count"])) {
+            Ok(reply) => Some(reply),
+            Err(e) if e.to_string().contains("unknown action") => None,
             Err(e) => return Ok(Front::Unavailable(format!("window extension: {e}"))),
-        };
+        }
+    } else {
+        match gdbus(&crate::actions::windows_call("Apply", &[id, "restore"])) {
+            Ok(reply) => Some(reply),
+            Err(e) => return Ok(Front::Unavailable(format!("window extension: {e}"))),
+        }
+    };
+    if let Some(reply) = reply {
         match windows(&reply) {
             Some(1) => {}
             Some(0) => return Ok(Front::Closed),
@@ -164,7 +177,7 @@ pub fn bring(
             }
             None => {
                 return Ok(Front::Unavailable(format!(
-                    "window extension: unexpected restore reply {:?}",
+                    "window extension: unexpected window-count reply {:?}",
                     reply.trim()
                 )));
             }
@@ -212,13 +225,15 @@ mod tests {
 
     const T3: &str = "com.t3tools.T3Code.desktop";
 
-    /// A window extension stand-in: `states` per desktop ID, the windows a restore acts on, and
-    /// the Focused answers in turn (the last one repeats).
+    /// A window extension stand-in: `states` per desktop ID, the windows a restore or count
+    /// reports, and the Focused answers in turn (the last one repeats).
     struct Desktop {
         states: Vec<(&'static str, &'static str)>,
         restored: u32,
         focused: Vec<&'static str>,
         calls: Vec<String>,
+        /// An older copy without Apply count.
+        no_count: bool,
     }
     impl Desktop {
         fn new(states: &[(&'static str, &'static str)], focused: &[&'static str]) -> Self {
@@ -227,6 +242,7 @@ mod tests {
                 restored: 1,
                 focused: focused.to_vec(),
                 calls: Vec::new(),
+                no_count: false,
             }
         }
         fn call(&mut self, argv: &[String]) -> Result<String> {
@@ -248,7 +264,13 @@ mod tests {
                         }
                     }
                 }
-                "Apply" => Ok(format!("(uint32 {},)\n", self.restored)),
+                "Apply" => {
+                    if method.get(2).map(String::as_str) == Some("count") && self.no_count {
+                        Err("GDBus.Error:unknown action count".into())
+                    } else {
+                        Ok(format!("(uint32 {},)\n", self.restored))
+                    }
+                }
                 "Focused" => {
                     let now = match self.focused.len() {
                         0 => "",
@@ -304,13 +326,59 @@ mod tests {
         assert_eq!(front.notice("T3 Code"), None);
     }
 
-    /// Already focused: nothing is restored, and Focused still confirms it.
+    /// Already focused with one window: count without restore, then Focused confirms.
     #[test]
     fn a_focused_app_is_only_confirmed() {
         let desktop = RefCell::new(Desktop::new(&[(T3, "focused")], &[T3]));
         let (front, calls, _) = bring_with(&desktop, &[T3]);
         assert_eq!(front, Front::Ready(T3.into()));
-        assert_eq!(calls, [format!("State {T3}"), "Focused".into()]);
+        assert_eq!(
+            calls,
+            [
+                format!("State {T3}"),
+                format!("Apply {T3} count"),
+                "Focused".into()
+            ]
+        );
+        assert_eq!(front.withheld("T3 Code"), None);
+    }
+
+    /// Already focused with two windows: which one is meant can't be told, so keys are withheld.
+    /// Count does not restore, so focus is not moved to windows[0].
+    #[test]
+    fn an_already_focused_app_with_two_windows_is_ambiguous() {
+        let desktop = RefCell::new(Desktop::new(&[(T3, "focused")], &[T3]));
+        desktop.borrow_mut().restored = 2;
+        let (front, calls, _) = bring_with(&desktop, &[T3]);
+        assert_eq!(
+            front,
+            Front::Not("it has 2 windows, so which one is meant can't be told".into())
+        );
+        assert_eq!(calls, [format!("State {T3}"), format!("Apply {T3} count")]);
+        assert!(!calls.iter().any(|c| c.contains("restore")), "{calls:?}");
+        assert!(!calls.contains(&"Focused".to_string()), "{calls:?}");
+        assert_eq!(
+            front.withheld("T3 Code").unwrap(),
+            "T3 Code wasn't brought to the front (it has 2 windows, so which one is meant can't be told); nothing sent"
+        );
+    }
+
+    /// An older extension has no count action: a focused app is still confirmed, unrestored.
+    #[test]
+    fn an_older_extension_still_confirms_a_focused_app() {
+        let desktop = RefCell::new(Desktop::new(&[(T3, "focused")], &[T3]));
+        desktop.borrow_mut().no_count = true;
+        let (front, calls, _) = bring_with(&desktop, &[T3]);
+        assert_eq!(front, Front::Ready(T3.into()));
+        assert_eq!(
+            calls,
+            [
+                format!("State {T3}"),
+                format!("Apply {T3} count"),
+                "Focused".into()
+            ]
+        );
+        assert!(!calls.iter().any(|c| c.contains("restore")), "{calls:?}");
     }
 
     /// Focus that never comes, two windows, two apps' windows, no window and no extension: each
