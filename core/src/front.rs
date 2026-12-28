@@ -21,6 +21,14 @@ const CONFIRM: Duration = Duration::from_millis(1500);
 /// How often Focused is asked meanwhile.
 const EVERY: Duration = Duration::from_millis(50);
 
+/// In every notice of an action whose app isn't in front.
+pub(crate) const NOT_FORWARD: &str = "could not be brought forward";
+/// The notice an action's result `said` ends with, if its app isn't in front.
+pub(crate) fn notice_in(said: &str) -> Option<&str> {
+    let at = said.rfind(NOT_FORWARD)?;
+    Some(&said[said[..at].rfind("; ").map_or(0, |i| i + 2)..])
+}
+
 /// What bringing an app forward came to.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Front {
@@ -53,9 +61,7 @@ impl Front {
     pub fn notice(&self, app: &str) -> Option<String> {
         match self {
             Self::Ready(_) | Self::Closed | Self::NoEntry => None,
-            Self::Not(why) | Self::Unavailable(why) => {
-                Some(format!("{app} could not be brought forward: {why}"))
-            }
+            Self::Not(why) | Self::Unavailable(why) => Some(format!("{app} {NOT_FORWARD}: {why}")),
         }
     }
 }
@@ -445,6 +451,17 @@ mod tests {
             front.withheld("T3 Code").unwrap(),
             "T3 Code wasn't brought to the front (no desktop entry for T3 Code was found); nothing sent"
         );
+    }
+
+    /// The window came forward but the focused app can't be read: never taken as in front.
+    #[test]
+    fn a_focused_app_that_cant_be_read_withholds_keys_and_says_so() {
+        let desktop = RefCell::new(Desktop::new(&[(T3, "minimized")], &["../x; rm"]));
+        let (front, _, _) = bring_with(&desktop, &[T3]);
+        assert!(matches!(front, Front::Unavailable(_)), "{front:?}");
+        let why = front.withheld("T3 Code").unwrap();
+        assert!(why.contains("focused app unavailable"), "{why}");
+        assert!(why.ends_with("nothing sent"), "{why}");
     }
 
     /// The claim names the desktop ID being brought forward, before it moves.

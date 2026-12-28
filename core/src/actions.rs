@@ -72,6 +72,23 @@ pub enum Step {
     NextPrompt(String),
 }
 impl Step {
+    /// v9 ticket 181: keys or a paste for whatever window is in front. T3 Code's, Orca's and a
+    /// browser's own keys check the window themselves.
+    fn types_in_front(&self) -> bool {
+        matches!(
+            self,
+            Self::Keys(_)
+                | Self::Do(
+                    Action::Prompt {
+                        target: Target::Focused { .. },
+                        ..
+                    } | Action::PromptOwn {
+                        target: Target::Focused { .. },
+                        ..
+                    }
+                )
+        )
+    }
     fn encode(&self) -> String {
         match self {
             Self::Agent(name) => format!("agent:{name}"),
@@ -842,6 +859,37 @@ pub fn on_path(program: &str) -> bool {
     crate::mappings::executable_on_path(&crate::mappings::path_var(), program)
 }
 impl Action {
+    /// v9 ticket 181: it puts an app in front (a go to, or a launcher), so the keys after it in
+    /// a sequence are for that app.
+    fn moves_front(&self) -> bool {
+        matches!(
+            self,
+            Self::OrcaJump { .. }
+                | Self::T3Thread(_)
+                | Self::HerdrFocus(_)
+                | Self::HerdrWindow(_)
+                | Self::TmuxJump(_)
+                | Self::RexAttach(_)
+                | Self::NewChat { .. }
+                | Self::CodexChat(_)
+                | Self::Application(_)
+                | Self::AppToggle { .. }
+                | Self::AppToggleQuit(_)
+                | Self::OpenVibeConsole
+                | Self::Playwright(_)
+                | Self::System(
+                    System::Settings(_)
+                        | System::Screenshot
+                        | System::ShutDown
+                        | System::Restart
+                        | System::LogOut
+                )
+                | Self::Browser {
+                    what: BrowserDo::OpenUrl(_),
+                    ..
+                }
+        )
+    }
     /// v7.8 ticket 17: a one-per-press sequence as the prompt-sequence machinery runs it: each
     /// step its own one-step sequence (so any step kind runs as it does at once).
     pub fn per_press(steps: &[Step]) -> Vec<Action> {
@@ -2095,6 +2143,7 @@ fn not_in_front(app: &str, focused: Result<Option<String>>) -> Result<Option<Str
 }
 const CODEX_APP: &str = "the Codex app";
 const TMUX_TERMINAL: &str = "the terminal showing tmux agents";
+const TERMINAL_OPENED: &str = "terminal opened on session vibe";
 const NO_TMUX_APP: &str = "choose it in 3 Agents › My tmux agents are shown in";
 /// v9 ticket 181: the Codex app's desktop IDs: the apps that open its links.
 fn codex_ids(cancelled: &dyn Fn() -> bool) -> Vec<String> {
@@ -2203,8 +2252,11 @@ fn with_front(
     let front = bring_forward(app, ids, cancelled, tap)?;
     let said = act()?;
     Ok(match front.notice(app) {
-        Some(notice) => format!("{said}; {notice}"),
-        None => said,
+        // herdr without a window opened a terminal of its own, in front by itself.
+        Some(notice) if !said.ends_with(crate::herdr::IN_A_TERMINAL) => {
+            format!("{said}; {notice}")
+        }
+        _ => said,
     })
 }
 /// The agent apps offered first among launchers (v7 ticket 48).
@@ -2558,6 +2610,10 @@ impl Positions {
 /// short), else an `orca` on PATH that is Orca IDE's. Not found is an error; nothing else is
 /// ever started.
 pub fn orca_program() -> Result<String> {
+    #[cfg(test)]
+    if crate::stand_in().is_some() {
+        return Ok("orca".into()); // the stand-in's, never the user's own Orca
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     find_orca_cli(home.as_deref(), &crate::mappings::path_var())
         .map(|p| p.to_string_lossy().into_owned())
@@ -3341,7 +3397,7 @@ fn show_command(
     }
     Ok(match open() {
         Ok(()) => {
-            format!("Command started in tmux window {window}; terminal opened on session vibe")
+            format!("Command started in tmux window {window}; {TERMINAL_OPENED}")
         }
         Err(error) => format!(
             "Command sent to tmux window {window}, sent to tmux, not shown: {error}. Run: tmux attach -t vibe"
@@ -4850,7 +4906,17 @@ fn perform(
             // v7.9 ticket 04: each Ensure agent step says what it did, in the result.
             let mut ensured = Vec::new();
             let mut project = None;
+            // v9 ticket 181: why the last go to's app isn't in front: the keys after it would
+            // reach another window.
+            let mut behind: Option<String> = None;
             run_sequence(steps, cancelled, |step| match step {
+                // A terminal showing tmux that isn't chosen can't be told: said, not refused.
+                step if step.types_in_front()
+                    && behind.as_deref().is_some_and(|w| !w.ends_with(NO_TMUX_APP)) =>
+                {
+                    let why = behind.as_deref().unwrap_or_default();
+                    Err(format!("{why}; nothing sent").into())
+                }
                 Step::Agent(name) => reach_agent(name, crate::mappings::Ability::Send, cancelled)
                     .map(|reached| {
                         reached.remember_popup(name);
@@ -4863,14 +4929,20 @@ fn perform(
                     .collect::<Result<_>>()?),
                 // Not sent: stop here, or the next steps' keys would go to another window.
                 Step::Do(Action::T3(command)) => t3_press(command, cancelled, tap)?
-                    .map(drop)
+                    .map(|_| behind = None)
                     .map_err(Into::into),
                 // v9 ticket 181: as T3 Code's, Orca's withheld keys stop the sequence.
                 Step::Do(Action::OrcaKeys(keys)) => match orca_front_keys(keys, cancelled, tap)? {
                     Some(why) => Err(why.into()),
-                    None => Ok(()),
+                    None => {
+                        behind = None;
+                        Ok(())
+                    }
                 },
                 Step::Do(action) => perform(action, None, cancelled, tap).map(|said| {
+                    if action.moves_front() || said.contains(TERMINAL_OPENED) {
+                        behind = crate::front::notice_in(&said).map(str::to_owned);
+                    }
                     // v9 ticket 17: a step that used the current project names it.
                     let named = said
                         .rsplit_once(" · project ")
@@ -4883,6 +4955,9 @@ fn perform(
                 }
             })?;
             let mut done = format!("Sequence finished ({} steps)", steps.len());
+            if let Some(why) = behind {
+                done += &format!("; {why}");
+            }
             if let Some(project) = project {
                 done += &format!(" · project {project}");
             }
@@ -5082,7 +5157,8 @@ fn perform(
                 let Some(app) = config.tmux_app else {
                     tap(Vec::new()).map_err(|e| format!("letting go of held keys: {e}"))?;
                     return Ok(Some(format!(
-                        "{TMUX_TERMINAL} could not be brought forward: {NO_TMUX_APP}"
+                        "{TMUX_TERMINAL} {}: {NO_TMUX_APP}",
+                        crate::front::NOT_FORWARD
                     )));
                 };
                 let front = bring_forward(TMUX_TERMINAL, &[app], cancelled, tap)?;
@@ -6310,6 +6386,356 @@ mod tests {
         let (said, taps) = press(&sequence);
         assert!(said.unwrap_err().contains("nothing sent"));
         assert_eq!(taps, [vec![]]);
+        drop(stand_in);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// v9 ticket 181: a stand-in for each app and its window: every program it runs writes its
+    /// name to `<root>/order.log`, the window calls by their method.
+    fn stand_in_apps(name: &str) -> (PathBuf, crate::StandIn) {
+        let (root, stand_in) = stand_in_desktop(name);
+        let r = root.display();
+        for id in [
+            "orca-ide.desktop",
+            "com.t3tools.T3Code.desktop",
+            "dev.herdr.Herdr.desktop",
+        ] {
+            stand_in_entry(&root, id);
+        }
+        let log = |what: &str| format!("echo \"{what}\" >> '{r}/order.log'; ");
+        let recorded: serde_json::Value =
+            serde_json::from_str(include_str!("../../testdata/t3-threads.json")).unwrap();
+        fs::write(root.join("t3.json"), recorded["done"].to_string()).unwrap();
+        fs::write(
+            root.join("orca.json"),
+            r#"{"ok":true,"result":{"terminals":[{"handle":"term_1","worktreePath":"/work/app","agentIdentity":"claude","tabId":"tab","leafId":"leaf","executionHostId":"local"}]}}"#,
+        )
+        .unwrap();
+        for (program, script) in [
+            ("herdr", log("herdr $*")),
+            (
+                "orca",
+                format!(
+                    "{}case \"$*\" in *list*) cat '{r}/orca.json';; esac",
+                    log("orca $1 $2")
+                ),
+            ),
+            ("t3", format!("cat '{r}/t3.json'")),
+            (
+                "gio",
+                format!(
+                    "case \"$1\" in mime) echo 'Default: chatgpt.desktop';; *) {};; esac",
+                    log("gio $1 ${2%%:*}").trim_end_matches("; ")
+                ),
+            ),
+            (
+                "tmux",
+                format!(
+                    "case \"$1\" in has-session) ;; list-windows) printf '@7\\tclaude\\n';; \
+                     list-clients) echo /dev/pts/3;; *) {};; esac",
+                    log("tmux $1").trim_end_matches("; ")
+                ),
+            ),
+        ] {
+            fs::write(root.join("bin").join(program), script).unwrap();
+        }
+        let config = crate::mappings::Config {
+            tmux_app: Some("org.gnome.Ptyxis.desktop".into()),
+            ..crate::mappings::Config::default()
+        };
+        crate::mappings::save_config(&crate::mappings::config_path().unwrap(), &config).unwrap();
+        let prompts = prompts_dir().unwrap();
+        fs::create_dir_all(&prompts).unwrap();
+        fs::write(prompts.join("review"), "Look at it").unwrap();
+        let state = crate::status::state_dir().unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("t3-thread-api"), "mcp:1\tt3\t/work/app\n").unwrap();
+        (root, stand_in)
+    }
+    /// [`stand_in_extension`] that also writes each window call to `<root>/order.log`.
+    fn logged_extension(root: &Path, state: &str, before: &str, after: &str) {
+        stand_in_extension(root, state, before, after, after);
+        let gdbus = fs::read_to_string(root.join("bin/gdbus")).unwrap();
+        let log = format!(
+            "echo \"$(echo \"$*\" | grep -o 'Windows\\.[A-Za-z]*')\" >> '{}/order.log'; ",
+            root.display()
+        );
+        fs::write(root.join("bin/gdbus"), log + &gdbus).unwrap();
+    }
+    /// `action` as the worker runs it: what it said, the keys tapped and the order of the calls.
+    #[allow(clippy::type_complexity)]
+    fn pressed(
+        root: &Path,
+        action: &Action,
+    ) -> (
+        std::result::Result<String, String>,
+        Vec<Vec<crate::key::Key>>,
+        Vec<String>,
+    ) {
+        let log = root.join("order.log");
+        let _ = fs::remove_file(&log);
+        let _ = fs::remove_file(root.join("restored"));
+        let _ = fs::remove_file(root.join("seen"));
+        let taps = std::cell::RefCell::new(Vec::new());
+        let said = perform(action, None, &|| false, &|keys| {
+            taps.borrow_mut().push(keys);
+            Ok(())
+        });
+        crate::front::unclaim();
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        (
+            said.map_err(|e| e.to_string()),
+            taps.into_inner(),
+            calls.lines().map(str::to_owned).collect(),
+        )
+    }
+    /// Each app's own go to, jump, next and new, with its window's desktop ID and what it runs.
+    fn go_tos(root: &Path) -> Vec<(Action, &'static str, &'static [&'static str])> {
+        let jump = |pane: Option<&str>| Action::OrcaJump {
+            agent: "claude".into(),
+            folder: "/work/app".into(),
+            pane: pane.map(str::to_owned),
+        };
+        let codex: &[&str] = &["gio open codex"];
+        vec![
+            (
+                jump(None),
+                "orca-ide.desktop",
+                &["orca terminal list", "orca terminal switch"],
+            ),
+            (
+                jump(Some("tab:leaf")), // 1 Live's
+                "orca-ide.desktop",
+                &["orca terminal list", "orca terminal switch"],
+            ),
+            (
+                Action::T3Thread("api".into()), // 1 Live's
+                "com.t3tools.T3Code.desktop",
+                &["gio open t3code"],
+            ),
+            (
+                Action::HerdrFocus("api".into()),
+                "dev.herdr.Herdr.desktop",
+                &["herdr agent focus api"],
+            ),
+            (
+                Action::TmuxJump("claude".into()),
+                "org.gnome.Ptyxis.desktop",
+                &["tmux select-window"],
+            ),
+            (
+                Action::CodexChat("0199a213-81c0-7800-8aa1-bbab2a035a53".into()),
+                "chatgpt.desktop",
+                codex,
+            ),
+            (
+                Action::NewChat {
+                    app: ChatApp::Codex,
+                    file: "review".into(),
+                    dir: root.to_str().unwrap().into(),
+                },
+                "chatgpt.desktop",
+                codex,
+            ),
+        ]
+    }
+
+    /// v9 ticket 181: each app's window, minimized or behind, is restored and seen in front
+    /// before the app is asked anything; held keys are let go of first, once.
+    #[test]
+    fn every_apps_go_to_restores_and_sees_its_window_before_it_acts() {
+        let (root, stand_in) = stand_in_apps("every-front");
+        for state in ["minimized", "background"] {
+            for (action, id, runs) in go_tos(&root) {
+                logged_extension(&root, state, "org.gnome.TextEditor.desktop", id);
+                let (said, taps, calls) = pressed(&root, &action);
+                let said = said.unwrap_or_else(|e| panic!("{action:?}: {e}"));
+                assert!(!said.contains("brought forward"), "{action:?}: {said}");
+                let mut order = vec!["Windows.State", "Windows.Apply", "Windows.Focused"];
+                order.extend(runs);
+                assert_eq!(calls, order, "{action:?}");
+                assert!(root.join("restored").exists(), "{action:?}");
+                assert_eq!(taps, [vec![]], "{action:?}");
+            }
+        }
+        drop(stand_in);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// v9 ticket 181: when a sequence's go to can't bring its app forward, the go to still runs,
+    /// but the keys and pastes after it would reach another window: none is sent, and it says why.
+    #[test]
+    fn a_sequence_types_nothing_after_a_go_to_that_isnt_in_front() {
+        use crate::key::Key as K;
+        let (root, stand_in) = stand_in_apps("sequence-front");
+        let editor = "org.gnome.TextEditor.desktop";
+        let enter = || Step::Keys(vec!["Enter".into()]);
+        let paste = || {
+            Step::Do(Action::Prompt {
+                file: "review".into(),
+                target: Target::Focused { shift: false },
+                enter: false,
+            })
+        };
+        for (action, id, runs) in go_tos(&root) {
+            logged_extension(&root, "minimized", editor, id);
+            let then_enter = Action::Sequence(vec![Step::Do(action.clone()), enter()]);
+            let (said, taps, _) = pressed(&root, &then_enter);
+            assert_eq!(said.unwrap(), "Sequence finished (2 steps)", "{action:?}");
+            assert_eq!(taps, [vec![], vec![K::KEY_ENTER]], "{action:?}");
+            let mut cases = vec![("missing", "the VibeConsole window extension isn't running")];
+            if matches!(action, Action::HerdrFocus(_)) {
+                // One app is enough: each of these waits out the real 1.5 seconds.
+                cases.push(("background", "its window didn't take focus"));
+            }
+            for (state, why) in cases {
+                let typed = match state {
+                    "missing" => vec![enter(), paste()],
+                    _ => vec![enter()],
+                };
+                for typed in typed {
+                    logged_extension(&root, state, editor, editor);
+                    let steps = vec![Step::Do(action.clone()), Step::Wait(1), typed];
+                    let (said, taps, calls) = pressed(&root, &Action::Sequence(steps));
+                    let said = said.unwrap_err();
+                    assert!(
+                        said.starts_with("step 3 (") && said.contains(why),
+                        "{action:?}: {said}"
+                    );
+                    assert!(said.ends_with("nothing sent"), "{said}");
+                    assert_eq!(taps, [vec![]], "{action:?}: only held keys let go");
+                    assert!(
+                        calls
+                            .iter()
+                            .rev()
+                            .zip(runs.iter().rev())
+                            .all(|(a, b)| a == b),
+                        "{action:?}: {calls:?}"
+                    );
+                }
+                if state != "missing" {
+                    continue;
+                }
+                // Nothing typed after it: it finishes, and still says why.
+                logged_extension(&root, state, editor, editor);
+                let alone = Action::Sequence(vec![Step::Do(action.clone())]);
+                let (said, _, _) = pressed(&root, &alone);
+                let said = said.unwrap();
+                assert!(
+                    said.starts_with("Sequence finished (1 steps)") && said.contains(why),
+                    "{action:?}: {said}"
+                );
+            }
+        }
+        // Another app brought forward since: the keys are for that one.
+        logged_extension(&root, "background", editor, "orca-ide.desktop");
+        let gdbus = fs::read_to_string(root.join("bin/gdbus")).unwrap();
+        let herdr_none =
+            format!("case \"$*\" in *State*dev.herdr*) echo '(bad)'; exit 0;; esac; {gdbus}");
+        fs::write(root.join("bin/gdbus"), herdr_none).unwrap();
+        let go = go_tos(&root);
+        let steps = vec![
+            Step::Do(go[3].0.clone()),
+            Step::Do(go[0].0.clone()),
+            enter(),
+        ];
+        let (said, taps, _) = pressed(&root, &Action::Sequence(steps));
+        assert!(said.is_ok(), "{said:?}");
+        assert_eq!(taps, [vec![], vec![], vec![K::KEY_ENTER]]);
+        drop(stand_in);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// v9 ticket 181: after a go to that isn't in front, a step that puts its own window there
+    /// takes the keys that follow; so does the terminal of a tmux jump that can't be told.
+    #[test]
+    fn a_sequences_keys_follow_the_last_window_put_in_front() {
+        use crate::key::Key as K;
+        let (root, stand_in) = stand_in_apps("sequence-moves-on");
+        let r = root.display();
+        let enter = || Step::Keys(vec!["Enter".into()]);
+        fs::write(
+            t3_key_file().unwrap(),
+            r#"[{"key":"mod+n","command":"chat.new"}]"#,
+        )
+        .unwrap();
+        // herdr has two windows; T3 Code and Orca each come to the front.
+        fs::write(
+            root.join("bin/gdbus"),
+            format!(
+                "case \"$*\" in *State*) echo \"('background',)\";; \
+                 *Apply*dev.herdr*) echo '(uint32 2,)';; \
+                 *Apply*) for a in \"$@\"; do case $a in *.desktop) echo $a > '{r}/now';; esac; done; echo '(uint32 1,)';; \
+                 *Focused*) echo \"('$(cat '{r}/now')',)\";; esac"
+            ),
+        )
+        .unwrap();
+        let herdr = || Step::Do(Action::HerdrFocus("api".into()));
+        for own in [
+            Action::T3("chat.new".into()),
+            Action::OrcaKeys(vec![Step::Keys(vec!["Ctrl".into(), "J".into()])]),
+        ] {
+            let steps = vec![herdr(), Step::Do(own.clone()), enter()];
+            let (said, taps, _) = pressed(&root, &Action::Sequence(steps));
+            assert_eq!(said.unwrap(), "Sequence finished (3 steps)", "{own:?}");
+            assert_eq!(taps.last(), Some(&vec![K::KEY_ENTER]), "{own:?}");
+        }
+        assert!(
+            Action::Browser {
+                browser: Browser::Firefox,
+                what: BrowserDo::OpenUrl("https://example.com".into())
+            }
+            .moves_front()
+        );
+        assert!(Action::OpenVibeConsole.moves_front());
+        assert!(Action::System(System::LogOut).moves_front());
+        assert!(!Action::System(System::DarkStyle(true)).moves_front());
+        // Which terminal shows tmux isn't chosen: said, and the keys go on as before.
+        crate::mappings::save_config(
+            &crate::mappings::config_path().unwrap(),
+            &crate::mappings::Config::default(),
+        )
+        .unwrap();
+        let steps = vec![Step::Do(Action::TmuxJump("claude".into())), enter()];
+        let (said, taps, _) = pressed(&root, &Action::Sequence(steps));
+        let said = said.unwrap();
+        assert!(said.ends_with(NO_TMUX_APP), "{said}");
+        assert_eq!(taps, [vec![], vec![K::KEY_ENTER]]);
+        // herdr opened a terminal of its own instead: that one is in front.
+        let opened = format!("Opened api {}", crate::herdr::IN_A_TERMINAL);
+        logged_extension(&root, "missing", "", "");
+        let ids = ["dev.herdr.Herdr.desktop".to_owned()];
+        let said = with_front(HERDR, &ids, &|| false, &|_| Ok(()), || Ok(opened.clone()));
+        assert_eq!(said.unwrap(), opened);
+        drop(stand_in);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// v9 ticket 181: a prompt sent to an agent works in the background: no window is asked
+    /// about or moved, and held keys stay held.
+    #[test]
+    fn a_prompt_to_an_agent_brings_no_window_forward() {
+        let (root, stand_in) = stand_in_apps("prompt-stays-behind");
+        let mut config =
+            crate::mappings::read_config(&crate::mappings::config_path().unwrap()).unwrap();
+        let mut agent = crate::mappings::Agent::new("claude", "claude", "claude").unwrap();
+        agent.host = crate::mappings::Host::Tmux;
+        config.agents = vec![agent];
+        crate::mappings::save_config(&crate::mappings::config_path().unwrap(), &config).unwrap();
+        logged_extension(&root, "minimized", "", "");
+        let prompt = Action::Prompt {
+            file: "review".into(),
+            target: Target::Agent("claude".into()),
+            enter: true,
+        };
+        for action in [prompt.clone(), Action::Sequence(vec![Step::Do(prompt)])] {
+            let (said, taps, calls) = pressed(&root, &action);
+            assert!(said.is_ok(), "{said:?}");
+            assert_eq!(taps, Vec::<Vec<crate::key::Key>>::new());
+            assert!(calls.iter().any(|c| c == "tmux paste-buffer"), "{calls:?}");
+            assert!(!calls.iter().any(|c| c.contains("Windows")), "{calls:?}");
+        }
+        assert!(!root.join("restored").exists());
         drop(stand_in);
         fs::remove_dir_all(root).unwrap();
     }

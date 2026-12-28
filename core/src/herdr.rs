@@ -591,6 +591,8 @@ pub(crate) fn window(word: &str, cancelled: &dyn Fn() -> bool) -> Result<String>
     window_does(args, cancelled)?;
     Ok(format!("herdr: {name}"))
 }
+/// How [`go_to`]'s answer ends when it opened a terminal instead of using herdr's window.
+pub(crate) const IN_A_TERMINAL: &str = "in a terminal (Ctrl+\\ leaves it running).";
 /// Shows `name`'s terminal in the app's window when that is open, else in a terminal.
 /// `@t7`: that terminal, of an agent VibeConsole didn't start; its tabs are the user's own.
 pub(crate) fn go_to(name: &str, cancelled: &dyn Fn() -> bool) -> Result<String> {
@@ -629,9 +631,7 @@ pub(crate) fn go_to(name: &str, cancelled: &dyn Fn() -> bool) -> Result<String> 
     }
     let program = crate::installed(CORE).ok_or("herdr-core isn't installed (herdr.dev/core)")?;
     crate::actions::open_terminal_running(&[&program, "attach", &at])?;
-    Ok(format!(
-        "Opened {name} in a terminal (Ctrl+\\ leaves it running)."
-    ))
+    Ok(format!("Opened {name} {IN_A_TERMINAL}"))
 }
 /// The terminal `at`, while the agent VibeConsole didn't start is still in it.
 fn there(at: &str, run: Run) -> Result<String> {
